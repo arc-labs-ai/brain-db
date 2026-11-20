@@ -75,8 +75,7 @@ fn write_statement(
 ) -> StatementId {
     let pid = {
         let wtxn = db.begin_write().unwrap();
-        let pid =
-            predicate_intern_or_get(&wtxn, DeclScope::base("test"), "owns", 0, T0).unwrap();
+        let pid = predicate_intern_or_get(&wtxn, DeclScope::base("test"), "owns", 0, T0).unwrap();
         wtxn.commit().unwrap();
         pid
     };
@@ -160,13 +159,7 @@ fn a_statement_contributes_both_its_subject_and_object_roles() {
     let stranger = EntityId::new();
     let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 2);
 
-    write_statement(
-        db,
-        m,
-        melanie,
-        StatementObject::Entity(caroline),
-        |_| {},
-    );
+    write_statement(db, m, melanie, StatementObject::Entity(caroline), |_| {});
     mention(db, m, caroline);
 
     let b = binding(&md, m);
@@ -204,9 +197,15 @@ fn a_superseded_statement_contributes_no_roles() {
     let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 3);
 
     let replacement = StatementId::new();
-    write_statement(db, m, melanie, StatementObject::Value(StatementValue::Bool(true)), |s| {
-        s.superseded_by = Some(replacement);
-    });
+    write_statement(
+        db,
+        m,
+        melanie,
+        StatementObject::Value(StatementValue::Bool(true)),
+        |s| {
+            s.superseded_by = Some(replacement);
+        },
+    );
 
     let b = binding(&md, m);
     assert!(
@@ -252,7 +251,10 @@ fn a_tombstoned_statement_contributes_no_roles() {
     }
 
     let b = binding(&md, m);
-    assert!(b.subject_roles.is_empty(), "a retracted claim does not bind");
+    assert!(
+        b.subject_roles.is_empty(),
+        "a retracted claim does not bind"
+    );
     assert!(b.had_statements);
 }
 
@@ -294,7 +296,13 @@ fn a_statement_in_another_space_does_not_bind() {
     let db = md.db();
     let melanie = put_entity(db, "Melanie");
     let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 6);
-    write_statement(db, m, melanie, StatementObject::Value(StatementValue::Bool(true)), |_| {});
+    write_statement(
+        db,
+        m,
+        melanie,
+        StatementObject::Value(StatementValue::Bool(true)),
+        |_| {},
+    );
 
     let other = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16]);
     let rtxn = db.begin_read().unwrap();
