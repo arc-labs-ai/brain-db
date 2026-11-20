@@ -1557,12 +1557,7 @@ fn build_membership(
                     )
                 };
                 let before = out.len();
-                out = apply_attribution_gate(
-                    out,
-                    &mut placed,
-                    &anchors,
-                    &verdict_of,
-                );
+                out = apply_attribution_gate(out, &mut placed, &anchors, &verdict_of);
                 if out.len() != before {
                     tracing::debug!(
                         target: "brain_ops::recall_trace",

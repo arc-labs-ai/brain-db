@@ -95,7 +95,10 @@ impl AttributionVerdict {
 ///
 /// Pure: no database, no transaction, so the rule is testable on its own.
 #[must_use]
-pub fn attribution_admits(binding: &MemoryBinding, anchors: &HashSet<EntityId>) -> AttributionVerdict {
+pub fn attribution_admits(
+    binding: &MemoryBinding,
+    anchors: &HashSet<EntityId>,
+) -> AttributionVerdict {
     // An unanchored cue is the common case ("when was the trip"). The gate
     // must be a no-op there or every such recall returns nothing.
     if anchors.is_empty() {
@@ -138,7 +141,11 @@ pub fn statement_admits(stmt: &Statement, anchors: &HashSet<EntityId>) -> bool {
     if anchors.is_empty() {
         return true;
     }
-    if stmt.subject.as_entity().is_some_and(|id| anchors.contains(&id)) {
+    if stmt
+        .subject
+        .as_entity()
+        .is_some_and(|id| anchors.contains(&id))
+    {
         return true;
     }
     matches!(stmt.object, StatementObject::Entity(id) if anchors.contains(&id))
@@ -213,11 +220,7 @@ pub fn memory_binding(
     }
 
     // (b) Mentions edges, Memory → Entity.
-    if let Ok(rows) = walk_outgoing(
-        rtxn,
-        NodeRef::Memory(memory),
-        Some(EdgeKindRef::Mentions),
-    ) {
+    if let Ok(rows) = walk_outgoing(rtxn, NodeRef::Memory(memory), Some(EdgeKindRef::Mentions)) {
         binding.had_mentions = !rows.is_empty();
         for (_, to, _, _) in rows {
             if let NodeRef::Entity(id) = to {
