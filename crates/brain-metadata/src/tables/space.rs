@@ -47,10 +47,13 @@ pub struct SpaceMetadata {
     pub space_string: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
-    /// Denormalized live memory count; display-only, reconciled by the
-    /// counter-reconcile maintenance worker.
+    /// Denormalized count of memories written under this space;
+    /// display-only. Incremented on write and never decremented, so a
+    /// forgotten memory still counts. No worker reconciles it.
     pub memory_count: u64,
-    /// Denormalized live session count; display-only, same reconciliation.
+    /// Denormalized session count; display-only. Incremented on session
+    /// create and decremented on session delete. No worker reconciles
+    /// it.
     pub session_count: u32,
     /// Opaque caller-supplied metadata blob (quota hints, labels).
     /// `None` for zero-ceremony implicit creates.

@@ -1,19 +1,21 @@
-//! `merge_review_queue` — entity-merge proposals in the [0.7, 0.95)
-//! confidence band.
+//! `merge_review_queue` — entity-merge proposals parked in the
+//! resolver's partial-match band.
 //!
 //! ## Why this exists
 //!
-//! The resolver's auto-merge path requires a strong signal (cosine ≥
-//! ~0.95 after Tier 3 embedding). Below that band, the resolver still
-//! sees the close-but-not-confident candidate and would either drop it
-//! on the floor (losing the signal) or aggressively merge (corrupting
-//! the graph). The middle ground: park the proposal on a durable
-//! queue, mint a fresh entity for the current write so progress is not
-//! blocked, and let a periodic worker re-check the proposal as the
-//! entity HNSW grows. When the recomputed cosine clears the
-//! auto-apply threshold, the worker promotes the proposal to an actual
-//! merge; when it drops below the floor, the proposal is rejected;
-//! after a long timeout the proposal expires.
+//! The resolver's tier-3b embedding probe auto-aliases at its embed
+//! threshold (0.78 by default). A candidate scoring in
+//! `[PARTIAL_MATCH_FLOOR, EMBED_RESOLVE_THRESHOLD)` — `[0.7, 0.78)` by
+//! default — is close enough to be suspicious and not close enough to
+//! alias, so the resolver mints a fresh entity for the current write
+//! and parks a `Pending` proposal here instead of dropping the signal
+//! or merging on it.
+//!
+//! The `AmbiguityResolverWorker` re-checks each pending proposal as the
+//! entity HNSW grows: a recomputed cosine at or above its auto-apply
+//! threshold (0.95 by default) promotes the proposal to a real merge,
+//! one below the partial-match floor rejects it, and a proposal still
+//! pending past the worker's expiry window is stamped `Expired`.
 //!
 //! ## Key layout
 //!

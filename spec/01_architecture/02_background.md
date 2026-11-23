@@ -176,7 +176,7 @@ The cost is tail latency. Every time a task migrates between threads, you pay ca
 
 ### 6.2 Thread-per-core runtimes
 
-Thread-per-core runtimes invert the model. Each CPU core owns a fixed slice of the work. Tasks never migrate. State that's owned by core 5 stays on core 5; only core 5's L1/L2 cache ever holds it. There are no work-stealing costs because there's no work-stealing.
+Thread-per-core runtimes invert the model. Each executor owns a fixed slice of the work and tasks never migrate between executors, so the state one executor owns is touched by that executor alone and no work-stealing cost arises. Whether an executor also stays on one physical core is a separate, optional step — Brain does not take it, so the cache-locality benefit is what the OS scheduler happens to give rather than something the engine pins down.
 
 Two production-grade thread-per-core runtimes exist for Rust:
 
@@ -234,7 +234,7 @@ Our arena lives on a regular filesystem (ext4, xfs, btrfs), so the `MADV_HUGEPAG
 
 ### 7.6 O_DIRECT
 
-`O_DIRECT` is a flag to [`open(2)`](http://man7.org/linux/man-pages/man2/open.2.html) that bypasses the page cache, performing direct DMA between user-space buffers and the storage device. Imposes alignment requirements on offsets and buffers (typically 512 bytes). Used for the WAL, where page cache would be pure overhead.
+`O_DIRECT` is a flag to [`open(2)`](http://man7.org/linux/man-pages/man2/open.2.html) that bypasses the page cache, performing direct DMA between user-space buffers and the storage device. Imposes alignment requirements on offsets and buffers (typically 512 bytes). **Brain does not use it.** The WAL goes through a buffered file on `io_uring` and reaches durability with an explicit `fdatasync`; the typed file API exposes that and exposes neither `O_DIRECT` nor `RWF_DSYNC`.
 
 The flag is defined in the kernel headers at [`include/uapi/asm-generic/fcntl.h`](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h):
 
@@ -248,7 +248,7 @@ The flag is defined in the kernel headers at [`include/uapi/asm-generic/fcntl.h`
 
 ### 7.8 pwritev2 with RWF_DSYNC
 
-[**`pwritev2(2)`**](http://man7.org/linux/man-pages/man2/pwritev2.2.html) is vectored writes with per-call sync semantics. The `RWF_DSYNC` flag is defined in [`include/uapi/linux/fs.h`](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h):
+[**`pwritev2(2)`**](http://man7.org/linux/man-pages/man2/pwritev2.2.html) is vectored writes with per-call sync semantics. **Brain does not use it either.** The WAL pays two syscalls, `write_at` then `fdatasync`, rather than one `pwritev2(RWF_DSYNC)`. The `RWF_DSYNC` flag is defined in [`include/uapi/linux/fs.h`](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h):
 
 ```c
 #define RWF_DSYNC   ((__force __kernel_rwf_t)0x00000002)

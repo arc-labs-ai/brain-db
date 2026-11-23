@@ -46,7 +46,7 @@ use futures_lite::future::poll_fn;
 
 use crate::retrieval::diversity::{mmr_reorder, tokenize, MMR_LAMBDA_LIST, MMR_WINDOW};
 use crate::retrieval::filters::{apply_filter_chain, FilterChainStats, FilterError};
-use crate::retrieval::fusion::{adaptive_k, fuse, FusedItem, FusionMethod};
+use crate::retrieval::fusion::{adaptive_k, fuse_rrf, FusedItem};
 use crate::retrieval::planner::{PreFilter, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N};
 use crate::retrieval::recency::apply_recency_boost;
 use crate::retrieval::rerank::{rerank_top_n, RerankCandidate, RERANK_TOP_N};
@@ -151,11 +151,8 @@ pub struct QueryMetadata {
     pub retriever_total_results: Vec<(Retriever, usize)>,
     pub filter_stats: FilterChainStats,
     pub total_latency_ms: f64,
-    /// The RRF smoothing constant `fuse()` actually used this execution.
-    /// For RRF this is [`adaptive_k`] applied to the real candidate-pool
-    /// size (not `plan.fusion.k`, which the executor overrides); for
-    /// non-RRF methods it is `plan.fusion.k`. Recorded so EXPLAIN/TRACE
-    /// render the k the engine fused at rather than the plan's nominal k.
+    /// The RRF smoothing constant [`adaptive_k`] selected from the real
+    /// candidate-pool size for this execution.
     pub effective_fusion_k: u32,
     /// Outcome of the always-on cross-encoder rerank stage. `None`
     /// means the cross-encoder isn't loaded on this shard (operator
@@ -164,11 +161,11 @@ pub struct QueryMetadata {
     /// Each retriever lane's raw `(id, score)` candidates, in that
     /// lane's own rank order (best first), captured just before fusion
     /// consumes them — i.e. after PRF / graph-expansion lane merging,
-    /// so this reflects exactly what `fuse()` received. Full-detail
+    /// so this reflects exactly what `fuse_rrf` received. Full-detail
     /// trace only (`trace_detail = true`); empty otherwise.
     pub retriever_candidates: Vec<(Retriever, Vec<(RankedItemId, f32)>)>,
     /// Per-fused-item breakdown, in fusion order (highest fused score
-    /// first), from right after `fuse()` runs — before the post-fusion
+    /// first), from right after `fuse_rrf` runs — before the post-fusion
     /// filter chain or rerank touch the list. Each entry is `(id,
     /// fused_score, per_lane_component_scores)`, where the per-lane
     /// scores are that item's raw score in each retriever lane that
@@ -628,14 +625,9 @@ async fn execute_once(
         maybe_apply_graph_expansion(&mut outputs, plan, request, ctx, include_statements);
 
     // Adaptive RRF k from the actual candidate-pool size (small pools →
-    // smaller k → sharper top ranks). Falls back to the plan's k for
-    // non-RRF fusion methods, which don't use k.
+    // smaller k → sharper top ranks).
     let candidate_pool: usize = outputs.iter().map(|(_, v)| v.len()).sum();
-    let fusion_k = if plan.fusion.method == FusionMethod::Rrf {
-        adaptive_k(candidate_pool)
-    } else {
-        plan.fusion.k
-    };
+    let fusion_k = adaptive_k(candidate_pool);
     // NOTE: the graph-expansion lane is intentionally NOT down-weighted. It is
     // the load-bearing mechanism for entity-terminal multi-hop ("Niraj's
     // manager's former employer's city" → Infosys → Bangalore): those answer
@@ -647,7 +639,7 @@ async fn execute_once(
     let _ = graph_expanded;
 
     // Full-detail trace: snapshot each lane's raw candidates exactly as
-    // `fuse()` is about to consume them (post PRF / graph-expansion
+    // `fuse_rrf` is about to consume them (post PRF / graph-expansion
     // merge). `outputs` is only borrowed by `fuse`, so this clone (when
     // requested) doesn't disturb the fan-out below it. `false` skips
     // this entirely — no allocation on the fast path.
@@ -660,7 +652,7 @@ async fn execute_once(
         Vec::new()
     };
 
-    let mut fused = fuse(&outputs, fusion_k, &plan.fusion.weights, plan.fusion.method);
+    let mut fused = fuse_rrf(&outputs, fusion_k, &plan.fusion.weights);
     // Correct derived-lexical provenance before anything downstream (trace,
     // filter, rerank, and the caller's corroboration/abstention) consumes it.
     // Edits only `contributing` (the lane tags); `fused_score` is untouched, so
@@ -670,7 +662,7 @@ async fn execute_once(
 
     // Full-detail trace: per-fused-item lane breakdown, captured right
     // after fusion and before the filter chain / rerank consume the
-    // list. `FusedItem.contributing` is always computed by `fuse()`
+    // list. `FusedItem.contributing` is always computed by `fuse_rrf`
     // regardless of `trace_detail` (it's not new work); this just
     // copies it into `QueryMetadata` when a caller asked for it.
     let fusion_breakdown: Vec<FusionBreakdownEntry> = if trace_detail {
@@ -736,9 +728,9 @@ async fn execute_once(
     let as_of = plan.post_filters.as_of_record_time_unix_nanos;
     if plan.routing.temporal_pushdown || as_of.is_some() {
         let reference_time = as_of.unwrap_or_else(now_unix_nanos);
-        // Use the SAME `k` that `fuse()` used (adaptive_k for RRF, else the
-        // plan's k). The recency term is one top-rank vote — `1 / (k + 1)` —
-        // so sizing it to the plan's default k=60 while RRF actually fused
+        // Use the SAME `k` that `fuse_rrf` used. The recency term is one
+        // top-rank vote — `1 / (k + 1)` — so sizing it to the plan's default
+        // k=60 while RRF actually fused
         // at adaptive_k (15/30) would make the boost ~4-7x weaker than the
         // per-retriever contributions it is meant to tie-break against.
         apply_recency_boost(
@@ -811,7 +803,7 @@ async fn execute_once(
         target: "brain_planner::executor",
         query = request.text.as_deref().unwrap_or(""),
         class = ?plan.routing.query_class,
-        fusion = ?plan.fusion.method,
+        fusion = "rrf",
         per_retriever = ?totals,
         outcomes = ?outcomes,
         fused = fused_len,
@@ -1257,8 +1249,11 @@ const PRF_FEEDBACK_DOCS: usize = 5;
 /// the expanded BM25 query stays focused and the re-probe stays cheap.
 const PRF_EXPANSION_TERMS: usize = 5;
 
-/// Minimum length for a harvested term — drops 1–2 char noise that
-/// survives stopword filtering ("ok", "id", stray initials).
+/// Minimum length in code points for a harvested term — drops 1–2
+/// character noise that survives stopword filtering ("ok", "id", stray
+/// initials). Counted in code points, not bytes, so the floor means the
+/// same thing in every script: a two-character CJK token is two
+/// characters here, not six.
 const PRF_MIN_TERM_LEN: usize = 3;
 
 /// Run pseudo-relevance feedback on the lexical lane when the query is
@@ -1513,7 +1508,7 @@ fn maybe_apply_graph_expansion(
     for nm in &names {
         for raw in nm.split_whitespace() {
             let t = trim_token_punct(raw).to_lowercase();
-            if t.len() < PRF_MIN_TERM_LEN
+            if t.chars().count() < PRF_MIN_TERM_LEN
                 || LEXICAL_STOPWORDS.contains(&t.as_str())
                 || original.contains(&t)
             {
@@ -1595,11 +1590,11 @@ fn prf_expansion_terms(feedback_texts: &[&str], query_terms: &[String]) -> Vec<S
         let mut seen_in_doc: std::collections::HashSet<String> = std::collections::HashSet::new();
         for raw in text.split_whitespace() {
             let trimmed = trim_token_punct(raw);
-            if trimmed.len() < PRF_MIN_TERM_LEN {
+            if trimmed.chars().count() < PRF_MIN_TERM_LEN {
                 continue;
             }
             let lowered = trimmed.to_lowercase();
-            if lowered.len() < PRF_MIN_TERM_LEN
+            if lowered.chars().count() < PRF_MIN_TERM_LEN
                 || LEXICAL_STOPWORDS.contains(&lowered.as_str())
                 || original.contains(lowered.as_str())
             {

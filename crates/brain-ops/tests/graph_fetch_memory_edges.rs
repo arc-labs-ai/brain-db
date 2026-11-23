@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::edge::{
     link, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
@@ -53,15 +53,26 @@ use brain_protocol::{
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]

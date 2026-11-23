@@ -1,12 +1,11 @@
 //! Plugin registry.
 //!
-//! Holds the compile-time-registered enrichers and connectors. One
-//! registry per shard; the host builds the registry at shard open and
-//! hands an `Arc<PluginRegistry>` to the writer.
+//! Holds the compile-time-registered enrichers and connectors, one
+//! registry per shard. No shard constructs one — see the crate docs.
 //!
-//! All plugin invocations go through this type so the host's panic
-//! catcher, tracing instrumentation, and fail-open policy are applied
-//! uniformly. Plugins MUST NOT be called directly.
+//! Every plugin invocation goes through this type, so the panic catcher,
+//! tracing instrumentation and fail-open policy are applied uniformly.
+//! Plugins MUST NOT be called directly.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -25,13 +24,12 @@ use crate::errors::{PluginError, PluginResult};
 ///
 /// Enrichers receive `&mut Vec<ExtractedItem>` and may push freely; a
 /// misbehaving (or hostile) enricher could grow the vector without
-/// bound and exhaust the writer's Glommio shard. The host caps the
-/// batch after each enricher runs: anything past this ceiling is
-/// truncated and logged, matching the pipeline's fail-open policy (a
-/// contract-violating plugin degrades the batch, it never aborts the
-/// write). A single encode realistically yields dozens to low hundreds
-/// of items, so this leaves generous headroom while still bounding a
-/// runaway enricher.
+/// bound and exhaust the writer's Glommio shard. This registry caps the
+/// batch after each enricher runs: anything past the ceiling is
+/// truncated and logged, so a contract-violating plugin degrades the
+/// batch and never aborts the write. A single encode realistically
+/// yields dozens to low hundreds of items, so 10 000 leaves generous
+/// headroom while still bounding a runaway enricher.
 pub const MAX_ENRICHER_BATCH_ITEMS: usize = 10_000;
 
 /// One outcome row returned by [`PluginRegistry::run_enrichers`].
@@ -48,8 +46,7 @@ pub struct EnricherOutcome {
 ///
 /// Construction is two-phase: `new()` returns an empty registry,
 /// then each `register_*` call validates uniqueness and runs the
-/// plugin's `initialize` hook. Once all plugins are in, wrap in an
-/// `Arc` and hand it to the writer.
+/// plugin's `initialize` hook.
 #[derive(Default)]
 pub struct PluginRegistry {
     enrichers: Vec<Arc<dyn EnricherPlugin>>,
@@ -105,9 +102,9 @@ impl PluginRegistry {
 
     /// Invoke every registered enricher in registration order.
     ///
-    /// The pipeline runs fail-open: a plugin that errors or panics is
-    /// logged and skipped; the next plugin still runs against the
-    /// items the failing plugin left behind. The returned vector has
+    /// Fail-open: a plugin that errors or panics is logged and skipped,
+    /// and the next plugin still runs against the items the failing
+    /// plugin left behind. The returned vector has
     /// one entry per enricher, in registration order — successful or
     /// not — so the caller can fold metrics + audit rows.
     pub fn run_enrichers(&self, input: EnricherInput<'_>) -> Vec<EnricherOutcome> {
@@ -183,14 +180,14 @@ impl PluginRegistry {
         outcomes
     }
 
-    /// Fetch from one specific connector. Connector errors propagate
-    /// (the connector scheduler decides retry policy). Panics are
-    /// caught and surfaced as [`PluginError::Panicked`].
+    /// Fetch from one specific connector. Connector errors propagate to
+    /// the caller; panics are caught and surfaced as
+    /// [`PluginError::Panicked`].
     ///
     /// `req.max_items` is a hard cap: a connector that returns more than
-    /// it requested is in contract violation. The host enforces the cap
-    /// itself (truncate-and-warn, fail-open) so an over-eager or hostile
-    /// connector cannot flood the encode pipeline with an unbounded
+    /// was requested is in contract violation, and this method enforces
+    /// the cap itself (truncate-and-warn, fail-open) so an over-eager or
+    /// hostile connector cannot hand back an unbounded
     /// `Vec<ConnectorItem>`.
     pub fn fetch_from_connector(
         &self,
@@ -232,8 +229,7 @@ impl PluginRegistry {
         }
     }
 
-    /// Enricher ids in registration order — used by `EXTRACTOR_LIST`
-    /// over the wire and by admin tools.
+    /// Enricher ids in registration order.
     #[must_use]
     pub fn enricher_ids(&self) -> Vec<&'static str> {
         self.enrichers.iter().map(|p| p.plugin_id()).collect()

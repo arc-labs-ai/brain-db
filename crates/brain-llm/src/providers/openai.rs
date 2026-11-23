@@ -13,7 +13,7 @@
 //!     {"role": "user",    "content": "..."}
 //!   ],
 //!   "max_completion_tokens": 1024,
-//!   "temperature": 0,
+//!   "temperature": 0.7,                        // omitted when zero
 //!   "response_format": {                       // optional
 //!     "type": "json_schema",
 //!     "json_schema": {
@@ -30,7 +30,7 @@
 //! ```json
 //! {
 //!   "id": "chatcmpl-...",
-//!   "model": "gpt-4o-mini-2024-07-18",
+//!   "model": "gpt-4o-mini-2024-07-18",       // requested id + snapshot
 //!   "choices": [
 //!     {
 //!       "index": 0,
@@ -53,8 +53,6 @@ use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
-
-const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 
 /// Structured-output schema name pinned for all brain LLM
 /// extractor calls. OpenAI requires a non-empty name when
@@ -80,16 +78,28 @@ impl std::fmt::Debug for OpenAIClient {
 }
 
 impl OpenAIClient {
-    /// Construct with an explicit API key against the default endpoint.
-    /// The key comes from the single resolved credential (`[llm] api_key`
-    /// from the credential store). Returns `None` for an empty key so
-    /// callers can fall back uniformly.
-    pub fn with_key(model: impl Into<String>, api_key: impl Into<String>) -> Option<Self> {
-        let key = api_key.into();
+    /// Build over a transport the caller owns, so every tenant reaching this
+    /// endpoint sends on one connection pool. Returns `None` for an empty key:
+    /// a key that cannot sign a request is not a credential.
+    pub fn over(
+        http: reqwest::Client,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Option<Self> {
+        let key: String = api_key.into();
         if key.is_empty() {
             return None;
         }
-        Some(Self::new(model, key, DEFAULT_BASE_URL))
+        let model_s = model.into();
+        let hash = model_id_hash(&model_s);
+        Some(Self {
+            http,
+            base_url: base_url.into(),
+            api_key: key,
+            model_id_hash: hash,
+            model: model_s,
+        })
     }
 
     /// Construct with an explicit endpoint (mock-server tests).
@@ -109,9 +119,7 @@ impl OpenAIClient {
         let model_s = model.into();
         let hash = model_id_hash(&model_s);
         Self {
-            http: reqwest::Client::builder()
-                .build()
-                .expect("invariant: reqwest::Client::build is infallible with defaults"),
+            http: crate::egress::client(),
             base_url: base_url.into(),
             api_key: api_key.into(),
             model_id_hash: hash,
@@ -143,6 +151,15 @@ impl LlmClient for OpenAIClient {
             if api_key.is_empty() {
                 return Err(LlmError::Auth {
                     provider: crate::router::PROVIDER_OPENAI,
+                });
+            }
+
+            // An endpoint written as a literal address never reaches a
+            // resolver, so the URL carries the only chance to refuse one.
+            if let Err(denied) = crate::egress::global().check_url(&url) {
+                return Err(LlmError::EgressRefused {
+                    provider: crate::router::PROVIDER_OPENAI,
+                    detail: denied.to_string(),
                 });
             }
 
@@ -483,7 +500,7 @@ fn decode_openai_response(
     Ok(resp)
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
     // OpenAI returns `retry-after` in seconds (sometimes as a
     // float, sometimes integer). We read seconds-as-integer
     // and convert; non-integer / absent → 0.
@@ -1042,5 +1059,99 @@ mod tests {
                 "must not treat this as a temperature refusal: {body}"
             );
         }
+    }
+
+    /// A namespace whose registered endpoint names the cloud metadata address
+    /// is refused before a connection is attempted, and the call is terminal:
+    /// the same endpoint is named on every retry.
+    #[tokio::test]
+    async fn an_endpoint_naming_cloud_metadata_is_refused() {
+        let client = OpenAIClient::with_endpoint(
+            "gpt-4.1-mini",
+            "sk-supersecret-value",
+            "http://169.254.169.254",
+        );
+        let request = LlmRequest {
+            model: "gpt-4.1-mini".into(),
+            system_blocks: Vec::new(),
+            messages: vec![LlmMessage {
+                role: LlmRole::User,
+                content: "u".into(),
+            }],
+            response_schema: None,
+            temperature: 0.0,
+            max_tokens: 256,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let refused = client
+            .complete(request)
+            .await
+            .expect_err("the cloud metadata address is refused");
+        assert!(
+            matches!(refused, LlmError::EgressRefused { .. }),
+            "{refused}"
+        );
+        assert_eq!(
+            refused.failure_class(),
+            crate::error::FailureClass::Permanent
+        );
+        let reported = refused.to_string();
+        assert!(reported.contains("cloud metadata"), "{reported}");
+        assert!(
+            !reported.contains("sk-supersecret-value"),
+            "the credential must not reach an error: {reported}"
+        );
+    }
+    /// A client built over a caller-owned transport carries that transport, so
+    /// the sockets it keeps warm are the pool's and not its own.
+    #[test]
+    fn a_client_built_over_a_transport_refuses_an_empty_key() {
+        let http = crate::egress::pooled_client(4);
+        assert!(
+            OpenAIClient::over(http.clone(), "gpt-4.1-mini", "", "https://acme.example/v1")
+                .is_none(),
+            "an empty key is not a credential"
+        );
+        let built =
+            OpenAIClient::over(http, "gpt-4.1-mini", "sk-tenant", "https://acme.example/v1")
+                .expect("a non-empty key builds");
+        assert_eq!(built.model(), "gpt-4.1-mini");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    /// A tenant's row names the host. This build holds no default one, so a
+    /// registered credential is reached at exactly the endpoint it carries.
+    #[test]
+    fn a_registered_credential_is_reached_at_the_host_it_names() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://acme-eu.openai.azure.example/openai/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.base_url,
+            "https://acme-eu.openai.azure.example/openai/v1"
+        );
+        assert!(
+            !client.base_url.contains("api.openai.com"),
+            "no vendor host may be substituted for the one the row names"
+        );
+    }
+
+    #[test]
+    fn an_empty_key_yields_no_client_whatever_host_it_names() {
+        assert!(OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "",
+            "https://acme.example/v1"
+        )
+        .is_none());
     }
 }

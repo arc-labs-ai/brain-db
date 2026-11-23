@@ -188,8 +188,10 @@ pub fn api_key_revoke(wtxn: &WriteTransaction, key_hash: &[u8; 32]) -> Result<bo
     Ok(true)
 }
 
-/// Update the `last_used_at_unix_nanos` watermark. Called from a
-/// background touch task off the AUTH hot path.
+/// Update the `last_used_at_unix_nanos` watermark, which only moves
+/// forward.
+///
+/// No production call site: nothing on the AUTH path records key use.
 pub fn api_key_touch_last_used(
     wtxn: &WriteTransaction,
     key_hash: &[u8; 32],
@@ -268,9 +270,11 @@ impl ResolvedScope {
         }
     }
 
-    /// Permissive scope used when scope-binding is disabled (the v1.0
-    /// default). Carries the space the client claimed, full
-    /// permissions, no namespace lock, zero org/user.
+    /// A scope carrying the space the client claimed, full permissions,
+    /// no namespace lock and zero org/user.
+    ///
+    /// No production call site: auth is mandatory and every request
+    /// scope is built from a real key row.
     #[must_use]
     pub fn permissive(space_id: [u8; 16]) -> Self {
         Self {

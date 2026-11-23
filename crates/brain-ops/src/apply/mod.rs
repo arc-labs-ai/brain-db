@@ -373,7 +373,6 @@ pub fn dispatch(
                 relation::apply_supersede_relation(wtxn, phase, write)
             }
         },
-        Phase::UpdateSalience { .. } => memory::apply_update_salience(wtxn, phase, write),
         Phase::UpdateKind { .. } => memory::apply_update_kind(wtxn, phase, write),
         Phase::UpdateSession { .. } => memory::apply_update_session(wtxn, phase, write),
         Phase::UpdateEmbedding { .. } => memory::apply_update_embedding(wtxn, phase, write),

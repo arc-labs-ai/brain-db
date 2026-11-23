@@ -1,31 +1,33 @@
 //! Event-time recency boost.
 //!
 //! A soft, additive ranking signal that nudges more-recent memories up
-//! the fused list. It wires the reserved `temporal` per-retriever weight
-//! as a fourth signal folded into `fused_score` *after* the filter chain
-//! and *before* rerank, so a fresh memory both enters the rerank window
-//! and carries its recency into the rerank blend.
+//! the fused list. It is the one post-fusion scoring term: it folds the
+//! `temporal` per-retriever weight into `fused_score` *after* the filter
+//! chain and *before* rerank, so a fresh memory both enters the rerank
+//! window and carries its recency into the rerank blend.
 //!
-//! **Why additive, RRF-scale, and gated:**
-//! - *Additive at RRF scale.* A single top-rank retriever contributes
+//! - **Additive, at RRF scale.** A single top-rank retriever contributes
 //!   `w / (k + 1)` to `fused_score` (≈ 0.0164 at the default `k = 60`).
 //!   The recency term is `temporal_weight · (1 / (k + 1)) · decay`, so a
 //!   brand-new memory at the default `temporal_weight = 0.5` earns at
-//!   most half of one top-rank vote — a tie-breaker, never a signal that
-//!   overrides genuine relevance. Calibrated to the RRF unit; for the
-//!   non-default `RelativeScore` fusion it is a minor nudge.
-//! - *Exponential decay on event time.* `decay = 0.5^(age / half_life)`
-//!   where `age = reference_time − event_time` and `event_time` is the
-//!   client-supplied `occurred_at` (falling back to `created_at`). A
-//!   memory one half-life old gets half the freshness boost. Future-dated
-//!   events (event_time > reference) saturate at full freshness.
-//! - *Gated on a temporal signal.* The caller applies this only when the
-//!   query actually cares about time (a temporal expression, an explicit
-//!   time filter, or an `as_of` anchor). Applying it unconditionally
-//!   would quietly penalise timeless facts ("what's my wife's name").
+//!   most half of one top-rank vote: it breaks ties and cannot override
+//!   relevance. The term is sized in RRF units, so under the
+//!   score-normalising fusion methods it is a smaller nudge still.
+//! - **Exponential decay on event time.** `decay = 0.5^(age /
+//!   half_life)` where `age = reference_time − event_time` and
+//!   `event_time` is the client-supplied `occurred_at`, falling back to
+//!   `created_at`. A memory one half-life old gets half the freshness
+//!   boost. Future-dated events (`event_time > reference_time`) saturate
+//!   at full freshness.
+//! - **Gated on a temporal signal.** The executor applies the boost only
+//!   when the query carries an `as_of` anchor, an explicit time filter,
+//!   or cue text matching the router's temporal regex. A query with none
+//!   of those three is ranked without any recency term, so timeless
+//!   facts are never penalised for being old.
 //!
-//! Memory hits only: statements/relations carry their own bi-temporal
-//! validity, handled by the filter chain, and are left untouched here.
+//! Memory hits only. Statements and relations carry their own
+//! bi-temporal validity, which the filter chain enforces, and are left
+//! untouched here.
 
 use brain_index::RankedItemId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -35,10 +37,9 @@ use crate::retrieval::fusion::{sort_by_fused_score, FusedItem};
 
 /// Half-life of the recency boost, in days. A memory whose event time is
 /// one half-life in the past receives half the freshness boost a
-/// just-now memory would. Chosen for episodic space memory where
-/// "recent" means weeks-to-months, not seconds; large enough that the
-/// decay is gentle within a conversation's lifetime, small enough that
-/// year-old memories stop competing on recency alone.
+/// just-now memory would. "Recent" is therefore scaled to
+/// weeks-to-months: the decay is negligible across a conversation and
+/// year-old memories no longer compete on recency.
 pub const RECENCY_HALF_LIFE_DAYS: f64 = 90.0;
 
 const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
@@ -54,10 +55,11 @@ pub enum RecencyError {
 ///
 /// `reference_time_unix_nanos` is the "now" the decay is measured
 /// against — the query's `as_of` anchor when set, otherwise wall-clock
-/// now. `temporal_weight` is the reserved per-retriever weight from the
-/// active [`crate::retrieval::router::PerRetrieverWeights`]; `k` is the
-/// RRF smoothing constant (so the boost stays on the same scale as the
-/// retriever contributions). A non-positive weight or empty list is a
+/// now. `temporal_weight` is the `temporal` field of the active
+/// [`crate::retrieval::router::PerRetrieverWeights`] — the only thing
+/// that reads it; `k` is the RRF smoothing constant the fusion stage
+/// actually used, which keeps the boost on the same scale as the
+/// retriever contributions. A non-positive weight or an empty list is a
 /// no-op.
 pub fn apply_recency_boost(
     items: &mut [FusedItem],

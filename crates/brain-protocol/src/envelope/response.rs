@@ -41,6 +41,7 @@ pub use crate::connection::stream::{CancelStreamAck, PongResponse, ServerPingRes
 pub use crate::envelope::error::{ErrorDetails, ErrorResponse};
 pub use crate::ops::admin::*;
 pub use crate::ops::capabilities::*;
+pub use crate::ops::embed_credential::*;
 pub use crate::ops::entity::*;
 pub use crate::ops::extractor::*;
 pub use crate::ops::graph::*;
@@ -182,6 +183,11 @@ pub enum ResponseBody {
     LlmCredentialDelete(LlmCredentialDeleteResponse),
     LlmCredentialVerify(LlmCredentialVerifyResponse),
 
+    // A tenant's own embedding key.
+    EmbedCredentialPut(EmbedCredentialPutResponse),
+    EmbedCredentialGet(EmbedCredentialGetResponse),
+    EmbedCredentialDelete(EmbedCredentialDeleteResponse),
+
     Error(ErrorResponse),
 }
 
@@ -269,6 +275,9 @@ impl ResponseBody {
             Self::LlmCredentialGet(_) => Opcode::LlmCredentialGetResp,
             Self::LlmCredentialDelete(_) => Opcode::LlmCredentialDeleteResp,
             Self::LlmCredentialVerify(_) => Opcode::LlmCredentialVerifyResp,
+            Self::EmbedCredentialPut(_) => Opcode::EmbedCredentialPutResp,
+            Self::EmbedCredentialGet(_) => Opcode::EmbedCredentialGetResp,
+            Self::EmbedCredentialDelete(_) => Opcode::EmbedCredentialDeleteResp,
             Self::Error(_) => Opcode::Error,
         }
     }
@@ -382,6 +391,9 @@ impl ResponseBody {
             Self::LlmCredentialGet(r) => to_cbor_bytes(r),
             Self::LlmCredentialDelete(r) => to_cbor_bytes(r),
             Self::LlmCredentialVerify(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialPut(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialGet(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialDelete(r) => to_cbor_bytes(r),
             Self::Error(r) => to_cbor_bytes(r),
         }
     }
@@ -476,6 +488,11 @@ impl ResponseBody {
             Opcode::LlmCredentialGetResp => Self::LlmCredentialGet(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialDeleteResp => Self::LlmCredentialDelete(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialVerifyResp => Self::LlmCredentialVerify(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialPutResp => Self::EmbedCredentialPut(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialGetResp => Self::EmbedCredentialGet(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialDeleteResp => {
+                Self::EmbedCredentialDelete(from_cbor_bytes(bytes)?)
+            }
             Opcode::Error => Self::Error(from_cbor_bytes(bytes)?),
             other => return Err(ProtocolError::UnknownOpcode(other.as_u16())),
         })

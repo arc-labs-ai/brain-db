@@ -603,7 +603,15 @@ impl SharedHnsw {
             .filter(|e| !e.tombstoned && filter(e.memory_id))
             .map(|e| (e.memory_id, dot(query, &e.vector)))
             .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Same total order as the merge below: without the id tie-break,
+        // `truncate(k)` would keep whichever equal-scoring entries happen to
+        // sit earlier in the pending buffer, so the surviving tie members
+        // would depend on insert order rather than on index content.
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.raw().cmp(&b.0.raw()))
+        });
         scored.truncate(k);
         scored
     }
@@ -667,6 +675,15 @@ fn dot(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> f32 {
 
 /// Merge main and pending hit lists, dedupe by `MemoryId` (pending
 /// wins on collision), sort descending by similarity, truncate to `k`.
+///
+/// The ordering is a *total* order: score descending, then `MemoryId`
+/// ascending. The id tie-break is load-bearing, not cosmetic. The
+/// dedupe runs through a `HashMap`, so `into_iter` hands back an
+/// arbitrary order; a score-only comparator leaves equal-scoring
+/// entries in that arbitrary relative order, and `truncate(k)` then
+/// keeps an arbitrary subset of any tie group straddling the cut. Two
+/// identical searches over one unchanged index could disagree. Same
+/// convention as `HypeHnswIndex::search_with_ef`.
 fn merge_dedupe_descending(
     main: Vec<(MemoryId, f32)>,
     pending: Vec<(MemoryId, f32)>,
@@ -682,7 +699,11 @@ fn merge_dedupe_descending(
         by_id.insert(id, score);
     }
     let mut merged: Vec<(MemoryId, f32)> = by_id.into_iter().collect();
-    merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    merged.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.raw().cmp(&b.0.raw()))
+    });
     merged.truncate(k);
     merged
 }
@@ -869,6 +890,64 @@ mod tests {
         // Sorted descending.
         for w in merged.windows(2) {
             assert!(w[0].1 >= w[1].1);
+        }
+    }
+
+    /// Equal scores must not leave the kept set or its order up to
+    /// `HashMap` iteration order. The dedupe round-trips through a
+    /// `HashMap`, so without an id tie-break the relative order of a
+    /// tie group is whatever `into_iter` yields, and `truncate(k)`
+    /// keeps an arbitrary subset of a tie group that straddles `k`.
+    /// Rust reseeds each `HashMap`'s hasher, so repeating the call in
+    /// one process is enough to expose it.
+    #[test]
+    fn merge_dedupe_ties_break_on_id_not_hash_order() {
+        // One tie group of six, all at the same score, cut at k = 3.
+        let main: Vec<(MemoryId, f32)> = (1..=3).map(|i| (mid(i), 0.75)).collect();
+        let pending: Vec<(MemoryId, f32)> = (4..=6).map(|i| (mid(i), 0.75)).collect();
+        let expected = merge_dedupe_descending(main.clone(), pending.clone(), 3);
+
+        // The total order is score descending, then id ascending.
+        assert_eq!(
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![mid(1), mid(2), mid(3)]
+        );
+
+        for i in 0..1000 {
+            let got = merge_dedupe_descending(main.clone(), pending.clone(), 3);
+            assert_eq!(got, expected, "merge order diverged on iteration {i}");
+        }
+    }
+
+    /// The same guarantee as seen by a caller: identical reads over an
+    /// unchanged index return the identical list, ties included. Covers
+    /// the whole `search` path (main HNSW + pending brute force + merge),
+    /// not just the merge helper.
+    #[test]
+    fn repeated_search_over_fixed_index_is_byte_identical() {
+        // Six memories on one vector, so every hit scores cosine 1.0 and
+        // the entire result is one tie group. Three live in main, three in
+        // pending, so the tie group straddles the merge as well as `k`.
+        let v = unit_at_angle(0.0);
+        let mut idx = HnswIndex::new(IndexParams::default_v1()).unwrap();
+        for i in 1..=3 {
+            idx.insert(mid(i), &v).unwrap();
+        }
+        let (reader, mut writer) = SharedHnsw::from_index(idx);
+        for i in 4..=6 {
+            writer.insert(mid(i), &v).unwrap();
+        }
+
+        let expected = reader.search_active(&v, 3, None);
+        assert_eq!(
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![mid(1), mid(2), mid(3)],
+            "a tie must resolve to the lowest ids, ascending"
+        );
+
+        for i in 0..1000 {
+            let got = reader.search_active(&v, 3, None);
+            assert_eq!(got, expected, "search diverged on iteration {i}");
         }
     }
 

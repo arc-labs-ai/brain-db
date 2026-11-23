@@ -9,8 +9,8 @@
 //!
 //! A plaintext key goes **in** exactly once, on [`LlmCredentialPutRequest`].
 //! Nothing that comes back out can reconstruct it: a read answers with the
-//! provider, the model and a display fingerprint, because once sealed the key
-//! is only ever opened to sign an outbound provider call.
+//! dialect, endpoint, label, model and a display fingerprint, because once
+//! sealed the key is only ever opened to sign an outbound provider call.
 //!
 //! # Where a credential lands
 //!
@@ -30,8 +30,12 @@ use crate::ops::memory::ActAs;
 /// tell which key is installed and too little to narrow a search for the rest.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialView {
-    /// `"openai"` or `"anthropic"`.
+    /// The wire dialect: `"openai"` or `"anthropic"`.
+    pub kind: String,
+    /// The tenant's own label for this credential, shown back to them.
     pub provider: String,
+    /// The endpoint requests are sent to.
+    pub base_url: String,
     /// The model extraction and HyPE run on, so the work is always billed to
     /// something this key can pay for.
     pub model: String,
@@ -55,8 +59,18 @@ pub struct LlmCredentialView {
 /// retained.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialPutRequest {
-    /// `"openai"` or `"anthropic"`.
+    /// The wire dialect this endpoint speaks: `"openai"` or `"anthropic"`.
+    /// It decides how the request is framed and how the key is presented,
+    /// and nothing else.
+    pub kind: String,
+    /// The tenant's own label for this credential, free text, shown back to
+    /// them.
     pub provider: String,
+    /// Everything a request path is appended to, e.g.
+    /// `https://acme-eu.openai.azure.example/openai/v1`. Required: this
+    /// build has no default host, so a tenant names their own endpoint —
+    /// their Azure deployment, a VPC proxy, or a public endpoint.
+    pub base_url: String,
     /// Model this key should serve (e.g. `gpt-4.1-mini`, `claude-haiku-4-5`).
     pub model: String,
     /// The provider key. Sealed on arrival and never returned.
@@ -77,7 +91,9 @@ pub struct LlmCredentialPutRequest {
 impl std::fmt::Debug for LlmCredentialPutRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmCredentialPutRequest")
+            .field("kind", &self.kind)
             .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &"[redacted]")
             .finish_non_exhaustive()
@@ -86,7 +102,12 @@ impl std::fmt::Debug for LlmCredentialPutRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialPutResponse {
+    /// The wire dialect used by the credential.
+    pub kind: String,
+    /// The tenant's own label for this credential.
     pub provider: String,
+    /// The endpoint requests are sent to.
+    pub base_url: String,
     pub model: String,
     pub fingerprint: String,
     pub created_at_unix_nanos: u64,

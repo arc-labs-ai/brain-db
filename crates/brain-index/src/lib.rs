@@ -20,7 +20,6 @@
 )]
 #![forbid(unsafe_code)]
 
-pub mod arena_reader;
 pub mod entity_hnsw;
 pub mod graph_retriever;
 pub mod hnsw;
@@ -28,7 +27,6 @@ pub mod hype_hnsw;
 pub mod idmap;
 pub mod params;
 pub mod persistence;
-pub mod pq;
 pub mod rebuild;
 pub mod semantic_retriever;
 pub mod shared;
@@ -37,8 +35,6 @@ pub mod statement_hnsw;
 pub mod statement_question_hnsw;
 pub mod tantivy_shard;
 pub mod tombstones;
-
-pub use arena_reader::{null_arena_reader, ArenaReader, NullArenaReader};
 
 pub use entity_hnsw::{
     EntityHnswError, EntityHnswIndex, EntityHnswParams, EntityVectorIndex,
@@ -57,18 +53,14 @@ pub use hype_hnsw::{
 };
 pub use idmap::{IdMap, IdMapError};
 pub use params::{IndexParams, IndexParamsError, MAX_LAYER, VECTOR_DIM};
-pub use pq::{
-    bootstrap_codebook, Codebook, CodebookError, EncodeError, KmeansError, Lut, PqDist, PqParams,
-    PqParamsError, SdcTable, BOOTSTRAP_M, PQ_BITS_V1, PQ_CENTROIDS_PER_SUBSPACE,
-};
 pub use rebuild::RebuildReport;
 pub use semantic_retriever::{
-    project_memory_hits, project_statement_hits,
+    ensure_embedder_match, project_memory_hits, project_statement_hits,
     validate_filters_for_scope as validate_semantic_filters, SemanticError, SemanticFilters,
     SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
     SemanticScope, DEFAULT_EF_SEARCH as SEMANTIC_DEFAULT_EF_SEARCH,
     DEFAULT_TIMEOUT_MS as SEMANTIC_DEFAULT_TIMEOUT_MS, DEFAULT_TOP_K as SEMANTIC_DEFAULT_TOP_K,
-    EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX, VECTOR_DIM as SEMANTIC_VECTOR_DIM,
+    EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };
 pub use shared::{FlushReport, PendingEntry, SharedHnsw, Writer};
 pub use space_vector_source::SpaceVectorSource;
@@ -77,7 +69,8 @@ pub use statement_hnsw::{
     StatementHnswParams,
 };
 pub use tantivy_shard::{
-    build_analyzer, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
+    active_lexical_language, build_analyzer, expanded_memory_body, is_unsegmented_script,
+    lexical_terms, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
     BrainTokenizer, IndexHandle, IndexStatus, LexicalError, LexicalFilters, LexicalQuery,
     LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
     RebuildReason as TantivyRebuildReason, TantivyLexicalRetriever, TantivyShard,

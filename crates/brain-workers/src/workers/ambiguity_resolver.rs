@@ -38,7 +38,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, EntityTypeId, MergeId};
-use brain_embed::Dispatcher;
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor};
 use brain_metadata::entity::review::{
@@ -128,22 +127,19 @@ pub struct AmbiguityResolverWorker {
     knobs: AmbiguityResolverConfig,
     metadata: Arc<MetadataDb>,
     entity_hnsw: Arc<RwLock<EntityHnswIndex>>,
-    embedder: Arc<dyn Dispatcher>,
     metrics: Option<Arc<AmbiguityResolverMetrics>>,
 }
 
 impl AmbiguityResolverWorker {
     /// Build a worker with default knobs and the default sweep cadence.
-    /// The metadata + HNSW + embedder handles are the same per-shard
-    /// ones threaded through the extractor and statement-embed workers.
+    /// The metadata + HNSW handles are the same per-shard ones threaded
+    /// through the extractor and statement-embed workers; the embedder a
+    /// recheck runs on is resolved per entity from the owning namespace's
+    /// registered credential.
     /// Override the cadence with [`Self::with_interval_secs`], which the
     /// shard wires from `[workers.ambiguity_resolver] interval_secs`.
     #[must_use]
-    pub fn new(
-        metadata: Arc<MetadataDb>,
-        entity_hnsw: Arc<RwLock<EntityHnswIndex>>,
-        embedder: Arc<dyn Dispatcher>,
-    ) -> Self {
+    pub fn new(metadata: Arc<MetadataDb>, entity_hnsw: Arc<RwLock<EntityHnswIndex>>) -> Self {
         let mut config = WorkerConfig::defaults_for(WorkerKind::AmbiguityResolver);
         config.interval = Duration::from_secs(DEFAULT_INTERVAL_SECS);
         Self {
@@ -151,7 +147,6 @@ impl AmbiguityResolverWorker {
             knobs: AmbiguityResolverConfig::default(),
             metadata,
             entity_hnsw,
-            embedder,
             metrics: None,
         }
     }
@@ -256,7 +251,7 @@ impl AmbiguityResolverWorker {
             // the candidate.
             let source = EntityId::from(proposal.source_entity);
             let candidate = EntityId::from(proposal.candidate_entity);
-            let new_score = match self.recheck_score(source, candidate).await {
+            let new_score = match self.recheck_score(ctx, source, candidate).await {
                 Ok(s) => s,
                 Err(reason) => {
                     if let Some(m) = &self.metrics {
@@ -337,9 +332,16 @@ impl AmbiguityResolverWorker {
     /// candidate is no longer in the HNSW (it was tombstoned / merged
     /// away after the proposal was filed); `Err(reason)` for transient
     /// embedder / HNSW failures.
-    async fn recheck_score(&self, source: EntityId, candidate: EntityId) -> Result<f32, String> {
-        // Load the source's canonical name to embed.
-        let source_name = {
+    async fn recheck_score(
+        &self,
+        ctx: &WorkerContext,
+        source: EntityId,
+        candidate: EntityId,
+    ) -> Result<f32, String> {
+        // Load the source's canonical name to embed, and the scope that owns
+        // it: a recheck is billed to the namespace whose entity it re-embeds,
+        // never to whichever tenant's proposal the sweep reached first.
+        let (source_name, source_namespace, source_space) = {
             let db = self.metadata.as_ref();
             let rtxn = db.read_txn().map_err(|e| format!("read_txn: {e}"))?;
             let t = rtxn
@@ -349,12 +351,24 @@ impl AmbiguityResolverWorker {
                 .get(&source.to_bytes())
                 .map_err(|e| format!("get source: {e}"))?
                 .map(|g| g.value());
-            match row {
-                Some(r) => r.canonical_name,
-                None => return Err("source entity missing".into()),
-            }
+            let Some(r) = row else {
+                return Err("source entity missing".into());
+            };
+            let namespace = brain_metadata::namespace::namespace_name(
+                &rtxn,
+                brain_core::NamespaceId::from(r.namespace_id),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| brain_extractors::SYSTEM_NAMESPACE.to_string());
+            (r.canonical_name, namespace, r.space_id_bytes)
         };
-        let vector = brain_ops::embedding::embed_off_reactor(&self.embedder, &source_name)
+        let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            &ctx.ops,
+            &source_namespace,
+            source_space,
+        );
+        let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &source_name)
             .await
             .map_err(|e| format!("embedder failed: {e}"))?;
         let hits = {
@@ -523,7 +537,7 @@ mod tests {
 
     use super::*;
     use brain_core::{Entity, EntityType};
-    use brain_embed::EmbedError;
+    use brain_embed::Dispatcher;
     use brain_embed::VECTOR_DIM;
     use brain_index::entity_hnsw::EntityHnswParams;
     use brain_index::{IndexParams, SharedHnsw};
@@ -586,28 +600,39 @@ mod tests {
     }
 
     impl Dispatcher for ScriptedEmbedder {
-        fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-                return Ok(v);
-            }
-            let h = blake3::hash(text.as_bytes());
-            let axis = (u32::from_le_bytes([
-                h.as_bytes()[0],
-                h.as_bytes()[1],
-                h.as_bytes()[2],
-                h.as_bytes()[3],
-            ]) as usize
-                % (VECTOR_DIM - 32))
-                + 32;
-            let mut v = [0.0_f32; VECTOR_DIM];
-            v[axis] = 1.0;
-            Ok(v)
+        fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                    return Ok(v);
+                }
+                let h = blake3::hash(text.as_bytes());
+                let axis = (u32::from_le_bytes([
+                    h.as_bytes()[0],
+                    h.as_bytes()[1],
+                    h.as_bytes()[2],
+                    h.as_bytes()[3],
+                ]) as usize
+                    % (VECTOR_DIM - 32))
+                    + 32;
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[axis] = 1.0;
+                Ok(v)
+            })
         }
 
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            texts.iter().map(|t| self.embed(t)).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(texts.len());
+                for t in texts {
+                    out.push(self.embed(t).await?);
+                }
+                Ok(out)
+            })
         }
 
+        fn query_prefix(&self) -> &str {
+            ""
+        }
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
         }
@@ -763,12 +788,8 @@ mod tests {
             // close_v ⋅ acme_v = 0.98 ≥ 0.95.
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(
-                fx.metadata.clone(),
-                fx.hnsw.clone(),
-                fx.embedder.clone() as Arc<dyn Dispatcher>,
-            )
-            .with_metrics(metrics.clone());
+            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+                .with_metrics(metrics.clone());
 
             let processed = worker.tick(&fx.worker_ctx).await.unwrap();
             assert_eq!(processed, 1, "exactly one proposal processed");
@@ -822,12 +843,8 @@ mod tests {
             fx.embedder.set("Bitcoin", orthogonal);
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(
-                fx.metadata.clone(),
-                fx.hnsw.clone(),
-                fx.embedder.clone() as Arc<dyn Dispatcher>,
-            )
-            .with_metrics(metrics.clone());
+            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+                .with_metrics(metrics.clone());
 
             worker.tick(&fx.worker_ctx).await.unwrap();
             let rtxn = fx.metadata.as_ref().read_txn().unwrap();
@@ -847,26 +864,37 @@ mod tests {
             }
 
             impl Dispatcher for SlowDispatcher {
-                fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                    self.started
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    self.finished
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok({
-                        let mut v = [0.0; VECTOR_DIM];
-                        v[0] = 1.0;
-                        v
+                fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                    Box::pin(async move {
+                        self.started
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        self.finished
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok({
+                            let mut v = [0.0; VECTOR_DIM];
+                            v[0] = 1.0;
+                            v
+                        })
                     })
                 }
 
-                fn embed_batch(
-                    &self,
-                    texts: &[&str],
-                ) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                    texts.iter().map(|text| self.embed(text)).collect()
+                fn embed_batch<'a>(
+                    &'a self,
+                    texts: &'a [&'a str],
+                ) -> brain_embed::EmbedBatchFuture<'a> {
+                    Box::pin(async move {
+                        let mut out = Vec::with_capacity(texts.len());
+                        for t in texts {
+                            out.push(self.embed(t).await?);
+                        }
+                        Ok(out)
+                    })
                 }
 
+                fn query_prefix(&self) -> &str {
+                    ""
+                }
                 fn fingerprint(&self) -> [u8; 16] {
                     [0xAE; 16]
                 }
@@ -891,12 +919,11 @@ mod tests {
                 started: started.clone(),
                 finished: finished.clone(),
             });
-            let worker = AmbiguityResolverWorker::new(
-                fx.metadata.clone(),
-                fx.hnsw.clone(),
-                embedder.clone(),
-            );
-            let recheck = worker.recheck_score(source, candidate);
+            // The recheck resolves its embedder from the operation context, so
+            // the slow pass has to be the one that context carries.
+            let ctx = build_worker_ctx(fx.metadata.clone(), embedder);
+            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+            let recheck = worker.recheck_score(&ctx, source, candidate);
             let probe = async {
                 while !started.load(std::sync::atomic::Ordering::SeqCst) {
                     glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
@@ -907,6 +934,197 @@ mod tests {
             assert!(score.is_ok());
             assert!(progressed);
         });
+    }
+
+    /// Counts the embeds it served, so a test can tell which key paid.
+    struct CountingEmbedder {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Dispatcher for CountingEmbedder {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut v = [0.0; VECTOR_DIM];
+                v[0] = 1.0;
+                Ok(v)
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(texts.len());
+                for t in texts {
+                    out.push(self.embed(t).await?);
+                }
+                Ok(out)
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xB1; 16]
+        }
+    }
+
+    /// Serves one tagged embedder to exactly one namespace, and records every
+    /// scope it was asked about.
+    struct TenantEmbedderDouble {
+        serves: String,
+        embedder: Arc<dyn Dispatcher>,
+        asked: StdMutex<Vec<(String, [u8; 16])>>,
+    }
+
+    impl std::fmt::Debug for TenantEmbedderDouble {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TenantEmbedderDouble")
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl brain_ops::embed_credential::TenantEmbedderResolver for TenantEmbedderDouble {
+        fn embedder_for(&self, namespace: &str, space: [u8; 16]) -> Option<Arc<dyn Dispatcher>> {
+            self.asked
+                .lock()
+                .expect("asked log")
+                .push((namespace.to_string(), space));
+            (namespace == self.serves).then(|| self.embedder.clone())
+        }
+    }
+
+    /// A worker context whose operator embedder is `operator` and whose
+    /// tenant resolver serves only `serves`.
+    fn ctx_with_tenant_embedder(
+        metadata: Arc<MetadataDb>,
+        operator: Arc<dyn Dispatcher>,
+        resolver: Arc<TenantEmbedderDouble>,
+    ) -> WorkerContext {
+        let base = build_worker_ctx(metadata, operator);
+        let ops = Arc::new(
+            (*base.ops)
+                .clone()
+                .with_tenant_embedder_resolver(Some(resolver)),
+        );
+        WorkerContext {
+            ops,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn a_recheck_embeds_on_the_credential_the_entitys_namespace_registered() {
+        let (tenant, operator, asked) = glommio_run(|| async {
+            let fx = fixture();
+            let source = seed_entity(
+                &fx.metadata,
+                &fx.hnsw,
+                "Source",
+                shared_axis(0, 1, 1.0, 0.0),
+            );
+            let candidate = seed_entity(
+                &fx.metadata,
+                &fx.hnsw,
+                "Candidate",
+                shared_axis(0, 1, 1.0, 0.0),
+            );
+            let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let resolver = Arc::new(TenantEmbedderDouble {
+                serves: brain_extractors::SYSTEM_NAMESPACE.to_string(),
+                embedder: Arc::new(CountingEmbedder {
+                    calls: tenant_calls.clone(),
+                }),
+                asked: StdMutex::new(Vec::new()),
+            });
+            let ctx = ctx_with_tenant_embedder(
+                fx.metadata.clone(),
+                Arc::new(CountingEmbedder {
+                    calls: operator_calls.clone(),
+                }),
+                resolver.clone(),
+            );
+            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+
+            worker
+                .recheck_score(&ctx, source, candidate)
+                .await
+                .expect("recheck must run");
+
+            let asked = resolver.asked.lock().expect("asked log").clone();
+            (
+                tenant_calls.load(std::sync::atomic::Ordering::SeqCst),
+                operator_calls.load(std::sync::atomic::Ordering::SeqCst),
+                asked,
+            )
+        });
+
+        assert_eq!(tenant, 1, "the recheck must embed on the tenant's own key");
+        assert_eq!(
+            operator, 0,
+            "the operator must not pay for a tenant that brought a key"
+        );
+        assert_eq!(
+            asked.as_slice(),
+            &[(
+                brain_extractors::SYSTEM_NAMESPACE.to_string(),
+                __ts().space_id_bytes
+            )],
+            "the scope asked about must be the one on the entity's own row"
+        );
+    }
+
+    #[test]
+    fn a_recheck_for_a_namespace_with_no_credential_embeds_on_the_operators_key() {
+        let (tenant, operator) = glommio_run(|| async {
+            let fx = fixture();
+            let source = seed_entity(
+                &fx.metadata,
+                &fx.hnsw,
+                "Source",
+                shared_axis(0, 1, 1.0, 0.0),
+            );
+            let candidate = seed_entity(
+                &fx.metadata,
+                &fx.hnsw,
+                "Candidate",
+                shared_axis(0, 1, 1.0, 0.0),
+            );
+            let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let resolver = Arc::new(TenantEmbedderDouble {
+                serves: "globex".to_string(),
+                embedder: Arc::new(CountingEmbedder {
+                    calls: tenant_calls.clone(),
+                }),
+                asked: StdMutex::new(Vec::new()),
+            });
+            let ctx = ctx_with_tenant_embedder(
+                fx.metadata.clone(),
+                Arc::new(CountingEmbedder {
+                    calls: operator_calls.clone(),
+                }),
+                resolver,
+            );
+            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+
+            worker
+                .recheck_score(&ctx, source, candidate)
+                .await
+                .expect("a namespace with no credential must still get its recheck");
+
+            (
+                tenant_calls.load(std::sync::atomic::Ordering::SeqCst),
+                operator_calls.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+
+        assert_eq!(
+            operator, 1,
+            "derivation for a credential-free namespace embeds on the operator's key"
+        );
+        assert_eq!(tenant, 0);
     }
 
     #[test]
@@ -930,12 +1148,8 @@ mod tests {
             real_now_unix_nanos().saturating_sub(31 * 24 * 60 * 60 * 1_000_000_000);
         let pid = enqueue(&fx.metadata, holdings, acme, 0.75, thirty_one_days_ago);
         let metrics = Arc::new(AmbiguityResolverMetrics::new());
-        let worker = AmbiguityResolverWorker::new(
-            fx.metadata.clone(),
-            fx.hnsw.clone(),
-            fx.embedder.clone() as Arc<dyn Dispatcher>,
-        )
-        .with_metrics(metrics.clone());
+        let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
 
         futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         let rtxn = fx.metadata.as_ref().read_txn().unwrap();
@@ -948,11 +1162,7 @@ mod tests {
     #[test]
     fn empty_queue_is_a_no_op() {
         let fx = fixture();
-        let worker = AmbiguityResolverWorker::new(
-            fx.metadata.clone(),
-            fx.hnsw.clone(),
-            fx.embedder.clone() as Arc<dyn Dispatcher>,
-        );
+        let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
         let processed = futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 0);
     }

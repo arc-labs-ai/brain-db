@@ -44,9 +44,11 @@ pub struct ExtractorContext {
     /// `top_m` (10 by default) so the prompt budget can't grow
     /// unbounded.
     pub neighbors: Vec<NeighborMemory>,
-    /// Optional rolling summary of recent activity in the same
-    /// context. `None` when no summarizer is wired (v1 default);
-    /// `Some(s)` when a future summarizer worker provides one.
+    /// Optional rolling summary of recent activity in the same context.
+    /// The ENCODE-path context fetch
+    /// (`brain_ops::apply::encode_helpers::fetch_extractor_context`) always
+    /// leaves this `None`, so in production the LLM prompt never carries a
+    /// summary section.
     pub summary: Option<String>,
 }
 
@@ -90,9 +92,9 @@ pub struct NeighborMemory {
 /// natively for HTTP calls.
 pub type ExtractionFuture<'a> = Pin<Box<dyn Future<Output = ExtractionResult> + Send + 'a>>;
 
-/// Object-safe extractor interface. Pattern / classifier / LLM
-/// impls live in `pattern.rs`, `classifier.rs`, and `llm.rs`.
-/// The registry stores `Arc<dyn Extractor>`.
+/// Object-safe extractor interface. The pattern, classifier and LLM
+/// impls live in the [`crate::pattern`], [`crate::classifier`] and
+/// [`crate::llm`] modules. The registry stores `Arc<dyn Extractor>`.
 ///
 /// `run` returns a boxed future to let LLM extractors call out
 /// to HTTP providers without blocking the executor thread. Sync

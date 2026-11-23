@@ -1,9 +1,9 @@
 //! Per-worker metrics.
 //!
-//! v1 publishes through atomics; the tracing/OpenTelemetry plumbing
-//! reads them out. MetricsSnapshot getters return a plain `MetricsSnapshot`
-//! struct so callers (tests, admin handlers) don't have to chase
-//! atomics by hand.
+//! Counters are published through atomics and read out by the
+//! tracing/OpenTelemetry plumbing. [`WorkerMetrics::snapshot`] returns a
+//! plain [`MetricsSnapshot`] so callers — tests, admin handlers — do not
+//! have to chase atomics by hand.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

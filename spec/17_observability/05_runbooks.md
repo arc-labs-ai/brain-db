@@ -2,6 +2,16 @@
 
 Step-by-step procedures for common operational situations.
 
+> **Two things to know before following any of these.** Brain has **no CLI**:
+> the only command-line flags are `--config <PATH>`, `--version` / `-V` and
+> `--help` / `-h`, and any other argument is a hard error
+> (`crates/brain-server/src/lib.rs:1048-1077`). And **every admin parameter is
+> a query parameter**, not a JSON body — a body sent to one of those routes is
+> read and discarded, and `?shard=` defaults to shard 0.
+>
+> Latency figures in these runbooks are **targets**. No percentile has been
+> measured on Brain.
+
 ---
 
 ## RB-1: Brain doesn't start
@@ -18,28 +28,54 @@ Process exits at startup. Logs show errors.
 
 ### Steps
 
-1. Check logs:
+1. Check logs. **Brain writes no log files** — it logs to stdout, so read them
+   where the supervisor put them:
    ```bash
-   tail -100 /var/log/brain/brain.log
+   journalctl -u brain --no-pager -n 200       # systemd
+   docker logs --tail 200 <container>          # container runtime
    ```
 
-2. If "config error":
-   - Validate the config file before launch: `brain-server --check-config /etc/brain/config.toml`
-   - Fix syntax / missing required fields.
+2. If "config error": the message names the offending key or parse failure.
+   **There is no `--check-config` flag** — an unrecognised argument is itself a
+   startup failure. Validate by parsing the TOML and then by starting the
+   server, which loads config before touching the data directory:
+   ```bash
+   python3 -c 'import tomllib,sys; tomllib.load(open(sys.argv[1],"rb"))' /etc/brain/config.toml
+   brain-server --config /etc/brain/config.toml      # fails fast on a bad key
+   ```
+   Every config struct is `#[serde(deny_unknown_fields)]`, so a misspelled or
+   invented key is a parse error rather than an ignored line — including
+   whole invented sections such as `[replication]`.
 
 3. If "address already in use":
    - Find conflicting process: `lsof -i :9090`
    - Kill or reconfigure port.
 
-4. If "data directory missing":
-   - Verify `data_dir` in config exists and is writable.
-   - For a fresh deployment, point `data_dir` at an empty writable directory and start; Brain initializes the per-shard files on first boot.
+4. If the startup error names `storage.shard_count`:
+   the data directory was created with a different count and `layout.json` says
+   so. Set `storage.shard_count` to the **recorded** value the error quotes, or
+   point at an empty directory. Do not rename shard directories into agreement
+   — the directory name is the routing position.
 
-5. If "file corruption" or "WAL gap":
+5. If "data directory missing":
+   - Verify `data_dir` in config exists and is writable.
+   - For a fresh deployment, point `data_dir` at an empty writable directory
+     and start; Brain initializes `layout.json` and the per-shard files on
+     first boot.
+
+6. If "file corruption" or "WAL gap":
    - **Stop**. Don't bring up; risk data loss.
-   - Once the admin listener is up, restore from snapshot:
-     `curl -s -X POST http://127.0.0.1:9092/v1/snapshots/<last-known-good>/restore -d '{"confirm":true}'`
-   - Investigate cause.
+   - **The restore route is not reachable here.** The admin listener binds
+     *after* every shard has spawned and recovered, so a process that will not
+     start never serves `/v1/*`. And restore requires the target shard to be
+     offline anyway — it answers `409 Conflict` against a live one.
+   - Restore is therefore an **offline, filesystem** operation on a stopped
+     server: place the bundle's `arena.bin`, `metadata.redb` and `wal/` into
+     `<data_dir>/<shard_id>/`, confirming the bundle manifest's `shard_uuid`
+     matches that directory's `shard.uuid`, then start the server and let
+     normal recovery replay the bundled WAL. Snapshots are listed and taken
+     over HTTP; this last step is not.
+   - Investigate the cause.
 
 ### Escalate if
 Issue not resolved by above steps. Capture full logs and pre/post state for engineering.
@@ -49,7 +85,10 @@ Issue not resolved by above steps. Capture full logs and pre/post state for engi
 ## RB-2: High latency on a shard
 
 ### Symptoms
-`BrainHighLatency` alert. p99 > 100 ms sustained.
+`BrainHighLatency` alert — p99 above the shipped **target** threshold of 50 ms,
+sustained for 10 minutes. The threshold is a design goal, not a level Brain has
+been measured at, so re-set it from this deployment's own baseline before
+treating a breach as a regression.
 
 ### Steps
 
@@ -76,9 +115,11 @@ Issue not resolved by above steps. Capture full logs and pre/post state for engi
    Above 0.30 the maintenance worker rebuilds on its own, so a ratio sitting
    above it means the worker is not running — check that before rebuilding by
    hand. Between 0.15 and 0.30 the worker logs and does nothing, and a manual
-   rebuild is the only remedy:
+   rebuild is the only remedy. **`shard` is a query parameter and the call is
+   synchronous**, so size the client timeout to the rebuild:
    ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
+   curl -s --max-time 900 -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
+   # → 201 {"entries":104233,"elapsed_ms":8411,"shard":3}
    ```
    `brain_hnsw_recall_estimate` is not emitted, and the internal value it would
    carry is hardcoded to `1.0`
@@ -92,8 +133,9 @@ Issue not resolved by above steps. Capture full logs and pre/post state for engi
    ```
    histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket{op="encode"}[5m])))
    ```
-   If embedding is the bottleneck, raise `[embedder] cache_size` and check
-   `[embedder] batch_size` / `batch_window_ms` against the write rate.
+   If embedding is the bottleneck, `[embedder] cache_size` is the only knob a
+   deployment has: the request-path batch window's width is compiled in, and
+   the intra-op width is derived from the core and shard counts at startup.
 
 5. Check for a hot agent. There is no metric path to this: `space_id` is never
    a metric label and neither is `shard` on the request family, so no PromQL
@@ -109,11 +151,18 @@ Issue not resolved by above steps. Capture full logs and pre/post state for engi
 
 6. If still unresolved: profile the shard thread from outside the process.
    `POST /v1/diagnostics/profile` answers `501` — the in-process Glommio
-   profiler is not built. Shard threads are named `brain-shard-<id>`, so:
+   profiler is not built. Shard threads are named `brain-shard-<id>`
+   (`crates/brain-server/src/shard/mod.rs:3164`), and `perf -t` takes a
+   **thread id**, not a pid, so resolve the tid first:
    ```bash
-   perf record -g -t "$(pgrep -f brain-server | head -1)" -- sleep 30
+   pid=$(pgrep -f brain-server | head -1)
+   tid=$(ps -L -o tid=,comm= -p "$pid" | awk '$2=="brain-shard-0"{print $1}')
+   perf record -g -t "$tid" -- sleep 30
    perf report --sort symbol
    ```
+   To profile the whole process instead, use `-p "$pid"`. Shard executors are
+   **not** CPU-pinned, so a hot core does not identify a hot shard — pick the
+   thread from the per-shard metrics, not from `top`.
 
 ### Escalate if
 Issue not resolved within 30 minutes. Capture profile, dashboards, recent changes.
@@ -161,8 +210,13 @@ Issue not resolved within 30 minutes. Capture profile, dashboards, recent change
 
 5. Mitigations:
    - **Short-term**: restart Brain. Memory drops; recovery from WAL.
-   - **Medium-term**: scale up RAM.
-   - **Long-term**: shard the data.
+   - **Medium-term**: scale up RAM, and raise `[embedder] cache_size` /
+     `[shard] arena_capacity_bytes` deliberately rather than letting them
+     default into the headroom you just bought.
+   - **Long-term**: a **new data directory at a higher `[storage] shard_count`,
+     plus a re-ingest**. The count is recorded in `layout.json` and cannot
+     change under an existing directory, and `POST /v1/shards` answers `501`,
+     so "shard the data" is not an in-place operation.
 
 6. If imminent OOM:
    - Engage backup capacity.
@@ -189,25 +243,50 @@ Memory growth is unexplained. Likely a Brain bug worth investigation.
    ```
    brain_wal_size_bytes
    ```
-   If large: WAL retention worker may be stuck. Force its cycle — this is how an operator deletes eligible WAL segments now rather than waiting for the scheduled cycle:
+   If large: the WAL retention worker may be stuck. Force its cycle — this is
+   how an operator deletes eligible WAL segments now rather than waiting for
+   the scheduled one. **The worker-control routes take no body and no shard
+   parameter**; each shard runs its own instance and the action applies to all
+   of them:
    ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/workers/wal_retention/run-now -d '{"shard":"<id>"}'
+   curl -s -X POST http://127.0.0.1:9092/v1/workers/wal_retention/run-now
+   # → {"worker":"wal_retention","action":"run-now","applied_shards":4,"errors":[]}
    ```
-   See [§17.04](04_admin_ops.md) for the generic `POST /v1/workers/<name>/run-now` control plane.
+   See [§17.04](04_admin_ops.md) for the generic
+   `POST /v1/workers/<name>/<action>` control plane.
 
-3. Check for large spaces:
-   ```bash
-   curl -s http://127.0.0.1:9092/v1/spaces | jq 'sort_by(-.memory_count)'
+3. Rank per-shard footprint. **`GET /v1/spaces` answers `501`** — it needs a
+   `space_id` secondary index that does not exist — so there is no per-space
+   listing to sort. Use the per-shard gauges and the filesystem:
+   ```promql
+   topk(3, brain_arena_used_bytes)
+   topk(3, brain_wal_size_bytes)
+   topk(3, brain_metadata_size_bytes)
    ```
+   For per-space attribution, read the request logs (every dispatched request's
+   span carries `brain.space_id`) or the audit trail.
 
 4. Mitigations:
-   - Free WAL: run the `wal-retention` worker (above) or the `wal` GC action.
-   - Free old slots: reclaim eligible slots now with `curl -s -X POST http://127.0.0.1:9092/v1/workers/slot_reclamation/run-now` — the generic worker run-now control plane; see [§17.04](04_admin_ops.md).
-   - Delete old snapshots: `curl -s http://127.0.0.1:9092/v1/snapshots`, then `curl -s -X DELETE http://127.0.0.1:9092/v1/snapshots/<name>` for unneeded ones.
+   - Free WAL: `POST /v1/workers/wal_retention/run-now`. There is no separate
+     "GC route" and no `wal` GC action — the run-now action on the owning
+     worker is the whole mechanism.
+   - Free retired slots: `POST /v1/workers/slot_reclamation/run-now`.
+   - Delete old snapshots: `curl -s http://127.0.0.1:9092/v1/snapshots` to
+     list, then `curl -s -X DELETE 'http://127.0.0.1:9092/v1/snapshots/<id>?shard=<N>'`
+     — a **numeric** id and an explicit shard, since omitting it deletes from
+     shard 0.
 
-5. If can't free enough:
+   **Reclamation cannot free space held by live memories.** There is no
+   eviction anywhere in the engine: nothing drops a memory under pressure, and
+   salience decay clamps at `SALIENCE_FLOOR = 0.05` and erases nothing. Space
+   comes back only from an explicit `forget` — tombstone, then slot retirement
+   after the grace window — and a retired slot id is not recycled.
+
+5. If you can't free enough:
    - Add more disk (LVM extend if possible).
-   - Migrate shards to other disks.
+   - **Not an option: moving a shard to another disk.** Every shard's directory
+     lives under the one `[storage] data_dir`, there is no per-shard path, and
+     the directory name is the routing position.
 
 ### Escalate if
 Mitigations insufficient.
@@ -217,7 +296,12 @@ Mitigations insufficient.
 ## RB-5: Worker stuck
 
 ### Symptoms
-`BrainWorkerStuck` alert. Worker hasn't run in 2 hours.
+`BrainWorkerStuck` alert — `sum(rate(brain_worker_cycles_total[15m])) == 0` for
+15 minutes, i.e. **no worker cycle completed anywhere**. The aggregate form is
+deliberate: a per-series staleness rule pages once per worker per shard the
+first time any infrequent worker's interval exceeds the window. For one worker
+on its own, the narrow form is
+`time() - brain_worker_last_run_unixtime{worker="<name>"} > <2 × its interval>`.
 
 ### Steps
 
@@ -226,25 +310,43 @@ Mitigations insufficient.
    curl -s 'http://127.0.0.1:9092/v1/workers?shard=<id>'
    ```
 
-2. Check worker logs:
-   ```
-   logs --filter "logger ~ 'brain.worker.<name>'" --since 4h
-   ```
-
-3. Look for errors in the worker's last cycle:
-   - Storage errors?
-   - Lock contention?
-
-4. Try restarting the worker:
+2. Check worker logs. There is **no `logs` command** and no dotted `logger`
+   field: the JSON log's `target` is the emitting Rust module path, and the
+   message is `fields.message`. Filter on that:
    ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/workers/<worker-name>/stop  -d '{"shard":"<id>"}'
-   curl -s -X POST http://127.0.0.1:9092/v1/workers/<worker-name>/start -d '{"shard":"<id>"}'
+   journalctl -u brain --since '4 hours ago' -o cat \
+     | jq -c 'select(.target | startswith("brain_workers")) | {t:.timestamp,l:.level,m:.fields.message}'
+   ```
+   To get more out of one worker, raise its level live — the one key
+   `POST /v1/config` accepts:
+   ```bash
+   curl -s -X POST 'http://127.0.0.1:9092/v1/config?key=monitoring.logging.level&value=info,brain_workers=debug'
    ```
 
-5. If worker still won't run: restart the shard:
+3. Look for errors in the worker's last cycle. Read `brain_worker_errors_total`
+   and `brain_worker_panics_total` beside `last_run`: the timestamp **advances
+   on a failed cycle too**, so a worker erroring every cycle still looks alive.
+   A stalled worker is the one whose timestamp stops moving.
+
+4. Try cycling the worker. **No body and no shard parameter** — the action
+   applies to every shard's instance:
    ```bash
-   # Coordinated restart
+   curl -s -X POST http://127.0.0.1:9092/v1/workers/<worker-name>/stop
+   curl -s -X POST http://127.0.0.1:9092/v1/workers/<worker-name>/start
+   curl -s -X POST http://127.0.0.1:9092/v1/workers/<worker-name>/run-now
    ```
+   `start` also kicks the wake channel, so the worker runs its next cycle
+   without waiting out the current sleep. An unregistered name is a `400`.
+
+   **Four workers cannot be stopped, started or run on demand**: `extractor`,
+   `forget_cascade`, `schema_migration` and `statement_embed` are the
+   write/read-coherence set and every action on them is a `403`
+   (`crates/brain-server/src/admin/handlers/worker/mod.rs:31-36`). If one of
+   those is the stalled worker, step 4 does not apply — go to step 5.
+
+5. If the worker still won't run, restart the process. A worker's cadence is
+   read once before its loop starts, so a cadence change needs a restart too;
+   there is no way to restart a single shard.
 
 ### Escalate if
 Restart doesn't help.
@@ -286,13 +388,18 @@ live signal.**
    until either the ratio crosses 0.30 or **an operator rebuilds it by hand**.
    That manual rebuild is step 2.
 
-2. Trigger rebuild:
+2. Trigger the rebuild. `shard` is a **query parameter**, and the call is
+   **synchronous** — it answers `201` with the result rather than a job handle:
    ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
+   curl -s --max-time 900 -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
+   # → 201 {"entries":104233,"elapsed_ms":8411,"shard":3}
    ```
+   It rebuilds from redb, not from the arena — the live write path never writes
+   the arena, so an arena-sourced rebuild would drop every same-run memory.
 
 3. Monitor progress. `brain_hnsw_rebuild_progress_pct` is deferred and not
-   emitted; watch the worker counters and the node count instead:
+   emitted, and the call itself does not stream; watch the counters from
+   another shell:
    ```
    brain_worker_cycles_total{shard="<id>",worker="hnsw_maintenance"}
    brain_hnsw_node_count{shard="<id>"}
@@ -335,12 +442,26 @@ runbook does not cover it.
    curl -s http://127.0.0.1:9092/v1/snapshots
    ```
 
-4. Restore:
-   ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/snapshots/<name>/restore -d '{"confirm":true}'
-   ```
+4. Restore. Which path depends on whether the server is up:
+   - **Server running, shard serving** — the route answers `409 Conflict`:
+     restore places files and lets recovery run, so it never swaps a bundle out
+     from under a live mmap. Stop the server first.
+   - **Server stopped** — the route is unreachable (the admin listener binds
+     only after every shard has recovered). Place the bundle's `arena.bin`,
+     `metadata.redb` and `wal/` into `<data_dir>/<shard_id>/` on the
+     filesystem, after confirming the manifest's `shard_uuid` matches that
+     directory's `shard.uuid`, then start the server.
 
-5. Bring up Brain.
+   The HTTP form, for the case where the shard is confirmed not serving while
+   the process is up, is a **numeric** snapshot id with an explicit shard:
+   ```bash
+   curl -s -X POST 'http://127.0.0.1:9092/v1/snapshots/7/restore?shard=3' \
+     -H 'content-type: application/json' -d '{"confirm":true}'
+   ```
+   A snapshot **name** is a `400`; there are no snapshot names. Omitting
+   `?shard=` restores shard 0.
+
+5. Bring up Brain. Recovery replays the bundled WAL to the snapshot LSN.
 
 6. Investigate the cause of corruption (after recovery):
    - Hardware issues (memory errors, disk problems)?
@@ -371,9 +492,10 @@ Requests timing out. Health endpoint slow or failing.
 3. Profile the shard thread. **`POST /v1/diagnostics/profile` answers `501`**
    (`crates/brain-server/src/admin/handlers/diagnostics/profile.rs`): there is
    no in-process profiler, so use the host's. Shard threads are named
-   `brain-shard-<id>` (`crates/brain-server/src/shard/mod.rs:3113`) and each is
-   pinned to one core when a cpu is assigned, so the thread and the hot core
-   are the same target:
+   `brain-shard-<id>` (`crates/brain-server/src/shard/mod.rs:3164`). They are
+   **not** pinned to a core — `Placement::Unbound`, and no config key asks for
+   a pinned shard (`:2948-2952`) — so a hot core does not identify a hot shard.
+   Pick the thread from the per-shard metrics and target it by tid:
    ```bash
    perf top -t "$(ps -L -o tid=,comm= -p "$(pgrep -f brain-server|head -1)" \
                   | awk '$2=="brain-shard-0"{print $1}')"
@@ -388,9 +510,10 @@ Requests timing out. Health endpoint slow or failing.
    dispatch permit bound the shard parks and back-pressures the connection
    layer, so saturation appears as latency rather than as refusals. Nothing on
    the request path raises `RateLimited`, and `OpError::QuotaExceeded` is
-   constructed only in a test (`crates/brain-ops/src/lib.rs:113`). The levers
-   are capacity — more cores and a higher `[storage] shard_count` — or a
-   limiter in front of the data plane.
+   constructed only in a test (`crates/brain-ops/src/lib.rs:114`). The levers
+   are capacity — more cores and a higher `[storage] shard_count`, which means
+   a **new data directory and a re-ingest**, since the count is fixed by
+   `layout.json` — or a limiter in front of the data plane.
 
 ### Escalate if
 Issue persists.
@@ -409,10 +532,18 @@ After a large delete operation, performance degrades.
    brain_hnsw_tombstone_ratio
    ```
 
-2. If > 30%: trigger rebuild (will take 10s of seconds for 1M memories):
+2. If > 30%: trigger the rebuild. Tens of seconds for 1M memories is an
+   **estimate**, not a measurement; the call is synchronous and reports its own
+   `elapsed_ms`, which is the figure to record:
    ```bash
-   curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
+   curl -s --max-time 900 -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
    ```
+
+   A mass FORGET does not free arena space on its own. Removal is
+   tombstone → slot retirement after the grace window, run by
+   `slot_reclamation`; force it with
+   `POST /v1/workers/slot_reclamation/run-now`. Retired slot ids are **not**
+   recycled.
 
 3. Monitor the rebuild:
    ```

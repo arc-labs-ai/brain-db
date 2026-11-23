@@ -17,8 +17,10 @@ use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_tombstone};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
+use brain_protocol::envelope::response::EncodeStageArtifact;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::Index;
@@ -188,6 +190,51 @@ fn rebuild_memory_text_round_trip() {
     assert_eq!(count_text_hits(&index, "text", "payments"), 1);
     assert_eq!(count_text_hits(&index, "text", "cello"), 1);
     assert_eq!(count_text_hits(&index, "text", "Aurora"), 1);
+}
+
+#[test]
+fn rebuild_memory_text_includes_persisted_hype_questions() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = fresh_metadata(dir.path());
+    let with_questions = put_memory(
+        &mut metadata,
+        3,
+        "ordinary memory prose",
+        MemoryKind::Semantic,
+    );
+    let _without_questions = put_memory(
+        &mut metadata,
+        4,
+        "distinctive original wording",
+        MemoryKind::Episodic,
+    );
+
+    let artifact = EncodeStageArtifact {
+        hype_questions: vec!["quasar-only-rebuild-term".into()],
+        ..EncodeStageArtifact::default()
+    };
+    let wtxn = metadata.write_txn().expect("wtxn");
+    wtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+        .expect("open artifacts")
+        .insert(
+            &with_questions.to_be_bytes(),
+            serde_json::to_string(&artifact)
+                .expect("serialize artifact")
+                .as_str(),
+        )
+        .expect("insert artifact");
+    wtxn.commit().expect("commit");
+
+    rebuild_memory_text(dir.path(), &metadata).expect("rebuild");
+    let index = Index::open_in_dir(dir.path().join("memory_text.tantivy")).expect("open index");
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+    assert_eq!(
+        count_text_hits(&index, "text", "quasar-only-rebuild-term"),
+        1
+    );
+    assert_eq!(count_text_hits(&index, "text", "distinctive"), 1);
 }
 
 // ---------------------------------------------------------------------------

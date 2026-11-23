@@ -12,9 +12,8 @@
 //!    transient fault clears) replays from the durable LSN and ends
 //!    in a consistent state.
 //!
-//! The contract is 's "expected vs unexpected" rule:
-//! an I/O error during recovery is *expected* — surfacing it cleanly
-//! is the substrate's job; the operator decides how to retry.
+//! An I/O error during recovery is an expected outcome: surfacing it
+//! cleanly is the substrate's job, and the operator decides how to retry.
 
 #![allow(clippy::cast_possible_truncation)]
 

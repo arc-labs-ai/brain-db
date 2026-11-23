@@ -30,10 +30,10 @@
 //! ## Re-spill behaviour
 //!
 //! [`pack_evidence_entries`] always allocates a fresh
-//! [`EvidenceOverflowId`] when it spills. Callers that want to extend
-//! an existing overflow (the future `STATEMENT_ADD_EVIDENCE` op) read
-//! the prior list with [`read_evidence_ids_w`], append, reclaim the old
-//! row with [`reclaim_evidence_overflow`], then call
+//! [`EvidenceOverflowId`] when it spills. A caller extending an
+//! existing overflow reads the prior list with
+//! [`read_evidence_ids_w`], appends, reclaims the old row with
+//! [`reclaim_evidence_overflow`], then calls
 //! [`pack_evidence_entries`] again with the merged list.
 
 use brain_core::{
@@ -131,9 +131,11 @@ pub fn read_evidence_ids(
     })
 }
 
-/// Write-txn-side variant of [`read_evidence_ids`]. Use this when the
-/// caller already holds a `WriteTransaction` (cascade, supersession);
-/// redb does not let one transaction nest inside another.
+/// Write-txn-side variant of [`read_evidence_ids`], for a caller that
+/// already holds a `WriteTransaction`; redb does not let one
+/// transaction nest inside another.
+///
+/// No production call site.
 pub fn read_evidence_ids_w(
     wtxn: &WriteTransaction,
     reference: &EvidenceRef,
@@ -175,6 +177,8 @@ fn read_evidence_ids_with(
 /// The inline path clones the inline buffer; the overflow path
 /// projects the four parallel vectors back into entries. Returns
 /// [`StatementOpError::DecodeFailed`] when an overflow ref dangles.
+///
+/// No production call site.
 pub fn read_evidence_entries_w(
     wtxn: &WriteTransaction,
     reference: &EvidenceRef,

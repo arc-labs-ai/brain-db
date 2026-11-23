@@ -1,9 +1,10 @@
 //! HTTP request router.
 //!
-//! Match-based dispatch with exact / prefix / fallback. Designed for
-//! Brain's ~15-route admin surface; if route count ever climbs past
-//! ~30 we revisit with a radix trie. Anything fancier (typed
-//! extractors, middleware layers) is over-tooled for the use case.
+//! Match-based dispatch with exact / prefix / fallback. Matching is a
+//! linear scan of the registered specs, so it suits a surface of tens
+//! of routes: `brain-server`'s admin surface registers 32 (three
+//! public probes plus 29 `/v1/*`). There are no typed extractors and
+//! no middleware layers.
 
 use std::future::Future;
 use std::pin::Pin;

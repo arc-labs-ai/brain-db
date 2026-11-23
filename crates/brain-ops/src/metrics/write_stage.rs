@@ -1,13 +1,13 @@
 //! Per-stage latency family for the synchronous write (ack) path.
 //!
-//! `submit(Write)` acks the client only after four distinct pieces of
-//! work have run in sequence: the WAL append, the redb commit, the
-//! HNSW insert, and the hand-off to the lexical indexer. A single
-//! end-to-end timer cannot say which of those owns a latency
-//! regression, so each one gets its own histogram and the four share
-//! one `stage` label — the same shape
+//! `submit(Write)` acks the client only after five distinct pieces of
+//! work have run in sequence: the WAL append, the phase apply into the
+//! open write transaction, the redb commit, the HNSW insert, and the
+//! hand-off to the lexical indexer. A single end-to-end timer cannot say
+//! which of those owns a latency regression, so each one gets its own
+//! histogram and they share one `stage` label — the same shape
 //! [`super::retriever::RetrieverKind`] uses for the read path, so a
-//! fifth stage is a label value rather than a fifth struct field.
+//! further stage is a label value rather than another struct field.
 //!
 //! The stages are observed only when they actually run. A write with
 //! no HNSW-bearing phase records nothing under `hnsw_insert`; a writer
@@ -30,15 +30,19 @@
 //!   pays for its own on NVMe. Bounds start at 0.05 ms to resolve the
 //!   folded case and run to 250 ms so a stalled device lands in a
 //!   bounded bucket instead of `+Inf`.
-//! - **`redb_commit`** — B-tree page writes plus redb's own durability
-//!   fsync, and it carries every phase's mutations. Same fsync floor
+//! - **`redb_apply`** — the B-tree page mutations of every phase plus
+//!   the idempotency stamp, all in memory with no fsync. Healthy is
+//!   tens of microseconds, so the bounds start finest of the five
+//!   (0.01 ms); they still reach 250 ms because apply scales with the
+//!   number of phases in a write while commit does not.
+//! - **`redb_commit`** — redb's own durability fsync. Same fsync floor
 //!   as the WAL but a fatter body, so the bounds start coarser
 //!   (0.1 ms) and reach further (500 ms) for a large multi-phase
 //!   transaction on a loaded disk.
 //! - **`hnsw_insert`** — pure in-memory graph work under the writer's
-//!   HNSW mutex, no IO. Healthy is 50–500 µs; the tail is lock
-//!   contention, not the insert. Finest bounds of the four (0.025 ms)
-//!   to resolve the common case, ceiling 100 ms.
+//!   HNSW mutex, no IO. Healthy is 50–500 µs; bounds start at 0.025 ms
+//!   to resolve the common case, ceiling 100 ms. The tail is lock
+//!   contention, not the insert.
 //! - **`tantivy_index`** — the ack path does NOT write tantivy; it
 //!   enqueues onto the lexical indexer's bounded queue, which the
 //!   indexer drains off the ack path. A send into a queue with room

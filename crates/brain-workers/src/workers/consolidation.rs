@@ -6,31 +6,38 @@
 //! the sources. Source rows get their `consolidated_at_unix_nanos`
 //! stamped so future cycles skip them.
 //!
+//! Consolidation is purely additive. A source is stamped and left in
+//! place: the worker never reads a source's salience, never tombstones
+//! or deletes one, and has no eviction, expiry or pruning threshold of
+//! any kind. Consolidating a cluster adds one memory and removes none.
+//!
+//! Without an LLM-backed [`Summarizer`] injected, every cycle is a
+//! no-op and no Consolidated memory is ever produced.
+//!
 //! ## Idempotency
 //!
-//! wants encode + edges + source-stamps in one transaction.
-//! v1 splits the source-stamp into a follow-up wtxn but achieves
-//! restart-safety via a **deterministic `RequestId`** derived from
-//! the sorted set of source ids. A partial-crash retry replays the
-//! same encode (writer's idempotency cache returns the same memory
-//! id) and re-stamps the sources (set-once + no-op if already set).
-//! No duplicate Consolidated memories.
+//! The encode, its edges and the source stamps are not one transaction:
+//! the stamp is a follow-up write txn. Restart-safety rests instead on a
+//! **deterministic `RequestId`** derived from the sorted set of source
+//! ids. A partial-crash retry replays the same encode — the writer's
+//! idempotency cache returns the same memory id — and re-stamps the
+//! sources, which is set-once and a no-op when already set. A cluster
+//! therefore never yields a duplicate Consolidated memory.
 //!
 //! ## Clustering
 //!
 //! Consolidation always clusters recent Episodic memories in the same
-//! context by vector cosine similarity (DBSCAN-style density clustering
-//! per the spec). Each candidate's write-time vector is resolved by id
-//! from the live redb artifact store via
+//! context by vector cosine similarity. Each candidate's write-time
+//! vector is resolved by id from the live redb artifact store via
 //! [`brain_ops::memory_artifact::get_artifact_vector`] — the
-//! authoritative in-run vector source, not the memory-mapped arena
-//! (which is populated only by WAL recovery and is empty for memories
-//! encoded in the current run). A candidate whose stored vector can't
-//! be read (stale, tombstoned, hard-forgotten, or never produced) is
-//! dropped fail-soft, never mis-clustered. The surviving
+//! authoritative in-run vector source, not the memory-mapped arena,
+//! which is populated only by WAL recovery and so holds nothing for a
+//! memory encoded in the current run. A candidate whose stored vector
+//! can't be read (stale, tombstoned, hard-forgotten, or never produced)
+//! is dropped fail-soft, never mis-clustered. The surviving
 //! `(memory_id, vector)` pairs are grouped by [`cluster_by_similarity`]
-//! (single-linkage over cosine, dropping groups below
-//! `min_cluster_size`), and each returned cluster is consolidated
+//! — single-linkage over cosine, by union-find, dropping groups below
+//! `min_cluster_size` — and each returned cluster is consolidated
 //! independently.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -69,7 +76,7 @@ pub const DEFAULT_MIN_CLUSTER_SIZE: usize = 5;
 /// candidates ("temporally close" — 24 h).
 pub const DEFAULT_RECENCY_WINDOW: Duration = Duration::from_secs(24 * 3600);
 
-/// — Consolidated memories start with 0.7 salience.
+/// The salience a Consolidated memory is encoded with.
 /// 90-day half-life gives them durable presence.
 pub const DEFAULT_INITIAL_SALIENCE: f32 = 0.7;
 
@@ -86,7 +93,8 @@ pub struct ClusterCandidate {
     pub created_at_unix_nanos: u64,
 }
 
-/// What the v1 worker actually scans (no vector lookup available).
+/// A row of the window scan: ids and creation times only. Vectors are
+/// resolved per candidate in a second pass, into [`ClusterCandidate`].
 #[derive(Clone, Debug)]
 struct WindowCandidate {
     memory_id: MemoryId,
@@ -397,11 +405,17 @@ async fn do_consolidation_cycle(
             if summary.is_empty() {
                 continue;
             }
-            // Embed.
-            let vector =
-                brain_ops::embedding::embed_off_reactor(&ctx.ops.executor.embedder, &summary)
-                    .await
-                    .map_err(|e| WorkerError::Ops(format!("embed: {e:?}")))?;
+            // Embed. The summary is billed to the same namespace that paid
+            // for the memories it consolidates; a namespace that registered
+            // no embedding credential embeds on the operator's key.
+            let embedder = brain_ops::handlers::embed_credential::embedder_for(
+                &ctx.ops,
+                &bucket_namespace,
+                bucket.space().into(),
+            );
+            let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &summary)
+                .await
+                .map_err(|e| WorkerError::Ops(format!("embed: {e:?}")))?;
             // Reserve a fresh MemoryId, then build a multi-phase Write
             // through the unified path. Deterministic request_id
             // → WriteId so a restart-retry hits the writer's
@@ -561,12 +575,14 @@ fn any_already_consolidated(
     Ok(false)
 }
 
-/// Read placeholder texts for the cluster's source memories. v1's
-/// MemoryMetadata stores only `text_size`, not the actual text — so
-/// we synthesize a stable string ("memory_<id>"). The text fed to
-/// the summarizer is therefore deterministic but synthetic. Real
-/// deployments inject a Summarizer that ignores the placeholder and
-/// fetches text from the arena.
+/// Read placeholder texts for the cluster's source memories.
+///
+/// `MemoryMetadata` carries only `text_size`, not the text, and this
+/// function does not read `TEXTS_TABLE` — where a memory's text
+/// actually lives. It synthesizes a stable `"memory_<id>"` string per
+/// source instead, so what the summarizer receives is deterministic but
+/// synthetic. A [`Summarizer`] implementation that wants the real text
+/// must fetch it itself, by memory id, from the metadata store.
 fn fetch_texts(
     ctx: &WorkerContext,
     cluster: &[MemoryId],

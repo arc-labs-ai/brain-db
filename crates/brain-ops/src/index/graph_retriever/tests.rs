@@ -2038,3 +2038,425 @@ fn namespace_wide_walk_emits_sibling_space_never_foreign_namespace() {
         "TENANT WALL: namespace-wide walk must NEVER emit a foreign-namespace node"
     );
 }
+// ---------------------------------------------------------------------------
+// Semantic-projection edges.
+// ---------------------------------------------------------------------------
+
+mod semantic_projection {
+    use super::*;
+
+    use brain_core::{EdgeKind, EntityId, MemoryId, MemoryKind, SessionId, SpaceId};
+    use brain_metadata::tables::edge::{
+        derived_by, link, origin, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    };
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_planner::retrieval::fusion::{fuse_rrf, DEFAULT_K};
+    use brain_planner::retrieval::router::{PerRetrieverWeights, Retriever};
+
+    fn mid(slot: u64) -> MemoryId {
+        MemoryId::pack(1, slot, 1)
+    }
+
+    fn put_memory(metadata: &Arc<MetadataDb>, id: MemoryId) {
+        let row = MemoryMetadata::new_active(
+            id,
+            brain_core::NamespaceId::SYSTEM,
+            SpaceId::from([0u8; 16]),
+            SessionId(0),
+            id.slot(),
+            id.version(),
+            MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            0,
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = metadata.write_txn().expect("wtxn");
+        {
+            let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+            t.insert(&id.to_be_bytes(), &row).expect("insert memory");
+        }
+        wtxn.commit().expect("commit");
+    }
+
+    /// Write one memory->memory edge with an explicit `derived_by` byte, so a
+    /// test can distinguish an HNSW-derived edge from the same kind written by
+    /// a client.
+    fn link_memories_by(
+        metadata: &Arc<MetadataDb>,
+        from: MemoryId,
+        kind: EdgeKind,
+        to: MemoryId,
+        weight: f32,
+        origin_byte: u8,
+        derived_by_byte: u8,
+    ) {
+        let data = EdgeData::new(
+            weight,
+            origin_byte,
+            derived_by_byte,
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = metadata.write_txn().expect("wtxn");
+        {
+            let mut out = wtxn.open_table(EDGES_TABLE).expect("out");
+            let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).expect("rev");
+            link(
+                &mut out,
+                &mut rev,
+                brain_core::NodeRef::Memory(from),
+                brain_core::EdgeKindRef::Builtin(kind),
+                brain_core::NodeRef::Memory(to),
+                zero_disambiguator(),
+                &data,
+            )
+            .expect("link");
+        }
+        wtxn.commit().expect("commit");
+    }
+
+    fn star(anchor: MemoryId, depth: u8) -> GraphQuery {
+        GraphQuery::Star {
+            anchor: GraphAnchor::Memory(anchor),
+            depth,
+            direction: Direction::Both,
+            relation_types: None,
+            include_statements: false,
+        }
+    }
+
+    fn memory_ids(items: &[brain_index::RankedItem]) -> Vec<MemoryId> {
+        items
+            .iter()
+            .filter_map(|i| match i.id {
+                RankedItemId::Memory(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The similarity worker derives `SimilarTo` from the vector index, so a
+    /// neighbour reached only over one carries no evidence the semantic
+    /// retriever does not already carry. The walk must not emit it.
+    #[test]
+    fn hnsw_derived_similar_to_neighbour_is_not_emitted() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(401);
+        let projected = mid(402);
+        for m in [a, projected] {
+            put_memory(&metadata, m);
+        }
+        link_memories_by(
+            &metadata,
+            a,
+            EdgeKind::SimilarTo,
+            projected,
+            0.95,
+            origin::AUTO_DERIVED,
+            derived_by::SIMILARITY_WORKER,
+        );
+
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever
+            .retrieve(&star(a, 1), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+        let ids = memory_ids(&hits);
+        assert!(
+            !ids.contains(&projected),
+            "HNSW-derived SimilarTo neighbour must not be a graph candidate, got {ids:?}"
+        );
+    }
+
+    /// A `SimilarTo` edge a client asserted is independent evidence, not a
+    /// restatement of the vector index, and stays traversable.
+    #[test]
+    fn client_supplied_similar_to_neighbour_is_still_emitted() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(411);
+        let asserted = mid(412);
+        for m in [a, asserted] {
+            put_memory(&metadata, m);
+        }
+        link_memories_by(
+            &metadata,
+            a,
+            EdgeKind::SimilarTo,
+            asserted,
+            0.95,
+            origin::EXPLICIT,
+            derived_by::CLIENT,
+        );
+
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever
+            .retrieve(&star(a, 1), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+        let ids = memory_ids(&hits);
+        assert!(
+            ids.contains(&asserted),
+            "client-asserted SimilarTo neighbour is independent evidence, got {ids:?}"
+        );
+    }
+
+    /// Causal edges come from extracted causal statements, not from the vector
+    /// index, so they remain independent corroboration.
+    #[test]
+    fn extraction_derived_causal_neighbour_is_still_emitted() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(421);
+        let caused = mid(422);
+        for m in [a, caused] {
+            put_memory(&metadata, m);
+        }
+        link_memories_by(
+            &metadata,
+            a,
+            EdgeKind::Caused,
+            caused,
+            0.9,
+            origin::AUTO_DERIVED,
+            derived_by::CAUSAL_WORKER,
+        );
+
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever
+            .retrieve(&star(a, 1), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+        let ids = memory_ids(&hits);
+        assert!(
+            ids.contains(&caused),
+            "extraction-derived Caused neighbour is independent evidence, got {ids:?}"
+        );
+    }
+
+    /// A `Mentions` edge reaches extraction evidence and must survive whatever
+    /// `derived_by` byte it carries.
+    #[test]
+    fn extractor_mentions_edge_is_still_emitted() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(431);
+        put_memory(&metadata, a);
+        let type_id = current_person_type(&metadata);
+        let entity = put_entity(&metadata, "Mentioned", type_id);
+
+        let data = EdgeData::new(
+            1.0,
+            origin::AUTO_DERIVED,
+            derived_by::SIMILARITY_WORKER,
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = metadata.write_txn().expect("wtxn");
+        {
+            let mut out = wtxn.open_table(EDGES_TABLE).expect("out");
+            let mut rev = wtxn.open_table(EDGES_REVERSE_TABLE).expect("rev");
+            link(
+                &mut out,
+                &mut rev,
+                brain_core::NodeRef::Memory(a),
+                brain_core::EdgeKindRef::Mentions,
+                brain_core::NodeRef::Entity(entity),
+                zero_disambiguator(),
+                &data,
+            )
+            .expect("link");
+        }
+        wtxn.commit().expect("commit");
+
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever
+            .retrieve(&star(a, 1), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+        let entities: Vec<EntityId> = hits
+            .iter()
+            .filter_map(|i| match i.id {
+                RankedItemId::Entity(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            entities.contains(&entity),
+            "Mentions edge is extraction evidence despite its derived_by byte, got {entities:?}"
+        );
+    }
+
+    /// A memory reachable only through an HNSW-derived hop is unreachable in
+    /// the graph lane, and so is anything behind it: the first link of the
+    /// chain is the vector index restating itself.
+    #[test]
+    fn nothing_behind_an_hnsw_derived_hop_is_reachable() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(441);
+        let projected = mid(442);
+        let behind = mid(443);
+        for m in [a, projected, behind] {
+            put_memory(&metadata, m);
+        }
+        link_memories_by(
+            &metadata,
+            a,
+            EdgeKind::SimilarTo,
+            projected,
+            0.95,
+            origin::AUTO_DERIVED,
+            derived_by::SIMILARITY_WORKER,
+        );
+        link_memories_by(
+            &metadata,
+            projected,
+            EdgeKind::Caused,
+            behind,
+            0.9,
+            origin::AUTO_DERIVED,
+            derived_by::CAUSAL_WORKER,
+        );
+
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever
+            .retrieve(&star(a, 2), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+        let ids = memory_ids(&hits);
+        assert!(
+            !ids.contains(&projected),
+            "projected neighbour must not be emitted, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&behind),
+            "the walk must not traverse the projected edge to reach {behind:?}, got {ids:?}"
+        );
+    }
+
+    /// `SimilarTo` sorts before `References` in the edge table, so without the
+    /// skip a near-duplicate hub spends the whole per-hop branching budget on
+    /// projections and sheds the memory's genuine edges.
+    #[test]
+    fn projection_edges_do_not_spend_the_branching_budget() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let a = mid(451);
+        let p1 = mid(452);
+        let p2 = mid(453);
+        let p3 = mid(454);
+        let asserted = mid(455);
+        for m in [a, p1, p2, p3, asserted] {
+            put_memory(&metadata, m);
+        }
+        for p in [p1, p2, p3] {
+            link_memories_by(
+                &metadata,
+                a,
+                EdgeKind::SimilarTo,
+                p,
+                0.95,
+                origin::AUTO_DERIVED,
+                derived_by::SIMILARITY_WORKER,
+            );
+        }
+        link_memories_by(
+            &metadata,
+            a,
+            EdgeKind::References,
+            asserted,
+            0.4,
+            origin::EXPLICIT,
+            derived_by::CLIENT,
+        );
+
+        let config = GraphRetrieverConfig {
+            max_branching: 1,
+            ..GraphRetrieverConfig::default()
+        };
+        let retriever = make_retriever_with_db(metadata);
+        let hits = retriever.retrieve(&star(a, 1), &config).expect("retrieve");
+        let ids = memory_ids(&hits);
+        assert!(
+            ids.contains(&asserted),
+            "the one branching slot belongs to the client edge, got {ids:?}"
+        );
+    }
+
+    /// Fusion ranking: the semantic lane already returned the near-duplicate,
+    /// so once the graph lane stops voting for it a genuine graph-only hit
+    /// outranks it.
+    #[test]
+    fn fused_order_prefers_independent_evidence_over_a_projection() {
+        let (_dir, metadata) = fresh_with_metadata();
+        let anchor = mid(461);
+        let near_duplicate = mid(462);
+        let graph_only = mid(463);
+        for m in [anchor, near_duplicate, graph_only] {
+            put_memory(&metadata, m);
+        }
+        link_memories_by(
+            &metadata,
+            anchor,
+            EdgeKind::SimilarTo,
+            near_duplicate,
+            0.98,
+            origin::AUTO_DERIVED,
+            derived_by::SIMILARITY_WORKER,
+        );
+        link_memories_by(
+            &metadata,
+            anchor,
+            EdgeKind::References,
+            graph_only,
+            0.4,
+            origin::EXPLICIT,
+            derived_by::CLIENT,
+        );
+
+        let retriever = make_retriever_with_db(metadata);
+        let graph_lane = retriever
+            .retrieve(&star(anchor, 1), &GraphRetrieverConfig::default())
+            .expect("retrieve");
+
+        // The semantic lane the graph walk was anchored on: it already found
+        // the near-duplicate on its own, and never saw the graph-only hit.
+        let semantic_lane = vec![
+            brain_index::RankedItem {
+                id: RankedItemId::Memory(anchor),
+                rank: 1,
+                score: 0.9,
+                snippet: None,
+            },
+            brain_index::RankedItem {
+                id: RankedItemId::Memory(near_duplicate),
+                rank: 2,
+                score: 0.88,
+                snippet: None,
+            },
+        ];
+
+        let fused = fuse_rrf(
+            &[
+                (Retriever::Semantic, semantic_lane),
+                (Retriever::Graph, graph_lane),
+            ],
+            DEFAULT_K,
+            &PerRetrieverWeights::default(),
+        );
+
+        let position = |needle: MemoryId| {
+            fused
+                .iter()
+                .position(|f| f.id == RankedItemId::Memory(needle))
+        };
+        let dup_pos = position(near_duplicate).expect("near-duplicate fused");
+        let graph_pos = position(graph_only).expect("graph-only hit fused");
+        assert!(
+            graph_pos < dup_pos,
+            "independent graph hit must outrank the projection-only near-duplicate, \
+             graph at {graph_pos}, duplicate at {dup_pos}"
+        );
+
+        let dup_lanes: Vec<Retriever> = fused[dup_pos]
+            .contributing
+            .iter()
+            .map(|c| c.retriever)
+            .collect();
+        assert_eq!(
+            dup_lanes,
+            vec![Retriever::Semantic],
+            "the near-duplicate must carry exactly one lane: the semantic signal itself"
+        );
+    }
+}

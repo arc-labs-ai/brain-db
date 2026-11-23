@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::EntityId;
 use brain_core::{Entity, EntityType, MergeId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
@@ -50,28 +50,39 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 32))
-            + 32;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 32))
+                + 32;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCC; 16]
     }
@@ -183,12 +194,8 @@ fn end_to_end_promote_path() {
     let pid = enqueue(&fx, holdings, acme, 0.75, real_now());
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(
-        fx.metadata.clone(),
-        fx.hnsw.clone(),
-        fx.embedder.clone() as Arc<dyn Dispatcher>,
-    )
-    .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+        .with_metrics(metrics.clone());
 
     let processed = glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
@@ -224,11 +231,7 @@ fn end_to_end_reject_path() {
     fx.embedder.set("Bitcoin", unit_vec(80, 81, 1.0, 0.0));
     let pid = enqueue(&fx, bitcoin, acme, 0.75, real_now());
 
-    let worker = AmbiguityResolverWorker::new(
-        fx.metadata.clone(),
-        fx.hnsw.clone(),
-        fx.embedder.clone() as Arc<dyn Dispatcher>,
-    );
+    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
     glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .unwrap();
@@ -250,13 +253,9 @@ fn end_to_end_expire_path() {
     let pid = enqueue(&fx, stale, acme, 0.75, thirty_one_days_ago);
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(
-        fx.metadata.clone(),
-        fx.hnsw.clone(),
-        fx.embedder.clone() as Arc<dyn Dispatcher>,
-    )
-    .with_knobs(AmbiguityResolverConfig::default())
-    .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+        .with_knobs(AmbiguityResolverConfig::default())
+        .with_metrics(metrics.clone());
 
     glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))

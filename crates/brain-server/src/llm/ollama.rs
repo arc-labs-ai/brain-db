@@ -96,12 +96,15 @@ pub(crate) struct OllamaOptions {
     pub temperature: f32,
 }
 
+/// Abandons the whole round trip past `timeout`; the client bounds only how
+/// long a connection may take to establish.
 pub(crate) async fn execute(
     client: &reqwest::Client,
     req: OllamaRequest,
+    timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
     let OllamaRequest { url, body } = req;
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match client.post(&url).timeout(timeout).json(&body).send().await {
         Ok(r) => r,
         Err(e) => {
             return Err(SummarizerError::Failed(format!("ollama POST {url}: {e}")));

@@ -1,32 +1,37 @@
 //! `Phase → WalPayload` mapping for the unified write path.
 //!
-//! WAL framing for submit(Write).
-//! Single-phase writes whose phase maps to an existing typed
-//! [`WalPayload`] variant get WAL durability automatically.
+//! WAL framing for submit(Write). A phase that maps to a
+//! [`WalPayload`] gets WAL durability automatically.
 //!
 //! ## Scope
 //!
-//! Covered (substrate phases with direct typed-payload counterparts):
+//! Substrate phases with direct typed-payload counterparts:
 //! - UpsertMemory → WalPayload::Encode
 //! - Tombstone(Memory) → WalPayload::Forget
+//! - RestoreMemory → WalPayload::RestoreMemory
 //! - Link / Unlink → WalPayload::Link / Unlink
-//! - UpdateSalience / UpdateKind / UpdateSession → matching payloads
+//! - UpdateKind / UpdateSession → matching payloads
+//! - UpsertRelation / Supersede(Relation) / Tombstone(Relation) → the
+//!   first-class relation payloads
 //!
 //! Multi-phase wrapping in TxnBegin/TxnCommit is handled by the
 //! caller (`submit::wal_append_for_write`) — this module just maps
 //! each phase to its payload.
 //!
-//! Typed-graph + schema phases (UpsertEntity / UpsertStatement /
-//! UpsertRelation / Supersede / UpsertSchema /
-//! MergeEntities) are WAL-durable via `WalPayload::PhaseBody`, which
-//! carries the rkyv-encoded phase body; recovery decodes and re-applies
-//! it. (See the `PhaseBody` arms below.)
+//! The entity, statement, schema and registry phases (UpsertEntity /
+//! UpdateEntity / RenameEntity / MergeEntities / UnmergeEntities /
+//! Tombstone(Entity) / UpsertStatement / Supersede(Statement) /
+//! Tombstone(Statement) / UpsertSchema / SpaceCreate / SpaceDelete /
+//! SessionCreate / SessionDelete) are WAL-durable via
+//! `WalPayload::PhaseBody`, which carries the rkyv-encoded phase body;
+//! recovery decodes and re-applies it.
 //!
-//! Phases without a wire-side WAL event (UpdateEmbedding before
-//! arena-write wiring, ReclaimSlots, UpdateEntity, RenameEntity,
-//! UnmergeEntities): return `None`. The caller (submit()) skips WAL
-//! append for them — these phases mirror the pre-migration handler
-//! behavior of not WAL-logging.
+//! Four phases map to no payload, and the caller (submit()) skips the
+//! WAL append for them — their durability rides the redb commit's
+//! fsync: `UpdateEmbedding` (the HNSW absorbed the vector pre-commit),
+//! `ReclaimSlots` (derivable from `MEMORIES_TABLE` on recovery), and
+//! `ApproveMerge` / `RejectMerge` (they resolve a merge proposal at
+//! apply time and would need a handler-side pre-resolution first).
 
 use brain_core::{EdgeOrigin, NodeRef};
 use brain_metadata::recovery::phase_bodies::{
@@ -43,8 +48,8 @@ use brain_metadata::tables::statement::metadata_from_statement;
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetPayload, ForgetReason, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
-    RelationSupersedePayload, RelationTombstonePayload, SalienceReason, SalienceUpdate,
-    UnlinkPayload, UpdateKindPayload, UpdateSaliencePayload, UpdateSessionPayload, WalPayload,
+    RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, UpdateKindPayload,
+    UpdateSessionPayload, WalPayload,
 };
 
 use crate::apply::entity::entity_from_upsert_phase;
@@ -214,19 +219,6 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
                 space_id: write.space_id,
             },
         )),
-
-        Phase::UpdateSalience { id, new_salience } => {
-            Some(WalPayload::UpdateSalience(UpdateSaliencePayload {
-                updates: vec![SalienceUpdate {
-                    memory_id: *id,
-                    new_salience: new_salience.raw(),
-                    // The wire path differentiates Access / Decay / Explicit;
-                    // Phase::UpdateSalience predates that classification —
-                    // treat the phase form as Explicit (the catch-all).
-                    reason: SalienceReason::Explicit,
-                }],
-            }))
-        }
 
         Phase::UpdateKind { id, new_kind } => Some(WalPayload::UpdateKind(UpdateKindPayload {
             memory_id: *id,
@@ -990,21 +982,6 @@ mod tests {
         assert_eq!(rp.memory_id, id);
         // The WAL's request_id field carries the WriteId for idempotency.
         assert_eq!(rp.request_id.0, write_id.as_uuid());
-    }
-
-    #[test]
-    fn update_salience_maps_to_one_entry() {
-        let phase = Phase::UpdateSalience {
-            id: MemoryId::pack(0, 1, 0),
-            new_salience: Salience::new(0.75),
-        };
-        let w = write_for(phase.clone());
-        let WalPayload::UpdateSalience(p) = phase_to_wal_payload(&phase, &w).unwrap() else {
-            panic!()
-        };
-        assert_eq!(p.updates.len(), 1);
-        assert_eq!(p.updates[0].memory_id, MemoryId::pack(0, 1, 0));
-        assert!((p.updates[0].new_salience - 0.75).abs() < 1e-6);
     }
 
     #[test]

@@ -12,8 +12,9 @@
 //!   `budget=1 s`, …).
 //! - [`ShardStats`] — per-shard state the cost model consults.
 //! - [`PlannerContext`] = (config, stats).
-//! - [`PlanError`] — `QueryTooExpensive` + `InvalidParameters` +
-//!   `Unsupported` (catch-all for not-yet-supported shapes).
+//! - [`PlanError`] — exactly three failures: `QueryTooExpensive`,
+//!   `InvalidParameters`, and `Unsupported` for a request shape the
+//!   planner has no variant for.
 
 #![allow(
     clippy::module_name_repetitions,

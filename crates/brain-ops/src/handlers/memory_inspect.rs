@@ -7,10 +7,8 @@
 //!
 //! An id that does not exist — or belongs to another `(namespace, space)`,
 //! which is deliberately indistinguishable to this caller — is
-//! `MemoryNotFound`. It used to be a success carrying `found: false`, the only
-//! such flag in the protocol; every sibling read already answered with the
-//! `NotFound` category, and a client should not need a second mechanism for
-//! one verb.
+//! `MemoryNotFound`, the same `NotFound` category every sibling read
+//! answers with.
 //!
 //! The bundle is populated incrementally by the write path + async workers; a
 //! memory whose bundle has not been written yet is still a success, with an

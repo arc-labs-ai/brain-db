@@ -4,11 +4,14 @@
 //!
 //! Two indexers per shard (memory + statement), both:
 //!
-//! - Run on the near-foreground priority lane.
+//! - Run as detached `glommio::spawn_local` tasks in the shard
+//!   executor's default task queue — the same lane the request path
+//!   uses.
 //! - Use a bounded `flume` channel; on overflow the foreground
 //!   awaits the send (backpressure).
 //! - Drain via an async loop that owns the per-scope `IndexWriter`.
-//! - Group-commit on N=256 writes OR T=1 s, env-overridable.
+//! - Group-commit on N=256 writes OR T=1 s, both overridable through
+//!   the `[index]` config keys `tantivy_commit_n` / `tantivy_commit_ms`.
 //! - Stamp the brain schema-version payload on
 //!   every commit so subsequent opens see a current
 //!   version.
@@ -18,8 +21,11 @@
 pub mod memory;
 pub mod rebuild;
 pub mod statement;
+pub mod writer_heap;
 
-pub use memory::{MemoryTextDispatcher, MemoryTextOp};
+pub use memory::{
+    reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
+};
 pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
 
@@ -60,14 +66,15 @@ pub enum IndexerControl {
     },
 }
 
-/// Build the group-commit `IndexWriter` shared by both indexers: 50 MB
-/// heap, one writer thread. Tantivy enforces a ~15 MB minimum; 50 MB is
-/// comfortable for the 256-doc batch shape.
+/// Build the group-commit `IndexWriter` shared by both indexers: one writer
+/// thread, on the heap [`writer_heap::bytes`] holds for this process.
 #[cfg(target_os = "linux")]
 pub(crate) fn build_indexer_writer(
     handle: &brain_index::IndexHandle,
 ) -> Result<tantivy::IndexWriter, tantivy::TantivyError> {
-    handle.index.writer_with_num_threads(1, 50_000_000)
+    handle
+        .index
+        .writer_with_num_threads(1, writer_heap::bytes())
 }
 
 /// Park a drain loop after a `Quiesce`: the writer is already dropped, so

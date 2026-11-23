@@ -9,7 +9,8 @@ A **stream** is a sequence of frames sharing a common `stream_id`, all part of t
 Examples:
 
 - An `ENCODE` stream: client sends one `ENCODE_REQ` frame with EOS, server sends one `ENCODE_RESP` frame with EOS. Two frames total.
-- A `RECALL` stream: client sends one `RECALL_REQ`, server sends N `RECALL_RESP` frames over time, with the last carrying EOS.
+- A `RECALL` stream: client sends one `RECALL_REQ`, server sends one `RECALL_RESP` carrying the whole answer set with EOS. Two frames total. `RECALL` does not stream.
+- A `PLAN` or `REASON` stream: client sends one request, server sends N response frames over time, only the last carrying EOS. These are the only two multi-frame response ops.
 - A `SUBSCRIBE` stream: client sends one `SUBSCRIBE_REQ`, server sends `SUBSCRIBE_EVENT` frames as events occur, until unsubscribe.
 
 Streams are independent of each other. Multiple streams may be active concurrently on a connection.
@@ -21,8 +22,8 @@ The `stream_id` is a 32-bit unsigned integer in the frame header.
 ### 2.1 Allocation
 
 - **Client-initiated streams** use **odd** stream IDs: 1, 3, 5, ...
-- **Server-initiated streams** are reserved for **even** IDs: 2, 4, 6, ... — not currently used.
-- **Stream ID 0** is reserved for connection-level frames (HELLO, WELCOME, AUTH, AUTH_OK, PING, PONG, BYE, errors not associated with a stream).
+- **Server-initiated streams** are reserved for **even** IDs: 2, 4, 6, ... There are none, and the server **rejects** an op frame carrying an even or zero `stream_id` with `BadFrame` rather than tolerating it.
+- **Stream ID 0** is reserved for connection-level frames (HELLO, WELCOME, AUTH, AUTH_OK, PING, PONG, SERVER_PING, CLIENT_PONG, BYE, errors not associated with a stream). A connection-level opcode on a non-zero `stream_id` is also `BadFrame`. The `ERROR` opcode is exempt from both rules: the server may emit it on stream 0 or on the offending op's stream.
 
 The client manages its own pool of stream IDs. Recommended approach: allocate sequentially, starting at 1, incrementing by 2 per stream. Wrap-around is acceptable but rare.
 
@@ -34,9 +35,9 @@ For high-throughput clients, recycling stream IDs is necessary; otherwise the 32
 
 ### 2.3 Limits
 
-The server limits concurrent active streams per connection. Default: 1024. Configurable via `WELCOME.server_features.max_concurrent_streams`.
+The server limits concurrent active streams per connection to 1024. The number is fixed in the build, not operator-tunable; `WELCOME.server_features.max_concurrent_streams` **advertises** it so a client's budget matches what the server enforces.
 
-A client attempting a 1025th concurrent stream gets `ERROR(StreamLimitExceeded)`.
+The cap is enforced as two independent budgets, each capped at that same number: in-flight op dispatches and active subscriptions. Over either budget the server answers `StreamLimitExceeded`.
 
 ## 3. End-of-stream (EOS)
 
@@ -54,10 +55,12 @@ For request/response operations like `ENCODE` and `FORGET`:
 
 ### 3.2 Streaming responses
 
-For `RECALL`, `PLAN`, `REASON`:
+For `PLAN` and `REASON` — the only two ops with multi-frame responses:
 
 - The request frame has EOS (single request frame).
 - The server may send multiple response frames; only the last one has EOS.
+
+`RECALL` belongs with the single-frame ops above: its membership band has to see the whole filtered candidate pool before it can report `answer_kind`, so there is no partial answer to emit early. The list ops (`MEMORY_LIST`, `ENTITY_LIST`, `STATEMENT_LIST`, `RELATION_LIST_*`, `GRAPH_FETCH`, `EXTRACTOR_LIST`) are also single-frame: they answer one page plus a keyset cursor, and the next page is a fresh request on a fresh stream.
 
 ### 3.3 Subscriptions
 
@@ -77,9 +80,9 @@ EOS commits the sender to "no more frames on this stream". A stream may stay ope
 
 Frames within a stream are ordered: the receiver observes them in the order the sender sent them. TCP guarantees this within a connection.
 
-For `RECALL`, this means results stream in priority order — the server emits highest-confidence results first when possible.
+`RECALL` answers in one frame, so ordering within it is a property of the body rather than of the stream: `memories` is similarity-ordered, or rerank-ordered when the rerank stage actually scored the hits.
 
-For `PLAN`, this means plan steps stream in plan order — first step, second step, etc. (Where partial plans are emitted, this is the order they were discovered, not necessarily the order they'd be executed.)
+For `PLAN`, frame order is plan order — first step, second step, etc. (Where partial plans are emitted, this is the order they were discovered, not necessarily the order they'd be executed.)
 
 ### 4.2 Across streams
 
@@ -118,7 +121,7 @@ The cancellation may not be instant; in-flight frames already in the network may
 
 For an `ENCODE` stream, cancelling after the WAL fsync but before the response is meaningless — the operation has committed. Cancellation in this state is acknowledged but doesn't undo the encode.
 
-For a `RECALL` mid-execution, cancellation aborts the search; the client gets the results emitted so far plus the final EOS.
+For a `RECALL` mid-execution, cancellation aborts the search. Because `RECALL` emits nothing until it has an answer, the client gets no results — only the terminal frame.
 
 For long-running operations (`PLAN`, `REASON`), cancellation is the recommended way to stop them early. The long-running *admin* operation is backfill, which is not a wire op at all: it is cancelled with `DELETE /v1/backfill/{id}`.
 
@@ -160,20 +163,20 @@ For `SUBSCRIBE`, additional rate control exists via `max_inflight`:
    ├──► [client sends EOS frame] → server ack with EOS → stream closed
    ├──► [server emits EOS frame] → stream closed
    ├──► [client cancels via CANCEL_STREAM] → server EOS → stream closed
-   ├──► [client closes connection] → all streams implicitly cancelled
-   └──► [stream timeout (configured)] → server emits EOS with timeout error → stream closed
+   └──► [client closes connection] → all streams implicitly cancelled
 ```
 
 A stream is closed when EOS has been observed. After closure, the stream_id may be reused.
 
 ## 8. Stream timeouts
 
-The server may impose timeouts on streams:
+**There is no per-stream timeout.** Three bounds exist and none of them is one:
 
-- **Per-operation timeout** — for operations with built-in budgets (`PLAN`, `REASON`), the budget governs.
-- **Idle timeout** — for streaming operations that don't progress (server can't make progress, or client isn't reading), an idle timeout (default: 5 min) closes the stream.
+- **Per-operation budget** — for operations that carry one (`PLAN`, `REASON`, the query-introspection ops), the request's own budget governs, and exhausting it is an answer rather than a timeout on the stream.
+- **Mid-frame read timeout (30 s)** — once the first byte of a frame has arrived, the rest of that frame must follow within 30 s or the whole **connection** closes. It bounds a stalled sender, not a slow operation.
+- **Connection idle timeout (300 s)** — with no frames in either direction, the server sends `SERVER_PING` and closes the **connection** if no `CLIENT_PONG` arrives within 30 s.
 
-Stream timeouts are server-side; the client can independently impose its own client-side timeout (cancelling the stream when expired).
+A stream that makes no progress is therefore held open until its operation finishes, the client cancels it, or the connection closes. A client that wants a deadline imposes its own and cancels the stream when it expires.
 
 ## 9. Stream observability
 
@@ -251,11 +254,11 @@ The server responds with `CANCEL_STREAM_ACK` indicating the stream wasn't active
 
 ### 12.2 EOS on a stream the server didn't initiate
 
-If the client sends EOS on a stream that's solely server-initiated, the server treats it as a `CANCEL_STREAM` for that stream.
+There are no server-initiated streams, so this case cannot arise. A client frame on an even `stream_id` is rejected as `BadFrame` (§2.1) whatever its flags, so EOS on one is never interpreted as a cancel.
 
 ### 12.3 Reusing a stream_id while still active
 
-If the client sends a new stream-opening frame with the same `stream_id` as an active stream, the server returns `ERROR(StreamIdInUse)` and ignores the new frame.
+`StreamIdInUse` is raised by `SUBSCRIBE`, the one op that keeps a named stream open across many frames: a `SUBSCRIBE_REQ` on a `stream_id` that already carries a live subscription is refused with that code and the new frame is ignored. A request/response op holds no stream between frames, so a repeated `stream_id` there is simply the next operation.
 
 ### 12.4 Server emits a frame on stream_id 0 with non-connection opcode
 

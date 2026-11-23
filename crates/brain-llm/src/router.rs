@@ -78,11 +78,11 @@ impl Provider {
 
 /// Routes a `model` field to one of the configured clients.
 ///
-/// Built at shard startup from the single resolved credential
-/// (a test double's single client); the provider is derived
-/// from the model id, so exactly one client slot is populated and a
-/// missing key produces all-`None` slots. The extractor materializer
-/// asks the router for a client at `materialize_llm_extractor` time.
+/// No production call site: production resolves a client per namespace
+/// through [`crate::LlmCredentialResolver`], and the only thing that
+/// builds a router is [`crate::RouterResolver`] in tests and in an
+/// embedder's hand-built wiring. One slot per provider, derived from the
+/// model id, so an unconfigured provider resolves to `None`.
 #[derive(Default)]
 pub struct ModelRouter {
     anthropic: Option<Arc<dyn LlmClient>>,

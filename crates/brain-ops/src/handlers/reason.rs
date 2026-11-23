@@ -199,6 +199,8 @@ fn build_reason_trace(
     let texts = fetch_trace_texts(&ids, ctx)?;
     let text_of = |id: MemoryId| texts.get(&id).cloned().unwrap_or_default();
 
+    // The stance populations are reported as bare ids: each one is also a
+    // `candidates` entry, which carries its text and score.
     let base_wire = ReasonTraceBase {
         candidates: base
             .candidates
@@ -209,6 +211,8 @@ fn build_reason_trace(
                 score: c.score,
             })
             .collect(),
+        undetermined: base.undetermined.iter().map(|id| id.raw()).collect(),
+        unrelated: base.unrelated.iter().map(|id| id.raw()).collect(),
     };
 
     let mut considered =

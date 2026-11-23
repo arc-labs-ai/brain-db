@@ -46,7 +46,7 @@ use brain_extractors::{
     ExtractedItem, ExtractionContext, ExtractionStatus, Extractor, ExtractorRegistry, LlmExtractor,
 };
 use brain_llm::client::{model_id_hash, LlmClient};
-use brain_llm::AnthropicClient;
+use brain_llm::Provider;
 use brain_llm::{CredentialScope, FixedResolver};
 use brain_metadata::llm_cache::LLM_RESPONSES_TABLE;
 use brain_metadata::LlmCacheDb;
@@ -177,8 +177,14 @@ async fn live_anthropic_extracts_entities_and_relation() {
     let Some(key) = api_key_or_skip("entities_and_relation") else {
         return;
     };
-    let client: Arc<dyn LlmClient> =
-        Arc::new(AnthropicClient::with_key(MODEL, key).expect("non-empty key"));
+    let client = brain_llm::providers::pool::client_for(
+        Provider::Anthropic,
+        "https://api.anthropic.com",
+        MODEL,
+        &key,
+        CredentialScope::from_identifier("live-llm"),
+    )
+    .expect("non-empty key");
     let ext = build_extractor(client, None);
     let reg = ExtractorRegistry::new();
     let mem = memory(INPUT_TEXT);
@@ -245,8 +251,14 @@ async fn live_anthropic_cache_short_circuits_second_call() {
         LlmCacheDb::open(tmp.path().join("llm_cache.redb")).expect("open llm cache"),
     ));
 
-    let client: Arc<dyn LlmClient> =
-        Arc::new(AnthropicClient::with_key(MODEL, key).expect("non-empty key"));
+    let client = brain_llm::providers::pool::client_for(
+        Provider::Anthropic,
+        "https://api.anthropic.com",
+        MODEL,
+        &key,
+        CredentialScope::from_identifier("live-llm"),
+    )
+    .expect("non-empty key");
     let ext = build_extractor(client, Some(cache.clone()));
     let reg = ExtractorRegistry::new();
     let mem = memory(INPUT_TEXT);

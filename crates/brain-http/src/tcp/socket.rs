@@ -1,11 +1,11 @@
 //! Listener bind + per-stream socket-option helpers.
 //!
-//! requires `SO_REUSEADDR` (graceful restart),
-//! `TCP_NODELAY` (low per-request latency), and `SO_KEEPALIVE` on
-//! both the listener and each accepted stream. The existing
-//! `brain-server::network::connection` applies these via
-//! [`tokio::net::TcpSocket`] for the listener and [`socket2::SockRef`]
-//! for the per-stream keepalive knobs. We do the same here.
+//! The listener carries `SO_REUSEADDR` (graceful restart); each
+//! accepted stream carries `TCP_NODELAY` (low per-request latency)
+//! and `SO_KEEPALIVE`. `SO_REUSEADDR` and the backlog are set through
+//! [`tokio::net::TcpSocket`]; the per-stream keepalive knobs go
+//! through [`socket2::SockRef`], matching
+//! `brain-server::network::connection`.
 
 use std::io;
 use std::net::SocketAddr;

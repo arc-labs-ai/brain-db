@@ -8,7 +8,8 @@
 //!   without restarting the shard. `start` resumes a paused worker
 //!   (and kicks the wake channel so the next cycle runs without
 //!   waiting out the current sleep). `run-now` triggers a single
-//!   immediate cycle.
+//!   immediate cycle. All three refuse the four [`C0_WORKERS`] with
+//!   `403`, and an unregistered name with `400`.
 
 mod control;
 mod list;
@@ -62,7 +63,7 @@ pub(super) fn classify_control(name: &str, registered: &[&str]) -> ControlDecisi
     }
 }
 
-/// Control actions accepted on the deferred `POST /v1/workers/{name}/{action}`.
+/// Control actions accepted on `POST /v1/workers/{name}/{action}`.
 pub(super) const KNOWN_ACTIONS: &[&str] = &["stop", "start", "run-now"];
 
 #[cfg(test)]

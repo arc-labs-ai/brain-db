@@ -5,16 +5,13 @@
 //! of the `brain-metadata` → `brain-storage` → `glommio` Linux-only
 //! transitive dep.
 //!
-//! ## One walk to rule them all
+//! ## One walk for every anchor
 //!
-//! Before Wave 3a the retriever had two BFS modes: a memory-anchored
-//! walk over the substrate edge tables and an entity-anchored walk
-//! over the typed-relation tables. With the unified edge table
-//! (`EDGES_TABLE` / `EDGES_REVERSE_TABLE` keyed by
-//! `(NodeRef, EdgeKindRef, NodeRef, disambiguator)`), every edge —
-//! substrate `Builtin`, future `Mentions`, and typed `Typed(rel_id)`
-//! — lives in the same physical pair. The retriever no longer
-//! dispatches on anchor kind: it BFS's over `NodeRef` and emits
+//! Every edge — substrate `Builtin`, `Mentions`, and typed
+//! `Typed(rel_id)` — lives in the same physical pair of tables
+//! (`EDGES_TABLE` / `EDGES_REVERSE_TABLE`, keyed by
+//! `(NodeRef, EdgeKindRef, NodeRef, disambiguator)`). The retriever
+//! does not dispatch on anchor kind: it BFSes over `NodeRef` and emits
 //! whatever neighbours and relations the edges produce.
 //!
 //! ## Per-edge emission
@@ -22,13 +19,19 @@
 //! - `EdgeKindRef::Builtin(_)` — neighbour emitted (Memory or Entity
 //!   per the neighbour's `NodeRef` variant). No relation id exists,
 //!   so no `RankedItemId::Relation` is produced.
-//! - `EdgeKindRef::Mentions` — same shape as Builtin; reserved tag
-//!   that future mention edges will populate.
+//! - `EdgeKindRef::Mentions` — same shape as Builtin. The extractor
+//!   writes these memory→entity edges, so the walk reaches an entity
+//!   from the memory that mentioned it.
 //! - `EdgeKindRef::Typed(rt)` — neighbour emitted **and** the
 //!   `RelationId` (recovered from the edge-key disambiguator) emitted
 //!   as a separate `RankedItemId::Relation` hit. Superseded
 //!   (non-current) relations are dropped via the sidecar lookup so
 //!   the walk reflects the live graph.
+//! - A `SimilarTo` edge the similarity worker derived from the vector
+//!   index — no neighbour emitted and no traversal past it. The edge
+//!   restates the semantic retriever's own index, so counting it would
+//!   give one signal two votes in fusion. The same kind written by a
+//!   client is independent evidence and is walked normally.
 //!
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -43,7 +46,9 @@ use brain_index::{
     GraphRetrieverConfig, RankedItem, RankedItemId,
 };
 use brain_metadata::statement::{statement_list, StatementListFilter, StatementOpError};
-use brain_metadata::tables::edge::{walk_incoming, walk_outgoing, EdgeOpError, EdgeRow};
+use brain_metadata::tables::edge::{
+    derived_by, walk_incoming, walk_outgoing, EdgeData, EdgeOpError, EdgeRow,
+};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
@@ -273,6 +278,15 @@ fn walk(
             if matches!(kind, EdgeKindRef::Builtin(EdgeKind::FollowedBy)) {
                 continue;
             }
+            // An edge the similarity worker derived from the vector index is
+            // the semantic lane restating itself, never independent
+            // corroboration — the walk neither emits the neighbour it reaches
+            // nor traverses past it. Skipped without consuming the per-hop
+            // branching budget, so a near-duplicate hub cannot shed the
+            // memory's extraction-derived and client-supplied edges.
+            if is_semantic_projection(kind, &data) {
+                continue;
+            }
             if count >= max_branching {
                 tracing::warn!(
                     target: "brain_ops::graph_retriever",
@@ -346,6 +360,19 @@ fn collect_neighbours(
     });
     out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
     Ok(out)
+}
+
+/// Whether this edge is a projection of the semantic index rather than
+/// independent evidence. The similarity worker writes `SimilarTo` from
+/// nearest-neighbour search over the same memory vectors the semantic
+/// retriever searches, so a neighbour reached over one carries nothing the
+/// semantic lane does not already carry; fusion would score a single signal
+/// as two corroborating lanes. A `SimilarTo` edge from any other writer — a
+/// client `LINK`, an `ENCODE` edge — is an independent assertion, and a
+/// `Mentions` edge is extraction evidence whatever byte it carries.
+fn is_semantic_projection(kind: EdgeKindRef, data: &EdgeData) -> bool {
+    matches!(kind, EdgeKindRef::Builtin(EdgeKind::SimilarTo))
+        && data.derived_by == derived_by::SIMILARITY_WORKER
 }
 
 fn kind_matches_filter(kind: EdgeKindRef, filter: Option<&[RelationTypeId]>) -> bool {

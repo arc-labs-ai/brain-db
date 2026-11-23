@@ -1,10 +1,9 @@
-//! Entity family — 5 tables.
+//! Entity family — 4 tables.
 //!
 //! - [`ENTITIES_TABLE`]                — primary `EntityId → EntityMetadata`.
 //! - [`ENTITY_BY_CANONICAL_NAME_TABLE`] — exact-match resolution.
 //! - [`ENTITY_ALIASES_TABLE`]          — alias resolution (multi-value via key).
 //! - [`ENTITY_TRIGRAMS_TABLE`]         — fuzzy resolution via trigram index.
-//! - [`ENTITY_MENTIONS_TABLE`]         — reverse index (which memories mention an entity).
 
 use crate::impl_redb_rkyv_value;
 use crate::tables::scope::RowScope;
@@ -33,9 +32,6 @@ type AliasKey = (u32, [u8; 16], u32, &'static str, [u8; 16]);
 pub type ByTypeKey = (u32, [u8; 16], u32, [u8; 16]);
 /// `(namespace_id, space_id_bytes, entity_type_id, trigram, EntityId)`.
 type TrigramKey = (u32, [u8; 16], u32, [u8; 3], [u8; 16]);
-/// `(namespace_id, space_id_bytes, EntityId, MemoryId)`.
-type MentionKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
-
 pub const ENTITIES_TABLE: TableDefinition<'static, [u8; 16], EntityMetadata> =
     TableDefinition::new("entities");
 
@@ -62,11 +58,6 @@ pub const ENTITY_ALIASES_TABLE: TableDefinition<'static, AliasKey, ()> =
 /// keyed as `[u8; 3]`.
 pub const ENTITY_TRIGRAMS_TABLE: TableDefinition<'static, TrigramKey, ()> =
     TableDefinition::new("entity_trigrams");
-
-/// `(namespace_id, space_id_bytes, EntityId.to_bytes(),
-/// MemoryId.to_be_bytes())` → [`MentionMetadata`].
-pub const ENTITY_MENTIONS_TABLE: TableDefinition<'static, MentionKey, MentionMetadata> =
-    TableDefinition::new("entity_mentions");
 
 /// `(namespace_id, space_id_bytes, entity_type_id, EntityId.to_bytes())` →
 /// `()`. The by-`(scope, type)` listing index: `ENTITY_LIST` range-scans
@@ -125,21 +116,6 @@ pub mod flags {
 
     /// Bits 2..=31 reserved.
     pub const RESERVED_MASK: u32 = !(TOMBSTONED | MERGED);
-}
-
-// ---------------------------------------------------------------------------
-// Mention context discriminant.
-// ---------------------------------------------------------------------------
-
-/// `MentionMetadata::mention_context` byte values.
-pub mod mention_context {
-    /// Entity appears as the subject of a Statement.
-    pub const SUBJECT_OF: u8 = 0;
-    /// Entity appears as the object of a Statement.
-    pub const OBJECT_OF: u8 = 1;
-    /// Entity is mentioned in the memory text but not the subject /
-    /// object of any extracted Statement.
-    pub const IN_TEXT: u8 = 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,8 +262,10 @@ impl EntityMetadata {
     }
 
     /// Append an alias to this entity (no dedup or normalization;
-    /// callers should pre-normalize). The on-rename caller uses this to
-    /// move an old canonical_name into the alias list.
+    /// callers should pre-normalize).
+    ///
+    /// No production call site: `entity_update` moves a replaced
+    /// canonical name into the alias list itself.
     pub fn add_alias(&mut self, alias: String) {
         self.aliases.push(alias);
     }
@@ -324,33 +302,6 @@ impl From<&EntityMetadata> for Entity {
     }
 }
 
-/// Per-mention metadata: how an entity appears in a given memory.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct MentionMetadata {
-    pub mentioned_at_unix_nanos: u64,
-    pub mention_context: u8,
-    pub confidence: f32,
-    /// Byte offset of the mention within the memory text; `0` if not tracked.
-    pub text_offset: u32,
-    /// Byte length of the mention; `0` if not tracked.
-    pub text_length: u32,
-}
-
-impl MentionMetadata {
-    #[must_use]
-    pub fn new(mentioned_at_unix_nanos: u64, context: u8, confidence: f32) -> Self {
-        Self {
-            mentioned_at_unix_nanos,
-            mention_context: context,
-            confidence,
-            text_offset: 0,
-            text_length: 0,
-        }
-    }
-}
-
-impl_redb_rkyv_value!(MentionMetadata, "brain_metadata::MentionMetadata");
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -359,7 +310,6 @@ impl_redb_rkyv_value!(MentionMetadata, "brain_metadata::MentionMetadata");
 mod tests {
     use super::*;
     use crate::tables::fresh_db;
-    use brain_core::MemoryId;
     use redb::ReadableDatabase;
 
     /// Fixed test scope: system namespace + a stable test space.
@@ -548,33 +498,5 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE).unwrap();
         assert!(t.get(&key).unwrap().is_some());
-    }
-
-    #[test]
-    fn mentions_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let id = EntityId::new();
-        let memory = MemoryId::pack(1, 100, 1);
-        let s = test_scope();
-        let m = MentionMetadata::new(1_700_000_000_000_000_000, mention_context::SUBJECT_OF, 0.95);
-        let key = (
-            s.namespace_id,
-            s.space_id_bytes,
-            id.to_bytes(),
-            memory.to_be_bytes(),
-        );
-
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-            t.insert(&key, &m).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap().value();
-        assert_eq!(got, m);
     }
 }

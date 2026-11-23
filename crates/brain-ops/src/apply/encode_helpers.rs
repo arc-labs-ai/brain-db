@@ -4,21 +4,17 @@
 //! ## What lives here
 //!
 //! - [`fetch_extractor_context`] — assembles the bounded inferential
-//!   context (top-m semantic neighbors + optional rolling summary)
-//!   that the LLM extractor's prompt anchors on. The extractor worker
+//!   context the LLM extractor's prompt anchors on: the top-m semantic
+//!   neighbors of the memory being extracted. The extractor worker
 //!   calls this once per memory before invoking the LLM tier; without
 //!   it the LLM only sees the memory currently being extracted and
 //!   can't anchor predicates like "Alice mentioned earlier".
 //!
-//! ## Why a helper (not a module per concern)
-//!
 //! The fetch joins three subsystems — the per-shard
 //! `SemanticRetriever`, the `MEMORIES_TABLE` (creation timestamp +
-//! same-context filter), and `TEXTS_TABLE` (the neighbor text body).
-//! Splitting that across `ops::index`, `apply::memory`, and a future
-//! `apply::summary` would scatter what's logically one ENCODE-side
-//! preflight. One helper, one redb read transaction, one async hop
-//! into the embedder.
+//! same-context filter), and `TEXTS_TABLE` (the neighbor text body) —
+//! into one ENCODE-side preflight: one redb read transaction and one
+//! async hop into the embedder.
 
 use std::time::Instant;
 
@@ -33,10 +29,10 @@ use brain_metadata::tables::text::TEXTS_TABLE;
 
 use crate::context::OpsContext;
 
-/// Default top-m neighbors fed into the LLM prompt. Ten is the
-/// sweet spot per the W2.3 spec: enough rows to surface relevant
-/// prior context without exceeding the ~2k-token neighbor budget
-/// (10 entries × ~200 chars ≈ 2k tokens).
+/// Default top-m neighbors fed into the LLM prompt. Ten rows surface
+/// enough prior context to anchor the extractor while leaving the
+/// neighbor section well inside its ~2k-token budget: ten entries at
+/// the 200-char cap is ~2000 chars, roughly 500 tokens.
 pub const DEFAULT_EXTRACTOR_CONTEXT_TOP_M: usize = 10;
 
 /// Per-neighbor text cap. Above this we truncate at the byte boundary
@@ -101,9 +97,9 @@ pub enum ExtractorContextError {
 ///      so the snapshot is consistent.
 ///   6. Truncate each neighbor's text at `NEIGHBOR_TEXT_CHAR_CAP`
 ///      so the prompt budget can't blow up on long memories.
-///   7. The rolling summary is left as `None` — the summarizer
-///      worker isn't part of W2.3. The slot is preserved so a future
-///      worker can populate it without changing this signature.
+///   7. The returned `summary` is always `None`: nothing populates the
+///      rolling-summary field, so every extractor prompt built from
+///      this context omits the summary section.
 pub async fn fetch_extractor_context(
     ctx: &OpsContext,
     memory_id: MemoryId,
@@ -155,7 +151,7 @@ pub async fn fetch_extractor_context(
         ..cfg
     };
     let query = SemanticQuery::Vector(Box::new(
-        crate::embedding::embed_query_off_reactor(&ctx.executor.embedder, cue_text)
+        crate::embedding::embed_query_reactor_safe(&ctx.executor.embedder, cue_text)
             .await
             .map_err(|e| ExtractorContextError::Semantic(format!("{e}")))?,
     ));
@@ -258,7 +254,7 @@ mod tests {
     use std::sync::Arc;
 
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
@@ -267,11 +263,14 @@ mod tests {
 
     struct NopDispatcher;
     impl Dispatcher for NopDispatcher {
-        fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]

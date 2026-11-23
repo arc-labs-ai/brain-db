@@ -13,17 +13,28 @@ Admin operations are:
 They're separate from cognitive primitives because their failure modes, latency, and access patterns are different.
 
 **They are also on a different plane.** Admin is an HTTP listener on its own
-port (`[server] admin_addr`), gated by a bearer admin token
-(`BRAIN__ADMIN__TOKEN`) — not a family of wire opcodes. A dozen `ADMIN_*`
-opcode numbers remain allocated in the wire table for namespace stability, and
-the dispatcher rejects every one of them permanently with *"admin operations
-are served over the HTTP admin listener, not the wire protocol"*: a refusal
-rather than a `NotYetImplemented`, because the plane is wrong, not the version.
-The exception is `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is a genuine
-per-shard wire op and is dispatched.
+port (`[server] admin_addr`), gated by a bearer admin token (`[admin] token`,
+or `BRAIN__ADMIN__TOKEN` from the environment — prefer the environment for a
+production secret) — not a family of wire opcodes.
 
-This section names operations the way the old wire-opcode design did. Where a
-heading still reads `ADMIN_SOMETHING`, the route beneath it is what exists.
+**Twelve** `ADMIN_*` request bodies decode and are then rejected permanently
+with *"admin operations are served over the HTTP admin listener, not the wire
+protocol"* — `ADMIN_STATS`, `ADMIN_SNAPSHOT`, `ADMIN_RESTORE`,
+`ADMIN_INTEGRITY_CHECK`, `ADMIN_MIGRATE_EMBEDDINGS`, `ADMIN_CREATE_SESSION`,
+`ADMIN_RENAME_SESSION`, `ADMIN_MOVE_MEMORY`, `ADMIN_RECLASSIFY`,
+`ADMIN_LIST_TOMBSTONED`, `ADMIN_BACKFILL`, `ADMIN_BACKFILL_CANCEL`
+(`crates/brain-ops/src/dispatch.rs:386-400`). It is a refusal rather than a
+`NotYetImplemented`, because the plane is wrong, not the version.
+
+Four more are opcode *numbers* only — `ADMIN_TOKENIZE`, `ADMIN_REGISTER_MODEL`,
+`ADMIN_ABORT_MIGRATION`, `ADMIN_RETIRE_FINGERPRINT` — with no request type, no
+decode and no dispatch arm, so they never reach a rejection either (§2).
+
+One `ADMIN_*` opcode is a genuine per-shard wire op and is dispatched:
+`ADMIN_LIST_PENDING_CONTRADICTIONS` (0x0178).
+
+Where a heading in this section reads `ADMIN_SOMETHING`, the route beneath it is
+what exists.
 
 ## 2. The catalog
 
@@ -155,8 +166,10 @@ POST /v1/rebuild-ann[?shard=N]            → 201 {"entries":N,"elapsed_ms":N,"s
 POST /v1/rebuild?index=<target>[&shard=N] → 201 {"index":"…","entries":N,"elapsed_ms":N,"shard":N}
 ```
 
-`/v1/rebuild-ann` is the memory-HNSW alias, kept for back-compat;
-`/v1/rebuild` takes the index to rebuild as `?index=`.
+Two routes, one job. `/v1/rebuild-ann` rebuilds the memory HNSW and names it
+in the path; `/v1/rebuild` takes the index to rebuild as `?index=<target>` and
+reaches the same machinery. `/v1/rebuild-ann` is exactly
+`/v1/rebuild?index=<the memory HNSW>` with the target implied.
 
 **The call is synchronous**, and the response reports what it did — the entry
 count and the elapsed milliseconds. There is no rebuild id and nothing to
@@ -185,10 +198,12 @@ not call anything.
 
 ## 9. Spaces and sessions — data-plane ops, plus one admin route
 
-"Context" was the old name for what is now a **space**, and the tier below it
-is a **session** ([20. Tenancy](../20_tenancy/00_purpose.md)). Neither is
-administered by an `ADMIN_*` operation: both are first-class wire ops, because
-an agent creates and lists its own sessions.
+A **space** is the tenant's store; a **session** is the tier below it
+([20. Tenancy](../20_tenancy/00_purpose.md)). Neither is administered by an
+`ADMIN_*` operation: both are first-class wire ops, because an agent creates and
+lists its own sessions. The two `ADMIN_*` numbers that named this tier —
+`ADMIN_CREATE_SESSION` and `ADMIN_RENAME_SESSION` — are among the twelve the
+dispatcher refuses (§1).
 
 ```
 SPACE_CREATE / SPACE_LIST / SPACE_DELETE          (wire)
@@ -299,7 +314,19 @@ Every credential (API key) binds a `(namespace, agent, permissions)` scope plus 
 
 **Namespace-scoped operations.** Key-mint provisions a tenant: minting a key for a namespace interns that namespace (creating the tenant). `SCHEMA_UPLOAD` / `SCHEMA_REPLACE` may target only the caller's own namespace; the reserved `brain` namespace is immutable (read-only system vocabulary). `GET_CAPABILITIES.schema_namespaces` returns only the caller's namespace (plus `brain`).
 
-The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). Admin requests on a non-admin session return `Unauthorized`; a write that resolves to no provisioned namespace is rejected fail-closed (`NamespaceRequired` / `NamespaceUnknown`).
+The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). A wire op that needs the ADMIN permission bit — `ADMIN_LIST_PENDING_CONTRADICTIONS`
+is the one such data-plane op — returns `PermissionDenied` (0x0030) to a caller
+without it (`enforce_permission`, `crates/brain-ops/src/dispatch.rs:987-1000`).
+`AdminPermissionRequired` (0x0031) exists in `ErrorCodeWire` and nothing raises
+it: with admin served over HTTP, there is no wire session for it to refuse.
+
+A write that resolves to no provisioned namespace is rejected fail-closed. The
+three namespace invariants — a missing namespace, an unknown one, and a write
+into the reserved `brain` namespace — are real and enforced, and **all three
+report `PermissionDenied` (0x0030)**. There is no `NamespaceRequired` code and no
+`NamespaceUnknown` code on the wire: a distinct code per cause would tell a
+prober which namespaces exist. A client switching on the wire code sees one
+denial; the reason is in the message.
 
 ### 16.1 Key provisioning is the bootstrap
 
@@ -315,20 +342,26 @@ The admin HTTP surface is itself gated by an **operator admin secret**, presente
 
 The data plane never creates identity: no opcode mints, names, or elevates a key, a namespace, or an agent. The full provisioning flow and the header-based admin-secret gate are specified in [`../17_observability/04_admin_ops.md`](../17_observability/04_admin_ops.md).
 
-## 17. Audit logging
+## 17. What `/v1/audit` actually holds
 
-All admin operations are logged with:
+**There is no admin-operation audit log.** No table records who called which
+admin route, when, with what parameters, or to what result. An admin call leaves
+whatever its own work left — a snapshot row, a key row, a tombstone — plus
+process logs, and nothing that joins them into a trail.
 
-- Admin identifier (who).
-- Operation and parameters (what).
-- Timestamp (when).
-- Result (success/failure).
+What `GET /v1/audit` and `GET /v1/audit/export` serve is the **extraction and
+resolution** audit: the per-memory record of what the extractor tiers produced
+and how the entity resolver decided, out of the extractor audit tables. That is
+a data-lineage trail, not an operator trail — useful for "why does this
+statement exist", not for "who deleted this space".
 
-This is in addition to the regular WAL records. The audit log is separate; queryable for compliance.
+A deployment that needs operator accountability puts it in front of the admin
+listener, where the authentication is: the listener itself holds one shared
+operator secret and cannot tell two operators apart.
 
 ## 18. Latency
 
-Admin routes vary widely:
+Admin routes vary widely. These are targets and rough shapes, not measurements:
 
 - `GET /metrics`, `GET /readyz`: milliseconds.
 - `POST /v1/snapshots`: 1-10 sec, with shard size.
@@ -351,12 +384,13 @@ Some admin routes are useful in development and risky in production — a
 rebuild that blocks for minutes, a space delete that cascades, a snapshot
 restore that discards the shard's current state.
 
-**There is no per-operation switch.** `[admin]` carries the operator token
-and nothing that disables individual routes, so there is no
+**There is no per-operation switch.** `[admin]` carries exactly one field, the
+operator token, and nothing that disables individual routes, so there is no
 `OperationDisabled` to return. What the engine does instead is fail closed on
-the whole plane: with no token configured (or a whitespace-only one) the admin
-listener **refuses to start**, because that listener mints data-plane API keys
-and a blank secret is no secret at all.
+the whole plane: `AdminConfig::has_token()` treats an unset *or whitespace-only*
+token as absent (`crates/brain-server/src/config/mod.rs:1473-1480`), and the
+boot gate refuses to start on `!has_token()` — because that listener mints
+data-plane API keys and a blank secret is no secret at all.
 
 The split that does exist is by listener. `/healthz`, `/readyz` and
 `/metrics` are built into a public router that is safe to expose; everything

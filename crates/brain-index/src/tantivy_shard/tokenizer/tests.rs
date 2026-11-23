@@ -8,7 +8,10 @@ use tantivy::schema::{Schema, TEXT};
 use tantivy::tokenizer::{TokenStream, Tokenizer};
 use tantivy::{Index, TantivyDocument};
 
-use super::{build_analyzer, BrainTokenizer, BRAIN_TOKENIZER_NAME};
+use super::{
+    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
+    BRAIN_TOKENIZER_NAME,
+};
 
 fn tokens(input: &str) -> Vec<String> {
     let mut tk = BrainTokenizer::new();
@@ -128,4 +131,309 @@ fn empty_input_yields_no_tokens() {
 #[test]
 fn whitespace_only_yields_no_tokens() {
     assert!(tokens("   \t  \n").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Unsegmented scripts. A run with no word delimiters becomes overlapping
+// character bigrams, so a phrase is retrievable by any two-character stretch
+// of itself.
+// ---------------------------------------------------------------------------
+
+fn tokens_for(language: &str, input: &str) -> Vec<String> {
+    let mut tk = BrainTokenizer::for_language(language);
+    let mut stream = tk.token_stream(input);
+    let mut out = Vec::new();
+    while stream.advance() {
+        out.push(stream.token().text.clone());
+    }
+    out
+}
+
+#[test]
+fn chinese_run_yields_overlapping_bigrams() {
+    assert_eq!(
+        tokens("北京大学"),
+        vec!["北京", "京大", "大学"],
+        "a Han run must be cut into overlapping bigrams, not kept whole"
+    );
+}
+
+#[test]
+fn japanese_run_yields_overlapping_bigrams_across_kana_and_han() {
+    // Han and Kana are both unsegmented, so one stretch spans them.
+    assert_eq!(
+        tokens("日本語の勉強"),
+        vec!["日本", "本語", "語の", "の勉", "勉強"]
+    );
+}
+
+#[test]
+fn thai_run_yields_overlapping_bigrams() {
+    assert_eq!(tokens("กรุงเทพ"), vec!["กร", "รุ", "ุง", "งเ", "เท", "ทพ"]);
+}
+
+#[test]
+fn korean_run_yields_overlapping_bigrams() {
+    assert_eq!(tokens("서울특별시"), vec!["서울", "울특", "특별", "별시"]);
+}
+
+#[test]
+fn single_unsegmented_character_is_emitted_alone() {
+    assert_eq!(
+        tokens("年"),
+        vec!["年"],
+        "a one-character run must still be retrievable"
+    );
+}
+
+#[test]
+fn mixed_script_run_splits_at_every_script_boundary() {
+    // `2024年5月` is one `[\p{L}\p{N}]+` match: Han ideographs are word
+    // characters, so the digits abut them with no boundary. The run is split
+    // at each boundary between an unsegmented script and a delimited one.
+    assert_eq!(tokens("2024年5月"), vec!["2024", "年", "5", "月"]);
+}
+
+#[test]
+fn mixed_latin_and_unsegmented_run_stems_only_the_latin_stretch() {
+    assert_eq!(
+        tokens("studies日本語"),
+        vec!["studi", "日本", "本語"],
+        "the Latin stretch stems; the unsegmented stretch is bigrammed verbatim"
+    );
+}
+
+#[test]
+fn unsegmented_bigrams_are_identical_under_every_stemming_language() {
+    // The bigram path takes no stemmer: no language's morphology reaches an
+    // unsegmented token.
+    let under_english = tokens_for("english", "北京大学");
+    let under_turkish = tokens_for("turkish", "北京大学");
+    let under_none = tokens_for("none", "北京大学");
+    assert_eq!(under_english, vec!["北京", "京大", "大学"]);
+    assert_eq!(under_english, under_turkish);
+    assert_eq!(under_english, under_none);
+}
+
+#[test]
+fn unsegmented_positions_are_consecutive() {
+    // Query-side bigrams match as a phrase over consecutive positions, so the
+    // index side must not leave gaps.
+    let mut tk = BrainTokenizer::new();
+    let mut stream = tk.token_stream("2024年5月の日本語");
+    let mut positions = Vec::new();
+    while stream.advance() {
+        positions.push(stream.token().position);
+    }
+    let expected: Vec<usize> = (0..positions.len()).collect();
+    assert_eq!(positions, expected, "positions must be gapless and ordered");
+}
+
+#[test]
+fn script_classification_covers_the_unsegmented_set() {
+    for ch in ['中', '語', 'の', 'ア', '한', '글', 'ก', 'ລ', 'ក', 'မ'] {
+        assert!(
+            is_unsegmented_script(ch),
+            "{ch} is written without word delimiters"
+        );
+    }
+    for ch in ['a', 'Z', '7', 'é', 'ж', 'α', 'ا', 'अ'] {
+        assert!(
+            !is_unsegmented_script(ch),
+            "{ch} belongs to a delimited script"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stemming language. Configured process-wide as `[retrieval]
+// lexical_language`; `"none"` and any unsupported name stem nothing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_stem_language_keeps_the_surface_form() {
+    assert_eq!(
+        tokens_for("none", "Running Quickly"),
+        vec!["running", "quickly"]
+    );
+}
+
+#[test]
+fn configured_language_stems_in_that_language() {
+    // French: "chevaux" is reduced by the French stemmer and left whole by
+    // the English one.
+    let french = tokens_for("french", "chevaux");
+    let english = tokens_for("english", "chevaux");
+    assert_ne!(
+        french, english,
+        "the configured language must select the stemmer, got {french:?} / {english:?}"
+    );
+}
+
+#[test]
+fn unsupported_language_name_stems_nothing() {
+    assert_eq!(
+        tokens_for("klingon", "Running Quickly"),
+        vec!["running", "quickly"],
+        "an unrecognised language must not fall back to another language's morphology"
+    );
+}
+
+#[test]
+fn active_language_is_the_canonical_name() {
+    // The process default; stamped on every lexical index.
+    assert_eq!(active_lexical_language(), "english");
+}
+
+// ---------------------------------------------------------------------------
+// Index side and query side. Both resolve the analyzer from the index's
+// tokenizer manager, so a query run is cut into the terms the index holds.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn registered_analyzer_matches_the_index_side_tokenisation() {
+    let mut sb = Schema::builder();
+    let text_field = sb.add_text_field("text", TEXT);
+    let schema = sb.build();
+    let index = Index::create_in_ram(schema);
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+    let _ = text_field;
+
+    let mut registered = index
+        .tokenizers()
+        .get(BRAIN_TOKENIZER_NAME)
+        .expect("brain analyzer is registered under the default name");
+
+    for input in [
+        "2024年5月の日本語",
+        "Running Quickly",
+        "ticket ACME-1247 broke",
+        "กรุงเทพ",
+        "see https://example.com/foo now",
+    ] {
+        let mut stream = registered.token_stream(input);
+        let mut query_side = Vec::new();
+        while stream.advance() {
+            query_side.push(stream.token().text.clone());
+        }
+        assert_eq!(
+            query_side,
+            lexical_terms(input),
+            "query-side and index-side terms must agree for {input:?}"
+        );
+    }
+}
+
+#[test]
+fn japanese_phrase_is_retrievable_by_a_substring_of_itself() {
+    let mut sb = Schema::builder();
+    let text_field = sb.add_text_field("text", TEXT);
+    let schema = sb.build();
+
+    let index = Index::create_in_ram(schema);
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+
+    let mut writer = index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("index writer");
+    let mut doc = TantivyDocument::default();
+    doc.add_text(text_field, "明日は日本語の勉強をします");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let qp = QueryParser::for_index(&index, vec![text_field]);
+
+    // A substring of the indexed run, which shares no whitespace boundary
+    // with it: reachable only because both sides are bigrammed.
+    let q = qp.parse_query("日本語").expect("parse query");
+    let top = searcher
+        .search(&q, &TopDocs::with_limit(10).order_by_score())
+        .expect("search");
+    assert_eq!(
+        top.len(),
+        1,
+        "a substring query must reach the indexed Japanese phrase; got {top:?}"
+    );
+
+    // A run of the same characters in an order the document does not contain
+    // must not match: bigrams are ordered, not a bag of characters.
+    let q = qp.parse_query("語日本").expect("parse query");
+    let top = searcher
+        .search(&q, &TopDocs::with_limit(10).order_by_score())
+        .expect("search");
+    assert!(
+        top.is_empty(),
+        "a reordered run must not match; got {top:?}"
+    );
+}
+
+#[test]
+fn latin_query_still_matches_through_stemming() {
+    let mut sb = Schema::builder();
+    let text_field = sb.add_text_field("text", TEXT);
+    let schema = sb.build();
+
+    let index = Index::create_in_ram(schema);
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+
+    let mut writer = index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("index writer");
+    let mut doc = TantivyDocument::default();
+    doc.add_text(text_field, "she was running quickly");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let qp = QueryParser::for_index(&index, vec![text_field]);
+    let q = qp.parse_query("run").expect("parse query");
+    let top = searcher
+        .search(&q, &TopDocs::with_limit(10).order_by_score())
+        .expect("search");
+    assert_eq!(
+        top.len(),
+        1,
+        "an inflected Latin query must still reach its stem; got {top:?}"
+    );
+}
+
+#[test]
+fn mixed_script_document_is_reachable_by_either_side_of_the_boundary() {
+    let mut sb = Schema::builder();
+    let text_field = sb.add_text_field("text", TEXT);
+    let schema = sb.build();
+
+    let index = Index::create_in_ram(schema);
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+
+    let mut writer = index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("index writer");
+    let mut doc = TantivyDocument::default();
+    doc.add_text(text_field, "リリースは2024年5月です");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let qp = QueryParser::for_index(&index, vec![text_field]);
+
+    for probe in ["2024", "2024年", "5月です", "リリース"] {
+        let q = qp.parse_query(probe).expect("parse query");
+        let top = searcher
+            .search(&q, &TopDocs::with_limit(10).order_by_score())
+            .expect("search");
+        assert_eq!(top.len(), 1, "{probe} must reach the document; got {top:?}");
+    }
 }

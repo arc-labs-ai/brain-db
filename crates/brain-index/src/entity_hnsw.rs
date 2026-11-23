@@ -5,7 +5,7 @@
 //!
 //! | Index | M | ef_construction | ef_search | capacity_hint |
 //! |---|---|---|---|---|
-//! | Memory (existing) | 16 | 200 | 64 | 1024 |
+//! | Memory | 16 | 200 | 64 | 1024 |
 //! | Entity (this module) | 16 | **100** | 64 | **256** |
 //!
 //! Entity counts are typically
@@ -40,29 +40,30 @@ const OVER_FACTOR: usize = 2;
 /// capacity hint 256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityHnswParams {
-    /// Max edges per non-bottom-layer node range:
-    /// 4..=64. Same ranges as memory HNSW.
+    /// Max edges per non-bottom-layer node. Range 4..=64, the same
+    /// range the memory HNSW accepts.
     pub m: usize,
-    /// Search width during insertion range: 50..=500.
+    /// Search width during insertion. Range 50..=500.
     /// Entity HNSW uses 100 (lower than memory's 200) — entities are
     /// fewer per shard, the marginal gain of a wider construction
     /// search is small.
     pub ef_construction: usize,
-    /// Default search width per query range: 10..=500.
-    /// Per-query overrides are clamped to `[k, ef_search_max]`.
+    /// Default search width per query. Range 10..=500. Per-query
+    /// overrides are clamped to `[k, ef_search_max]`.
     pub ef_search: usize,
     /// Cap on per-query `ef_search` overrides.
     pub ef_search_max: usize,
     /// Initial `max_elements` hint to `hnsw_rs::Hnsw::new`. The crate
-    /// uses this only to pre-size internal tables; it doesn't cap
-    /// insert count says "typically 10K–100K entities
-    /// per shard"; 256 is the small-test footprint.
+    /// uses this only to pre-size internal tables and it does not cap
+    /// insert count, so undersizing costs performance, never
+    /// correctness. The default `256` is a small-test footprint; a
+    /// shard holding many entities should raise it.
     pub capacity_hint: usize,
 }
 
 impl EntityHnswParams {
-    /// Per. Differences vs memory HNSW are commented
-    /// inline.
+    /// The shipped entity-index defaults. Where they differ from the
+    /// memory HNSW, the difference is marked inline.
     #[must_use]
     pub const fn default_v1() -> Self {
         Self {

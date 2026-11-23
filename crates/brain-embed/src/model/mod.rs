@@ -3,7 +3,7 @@
 //! - [`load`] — `ModelHandle::load` (config + tokenizer + safetensors
 //!   weights + fingerprint + warm-up).
 //! - [`tokenize`] — BERT WordPiece wrapper; encode single + batch.
-//! - [`forward`] — forward pass + mean-pool + L2-normalise.
+//! - [`forward`] — forward pass + `[CLS]` pooling + L2-normalise.
 
 pub mod forward;
 pub mod load;

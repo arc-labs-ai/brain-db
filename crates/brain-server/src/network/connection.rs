@@ -10,13 +10,15 @@
 //!   with [`brain_protocol::Frame::decode_with_max`], runs the
 //!   HELLO/WELCOME/AUTH handshake, then the dispatch loop.
 //! - Graceful shutdown via a `watch::channel`-based [`ShutdownSignal`]
-//!   shared with `main`. (Switched off `tokio::sync::Notify` to avoid
-//!   the "wake lost between loop iterations" race.)
+//!   shared with `main`.
+//! - Admission control at accept time via [`gate::ConnectionGate`]: a
+//!   process-wide live-connection cap (4096) and a per-peer-IP cap
+//!   (64). A cap of `0` means unlimited for that dimension.
 //!
-//! ## Not yet wired
+//! ## Not wired
 //!
-//! - Per-IP / per-space connection limits.
-//! - mTLS — follow-up marks opt-in.
+//! - Per-space connection limits.
+//! - mTLS.
 
 #![cfg(target_os = "linux")]
 
@@ -113,11 +115,21 @@ impl ShutdownTrigger {
 // Public surface
 // ---------------------------------------------------------------------------
 
+/// Subscriptions one connection may hold open at once.
+///
+/// A subscription is a broadcast receiver and a task; it pins no request body
+/// and takes no slot in a shard's queue, so what bounds it is how many live
+/// receivers and tasks one connection may register, not what the shards can
+/// admit. Over the cap `SUBSCRIBE` is answered `StreamLimitExceeded` rather
+/// than registering an unbounded number of them.
+pub const MAX_CONCURRENT_SUBSCRIPTIONS: u32 = 1024;
+
 /// Per-listener tuning knobs.
 #[derive(Clone, Debug)]
 pub struct ConnectionLimits {
-    /// Maximum payload bytes accepted by `Frame::decode_with_max`. Defaults
-    /// to the 24-bit spec hard cap (16 MiB - 1).
+    /// Maximum payload bytes accepted by `Frame::decode_with_max`.
+    /// Defaults to `brain_protocol::MAX_PAYLOAD_BYTES`, the whole range
+    /// of the header's 24-bit length field (16 MiB - 1).
     pub max_payload_bytes: u32,
     /// Mid-frame read budget. Applies AFTER the first byte of a
     /// frame arrives — so a connection that starts a frame and then
@@ -127,11 +139,13 @@ pub struct ConnectionLimits {
     /// SERVER_PING path instead; bounding it here too closes idle
     /// connections before the application-level keepalive can fire.
     pub read_timeout: Duration,
-    /// — interval before AUTH must arrive after WELCOME.
+    /// Interval before AUTH must arrive after WELCOME. Defaults to 30 s.
     pub auth_timeout: Duration,
-    /// — idle window before the server emits SERVER_PING.
+    /// Idle window before the server emits SERVER_PING. Defaults to
+    /// 300 s.
     pub idle_timeout: Duration,
-    /// — window for CLIENT_PONG to arrive after SERVER_PING.
+    /// Window for CLIENT_PONG to arrive after SERVER_PING. Defaults to
+    /// 30 s.
     pub ping_timeout: Duration,
     /// Outgoing-frame channel capacity. Bounds memory under sustained
     /// load; if the writer can't keep up, sub-tasks back-pressure on
@@ -144,17 +158,24 @@ pub struct ConnectionLimits {
     /// Maximum concurrent connections accepted from a single peer IP; `0`
     /// disables the cap. Bounds the blast radius of a single noisy source.
     pub max_connections_per_ip: usize,
-    /// Maximum concurrent streams per connection — the value advertised in
-    /// WELCOME (`ServerFeatures.max_concurrent_streams`). Enforced as two
-    /// independent budgets, each capped here: in-flight op-dispatch requests
-    /// and active subscriptions. Over the cap, the server returns
-    /// `StreamLimitExceeded` rather than spawning unbounded per-request tasks
-    /// (each of which would pin its request body — up to `max_payload_bytes` —
-    /// in memory). Spec default 1024.
-    pub max_concurrent_streams: u32,
+    /// In-flight op-dispatch requests one connection may hold at once.
+    ///
+    /// Each dispatched request pins its body — up to `max_payload_bytes` — and
+    /// takes a slot in a shard's queue until the shard answers, so the cap is
+    /// what the process can admit across every shard and not a figure of its
+    /// own. Over it the server answers `StreamLimitExceeded` rather than
+    /// spawning op tasks a shard cannot reach for.
+    pub max_concurrent_requests: u32,
+    /// Subscriptions one connection may hold open at once.
+    ///
+    /// Capped at [`MAX_CONCURRENT_SUBSCRIPTIONS`], which is its own bound: a
+    /// subscription consumes neither a request body nor a shard queue slot.
+    pub max_concurrent_subscriptions: u32,
 }
 
 impl Default for ConnectionLimits {
+    /// The request cap is read from the installed sizing table, so these
+    /// limits must be constructed after the bounds are installed.
     fn default() -> Self {
         Self {
             max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
@@ -165,7 +186,14 @@ impl Default for ConnectionLimits {
             outgoing_capacity: 256,
             max_connections: 4096,
             max_connections_per_ip: 64,
-            max_concurrent_streams: 1024,
+            // The requests this process admits across every shard. A
+            // connection allowed more would spawn op tasks that pin their
+            // bodies while no shard can reach for them.
+            max_concurrent_requests: u32::try_from(
+                brain_core::bounds::active().max_requests_in_flight,
+            )
+            .unwrap_or(u32::MAX),
+            max_concurrent_subscriptions: MAX_CONCURRENT_SUBSCRIPTIONS,
         }
     }
 }
@@ -549,7 +577,7 @@ where
     // shard broadcasts.
     let subscriptions = Arc::new(SubscriptionRegistry::new(
         event_hub,
-        limits.max_concurrent_streams as usize,
+        limits.max_concurrent_subscriptions as usize,
     ));
 
     // The receiver loop returns the session id it minted at
@@ -693,10 +721,13 @@ where
     // Per-connection in-flight op budget — one owned permit per dispatched
     // request, held for the request's lifetime. Bounds the number of
     // concurrently-spawned op tasks (each pins its request body in memory
-    // and a slot in the shard queue) to the advertised stream cap; without
-    // it a client that pipelines requests without reading responses grows
-    // tasks + memory without limit. `acquire`/release is the only state.
-    let op_limiter = Arc::new(Semaphore::new(limits.max_concurrent_streams.max(1) as usize));
+    // and a slot in the shard queue) to the requests this process admits
+    // across every shard; without it a client that pipelines requests without
+    // reading responses grows tasks + memory without limit.
+    // `acquire`/release is the only state.
+    let op_limiter = Arc::new(Semaphore::new(
+        limits.max_concurrent_requests.max(1) as usize
+    ));
 
     // Confirmed transaction outcomes flow back here from the per-op tasks. A
     // txn route is demoted / dropped only when the shard's real answer arrives

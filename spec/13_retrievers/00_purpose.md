@@ -1,6 +1,6 @@
 # 13. Retrievers
 
-> **TL;DR.** Three retrievers — Semantic (HNSW over memory/statement embeddings), Lexical (tantivy BM25), Graph (entity-joined traversal) — run in parallel and produce ranked lists. Reciprocal Rank Fusion with `k=60` and per-retriever weights merges them into a single ranking. A filter chain (type, time, confidence, tombstone) trims the result. The query router classifies each query and picks which lanes to run; defaults to Semantic + Lexical for ambiguous text-only queries.
+> **TL;DR.** Three retrievers — Semantic (HNSW over memory/statement embeddings), Lexical (tantivy BM25), Graph (entity-joined traversal) — run in parallel and produce ranked lists. Reciprocal Rank Fusion with per-retriever weights and an adaptive smoothing constant merges them into a single ranking. A filter chain (type, time, confidence, tombstone) trims the result. The query router classifies each query and picks which lanes to run; defaults to Semantic + Lexical for ambiguous text-only queries.
 
 ## Status
 
@@ -14,7 +14,9 @@
 
 ## What this spec defines
 
-The retrieval surface. It is wired on every shard from byte zero — declaring a schema does not activate it, and does not change the fan-out, fusion or filter chain; it only widens the predicate vocabulary writes may use. Three retrievers (semantic, lexical, graph) run in parallel; their ranked outputs are fused with weighted Reciprocal Rank Fusion (RRF, k=60). A cross-encoder reranker (bge-reranker-base) can then reorder the top-50 — **off by default and not in the current release**, gated by the deploy-time `[rerank] enabled` switch, with no per-request flag. A rule-based query router decides per-query which retrievers to invoke and with what weights.
+The retrieval surface. It is wired on every shard from byte zero — declaring a schema does not activate it, and does not change the fan-out, fusion or filter chain; it only widens the predicate vocabulary writes may use. Three retrievers (semantic, lexical, graph) run in parallel; their ranked outputs are fused with weighted Reciprocal Rank Fusion, whose smoothing constant `k` is chosen from the candidate-pool size rather than fixed (see [`01_rrf_fusion.md`](01_rrf_fusion.md)).
+
+**There is no reranker in this release.** The `[rerank] enabled` switch exists and defaults to `false`, but no cross-encoder model ships: the image carries the embedding model and the NER model and nothing else. Setting `enabled = true` without a cross-encoder on disk is a **fatal boot error** — the shard refuses to start rather than fall back to RRF behind the operator's back. So reranking is not merely disabled; there is nothing to enable. There is no per-request flag either. A rule-based query router decides per-query which retrievers to invoke and with what weights.
 
 `RECALL` — Brain's sole client read verb — runs this engine on every request. It
 does not return the raw fused ranking; it shapes the fused-and-filtered pool into
@@ -45,7 +47,7 @@ The typed-graph retrieval surface is a multi-retriever architecture. Three retri
                                  ▼
                    ┌─────────────────────────────────────┐
                    │       RRF Fusion                    │
-                   │  k=60, weighted per-retriever       │
+                   │  adaptive k, weighted per-retriever │
                    └──────────────┬──────────────────────┘
                                   │
                                   ▼

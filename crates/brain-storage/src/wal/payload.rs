@@ -13,10 +13,6 @@
 //!   `MigrateEmbedding`. We add a `u16` length prefix so the file format
 //!   is forward-compatible with larger embedding models. `0` means
 //!   "no vector".
-//! - **`UpdateSalience` count prefix**. Coalesced records carry
-//!   multiple tuples. We always emit `count: u32 + tuples` (count=1 in the
-//!   non-coalesced case). One uniform encoder is simpler than branching on
-//!   the `flags` bit at this layer.
 
 use brain_core::{
     EdgeKindRef, EdgeKindRefError, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef,
@@ -123,6 +119,14 @@ pub enum ForgetMode {
     Hard = 1,
 }
 
+/// Why a FORGET record exists.
+///
+/// Every forget on disk carries `ClientRequest`: a memory leaves a shard
+/// only when a caller asks for it. `Eviction` decodes, so an old record
+/// carrying byte `1` still replays, but nothing in the engine writes it —
+/// there is no eviction of memories anywhere. No worker erases a memory,
+/// the consolidation worker stamps its sources and leaves them in place,
+/// and salience decay clamps at a floor instead of removing anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ForgetReason {
@@ -154,26 +158,6 @@ pub struct UnlinkPayload {
     pub target: NodeRef,
     pub edge_kind: EdgeKindRef,
     pub edge_seq: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct UpdateSaliencePayload {
-    pub updates: Vec<SalienceUpdate>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SalienceUpdate {
-    pub memory_id: MemoryId,
-    pub new_salience: f32,
-    pub reason: SalienceReason,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SalienceReason {
-    Access = 0,
-    Decay = 1,
-    Explicit = 2,
 }
 
 /// Reclaim payload.
@@ -335,8 +319,8 @@ use crate::wal::kinds::WalRecordKind;
 /// recovery transports it unchanged. The substrate apply-paths ignore
 /// these records; typed-graph-state hydration has its own sink.
 ///
-/// Body size is bounded by the frame header's `payload_len` (3 bytes),
-/// i.e. ~16 MiB — same envelope as substrate payloads.
+/// Body size is bounded by the framing layer's `MAX_PAYLOAD` (16 MiB) —
+/// the same envelope as substrate payloads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaseBodyRecord {
     pub kind: WalRecordKind,
@@ -375,7 +359,6 @@ pub enum WalPayload {
     Forget(ForgetPayload),
     Link(LinkPayload),
     Unlink(UnlinkPayload),
-    UpdateSalience(UpdateSaliencePayload),
     Reclaim(ReclaimPayload),
     Consolidate(ConsolidatePayload),
     UpdateKind(UpdateKindPayload),
@@ -413,7 +396,6 @@ impl WalPayload {
             Self::Forget(_) => WalRecordKind::Forget,
             Self::Link(_) => WalRecordKind::Link,
             Self::Unlink(_) => WalRecordKind::Unlink,
-            Self::UpdateSalience(_) => WalRecordKind::UpdateSalience,
             Self::Reclaim(_) => WalRecordKind::Reclaim,
             Self::Consolidate(_) => WalRecordKind::Consolidate,
             Self::UpdateKind(_) => WalRecordKind::UpdateKind,
@@ -441,7 +423,6 @@ impl WalPayload {
             Self::Forget(p) => encode_forget(p, &mut out),
             Self::Link(p) => encode_link(p, &mut out),
             Self::Unlink(p) => encode_unlink(p, &mut out),
-            Self::UpdateSalience(p) => encode_update_salience(p, &mut out),
             Self::Reclaim(p) => encode_reclaim(p, &mut out),
             Self::Consolidate(p) => encode_consolidate(p, &mut out),
             Self::UpdateKind(p) => encode_update_kind(p, &mut out),
@@ -477,7 +458,6 @@ impl WalPayload {
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
-            WalRecordKind::UpdateSalience => Self::UpdateSalience(decode_update_salience(&mut r)?),
             WalRecordKind::Reclaim => Self::Reclaim(decode_reclaim(&mut r)?),
             WalRecordKind::Consolidate => Self::Consolidate(decode_consolidate(&mut r)?),
             WalRecordKind::UpdateKind => Self::UpdateKind(decode_update_kind(&mut r)?),
@@ -580,9 +560,6 @@ pub enum WalPayloadError {
     #[error("ForgetReason byte {0} is not in {{0, 1}}")]
     BadForgetReason(u8),
 
-    #[error("SalienceReason byte {0} is not in {{0, 1, 2}}")]
-    BadSalienceReason(u8),
-
     #[error("text_length {0} exceeds remaining payload bytes")]
     BadTextLength(u32),
 
@@ -594,9 +571,6 @@ pub enum WalPayloadError {
 
     #[error("source_count {0} exceeds remaining payload bytes")]
     BadSourceCount(u32),
-
-    #[error("salience update_count {0} exceeds remaining payload bytes")]
-    BadUpdateCount(u32),
 
     #[error("edge_count {0} exceeds remaining payload bytes")]
     BadEdgeCount(u16),
@@ -847,15 +821,6 @@ fn forget_reason_from_u8(b: u8) -> Result<ForgetReason, WalPayloadError> {
     })
 }
 
-fn salience_reason_from_u8(b: u8) -> Result<SalienceReason, WalPayloadError> {
-    Ok(match b {
-        0 => SalienceReason::Access,
-        1 => SalienceReason::Decay,
-        2 => SalienceReason::Explicit,
-        _ => return Err(WalPayloadError::BadSalienceReason(b)),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Per-variant encoders / decoders.
 // ---------------------------------------------------------------------------
@@ -1019,33 +984,6 @@ fn decode_unlink(r: &mut Reader<'_>) -> Result<UnlinkPayload, WalPayloadError> {
         edge_kind: r.edge_kind_ref()?,
         edge_seq: r.u32_le()?,
     })
-}
-
-fn encode_update_salience(p: &UpdateSaliencePayload, out: &mut Vec<u8>) {
-    let n = u32::try_from(p.updates.len()).expect("invariant: updates fits in u32");
-    put_u32_le(out, n);
-    for u in &p.updates {
-        put_memory_id(out, u.memory_id);
-        put_f32_le(out, u.new_salience);
-        out.push(u.reason as u8);
-    }
-}
-
-fn decode_update_salience(r: &mut Reader<'_>) -> Result<UpdateSaliencePayload, WalPayloadError> {
-    let count = r.u32_le()?;
-    // 21 bytes per update.
-    if (count as usize).saturating_mul(21) > r.remaining() {
-        return Err(WalPayloadError::BadUpdateCount(count));
-    }
-    let mut updates = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        updates.push(SalienceUpdate {
-            memory_id: r.memory_id()?,
-            new_salience: r.f32_le()?,
-            reason: salience_reason_from_u8(r.u8()?)?,
-        });
-    }
-    Ok(UpdateSaliencePayload { updates })
 }
 
 fn encode_reclaim(p: &ReclaimPayload, out: &mut Vec<u8>) {
@@ -1486,20 +1424,6 @@ mod tests {
                 edge_kind: EdgeKindRef::Builtin(EdgeKind::PartOf),
                 edge_seq: 7,
             }),
-            WalPayload::UpdateSalience(UpdateSaliencePayload {
-                updates: vec![
-                    SalienceUpdate {
-                        memory_id: mid(14),
-                        new_salience: 0.1,
-                        reason: SalienceReason::Decay,
-                    },
-                    SalienceUpdate {
-                        memory_id: mid(15),
-                        new_salience: 0.95,
-                        reason: SalienceReason::Access,
-                    },
-                ],
-            }),
             WalPayload::Reclaim(ReclaimPayload {
                 slot_id: 0xDEAD_BEEF,
                 old_version: 3,
@@ -1587,11 +1511,11 @@ mod tests {
 
     #[test]
     fn one_variant_per_spec_kind() {
-        // 15 substrate kinds + 3 typed-relation kinds = 18 first-class
+        // 14 substrate kinds + 3 typed-relation kinds = 17 first-class
         // payload kinds. The fixture function must hit every one.
         let payloads = all_variants();
         let kinds: std::collections::HashSet<_> = payloads.iter().map(|p| p.kind()).collect();
-        assert_eq!(kinds.len(), 18);
+        assert_eq!(kinds.len(), 17);
     }
 
     #[test]

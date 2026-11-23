@@ -1,17 +1,12 @@
 //! The projection of a memory's extracted graph — its mentioned entities,
 //! the statements it sourced and the typed relations around them.
 //!
-//! Three paths with nothing else in common need exactly this shape. RECALL
-//! hangs it off each hit when `include_graph` is set, ENCODE builds its
-//! post-write trace from it, and the memory-artifact merge folds it into the
-//! stored bundle. Two of the three reached into `recall.rs` for it, because
-//! `include_graph` is a RECALL request field and RECALL asked first. The
-//! projection itself knows nothing about a cue, a plan or a fused result —
-//! it takes memory ids and a read txn — and ENCODE has no recall in it at
-//! all.
+//! Three paths need exactly this shape. RECALL hangs it off each hit when
+//! `include_graph` is set, ENCODE builds its post-write trace from it, and
+//! the memory-artifact merge folds it into the stored bundle.
 //!
-//! The module boundary is "what a memory's extracted graph looks like to a
-//! client", not "which verb first wanted to show it".
+//! The projection knows nothing about a cue, a plan or a fused result: it
+//! takes memory ids and a read txn.
 
 use std::collections::HashSet;
 

@@ -18,8 +18,8 @@ use tokenizers::Tokenizer;
 
 use crate::error::EmbedError;
 
-/// Hard cap from. Inputs longer than this are truncated
-/// (right-side) and `Tokenized::truncated_flags` records it.
+/// Hard token cap. Inputs longer than this are truncated (right-side)
+/// and `Tokenized::truncated_flags` records it.
 pub const MAX_TOKEN_LENGTH: usize = 512;
 
 /// BERT's `[PAD]` token literal. Resolved to its id via the tokeniser
@@ -35,8 +35,8 @@ const PAD_TOKEN: &str = "[PAD]";
 pub struct Tokenized {
     /// Token ids, `u32`. `[CLS] + body + [SEP] + [PAD]*` per row.
     pub input_ids: Tensor,
-    /// Segment ids — always zero for our single-sequence inputs
-    /// (step 7).
+    /// Segment ids — always zero, because every input is a single
+    /// sequence.
     pub token_type_ids: Tensor,
     /// `1` at real-token positions, `0` at `[PAD]` positions.
     pub attention_mask: Tensor,

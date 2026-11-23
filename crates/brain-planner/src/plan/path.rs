@@ -5,9 +5,12 @@
 //! The shape: embed both endpoints, RECALL near each, traverse the
 //! graph between them via bidirectional BFS, score paths, return.
 //!
-//! Ships the **planner-side** shape. The executor is deferred —
-//! bidirectional-BFS edge traversal lands later alongside `LINK` /
-//! `UNLINK`.
+//! This module is the planner-side shape only. The matching executors
+//! are [`execute_path`] and [`execute_path_stream`], which run the
+//! bidirectional BFS.
+//!
+//! [`execute_path`]: crate::executor::path::execute_path
+//! [`execute_path_stream`]: crate::executor::path::execute_path_stream
 
 use brain_core::EdgeKind;
 use brain_protocol::envelope::request::{PlanBudget, PlanState, PlanStrategy};

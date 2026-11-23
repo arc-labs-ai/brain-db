@@ -6,43 +6,35 @@
 //!
 //! - **Fresh DB** (table absent): writes [`CURRENT_SCHEMA_VERSION`].
 //! - **Same version**: returns the stored version.
-//! - **Older version**: returns [`SchemaError::SchemaTooOld`]. There is no
-//!   migration path, so an older file is refused rather than upgraded.
+//! - **Older version**: returns [`SchemaError::SchemaTooOld`]. The file is
+//!   refused at open, and reading it requires a fresh data directory.
 //! - **Newer version**: returns [`SchemaError::SchemaVersionTooNew`];
 //!   the binary is older than the file it's trying to read.
 //!
-//! ## Single global version vs per-table versions
+//! ## One version for the whole file
 //!
-//! In principle each table could carry its own format version embedded
-//! in its metadata. A literal implementation would maintain 13
-//! separate version rows. We instead carry one global row covering the
-//! whole metadata file. The 13 tables ship from the same crate and
-//! co-evolve — bumping one means bumping the whole file's format — and
-//! the per-table machinery (13× the open-time checks and migration
-//! registry entries) adds bookkeeping with no concrete benefit. If a
-//! future version diverges per-table, we'll extend this module.
+//! The single `__schema_meta` row covers every table in the file. They
+//! ship from the same crate and co-evolve: bumping one table's format
+//! bumps the file's.
 //!
-//! Internal "private" tables get an underscore-prefixed name; the 13
+//! Internal "private" tables get an underscore-prefixed name; the
 //! domain tables never use that prefix.
 
 use redb::{Database, ReadableDatabase, TableDefinition};
 
-/// The schema version this crate writes. Bumped on any change to the redb
-/// table layout or value encoding that a binary built against another
-/// version cannot read.
+/// The schema version this crate writes. Every redb file carries it, and a
+/// file written against a different version is refused at open, so a layout
+/// mismatch is reported as a version error.
 ///
-/// The gate earns its place because several readers resolve a stored row
-/// without surfacing a decode failure. `memory_artifact.rs` parses its bundle
-/// with `serde_json::from_str(..).ok().unwrap_or_default()`, so a row written
-/// against a different layout comes back EMPTY — blanking the inspect view of
-/// every memory already stored, with nothing in a log to say so. `tables/mod.rs`
-/// resolves rkyv rows with `expect("... redb file is corrupt")`, so the same
-/// mismatch panics the thread that reads it, which the admin audit query and
-/// the audit sweeper both do. Neither failure announces itself as a version
-/// problem. Refusing the file at open is the honest failure.
+/// Refusal at open is what makes the mismatch visible, because the readers
+/// resolve a stored row without surfacing a decode failure: `memory_artifact.rs`
+/// parses its bundle with `serde_json::from_str(..).ok().unwrap_or_default()`,
+/// so a row written against another layout reads as an EMPTY bundle and blanks
+/// the inspect view of every stored memory; `tables/mod.rs` resolves rkyv rows
+/// with `expect("... redb file is corrupt")`, so the same mismatch panics the
+/// reading thread, which both the admin audit query and the audit sweeper are.
 ///
-/// There is no migration tool and no migration registry. A bump means a fresh
-/// data directory.
+/// A version change requires a fresh data directory.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
@@ -128,9 +120,9 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
     }
 
     // Single write-txn does both jobs: stamp the version (if fresh) and
-    // materialize every catalog table. Running this on every open keeps
-    // the invariant "every table this binary knows about exists" in one
-    // place — read paths can drop their `TableDoesNotExist` arms.
+    // materialize the tables `materialize_all_tables` lists. Running it
+    // on every open keeps that set present from byte zero; tables it
+    // omits are created by their first write.
     let wtxn = db.begin_write()?;
     {
         let mut table = wtxn.open_table(SCHEMA_META_TABLE)?;
@@ -139,30 +131,7 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
         }
     }
     crate::tables::materialize_all_tables(&wtxn)?;
-    // Build the by-(scope, type) entity listing index from the primary
-    // rows if a pre-index DB is being opened. Idempotent — a no-op once
-    // the index holds any row. Derived data, rebuilt like the in-RAM
-    // indexes, so it is index construction, not a format migration.
-    let backfilled = crate::entity::ops::backfill_entity_by_type_index(&wtxn)?;
-    // Build the immutable id-ordered statement pagination indexes from the
-    // primary rows if a pre-index DB is being opened. Idempotent — a no-op
-    // once the index holds any row. Derived data, rebuilt like the in-RAM
-    // indexes, so it is index construction, not a format migration.
-    let statement_ids_backfilled = crate::statement::backfill_statement_id_indexes(&wtxn)?;
     wtxn.commit()?;
-
-    if backfilled > 0 {
-        tracing::info!(
-            entities_indexed = backfilled,
-            "backfilled entity_by_type listing index for pre-index DB"
-        );
-    }
-    if statement_ids_backfilled > 0 {
-        tracing::info!(
-            statements_indexed = statement_ids_backfilled,
-            "backfilled statement id-ordered pagination indexes for pre-index DB"
-        );
-    }
 
     if fresh {
         tracing::info!(

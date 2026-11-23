@@ -3,10 +3,10 @@
 //! ## Why a separate redb file
 //!
 //! The cache payload (raw LLM responses) can grow to multiple GB per
-//! shard at the 10 GB default cap. Keeping it inside `metadata.redb`
-//! would slow every hot-path metadata read. A separate file
-//! (`llm_cache.redb`) decouples the cache's growth from the hot
-//! substrate metadata.
+//! shard — nothing caps it by size; only the per-row TTL and the
+//! sweeper bound it. Keeping it inside `metadata.redb` would slow every
+//! hot-path metadata read. A separate file (`llm_cache.redb`) decouples
+//! the cache's growth from the hot substrate metadata.
 //!
 //! ## Two tables
 //!

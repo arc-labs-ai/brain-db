@@ -44,6 +44,15 @@ pub enum LlmError {
     #[error("auth failed (provider={provider}): API key missing or rejected")]
     Auth { provider: &'static str },
 
+    /// The endpoint the caller's namespace registered resolves to an address
+    /// no tenant endpoint may be reached at, so no request was sent and
+    /// nothing was billed.
+    #[error("endpoint refused by the egress policy (provider={provider}): {detail}")]
+    EgressRefused {
+        provider: &'static str,
+        detail: String,
+    },
+
     #[error("rate limited; retry after {retry_after_ms} ms")]
     RateLimit { retry_after_ms: u64 },
 
@@ -97,7 +106,7 @@ impl LlmError {
     #[must_use]
     pub fn provider(&self) -> &'static str {
         match self {
-            Self::Auth { provider } => provider,
+            Self::Auth { provider } | Self::EgressRefused { provider, .. } => provider,
             _ => "",
         }
     }
@@ -128,6 +137,7 @@ impl LlmError {
             // billed. Retrying it burns money and hides the real cause, which
             // is a prompt or a budget the operator has to change.
             Self::Auth { .. }
+            | Self::EgressRefused { .. }
             | Self::InvalidRequest { .. }
             | Self::OutputDecodeFailed { .. }
             | Self::EmptyContent { .. }

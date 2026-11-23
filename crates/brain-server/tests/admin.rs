@@ -24,7 +24,7 @@ use brain_server::network::routing;
 use brain_server::shard;
 
 use admin::{AdminServer, AdminState};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use connection::{
     ConnectionLimits, ConnectionListener, ConnectionMetrics, ShutdownSignal, ShutdownTrigger,
     Topology,
@@ -42,11 +42,14 @@ use brain_protocol::ops::memory::{MemoryListDirWire, MemoryListSortWire, MemoryL
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -561,6 +564,57 @@ async fn config_get_returns_json() {
         body.contains("\"monitoring\""),
         "expected monitoring section; body:\n{body}"
     );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounds_get_serves_every_resolved_sizing_value() {
+    // Each of these bounds existed as a literal somewhere in the engine and
+    // none of them was reported anywhere, which is why an in-flight bound that
+    // left a thread idle, a batch width that forked across a build edge, a
+    // per-shard request bound that was never assigned, and a clamp that could
+    // only return its ceiling all survived. The endpoint is the fix.
+    let server = start_admin_only().await;
+    let (code, body) = http_get_authed(server.admin_addr, "/v1/bounds").await;
+    assert_eq!(code, 200, "GET /v1/bounds should 200; body:\n{body}");
+    for field in [
+        "cores",
+        "available_memory_bytes",
+        "derivation_share_bytes",
+        "derivation_budget_bytes",
+        "shards",
+        "cores_per_shard",
+        "blocking_pool_width",
+        "text_writers_per_shard",
+        "embed_passes_per_shard",
+        "wal_batch_bytes",
+        "requests_per_shard",
+        "max_requests_in_flight",
+        "classifier_batch",
+        "llm_fanout",
+        "inflight_memories",
+        "metadata_page_cache_bytes",
+        "llm_page_cache_bytes",
+        "text_writer_heap_bytes",
+        "conn_worker_threads",
+        "provider_worker_threads",
+        "bridge_worker_threads",
+        "runtime_threads_total",
+        "blocking_threads_total",
+    ] {
+        assert!(
+            body.contains(&format!("\"{field}\"")),
+            "{field} is resolved but not served; body:\n{body}"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounds_get_requires_the_operator_secret() {
+    let server = start_admin_only().await;
+    let (code, _body) = http_get(server.admin_addr, "/v1/bounds").await;
+    assert_eq!(code, 401, "/v1/* is gated on the operator admin secret");
     server.stop().await;
 }
 

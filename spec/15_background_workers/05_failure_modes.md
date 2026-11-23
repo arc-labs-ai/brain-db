@@ -6,38 +6,42 @@ What can go wrong with the background workers and how Brain responds.
 
 **Failure mode.** A worker task panics or returns an error.
 
-**Detection.** Glommio catches the panic; the task ends. Brain's task supervisor notices.
+**Detection.** The scheduler wraps each cycle in `catch_unwind`, so a panic never reaches the task. `brain_worker_panics_total{worker}` rises.
 
 **Response.**
-- Brain logs the panic with backtrace.
-- The worker is restarted (after a brief backoff, default 30 seconds).
-- Other workers continue.
+- The panic payload is logged.
+- Both `brain_worker_errors_total` and the distinct `brain_worker_panics_total` are bumped — the second so a panic cannot hide among ordinary error cycles.
+- `brain_worker_last_run_unixtime` advances anyway, on this arm as on every other, so it reports liveness rather than success.
+- **The worker is not restarted**, because its task never died: the loop sleeps its interval and runs the next cycle normally. There is no backoff.
+- Other workers are untouched.
 
-**Operator action.** Investigate the cause. Repeated panics indicate a bug or systematic issue.
+Catching a panic and continuing is sound here because no worker holds observable in-memory state across a cycle: durable state is transactional, so a panic mid-cycle drops the write transaction, and derived state is republished wholesale by the worker that owns it. A panicked-then-retried cycle is the same shape as an errored-then-retried one.
+
+**Operator action.** Investigate. A worker panicking every tick keeps running and keeps failing, so `panics_total` rising steadily is the signal — nothing escalates on its own.
 
 ## 2. A worker is stuck
 
 **Failure mode.** A worker is alive but not making progress (e.g., waiting on a lock that's held forever).
 
-**Detection.** `worker_last_run_at` metric stagnates.
+**Detection.** `brain_worker_last_run_unixtime{worker}` stagnates while `brain_worker_cycles_total{worker}` stops rising. These are the only signals.
 
-**Response.**
-- Watchdog timer: if the worker hasn't run a cycle in 3× the expected interval, log alert.
-- After 10×, optionally restart the worker.
+**Response.** **None is automatic.** There is no watchdog: nothing compares a worker's last run against its expected interval, nothing logs an alert on a multiple of it, and nothing restarts a worker that has stopped progressing.
 
-**Operator action.** Investigate. Possible deadlock or storage issue.
+A single unit of work that never returns also cannot be interrupted — `max_runtime` is checked *between* units — so a worker wedged inside one unit holds its slot in the worker task queue indefinitely. On a single-threaded executor that also delays every other worker on the shard, though not the request path, which is in the other task queue.
+
+**Operator action.** Compare `last_run_unixtime` against the worker's cadence yourself, from the metrics. `POST /v1/workers/{name}/stop` will not interrupt a cycle already inside a unit; restarting the shard will.
 
 ## 3. A worker can't keep up
 
 **Failure mode.** Work accumulates faster than the worker can process. Queue depth or eligible-set grows.
 
-**Detection.** `worker_pending_work` metric exceeds threshold.
+**Detection.** `brain_worker_pending_work{worker}` grows across cycles. For a channel-fed derivation worker, the sharper signal is its own `brain_<worker>_drops_total` moving off zero — that is work already lost, not merely queued.
 
 **Response.**
-- The worker continues at its configured rate.
-- Brain logs warnings as the backlog grows.
+- The worker continues at its cadence. Nothing adapts.
+- **No warning is logged on backlog growth**; there is no threshold to cross.
 
-**Operator action.** Increase the worker's batch size, decrease its interval, add capacity, or reduce the workload that creates the backlog.
+**Operator action.** Lower the cadence key where one exists, raise the worker's `channel_capacity` where one exists, add shards, or reduce the workload. Batch sizes are code defaults for every maintenance worker, so that lever is usually not available.
 
 ## 4. A worker error during cycle
 
@@ -54,16 +58,16 @@ What can go wrong with the background workers and how Brain responds.
 
 ## 5. The HNSW rebuild OOMs
 
-**Failure mode.** A rebuild's memory peak exceeds the limit; the rebuild aborts.
+**Failure mode.** A rebuild needs both the old and the new graph resident and the allocation fails.
 
-**Detection.** Worker logs "HNSW rebuild aborted: out of memory" or similar.
+**Detection.** There is **no memory limit and no abort path** — no configuration bounds a rebuild's peak ([`02_memory_maintenance.md`](02_memory_maintenance.md) §41). The failure surfaces as an allocation failure inside the cycle, caught as an error or a panic by the scheduler.
 
 **Response.**
-- The old HNSW remains active.
-- The worker doesn't auto-retry immediately; it waits for the next cycle and may try again.
-- If memory pressure persists, the rebuild keeps failing.
+- The old generation stays published and keeps serving: `flush_with_rebuild` publishes only on success, so a failed rebuild leaves the index exactly as it was.
+- The worker waits out its interval and tries again on the next cycle. If memory pressure persists it keeps failing, at five-minute intervals, forever.
+- `brain_worker_errors_total{worker="hnsw_maintenance"}` is the signal.
 
-**Operator action.** Address memory pressure: scale up RAM, reduce shard count, etc.
+**Operator action.** Address memory pressure — more RAM, fewer shards per host, a smaller live set per shard. Pause the worker (`POST /v1/workers/hnsw_maintenance/stop`) to stop the retry loop while you do; tombstones accumulate meanwhile, and results stay correct.
 
 ## 6. The consolidation summarizer is unavailable
 
@@ -79,15 +83,16 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 
 ## 7. The decay worker creates database contention
 
-**Failure mode.** The decay worker's transactions occasionally block client writes (during commit).
+**Failure mode.** The decay worker's write transaction holds redb's single writer while a client write waits for it.
 
-**Detection.** Increased write latency p99 during decay cycles.
+**Detection.** Write latency rises during decay cycles, correlated with `brain_worker_cycle_duration_ms{worker="decay"}`.
 
 **Response.**
-- The decay worker uses smaller batches under load.
-- Yields more frequently.
+- **Nothing adapts.** The worker does not shrink its batch under load and does not yield more often; nothing samples load at all ([`01_worker_architecture.md`](01_worker_architecture.md) §12).
+- What does bound the exposure is structural: the cycle takes its read snapshot and its write transaction separately, and the write transaction covers at most `batch_size` row updates with no await inside it.
+- The 250-share worker queue means the request path is scheduled ahead of the worker between its yields — but it cannot preempt the worker inside a write transaction, because that region holds no await.
 
-**Operator action.** Tune decay's batch size and interval.
+**Operator action.** Raise `[workers] decay_interval_sec` so cycles are rarer. The batch size is a code default with no key, so making each cycle smaller is not available.
 
 ## 8. The reclamation worker leaves dangling state
 
@@ -165,16 +170,15 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 
 ## 14. The shard fills with tombstones
 
-**Failure mode.** Mass deletion (FORGET-by-filter) creates many tombstones; the maintenance worker can't keep up; the shard's HNSW recall degrades.
+**Failure mode.** Mass deletion creates many tombstones. They are filtered at search time, so results stay correct, but every search pays to visit and discard them.
 
-**Detection.** `tombstone_ratio` > 50%; recall metrics drop.
+**Detection.** `brain_hnsw_tombstone_ratio{shard}` rises. There is no recall metric to watch — `brain_hnsw_recall_estimate` is a deferred family and `IndexStats.recall_estimate` is pinned to `1.0` ([`02_memory_maintenance.md`](02_memory_maintenance.md) §38).
 
 **Response.**
-- Maintenance worker triggers immediate full rebuild.
-- Rebuild takes a while (10s of seconds for 1M memories).
-- Once complete, recall is restored.
+- Above 0.30 the next maintenance cycle rebuilds, dropping the tombstoned nodes from the new generation.
+- Between 0.15 and 0.30 the cycle records `ScheduleRebuildSoon` and **reclaims nothing** — there is no deferred window that picks it up. A workload sitting in that band is checked every five minutes and rebuilt never.
 
-**Operator action.** Monitor. If sustained, consider sharding or data-model changes.
+**Operator action.** Watch the ratio, not a recall number. A shard parked in the 0.15–0.30 band needs `POST /v1/rebuild-ann` to clear; nothing will clear it on its own.
 
 ## 15. Deadlock between workers
 
@@ -183,10 +187,10 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 **Detection.** Worker `last_run_at` stagnates.
 
 **Response.**
-- redb's transaction model prevents this in practice (one writer at a time).
-- If it somehow happens (a Brain bug), both workers' transactions time out.
+- It cannot happen between two workers. Every worker on a shard runs on one single-threaded executor, and a redb write transaction body holds no await, so a worker inside one cannot yield to another that would then try to open a second.
+- **There is no transaction timeout** to fall back on. If an await were introduced into a transaction body, the shard would wedge rather than time out — see [14.05 Concurrency Failure Modes](../14_concurrency/05_failure_modes.md) §9.
 
-**Operator action.** Report the bug.
+**Operator action.** Report the bug and restart the shard. The enforcement mechanism is code review of the transaction body.
 
 ## 16. The "config change without restart" path
 
@@ -194,12 +198,11 @@ Consolidation is billed to the tenant whose memories it consolidates: the namesp
 
 **Detection.** Configured interval doesn't match actual cycle timing.
 
-**Response.**
-- Brain doesn't auto-reload all config.
-- Some configs are reloaded on signal (`SIGHUP`); others require restart.
-- The configured-vs-actual mismatch is logged.
+**Detection.** None. The configured-vs-actual mismatch is not logged, because nothing re-reads the file to notice it.
 
-**Operator action.** Send `SIGHUP` or restart for full config reload.
+**Response.** A cadence is read once, at registration, and kept for the life of the process. **No configuration is reloaded at runtime**, and there is no `SIGHUP` handler.
+
+**Operator action.** Restart the process for any config change. For the specific case of wanting a worker paused, resumed, or run once, the admin plane does that live without a restart: `POST /v1/workers/{name}/{stop|start|run-now}`.
 
 ## 17. The cumulative effect
 
@@ -209,14 +212,20 @@ Workers are interdependent:
 - HNSW rebuild needs metadata + arena.
 - Edge scrub needs the metadata's edge tables.
 
-If one core component is unhealthy, multiple workers fail. Brain's health endpoints show worker statuses; an operator sees correlated failures.
+If one core component is unhealthy, multiple workers fail, and the correlation is the diagnostic: a single rising `brain_worker_errors_total` points at a worker, several rising together point at the store beneath them.
+
+`GET /v1/workers` lists each registered worker and whether it is paused. It does not report health — a worker erroring on every cycle still lists as running. Health is read from `brain_worker_errors_total` and `brain_worker_last_run_unixtime`, per worker.
 
 ## 18. Recovery's effect on workers
 
-After a Brain restart with WAL replay:
+Recovery runs before the shard's receive loop starts, so no worker ever sees un-replayed state.
 
-- Workers start fresh.
-- Their cursors (e.g., decay cursor) are read from persistent storage if applicable, or reset.
-- The first few cycles may catch up on backlog.
+After a restart:
 
-This is by design; no special handling needed. Workers are robust to restarts.
+- Workers are registered fresh and begin their first cycle after their interval.
+- **Every scan cursor is in-process and resets**: decay, counter reconciliation, edge scrub and the confidence sweep all restart from the beginning of their table. None is persisted. That is safe because each one's work is idempotent — decay recomputes a closed form over immutable fields, the reconcilers recompute from the authoritative tables — so a re-scan produces the same result rather than compounding.
+- **In-flight channel contents are gone.** A derivation enqueue that had not been drained is lost with the channel. The one queue that survives is the statement-embed queue, because it is a redb table.
+- The extractor's apply-failure ladder is also in-process and clears, which is the behaviour worth having: a restart is exactly the kind of event that clears the conditions that ladder exists for.
+- The state-carrying workers (backfill, FORGET cascade, schema migration) are the exception: they resume from `worker_checkpoints` and skip items already `Completed`.
+
+Durability of completed work is unaffected either way — every worker's output commits transactionally or not at all.

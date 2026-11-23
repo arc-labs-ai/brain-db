@@ -1,10 +1,14 @@
-//! Wire-opcode handlers: one module cognitive operation.
-//! Engine code (`writer`, `apply`, `index`) and infrastructure
-//! (`context`, `dispatch`, `idempotency`, etc.) live at the crate root.
+//! Wire-opcode handlers, one module per operation or per family of
+//! closely-related operations.
+//!
+//! Engine code (`writer`, `apply`, `write`, `index`) and the shared
+//! infrastructure (`context`, `dispatch`, `error`, `state`) live
+//! outside this module.
 
 pub mod admin;
 pub mod capabilities;
 pub mod cursor;
+pub mod embed_credential;
 pub mod encode;
 pub mod encode_vector_direct;
 pub mod entity;

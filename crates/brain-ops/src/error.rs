@@ -176,8 +176,10 @@ pub enum OpError {
     #[error("transaction not found")]
     TxnNotFound,
 
-    /// Placeholder for stub handlers: while a handler is in flight,
-    /// the dispatcher returns this for ops not yet implemented.
+    /// Returned for the two request shapes this crate deliberately does
+    /// not serve: the connection-lifecycle ops the network layer owns,
+    /// and SUBSCRIBE on a non-Linux build, where the Glommio timer the
+    /// poll loop races against does not exist.
     #[error("not yet implemented: {0}")]
     NotYetImplemented(&'static str),
 

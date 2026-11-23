@@ -2,31 +2,26 @@
 //!
 //! ENTITY, STATEMENT, RELATION and SCHEMA all have to put an
 //! opaque-body event on the bus once their write commits, and they all
-//! do it the same way. The helper lived in `entity.rs` and the other
-//! three imported it from there, which read as "entity owns typed-graph
-//! event emission" — entity was only the first of the four to need it.
+//! do it through `emit_graph_event`.
 //!
-//! The module boundary is "how a typed-graph write becomes an event a
-//! subscriber can see", not "whichever typed-graph handler was written
-//! first".
+//! ## The event record is not the write record
 //!
-//! ## Why this still exists post-Wave-4
+//! The typed-graph *state* is already WAL-durable: `wal_map.rs` maps
+//! every entity, statement, relation and schema `Phase` to a
+//! `WalPayload`, and recovery replays those records into redb. What the
+//! change feed needs on top of that is a durable *position*, so a
+//! subscriber resuming from an LSN can reconstruct the events it
+//! missed. `emit_graph_event` therefore routes through
+//! `OpsContext::publish_notification`, which appends a second,
+//! CBOR-bodied record flagged `FLAG_SUBSCRIBE_EVENT` — recovery skips
+//! it, because the write record carries the state — and stamps the LSN
+//! it was assigned onto the published envelope.
 //!
-//! Substrate writes get WAL coverage through their *write* records
-//! (`wal_map.rs` maps each substrate `Phase` to a typed `WalPayload`).
-//! Typed-graph writes (UpsertEntity / UpsertStatement / UpsertRelation /
-//! UpsertSchema / MergeEntities / Tombstone(E/S/R) / Supersede(S/R))
-//! don't yet have typed `WalPayload` variants — they ship via an
-//! opaque `PhaseBody(PhaseBodyRecord)` carrier. Until `wal_map.rs`
-//! grows arms for each typed-graph `Phase`, typed-graph events get WAL
-//! coverage through this **event-side** path
-//! (`OpsContext::publish_graph`).
-//!
-//! Once `wal_map.rs` is extended, this helper becomes redundant —
-//! `submit::publish_events_for` (which bus-publishes substrate events
-//! from `phase_to_envelope`) can also publish typed-graph events, and
-//! WAL recovery reconstructs them from the write records. That's the
-//! future S-11.
+//! The append is post-commit: redb is the source of truth for
+//! typed-graph state, so a crash between the commit and this append
+//! loses the subscribe event for that op, never the data. A variant
+//! with no WAL record kind publishes bus-only at LSN 0, which is not a
+//! resume point.
 
 use brain_core::MemoryId;
 use brain_protocol::envelope::response::EventType;
@@ -131,7 +126,7 @@ fn wal_kind_for_event(
 mod tests {
     use super::*;
     use brain_core::SpaceId;
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::MetadataDb;
     use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
@@ -142,11 +137,14 @@ mod tests {
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
-        fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]

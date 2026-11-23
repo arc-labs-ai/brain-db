@@ -32,12 +32,13 @@
 //!
 //! ## What's *not* enforced here
 //!
-//! - **Vector finiteness / L2 norm.** Bytemuck::Pod admits any
-//!   bit pattern; finite/normalized validation is a separate helper added
-//!   alongside the encode path.
-//! - **CRC freshness on read.** Computing `metadata_crc32c` on every read
-//!   would ruin the hot path; it's verified during scrubbing or when
-//!   recovery suspects a slot.
+//! - **Vector finiteness / L2 norm.** `bytemuck::Pod` admits any bit
+//!   pattern, and nothing in the tree checks a slot's vector for
+//!   finiteness or unit norm. The embedder L2-normalises what it produces;
+//!   the arena stores whatever bytes it is handed.
+//! - **CRC freshness on read.** The CRC is refreshed on every write and
+//!   verified on none. No read path calls [`Slot::is_valid`], so slot
+//!   corruption is not detected at read time.
 
 use core::mem::{align_of, offset_of, size_of};
 
@@ -62,11 +63,11 @@ pub const META_OFFSET_IN_SLOT: usize = VECTOR_BYTES;
 /// End of the CRC-covered region within metadata.
 ///
 /// CRC32C covers metadata bytes `[0..META_CRC_COVERAGE_END]` plus the full
-/// vector.2's literal "[0..36]" splits `last_modified_at` mid-field;
-/// `[0..40]` is the defensible reading.
+/// vector — every field before `metadata_crc32c` itself, and none of the
+/// reserved tail.
 pub const META_CRC_COVERAGE_END: usize = 40;
 
-/// Bit-flag definitions for `SlotMeta::flags` (2).
+/// Bit-flag definitions for `SlotMeta::flags`.
 pub mod flags {
     /// Slot occupies a memory (1 = occupied, 0 = free).
     pub const OCCUPIED: u32 = 1 << 0;
@@ -197,6 +198,10 @@ impl Slot {
     /// Check whether the stored CRC matches the computed one. `true` for a
     /// freshly-`refresh_crc`'d slot; `false` if any covered byte was
     /// mutated without refreshing.
+    ///
+    /// No production call site: every arena read path — the HNSW rebuild
+    /// scan and the brute-force vector lookup — skips verification, so a
+    /// corrupt slot is served, not rejected. Only tests call this.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.metadata.metadata_crc32c == self.compute_crc()

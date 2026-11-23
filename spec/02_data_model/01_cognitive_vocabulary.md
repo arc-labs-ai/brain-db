@@ -51,19 +51,21 @@ A score representing "how important is this memory?". Rejected alternatives:
 - **Weight** — implies use in a weighted-average computation; too narrow.
 - **Priority** — implies queueing; doesn't carry "this matters because it's relevant or surprising".
 
-**Salience** is the cognitive-science term and it's what Brain means. Salience reflects relevance, recency, surprise, and explicit importance. It's a single number in [0, 1] but emerges from multiple inputs.
+**Salience** is the cognitive-science term and it's what Brain means. The engine's salience is narrower than the full cognitive notion: a single number in [0, 1] that reflects how often the memory has been read and how old it is for its kind ([`04_salience.md`](04_salience.md)). It carries no novelty or explicit-importance term.
 
 ### Decay
 
 The exponential lowering of salience over time. The term "decay" is direct from the [Ebbinghaus forgetting curve](https://en.wikipedia.org/wiki/Forgetting_curve). Rejected alternatives:
 
 - **Aging** — too neutral; doesn't connote loss.
-- **Expiry / TTL** — implies a hard cutoff; Brain does not have one.
+- **Expiry / TTL** — implies a hard cutoff, which salience decay is not: it clamps at a floor and removes nothing. Brain uses *retention* for the one thing that is a TTL — the optional per-predicate expiry a tenant may declare on a statement predicate ([`../03_schema/01_grammar.md`](../03_schema/01_grammar.md) §Predicates) — precisely so the two are not confused.
 - **Degradation** — implies content corruption; salience decay doesn't change content.
 
 ### Consolidation
 
-The background process that summarizes related episodic memories into semantic ones. The term comes from [memory consolidation](https://en.wikipedia.org/wiki/Memory_consolidation) in neuroscience — the process by which experiences are integrated into long-term memory, often during sleep.
+The background process that summarizes related episodic memories into a `Consolidated` one. The term comes from [memory consolidation](https://en.wikipedia.org/wiki/Memory_consolidation) in neuroscience — the process by which experiences are integrated into long-term memory, often during sleep.
+
+The word is in the vocabulary because the kind and the worker are; a default deployment runs the worker with its summarizer backend disabled and so produces nothing ([`02_memory.md`](02_memory.md) §11.3).
 
 This term is the closest fit. Alternatives:
 
@@ -87,15 +89,17 @@ A typed link between two memories. Standard graph-theory term. Alternatives:
 
 The classification of a memory: episodic, semantic, consolidated. Rejected alternatives:
 
-- **Type** — overloaded in programming sessions.
+- **Type** — overloaded in programming contexts, and already taken: `entity_type` and `relation_type` are schema declarations.
 - **Class** — programming overload + sociological overload.
 - **Category** — generic; doesn't carry the trichotomy Brain means.
 
-**Kind** is intentionally simple and unique to this vocabulary. Three kinds, fixed enum, easy to reason about.
+**Kind** is intentionally simple. Three memory kinds, a fixed closed enum, easy to reason about.
+
+The word is reused for a second, unrelated closed-to-open set: a **statement** kind. There are six built-in statement kinds — Fact, Preference, Event, Attribute, Relation, Directive — plus `Custom`, and a tenant extends the set with `define kind` ([`07_statement.md`](07_statement.md)). Memory kinds are closed; statement kinds are not. Where ambiguity is possible, say *memory kind* or *statement kind*.
 
 ### Session
 
-A logical scope within a space's memory. Rejected alternatives:
+A logical scope within a space's memory — a conversation, a run, a task ([`03_sessions.md`](03_sessions.md)). It is a grouping, never an isolation boundary; isolation is the space. Rejected alternatives:
 
 - **Namespace** — too database-flavored.
 - **Topic** — too topical; sessions can be cross-topic.
@@ -104,13 +108,13 @@ A logical scope within a space's memory. Rejected alternatives:
 - **Folder** — too filesystem-flavored.
 - **Collection** — generic.
 
-**Session** matches what cognitive scientists mean by "the situational session of a memory". It's the right level of abstraction for "this memory is from work, that one is from home".
+**Session** matches what cognitive scientists mean by the situational context of a memory. It's the right level of abstraction for "this memory is from work, that one is from home".
 
 ## 5. The metadata words
 
 ### Confidence
 
-A normalized score in [0, 1] for `RECALL` results. *Confidence* is the right ML term — it implies a calibrated probability, not just a similarity score. Brain provides actual calibration ([01.06 Targets](../01_architecture/05_hardware_and_targets.md) §4.2) so the word fits.
+A normalized score in [0, 1] for `RECALL` results. *Confidence* is the right ML term — it implies a calibrated probability rather than a raw similarity. Calibration is a stated quality **target** ([01.05 Hardware and Capacity Targets](../01_architecture/05_hardware_and_targets.md) §4.2), not a measured property of the shipped engine: the word names the intent, and a reader should not take a returned 0.8 to mean a measured eighty percent.
 
 Alternatives rejected:
 
@@ -132,6 +136,8 @@ The lifecycle state of a forgotten-but-not-yet-reclaimed memory. Standard distri
 
 The terminal lifecycle state, reached when a tombstoned memory's grace window passes and its row and content are deleted. Standard memory-management term — though note that Brain reclaims the *memory*, not the slot id, which is retired rather than handed to a new occupant.
 
+There is no fifth state and no verb for automatic removal. Brain has **no eviction**: nothing removes a memory on its own, and a memory reaches `Tombstoned` only because a client asked ([`04_salience.md`](04_salience.md) §5.3).
+
 ## 6. The implementation-flavored words Brain hides
 
 Some words exist in the implementation but don't surface in the public vocabulary:
@@ -140,7 +146,7 @@ Some words exist in the implementation but don't surface in the public vocabular
 - **Arena** — the mmap'd file holding the at-rest vector image. Internal; clients don't know it exists.
 - **WAL** — the write-ahead log. Internal; clients see no logs.
 - **HNSW** — the ANN algorithm. Internal; clients don't choose it.
-- **Vector** — the 384-dim float array. Internal; clients send text.
+- **Vector** — the 384-dim float array. Internal; clients send text. (`ENCODE_VECTOR_DIRECT` is the one exception, for a caller that has already embedded its content.)
 - **Epoch** — the published generation of the vector index. Internal; clients don't know about epochs.
 
 This isn't accidental. Brain is opinionated about hiding implementation. A client that exposed `slot_id` directly would let users build code that depends on internal stability Brain does not promise. By keeping these words inside, Brain keeps the right to evolve them.
@@ -152,14 +158,16 @@ Words from the application layer that *don't* belong in Brain's vocabulary:
 - **Prompt** — what the agent feeds the LLM. Brain has nothing to do with prompts.
 - **Conversation** — a sequence of agent-user exchanges. May be encoded as memories, but Brain doesn't model conversations.
 - **Tool / Action** — agent-side concepts. Outside Brain's scope.
-- **Session** — overloaded. Brain uses *session* only for the connection-level concept ([01.09 Glossary](../01_architecture/08_glossary.md)).
+- **Conversation turn** — an application's unit of exchange. Brain stores whatever text it is handed; it does not model turns.
 - **User** — the human or system the agent serves. Brain doesn't model users; agents do.
+
+Note that *session* is **not** in this list. Brain does model sessions, as the memory-grouping tier inside a space (§4). Where the architecture glossary uses "session" for a connection, that is a different sense of the word and the data model's sense is the one this file defines.
 
 These are intentionally absent from Brain's vocabulary. Brain provides operations; how an application maps prompts/conversations/tools/users onto Brain is the application's design choice.
 
 ## 8. Summary
 
-The vocabulary in one sentence: an **agent** has **memories** with **salience** that **decay** over time, organized by **session** and connected by typed **edges** of various **kinds**, and the agent uses cognitive primitives — **encode**, **recall**, **plan**, **reason**, **forget** — to interact with them.
+The vocabulary in one sentence: an **agent** has **memories** with **salience** that **decay** over time, organized by **session** inside an isolating **space**, and connected by typed **edges** of various **kinds** — and the agent uses cognitive primitives — **encode**, **recall**, **plan**, **reason**, **forget** — to interact with them.
 
 If a future spec uses different words for the same concepts, this vocabulary wins; the offending spec is wrong.
 

@@ -1,10 +1,10 @@
 //! Classifier extractor — Tier 2.
 //!
-//! GLiNER-backed zero-shot NER plus a rule-based statement-kind
-//! classifier. Labels are passed per `predict()` call (not loaded
-//! from a static file) so the classifier tracks the active schema's
-//! entity-type qnames verbatim — no per-schema retraining and no
-//! OntoNotes relabel layer.
+//! GLiNER-backed zero-shot NER. The tier emits entity mentions only; it
+//! classifies no statement kinds. Labels are passed per `predict()` call
+//! (not loaded from a static file) so the classifier tracks the active
+//! schema's entity-type qnames verbatim — no per-schema retraining and
+//! no OntoNotes relabel layer.
 //!
 //! ## Submodules
 //!
@@ -14,16 +14,17 @@
 //!   (forward pass) + `ClassifiedSpan` output type.
 //! - [`extractor`] — `ClassifierExtractor`, the `Extractor` impl that
 //!   loads a model from config and runs NER on memory text.
-//! - [`gliner`] — the GLiNER model implementation (BERT backbone +
-//!   BiLSTM + span head + tokenizer + decoder).
+//! - [`gliner`] — the GLiNER model implementation (DeBERTa-v3-small
+//!   backbone + BiLSTM + span head + tokenizer + decoder).
 //!
 //! ## Degraded state
 //!
-//! When `ClassifierConfig.model_path == None` or the load fails, the
-//! [`ClassifierExtractor`] registers in a **degraded state** — every
-//! `run()` dispatch returns
-//! `ExtractionResult::skipped(SkippedDisabled, "classifier model not
-//! loaded")`. "Not configured" isn't a failure: no inference was
+//! Two conditions register the [`ClassifierExtractor`] in a **degraded
+//! state**: no model (`ClassifierConfig.model_path == None`, or the load
+//! failed) and a model with an empty entity-type snapshot, which leaves
+//! nothing to classify against. Every `run()` dispatch then returns
+//! `ExtractionResult::skipped(SkippedDisabled, reason)` carrying which of
+//! the two it was. "Not configured" isn't a failure: no inference was
 //! attempted, so nothing was dropped.
 
 pub mod config;

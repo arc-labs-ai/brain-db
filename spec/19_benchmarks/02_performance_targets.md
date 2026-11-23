@@ -4,7 +4,9 @@
 >
 > **Precedence.** This file states one number per operation. [`../01_architecture/05_hardware_and_targets.md`](../01_architecture/05_hardware_and_targets.md) §7 and [`06_complete_acceptance.md`](06_complete_acceptance.md) state the same operations **split by write path** — CPU-embedded text, GPU-embedded text, and `ENCODE_VECTOR_DIRECT` — and they agree with each other. Where a single number here disagrees with that split, the split is authoritative, because the paths differ by more than measurement noise: a text ENCODE pays a model forward pass that a pre-supplied vector does not. The disagreement is concentrated in FORGET / PLAN / REASON / STATEMENT_CREATE / RELATION_CREATE / entity-resolve latency and in the throughput tables.
 
-> **TL;DR.** Brain v1.0 performance gates: latency (per-operation p50/p95/p99 targets), throughput (per-shard sustained ops/s), and resource budgets (CPU, RAM, disk per shard / per node). All measured by the benchmark suite on reference hardware (16-core x86_64, 64 GiB RAM, NVMe SSD) at the 1M-memory primary scale.
+> **TL;DR.** Brain v1.0 performance **targets**: latency (per-operation p50/p95/p99), throughput (per-shard sustained ops/s), and resource budgets (CPU, RAM, disk per shard / per node). Each is specified for reference hardware (16-core x86_64, 64 GiB RAM, NVMe SSD) at the 1M-memory primary scale.
+>
+> **No number in this file is a measurement. No p99 has been measured on any Brain path.** Every percentile, throughput figure and resource budget below is a criterion a future measured run would be judged against. Quoting one as an observed or customer-facing number misstates it. The two exceptions are called out where they appear and say "measured" in those words: the embedder fan-out p50s in §3 and the per-shard embed rate in [`06_complete_acceptance.md`](06_complete_acceptance.md) §"Throughput".
 
 ## Latency Targets
 
@@ -21,7 +23,9 @@ The latency targets Brain v1 must meet, on the reference hardware, with the refe
 
 ### 2.1 Cognitive primitives
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.** The file header records that no p99 has been measured on any path.
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | ENCODE | 8 ms | 15 ms | 25 ms | 50 ms |
 | RECALL (K=10, no text) | 5 ms | 12 ms | 20 ms | 40 ms |
@@ -32,15 +36,17 @@ The latency targets Brain v1 must meet, on the reference hardware, with the refe
 | LINK | 2 ms | 5 ms | 10 ms | 20 ms |
 | UNLINK | 2 ms | 5 ms | 10 ms | 20 ms |
 
-These are MUST targets for v1.
+These are the per-shard, mixed-workload single-shard targets, and they are **advisory for v1.0** per the status note at the head of this file — [`06_complete_acceptance.md`](06_complete_acceptance.md) does not lock on them.
 
-> **Note:** §2.1 latency numbers are the per-shard, mixed-workload single-shard targets. Aggregate node-level capacity targets in [`../01_architecture/05_hardware_and_targets.md`](../01_architecture/05_hardware_and_targets.md) §7 use slightly different CPU/GPU split assumptions (e.g., ENCODE p50 ≤ 12 ms CPU); both are MUST for their respective scopes.
+> **Note:** aggregate node-level capacity targets in [`../01_architecture/05_hardware_and_targets.md`](../01_architecture/05_hardware_and_targets.md) §7 state the same operations split by write path (e.g. ENCODE p50 ≤ 12 ms on the CPU-embedded text path). Where a single number here disagrees with that split, the split is authoritative, as the precedence note at the head of this file records.
 
 ### 2.2 typed graph — entity operations
 
-Measured at 100K entities per shard. Workload assumptions in §1 apply.
+Specified at 100K entities per shard. Workload assumptions in §1 apply.
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | ENTITY_CREATE | 1 ms | 3 ms | 5 ms | 10 ms |
 | ENTITY_GET | 0.5 ms | 1 ms | 2 ms | 5 ms |
@@ -50,14 +56,20 @@ Measured at 100K entities per shard. Workload assumptions in §1 apply.
 | ENTITY_UNMERGE | 5 ms | 15 ms | 25 ms | 50 ms |
 | ENTITY_TOMBSTONE | 1 ms | 3 ms | 5 ms | 10 ms |
 | ENTITY_LIST (limit=100, prefix filter) | 2 ms | 5 ms | 10 ms | 20 ms |
-| ENTITY_RESOLVE (tier 1 — exact / alias) | 0.5 ms | 1 ms | 2 ms | 5 ms |
-| ENTITY_RESOLVE (tier 2 — trigram fuzzy) | 5 ms | 15 ms | 30 ms | 60 ms |
+| ENTITY_RESOLVE (tiers 1–2 — exact / alias) | 0.5 ms | 1 ms | 2 ms | 5 ms |
+| ENTITY_RESOLVE (tier 3 — trigram fuzzy) | 5 ms | 15 ms | 30 ms | 60 ms |
+
+The resolver gauntlet is **ten steps**, numbered as the module numbers them: 1 Exact, 2 Alias, 3 Cross-type exact, 4 Trigram fuzzy, 5 Token-containment coref, 6 Diminutive coref, 7 Retroactive nickname absorption, 8 Embedding (entity HNSW + cosine), 9 Disambiguation (second opinion, LLM-backed, consulted in both directions), 10 Create (`crates/brain-extractors/src/resolver.rs:1-85`).
+
+The rows above are grouped by **reported tier**, which is coarser than the step list: `ResolutionTier` has six variants (`resolver.rs:187-208`) and `Fuzzy` is **never produced** — the trigram step aliases and reports `Alias`. So the `Alias` row covers steps 2 and 4 through 7, which share a latency profile because steps 4-7 all work off the same trigram candidate set.
 
 ### 2.3 typed graph — statement operations
 
-Measured at 1M statements per shard. Workload assumptions in §1 apply.
+Specified at 1M statements per shard. Workload assumptions in §1 apply.
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | STATEMENT_CREATE (Fact, 3 evidence) | 2 ms | 5 ms | 10 ms | 25 ms |
 | STATEMENT_CREATE (Preference, auto-supersede) | 3 ms | 8 ms | 15 ms | 30 ms |
@@ -75,9 +87,11 @@ CREATE numbers assume the inline evidence path (≤ 8 evidence entries) and ~7 s
 
 ### 2.4 typed graph — relation operations
 
-Measured at 1M relations per shard. Workload assumptions in §1 apply.
+Specified at 1M relations per shard. Workload assumptions in §1 apply.
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | RELATION_CREATE (any cardinality, ≤ 5 evidence) | 3 ms | 8 ms | 15 ms | 30 ms |
 | RELATION_CREATE (ManyToOne auto-supersede) | 4 ms | 10 ms | 20 ms | 40 ms |
@@ -96,8 +110,8 @@ TRAVERSE numbers assume default `max_branching_factor = 1000` per [`../13_retrie
 
 ### 2.5 typed graph — deferred targets
 
-- **ENTITY_RESOLVE (tier 3 — embedding HNSW)** is wired into the resolver (embed-on-create + top-k entity-HNSW search under a scope+type filter); what remains is the reference-hardware measurement, like every other §19.02 target. Target: p50 ≤ 5 ms at 100K entities, ≤ 50 ms at 1M.
-- **ENTITY_RESOLVE (tier 4 — LLM)** lands here with the LLM extractor. Latency is gated by the model + cache hit-rate; target is "tail under 1 s with cache warm, queued under 5 s cold."
+- **ENTITY_RESOLVE (tier 4 — embedding HNSW)** is wired into the resolver (embed-on-create + top-k entity-HNSW search under a scope+type filter); what remains is the reference-hardware measurement, like every other §19.02 target. Target: p50 ≤ 5 ms at 100K entities, ≤ 50 ms at 1M.
+- **ENTITY_RESOLVE (tier 5 — disambiguate, LLM-backed)** is live, not pending: an embedding candidate in the ambiguous partial-match band goes to the pluggable disambiguator for a second opinion, and `ResolutionTier::Disambiguated` is a real outcome (`crates/brain-extractors/src/resolver.rs:52-66,187-208`). Only its target is open. Latency is gated by the model and the cache hit-rate; target is "tail under 1 s with cache warm, queued under 5 s cold."
 - **Statement HNSW semantic search** — gated on the embedding worker populating the HNSW. Brain writes / reads the table inline; the semantic-search target lands with the worker.
 - **Cross-shard RELATION_TRAVERSE** — gated on the query router. Brain ships same-shard only.
 - **Query routing (RRF fusion across retrievers)** — gated on the query router.
@@ -108,7 +122,9 @@ TRAVERSE numbers assume default `max_branching_factor = 1000` per [`../13_retrie
 Measured at 50-definition schema documents (typical user-facing
 schema size). Workload in §1 applies.
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | SCHEMA_UPLOAD (parse + validate + persist) | 5 ms | 15 ms | 30 ms | 60 ms |
 | SCHEMA_VALIDATE (parse + validate only) | 3 ms | 10 ms | 20 ms | 40 ms |
@@ -125,7 +141,9 @@ secondary writes (entity_types, predicates, relation_types entries).
 Measured at single-extractor dispatch over a 4 KiB memory body.
 Workload in §1 applies.
 
-| Operation | p50 | p95 | p99 | p99.9 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p95 target | p99 target | p99.9 target |
 |---|---|---|---|---|
 | Pattern extractor (regex match + project) | 30 µs | 70 µs | 100 µs | 300 µs |
 | Classifier extractor (feature + inference) | 5 ms | 10 ms | 15 ms | 30 ms |
@@ -149,7 +167,9 @@ LLM extractor latency is dominated by external API round-trip
 times. CI benches use mock HTTP servers; production deployments
 set their own SLOs and instrument via the audit table.
 
-| Operation | p50 | p99 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.** The provider rows are additionally bounded by an external API, so they are a target for Brain's share of the path and an expectation for the provider's.
+
+| Operation | p50 target | p99 target |
 |---|---|---|
 | `LlmExtractor::predict` (cache hit) | 1 ms | 5 ms |
 | `LlmExtractor::predict` (cache miss, claude-haiku) | 600 ms | 3 s |
@@ -185,7 +205,9 @@ Filters and BM25 parameters per [`../13_retrievers/02_lexical_retriever.md`](../
 The text-indexer workers maintain the indexes on the near-foreground
 priority lane; benches use shard-local scale.
 
-| Operation | p50 | p99 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p99 target |
 |---|---|---|
 | Memory @ 100K, single-term | 10 ms | 50 ms |
 | Memory @ 100K, multi-term + filter | 15 ms | 70 ms |
@@ -209,7 +231,9 @@ plus the cross-cutting operations.
 Per-retriever single-call latency (sourced from the per-retriever
 specs in [`../13_retrievers/`](../13_retrievers/)):
 
-| Retriever | Single-call p50 | Single-call p99 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Retriever | Single-call p50 target | Single-call p99 target |
 |---|---|---|
 | `SemanticRetriever` (Memory or Statement, push-down filters) | 5 ms | 25 ms |
 | `SemanticRetriever` `Both` corpora | 8 ms | 35 ms |
@@ -221,7 +245,9 @@ specs in [`../13_retrievers/`](../13_retrievers/)):
 
 query end-to-end (parallel retrievers + RRF + filter):
 
-| Operation | p50 | p99 |
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
+| Operation | p50 target | p99 target |
 |---|---|---|
 | Retrieval, 3-retriever, push-down filters | 10 ms | 50 ms |
 | Retrieval, 3-retriever, post-fusion filters only | 15 ms | 70 ms |
@@ -266,15 +292,21 @@ For RECALL p99 = 20 ms, time is spent:
 - Text fetch (if requested): ~3-5 ms.
 - Response framing: ~0.5 ms.
 
-Total: 13-30 ms across cases. The 20 ms p99 is achievable.
+Total: 13-30 ms across cases. The 20 ms p99 target is reachable from this budget. Both the budget and the total are targets; neither line has been measured end to end.
 
-**The embedder line is the one that decides whether the rest matters.** On a cache miss it is the largest single term, and it is a *per-core* cost: the encode is handed to the shard executor's blocking pool, whose intra-op workers inherit that thread's CPU affinity, so Candle's matmul fan-out is confined to the shard's own core rather than spreading across the box (`crates/brain-ops/src/embedding.rs:16-61`). Nothing batches it either — the CPU dispatcher runs each request through the model independently and assembles no batches (`crates/brain-embed/src/dispatcher/cpu.rs:1-7`).
+**The embedder line is the one that decides whether the rest matters.** On a cache miss it is the largest single term, and the shape of that term is set by two mechanisms a reader has to hold together.
 
-Three consequences follow, and they govern every throughput figure below:
+**A write's forward pass is batched, per shard, with no timer.** A text ENCODE queues its text on a shard-local queue and then either collects the next batch or waits for the batch already inside the model to collect it; every text waiting when the model frees up goes through in one pass (`crates/brain-ops/src/embedding.rs:205-243`, reached from `crates/brain-ops/src/handlers/encode.rs:229`). The window is adaptive because a batch is exactly what arrived during the previous pass, so a lone request under no load collects a batch of one and waits on nothing, while a loaded shard turns most of each pass into extra rows instead of extra passes. The model surface itself assembles nothing — the CPU dispatcher honours a batch its caller already holds and never waits for one to form (`crates/brain-embed/src/dispatcher/cpu.rs:1-7,27-33`) — so the batching lives in the shard, not the dispatcher.
 
-1. **The ~15 ms miss is a single-core forward-pass figure**, so it scales with that core's capability and with input length — not with core count. A wider machine buys more shards, each with its own embedder lane; it does not make this line shorter.
+**One pass's fan-out width is settled once, for the process, from cores ÷ shards.** Candle's matmul split and the rayon pool that runs the pieces both read `RAYON_NUM_THREADS`, and the server writes it once at startup before the model loads and before any shard spawns, so both halves take one number instead of each guessing the host's core count (`crates/brain-server/src/machine.rs:253,256-305`; the per-thread pool is built from that value at `crates/brain-ops/src/embedding.rs:26-53`). At the default shard count of one per core less one the width is 1. Shard executors themselves are never pinned — placement is `Placement::Unbound`, and no configuration key asks for a fixed core (`crates/brain-server/src/shard/mod.rs:2965-2969`).
+
+Three consequences follow, and they govern every throughput target below:
+
+1. **The ~15 ms miss is a single-pass figure at a fan-out width of one**, so it scales with that core's capability and with input length, not with core count. A wider machine buys more shards, each with its own embedder lane, and raises the settled width only when cores outrun shards.
 2. **The cache-hit/miss split is the dominant lever on RECALL p99**, which is why the embedder cache hit-rate target (§15 of Resource Targets) is a performance requirement and not merely a cost one.
 3. **Reproducing this breakdown on unlike hardware requires re-measuring this line first.** It is the term most sensitive to ISA and clock, and the `brain-embed` throughput bench deliberately asserts *no* absolute gate for exactly that reason, treating the machine-local Criterion baseline as the real regression signal (`crates/brain-embed/benches/throughput.rs:3-6`).
+
+One set of figures here **is** measured, and is the only measurement in this file. On ten cores with one shard, driving ENCODE through the real dispatch path, the rayon pool width and candle's matmul split were varied independently and gave p50s of 46.0 ms at 10 and 10, 26.4 ms at 10 and 1, 30.2 ms at 1 and 10, and 20.7 ms at 1 and 1 (`crates/brain-server/src/machine.rs:285-291`). That is a p50 on one development machine, not a p99 and not reference hardware; it is recorded because it is why one shared width is the mechanism rather than two settings that can disagree.
 
 ## 4. The cold-cache numbers
 
@@ -381,27 +413,18 @@ Benchmarks run multiple times; report median + std dev.
 
 ## 14. The "above 10M memories" trade
 
-At 10M memories:
+Expected at 10M memories, as a target rather than a measurement:
 
-- HNSW search increases to ~5-10 ms.
-- p99 RECALL: ~30-40 ms (vs 20 ms at 1M).
+- HNSW search rising to ~5-10 ms.
+- RECALL p99 target relaxing to ~30-40 ms, against 20 ms at 1M.
 
-This is acceptable; Brain works at scale, with degraded latency.
-
-The targets are for 1M; 10M is "supported but slower".
+The acceptance scale is 1M; 10M is "supported but slower".
 
 ## 15. The acceptance check
 
-Brain is accepted if all p99 targets are met:
+The intended check, for each operation: run a 10-minute load test on reference hardware, capture the p99, and compare it to the target.
 
-```
-For each operation:
-  Run a 10-minute load test.
-  Capture p99 latency.
-  Verify ≤ target.
-```
-
-The full benchmark suite runs nightly in CI.
+**This check has never been run, and nothing runs it automatically.** There is no nightly benchmark suite: CI runs the test sweep, miri on the storage layer, and `cargo audit`, and the perf workflow is manual-dispatch only and asserts no bound (§2.11, [`04_benchmark_methodology.md`](04_benchmark_methodology.md) §17). A p99 result therefore does not exist for any operation in this file.
 
 ## 16. The trade-offs
 
@@ -467,6 +490,8 @@ The throughput targets Brain v1 must meet.
 
 ## 1. Per-shard targets
 
+> **Every number in the table below is a target awaiting measurement, not an observed result.**
+
 | Operation | Target (ops/sec/shard) |
 |---|---|
 | ENCODE | ≥ 5,000 |
@@ -506,7 +531,7 @@ Brain absorbs bursts above sustained by **queueing**, not by shedding:
 - 2× sustained for 10 seconds: tolerated, latency rises.
 - 5× sustained for 1 second: tolerated, latency rises further.
 
-**There is no request-level load shedding and no rate limiter.** A shard admits up to its in-flight bound (15 at shipped defaults, §7) and then *parks* on its request channel until a permit frees. Parking the receive also parks the cheap requests behind it — Ping, slot allocation — and that is the deliberate trade: in-order service of a saturated shard was preferred over a second scheduling lane with unreasoned starvation behaviour (`crates/brain-server/src/shard/mod.rs:5014-5020`).
+**There is no request-level load shedding and no rate limiter.** A shard admits up to its in-flight bound (15 at shipped defaults, §7) and then *parks* on its request channel until a permit frees. Parking the receive also parks the cheap requests behind it — Ping, slot allocation — and that is the deliberate trade: in-order service of a saturated shard was preferred over a second scheduling lane with unreasoned starvation behaviour (`crates/brain-server/src/shard/mod.rs:5075-5079`).
 
 What this means for a burst test: excess load appears as **latency**, never as rejections. There is no knee at which Brain starts refusing data-plane work to protect itself, so a burst that exceeds capacity is absorbed as queue depth for as long as clients keep waiting. Operators must detect saturation from latency and queue-depth signals, not from an error rate.
 
@@ -516,12 +541,12 @@ Admission control does exist, but one layer out and on connections rather than r
 
 ## 5. The "max throughput" exploration
 
-Beyond targets:
+Estimated ceilings, reasoned from the bottlenecks in §6 rather than measured:
 
-- Max sustained: ~20-50K ops/sec/shard for RECALL (bottleneck: HNSW search).
-- Max sustained: ~10-20K ops/sec/shard for ENCODE (bottleneck: WAL fsync).
+- RECALL: ~20-50K ops/sec/shard, bounded by HNSW search.
+- `ENCODE_VECTOR_DIRECT`: ~10-20K ops/sec/shard, bounded by WAL fsync.
 
-These define the hard ceilings; targets are conservative below.
+A **text** ENCODE is not on this list: its ceiling is the per-core embedder rate (§6), orders of magnitude below either row. The targets in §1 sit conservatively below these estimates; neither the estimates nor the targets have been measured.
 
 ## 6. The bottleneck identification
 
@@ -550,7 +575,7 @@ The window is what bounds the amortisation, and it is deliberately short — ten
 - A write arriving alone pays one fsync and 100 µs of waiting for company that never comes.
 - Writes arriving concurrently coalesce, up to the point where either the window closes or 60 KiB of records have accumulated.
 
-Concurrency inside the window is therefore the whole mechanism, and the shard's request admission is sized from this configuration so the two cannot drift: the in-flight bound is `max_batch_bytes / 4 KiB` — **15** at shipped defaults, with 4 KiB taken as the dominant `EncodePayload` record size — so the shard admits exactly as many concurrent requests as the fsync-amortisation window can use (`crates/brain-server/src/shard/mod.rs:4637-4650`). Widening the window and the batch budget widens the concurrency with them.
+Concurrency inside the window is therefore the whole mechanism, and the shard's request admission is sized from this configuration so the two cannot drift: the in-flight bound is `max_batch_bytes / 4 KiB` — **15** at shipped defaults, with 4 KiB taken as the dominant `EncodePayload` record size — so the shard admits exactly as many concurrent requests as the fsync-amortisation window can use (`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the window and the batch budget widens the concurrency with them.
 
 The payoff: a batch of *n* records costs one fsync instead of *n*, so ENCODE throughput can exceed the device's raw fsync rate. The ceiling is not the device, though — see §6: a text ENCODE's dominant cost is upstream of the WAL.
 
@@ -571,7 +596,7 @@ Two different quantities get conflated here, and they differ by four orders of m
 
 **Connections** are cheap and plentiful. The shipped caps are 4096 per node and 64 per source IP (`crates/brain-server/src/network/connection.rs:143-167`); a connection beyond them is refused at accept time and counted.
 
-**In-flight requests** are deliberately scarce. A shard holds at most `max_batch_bytes / 4 KiB` = **15** concurrent dispatches, derived from the WAL group-commit batch (§7), so a node's in-flight ceiling is 15 × shard count — tens, not hundreds of thousands. This is not an oversight to be raised: in-flight concurrency beyond what the fsync window can coalesce adds queueing without adding throughput, and the bound is what keeps the two in step.
+**In-flight requests** are deliberately scarce. A shard holds at most `max_batch_bytes / 4 KiB` = **15** concurrent dispatches, derived from the WAL group-commit batch (§7, `crates/brain-server/src/shard/mod.rs:4718,4725-4726`), so a node's in-flight ceiling is 15 × shard count — tens, not hundreds of thousands. This is not an oversight to be raised: in-flight concurrency beyond what the fsync window can coalesce adds queueing without adding throughput, and the bound is what keeps the two in step.
 
 So thousands of connections may be open while only tens of requests are executing, and the rest are parked (§4). Capacity planning should size connections and in-flight work separately; a client that needs more throughput per connection pipelines (§10) rather than expecting more concurrency per shard.
 
@@ -582,7 +607,7 @@ With pipelining (multiple requests in flight per connection):
 - Per-connection: ~10K ops/sec (vs ~1K without).
 - Aggregate: scales with the number of active connections, up to the per-shard in-flight bound (§9).
 
-Pipelining works because the shard imposes **no ordering** on replies: each dispatch is detached onto the shard's executor and the protocol correlates responses by `stream_id`, so a client may have several requests outstanding and receive them out of order (`crates/brain-server/src/shard/mod.rs:4980-4993`). A client that serialises request-response round trips is paying its full network latency per operation for no reason.
+Pipelining works because the shard imposes **no ordering** on replies: each dispatch is detached onto the shard's executor and the protocol correlates responses by `stream_id`, so a client may have several requests outstanding and receive them out of order (`crates/brain-server/src/shard/mod.rs:5040-5055`). A client that serialises request-response round trips is paying its full network latency per operation for no reason.
 
 ## 11. The "load step" test
 
@@ -656,7 +681,7 @@ Higher throughput typically means higher latency:
 
 Brain's design balances these by keeping the batching window very short relative to the latency targets: 100 µs, against ENCODE p99 budgets measured in tens of milliseconds, so the amortisation costs at most a fraction of a percent of the budget it protects (§7). The alternative — a tens-of-milliseconds window, which would coalesce far more aggressively — would consume the entire p99 target to save fsyncs.
 
-Operators who want a different balance tune `commit_window` and `max_batch_bytes` together, and should expect the shard's in-flight bound to move with them (§9): the two are derived from one another by design.
+`commit_window` and `max_batch_bytes` are the two knobs that set this balance, and the shard's in-flight bound is derived from the second (§9). **Neither is operator-tunable.** They are `GroupCommitConfig` defaults compiled into the binary (`crates/brain-storage/src/wal/group_commit.rs:47-59`); no `[wal]` section exists in `config/dev.toml` or `config/docker.toml`, and the config structs expose no field for them. Changing the balance is a code change, not a configuration change.
 
 ## 18. The reporting
 
@@ -671,28 +696,23 @@ Combined picture shows where Brain's "sweet spot" is.
 
 ## 19. The historical comparison
 
-Each release compares to previous:
+The reporting shape a release-over-release comparison would use. **The figures below are placeholders illustrating the format — they are not results, and no release has a measured ENCODE throughput:**
 
 ```
-Release 1.0:
-  ENCODE throughput: 5,200 ops/sec (target: 5,000) ✓
+<release>:
+  ENCODE throughput: <measured> ops/sec (target: 5,000) <pass/fail>
 
-Release 1.1:
-  ENCODE throughput: 5,500 ops/sec (target: 5,000) ✓ (+5.8%)
+<next release>:
+  ENCODE throughput: <measured> ops/sec (target: 5,000) <pass/fail> (<delta>)
 ```
 
-Improvements are tracked; regressions are flagged.
+Comparing like this needs the same machine on both sides, so a comparison across different runners says nothing. Nothing automates the capture; see §2.11.
 
 ## 20. The "future horizon"
 
-V1 is single-node; throughput per machine is the limit.
+Brain is a single-node server; throughput per machine is the limit, and the way to raise it is more shards on more cores (§15).
 
-A future clustered major version will scale across machines:
-
-- Linear scaling for read-heavy workloads.
-- Sub-linear for write-heavy (due to replication overhead).
-
-The targets in this spec are v1 single-node. Future versions will have their own.
+**Clustering and replication are not shipped and not planned.** There is no scale-out axis beyond the box, so every target here is a single-node target and there is no second set waiting on a distributed mode.
 
 ---
 
@@ -716,9 +736,9 @@ The 70% target leaves headroom for spikes. Sustained > 80% indicates need for sc
 
 ## 3. Memory targets
 
-For 1M memories per shard:
+For 1M memories per shard. **Every figure in the table is a budget, not a measurement:**
 
-| Component | RAM |
+| Component | RAM budget |
 |---|---|
 | HNSW index | ~150-200 MB |
 | Embedder model (BGE-small weights, loaded once and shared by every shard) | ~130 MiB |
@@ -742,7 +762,7 @@ For 10M memories per shard, RAM is significant — operators should size accordi
 
 ## 5. Disk targets
 
-For 1M memories:
+For 1M memories. The arena row is exact arithmetic; the rest are budgets, not measurements:
 
 | Component | Disk |
 |---|---|
@@ -811,22 +831,23 @@ Per node:
 - WAL files (per shard, multiple segments): ~20 per shard = 320.
 - redb files: 16.
 - Snapshots: 16.
-- Connections (file descriptors): up to 10K.
+- Connections (file descriptors): bounded by `max_connections`, **4096** at the shipped default (§9 of Throughput Targets).
 - Internal: ~50.
 
-Total: ~10K-12K file descriptors.
+Total: ~4.5K file descriptors at the shipped connection cap.
 
-Set ulimit accordingly: 65536 fd is comfortable.
+Set ulimit accordingly: 65536 fd is comfortable, and leaves room for a raised connection cap.
 
 ## 12. The "thread count"
 
 Brain uses minimal threads:
 
-- One Glommio thread per shard (executor), pinned to a fixed CPU when `pin_cpu` is configured and unbound otherwise (`crates/brain-server/src/shard/mod.rs:2916-2918`).
-- Per shard, a blocking-pool thread for embedding, plus that thread's own intra-op pool for the model's matmul fan-out. The intra-op pool is built lazily, one per blocking thread, and its workers inherit the blocking thread's CPU affinity — so it confines the fan-out to the shard's own core rather than providing parallelism (`crates/brain-ops/src/embedding.rs:16-38`). A process-global pool was rejected precisely because it would funnel every shard's embeds through one worker and serialise embedding across the node.
+- One Glommio thread per shard (executor). **It is never pinned**: placement is `Placement::Unbound`, so a shard's executor is schedulable on any core, and no configuration key asks for a fixed one (`crates/brain-server/src/shard/mod.rs:2965-2969`).
+- Per shard, a two-wide blocking pool, also unbound (`PoolPlacement::Unbound(2)`, `crates/brain-server/src/shard/mod.rs:3163`). Two rather than the core count because the pool is per executor and multiplies by the shard count; what is wanted is one lane a slow item cannot monopolise, not parallelism within a shard.
+- Per blocking thread, an intra-op pool for the model's matmul fan-out, built lazily on first use and reused. Its width comes from `RAYON_NUM_THREADS`, which the server settles once at startup from cores ÷ shards — 1 at the default shard count (`crates/brain-ops/src/embedding.rs:26-53`, `crates/brain-server/src/machine.rs:253,256-305`). A process-global pool was rejected because it would funnel every shard's embeds through one worker and serialise embedding across the node.
 - Tokio runtime for the connection layer (handful of threads).
 
-Total: ~20-30 threads for a 16-shard node, light in the sense that matters — the resident thread count is modest and, more importantly, no thread competes with a shard's reactor for its own core.
+Total: ~50-60 threads for a 16-shard node — one executor plus two blocking threads per shard, their intra-op pools, and the connection runtime. Modest, and sized so background fan-out does not outnumber the cores it runs on.
 
 ## 13. The context-switch rate
 
@@ -849,8 +870,10 @@ This is enough for parallel I/O without exhausting kernel resources.
 
 ## 15. The cache-hit-rate targets
 
+Both figures are targets, not measured rates.
+
 Embedder cache:
-- Hit rate ≥ 70% in steady state (typical workloads have repeating cues).
+- Hit rate ≥ 70% in steady state, on the assumption that typical workloads repeat cues.
 
 File system cache (kernel-managed):
 - Hit rate ≥ 90% for active data.

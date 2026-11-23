@@ -73,12 +73,14 @@ The WAL's group committer owns the active segment and batches records from all c
 
 1. Await the first record of a batch.
 2. Wait up to the commit window (100 µs default) for more, or until the buffer reaches `max_batch_bytes` (60 KiB default).
-3. One `flush_durable` — a single `pwritev2(RWF_DSYNC)` — for the whole batch.
+3. One `flush_durable` for the whole batch: `write_at` then `fdatasync`, both via io_uring on the shard's own executor.
 4. Signal every pending ack with its LSN.
 
-Group commit amortizes the fsync cost. Without it, each operation pays ~0.3 ms for fsync; with batches of 32, that's ~10 µs per operation. Concurrent dispatch is what makes a batch of more than one reachable under load: a second appender has to be able to arrive while the first is waiting.
+Group commit amortizes the fsync cost: one `fdatasync` is paid by the whole batch rather than by each record, so the per-operation share falls with the batch width. The arithmetic is the point; the per-fsync cost has not been measured here. Concurrent dispatch is what makes a batch of more than one reachable under load — a second appender has to be able to arrive while the first is waiting.
 
-Errors are sticky. After a failed flush the WAL is latched broken; every in-flight handle and every later append gets `WalBroken` for the life of the committer.
+That is **two** syscalls per batch, not one. A single `pwritev2(RWF_DSYNC)` would give the same durability in one call, and Glommio's typed `BufferedFile` API does not expose `RWF_DSYNC` — so the write path pays one extra syscall per batch, amortized across however many records the batch holds. The WAL also uses **no `O_DIRECT`**: these are buffered writes made durable by the explicit `fdatasync`, not uncached ones.
+
+Errors are sticky. After a failed flush the WAL is latched broken; every in-flight handle and every later append gets `WalBroken` **for the life of the process** — there is no reset short of restarting it.
 
 ## 7. The "writer is the source of truth" rule
 
@@ -159,11 +161,11 @@ Yields let other tasks (readers, background workers, other in-flight writes) run
 
 Resource use for the write path on one shard:
 
-- CPU: ~30-50% of the shard's core under sustained load.
-- Memory: a few MB (in-flight requests, WAL-drain channel, batch buffers), bounded by the admission permits and the 1024-record drain channel.
-- I/O: bounded by WAL fsync rate.
+- **CPU:** not measured, and not bounded by anything. No CPU budget is configured or enforced for the write path or for anything else; the only scheduling weight in the system is the 1 000/250 split between the request and worker task queues.
+- **Memory:** bounded by construction — the admission permits cap in-flight requests, and the WAL-drain channel is 1 024 records.
+- **I/O:** bounded by the WAL fsync rate.
 
-Other tasks share the remaining CPU. For a 16-thread server with 16 shards: each shard uses about half a core for writes; the rest is for reads.
+Other tasks share the same thread. Note the two things that are *not* bounded and can dominate: an index rebuild holds two copies of the graph with no ceiling, and a classifier forward pass is seconds of uninterruptible CPU — offloaded to the blocking pool precisely so it does not hold the reactor thread.
 
 ## 13a. The durable watermark
 
@@ -186,15 +188,13 @@ Three sources of LSNs never reach a redb commit, and none of them may be left ho
 
 Snapshot code reads the frontier between awaits while the writer and the drain are updating range state. The frontier is therefore an atomic, published beside a mutex-guarded reservation queue: the queue is protected, and the read never waits on an in-flight write.
 
-## 14. The exception: external writers (replication)
+## 14. There is no external writer
 
-For HA / replication, a "follower" shard takes writes from a "leader" shard, not from clients. The follower's writer applies replicated operations.
+**Replication, failover and clustering are not shipped and not planned.** Brain is a single-node server; see [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md).
 
-Brain doesn't currently have replication. A future addition would extend the writer model:
+So there is no leader/follower distinction, no follower writer, and no second path into a shard's state. The writer handle is the only way shard state is mutated, with no exception to carve out — which is why §10's invariant can be stated without qualification.
 
-- A leader writer takes client requests.
-- A follower writer takes replicated operations.
-- Both apply to the same shard's state — but they're never both active at once (one is leader, one is follower).
+The one place a cluster-shaped seam survives is the routing table, which is published through an `ArcSwap` so a future reconfiguration could swap it atomically. Nothing swaps it today: it is built once at startup.
 
 ## 15. The implications for clients
 
@@ -235,14 +235,14 @@ A shard signals readiness only once its WAL is open; a WAL IO failure, or the ex
 
 ## 19. The throughput math
 
-Per-shard throughput:
+Per-shard throughput **targets** — neither has been measured, and no p99 has ever been measured:
 
-- 10K ops/sec sustained (limited by WAL fsync + redb commits).
-- 30-50K ops/sec burst (with full batching, no fsync stall).
+- on the order of 10K ops/sec sustained, bounded by WAL fsync plus redb commits;
+- a higher burst rate with full batching and no fsync stall.
 
-The sustained figure is a commit-rate bound, not a dispatch bound: requests overlap, but every one of them passes through the same serialized transaction region, and the redb commit is a real fsync.
+What is structural rather than aspirational: the sustained bound is a commit-rate bound, not a dispatch bound. Requests overlap wherever they are waiting on I/O, but every one of them passes through the same serialized transaction region, and the redb commit is a real fsync.
 
-Scaling beyond per-shard limits: more shards. Per-shard performance is bounded; Brain's total throughput is N × per-shard.
+Scaling beyond the per-shard bound: more shards. Brain's total throughput is N × per-shard.
 
 ## 20. The summary
 
@@ -298,7 +298,7 @@ It is deliberately a wrapping counter. Nothing compares two generation numbers f
 
 HNSW has no efficient eager deletion, so a forgotten memory is **tombstoned** rather than removed. Its node stays in the graph and is filtered out at search time.
 
-The filter state is a bit-packed bitmap over the internal `u32` ids that the graph library returns — `Vec<u64>`, 64 bits per word, growing lazily so a fresh bitmap allocates nothing. At the per-shard ceiling of 10M memories it costs ~1.25 MB, where a `Vec<bool>` would cost 10 MB. Every operation is idempotent: setting an already-set bit, or clearing an already-clear one, is a no-op and does not perturb the count. The count itself is a running counter updated only on real bit transitions, so reading it is O(1) rather than an O(N/64) population count per request.
+The filter state is a bit-packed bitmap over the internal `u32` ids that the graph library returns — `Vec<u64>`, 64 bits per word, growing lazily so a fresh bitmap allocates nothing. At the design ceiling of 10M memories per shard it costs ~1.25 MB, where a `Vec<bool>` would cost 10 MB. Every operation is idempotent: setting an already-set bit, or clearing an already-clear one, is a no-op and does not perturb the count. The count itself is a running counter updated only on real bit transitions, so reading it is O(1) rather than an O(N/64) population count per request.
 
 Above the published bitmap sits a **pending tombstone overlay** — a set of ids tombstoned since the last publish. The overlay wins everywhere: a search excludes those ids from the main graph's results before merging in the pending tier, and the presence and tombstone predicates consult the overlay first.
 
@@ -370,13 +370,13 @@ When the writer changes a data structure, readers shouldn't see partial state. T
 
 ## 2. Where publication is needed
 
-In Brain:
+Brain uses `ArcSwap` in three places:
 
-- **HNSW state**: when the writer adds nodes or rebuilds the graph, readers must see consistent snapshots.
-- **Routing tables**: when shards are added/removed, requests must be routed consistently.
-- **Configuration**: when settings change, operations should see one config or the other.
+- **The vector index**: a publish replaces the whole `MainEpoch`, so readers always see a consistent, immutable generation. This is the only one that swaps during normal operation.
+- **The lexical index's open handles**: the tantivy shard and its readers sit behind one `ArcSwap` so a rebuild can replace the whole open-index state at once.
+- **The routing table**: published this way so a future cluster reconfiguration could swap it without restarting connections. **Nothing swaps it today** — it is built once at startup and read per request.
 
-Each of these uses ArcSwap for atomic publication.
+Configuration is **not** one of them. There is no hot-reload: every value is read once at startup and kept for the life of the process, so there are never two configs to choose between.
 
 ## 3. The ArcSwap pattern
 
@@ -431,52 +431,32 @@ Cheap enough to be in any code path.
 
 ## 6. The frequency of publication
 
-For HNSW, publication happens:
+**There is no publication interval.** No timer publishes the index, and no value configures a cadence.
 
-- Periodically (every 10 ms by default).
-- After every major change (e.g., a maintenance rebuild's swap).
-- On-demand for read-after-write (the writer publishes immediately).
+A publish happens when a flush rebuild runs: either the maintenance worker's five-minute cycle deciding `FullRebuild`, or `POST /v1/rebuild-ann`. Routine inserts do not publish at all — they land in the pending buffer, where a search brute-forces them at exact cosine.
 
-Periodic publication amortizes the build cost. Each publication captures recent inserts.
+**Nothing publishes for read-after-write**, because nothing needs to: the pending tier is searched alongside the published main, so a fresh vector is found before any publish folds it in (§17).
 
 ## 7. The pending buffer pattern
 
-Between publications, the writer accumulates changes in a "pending buffer":
+Between publishes, inserts accumulate in a pending buffer held beside the published main:
 
 ```rust
-struct WriterState {
-    published: Arc<HnswState>,
-    pending: Vec<PendingInsert>,
+struct SharedHnsw {
+    main: Arc<ArcSwap<MainEpoch>>,       // immutable published index + generation
+    pending: Arc<RwLock<PendingBuffer>>, // inserts/tombstones not yet folded in
 }
 ```
 
-On each insert, the writer adds to `pending`. Periodically, it merges:
+An insert takes the `RwLock` and appends; a search reads both tiers and merges. A publish folds the buffer in and drains it in one step (`flush_with_rebuild`).
 
-```rust
-fn merge_pending(&mut self) {
-    let mut new_state = (*self.published).clone();   // Deep clone
-    for insert in self.pending.drain(..) {
-        new_state.apply(insert);
-    }
-    let new_arc = Arc::new(new_state);
-    self.hnsw_swap.store(new_arc.clone());
-    self.published = new_arc;
-}
-```
+## 8. There is no structural sharing
 
-This is "publication via copy-on-write".
+A publish does **not** share any part of the previous graph. It builds a whole new index from the folded vector set and swaps the pointer — the old generation and the new one have nothing in common, which is exactly why `Arc`'s refcount is sufficient for reclamation (no interior node is reachable from both).
 
-## 8. The "deep clone" cost
+Nor does it deep-clone the previous graph, because it never reads it: the vectors come from redb plus the pending buffer, not from the index being replaced.
 
-Cloning an HNSW state for ~1M nodes is expensive (~150 MB of memory + the clone time). Brain does not actually deep-clone for routine inserts.
-
-Instead, the HNSW supports incremental publication:
-
-- The writer mutates a private "draft" state.
-- The draft shares immutable parts with the published state (structural sharing via Arc).
-- When ready to publish, the new state is wrapped in an Arc and swapped.
-
-This is the "persistent data structure" pattern. The HNSW implementation (or Brain's wrapper around hnsw_rs) supports this.
+So neither "copy-on-write" nor the persistent-data-structure pattern describes this. Brain's wrapper around `hnsw_rs` offers no incremental publication and no draft state, and the cost of a publish is the cost of **building** a fresh index over the live set — which is why routine inserts answer from the pending tier instead of publishing.
 
 ## 9. The implementation reality
 
@@ -512,14 +492,9 @@ This is critical for predictable latency.
 
 ## 12. The "many publications" cost
 
-If the writer publishes very frequently (e.g., on every insert), the cost is:
+Publishing per insert would mean **rebuilding the whole index per insert** (§8), not merely paying for a pointer swap. The swap itself is a single atomic store; the build is the cost.
 
-- Per-publish: ~50 ns for the swap, plus the Arc clone overhead.
-- Per-read: same cost (load is symmetric to store).
-
-But the writer would be allocating and freeing Arcs constantly — heap pressure.
-
-So Brain does not publish per-insert. Publications are batched: after a window of inserts, one publication.
+So Brain does not publish per insert. An insert goes to the pending buffer, and a publish happens only when a flush rebuild runs. The pending tier's own cost is what bounds how long that can be put off: it is brute-forced at exact cosine on every search, so keeping it small is the reason to fold it in at all.
 
 ## 13. The publication ordering
 
@@ -537,9 +512,9 @@ A reader holds a reference loaded before a publication:
 
 ## 15. The "publication can fail" question
 
-If the writer can't allocate the new state (OOM during clone), the publication is skipped. The old state remains active. The writer logs the error and tries again later.
+If the new index cannot be built or allocated, the publish does not happen: `flush_with_rebuild` publishes only on success, so the old generation stays live and keeps serving, and the pending buffer is **not** drained — nothing is lost.
 
-In practice, OOM in this path is very rare. Brain provisions generously.
+The failure surfaces as an error on the maintenance worker's cycle (`brain_worker_errors_total`), and the next cycle tries again five minutes later. Nothing bounds the memory a rebuild may need, so under sustained pressure it keeps failing on that cadence rather than degrading in some other way.
 
 ## 16. The "no GC pause" guarantee
 

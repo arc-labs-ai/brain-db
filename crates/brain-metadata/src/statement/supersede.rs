@@ -15,6 +15,7 @@ use brain_core::{Statement, SubjectRef};
 use brain_core::{StatementId, StatementKind};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 
@@ -176,6 +177,15 @@ pub fn statement_supersede(
         )?;
     }
 
+    // A superseded statement is retained as chain history but is no longer
+    // answerable — the read path refuses to project it — so it stops being a
+    // probe target in the question bridge. The replacement generates its own
+    // questions through the embed queue.
+    statement_question_delete(wtxn, old_id).map_err(|err| match err {
+        StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
+        StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
+    })?;
+
     // Insert new statement + all indexes. The new row carries the new
     // utterance's session (auto-supersede within `statement_create` passes
     // its create session through; the explicit supersede paths pass the
@@ -276,5 +286,165 @@ mod tests {
         match err {
             JudgeError::Transport(_) | JudgeError::Parse(_) => {}
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod question_vector_tests {
+    use redb::ReadableTable;
+
+    use super::statement_supersede;
+    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::schema::predicate::predicate_intern;
+    use crate::statement::crud::{statement_create, statement_get};
+    use crate::statement_question::ops::statement_question_put;
+    use crate::tables::scope::{DeclScope, RowScope};
+    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
+    use brain_core::{
+        Entity, EntityId, EntityType, EvidenceRef, ExtractorId, PredicateId, SessionId, Slot,
+        Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+    };
+
+    fn test_scope() -> RowScope {
+        RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        (dir, db)
+    }
+
+    fn make_entity(db: &mut crate::MetadataDb, name: &str) -> EntityId {
+        let id = EntityId::new();
+        let entity = Entity::new_active(
+            id,
+            EntityType::PERSON_ID,
+            name.to_string(),
+            normalize_name(name),
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = db.write_txn().unwrap();
+        entity_put(&wtxn, test_scope(), SessionId::DEFAULT, &entity).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn intern_fact(db: &mut crate::MetadataDb, name: &str) -> PredicateId {
+        let wtxn = db.write_txn().unwrap();
+        let id = predicate_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            name,
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn fresh_fact(subject: EntityId, predicate: PredicateId, value: &str) -> Statement {
+        Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(value.into())),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1_700_000_000_000_000_000,
+            1,
+        )
+    }
+
+    fn question_rows(db: &crate::MetadataDb, id: StatementId) -> usize {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+        let prefix = id.to_bytes();
+        table
+            .iter()
+            .unwrap()
+            .filter(|entry| {
+                let (key, _) = entry.as_ref().unwrap();
+                key.value()[..16] == prefix
+            })
+            .count()
+    }
+
+    fn create(db: &mut crate::MetadataDb, statement: &Statement) {
+        let wtxn = db.write_txn().unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, statement, 1).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn supersede_removes_the_old_rows_question_vectors() {
+        let (_dir, mut db) = open_db();
+        let subject = make_entity(&mut db, "supersede-subject");
+        let predicate = intern_fact(&mut db, "supersede-predicate");
+        let old = fresh_fact(subject, predicate, "old");
+        let unrelated = fresh_fact(
+            make_entity(&mut db, "supersede-unrelated"),
+            intern_fact(&mut db, "supersede-unrelated-p"),
+            "unrelated",
+        );
+        create(&mut db, &old);
+        create(&mut db, &unrelated);
+        let wtxn = db.write_txn().unwrap();
+        for index in 0..3 {
+            statement_question_put(&wtxn, old.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        }
+        for index in 0..2 {
+            statement_question_put(&wtxn, unrelated.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let new = fresh_fact(subject, predicate, "new");
+        let wtxn = db.write_txn().unwrap();
+        let returned =
+            statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
+        wtxn.commit().unwrap();
+
+        // A superseded statement is retained as chain history but is no longer
+        // answerable: the read path refuses to project it, so its question
+        // vector could only consume a probe slot and never answer.
+        assert_eq!(returned, new.id);
+        assert_eq!(question_rows(&db, old.id), 0);
+        assert_eq!(question_rows(&db, unrelated.id), 2);
+    }
+
+    #[test]
+    fn supersede_leaves_the_new_rows_question_vectors_alone() {
+        let (_dir, mut db) = open_db();
+        let subject = make_entity(&mut db, "supersede-chain-subject");
+        let predicate = intern_fact(&mut db, "supersede-chain-predicate");
+        let old = fresh_fact(subject, predicate, "old");
+        create(&mut db, &old);
+        let new = fresh_fact(subject, predicate, "new");
+        let wtxn = db.write_txn().unwrap();
+        for index in 0..3 {
+            statement_question_put(&wtxn, old.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        }
+        for index in 0..2 {
+            statement_question_put(&wtxn, new.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let wtxn = db.write_txn().unwrap();
+        statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
+        wtxn.commit().unwrap();
+
+        assert_eq!(question_rows(&db, old.id), 0);
+        assert_eq!(question_rows(&db, new.id), 2);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            statement_get(&rtxn, old.id).unwrap().unwrap().superseded_by,
+            Some(new.id),
+            "the retired row must point at its replacement",
+        );
     }
 }

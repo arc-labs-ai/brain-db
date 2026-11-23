@@ -20,3 +20,6 @@ smallvec.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# The resolved sizing table is asserted field-by-field through the same
+# serialization the admin surface serves.
+serde_json.workspace = true

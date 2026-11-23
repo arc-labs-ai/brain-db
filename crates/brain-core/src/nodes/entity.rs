@@ -17,10 +17,10 @@ use crate::ids::{EntityId, EntityTypeId};
 
 /// Free-form per-entity key/value attribute bag.
 ///
-/// Currently an opaque `Vec<u8>` (an rkyv-encoded
-/// `BTreeMap<String, Value>` once the schema DSL lands). The
-/// newtype isolates callers from the encoding so typed accessors can
-/// be added later without changing the public field type.
+/// An opaque `Vec<u8>`: the substrate stores the caller's bytes verbatim
+/// and interprets none of them. A schema's declared attributes are
+/// advisory — nothing here validates the blob against them. Capped at
+/// [`Self::MAX_BYTES`].
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct EntityAttributes(pub Vec<u8>);
 
@@ -70,9 +70,11 @@ impl From<EntityAttributes> for Vec<u8> {
 // EntityType — registry entry for a user-declared (or built-in) entity type.
 // ---------------------------------------------------------------------------
 
-/// A registered entity type. Currently only the built-in `Person`
-/// type exists (seeded by `MetadataDb::open`); the schema DSL
-/// adds user-declared types via `SCHEMA_UPLOAD`.
+/// A registered entity type. Six are seeded from the embedded system
+/// schema at `MetadataDb::open`, taking ids 1..=6 in source order:
+/// Person, Organization, Project, Event, Place, Concept. User-declared
+/// types arrive via `SCHEMA_UPLOAD` and are interned at `max(existing)
+/// + 1`, so they start at id 7.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntityType {
     pub id: EntityTypeId,
@@ -83,16 +85,18 @@ pub struct EntityType {
 }
 
 impl EntityType {
-    /// ID of the built-in `Person` type seeded by `MetadataDb::open`.
-    /// User-declared types start at `EntityTypeId(2)` so this slot
-    /// stays stable.
+    /// ID of the seeded `Person` type — the first entry in the system
+    /// schema, so this slot is stable across reopens.
     pub const PERSON_ID: EntityTypeId = EntityTypeId(1);
 
-    /// Canonical name of the built-in `Person` type.
+    /// Canonical name of the seeded `Person` type.
     pub const PERSON_NAME: &'static str = "Person";
 
     /// Build the canonical `Person` type record for a given creation
-    /// timestamp. Used by `MetadataDb::open`'s seed path.
+    /// timestamp.
+    ///
+    /// No production call site: `MetadataDb::open` seeds entity types by
+    /// applying the embedded system schema, not through this constructor.
     #[must_use]
     pub fn person(created_at_unix_nanos: u64) -> Self {
         Self {
@@ -113,15 +117,14 @@ impl EntityType {
 /// Field semantics:
 ///
 /// - `id` — immutable; survives renames.
-/// - `entity_type` — the registry entry this entity instantiates;
-///   mutation requires `RETYPE_ENTITY`.
+/// - `entity_type` — the registry entry this entity instantiates. Fixed
+///   at create: no wire op changes it.
 /// - `canonical_name` — primary display name. Mutable; old values
 ///   move into `aliases` on rename.
 /// - `normalized_name` — lowercased + whitespace-collapsed form for
 ///   exact-match lookup (`entity_by_canonical_name` index).
-/// - `aliases` — alternative names that resolve to this entity. Length
-///   caps at 32 by default; not enforced in the value type (the CRUD
-///   layer enforces).
+/// - `aliases` — alternative names that resolve to this entity. Deduped
+///   on normalized form; the count is not capped.
 /// - `attributes` — opaque blob; typed accessors come with the schema DSL.
 /// - `mention_count` — denormalized count of memories referencing
 ///   this entity; maintained by the `entity_put` paths.

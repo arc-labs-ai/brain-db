@@ -2,16 +2,16 @@
 //!
 //! Routes:
 //! - `POST /v1/diagnostics/profile?shard=N[&duration_secs=D]` → 501.
-//!   The real Glommio profiler is not yet wired; operators today
-//!   can run `perf record` against the server PID.
+//!   No profiler is wired; `perf record` against the server PID is
+//!   the available route.
 //! - `GET /v1/diagnostics/debug-snapshot?shard=N` → 200 + JSON.
 //!   Populates `workers` (from `scheduler_snapshot`), `pending_requests`
 //!   (the shard's dispatch-queue depth), `derivation_queue` (the durable
 //!   extraction backlog — a different queue from `pending_requests`),
 //!   and `in_memory_state_summary` (HNSW + arena/WAL/metadata counters).
-//!   The two fields still in `deferred[]` — `active_tasks` and
-//!   `recent_errors` — need runtime primitives that do not exist yet
-//!   (see the module for the design).
+//!   `active_tasks` and `recent_errors` are reported in `deferred[]`:
+//!   each needs a runtime primitive that does not exist (see
+//!   [`DEFERRED_FIELDS`]).
 
 mod debug_snapshot;
 mod profile;
@@ -19,7 +19,7 @@ mod profile;
 pub use debug_snapshot::debug_snapshot;
 pub use profile::profile;
 
-/// Spec'd debug-snapshot fields not yet populated in v1. Each needs a
+/// Debug-snapshot fields the handler does not populate. Each needs a
 /// runtime primitive Brain does not have:
 ///
 /// - `active_tasks` — a per-shard registry of in-flight spawned tasks.

@@ -68,7 +68,7 @@ pub struct CheckpointMeta {
     pub metadata_version_at_checkpoint: u64,
 
     /// Unix nanoseconds at the moment the checkpoint worker began
-    /// step 1 of (the `CHECKPOINT_BEGIN` write).
+    /// step 1 (the `CHECKPOINT_BEGIN` write).
     pub started_at_unix_nanos: u64,
 
     /// Unix nanoseconds at the moment the checkpoint worker finished

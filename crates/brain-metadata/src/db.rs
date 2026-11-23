@@ -1,5 +1,5 @@
-//! `MetadataDb` — the public composition layer over the 13 tables in
-//! `crate::tables`.
+//! `MetadataDb` — the public composition layer over the main metadata
+//! database's tables in `crate::tables`.
 //!
 //! ## Surface
 //!
@@ -267,8 +267,7 @@ mod tests {
 
     /// The system schema seeds the six built-in entity types in
     /// declaration order: Person, Organization, Project, Event,
-    /// Place, Concept. Person stays at id 1 (`EntityType::PERSON_ID`)
-    /// for back-compat with the original single-entity seed.
+    /// Place, Concept. Person is id 1 because `EntityType::PERSON_ID` pins it.
     const SEEDED_ENTITY_TYPES: &[(u32, &str)] = &[
         (1, "Person"),
         (2, "Organization"),

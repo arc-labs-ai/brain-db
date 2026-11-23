@@ -44,9 +44,10 @@ use tokio::net::TcpListener;
 use crate::router::Router;
 use crate::tcp::{bind as tcp_bind, BindConfig};
 
-/// Builder for an HTTP server. Type-state is unenforced for now;
-/// the only required step is providing a `Router`. Limits and
-/// bind-config default to spec values.
+/// Builder for an HTTP server. Not type-state: the only required step
+/// is providing a `Router`, and omitting it panics in
+/// [`HttpServer::listen`] rather than failing to compile. Limits and
+/// bind-config take their documented defaults.
 pub struct HttpServer {
     addr: SocketAddr,
     router: Option<Router<hyper::body::Incoming>>,
@@ -96,6 +97,10 @@ impl HttpServer {
     /// # Errors
     ///
     /// Returns [`crate::Error::Io`] if the listener cannot be bound.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no `Router` was provided.
     pub async fn listen(self) -> crate::Result<BoundServer> {
         let router = self
             .router

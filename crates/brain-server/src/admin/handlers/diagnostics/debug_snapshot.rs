@@ -1,7 +1,7 @@
 //! `GET /v1/diagnostics/debug-snapshot?shard=N` — partial snapshot of
 //! per-shard runtime state.
 //!
-//! v1 populates:
+//! Populated:
 //! - `workers` from `scheduler_snapshot()`,
 //! - `pending_requests` from the shard's dispatch-queue depth
 //!   (`ShardHandle::queue_depth`),
@@ -13,8 +13,8 @@
 //! executor, the second is memories waiting minutes-to-hours to be
 //! turned into graph. Summing or conflating them hides both.
 //!
-//! The remaining spec'd fields (`active_tasks`, `recent_errors`) are
-//! flagged in `deferred[]` — see the module doc for why.
+//! `active_tasks` and `recent_errors` are not populated; they are
+//! reported in `deferred[]` — see the module doc for what each needs.
 
 use std::fmt::Write as _;
 use std::sync::Arc;

@@ -1,11 +1,16 @@
 //! Merge-review-queue admin handlers — list pending proposals, approve,
 //! reject.
 //!
-//! These don't yet have wire opcodes; the CLI and future admin protocol
-//! layers call into the async functions directly. The approve / reject
-//! path submits through the unified writer so the underlying
-//! `merge_entity` call lands in WAL + redb in one atomic transaction;
-//! the list path is a plain read.
+//! There are no wire opcodes for these, and no production call site
+//! either: nothing in the tree invokes the three functions. The
+//! ambiguity-resolver worker, which is what actually promotes a
+//! proposal, stamps `AutoApplied` through its own write path and never
+//! comes through here.
+//!
+//! The approve / reject functions submit a `Phase::ApproveMerge` /
+//! `Phase::RejectMerge` through the unified writer, so the underlying
+//! `merge_entity` call would land in one redb transaction with the
+//! proposal's terminal stamp; the list path is a plain read.
 
 use crate::clock::now_unix_nanos;
 use brain_core::MergeId;

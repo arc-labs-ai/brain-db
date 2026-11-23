@@ -210,6 +210,7 @@ mod tests {
     const B: Binding<'static> = Binding {
         namespace: "acme",
         provider: "openai",
+        purpose: "chat",
     };
 
     #[test]

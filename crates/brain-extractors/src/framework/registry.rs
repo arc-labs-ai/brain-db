@@ -3,8 +3,12 @@
 //! One per shard. Built from the `EXTRACTORS_TABLE` rows on shard
 //! open and refreshed whenever `SCHEMA_UPLOAD` lands. Reads only —
 //! write access is the shard executor's responsibility. Extraction is
-//! always-on (C0): every registered extractor runs, with no per-tier
+//! always-on: every registered extractor runs. There is no per-tier
 //! enable/disable gate.
+//!
+//! The registry holds only what was registered into it. A rebuild from
+//! `EXTRACTORS_TABLE` rows alone drops the native temporal-expressions
+//! extractor, which carries no row; the caller re-registers it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,8 +43,8 @@ impl ExtractorRegistry {
 
     /// Iterate every registered extractor. Order is unspecified; the
     /// dispatcher applies its own ordering rules (e.g. dependency
-    /// topology). Extraction is always-on (C0), so every registered
-    /// extractor is enabled — there is no per-tier gate to filter on.
+    /// topology). Extraction is always-on, so every registered extractor
+    /// is enabled — there is no per-tier gate to filter on.
     pub fn iter_enabled(&self) -> impl Iterator<Item = &Arc<dyn Extractor>> {
         self.by_id.values()
     }

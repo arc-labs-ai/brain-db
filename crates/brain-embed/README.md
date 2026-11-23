@@ -15,6 +15,10 @@ computes a fingerprint over the model weights + tokenizer + config bytes so
 storage can detect cross-model byte drift, and offers a caching dispatcher to
 avoid re-embedding identical text.
 
+An embedder reached over the network implements the same `Dispatcher` trait from
+`brain-llm`, which depends on this crate. The edge runs that way so `reqwest`
+and `tokio` stay out of this one.
+
 ## Key modules
 
 | Module | Role |
@@ -22,7 +26,8 @@ avoid re-embedding identical text.
 | `model` | Inference pipeline: model load, tokenize, forward/pooling, L2-normalise. Exposes `ModelHandle`, `embed_text`/`embed_batch`, `VECTOR_DIM`, `MAX_TOKEN_LENGTH`. |
 | `dispatcher` | Caller-facing surface: `Dispatcher` trait, `CpuDispatcher`, `CachingDispatcher` (LRU), `BGE_QUERY_PREFIX`. |
 | `config` | `EmbedderConfig` — model path, device, dtype, warm-up. |
-| `fingerprint` | `compute_fingerprint` + blake3 helpers over weights/tokenizer/config. |
+| `fingerprint` | `compute_fingerprint` + blake3 helpers over weights/tokenizer/config, and `compute_api_fingerprint` over the measured vector-space identity and width of a model served over an API. |
+| `passes` | How many batches one shard may have inside its model at once, told to this crate at startup by whoever builds the shards. |
 | `error` | `EmbedError` taxonomy. |
 
 ## Where it fits

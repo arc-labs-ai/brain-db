@@ -1,6 +1,6 @@
 # 07. Embedding Layer
 
-> **TL;DR.** Brain owns the embedding model. Clients send text; the server runs BGE-small-en-v1.5 via candle to produce 384-dim L2-normalized vectors. Tokenization, inference, normalization, and an LRU cue cache live here, plus the model fingerprint that gates cross-model comparison and the migration procedure for switching models. Server-owned embedding gives semantic dedup, deterministic recall, cue caching, and per-deployment model lock-in that BYO-vector designs cannot match. The CPU model forward pass dominates request latency.
+> **TL;DR.** Brain owns the embedding model. Clients send text; the server runs BGE-small-en-v1.5 via candle on the CPU to produce 384-dim L2-normalized vectors, pooled from `[CLS]`. Tokenization, inference, normalization, and an LRU cue cache live here, plus the model fingerprint stamped on every stored vector. Server-owned embedding gives deterministic recall, cue caching, and per-deployment model lock-in that BYO-vector designs cannot match. The CPU model forward pass dominates request latency. A model migration is specified in this chapter and **not built**: nothing re-embeds a stored corpus, and nothing filters a query's candidates by fingerprint.
 
 ## Status
 
@@ -18,10 +18,10 @@ Layer L2 of the architecture (see [01.04](../01_architecture/04_layers.md)) — 
 
 - The chosen model (`bge-small-en-v1.5`) and the alternatives considered.
 - The tokenization pipeline.
-- The inference path: CPU and (optional) GPU.
+- The inference path. CPU is the only device the loader accepts.
 - The LRU cache that absorbs repeated cues.
 - The model fingerprint and how it propagates through the data model.
-- The model migration procedure for upgrading the embedding model.
+- The model migration procedure — a design, not a shipped capability.
 
 The embedding layer is Brain's most ML-native component. The choices here have outsized impact on the system's quality and operational characteristics.
 
@@ -33,9 +33,9 @@ The embedding layer is Brain's most ML-native component. The choices here have o
 - The inference path. ([`02_inference_pipeline.md`](02_inference_pipeline.md))
 - L2 normalization and what it gives Brain. ([`02_inference_pipeline.md`](02_inference_pipeline.md))
 - The LRU cache that absorbs repeated cues. ([`03_caching.md`](03_caching.md))
-- The optional GPU batching path. ([`04_batching_gpu.md`](04_batching_gpu.md))
+- The per-shard CPU batch window, and the GPU path that does not ship. ([`04_batching_gpu.md`](04_batching_gpu.md))
 - The model fingerprint as a versioning mechanism. ([`05_fingerprinting.md`](05_fingerprinting.md))
-- The model migration procedure. ([`06_migration.md`](06_migration.md))
+- The model migration design. ([`06_migration.md`](06_migration.md))
 
 ## What this document does not cover
 
@@ -51,64 +51,65 @@ Brain accepts text from agents and stores memories that can be queried by simila
 The pipeline:
 
 ```
-text → tokenizer → token_ids → model → raw_vector → L2 normalize → vector
+text → tokenizer → token_ids → model → [CLS] row → L2 normalize → vector
 ```
 
 Every memory that is admitted goes through this pipeline — ENCODE refuses a namespace with no registered LLM provider credential before the embed runs, so the embedding layer is never reached for those writes. Every cue for `RECALL`/`PLAN`/`REASON` goes through it too. The layer is on the hot path for nearly every operation.
 
 ## 2. Latency budget
 
-CPU inference dominates request latency:
+CPU inference dominates request latency. The shape of the budget:
 
-- Tokenization: < 0.1 ms.
-- Model forward pass: 5–10 ms.
-- L2 normalization: < 0.01 ms.
+- Tokenization: well under a millisecond.
+- Model forward pass: the whole of the cost, and hardware-dependent. On aarch64 Linux with ten CPUs exposed, one 9-word text measured 16.8 ms at an intra-op width of one, and a roughly 500-token text about 652 ms ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
+- L2 normalization: a 384-element pass, negligible.
 
-Cache hits skip the model: a HashMap lookup keyed by text-hash is < 0.001 ms.
+Cache hits skip the model entirely: a BLAKE3 hash plus one LRU lookup under a mutex.
 
-For a system targeting p99 < 25 ms on `ENCODE`, this layer's 5–10 ms is the dominant component of latency. Optimizations here move the user-perceived needle; optimizations elsewhere are noise by comparison.
+Every latency percentile in this chapter is a **design target**. No p99 has been measured. Whatever the deployment's forward-pass cost turns out to be, it is the dominant component: optimizations here move the user-perceived needle and optimizations elsewhere are noise by comparison.
 
 ## 3. The interface
 
-The embedding layer's public interface:
+The embedding layer's public interface is the `Dispatcher` trait (`crates/brain-embed/src/dispatcher/cpu.rs:34-63`). Every method is **synchronous** — the forward pass is pure compute, and callers that must not block a reactor go through the off-reactor helpers in `crates/brain-ops/src/embedding.rs` instead:
 
 ```rust
-trait EmbeddingProvider {
-    /// The active model's fingerprint.
-    fn fingerprint(&self) -> ModelFingerprint;
+pub trait Dispatcher: Send + Sync {
+    /// Embed a passage (a vector that goes into the index).
+    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError>;
 
-    /// The vector dimensionality (384 for bge-small-en-v1.5).
-    fn dim(&self) -> usize;
+    /// Embed a caller-supplied batch in one forward pass.
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError>;
 
-    /// Embed a single text into a normalized vector.
-    /// Returns the vector and a hit/miss indicator (for metrics).
-    async fn embed(&self, text: &str) -> Result<(Vector, CacheState), EmbedError>;
+    /// Embed a query: the BGE retrieval prefix, then `embed`.
+    /// Default-implemented; see 02 §12a.
+    fn embed_query(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> { /* … */ }
 
-    /// Embed multiple texts in a batch.
-    /// Used internally for GPU batching; clients don't have a multi-embed.
-    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vector>, EmbedError>;
+    /// The active model's 16-byte fingerprint.
+    fn fingerprint(&self) -> [u8; 16];
 }
 ```
 
-The trait abstracts model identity from callers: nothing outside this layer knows which model is in use, except through the fingerprint.
+The trait abstracts model identity from callers: nothing outside this layer knows which model is in use, except through the fingerprint. It carries no `dim()` accessor — the dimensionality is the crate constant `VECTOR_DIM`, and the return type pins it.
+
+Two implementations ship: `CpuDispatcher`, a pass-through to the model, and `CachingDispatcher`, the LRU decorator wrapped around it ([`03_caching.md`](03_caching.md)). A shard holds `CachingDispatcher<CpuDispatcher>` behind `Arc<dyn Dispatcher>`.
 
 ## 4. Why Brain owns embedding
 
 [01.04 §L2](../01_architecture/04_layers.md#l2-embedding-layer) summarizes this; here's the long version.
 
-Server-owned embedding gives Brain five capabilities that are difficult or impossible if the client supplied vectors:
+Server-owned embedding gives Brain capabilities that are difficult or impossible if the client supplied vectors:
 
-### 4.1 Semantic deduplication
+### 4.1 Deduplication on the server's own view of the text
 
-When Brain embeds, it can detect that two different texts produced near-identical vectors and either merge them or warn the agent. With client-supplied vectors, Brain has no view into "is this the same content I've seen before".
+`ENCODE` with `deduplicate = true` collapses a repeat onto the existing memory. The test is **exact**: BLAKE3 of the text, scoped to `(space, session)`, looked up in the `fingerprints` table before the embed runs at all (`crates/brain-ops/src/handlers/encode.rs:200-221`). There is no near-duplicate vector comparison on the write path — a cosine threshold against stored vectors would be a different feature, and it is not built. What server-owned embedding buys here is that the server sees the text, so it can hash it; with client-supplied vectors it has nothing to hash.
 
-### 4.2 Automatic re-embedding on model upgrade
+### 4.2 Re-embedding on model upgrade is possible in principle
 
-When the operator changes the embedding model, Brain can re-embed all stored content. With client-supplied vectors, Brain would have to ask each client to re-encode every memory — a coordination problem that doesn't have a clean solution.
+Because the server holds both the model and the stored text, re-embedding a corpus is a thing it *could* do, where a BYO-vector design would have to ask every client to re-encode. Brain does not do it: no migration operation exists ([`06_migration.md`](06_migration.md)).
 
 ### 4.3 Cue caching
 
-Brain caches embedded cues. Frequent queries (and especially repeated queries from the same agent within a session) skip inference entirely. Client-supplied vectors don't get this benefit.
+Brain caches embedded cues. Repeated `RECALL` / `PLAN` / `REASON` cues skip inference entirely. Client-supplied vectors don't get this benefit. The cache covers the single-text path only; `ENCODE` goes through the shard's batch window, which bypasses it ([`03_caching.md`](03_caching.md) §11).
 
 ### 4.4 Per-deployment model lock-in
 
@@ -127,6 +128,8 @@ Brain has to host an ML inference workload. This is non-trivial:
 - The model's quality directly affects retrieval quality; choosing the model is a decision with cognitive consequences.
 
 Brain accepts this cost. The capabilities §4.1–4.5 outweigh the operational complexity.
+
+Two of those costs are concrete numbers rather than estimates: the weights are read in full at startup (`candle_core::safetensors::load`, a one-time ~130 MiB allocation, chosen over the mmap'd loader so the crate keeps `#![forbid(unsafe_code)]`), and inference is CPU-only — `Device::Cuda(_)` is refused at load.
 
 ## 5. The escape hatch
 

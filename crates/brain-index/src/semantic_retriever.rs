@@ -14,10 +14,8 @@ use std::ops::RangeInclusive;
 use brain_core::StatementKind;
 use brain_core::{MemoryKind, PredicateId, SpaceId};
 
+use crate::params::VECTOR_DIM;
 use crate::tantivy_shard::{RankedItem, RankedItemId};
-
-/// 384-dim vectors per BGE-small.
-pub const VECTOR_DIM: usize = 384;
 
 /// Substrate HNSW default `ef_search`.
 pub const DEFAULT_EF_SEARCH: usize = 64;
@@ -36,15 +34,17 @@ pub const DEFAULT_TIMEOUT_MS: u32 = 50;
 pub trait SemanticRetriever: Send + Sync {
     /// Run the semantic lane.
     ///
-    /// `arena` is the borrowed per-space vector source for the
-    /// single-space brute-force lane (see
+    /// `arena` is the borrowed arena handle (see
     /// [`crate::SpaceVectorSource`]). It is `Some` only on the shard read
-    /// path, where the memory lane may exact-scan a small tenant's own
-    /// vectors instead of walking the shared HNSW graph; it is borrowed
-    /// (never stored), which is why the trait stays `Send + Sync` while
-    /// the arena itself is `!Send`. Pass `None` from tests, mocks, and
-    /// non-arena callers — the retriever then always uses the shared HNSW
-    /// path.
+    /// path, and its presence is what enables the single-space
+    /// brute-force lane, in which the memory lane exact-scans one small
+    /// tenant's vectors instead of walking the shared HNSW graph. The
+    /// handle is the signal, not the data: the lane sources its vectors
+    /// from the redb artifact store, not through this trait object. It
+    /// is borrowed and never stored, which is why the retriever stays
+    /// `Send + Sync` while the arena itself is `!Send`. Pass `None` from
+    /// tests, mocks, and non-shard callers — the retriever then always
+    /// uses the shared HNSW path.
     fn retrieve(
         &self,
         query: &SemanticQuery,
@@ -204,12 +204,40 @@ pub enum SemanticError {
     QueryParseFailed(String),
     #[error("query timed out after {0} ms")]
     Timeout(u32),
-    #[error("embedder fingerprint mismatch")]
-    EmbedderFingerprintMismatch,
+    /// The cue was embedded by a different model than the one the
+    /// index's vectors were produced by. Cosine between two models'
+    /// vectors is not a similarity, so the lane refuses the query
+    /// instead of returning scores that rank noise as signal.
+    /// Constructed by [`ensure_embedder_match`], which a search path
+    /// calls before it reads any index.
+    #[error("embedder fingerprint mismatch: query {query:02x?}, index {index:02x?}")]
+    EmbedderFingerprintMismatch {
+        /// Fingerprint of the model that embedded the cue.
+        query: [u8; 16],
+        /// Fingerprint the index's vectors were produced by.
+        index: [u8; 16],
+    },
     #[error("embedder failure: {0}")]
     EmbedderFailure(String),
     #[error("internal: {0}")]
     Internal(String),
+}
+
+/// Refuse a cue whose embedding model is not the one the index holds.
+///
+/// `index` is the fingerprint the index's vectors were produced by —
+/// one embedding model per shard. `query` is the fingerprint of the
+/// model that embedded the cue. A cue from another model scores as
+/// noise against these vectors, so the lane returns
+/// [`SemanticError::EmbedderFingerprintMismatch`] instead of ranking
+/// it.
+///
+/// A search path calls this before it reads any index.
+pub fn ensure_embedder_match(query: [u8; 16], index: [u8; 16]) -> Result<(), SemanticError> {
+    if query == index {
+        return Ok(());
+    }
+    Err(SemanticError::EmbedderFingerprintMismatch { query, index })
 }
 
 /// Validate scope + filter compatibility.
@@ -332,6 +360,36 @@ mod tests {
         };
         validate_filters_for_scope(&f, SemanticScope::Memory).expect("ok");
         validate_filters_for_scope(&f, SemanticScope::Both).expect("ok");
+    }
+
+    #[test]
+    fn matching_embedder_fingerprints_pass() {
+        ensure_embedder_match([0xAB; 16], [0xAB; 16]).expect("same model is comparable");
+    }
+
+    #[test]
+    fn cross_model_cue_is_refused() {
+        let query = [0xAB; 16];
+        let mut index = query;
+        index[15] = 0xAC;
+        let err = ensure_embedder_match(query, index)
+            .expect_err("a cue from another model must not be scored against this index");
+        match err {
+            SemanticError::EmbedderFingerprintMismatch { query: q, index: i } => {
+                assert_eq!(q, query);
+                assert_eq!(i, index);
+            }
+            other => panic!("expected EmbedderFingerprintMismatch, got {other:?}"),
+        }
+        assert!(
+            err_display(&ensure_embedder_match(query, index).unwrap_err())
+                .contains("embedder fingerprint mismatch"),
+            "operator-facing message must name the mismatch",
+        );
+    }
+
+    fn err_display(e: &SemanticError) -> String {
+        e.to_string()
     }
 
     #[test]

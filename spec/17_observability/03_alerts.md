@@ -2,6 +2,10 @@
 
 The alert rules Brain ships with — what conditions trigger alerts, and what severity.
 
+> **Every latency threshold below is a design target.** No percentile has been
+> measured on Brain, so a rule firing means "slower than intended", not
+> "slower than the engine is known to be".
+
 ## 1. The alerting model
 
 Brain ships Prometheus alert rules. Operators consume them via Alertmanager (or equivalent). Each rule has:
@@ -110,28 +114,32 @@ rather than a proxy:
   summary: "WAL segment count is growing on shard {{ $labels.shard }}"
 ```
 
-`10800` is three hours: three times the cadence, which is **hourly and not
-configurable**. `WorkerKind::Snapshot` carries a 3600 s interval
-(`crates/brain-workers/src/config.rs:168`) and nothing overrides it.
-`workers.snapshot_interval_sec` exists in the config schema and is validated
-non-zero, but it is **read by no worker**: registration goes through
-`register_phase8_workers`, whose signature takes no config argument
-(`crates/brain-server/src/shard/mod.rs:2681-2689`), and which constructs
-`SnapshotWorker::new(snapshot_source)` bare (`:2710`); the worker then takes
-`WorkerConfig::defaults_for(WorkerKind::Snapshot)`
-(`crates/brain-workers/src/workers/snapshot.rs:178`).
+`10800` is three hours: three times the **default** cadence. `WorkerKind::Snapshot`
+carries a 3600 s built-in interval (`crates/brain-workers/src/config.rs:168`).
 
-This is a known and deliberately guarded property, not an accident. A test
-enumerates **eleven** `[workers] *_interval_sec` keys that reach no scheduler
-and asserts the size of that list, so that "a cadence that reaches no scheduler
-has to be a deliberate choice rather than an oversight that survives a release"
-(`crates/brain-server/src/config/mod.rs:2078-2145`). Setting any of the eleven
-changes nothing about when a worker runs.
+**`[workers] snapshot_interval_sec` is live** — it and the other ten
+`[workers] *_interval_sec` keys reach their workers. `WorkersConfig::maintenance_worker_configs()`
+resolves each key against the built-in default for its kind
+(`crates/brain-server/src/config/mod.rs:666-674`), the resolved array is ferried
+into the per-shard spawn config (`crates/brain-server/src/lib.rs:761`), and
+`register_phase8_workers` applies it per worker by reading the kind off the
+instance (`crates/brain-server/src/shard/mod.rs:2692-2734`). A test asserts the
+inventory and that every declared cadence arrives, with non-default probes so a
+carried field cannot be mistaken for an ignored one
+(`crates/brain-server/src/config/mod.rs:2146-2270`). So set the rule's window
+from the deployment's configured cadence, not from 3600.
 
-Nor can the interval move at runtime: the scheduler reads it once into `cfg`
-before entering the loop (`crates/brain-workers/src/scheduler.rs:377`) and
-sleeps on `cfg.interval` every iteration (`:462`). The worker-control admin
-routes offer `stop`, `start` and `run-now` — no cadence change.
+Two keys have no cadence surface and keep their built-in tick: `access_boost`
+is a registered maintenance worker with no key at all — twelve workers, eleven
+keys (`crates/brain-server/src/config/mod.rs:662-664`) — and an omitted key
+leaves its worker on the built-in cadence.
+
+**The cadence is restart-only.** The scheduler reads it once into `cfg` before
+entering its loop (`crates/brain-workers/src/scheduler.rs:377`) and sleeps on
+`cfg.interval` every iteration (`:462`), so changing the TOML needs a restart;
+`POST /v1/config` refuses every key but `monitoring.logging.level`. The
+worker-control routes offer `stop`, `start` and `run-now` — `run-now` is the
+only way to make a worker act off-cadence without one.
 
 **Two reasons this alert must not fire on a healthy shard**, both of which an
 age-based rule gets wrong by default:
@@ -143,9 +151,10 @@ age-based rule gets wrong by default:
   (`crates/brain-workers/src/workers/snapshot.rs:228-239`,
   `crates/brain-server/src/shard/mod.rs:5160-5175`). Gate the rule on the shard
   holding data — `and on(shard) brain_hnsw_node_count > 0`.
-- The worker skips its first tick, so the earliest checkpoint on a fresh
-  process is at T+1h. Give the rule a startup grace longer than that, or it
-  pages on every deploy.
+- The worker skips its first tick
+  (`crates/brain-workers/src/workers/snapshot.rs:212-215`), so the earliest
+  checkpoint on a fresh process is one interval in. Give the rule a startup
+  grace longer than the configured cadence, or it pages on every deploy.
 
 There is also **no checkpoint worker** to look for: `WorkerKind` has no
 `Checkpoint` variant, and the shared `write_checkpoint` helper has no
@@ -158,12 +167,10 @@ the only automatic producer.
 
 Do not confuse this cadence with WAL retention's, which is a different worker
 doing a different job — retention deletes segments a checkpoint has already
-made redundant. Its live cadence is **60 s**
-(`crates/brain-workers/src/config.rs:160`), and
-`workers.wal_retention_interval_sec` is inert by the same mechanism as the
-snapshot key (`crates/brain-workers/src/workers/wal_retention.rs:163`,
-registered at `crates/brain-server/src/shard/mod.rs:2706`). Retention cadence
-says nothing about when a checkpoint last completed.
+made redundant. Its default is **60 s**
+(`crates/brain-workers/src/config.rs:160`), overridable by
+`[workers] wal_retention_interval_sec` through the same path as the snapshot
+key. Retention cadence says nothing about when a checkpoint last completed.
 
 ## 4. High alerts
 
@@ -174,10 +181,11 @@ says nothing about when a checkpoint last completed.
   expr: histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m]))) > 50
   for: 10m
   severity: high
-  summary: "Brain p99 request latency above 50ms"
+  summary: "Brain p99 request latency above the 50ms target"
 ```
 
-p99 latency above target for a sustained period. Add `op` to the `by` clause to
+p99 latency above **target** for a sustained period — 50 ms is the design
+goal in chapter 19, not a level Brain has been measured at. Add `op` to the `by` clause to
 page per operation instead of in aggregate — `op` is a real label on this
 family, one of ten dispatched operations
 (`crates/brain-server/src/metrics/request.rs:38-49`). `shard` is not.
@@ -510,16 +518,20 @@ Critical alerts may stay "fired" longer for ack tracking.
 
 Default thresholds as shipped:
 
-- Latency p99 > 50 ms = high.
-- Error rate > 5% = critical.
-- Tombstone ratio > 30% = medium.
-- Arena above 90% of capacity = medium.
-- Derivation backlog oldest-age > 1 h = high.
+| Threshold | Severity | Where the number comes from |
+|---|---|---|
+| p99 request latency > 50 ms | high | a **design target** — no p99 has been measured |
+| Error rate > 5% | critical | policy |
+| Tombstone ratio > 30% | medium | the maintenance worker's own `tombstone_full_rebuild` |
+| Arena above 90% of capacity | medium | policy |
+| Derivation backlog oldest-age > 1 h | high | policy |
 
-Operators tune to match their SLOs:
+Only the tombstone threshold is read off the engine. The latency threshold is
+the one to be careful with: it states an intention, so a deployment that has
+measured its own p99 should replace it rather than inherit it.
 
 ```yaml
-# Production SLO: p99 < 50 ms.
+# Deployment SLO — set from THIS deployment's measured p99, not from the target.
 - alert: ProdLatencyHigh
   expr: histogram_quantile(0.99, ...) > 50
   ...

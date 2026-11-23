@@ -594,7 +594,6 @@ fn apply_to_arena(
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
         | WalPayload::Unlink(_)
-        | WalPayload::UpdateSalience(_)
         | WalPayload::UpdateKind(_)
         | WalPayload::UpdateSession(_)
         | WalPayload::CheckpointBegin(_)

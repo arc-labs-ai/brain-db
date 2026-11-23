@@ -7,9 +7,13 @@
 //! - `brain-embed::Dispatcher` — for the `SemanticQuery::Text` path.
 //! - `brain-index::SharedHnsw` — substrate memory HNSW
 //!   reader handle.
-//! - `brain-index::StatementHnswIndex` — statement HNSW
-//!   (optional; `None` in v1 until the statement-embedding
-//!   worker is wired).
+//! - `brain-index::StatementHnswIndex` — statement HNSW, populated by
+//!   the statement-embedding worker. A production shard wires it; it
+//!   is `None` only in a fixture built without one.
+//! - `brain-index::HypeHnswIndex` and
+//!   `brain-index::StatementQuestionHnswIndex` — the two
+//!   question-bridge pools, unioned into the memory and statement
+//!   lanes respectively when wired.
 //! - `brain-metadata::MetadataDb` — for HNSW filter push-down
 //!   over `MemoryMetadata` rows.
 
@@ -22,10 +26,10 @@ use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
-    project_memory_hits, project_statement_hits, validate_semantic_filters, RankedItem,
-    RankedItemId, SemanticError, SemanticFilters, SemanticQuery, SemanticRetriever,
+    ensure_embedder_match, project_memory_hits, project_statement_hits, validate_semantic_filters,
+    RankedItem, RankedItemId, SemanticError, SemanticFilters, SemanticQuery, SemanticRetriever,
     SemanticRetrieverConfig, SemanticScope, SharedHnsw, SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
-    SEMANTIC_VECTOR_DIM,
+    VECTOR_DIM,
 };
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
@@ -33,11 +37,13 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_metadata::MetadataDb;
+use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
 /// Cap on a space's live memory count for the exact brute-force lane. At or
 /// below this, a single-space memory query does an exact cosine scan of only
-/// that space's arena vectors (recall = 1.0, the filtered shared-HNSW walk
+/// that space's own stored vectors — the by-id `MEMORY_VECTORS_TABLE` rows,
+/// not the arena (recall = 1.0, where the filtered shared-HNSW walk
 /// misses a sparse tenant at high selectivity). Above it, the query falls
 /// through to the shared HNSW path because a lazy per-space HNSW for large
 /// spaces is not implemented yet; this threshold is a fixed constant because
@@ -68,6 +74,12 @@ pub struct BrainSemanticRetriever {
     /// memory. `None` when the bridge capability is off.
     statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     metadata: Arc<MetadataDb>,
+    /// The embedding model the shard's indexes were built with, read
+    /// from the arena header at boot. A cue embedded by any other model
+    /// scores as noise against these vectors and is refused before any
+    /// index is read. `None` on a retriever with no shard behind it —
+    /// test fixtures and mocks — which refuses nothing.
+    active_model_fp: Option<[u8; 16]>,
 }
 
 impl BrainSemanticRetriever {
@@ -85,7 +97,18 @@ impl BrainSemanticRetriever {
             hype_index: None,
             statement_question_index: None,
             metadata,
+            active_model_fp: None,
         }
+    }
+
+    /// Bind the retriever to the embedding model the shard's indexes
+    /// hold. Production shards pass the model their arena holds;
+    /// without it the retriever cannot tell a cue from another model
+    /// apart and scores it anyway.
+    #[must_use]
+    pub fn with_active_model_fp(mut self, fp: [u8; 16]) -> Self {
+        self.active_model_fp = Some(fp);
+        self
     }
 
     /// Wire the per-statement question-bridge pool. Without this a statement
@@ -111,19 +134,14 @@ impl BrainSemanticRetriever {
         self
     }
 
-    fn embed(
-        &self,
-        query: &SemanticQuery,
-    ) -> Result<Box<[f32; SEMANTIC_VECTOR_DIM]>, SemanticError> {
+    fn embed(&self, query: &SemanticQuery) -> Result<Box<[f32; VECTOR_DIM]>, SemanticError> {
         match query {
             SemanticQuery::Vector(v) => Ok(v.clone()),
             // BGE asymmetric retrieval: the retrieval
             // SemanticRetriever's query path applies the retrieval prefix.
             // The cache keys on input text so this doesn't collide with
             // any stored passage embedding for the same surface.
-            SemanticQuery::Text(text) => self
-                .embedder
-                .embed_query(text)
+            SemanticQuery::Text(text) => block_on(self.embedder.embed_query(text))
                 .map(Box::new)
                 .map_err(|e| SemanticError::EmbedderFailure(e.to_string())),
         }
@@ -131,7 +149,7 @@ impl BrainSemanticRetriever {
 
     fn search_memory(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         arena: Option<&dyn SpaceVectorSource>,
@@ -270,7 +288,7 @@ impl BrainSemanticRetriever {
     /// buffer) then serves the query.
     fn brute_force_memory(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
     ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
@@ -467,7 +485,7 @@ impl BrainSemanticRetriever {
 
     fn search_statement(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
     ) -> Result<Vec<RankedItem>, SemanticError> {
@@ -576,6 +594,12 @@ impl SemanticRetriever for BrainSemanticRetriever {
         arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
         validate_semantic_filters(&config.filters.0, scope)?;
+        // The cue must come from the model that produced the indexed
+        // vectors. Checked before the embed and before any index read,
+        // so a cross-model query contributes no scores to fusion at all.
+        if let Some(active) = self.active_model_fp {
+            ensure_embedder_match(self.embedder.fingerprint(), active)?;
+        }
         if config.ef_search > SEMANTIC_EF_SEARCH_MAX {
             return Err(SemanticError::QueryParseFailed(format!(
                 "ef_search {} exceeds cap {SEMANTIC_EF_SEARCH_MAX}",
@@ -615,7 +639,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
         result
     }
 
-    fn vector_for(&self, id: brain_core::MemoryId) -> Option<[f32; SEMANTIC_VECTOR_DIM]> {
+    fn vector_for(&self, id: brain_core::MemoryId) -> Option<[f32; VECTOR_DIM]> {
         // The exact embedding was persisted by-id at ENCODE, so resolve it from
         // the artifact store first — a single point lookup, no model forward
         // pass — exactly as the brute-force lane does. This is called for each
@@ -636,14 +660,10 @@ impl SemanticRetriever for BrainSemanticRetriever {
             .ok()?;
         let row = table.get(&id.to_be_bytes()).ok()??;
         let text = String::from_utf8_lossy(row.value());
-        self.embedder.embed(&text).ok()
+        block_on(self.embedder.embed(&text)).ok()
     }
 
-    fn hype_scores_for_query(
-        &self,
-        query: &[f32; SEMANTIC_VECTOR_DIM],
-        k: usize,
-    ) -> Vec<(MemoryId, f32)> {
+    fn hype_scores_for_query(&self, query: &[f32; VECTOR_DIM], k: usize) -> Vec<(MemoryId, f32)> {
         // One HNSW probe of the hypothetical-question pool, collapsed to the
         // best cosine per memory. `None` (no HyPE index wired: disabled, or no
         // LLM tier) yields no answer-lead signal — the read path then keeps its
@@ -656,7 +676,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
 
     fn statement_slot_hits_for_query(
         &self,
-        query: &[f32; SEMANTIC_VECTOR_DIM],
+        query: &[f32; VECTOR_DIM],
         k: usize,
     ) -> Vec<(brain_core::StatementId, brain_core::Slot, f32)> {
         // One probe of the per-statement question-bridge pool, collapsed to the
@@ -713,49 +733,17 @@ fn memory_row_passes(
     session_filter.is_empty() || session_filter.contains(&row.session_id)
 }
 
-/// Union HyPE memory hits into the direct cosine hits, recall-additively
-/// and **non-displacingly**.
-///
-/// Every direct (passage-cosine) hit keeps its position ahead of any
-/// HyPE-only hit: a memory found only through the hypothetical-question
-/// pool is appended *after* all direct hits (in HyPE-score order), never
-/// promoted above one. This is the precision guard — and it is what makes
-/// the HyPE lane query-adaptive without any keyword classification or
-/// tunable threshold:
-///   - a narrow factual query has strong direct hits that fill the head,
-///     so its cue is never pushed out of the window by a HyPE bridge;
-///   - a broad / vocabulary-gap query has few direct hits, so HyPE-only
-///     memories naturally fill the remaining slots and the recall gain is
-///     preserved.
-///
-/// On a collision (a memory surfaced by both lanes) the direct hit keeps
-/// its head position but its score is lifted to the stronger of the two so
-/// downstream fusion sees the better signal. `direct` arrives sorted
-/// descending by cosine; we preserve that order in the head.
-/// When set, HyPE joins the semantic lane as its OWN rank list, fused with
-/// the direct-cosine list by Reciprocal Rank Fusion rather than appended
-/// behind it. RRF is rank-based, so it neutralizes the systematic scale
-/// mismatch between HyPE (question↔query) and direct (passage↔query) cosines
-/// — a HyPE-strong memory can earn a head position on rank agreement instead
-/// of being pinned to the tail. Default OFF: the non-displacing append is the
-/// proven-non-regressive baseline; this lane is measured before defaulting.
-fn hype_rrf_enabled() -> bool {
-    brain_core::RetrievalTuning::active().hype_rrf
-}
-
-/// Weight of the HyPE-agreement term in the bounded additive boost. Small by
-/// design: a memory both lanes surface is lifted by at most this fraction of a
-/// full-confidence HyPE hit, so HyPE refines the direct order without letting
-/// a loose bridge match leapfrog a much stronger direct hit.
-const HYPE_BOOST_WEIGHT: f32 = 0.15;
-
+/// Union HyPE hits into the direct cosine hits: recall-additive, and
+/// non-displacing. A memory found only through the
+/// hypothetical-question pool is appended behind every direct hit, in
+/// HyPE-score order, and is never promoted above one; a memory both
+/// lanes surfaced keeps its direct position and takes the stronger of
+/// the two scores, so downstream fusion sees the better signal.
+/// `direct` arrives sorted descending by cosine and that order survives
+/// in the head. The result is truncated to `top_k`.
 fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
     if hype.is_empty() {
         direct.truncate(top_k);
-        return;
-    }
-    if hype_rrf_enabled() {
-        merge_memory_hits_rrf(direct, hype, top_k);
         return;
     }
     // Best HyPE score per memory.
@@ -832,13 +820,11 @@ fn ef_occupancy_enabled() -> bool {
 ///   N, no phantom neighbours), never below `top_k`, and capped at
 ///   `SEMANTIC_EF_SEARCH_MAX` so a huge index pays a bounded cost.
 ///
-/// This function owns the whole decision on purpose. `HnswIndex::resolve_ef`
-/// applies `ef_factor` only when `ef` is `None`, and this caller always passes
-/// `Some(..)` — so until `ef_factor` was threaded through here it could be
-/// configured, documented and validated while changing nothing at all.
+/// This function owns the whole decision. `HnswIndex::resolve_ef` applies
+/// `ef_factor` only when `ef` is `None`, and this caller always passes
+/// `Some(..)`, so the operator's `ef_factor` reaches the probe only here.
 ///
-/// `ef_factor` defaults to 1, making the floor `max(configured_ef, top_k)`,
-/// which is the previous behaviour exactly in both branches.
+/// `ef_factor` defaults to 1, making the floor `max(configured_ef, top_k)`.
 fn resolve_probe_ef(
     configured_ef: usize,
     top_k: usize,
@@ -854,86 +840,6 @@ fn resolve_probe_ef(
         .max(floor)
         .max(top_k)
         .min(SEMANTIC_EF_SEARCH_MAX)
-}
-
-/// Bounded additive HyPE boost (replaces the old rank-based RRF reorder).
-///
-/// The old RRF variant fused HyPE and direct as equal rank lists (k=60),
-/// which let a topically-loose question-bridge hit outrank a precise direct
-/// hit and displace it from the head — proven to halve accuracy on
-/// conversational queries (the synthesizer weighs the head most). This is the
-/// corrected, **boost-only** form:
-///
-///   - Direct hits are re-scored `cosine + HYPE_BOOST_WEIGHT * hype_agreement`
-///     and re-sorted *among themselves*. A small weight means HyPE can lift a
-///     memory both lanes agree on by a bounded amount, never leapfrog a much
-///     stronger direct hit.
-///   - HyPE-only memories (no direct hit) are appended **after every direct
-///     hit**, in HyPE-score order — recall-additive, but structurally
-///     incapable of outranking any direct hit.
-///
-/// The emitted `score` stays the representative cosine so `confidence` and the
-/// cross-lane fusion that consumes it keep their meaning.
-fn merge_memory_hits_rrf(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
-    // Best HyPE score per memory.
-    let mut hype_by_id: HashMap<MemoryId, f32> = HashMap::new();
-    for (id, score) in hype {
-        hype_by_id
-            .entry(id)
-            .and_modify(|cur| {
-                if score > *cur {
-                    *cur = score;
-                }
-            })
-            .or_insert(score);
-    }
-
-    // Phase 1: re-order the direct hits by their bounded-boosted score.
-    let direct_ids: HashSet<MemoryId> = direct
-        .iter()
-        .filter_map(|it| match it.id {
-            RankedItemId::Memory(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    direct.sort_by(|a, b| {
-        let boost = |it: &RankedItem| -> f32 {
-            match it.id {
-                RankedItemId::Memory(m) => {
-                    it.score + HYPE_BOOST_WEIGHT * hype_by_id.get(&m).copied().unwrap_or(0.0)
-                }
-                _ => it.score,
-            }
-        };
-        boost(b)
-            .partial_cmp(&boost(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Phase 2: append HyPE-only memories after ALL direct hits (recall, never
-    // displacing), in descending HyPE score.
-    let mut hype_only: Vec<(MemoryId, f32)> = hype_by_id
-        .into_iter()
-        .filter(|(id, _)| !direct_ids.contains(id))
-        .collect();
-    hype_only.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.raw().cmp(&b.0.raw()))
-    });
-    for (id, score) in hype_only {
-        direct.push(RankedItem {
-            id: RankedItemId::Memory(id),
-            rank: 0,
-            score,
-            snippet: None,
-        });
-    }
-
-    direct.truncate(top_k);
-    for (i, item) in direct.iter_mut().enumerate() {
-        item.rank = (i as u32) + 1;
-    }
 }
 
 /// Union question-bridge statement hits into the direct statement-cosine
@@ -1019,7 +925,7 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// L2 norm of a 384-d vector, SIMD-accelerated over 8-wide lanes.
-fn l2_norm(v: &[f32; SEMANTIC_VECTOR_DIM]) -> f32 {
+fn l2_norm(v: &[f32; VECTOR_DIM]) -> f32 {
     use wide::f32x8;
     let mut acc = f32x8::ZERO;
     // 384 == 48 * 8, so the whole vector is covered by full lanes.
@@ -1035,11 +941,7 @@ fn l2_norm(v: &[f32; SEMANTIC_VECTOR_DIM]) -> f32 {
 /// Cosine similarity between the query (with precomputed norm `a_norm`)
 /// and candidate `b`, SIMD-accelerated over 8-wide lanes. Returns 0.0 when
 /// either vector has zero magnitude (degenerate — never a real match).
-fn cosine_prenorm(
-    a: &[f32; SEMANTIC_VECTOR_DIM],
-    a_norm: f32,
-    b: &[f32; SEMANTIC_VECTOR_DIM],
-) -> f32 {
+fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> f32 {
     use wide::f32x8;
     let mut dot = f32x8::ZERO;
     let mut bsq = f32x8::ZERO;

@@ -1,4 +1,4 @@
-//! The configured page cache is the one redb enforces.
+//! The resolved table's page cache is the one redb enforces.
 //!
 //! The rule that computes the size is tested where it lives, against an
 //! `Option<u64>` and a shard count, so every machine it has to survive is
@@ -55,9 +55,14 @@ fn drive_workload(db: &Database) {
 
 #[test]
 fn the_configured_cache_size_is_the_one_redb_enforces() {
+    let bounds = brain_core::bounds::MachineBounds {
+        metadata_page_cache_bytes: TINY_CACHE_BYTES,
+        llm_page_cache_bytes: TINY_CACHE_BYTES,
+        ..brain_core::bounds::MachineBounds::default()
+    };
     assert!(
-        page_cache::configure(TINY_CACHE_BYTES, TINY_CACHE_BYTES),
-        "this test owns the process-wide page cache sizes"
+        brain_core::bounds::install(bounds),
+        "this test owns the process-wide sizing table"
     );
     assert_eq!(
         page_cache::metadata_bytes(),

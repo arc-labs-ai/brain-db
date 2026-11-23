@@ -1,6 +1,6 @@
-//! `POST /v1/diagnostics/profile` — deferred (the Glommio profiler is
-//! not yet wired; operators today can run `perf record` against
-//! the server PID).
+//! `POST /v1/diagnostics/profile` — answers `501`. No profiler is
+//! wired; `perf record` against the server PID is the available
+//! route.
 
 use std::sync::Arc;
 

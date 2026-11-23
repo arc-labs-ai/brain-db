@@ -37,7 +37,7 @@ Within a format version, individual spec documents are revised freely. Revisions
 
 ## 2. Wire protocol versioning
 
-The wire protocol carries a single version field in every frame. The version is **1**. Clients that send any other version are rejected at handshake with `WireVersionMismatch` and the connection is closed.
+The wire protocol carries a single version field in every frame. The version is **1**. A client that sends any other version is rejected with `BadVersion` (`0x0005`) and the connection is closed.
 
 There is no version negotiation. There is no support for prior wire versions. The wire format ships in lockstep with the server: each Brain release defines exactly one wire version. Because Brain ships no first-party client, third-party clients target a specific wire version and are rejected at handshake if it does not match the server's.
 
@@ -54,20 +54,25 @@ Each on-disk format (arena, WAL, metadata) carries an explicit format version in
 A 4096-byte header at the start of each arena file:
 
 ```
-[0..4]    magic = "BARN"           (Brain ARena)
-[4..8]    format_version: u32
-[8..16]   model_fingerprint: u64 (BLAKE3-derived)
-[16..20]  vector_dim: u32
-[20..24]  slot_size: u32
-[24..32]  reserved
-... (remaining bytes for alignment)
+[0..4]      magic = "BARN"                    (Brain ARena)
+[4..8]      format_version: u32
+[8..24]     shard_uuid: [u8; 16]
+[24..28]    vector_dim: u32
+[28..32]    slot_size: u32
+[32..40]    slot_count_capacity: u64
+[40..48]    slot_count_in_use: u64
+[48..64]    embedding_model_fp_active: [u8; 16]   (BLAKE3-derived)
+[64..72]    created_at_unix_nanos: u64
+[72..80]    last_grow_at_unix_nanos: u64
+[80..84]    header_crc32c: u32
+[84..4096]  reserved
 ```
 
-The format version starts at 1.
+The header CRC32C covers bytes `[0..80]` — everything before the checksum field itself. The format version starts at 1.
 
 ### WAL format
 
-The WAL has its own format version in each segment's header. Detailed in [05. Storage: Arena & WAL](../08_storage/00_purpose.md) §3.
+The WAL has its own format version in each segment's header. Detailed in [08. Storage: Arena & WAL](../08_storage/00_purpose.md).
 
 ### Metadata format
 
@@ -122,6 +127,6 @@ Wire and storage are tied to a single release. A new Brain release pairs a wire 
 
 As of this document:
 
-- **Spec format version:** 0.1 (working draft toward 1.0)
+- **Spec format version:** 1
 - **Wire protocol version:** 1
 - **On-disk format version:** 1 across all three formats, with no superseded version to convert from

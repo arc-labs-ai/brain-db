@@ -162,7 +162,9 @@ pub async fn run_statement_text_indexer(
 
 fn build_writer(handle: &IndexHandle) -> Result<IndexWriter, IndexerError> {
     debug_assert!(matches!(handle.scope, LexicalScope::StatementText));
-    Ok(handle.index.writer_with_num_threads(1, 50_000_000)?)
+    Ok(handle
+        .index
+        .writer_with_num_threads(1, super::writer_heap::bytes())?)
 }
 
 /// Outcome of the per-iteration wait inside `run_loop`. See the
@@ -402,9 +404,9 @@ fn kind_to_u64(kind: StatementKind) -> u64 {
 /// Delegates to the canonical
 /// [`brain_metadata::tables::statement::confidence_bucket`] (0..=10) so
 /// the tantivy index and the redb `statements_by_predicate` index bucket
-/// identically. Previously this used `.min(9)`, so a `confidence = 1.0`
-/// row landed in bucket 10 in redb but bucket 9 here — a silent
-/// cross-index disagreement at the boundary.
+/// identically. A `confidence = 1.0` row lands in bucket 10 on both
+/// sides; any divergence here is a silent cross-index disagreement at
+/// the boundary.
 #[must_use]
 pub fn confidence_bucket(confidence: f32) -> u64 {
     u64::from(brain_metadata::tables::statement::confidence_bucket(

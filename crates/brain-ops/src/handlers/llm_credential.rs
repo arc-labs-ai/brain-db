@@ -16,8 +16,14 @@
 //! The seal protects the key at rest; refusing the request protects it in
 //! flight, and accepting one over cleartext TCP would hand it to anyone on
 //! the path — a worse exposure than the one sealing addresses.
+//!
+//! Registration also refuses an unknown dialect and an endpoint that is not
+//! an absolute http(s) URL with a host, or that is http to anything but the
+//! loopback.
 
+use brain_metadata::llm_credential::CredentialWrite;
 use brain_metadata::llm_credential::LlmCredentialError;
+use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::DeclScope;
 
 // Three of these four handlers take no request payload, and that is the
@@ -38,11 +44,10 @@ use crate::context::OpsContext;
 use crate::dispatch::RequestCaller;
 use crate::error::OpError;
 
-/// The providers this build can serve. A key registered for anything else
-/// would seal successfully and then fail every extraction, so it is rejected
-/// at registration instead.
-const SUPPORTED_PROVIDERS: [&str; 2] = ["openai", "anthropic"];
 const MIN_API_KEY_LEN: usize = 8;
+/// These handlers serve the chat tier. The embedding tier has its own ops,
+/// because a tenant may bring an embedding key but never an embedding model.
+const PURPOSE: CredentialPurpose = CredentialPurpose::Chat;
 
 /// Reach the credential store, or explain that this deployment has none.
 fn credentials(
@@ -63,7 +68,10 @@ fn storage_error(e: LlmCredentialError) -> OpError {
 ///
 /// # Errors
 /// `Unauthorized` over a non-confidential connection; `InvalidRequest` for an
-/// unsupported provider, an empty model, or a key that is too short;
+/// an unknown dialect, an invalid endpoint, an empty provider label or model,
+/// or a key that is too short; `InvalidRequest` also covers an endpoint that
+/// is not an absolute http(s) URL with a host, or that is http to anything but
+/// the loopback;
 /// `NotYetImplemented` `Internal` on a storage or sealing failure.
 pub fn handle_llm_credential_put(
     req: LlmCredentialPutRequest,
@@ -78,14 +86,20 @@ pub fn handle_llm_credential_put(
         ));
     }
 
-    let provider = req.provider.trim().to_ascii_lowercase();
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return Err(OpError::InvalidRequest(format!(
-            "unsupported provider `{}`: expected one of {}",
-            req.provider,
-            SUPPORTED_PROVIDERS.join(", ")
-        )));
+    let kind = ProviderKind::from_wire_name(req.kind.trim()).ok_or_else(|| {
+        OpError::InvalidRequest(format!(
+            "unsupported `kind` `{}`: expected one of openai, anthropic",
+            req.kind
+        ))
+    })?;
+    let provider = req.provider.trim();
+    if provider.is_empty() {
+        return Err(OpError::InvalidRequest(
+            "`provider` must not be empty".into(),
+        ));
     }
+    let base_url = brain_llm::CheckedBaseUrl::new(provider, req.base_url.trim())
+        .map_err(|e| OpError::InvalidRequest(e.to_string()))?;
     let model = req.model.trim();
     if model.is_empty() {
         return Err(OpError::InvalidRequest("`model` must not be empty".into()));
@@ -112,20 +126,35 @@ pub fn handle_llm_credential_put(
     let now = now_unix_nanos();
 
     let (status, replaced) = credentials(ctx)?
-        .put(scope, &provider, model, &req.api_key, now)
+        .put(
+            scope,
+            CredentialWrite {
+                purpose: PURPOSE,
+                kind,
+                provider,
+                base_url: base_url.as_str(),
+                model,
+                api_key: &req.api_key,
+            },
+            now,
+        )
         .map_err(storage_error)?;
 
     tracing::info!(
         target: "brain_ops::llm_credential",
         namespace,
+        kind = %kind.as_str(),
         provider = %status.provider,
+        base_url = %status.base_url,
         model = %status.model,
         replaced,
         "registered a tenant LLM provider credential",
     );
 
     Ok(LlmCredentialPutResponse {
+        kind: status.kind.as_str().to_owned(),
         provider: status.provider,
+        base_url: status.base_url,
         model: status.model,
         fingerprint: status.fingerprint,
         created_at_unix_nanos: status.created_at_unix_nanos,
@@ -145,10 +174,12 @@ pub fn handle_llm_credential_get(
     let scope = DeclScope::base(namespace);
 
     let found = credentials(ctx)?
-        .get_exact(scope)
+        .get_exact(scope, PURPOSE)
         .map_err(storage_error)?
         .map(|status| LlmCredentialView {
+            kind: status.kind.as_str().to_owned(),
             provider: status.provider,
+            base_url: status.base_url,
             model: status.model,
             fingerprint: status.fingerprint,
             created_at_unix_nanos: status.created_at_unix_nanos,
@@ -172,7 +203,9 @@ pub fn handle_llm_credential_delete(
     let namespace = caller.namespace.as_str();
     let scope = DeclScope::base(namespace);
 
-    let existed = credentials(ctx)?.delete(scope).map_err(storage_error)?;
+    let existed = credentials(ctx)?
+        .delete(scope, PURPOSE)
+        .map_err(storage_error)?;
 
     if existed {
         tracing::info!(
@@ -200,7 +233,11 @@ pub async fn handle_llm_credential_verify(
     let namespace = caller.namespace.as_str();
 
     let Some(status) = credentials(ctx)?
-        .resolve(namespace, brain_metadata::tables::scope::SPACE_BASE)
+        .resolve(
+            namespace,
+            brain_metadata::tables::scope::SPACE_BASE,
+            PURPOSE,
+        )
         .map_err(storage_error)?
     else {
         return Ok(LlmCredentialVerifyResponse {

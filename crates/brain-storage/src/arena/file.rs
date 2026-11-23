@@ -21,9 +21,10 @@
 //! - `slot_mut(&mut self, idx) -> &mut Slot` and `grow_to(&mut self, ...)`
 //!   require exclusive access.
 //!
-//! The single-writer-per-shard discipline (and the arc-swap layer that
-//! lets readers and the single writer coexist on a Glommio executor) is
-//! a higher-level concern, added when we wire the writer task in 2.5+.
+//! The single-writer-per-shard discipline is a higher-level concern: the
+//! shard holds its `ArenaFile` in an `Rc<RefCell<…>>` on one Glommio
+//! executor, so there is no cross-thread access and the `RefCell` catches
+//! any overlapping borrow at runtime.
 
 use core::ptr::NonNull;
 use std::ffi::c_void;
@@ -63,8 +64,14 @@ pub const HEADER_CRC_COVERAGE_END: usize = 80;
 /// Default initial capacity for a fresh arena.
 pub const DEFAULT_INITIAL_CAPACITY_SLOTS: u64 = 1024;
 
+/// The header's `embedding_model_fp_active` value meaning "no
+/// embedding model bound". A real fingerprint is a truncated BLAKE3
+/// and takes this value with probability 2⁻¹²⁸, so an embedder
+/// reporting it is a test double and binds nothing.
+pub const NO_MODEL_BOUND: [u8; 16] = [0; 16];
+
 /// Test-only counter: every call to `ArenaFile::msync_all` bumps this.
-/// Used by the 2.12 checkpoint test to verify the syscall fires between
+/// The checkpoint test reads it to verify the syscall fires between
 /// `CHECKPOINT_BEGIN` and `CHECKPOINT_END`.
 #[cfg(test)]
 pub static MSYNC_ALL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -165,6 +172,15 @@ pub enum ArenaOpenError {
 
     #[error("fallocate failed during create: {0}")]
     FallocateFailed(std::io::Error),
+}
+
+/// Failure from [`ArenaFile::bind_embedding_model`].
+#[derive(thiserror::Error, Debug)]
+pub enum ArenaBindError {
+    /// The binding did not reach stable storage, so the arena still
+    /// holds no model and the next open re-offers one.
+    #[error("msync failed while binding the embedding model: {0}")]
+    MsyncFailed(std::io::Error),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -426,18 +442,72 @@ impl ArenaFile {
         self.shard_uuid
     }
 
+    /// The embedding model this arena's vectors were produced by, or
+    /// `None` while the arena carries none.
+    #[must_use]
+    pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
+        // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
+        // length file_size >= HEADER_LEN, validated at open. The cast
+        // matches the byte layout and alignment (8) is satisfied by the
+        // mmap's page alignment.
+        let fp = unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).embedding_model_fp_active };
+        if fp == NO_MODEL_BOUND {
+            return None;
+        }
+        Some(fp)
+    }
+
+    /// Record the embedding model this arena's vectors belong to, and
+    /// report the model it holds.
+    ///
+    /// An arena holding no model takes `fp` as its own: it holds no
+    /// vector yet, so the model offered is the one every vector in it
+    /// will have come from. An arena that already holds a model keeps
+    /// it and ignores `fp` — the held model is what its vectors were
+    /// produced by. The caller decides what to do about an offer that
+    /// differs from what is returned.
+    ///
+    /// Returns the model the arena holds, or `None` when it holds none
+    /// and `fp` is the [`NO_MODEL_BOUND`] sentinel, which cannot be
+    /// recorded. The record is durable before this returns.
+    pub fn bind_embedding_model(
+        &mut self,
+        fp: [u8; 16],
+    ) -> Result<Option<[u8; 16]>, ArenaBindError> {
+        match self.embedding_model_fp_active() {
+            Some(active) => return Ok(Some(active)),
+            None if fp == NO_MODEL_BOUND => return Ok(None),
+            None => {}
+        }
+
+        // SAFETY: header lives at offset 0..HEADER_LEN; we hold &mut self,
+        // so no other reference into the mmap exists.
+        unsafe {
+            let header_ptr = self.base.as_ptr() as *mut HeaderRaw;
+            (*header_ptr).embedding_model_fp_active = fp;
+            (*header_ptr).header_crc32c = compute_header_crc(&*header_ptr);
+        }
+
+        // SAFETY: header lives at offset 0..HEADER_LEN of the mmap.
+        let rc =
+            unsafe { libc::msync(self.base.as_ptr() as *mut c_void, HEADER_LEN, libc::MS_SYNC) };
+        if rc != 0 {
+            return Err(ArenaBindError::MsyncFailed(io::Error::last_os_error()));
+        }
+        Ok(Some(fp))
+    }
+
     /// `msync(MS_SYNC)` the entire mmap region.
     ///
-    /// Blocks until all dirty pages in `[0, file_size)` are durable. Called
-    /// by the checkpoint writer (step 3) to ensure every
-    /// arena write made before the checkpoint reaches stable storage
-    /// before `CHECKPOINT_END` is appended to the WAL.
+    /// Blocks until all dirty pages in `[0, file_size)` are durable. The
+    /// shard calls it between `CHECKPOINT_BEGIN` and `CHECKPOINT_END` when
+    /// taking a snapshot, and once more on the shutdown path, so every
+    /// arena write made before that point reaches stable storage.
     ///
     /// `&self` rather than `&mut self`: the syscall doesn't need exclusive
-    /// access (the kernel handles synchronization), and
-    /// step 2's "no in-flight writes during checkpoint" guarantee is
-    /// enforced at the caller layer (`&mut Wal` for the surrounding
-    /// `CHECKPOINT_BEGIN`/`END` appends).
+    /// access (the kernel handles synchronization), and the "no in-flight
+    /// writes during a checkpoint" guarantee is enforced at the caller
+    /// layer, around the surrounding `CHECKPOINT_BEGIN`/`END` appends.
     pub fn msync_all(&self) -> std::io::Result<()> {
         #[cfg(test)]
         MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -799,6 +869,62 @@ mod tests {
             matches!(err, ArenaOpenError::BadVectorDim { found: 512, .. }),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn fresh_arena_claims_no_embedding_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let arena = open_fresh(&dir, 8);
+        assert_eq!(arena.embedding_model_fp_active(), None);
+    }
+
+    #[test]
+    fn an_empty_arena_takes_the_model_offered_and_keeps_it_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let mut arena = ArenaFile::open(&path, uuid(1), 8).expect("create");
+            let held = arena
+                .bind_embedding_model([0xAB; 16])
+                .expect("an empty arena takes the model offered");
+            assert_eq!(held, Some([0xAB; 16]));
+            assert_eq!(arena.embedding_model_fp_active(), Some([0xAB; 16]));
+        }
+        // Binding refreshed the header CRC, so the reopen validates.
+        let arena = ArenaFile::open(&path, uuid(1), 8).expect("reopen");
+        assert_eq!(arena.embedding_model_fp_active(), Some([0xAB; 16]));
+    }
+
+    #[test]
+    fn a_bound_arena_reports_its_own_model_and_ignores_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 8);
+        arena.bind_embedding_model([0xAB; 16]).expect("first");
+
+        let held = arena
+            .bind_embedding_model([0xCD; 16])
+            .expect("a differing offer is reported, not an error");
+        assert_eq!(
+            held,
+            Some([0xAB; 16]),
+            "the held model is what the arena's vectors were produced by"
+        );
+        assert_eq!(
+            arena.embedding_model_fp_active(),
+            Some([0xAB; 16]),
+            "a differing offer must not overwrite the held model"
+        );
+    }
+
+    #[test]
+    fn the_zero_sentinel_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 8);
+        assert_eq!(
+            arena.bind_embedding_model(NO_MODEL_BOUND).expect("ok"),
+            None
+        );
+        assert_eq!(arena.embedding_model_fp_active(), None);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use brain_core::ExtractorKind;
 use brain_core::{ExtractorId, Memory as CoreMemory, MemoryId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::{
     ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     ExtractorRegistry,
@@ -46,11 +46,14 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -827,11 +830,15 @@ fn build_hype_generator_inner(
         cost_micro_usd,
         fail_with: fail_with.map(str::to_string),
     });
+    let (text_dispatcher, text_receiver) =
+        brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+    let _ = &text_receiver;
     HypeGenerator::new(
         Arc::new(brain_llm::FixedResolver::new(client)),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         index,
         metadata,
+        Arc::new(text_dispatcher),
         Arc::new(PLMutex::new(cache)),
         6,
     )

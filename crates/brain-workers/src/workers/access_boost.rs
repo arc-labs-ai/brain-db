@@ -214,7 +214,7 @@ async fn run_boost_cycle(
 mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::MetadataDb;
     use brain_ops::RealWriterHandle;
@@ -226,11 +226,14 @@ mod tests {
 
     struct NoopDispatcher;
     impl Dispatcher for NoopDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0_f32; VECTOR_DIM])
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0_f32; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0u8; 16]

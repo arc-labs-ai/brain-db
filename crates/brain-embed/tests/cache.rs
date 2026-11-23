@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use brain_embed::{
     CachingDispatcher, CpuDispatcher, Dispatcher, EmbedderConfig, ModelHandle, VECTOR_DIM,
 };
+use futures_lite::future::block_on;
 
 const ENV_VAR: &str = "BRAIN_EMBED_MODEL_DIR";
 
@@ -28,7 +29,7 @@ fn try_load_cached() -> Option<CachingDispatcher<CpuDispatcher>> {
     );
     let handle = ModelHandle::load(&EmbedderConfig::new(dir)).expect("real model loads");
     let cpu = CpuDispatcher::new(handle);
-    Some(CachingDispatcher::new(cpu, 100))
+    Some(CachingDispatcher::new(cpu, 100 * brain_embed::ENTRY_BYTES as u64))
 }
 
 fn bytewise_equal(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> bool {
@@ -44,8 +45,8 @@ fn second_call_returns_bitwise_identical_vector() {
     };
     let text = "the cat sat on the mat";
 
-    let v1 = cache.embed(text).expect("first embed");
-    let v2 = cache.embed(text).expect("second embed");
+    let v1 = block_on(cache.embed(text)).expect("first embed");
+    let v2 = block_on(cache.embed(text)).expect("second embed");
     assert!(
         bytewise_equal(&v1, &v2),
         "cached hit must return the exact bytes we stored"
@@ -63,9 +64,9 @@ fn distinct_texts_grow_cache() {
     let Some(cache) = try_load_cached() else {
         return;
     };
-    cache.embed("alpha").unwrap();
-    cache.embed("beta").unwrap();
-    cache.embed("gamma").unwrap();
+    block_on(cache.embed("alpha")).unwrap();
+    block_on(cache.embed("beta")).unwrap();
+    block_on(cache.embed("gamma")).unwrap();
     let stats = cache.stats();
     assert_eq!(stats.misses, 3);
     assert_eq!(stats.hits, 0);
@@ -88,14 +89,14 @@ fn clear_drops_cache_state() {
     let Some(cache) = try_load_cached() else {
         return;
     };
-    cache.embed("hello").unwrap();
+    block_on(cache.embed("hello")).unwrap();
     assert_eq!(cache.stats().size, 1);
     cache.clear();
     assert_eq!(cache.stats().size, 0);
     // Counters survive clear.
     assert_eq!(cache.stats().misses, 1);
     // Re-embed same text → another miss (since cache was cleared).
-    cache.embed("hello").unwrap();
+    block_on(cache.embed("hello")).unwrap();
     assert_eq!(cache.stats().misses, 2);
     assert_eq!(cache.stats().size, 1);
 }

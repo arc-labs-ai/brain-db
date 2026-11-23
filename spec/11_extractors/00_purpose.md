@@ -1,6 +1,6 @@
 # 11. Extractors
 
-> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed by `(input_hash, extractor_version, model_version)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
+> **TL;DR.** Three-tier pipeline that derives Entities, Statements, and Relations from Memories. **Extractors are always wired** — every shard runs them on every ENCODE regardless of whether a user schema is declared. All three tiers run **asynchronously** in the per-shard extractor worker — ENCODE enqueues the memory and acknowledges, then the worker runs pattern (regex, tens of microseconds, free) → classifier (pinned model, milliseconds, cheap) → LLM (cached, hundreds of milliseconds to seconds, dollar-significant) over it, with per-call cost accounting, schema-validated output, and a per-call cache keyed on five components — `(input_hash, extractor_id, extractor_version, model_id, credential_scope)`. Spend is **tracked, never rationed** — the key is the tenant's. A failing memory retries under a bounded, widening budget and then gives up with a durable terminal audit row rather than retrying forever. No extractor output exists when ENCODE returns. Persistence is **per-entity gated**: an extracted entity / statement / relation whose type exists in some active schema namespace is persisted; one whose type is undeclared is silently dropped (extraction is best-effort). All three tiers are always-on (no per-tier enable flag — extraction is architectural, like the embedder); a tier that fails to load at shard spawn → `ShardError::ExtractorInitFailed`. All tiers are required to be idempotent. Built-in extractors ship for common entity types, temporal expressions, and basic relations.
 
 ## Status
 
@@ -16,7 +16,11 @@
 
 The three-tier extractor pipeline that turns raw Memory text into typed Entities, Statements, and Relations: pattern matching (Tier 1) → GLiNER classifier (Tier 2) → LLM (Tier 3). Includes the resolver gauntlet (surface name → `EntityId`), per-extraction audit, idempotency cache, prompt-caching scaffolding, and the plugin surface (enricher + connector hooks).
 
-The pipeline's design goal: **reject ~80-90% of naive candidates before storage**. The cheaper tiers handle the bulk; the LLM tier only sees what survives. This is the cost moat against extract-everything-via-LLM systems.
+### A design goal, not a measurement
+
+The pipeline is **designed to reject the large majority of naive candidates before storage** — the target is on the order of 80-90%. The cheaper tiers handle the bulk; the LLM tier only sees what survives. That is the cost moat against extract-everything-via-LLM systems.
+
+**This figure has not been measured.** It is a design target for the pipeline, not an observed rejection rate, and it must not be quoted anywhere as one — not as "junk rejection ~90%", not as a benchmark result, not in customer-facing material. Until the rejection rate is measured on a named corpus and that measurement is published with its methodology, the only honest statement is that the pipeline is built to reject most candidates cheaply.
 
 ## Always-on, persistence-gated
 
@@ -31,7 +35,7 @@ ENCODE → extract (pattern → classifier → LLM tiers per config)
              → drop silently (best-effort)
 ```
 
-The seeded `brain:` system namespace already declares the common entity types (Person, Place, Organization) the built-in extractors target, so even shards without any user `SCHEMA_UPLOAD` produce useful typed-graph rows. Adding a user namespace declaring `Project` (say) extends the persisted set — extracted Person candidates still land via `brain:Person`, and extracted Project candidates now also land via `acme:Project`.
+The seeded `brain:` system namespace already declares **six** entity types — Person, Organization, Project, Event, Place and Concept, at ids 1 through 6 — and those are what the zero-shot classifier is asked about, so even a shard with no user `SCHEMA_UPLOAD` produces useful typed-graph rows. The label set is supplied per inference call rather than baked into the model, so the classifier tracks whatever the active schema declares with no retraining; the namespace is stripped and camel case split for the model's benefit (`Person`, `Clone Env`) and the result is mapped back to qnames on output. A user namespace declaring a seventh type extends the persisted set: user entity types are allocated from id 7 upward, and extracted Person candidates keep landing via `brain:Person` while the new type's candidates land via `acme:<Name>`.
 
 ### All tiers are always-on (no gate)
 
@@ -199,16 +203,18 @@ define extractor reporting_lines {
 ```
 
 Classifier semantics:
-- A pinned, deterministic model. Could be a fine-tuned BERT-like, a small LSTM, or a logistic regression. The model lives in `models/` directory of Brain.
-- Inputs: memory text + extracted features (NER results, etc.).
-- Output: structured prediction with confidence.
-- Determinism: pinned weights + pinned tokenizer + pinned random seed → identical output across runs.
+- A pinned, deterministic GLiNER model: a DeBERTa-v3-small backbone with a BiLSTM and a span head, plus its own tokenizer and decoder. The shipped image carries it, and the path is named explicitly rather than auto-discovered — XDG discovery resolves against the runtime user's home and lands where nothing is mounted, which silently drops the whole tier.
+- Inputs: the memory text, plus the label set for this call — the entity-type names the active schema declares.
+- Output: scored spans above the acceptance floor, as entity mentions.
+- Determinism: pinned weights and pinned tokenizer → identical output across runs.
 
 Cost: bounded by model size and CPU. Typically 1-10 ms per memory on a CPU. It runs in the background extractor worker (after the pattern tier), never on the ENCODE path.
 
-The tier is **live in v1.0** — both the entity-mention head and the statement-kind head (Fact / Preference / Event) run a real forward pass over the shared GLiNER encoder. Earlier phases shipped the head wired but degraded; v1.0 is the first cut where the statement-kind classification gate fires before the LLM tier on the hot path.
+**The tier emits entity mentions and nothing else.** There is no statement-kind head: no second head shares the GLiNER encoder, and no forward pass predicts Fact / Preference / Event. Statement kinds are decided by rule, not by a model. Nor does this tier gate anything "on the hot path" — the whole pipeline runs after the write is acknowledged, so no extractor decision is on a caller's path at all.
 
-Limitations: needs training data. Brain doesn't train classifiers; users bring pre-trained models (or use defaults shipped with Brain for common cases like NER and sentiment).
+Two conditions register the tier **degraded**: no model path configured or a load failure, and a model with an empty entity-type snapshot, which leaves nothing to classify against. Each dispatch then returns a skip that names which of the two it was. Not being configured is not a failure — no inference was attempted, so nothing was dropped.
+
+Limitations: the tier can only find entity types it is told to look for, so a type absent from every active schema is invisible to it. It needs no training data and Brain trains nothing — that is the point of a zero-shot model, and it is why adding an entity type takes a schema upload rather than a retrain. An operator pointing at a different GLiNER build supplies a directory holding `pytorch_model.bin`, `gliner_config.json`, `tokenizer.json` and `config.json`.
 
 ## LLM extractors
 

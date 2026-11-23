@@ -49,9 +49,9 @@ pub use audit::ops::{
 };
 pub use db::{MetadataDb, MetadataDbError};
 pub use entity::ops::{
-    backfill_entity_by_type_index, entity_add_alias, entity_get, entity_get_inside_wtxn,
-    entity_get_resolved, entity_get_resolved_with_chain, entity_inbound_reference_count,
-    entity_iter_live_for_gc, entity_list_by_type, entity_list_by_type_page, entity_lookup_by_alias,
+    entity_add_alias, entity_get, entity_get_inside_wtxn, entity_get_resolved,
+    entity_get_resolved_with_chain, entity_inbound_reference_count, entity_iter_live_for_gc,
+    entity_list_by_type, entity_list_by_type_page, entity_lookup_by_alias,
     entity_lookup_by_canonical_name, entity_put, entity_remove_alias, entity_rename,
     entity_resolve_alias_all_types, entity_resolve_canonical_all_types,
     entity_resolve_canonical_all_types_wtxn, entity_resolve_scored, entity_tombstone,
@@ -134,13 +134,12 @@ pub use schema::store::{
     SchemaStoreError,
 };
 pub use statement::{
-    allocate_evidence_overflow, backfill_statement_id_indexes, evidence_overflow_load,
-    pack_evidence_entries, pack_evidence_ids, read_evidence_entries_w, read_evidence_ids,
-    read_evidence_ids_w, reclaim_evidence_overflow, statement_create, statement_get,
-    statement_history, statement_history_page, statement_list, statement_list_page,
-    statement_retract, statement_supersede, statement_tombstone, statements_contradicting,
-    StatementHistoryPage, StatementListCursor, StatementListFilter, StatementOpError,
-    StatementPage, StatementPageExtra, DEFAULT_LIST_LIMIT,
+    allocate_evidence_overflow, evidence_overflow_load, pack_evidence_entries, pack_evidence_ids,
+    read_evidence_entries_w, read_evidence_ids, read_evidence_ids_w, reclaim_evidence_overflow,
+    statement_create, statement_get, statement_history, statement_history_page, statement_list,
+    statement_list_page, statement_retract, statement_supersede, statement_tombstone,
+    statements_contradicting, StatementHistoryPage, StatementListCursor, StatementListFilter,
+    StatementOpError, StatementPage, StatementPageExtra, DEFAULT_LIST_LIMIT,
 };
 pub use system_schema::{seed_system_schema, SystemSchemaError, SYSTEM_SCHEMA_SOURCE};
 pub use tables::extractor_audit::{

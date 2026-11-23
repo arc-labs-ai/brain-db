@@ -34,8 +34,8 @@
 //! Plus boundary checks:
 //!
 //! - `segment_seq` sequence must be contiguous.
-//! - Next segment's `starting_lsn` must equal `last_decoded_lsn + 1`
-//!   ('s "strict LSN order" extended across boundaries).
+//! - Next segment's `starting_lsn` must equal `last_decoded_lsn + 1` —
+//!   strict LSN order, extended across segment boundaries.
 //!
 //! Violations of either are hard errors.
 

@@ -7,8 +7,11 @@
 //! - `WalRetentionSource`: tells `WalRetentionWorker` which segments
 //!   are past `durable_lsn` and removes them.
 //! - `SnapshotSource`: backs `SnapshotWorker`'s take / list / delete.
-//! - `CacheEvictionSource`: stays `Disabled*` until a real
-//!   `CachingDispatcher` is wired per shard.
+//! - `CacheEvictionSource`: always `DisabledCacheEvictionSource`. The
+//!   shard's embedder is a `CachingDispatcher`, but no adapter exposes
+//!   its cache to the worker, so `EmbedderCacheEvict` evicts nothing
+//!   and `[workers] embedder_cache_eviction_interval_sec` only changes
+//!   how often that no-op ticks.
 //!
 //! Every worker is registered against the per-shard scheduler with the
 //! `Disabled*` defaults; real adapters are plugged in for the first
@@ -177,8 +180,8 @@ impl<const D: usize> RebuildSource<D> for ArenaRebuildSource<D> {
 // ---------------------------------------------------------------------------
 
 /// Yields a `(MemoryId, vector)` for every live (active, non-hard-forgotten)
-/// memory by joining `MEMORIES_TABLE` (membership + tombstone state) with the
-/// per-memory `MEMORY_ARTIFACTS_TABLE` (the durable write-time vector).
+/// memory by joining `MEMORIES_TABLE` (membership + tombstone state) with
+/// redb `memory_vectors`, the embedding's only durable home.
 ///
 /// This is the rebuild substrate for **runtime** full rebuilds (the HNSW
 /// maintenance worker and the admin `rebuild-ann` route). Unlike
@@ -226,10 +229,10 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                     continue;
                 }
                 let key = key_guard.value();
-                // The vector lives in the artifact bundle, written on the ack
-                // path. A missing bundle means the memory has no stored vector
-                // (partial write / pre-feature row) — skip rather than insert
-                // a zero vector that would pollute nearest-neighbour scores.
+                // The vector lives in redb `memory_vectors`, written on the
+                // ack path. A missing row means the memory has no stored
+                // vector — skip rather than insert a zero vector that would
+                // pollute nearest-neighbour scores.
                 let Some(vec) = get_artifact_vector(&rtxn, key) else {
                     continue;
                 };
@@ -249,10 +252,15 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
 // ArenaSpaceVectorSource — read a live memory's vector by arena slot.
 // ---------------------------------------------------------------------------
 
-/// Backs the per-space brute-force retrieval lane: given an arena slot +
-/// the expected slot version, copy that slot's full-precision vector out
-/// of the mmap'd arena. The retriever range-scans one space's memory ids
-/// from redb, then calls this per surviving id.
+/// Reads a live memory's full-precision vector out of the mmap'd arena
+/// by slot index + expected slot version.
+///
+/// No production call site reads a vector through it. The semantic
+/// retriever takes this source only as a presence marker — `arena
+/// .is_some()` tells it the shard read path is active, which is what
+/// admits the single-space brute-force lane — and then resolves every
+/// vector from redb `memory_vectors`, because the arena holds nothing
+/// encoded in the current run. `vector_at` is exercised by tests only.
 ///
 /// Holds an `Rc<RefCell<ArenaFile>>` shared with the main loop; the read
 /// takes a short immutable borrow, copies the vector, and releases it —

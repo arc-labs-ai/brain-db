@@ -6,13 +6,15 @@ What can go wrong in the embedding layer and how Brain responds.
 
 **Failure mode.** At startup, Brain can't find the model files at the configured path, or the files fail integrity checks.
 
-**Detection.** Startup checks:
+**Detection.** Startup checks, in order:
 
-- File existence (`config.json`, `tokenizer.json`, `model.safetensors`).
-- File parsing (config and tokenizer JSON validates).
-- Weight file integrity (BLAKE3 hash matches a stored expected hash, if available).
+- A pre-check for the existence of all three files by name (`config.json`, `tokenizer.json`, `model.safetensors`), which reports the missing path rather than letting candle produce a diagnostic that does not name it.
+- Parsing: `config.json` must deserialize as a BERT config, `tokenizer.json` as a tokenizer.
+- Weight loading: candle's safetensors reader fails on a malformed file, and `BertModel::load` fails if the tensors do not match the config's shapes.
 
-**Response.** Brain refuses to start. The error message identifies the failing file and the expected vs actual state.
+There is **no integrity check against a stored expected hash.** The weights are BLAKE3-hashed at load, but that hash feeds the model fingerprint ([`05_fingerprinting.md`](05_fingerprinting.md) §3) and is compared against nothing. Corrupted weights that still parse and still have the right shapes load successfully, with a different fingerprint and silently wrong vectors.
+
+**Response.** The shard fails to spawn. The error names the failing file.
 
 **Operator action.** Restore from backup or re-download the model. Verify file permissions.
 
@@ -24,121 +26,112 @@ What can go wrong in the embedding layer and how Brain responds.
 - Numerical instability in the model (very rare for production models).
 - Hardware faults (cosmic ray bit flips, memory errors).
 
-**Detection.** Post-inference check: `vector.iter().all(|x| x.is_finite())`. NaN or Inf elements fail the check.
+**Detection.** A post-pooling, pre-normalization scan of the row for a non-finite element (`crates/brain-embed/src/model/forward.rs:119-124`). The check runs on every embed, so it is not a sampling.
 
-**Response.** The encode operation fails with `EmbeddingNumericFailure`. The text is logged (truncated) for diagnostic. Brain doesn't store the bad vector.
+**Response.** The embed fails with `EmbedError::NumericFailure`, whose message names the batch row and the element index. The bad vector is never stored. Through the batch window the variant a requester actually receives is `BatchFailed`, carrying this message ([`02_inference_pipeline.md`](02_inference_pipeline.md) §20). The operation fails; the text itself is not logged.
 
 **Client action.** Treat as a transient error; retry once. If reproducible, escalate — likely indicates a bug or hardware issue.
 
 ## 3. Inference takes much longer than expected
 
-**Failure mode.** The model's forward pass runs far past its 5–10 ms envelope — a saturated CPU, or a pathological input.
+**Failure mode.** The model's forward pass runs far past what the deployment usually measures — a saturated core, or a long input.
 
-**Response.** It runs to completion. There is **no per-inference timeout** and no `EmbeddingTimeout`: a forward pass is pure compute with no I/O to hang on, so a slow one is slow rather than stuck, and cancelling it would discard work that was about to finish while leaving the condition that caused the slowness untouched. The pass is on the shard's blocking thread, so the shard's reactor stays schedulable throughout ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19) and the delay is confined to the operation waiting on that embed.
+**Response.** It runs to completion. There is **no per-inference timeout** and no timeout error: a forward pass is pure compute with no I/O to hang on, so a slow one is slow rather than stuck, and cancelling it would discard work that was about to finish while leaving the condition that caused the slowness untouched. The pass is on the shard's blocking thread, so the shard's reactor stays schedulable throughout ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
+
+The delay is **not** confined to one operation. On the `ENCODE` path a pass carries a whole batch, every row padded to the longest row's token count, so one 500-token text makes every other text in its batch wait for a 500-token pass ([`04_batching_gpu.md`](04_batching_gpu.md) §7). Texts queued behind it wait for the pass to return before the next batch forms.
 
 **Detection.** Latency, not an error — the operation's own p99 and `brain_extractor_cycle_duration_seconds` for worker-side embeds. A truly pathological input is bounded another way: sequences are truncated at the model's maximum (§5), so there is no unbounded-length case to time out.
 
 **Operator action.** Treat it as saturation, not as a fault: check whether the shard's CPU is contended, then scale out on the shard axis.
 
-## 4. Tokenization produces zero tokens
+## 4. Tokenization produces only special tokens
 
-**Failure mode.** The input text, after tokenization, produces an empty token sequence (excluding special tokens). This can happen if:
+**Failure mode.** The input text contributes no real tokens — it is whitespace only, or every character falls outside the vocabulary.
 
-- The text contains only whitespace.
-- The text contains only characters outside the tokenizer's vocabulary (all `[UNK]`).
+**Detection.** None. There is **no zero-token check** and no `EmptyTextAfterTokenization` error. An empty string tokenizes to `[CLS] [SEP]`, two tokens, which the model embeds successfully into a perfectly valid unit vector.
 
-**Detection.** Tokenizer output check: `tokens.len() > 0` (excluding special tokens).
+**Response.** The embed succeeds and stores a vector representing "nothing". `ENCODE` refuses empty text one layer up, in request validation, so the pathological case reaching the model is text that is non-empty but tokenizes to nothing useful — and that is stored like any other.
 
-**Response.** The encode operation fails with `EmptyTextAfterTokenization`. Brain suggests the text be cleaned or replaced.
-
-**Client action.** Validate input text before encoding. Clients should do basic validation (non-empty after Unicode whitespace trim).
+**Client action.** Validate input text before encoding. A text that is all whitespace or all out-of-vocabulary will be accepted, and its vector will match other such texts closely.
 
 ## 5. Tokenization exceeds maximum
 
-**Failure mode.** The input text tokenizes to more than 512 tokens. Not actually a failure — Brain truncates and proceeds.
+**Failure mode.** The input text tokenizes to more than 512 tokens. Not a failure — Brain truncates and proceeds.
 
-**Detection.** Tokenizer output check: if `tokens.len() > 512`, truncate.
+**Detection.** The pre-truncation length is compared against `MAX_TOKEN_LENGTH`.
 
-**Response.** The encode succeeds but with a truncation warning. The metadata indicates that truncation occurred.
+**Response.** The embed succeeds over the first 512 tokens, with the last one overwritten by `[SEP]`. A `WARN` at target `brain_embed::truncation` records the row and the pre-truncation length. **Nothing is returned to the client**: `truncated_flags` is populated on the internal `Tokenized` struct and no wire field carries it, so a caller cannot tell that its tail was dropped.
 
-**Client action.** For long content, chunk before encoding, or accept the truncation if the lead is what matters.
+**Client action.** For long content, chunk before encoding ([`02_inference_pipeline.md`](02_inference_pipeline.md) §4.2), or accept the truncation if the lead is what matters. Watch the server log, since the response will not say.
 
-> **§6 and §7 describe the GPU path, which is not available.** The model loader refuses any device other than `Device::Cpu` with `EmbedError::UnsupportedDevice` before it does any I/O, so neither failure mode can occur and neither named error exists. They are kept as the shape of that path's failure handling. See [`02_inference_pipeline.md`](02_inference_pipeline.md) §14.2.
+> **§6 and §7 describe the GPU path, which does not exist.** The model loader refuses any device other than `Device::Cpu` with `EmbedError::UnsupportedDevice` before it does any I/O, so neither failure mode can occur. **No error named in them exists, and no configuration key named in them exists** — `[embedder]` is `deny_unknown_fields`, so writing one is a boot failure. They are kept as the shape of that path's failure handling. See [`02_inference_pipeline.md`](02_inference_pipeline.md) §14.2 and [`04_batching_gpu.md`](04_batching_gpu.md) §8.
 
-## 6. GPU OOM
+## 6. GPU OOM (design only)
 
 **Failure mode.** GPU memory is insufficient for the requested batch.
 
-**Detection.** CUDA OOM error during inference.
+**Detection.** A CUDA OOM error during inference.
 
-**Response.**
+**Response.** The decision the design has to make is whether the batch re-routes to CPU or fails. Either way it needs a policy switch, a per-device memory budget, and a batch-width bound tied to that budget. None of the three exists.
 
-- If `gpu_fallback_cpu = true`: the batch is re-routed to CPU. Latency increases for this batch but operations succeed.
-- If `gpu_fallback_cpu = false`: the batch fails with `EmbeddingOOM`.
+**Operator action.** Would be: narrow the batch, allocate more device memory, or run a smaller model.
 
-**Operator action.** Reduce `max_batch_size`, allocate more GPU memory, or switch to a smaller model (FP16 or INT8 quantized).
+## 7. GPU driver / CUDA error (design only)
 
-## 7. GPU driver / CUDA error
+**Failure mode.** A CUDA call fails for a reason other than OOM — driver crash, hardware error, kernel mismatch.
 
-**Failure mode.** A CUDA call fails for a reason other than OOM (driver crash, hardware error, kernel mismatch).
+**Detection.** A CUDA error from candle's GPU path.
 
-**Detection.** CUDA error returned from candle's GPU inference path.
+**Response.** The design shape is a circuit breaker: fail the batch, route subsequent work to CPU, and probe periodically for recovery. Brain has exactly one circuit-breaker-shaped mechanism today, the WAL's terminal fault latch ([`../08_storage/07_failure_modes.md`](../08_storage/07_failure_modes.md) §2), and it is deliberately *not* self-clearing — a GPU breaker that retries would be a different policy and would have to be argued for separately.
 
-**Response.**
+**Operator action.** Would be: investigate the device.
 
-- The current batch fails with `EmbeddingGPUError`.
-- A circuit breaker trips: subsequent operations fall back to CPU until the GPU recovers.
-- Periodically, Brain retries GPU operations to see if the issue has resolved.
+## 8. A bad cached vector
 
-**Operator action.** Investigate the GPU's state. CUDA driver issues often require a host reboot or driver reinstall.
+**Failure mode.** A cached vector holds incorrect data, from a software bug or a hardware fault.
 
-## 8. Cache poisoning
+**Detection.** **None.** The cache validates nothing on a hit — not the norm, not finiteness, not a checksum. It compares the entry's model fingerprint and returns the vector. A cached vector is trusted absolutely for as long as it is resident.
 
-**Failure mode.** A vector cached from inference contains incorrect data — either due to a software bug or hardware fault.
+**Response.** None. Queries using it produce poor results until capacity displaces it, which may be never for a rarely-used cue ([`03_caching.md`](03_caching.md) §6a: nothing ages entries out).
 
-**Detection.** Implicit: Brain validates norm on cached vectors infrequently. Most cache hits are not validated.
+**Mitigation.** Restart the process. The cache is in-memory and nothing persists it, so a restart is a complete flush — and it is the only flush, since `CachingDispatcher::clear` has no caller in the server.
 
-**Response.** None directly — Brain trusts cached vectors. If a vector is bad, queries using it produce poor results until the cached entry is evicted.
+## 9. Model load is slow
 
-**Mitigation.** Restart Brain to clear the cache. Restart on schedule or on-demand if poor query quality is observed.
+**Failure mode.** Loading the model takes much longer than expected.
 
-The cache uses bytecount and CRC for integrity in the persistent storage backups; in-memory caches don't have integrity checks (would slow lookups significantly).
+**Detection.** **None.** There is no startup timeout, no load-phase timer, and no `ModelLoadTimeout`. The load reads ~130 MiB of weights in full and runs the warm-up passes; if the storage is slow, shard spawn simply takes longer.
 
-## 9. Model load takes too long
-
-**Failure mode.** Loading the model exceeds the startup timeout (default: 60 seconds).
-
-**Detection.** Startup-phase timer.
-
-**Response.** Brain fails to start with `ModelLoadTimeout`. The error message indicates the configured path and the time spent.
+**Response.** Spawn waits. A shard does not serve until its model is loaded, so slow storage shows up as a slow start, not as a degraded shard.
 
 **Operator action.** Common causes:
 
-- Slow disk (the model is being read from a slow device).
-- Network filesystem (model on NFS or similar).
-- Concurrent contention (model load racing with another process).
+- Slow disk, or the model on a network filesystem.
+- Contention with another process reading the same files.
 
-Move the model to local fast storage; ensure no contention.
+Move the model to local fast storage. In the published container image the model ships inside the image at `/opt/brain/models/bge-small-en-v1.5`, which is what removes this case from a default deployment — there is no download and no egress at boot.
 
 ## 10. Mismatched config / weights
 
-**Failure mode.** The `config.json` and the weights file are inconsistent — e.g., config says 6 layers but weights have 12.
+**Failure mode.** `config.json` and the weights are inconsistent — the config declares shapes the tensors do not have.
 
-**Detection.** During candle's model construction, a shape mismatch causes a load error.
+**Detection.** `BertModel::load` fails on the shape mismatch during model construction.
 
-**Response.** Startup fails with `ModelConfigMismatch`.
+**Response.** Shard spawn fails with `EmbedError::WeightsLoad`, carrying candle's own message. There is no distinct `ModelConfigMismatch` variant — the config-versus-weights case and a corrupt-tensor case arrive as the same variant with different text.
 
-**Operator action.** Verify the model directory contains a consistent set of files. Re-download if necessary.
+A **consistent but wrong** model is the dangerous case and is not caught here: a correctly-formed BERT whose hidden size is not 384 loads fine and fails every embed afterwards with `OutputDimMismatch` ([`02_inference_pipeline.md`](02_inference_pipeline.md) §20).
 
-## 11. Cross-fingerprint query without migration
+**Operator action.** Verify the model directory holds a consistent set of files, and that the model is 384-dimensional.
 
-**Failure mode.** Operator changes the model without migrating, then queries return few or no results.
+## 11. Changing the model without migrating
 
-**Detection.** This is observable, not flagged automatically: `GET /metrics` carries the fingerprint distribution and the "excluded by fingerprint mismatch" rate.
+**Failure mode.** The operator changes the model on a populated shard.
 
-**Response.** Continue serving (queries match the subset that has the new fingerprint, which may be empty if no encodes have happened).
+**Detection.** Shard spawn compares the loaded model against the fingerprint the arena holds and logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
 
-**Operator action.** Converting old-fingerprint memories needs a re-embedding migration, which [`06_migration.md`](06_migration.md) specifies and nothing implements. Until it exists, the way out is to keep the model that wrote the corpus, or to re-ingest.
+**Response.** The shard starts and keeps serving reads, lexical recall and the graph lanes. Every vector-bearing write is refused with `WriterError::InvalidRequest`, before the WAL append. Every semantic query is refused with `EmbedderFingerprintMismatch`, so RECALL fuses its remaining lanes and reports the semantic lane as failed rather than ranking cross-geometry scores. The failure presents as named refusals, not as quietly worse recall.
+
+**Operator action.** There is no migration to run ([`06_migration.md`](06_migration.md)). Put the original model directory back — the arena still holds its fingerprint, so writes and semantic recall resume on restart — or re-ingest the corpus into a fresh data set under the new one.
 
 ## 12. Weights absent or in an unsupported format
 
@@ -162,7 +155,11 @@ Move the model to local fast storage; ensure no contention.
 
 **Failure mode.** More embedding work arrives than the shard can keep up with.
 
-**Response.** Nothing is rejected. There is no embedding queue, no depth limit and no `EmbeddingOverloaded` — concurrency is bounded structurally rather than by admission control. Each shard has one in-flight embed at a time, on its own blocking thread, with the forward pass's fan-out confined to the shard's core ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19). Work past that queues behind the shard's own channel, which is where backpressure already lives, and a saturated shard slows down instead of shedding embeds.
+**Response.** Nothing is rejected. There is no depth limit and no overload error — concurrency is bounded structurally rather than by admission control. Each shard runs **one batch** inside the model at a time, on its own blocking thread ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
+
+There *is* an embed queue, and it is unbounded: a shard's thread-local `EMBED_QUEUE` holds every text waiting on a vector ([`04_batching_gpu.md`](04_batching_gpu.md) §3). What bounds it in practice is upstream — a shard admits at most fifteen concurrent requests at the default WAL batch budget, so no more than that many can be waiting. Nothing in the queue itself would stop growing if that bound were raised.
+
+Load arriving while a pass runs does not open new passes; it **widens the next batch**, which is where the throughput comes from. A saturated shard slows down instead of shedding embeds.
 
 **What this costs.** Latency, visibly: a shard under embedding load serves its own ENCODEs more slowly. What it does not cost is a shard's neighbours — measured p95 scheduling-latency inflation from a concurrent embed is 1.00–1.02 (§19) — or correctness, since no embed is ever dropped for load.
 

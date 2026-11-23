@@ -33,7 +33,7 @@ RRF has three properties that make it the production-default for retrieval:
 
 `k = 60` is the canonical constant (from the original Cormack et al. 2009 paper), and it is the value Brain uses at full pool width. Increasing `k` flattens the curve — better when retrievers have noisy individual rankings. Decreasing `k` makes top results count more — better when the pool is small enough that rank 1 really is distinguishable from rank 10.
 
-Brain sizes `k` **per query from the width of the candidate pool**, not from the query class (`crates/brain-planner/src/retrieval/fusion/logic.rs:29-43`):
+Brain sizes `k` **per query from the size of the candidate pool**, not from the query class (`crates/brain-planner/src/retrieval/fusion/logic.rs:30-44`):
 
 | Candidate pool | `k` |
 |---|---|
@@ -43,9 +43,11 @@ Brain sizes `k` **per query from the width of the candidate pool**, not from the
 
 The reason is the smoothing itself. At `k = 60` the ratio between a rank-1 and a rank-10 contribution is ~1.15, which is the desired flattening across a wide pool but is near-total erasure of ordering across a pool of twenty. Scaling `k` down with the pool keeps the smoothing proportionate to how many ranks there are to smooth.
 
-The pool-derived value is what fusion actually runs with (`crates/brain-planner/src/retrieval/executor/logic.rs:634`), and it is reported per query as the `brain_query_fusion_k` histogram. A `fusion_config.k` supplied through the operator debug ops overrides it; a client `RECALL` cannot reach it.
+**The pool here is what the lanes actually returned, summed across them — not a planned width.** The executor adds up every lane's candidate count after the PRF and graph-expansion passes have run, then derives `k` from that total (`crates/brain-planner/src/retrieval/executor/logic.rs:633-635`). So a query planned at a 200-wide pool per lane fuses at `k = 30` when the lanes between them return 200 or more candidates, and at `k = 15` on a shard sparse enough that they return fewer. A caller cannot read `k` off the query class or the pool ceiling; only the execution knows it.
 
-Every downstream term that is expressed in RRF units — the recency boost in particular — must be sized with the **same** `k` fusion used, not with 60. One top-rank vote is `1/(k+1)`: ≈ 0.0164 at `k = 60` but 0.0625 at `k = 15`, so sizing a tie-breaker against 60 while fusion ran at 15 would make it four times too weak to break anything (`crates/brain-planner/src/retrieval/executor/logic.rs:739-751`).
+The pool-derived value is what fusion actually runs with — the executor overrides the plan's nominal `k` for RRF — and it is reported per query as the `brain_query_fusion_k` histogram. A `fusion_config.k` supplied through the operator debug ops is used only for the non-RRF fusion methods; on the RRF path the adaptive value wins, and a client `RECALL` cannot reach either.
+
+Every downstream term that is expressed in RRF units — the recency boost in particular — must be sized with the **same** `k` fusion used, not with 60. One top-rank vote is `1/(k+1)`: ≈ 0.0164 at `k = 60` but 0.0625 at `k = 15`, so sizing a tie-breaker against 60 while fusion ran at 15 would make it four times too weak to break anything (`crates/brain-planner/src/retrieval/executor/logic.rs:736-750`).
 
 ## Cross-shard merge (namespace-wide RECALL)
 
@@ -68,7 +70,7 @@ globally, never per shard.
 
 ## Per-retriever weights
 
-Weights let the router express relative trust per retriever. The weight set is a four-field struct — the three lanes plus a `temporal` term that is not a lane (`crates/brain-planner/src/retrieval/router/logic.rs:123-138`):
+Weights let the router express relative trust per retriever. The weight set is a four-field struct — the three lanes plus a `temporal` term that is not a lane (`crates/brain-planner/src/retrieval/router/logic.rs:127-143`):
 
 ```rust
 PerRetrieverWeights {
@@ -119,9 +121,9 @@ event_time(d) = occurred_at(d)  ?? created_at(d)  # client event time, else writ
 
 ## Adaptive top-K from the router
 
-The query router (see [`./05_retrieval_query.md`](./05_retrieval_query.md) §"Query router") classifies the incoming query and the planner turns that class into a **retrieval profile**: one weight set plus one per-retriever pool width, applied together. Weights decide whose rank-1 hit dominates; the pool width decides how deep each lane looks before fusion narrows it back down. The two move together because they answer the same question from opposite ends (`crates/brain-planner/src/retrieval/router/logic.rs:180-241`).
+The query router (see [`./05_retrieval_query.md`](./05_retrieval_query.md) §"Query router") classifies the incoming query and the planner turns that class into a **retrieval profile**: one weight set plus one per-retriever pool width, applied together. Weights decide whose rank-1 hit dominates; the pool width decides how deep each lane looks before fusion narrows it back down. The two move together because they answer the same question from opposite ends (`crates/brain-planner/src/retrieval/router/logic.rs:191-242`).
 
-| Query class | Semantic | Lexical | Graph | Pool per retriever |
+| Query class | Semantic | Lexical | Graph | Profile pool hint |
 |---|---|---|---|---|
 | Entity-anchored ("about Priya") | 1.0 | 0.7 | 2.0 | 50 |
 | Exact-term ("ACME-1247") | 1.0 | 2.0 | 0.7 | 100 |
@@ -130,6 +132,25 @@ The query router (see [`./05_retrieval_query.md`](./05_retrieval_query.md) §"Qu
 | Default (no text, filter-only) | 1.0 | 1.0 | 1.0 | 100 |
 
 The `temporal` weight is `0.5` in every profile; no class changes it.
+
+### The pool hint is a floor, and on `RECALL` it is never the binding one
+
+The hint above is one input, not the answer. The planner computes the pool as
+`clamp(max(limit * 3, profile_hint), MIN_TOP_N, ceiling)`, where `MIN_TOP_N` is
+100, the ceiling is `MAX_TOP_N` 200, and a list cue raises the ceiling to
+`LIST_MAX_TOP_N` 400 (`crates/brain-planner/src/retrieval/planner/logic.rs:37,40,45,237-246`).
+
+`RECALL` passes `limit = RECALL_CANDIDATE_POOL`, which is 1000
+(`crates/brain-ops/src/handlers/recall.rs:56,73`). So `limit * 3` is 3000 and
+always wins over the hint, and the clamp pins the result to the ceiling:
+
+**On every client `RECALL`, every lane's pool is 200 — or 400 when the cue
+carries list intent — whatever the query class.** The weights above still differ
+per class and still decide the ranking; the pool does not. A hint of 50 is not
+reachable at any limit, because the floor is 100.
+
+The hints bind only where a caller supplies a small `limit`, which is the
+operator debug ops and nothing else.
 
 Two pairings carry the whole design and are worth reading as such:
 
@@ -142,7 +163,7 @@ Pool width is advisory in the sense that the operator debug ops can override it 
 
 ## Top-N cut at each retriever
 
-To bound fusion cost, each retriever returns at most `top_n` candidates, where `top_n` is the pool width of the query's profile — 50 to 400 across the classes above, 100 for `Default`. Items beyond that rank don't enter fusion at all.
+To bound fusion cost, each retriever returns at most `top_n` candidates. On `RECALL` that is 200, or 400 under list intent, for every class — see the clamp above. Items beyond that rank don't enter fusion at all.
 
 This is the one cut in the pipeline that cannot be recovered downstream. A document ranked 250th in semantic but 1st in lexical enters fusion on the lexical rank alone if the pool is 200; if it ranked outside every lane's pool it is simply absent, and no later stage — filter chain, recency, rerank, diversity — can reintroduce it. Rerank re-orders the pool; it does not refill it. That asymmetry is why the list/aggregation class spends its budget on pool width rather than on weights.
 
@@ -179,7 +200,7 @@ fn fuse_rrf(
 
 ## Score-aware fusion methods
 
-RRF is the shipped method, and it throws score magnitude away. That is its strength — and it has one pathology, which is why two score-aware methods ship beside it (`crates/brain-planner/src/retrieval/fusion/logic.rs:45-63`):
+RRF is the shipped method, and it throws score magnitude away. That is its strength — and it has one pathology, which is why two score-aware methods ship beside it (`crates/brain-planner/src/retrieval/fusion/logic.rs:49-66`):
 
 | Method | How it combines | Reads magnitude |
 |---|---|---|

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use brain_embed::{CachingDispatcher, CpuDispatcher, Dispatcher, EmbedderConfig, ModelHandle};
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use futures_lite::future::block_on;
 
 const ENV_VAR: &str = "BRAIN_EMBED_MODEL_DIR";
 const CONCURRENT_THREADS: usize = 8;
@@ -67,7 +68,7 @@ fn bench_single_thread_short(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("embed", |b| {
         b.iter(|| {
-            let v = dispatcher.embed(black_box(SHORT_TEXT)).expect("embed");
+            let v = block_on(dispatcher.embed(black_box(SHORT_TEXT))).expect("embed");
             black_box(v);
         });
     });
@@ -90,7 +91,7 @@ fn bench_single_thread_long(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(8));
     group.bench_function("embed", |b| {
         b.iter(|| {
-            let v = dispatcher.embed(black_box(&text)).expect("embed");
+            let v = block_on(dispatcher.embed(black_box(&text))).expect("embed");
             black_box(v);
         });
     });
@@ -111,7 +112,7 @@ fn measure_concurrent(dispatcher: &Arc<CpuDispatcher>) {
         let d = Arc::clone(dispatcher);
         handles.push(thread::spawn(move || {
             for _ in 0..CONCURRENT_ITERS_PER_THREAD {
-                let v = d.embed(SHORT_TEXT).expect("embed");
+                let v = block_on(d.embed(SHORT_TEXT)).expect("embed");
                 black_box(v);
             }
         }));
@@ -151,7 +152,7 @@ fn bench_concurrent(c: &mut Criterion) {
                 let d = Arc::clone(&dispatcher);
                 handles.push(thread::spawn(move || {
                     for _ in 0..CONCURRENT_ITERS_PER_THREAD {
-                        let v = d.embed(SHORT_TEXT).expect("embed");
+                        let v = block_on(d.embed(SHORT_TEXT)).expect("embed");
                         black_box(v);
                     }
                 }));
@@ -172,11 +173,11 @@ fn bench_cache_hit(c: &mut Criterion) {
     let Some(cpu) = try_load_dispatcher() else {
         return;
     };
-    let cache = CachingDispatcher::new(cpu, 100);
+    let cache = CachingDispatcher::new(cpu, 100 * brain_embed::ENTRY_BYTES as u64);
 
     // Verify the cache invariant with calls made directly by this benchmark.
-    let _ = cache.embed(SHORT_TEXT).expect("warm-up");
-    let _ = cache.embed(SHORT_TEXT).expect("cache hit");
+    let _ = block_on(cache.embed(SHORT_TEXT)).expect("warm-up");
+    let _ = block_on(cache.embed(SHORT_TEXT)).expect("cache hit");
     let verification = cache.stats();
     assert_eq!(verification.hits, 1);
     assert_eq!(verification.misses, 1);
@@ -185,7 +186,7 @@ fn bench_cache_hit(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("embed", |b| {
         b.iter(|| {
-            let v = cache.embed(black_box(SHORT_TEXT)).expect("hit");
+            let v = block_on(cache.embed(black_box(SHORT_TEXT))).expect("hit");
             black_box(v);
         });
     });

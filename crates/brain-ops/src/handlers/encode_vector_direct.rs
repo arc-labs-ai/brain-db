@@ -32,6 +32,7 @@ use brain_protocol::envelope::response::EncodeResponse;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::schema_scope;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::hash_encode_request;
 use crate::write::{Phase, PhaseAck, Write, WriteId};
@@ -157,7 +158,7 @@ pub async fn handle_encode_vector_direct(
                 edges_out_count: 0,
                 embedding_model_fp: server_fp,
                 pending_stages: Vec::new(),
-                has_active_schema: true,
+                has_active_schema: schema_scope::has_active_schema(ctx),
                 trace: None,
             });
         }
@@ -252,7 +253,7 @@ pub async fn handle_encode_vector_direct(
         edges_out_count: auto_edges_added,
         embedding_model_fp: server_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }
@@ -456,7 +457,7 @@ fn reconstruct_response(
         edges_out_count: auto_edges_added,
         embedding_model_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }

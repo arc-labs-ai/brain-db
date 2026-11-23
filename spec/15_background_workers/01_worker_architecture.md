@@ -53,15 +53,14 @@ of the scheduler rather than of the worker (below).
 is something an operator opts into. Which cadences an operator can override,
 and which are a property of the build, is §16.
 
-**Where workers run.** A shard is one Glommio executor, and until it was
-changed every worker reached it through plain `spawn_local` — which means the
-executor's *default* task queue, the one that serves incoming requests.
-Glommio schedules queues by share, so a derivation burst and a client's ENCODE
-ranked as equals, and derivation is not a polite neighbour: each finished
-provider call brings a JSON decode, a projection, a redb commit and an HNSW
-insert back onto that lane. Measured on one shard with 120 memories, a
-128-wide extractor fan-out returned `503 engine.unavailable` on 9 of 120
-writes.
+**Where workers run.** A shard is one Glommio executor. Workers do **not**
+run in its default task queue — that is the queue serving incoming requests,
+and Glommio schedules queues by share, so sharing it ranks a derivation burst
+and a client's ENCODE as equals. Derivation is not a polite neighbour: each
+finished provider call brings a JSON decode, a projection, a redb commit and
+an HNSW insert back onto whatever lane it is in. On one shard with 120
+memories, a 128-wide extractor fan-out in the request lane returned
+`503 engine.unavailable` on 9 of 120 writes.
 
 `WorkerScheduler` therefore creates one queue of its own on first `register`
 and spawns every worker into it with `spawn_local_into`:
@@ -108,7 +107,7 @@ async fn one_cycle(state: &ShardState, config: &WorkerConfig) -> Result<()> {
     let start = Instant::now();
     let mut processed = 0;
 
-    while processed < config.batch_size && start.elapsed() < config.max_runtime_ms {
+    while processed < config.batch_size && start.elapsed() < config.max_runtime {
         match do_one_unit_of_work(state).await {
             Ok(true) => processed += 1,
             Ok(false) => break,    // No more work
@@ -132,34 +131,23 @@ The cycle is bounded by both batch size and time. Whichever hits first ends the 
 
 ## 6. Yielding within a cycle
 
-Workers yield every ~50 records or every ~10 ms of work, whichever comes first. This keeps them from monopolizing the executor.
+Workers yield between units of work — the cadence is the worker's own, every few tens of records on a scan. This keeps a cycle from monopolizing the executor between its `max_runtime` checks.
 
-The yield discipline matches Brain's general rule (~100 µs of CPU between yields, per [14. Concurrency — yields](../14_concurrency/04_yields.md)).
+The yield cannot interrupt a single unit of work, which is why a worker whose unit is genuinely long (the extractor's classifier forward pass) is offloaded to Glommio's blocking pool instead. The general discipline is in [14.04 Cooperative Yielding](../14_concurrency/04_yields.md).
 
 ## 7. Triggers and intervals
 
-Workers run on:
+Every worker's loop is a timer: sleep `interval`, run one cycle, repeat. There is no event-subscription mechanism and no threshold that wakes a worker early.
 
-- **Time interval** (most common): "every 5 minutes, do a cycle".
-- **Event trigger**: "when the writer commits, check if consolidation is needed".
-- **Threshold trigger**: "when tombstone count exceeds X, schedule rebuild".
+What varies is where a cycle's work comes from:
 
-Most workers use time intervals as the primary mechanism, with thresholds as accelerators.
+- **A scan.** Decay, counter reconciliation, the confidence sweep and every sweeper walk a redb table from a cursor and do whatever they find.
+- **A channel the write path fills.** The derivation workers (auto-edge, temporal-edge, causal-edge, extractor) and the FORGET cascade sleep on a short interval — 100 ms for the edge workers — and drain whatever the post-commit step enqueued. A fast tick is what keeps encode-to-edge latency tight; it is not a wake-up signal.
+- **A threshold the worker evaluates itself.** HNSW maintenance reads the index's own tombstone ratio each cycle and decides on `None` / `ScheduleRebuildSoon` / `FullRebuild`. Nothing notifies it; it looks every five minutes.
 
-## 8. The event channel
+## 8. Waking a worker early
 
-Workers subscribe to internal events:
-
-```rust
-enum ShardEvent {
-    WriteCommitted(LSN),
-    TombstoneCountChanged(usize),
-    ArenaResized,
-    ConfigChanged,
-}
-```
-
-The event channel notifies workers; they decide whether to wake up early.
+One mechanism exists, and it is the operator's: `POST /v1/workers/{name}/run-now` triggers a single cycle immediately without waiting out the current sleep.
 
 ## 9. Worker isolation
 
@@ -187,8 +175,8 @@ Workers self-rate-limit by sleeping between cycles. Default intervals:
 - Slot reclamation: every 10 minutes.
 - WAL retention: every 1 minute.
 
-Eleven of these cadences can be overridden from `[workers]`; the rest are a
-property of the build (§16).
+Eleven maintenance cadences can be overridden from `[workers]`; everything
+else, including `access_boost`'s tick, is a property of the build (§16).
 
 ## 12. What happens under load
 
@@ -209,20 +197,18 @@ because only the first is automatic:
 
 ## 13. The "stop" semantics
 
-A worker can be stopped:
-- Operator command (`POST /v1/workers/{name}/stop`).
-- Configuration disable (`workers.<kind>.enabled = false`).
-- Shutdown signal at shard close.
+A stopped worker is **paused, not torn down**. Its loop keeps ticking and it stays registered, so `GET /v1/workers` still lists it; the loop simply never calls `run_cycle`. The current cycle finishes first, committing its in-progress work.
 
-After stop, the worker's loop exits cleanly. In-progress work is committed first.
+Three things stop a worker:
+- Operator command, `POST /v1/workers/{name}/stop`.
+- `enabled = false` in config — available only for the nine worker sections that declare the key (`auto_edge`, `temporal_edge`, `causal_edge`, `statement_reclaim`, `predicate_gc`, `supersession_sweeper`, `ambiguity_resolver`, `confidence_sweep`, `llm_cache_sweep`). No maintenance worker has one; the extractor deliberately has none, because extraction is always-on.
+- Shard close, which ends every worker's loop.
 
-## 14. The "restart" semantics
+## 14. The "resume" semantics
 
-A worker can be restarted:
-- Operator command (`POST /v1/workers/{name}/start`, or `run-now` for a single cycle).
-- After config change requiring restart.
+`POST /v1/workers/{name}/start` clears the pause flag and the loop's next tick runs a cycle; `run-now` runs one immediately without waiting out the sleep. Nothing is respawned, so there is no restart cost.
 
-The worker loop restarts; previous in-flight state is lost (the worker recomputes what's needed).
+A cadence change is different: an interval is read once at registration, so changing one needs a process restart (§16).
 
 ## 15. The metrics surface
 
@@ -232,14 +218,19 @@ Per-worker metrics:
 brain_worker_cycles_total{shard=, worker=}
 brain_worker_processed_total{shard=, worker=}
 brain_worker_errors_total{shard=, worker=}
+brain_worker_panics_total{shard=, worker=}
 brain_worker_cycle_duration_ms{shard=, worker=}
 brain_worker_last_run_unixtime{shard=, worker=}
 brain_worker_pending_work{shard=, worker=}
 ```
 
+`panics_total` is a strict subset of `errors_total`: a cycle's panic is caught, counted in both, and the loop survives to the next tick. The two are separate series so a panicking worker cannot hide among ordinary error cycles.
+
+`last_run_unixtime` advances on every arm — success, error and caught panic — so it reports liveness rather than success. A worker that errors every tick still advances it; `errors_total` is the failure signal.
+
 Operators monitor these to detect:
 - A worker that stopped (cycles_total stagnant).
-- Errors (errors_total rising).
+- Errors (errors_total rising), and panics specifically.
 - Long cycles (cycle_duration_ms high).
 - Backlog (pending_work growing).
 

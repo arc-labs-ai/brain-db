@@ -1,10 +1,11 @@
-//! Brain-flavoured response helpers used by every admin handler.
+//! Brain-flavoured response helpers for the admin handlers.
 //!
-//! All three helpers return [`Response<ResponseBody>`], suitable for
-//! direct use from a handler that satisfies brain-http's `Service`
+//! [`json_response`], [`text_response`], [`unauthorized`] and
+//! [`not_implemented`] all return [`Response<ResponseBody>`], suitable
+//! for direct use from a handler that satisfies brain-http's `Service`
 //! shape. They centralise the `Response::builder()` + content-type
 //! boilerplate so individual handlers stay focused on the business
-//! logic.
+//! logic. [`constant_time_eq`] backs the admin-secret check.
 
 use brain_http::body::{full, ResponseBody};
 use bytes::Bytes;
@@ -57,8 +58,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Uniform `501 Not Implemented` body shape used by routes whose CLI
-/// surface is wired but whose server-side primitive lands later.
+/// Uniform `501 Not Implemented` body shape. Returned by
+/// `GET /v1/spaces`, `GET /v1/spaces/{id}`, `POST`/`DELETE /v1/shards*`,
+/// `POST /v1/diagnostics/profile`, and `POST /v1/config` for any key
+/// other than `monitoring.logging.level`.
 ///
 /// Shape: `{"error":"not_implemented","deferred_to":<slug>,"detail":<text>}`.
 pub fn not_implemented(deferred_to: &str, detail: &str) -> Response<ResponseBody> {

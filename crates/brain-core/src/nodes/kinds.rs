@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 
 /// The statement kinds — the *shape* of a fact, not its topic.
 ///
-/// A memory question is answered by the shape of the data, so we classify
-/// every statement into one of a small, closed set of behavioral kinds.
+/// A memory question is answered by the shape of the data, so every
+/// statement carries a behavioral kind. The set is open: six built-in
+/// kinds plus [`StatementKind::Custom`], a user-declared kind on any byte
+/// from `FIRST_CUSTOM_BYTE` (6) up.
+///
 /// The topic (the predicate, e.g. `works_at` / `donated_bone_marrow_to`) is
 /// an open, unbounded space and is NOT part of this enum — it is captured
 /// free-text and embedded. Storage and read-shape semantics derive from the

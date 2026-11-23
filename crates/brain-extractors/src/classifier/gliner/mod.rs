@@ -83,8 +83,9 @@ pub struct GlinerConfig {
     pub backbone_hidden_size: usize,
     /// Probability threshold (post-sigmoid). 0.5 default.
     pub threshold: f32,
-    /// Cap on the number of labels accepted per `predict()` call.
-    /// Upstream tooling treats > 25 as a configuration smell.
+    /// Cap on the number of labels accepted per `predict()` call;
+    /// 25 by default. A call carrying more is rejected with
+    /// [`GlinerError::TooManyLabels`] — a hard limit, not a warning.
     pub max_labels: usize,
     /// Device for inference.
     pub device: Device,

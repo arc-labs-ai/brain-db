@@ -61,9 +61,10 @@ struct SubscriptionMetricsInner {
     /// Subscriptions started since process boot.
     started: AtomicU64,
     /// Subscriptions terminated because the broadcast Receiver fell
-    /// behind the per-shard capacity. A sustained non-zero rate
-    /// means operators should raise `subscription_broadcast_capacity`
-    /// (or look at why subscribers are slow).
+    /// behind the per-shard capacity. A sustained non-zero rate means
+    /// subscribers are draining too slowly for the buffer; the
+    /// capacity is a build constant, so the only operator-side answer
+    /// is a faster subscriber.
     dropped_due_to_lag: AtomicU64,
     /// Per-shard "skipped events at the moment of lag" — sum of all
     /// `Lagged(n).0` reported by tokio broadcast. Useful for sizing
@@ -116,19 +117,20 @@ use tracing::{debug, warn};
 
 use crate::shard::ShardHandle;
 
-/// Default per-shard broadcast buffer size. Holds ~100 ms of events
-/// at a 10K-events/sec write rate; subscribers that can't drain that
-/// fast are dropped with `Overloaded`. Operators override via
-/// [`ShardEventHub::spawn_with_capacity`] / the matching server
-/// config knob.
+/// Per-shard broadcast buffer size. Holds ~100 ms of events at a
+/// 10K-events/sec write rate; subscribers that can't drain that fast
+/// are dropped with `Overloaded`. No config key sets it — the
+/// connection layer builds the hub through [`ShardEventHub::spawn`],
+/// so this is the capacity every deployment runs.
+/// [`ShardEventHub::spawn_with_capacity`] overrides it for tests.
 pub const DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY: usize = 1024;
 
-/// Default cap on concurrent WAL replays across all subscribers on
-/// this hub. A reconnect storm (every client subscribes from_lsn=1
-/// at the same time) queues at this limit instead of saturating the
-/// tokio blocking pool — keeping the rest of the server responsive
-/// while replays drain in waves. Tunable via
-/// [`ShardEventHub::spawn_with_capacity_and_replay_limit`].
+/// Cap on concurrent WAL replays across all subscribers on this hub.
+/// A reconnect storm (every client subscribes from_lsn=1 at the same
+/// time) queues at this limit instead of saturating the tokio blocking
+/// pool. No config key sets it;
+/// [`ShardEventHub::spawn_with_capacity_and_replay_limit`] overrides
+/// it for tests.
 pub const DEFAULT_REPLAY_CONCURRENCY: usize = 64;
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -276,7 +278,7 @@ pub struct SubscriptionRegistry {
     next_stream_id: AtomicU32,
     metrics: SubscriptionMetrics,
     /// Per-connection cap on concurrently-active subscriptions — the
-    /// advertised `max_concurrent_streams`. Over the cap, `start` returns
+    /// configured `max_concurrent_subscriptions`. Over the cap, `start` returns
     /// `StreamLimitExceeded` rather than registering an unbounded number of
     /// per-subscription tasks + broadcast receivers on one connection.
     max_streams: usize,
@@ -1049,7 +1051,7 @@ mod slot_reclaim_tests {
     /// outgoing frame channel's receiver is dropped, so the task's
     /// frame send fails and it returns) must free its registry slot.
     /// Before the RAII guard, only `cancel()` freed the slot, so this
-    /// path leaked one of `max_concurrent_streams` forever.
+    /// path leaked one subscription slot forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_exit_frees_slot() {
         let (hub, event_tx) = test_hub();

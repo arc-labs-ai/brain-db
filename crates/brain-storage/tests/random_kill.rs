@@ -3,11 +3,11 @@
 //! For 1000 deterministically-seeded iterations:
 //!
 //! 1. Create a fresh shard (arena + WAL).
-//! 2. Append N records, each ack'd by `pwritev2(RWF_DSYNC)`.
+//! 2. Append N records, each ack'd by `write_at` + `fdatasync`.
 //! 3. Clean-shutdown the WAL.
 //! 4. Simulate a crash by truncating the segment file at a random byte
-//!    offset (covers the "last `pwritev2` was partial" case as well as
-//!    any cleanly-flushed prefix).
+//!    offset (covers the "last write was partial" case as well as any
+//!    cleanly-flushed prefix).
 //! 5. Reopen and call `recover`.
 //! 6. Assert that the set of recovered records is exactly the prefix that
 //!    physically survived the truncation — no extras, no gaps.
@@ -15,9 +15,9 @@
 //! ## Why file truncation, not `kill -9`
 //!
 //! The contract is purely about *file state after a crash*: the kernel
-//! may have written any prefix of the last `pwritev2`. Truncation at a
-//! random byte simulates that prefix space exactly — deterministically,
-//! fast, and without OS-coupling.
+//! may have written any prefix of the last batch. Truncation at a random
+//! byte simulates that prefix space exactly — deterministically, fast,
+//! and without OS-coupling.
 //!
 //! ## Reproducing a failure
 //!

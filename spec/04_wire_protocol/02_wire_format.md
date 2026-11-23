@@ -63,11 +63,11 @@ bit 7   6   5   4   3   2   1   0
 | Bit | Name | Meaning |
 |---|---|---|
 | 7 | `EOS` | End of stream — last frame of this stream. |
-| 6 | `MPL` | Multi-payload — payload spans multiple frames; concatenate to reconstruct. |
-| 5 | `CMP` | Compressed — payload is zstd-compressed. (Reserved; not currently used.) |
-| 4-0 | reserved | Must be zero. |
+| 6 | `MPL` | Multi-payload — payload spans multiple frames; concatenate to reconstruct. Accepted by header validation and **inert**: see §6. |
+| 5 | `CMP` | Compressed — payload is zstd-compressed. Accepted by header validation and inert: see §18. |
+| 4-0 | reserved | Must be zero. A reserved bit set to 1 is refused. |
 
-The flags `EOS` and `MPL` are mutually compatible: a multi-payload final frame has both. A single-frame final response has only `EOS`.
+Header validation accepts any combination of the three defined bits and rejects any frame with a bit in `0x1F` set. Only `EOS` carries meaning today: `MPL` and `CMP` are legal to set and change nothing, so a client MUST NOT set either.
 
 ### 3. Field details
 
@@ -105,7 +105,7 @@ The length of the payload in bytes, as a 24-bit big-endian unsigned integer. Max
 
 A frame with `payload_len = 0` has no payload bytes after the header. Both `EOS`-only frames and pure ACK frames typically have empty payloads.
 
-For payloads larger than 16 MiB, use multi-payload framing: split the payload across multiple frames, all but the last having `MPL` set, and concatenate at the receiver.
+16 MiB − 1 is a hard ceiling, not a soft one: multi-payload framing is specified but not implemented (§6), so a logical payload that does not fit one frame cannot be sent. A request that would overflow is refused; a response that would overflow is replaced by an `OversizePayload` error frame telling the caller to ask for fewer items per page.
 
 #### 3.5 stream_id
 
@@ -113,7 +113,7 @@ The stream this frame belongs to. See [`06_streaming.md`](06_streaming.md) for t
 
 `stream_id = 0` is reserved for connection-level frames (PING, PONG, BYE, HELLO, WELCOME, AUTH, AUTH_OK, error frames not associated with a stream).
 
-`stream_id` 1, 3, 5, ... (odd) are client-allocated. `stream_id` 2, 4, 6, ... (even) are reserved for server-initiated streams in the future; not currently used.
+`stream_id` 1, 3, 5, ... (odd) are client-allocated and are the only values an op frame may carry. `stream_id` 2, 4, 6, ... (even) are reserved for server-initiated streams, of which there are none. The server **rejects** an op frame whose `stream_id` is `0` or even with `BadFrame`, and rejects a connection-level frame whose `stream_id` is not `0` with `BadFrame`; the `ERROR` opcode is exempt from both rules, since it may ride stream 0 or the offending op's stream.
 
 #### 3.6 header_crc32c
 
@@ -121,7 +121,7 @@ CRC32C of the header. Computed over bytes 0–7 followed by bytes 12–31 — i.
 
 The polynomial is the [Castagnoli polynomial 0x1EDC6F41](https://en.wikipedia.org/wiki/Cyclic_redundancy_check). Hardware acceleration is available on x86 (SSE 4.2) and ARM (CRC32 extension); see [01.05 Hardware](../01_architecture/05_hardware_and_targets.md) §2.1.
 
-A frame with mismatched `header_crc32c` is treated as corruption: the receiver MUST close the connection with a `BadFrame` error.
+A frame with mismatched `header_crc32c` is treated as corruption: the receiver MUST send a `BadFrame` error frame on `stream_id = 0` and close the connection.
 
 #### 3.7 payload_crc32c
 
@@ -129,7 +129,7 @@ CRC32C of the payload. Computed over the payload bytes (after the 32-byte header
 
 If `payload_len = 0`, `payload_crc32c` MUST also be zero.
 
-A frame with mismatched `payload_crc32c` is corruption: connection close with `BadPayloadCrc` error.
+A frame with mismatched `payload_crc32c` is corruption: the connection closes. The code on the wire is `BadFrame`, with the specific reason in the error `message` — the frame reader collapses every header- and payload-validation failure onto that one code (see [`07_error_handling.md`](07_error_handling.md) §14).
 
 #### 3.8 Reserved fields
 
@@ -179,18 +179,18 @@ Already justified in [`01_design.md`](01_design.md) §7. CRC32C is fast, hardwar
 
 Minimum frame size: 32 bytes (header only, no payload). Maximum frame size: 32 + 16,777,215 = 16,777,247 bytes.
 
-The 16 MiB limit on payload prevents pathological frames that would block the connection while being read. For larger transfers, multi-payload framing (the `MPL` flag) is used.
+The 16 MiB limit on payload prevents pathological frames that would block the connection while being read. There is no larger-transfer path: the `MPL` flag is specified but inert (§6), so the frame cap is the hard limit on one logical message.
 
-### 6. Multi-payload frames
+### 6. Multi-payload frames — specified, not implemented
 
-When a logical message exceeds 16 MiB, the sender splits it into multiple frames:
+The `MPL` flag reserves the mechanism for a logical message that exceeds one frame:
 
-- All frames have the same `stream_id` and `opcode`.
-- All but the last have `MPL = 1`.
-- The last frame has `MPL = 0` (and may have `EOS = 1` if it's the end of the stream).
-- The receiver concatenates the payloads in receive order.
+- All frames would carry the same `stream_id` and `opcode`.
+- All but the last would have `MPL = 1`.
+- The last would have `MPL = 0` (and `EOS = 1` if it ends the stream).
+- The receiver would concatenate the payloads in receive order.
 
-This is rarely needed in practice. Most operations produce small frames; multi-payload kicks in only for very large `RECALL` results (10000+ memories) or large bulk transfers.
+**Nothing implements this.** Header validation accepts the bit, and that is the whole of it: no sender sets `MPL`, and the frame reader has no reassembly buffer — it decodes each frame independently and hands it to dispatch. A client MUST NOT set the bit, and MUST NOT rely on receiving a payload larger than one frame. The ceiling has not bound in practice: every response shape is either small or keyset-paginated, and a response body that would overflow is answered with `OversizePayload` naming a smaller page instead.
 
 ### 7. Frame examples
 
@@ -287,7 +287,7 @@ A single payload may carry both:
 - **Structured data** (memory IDs, scores, salience, metadata) — a [CBOR](https://www.rfc-editor.org/rfc/rfc8949) map.
 - **Raw vector bytes** (`f32` arrays representing embeddings) — appended after the CBOR map, read as a plain little-endian `f32` array.
 
-The structured part is portable: any language decodes the CBOR map with a stock library, which is what lets Brain ship no client. The raw vector part stays zero-copy: it is a contiguous `f32` array the reader slices directly, no per-element decode. Most payloads carry no vector section at all — clients send text, and Brain owns the embedding model.
+The structured part is portable: any language decodes the CBOR map with a stock library, which is what lets Brain ship no client. The raw vector part is a contiguous `f32` array with no per-element decode. **Only `ENCODE_VECTOR_DIRECT_REQ` has one**: clients send text, and Brain owns the embedding model, so every other payload in either direction is CBOR and nothing else.
 
 ### 10. The payload layout
 
@@ -301,21 +301,22 @@ A typical payload:
 +----------------------------------+
 ```
 
-The CBOR map includes fields giving the offset (relative to the start of the payload) and dimension of the raw vector data. This lets the reader find the vector portion without scanning. As a CBOR map, a RECALL request payload is:
+**The raw section is located by where the CBOR item ends, not by an offset field.** There is no `vector_offset` and no `vector_dim` key in any payload: the decoder reads the leading CBOR item, is told how many bytes it consumed, and reads `payload[consumed..]` as the vector. The vector's length is `trailing_len / 4` floats. Exactly one frame in the protocol carries a trailing section — `ENCODE_VECTOR_DIRECT_REQ` (§15) — so every other payload is CBOR and nothing else.
+
+A `RECALL` request is one of those: a CBOR map with no raw section at all.
 
 ```
 {
   "cue_text":            <text string>,
-  "cue_vector_offset":   <u32: 0 if cue is text-only; byte offset if vector pre-supplied>,
-  "cue_vector_dim":      <u16: 0 if no vector; 384 if present>,
-  "top_k":               <u32>,
+  "subject_name":        <text string: "" to mine subjects from the cue>,
+  "max_results":         <u32: 0 = server default>,
   "confidence_threshold":<f32>,
   "session_filter":      <array of u64, or absent>,
   ...
 }
 ```
 
-After the CBOR map, the raw vector bytes (if any) follow. For payloads with no vector data (the common case), `cue_vector_offset = 0` and the raw section is empty.
+The full field list is in [`05_frame_layouts.md`](05_frame_layouts.md) §3.
 
 Field keys are short strings as shown; an implementation MAY use integer keys for compactness as long as the per-opcode schema in [`05_frame_layouts.md`](05_frame_layouts.md) is followed and the conformance vectors ([§19](../19_benchmarks/00_purpose.md)) match. The reference encoding uses string keys for legibility.
 
@@ -335,7 +336,7 @@ Senders MUST use a **reproducible deterministic** encoding: definite-length item
 
 The CBOR data model is stable (RFC 8949 obsoletes RFC 7049 without breaking the core encoding). The wire-protocol version field (§3.2) covers the *schema* of each payload — which fields exist for each opcode — not the CBOR encoding itself. Adding or changing a field in an opcode's schema bumps the wire version.
 
-**Pre-release exception (v0.1.0).** Brain is pre-release with no published wire and no external clients, so schema changes are made **in place** without a version bump or back-compat shim. The optional `act_as` field on the data-plane op schemas (`ENCODE_REQ` / `RECALL_REQ` / `FORGET_REQ`; see [`04_handshake.md`](04_handshake.md) §10a) and the `can_act_as` permission were added this way — the wire version stays **`1`**. Once v1.0 ships, the bump-on-schema-change rule above applies to every subsequent change.
+**Pre-release exception.** Brain is pre-release with no published wire and no external clients, so schema changes are made **in place** without a version bump or back-compat shim. The optional `act_as` field — which every tenant-scoped data-plane request schema carries, not just the three cognitive writes (see [`04_handshake.md`](04_handshake.md) §10a, and the carrier list in [`05_frame_layouts.md`](05_frame_layouts.md) §1) — and the `can_act_as` permission were added this way, and the wire version stays **`1`**. Once v1.0 ships, the bump-on-schema-change rule above applies to every subsequent change.
 
 #### 11.4 Validation
 
@@ -343,56 +344,35 @@ Receivers MUST validate every payload before acting on it: the CBOR MUST be well
 
 ### 12. The raw vector section
 
-The raw vector portion of a payload is a sequence of `f32` values, each 4 bytes, read directly from the network buffer as an `f32` array — no decode loop, no per-element overhead.
+The raw vector portion of a payload is a contiguous sequence of little-endian `f32` values, 4 bytes each, with no tags and no framing between them. Reading it is one pass over the bytes rather than a per-element CBOR decode — but it is a copy, not a cast: see §12.2.
 
 #### 12.1 Endianness for vectors
 
 Vectors use **little-endian** `f32`, matching the byte layout of common CPUs (x86 and ARM). Big-endian would force a byte swap on the hot path, which the protocol avoids. This is the one place the protocol deviates from the big-endian rule that governs the header and CBOR integers; the deviation is deliberate and documented so a client byte-swaps correctly on a big-endian host.
 
-#### 12.2 Alignment
+#### 12.2 Alignment — there is no padding
 
-`f32` alignment is 4 bytes on all target architectures. The CBOR portion of the payload may end at any byte boundary; it is padded with zero bytes to a multiple of 4 so the vector portion starts aligned. The padding length (0 to 3 bytes) is `(4 - (cbor_len % 4)) % 4`; the reader computes the vector offset from the CBOR map's `vector_offset` field, which already accounts for the padding.
+The CBOR item ends at whatever byte it ends at, and the raw section starts at the very next byte. **No padding is inserted**, so the raw section is not guaranteed to be 4-byte aligned within the payload buffer. A reader MUST NOT cast the socket buffer to `[f32]`; it reads 4-byte chunks and assembles each `f32` from them, which is alignment-safe on every architecture and costs one pass. A trailing section whose length is not a multiple of 4 is a malformed payload.
 
-#### 12.3 Multiple vectors per payload
+#### 12.3 One vector per payload
 
-For payloads with multiple vectors (e.g., `RECALL` results carrying multiple memory vectors when the client asked for them), the vectors are concatenated in the raw section. The CBOR map indexes into the raw section via offset and dim per vector:
-
-```
-+-----------------------+
-| CBOR map              |
-|   results: [          |
-|     { vec_offset: 0,   dim: 384 }   |
-|     { vec_offset: 1536, dim: 384 }  |
-|     ...               |
-|   ]                   |
-+-----------------------+
-| padding (0-3 bytes)   |
-+-----------------------+
-| f32 vector 0 (1536 b) |
-+-----------------------+
-| f32 vector 1 (1536 b) |
-+-----------------------+
-| ...                   |
-+-----------------------+
-```
-
-Vectors are typically same-size (384 dims = 1536 bytes). Mixed-size vectors are supported via the explicit per-vector dim but unusual.
+There is no multi-vector payload. The raw section carries exactly one embedding, belonging to the one op that has one — `ENCODE_VECTOR_DIRECT_REQ`. Its length is the whole trailing section, so no per-vector offset or dimension is needed or carried. No response frame in the protocol has a raw section: `RECALL` results carry scores, text and provenance, never vectors.
 
 ### 13. The full payload read algorithm
 
 A frame's payload is:
 
 ```
-[CBOR map]  [padding (0-3 bytes)]  [raw vector bytes]
+[CBOR map]  [raw vector bytes — ENCODE_VECTOR_DIRECT_REQ only]
 ```
 
 The reader:
 
 1. Reads the entire payload (`payload_len` bytes).
 2. Validates `payload_crc32c`.
-3. Decodes the leading CBOR map (a CBOR decoder consumes exactly the map's bytes and reports where it ended).
-4. Reads the `vector_offset` / `vector_dim` fields from the map.
-5. If a vector is present, slices the raw section at `vector_offset` as a little-endian `f32` array of length `vector_dim`.
+3. Decodes the leading CBOR map, noting how many bytes the decoder consumed.
+4. For every opcode but `ENCODE_VECTOR_DIRECT_REQ`, requires the decoder to have consumed the whole payload — trailing bytes are a malformed payload.
+5. For `ENCODE_VECTOR_DIRECT_REQ`, reads `payload[consumed..]` as little-endian `f32`s, 4 bytes each. A length that is not a multiple of 4 is a malformed payload; a resulting dimension other than 384 is refused by the handler as an invalid `vector` field.
 
 ### 14. Why not put vectors in the CBOR map
 
@@ -400,64 +380,71 @@ The structured part is CBOR. Why not put vectors in the CBOR map too, as an arra
 
 A 384-dim vector encoded as a CBOR array is 384 tagged float items — per-element tag overhead, and a decode loop the receiver pays even when it only wants to forward the bytes. The raw trailing section bypasses both: the vectors are a contiguous `f32` array, sliced in one step.
 
-The split: structured data goes through CBOR (portable, self-describing), bulk vector data goes in the raw section (zero-copy, no per-element cost). Each part uses the representation that fits it.
+The split: structured data goes through CBOR (portable, self-describing), bulk vector data goes in the raw section (contiguous, no per-element cost). Each part uses the representation that fits it. Note that the raw section is not zero-copy on read — it has no alignment guarantee, so the reader assembles each `f32` from 4 bytes (§12.2). What it saves is the per-element tag and the per-element decode, not the pass.
 
 ### 15. ENCODE_VECTOR_DIRECT payload
 
-`ENCODE_VECTOR_DIRECT` is the power-user opcode that lets clients send pre-computed vectors. Its CBOR map:
+`ENCODE_VECTOR_DIRECT` is the power-user opcode that lets clients send pre-computed vectors, and the only frame with a raw section. Its CBOR map:
 
 ```
 {
-  "text":              <text string>,
-  "vector_offset":     <u32: offset to the vector in the raw section>,
-  "vector_dim":        <u16: expected 384>,
+  "text":              <text string; may be empty for a multi-modal upstream>,
   "model_fingerprint": <16-byte string>,
   "session_id":        <u64>,
-  "salience_hint":     <f32>,
-  "request_id":        <16-byte string>
+  "kind":              <u8 enum: Episodic | Semantic; Consolidated refused>,
+  "salience_hint":     <f32 in [0, 1]>,
+  "edges":             <array of edge requests; at most 64>,
+  "request_id":        <16-byte string>,
+  "txn_id":            <16-byte string, or the key omitted>,
+  "deduplicate":       <bool>,
+  "act_as":            <ActAs, or the key omitted>
 }
 ```
+
+The vector itself is **not a key in this map.** It is appended after the CBOR bytes as little-endian `f32`s and reconstructed from the trailing length, which is why there is no `vector_offset` and no `vector_dim` to read.
 
 Followed by the raw vector. The model fingerprint identifies which embedding model produced the vector; the server validates that fingerprint matches the shard's loaded model. This is the only common path that carries a raw vector section on a *request*.
 
 ### 16. RECALL request payload
 
-A request without a pre-supplied vector (the common case) is the map shown in §10 with `cue_vector_offset = 0`, `cue_vector_dim = 0`, and no raw section. A request with a pre-supplied cue vector sets `cue_vector_offset` to the (post-padding) byte offset and `cue_vector_dim = 384`, followed by 1536 bytes of little-endian `f32`.
+`RECALL` does **not** accept a pre-supplied cue vector. The request is the CBOR map shown in §10 and nothing follows it: the server embeds `cue_text` itself, which is what keeps the cue and the stored corpus on one model fingerprint. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` and only that.
 
 The full field list (types, required/optional, sentinels) for RECALL_REQ and every other opcode is in [`05_frame_layouts.md`](05_frame_layouts.md).
 
 ### 17. RECALL response payload
 
-Each response frame carries a batch of results as a CBOR map:
+A `RECALL` is answered in **one** response frame carrying EOS; it does not stream. The frame is a CBOR map:
 
 ```
 {
-  "is_final":          <bool: matches the EOS flag, redundantly>,
-  "results": [
+  "answer_kind":       <u8 enum: Single | Many | None>,
+  "memories": [
     {
       "memory_id":        <16-byte string>,
-      "text":             <text string>,
+      "text":             <text string; empty unless include_text was set>,
       "similarity_score": <f32>,
       "confidence":       <f32>,
       "salience":         <f32>,
       "kind":             <u8 enum>,
       "session_id":       <u64>,
-      "created_at":       <u64>,
-      "vector_offset":    <u32: offset into raw section if vector included, else 0>,
-      "vector_dim":       <u16: 384 if included, else 0>
+      "created_at_unix_nanos": <u64>,
+      ...
     },
     ...
-  ]
+  ],
+  "is_final":          <bool: matches the EOS flag, redundantly>,
+  "cumulative_count":  <u32>,
+  "estimated_remaining": <u32, or the key omitted>
 }
 ```
 
-Followed by 0 or more vectors in the raw section. By default vectors are NOT included in `RECALL` responses (`vector_offset = 0`); the `include_vectors` request flag enables them.
+Nothing follows the map. There is no raw section on a `RECALL_RESP`, no `include_vectors` flag, and no way to ask for a stored embedding over this op. The full field list is in [`05_frame_layouts.md`](05_frame_layouts.md) §39.
 
 ### 18. Compression
 
-The frame header reserves a `CMP` flag for compression. Not currently used.
+The frame header reserves a `CMP` flag for compression. Nothing implements it.
 
-If a future major version adds compression (probably zstd over the CBOR section), the flag is set and the receiver decompresses before decoding. For the current wire version, all payloads are uncompressed and a set `CMP` bit is a protocol error.
+If a future major version adds compression (probably zstd over the CBOR section), the flag would be set and the receiver would decompress before decoding. At wire version 1 every payload is uncompressed. Note the asymmetry a client must respect: a set `CMP` bit **passes** header validation, because only the five reserved low bits are refused, so a frame that claims compression is decoded as plaintext CBOR and fails as a malformed payload rather than naming the flag. A client MUST NOT set it.
 
 ### 19. Payload size estimation
 
@@ -473,23 +460,17 @@ A typical recall request:
 - vector data: 0 (typical)
 - total: ~80–180 bytes
 
-A typical recall response (10 memories, no vectors):
+A typical recall response (10 memories):
 
-- CBOR map: ~2–3 KiB (10 × ~250 bytes per result)
-- vector data: 0
+- CBOR map: ~2–3 KiB (10 × ~250 bytes per result, more when `include_text` is set)
+- vector data: 0 — a `RECALL_RESP` never carries vectors
 - total: ~2–3 KiB
 
-A recall response with vectors (10 memories, vectors included):
-
-- CBOR map: ~2–3 KiB
-- vector data: 10 × 1536 = 15,360 bytes
-- total: ~18 KiB
-
-CBOR is slightly larger on the wire than a packed zero-copy encoding (self-describing tags cost a byte or two per field), but for Brain's text-dominated payloads the difference is noise against the text itself. All sizes are well within the 16 MiB single-frame limit; multi-payload framing is reserved for unusual cases.
+CBOR is slightly larger on the wire than a packed binary encoding (self-describing tags cost a byte or two per field), but for Brain's text-dominated payloads the difference is noise against the text itself. All sizes are well within the 16 MiB single-frame limit, which is what the ceiling has to be: multi-payload framing is not implemented (§6).
 
 ### 20. Typed-graph payload conventions
 
-The `0x01xx` (typed-graph) opcodes reuse the payload encoding rules: a CBOR map (deterministic profile, validated), big-endian multi-byte integers, CRC32C over the body, 16 MiB − 1 hard cap, `MPL` for multi-frame logical payloads. This section documents the typed-graph-specific conventions for what goes *inside* a CBOR body.
+The `0x01xx` (typed-graph) opcodes reuse the payload encoding rules: a CBOR map (deterministic profile, validated), big-endian multi-byte integers, CRC32C over the body, and the 16 MiB − 1 hard cap — hard because `MPL` is inert (§6), so a typed-graph body that will not fit one frame is refused rather than split. This section documents the typed-graph-specific conventions for what goes *inside* a CBOR body.
 
 #### 20.1 Opaque blob fields
 
@@ -529,12 +510,12 @@ Statements carry an `EvidenceRefWire`:
 
 ```rust
 pub enum EvidenceRefWire {
-    Inline(Vec<u128>),     // ≤ 8 MemoryIds
-    Overflow(WireUuid),    // EvidenceOverflowId
+    Inline(Vec<[u8; 16]>),  // ≤ 8 MemoryIds, each a 16-byte CBOR byte string
+    Overflow(WireUuid),     // EvidenceOverflowId
 }
 ```
 
-**Inline path.** `Inline` carries up to 8 packed `MemoryId`s as `u128` values (the same packing used in substrate ops). Cheap and zero-decode. Reject on the server if `len > 8`.
+**Inline path.** `Inline` carries up to 8 `MemoryId`s. Each rides as its own 16-byte CBOR byte string inside a CBOR array, **not** as a CBOR integer: a `MemoryId` is a packed `u128` in memory, but on the wire it keeps byte framing so a client assembles it without 128-bit integer support. The server rejects a list longer than the inline cap of 8.
 
 **Overflow path.** For larger evidence sets, the client pre-creates an `evidence_overflow` row out-of-band (via a future `EVIDENCE_PUT` opcode; today only the worker pipeline writes these rows) and references its UUIDv7 in `EvidenceRef::Overflow`. Reads dereference transparently.
 
@@ -598,7 +579,7 @@ Typed-graph bodies carry blobs ≤ 64 KiB inline. Blobs ≥ 64 KiB use:
 - **For evidence:** `EvidenceRef::Overflow(EvidenceOverflowId)` referencing a separate `evidence_overflow` row.
 - **For other large payloads** (e.g. an embedding blob): currently no typed-graph opcode carries one directly; future ops may use a "BLOB_PUT then reference by id" pattern.
 
-The 64 KiB cap is per-blob, not per-frame. A frame may carry multiple ≤ 64 KiB blobs as long as the total fits in the 16 MiB - 1 frame budget. Multi-payload framing (the `MPL` flag) extends beyond a single frame's budget if needed.
+The 64 KiB cap is per-blob, not per-frame. A frame may carry multiple ≤ 64 KiB blobs as long as the total fits in the 16 MiB − 1 frame budget. That budget is final: `MPL` is inert (§6), so there is nothing beyond one frame.
 
 ---
 

@@ -2,16 +2,16 @@
 
 A **Relation** is a typed edge between two entities, carrying its own properties and validity period. This file collects the relation record shape together with the cardinality-driven supersession rules, the symmetric-relation storage / read semantics, and the evidence model that drives its full lifecycle.
 
-Relations express the graph structure of the data model. They are distinct from the Memory-to-Memory episodic edges (CAUSED, FOLLOWED_BY, etc.) defined in [`./05_edges.md`](./05_edges.md).
+Relations express the graph structure of the data model. They are distinct in meaning from the Memory-to-Memory episodic edges (CAUSED, FOLLOWED_BY, …) defined in [`./05_edges.md`](./05_edges.md).
 
 | Memory-to-Memory edges ([`05_edges.md`](05_edges.md)) | Entity-to-Entity relations |
 |---|---|
 | Connect Memory ↔ Memory | Connect Entity ↔ Entity |
-| Fixed 8 kinds (CAUSED, etc.) | User-declared kinds |
-| Salience-relevant | Time-relevant |
+| Eight fixed built-in kinds | User-declared types, open set |
+| No per-edge validity or supersession | Validity window, supersession chain, cardinality |
 | Used for episodic chaining | Used for graph traversal |
 
-Both coexist. They are independent.
+They are distinct **labels in one store**, not separate subsystems. A relation's `(from, type, to)` triple is a row in the same unified edge table pair that holds memory edges and mention edges, under an `EdgeKindRef::Typed(RelationTypeId)` label; what has no memory-edge analogue lives in a `relation_metadata` sidecar. One store means one BFS for traversal, and one structure for recovery, the change feed and the FORGET cascade.
 
 ## Schema
 
@@ -120,17 +120,22 @@ enum RelationTypeOrigin {
 
 When a later `SCHEMA_UPLOAD` declares a relation type whose qname already exists with `ImplicitFromWrite`, the existing `RelationTypeId` is preserved and the origin flips to `SchemaDeclared{version}`. Previously written edges keep their stored ids; the post-upload flagging sweep marks rows whose type is not in the new active schema with `OUTSIDE_ACTIVE_SCHEMA`.
 
-## Indexes
+## Storage and indexes
 
-| Index | Key | Purpose |
+Two tables carry a relation, plus the shared edge pair that is its directional index.
+
+| Table | Key | Purpose |
 |---|---|---|
-| `relations_by_id` | RelationId | Primary lookup. |
-| `relations_by_from` | (from_entity, relation_type, superseded_by_is_null) | Outgoing edges from entity. |
-| `relations_by_to` | (to_entity, relation_type, superseded_by_is_null) | Incoming edges to entity. |
-| `relations_by_type` | (relation_type, valid_to_is_null) | All current relations of a type. |
-| `relations_by_evidence_memory` | (memory_id, relation_id) | Reverse: which relations depend on this memory? |
+| `relation_metadata` | `RelationId` | The sidecar: `from`, `to`, `relation_type_id`, confidence, validity window, supersession chain, evidence pointers, tombstone state, property blob. Primary lookup — `relation_get(id)` reconstructs a whole `Relation` without scanning the edge table. |
+| `relation_by_evidence` | `(namespace_id, space_id, memory_id, relation_id)` | Reverse: which relations cite this memory? Read by the FORGET cascade. |
+| `edges` | `(from, Typed(type), to, RelationId)` | Outgoing: all relations out of an entity, or out of it with one type, as a prefix scan. |
+| `edges_reverse` | `(to, Typed(type), from, RelationId)` | Incoming: the same, from the other endpoint. Carries the full row rather than a pointer, so an incoming scan is one contiguous read. |
 
-For symmetric relations: stored once (deterministic from/to ordering by EntityId byte-order), but the from/to indexes treat the relation as present in both directions.
+The `RelationId` in the key position is the disambiguator. Without it, two relations of one type between the same pair would collide on the key; with it, each keeps its own identity while `edges[(from, *, *)]` and `edges[(from, Typed(t), *)]` stay cheap prefix scans.
+
+There are no separate `relations`, `relations_by_from` or `relations_by_to` tables, and no `relations_by_type` index: a scan of every relation of one type is not a single-prefix read, because the label sits after the `from` endpoint in the key.
+
+For symmetric relations: stored once, under a deterministic from/to ordering by `EntityId` byte order. The automatic mirroring the edge store performs for symmetric *built-in* kinds does **not** apply to typed relations — their symmetry is a sidecar property, handled at the relation-ops layer, which walks the canonicalised endpoint pair.
 
 ## Graph queries
 
@@ -167,11 +172,11 @@ Brain is not building a specialized graph traversal engine. For workloads requir
 
 Stored once. The chosen direction is `from < to` byte-wise on EntityId.
 
-Reads from either direction work because both `relations_by_from` and `relations_by_to` index the relation. For a query "find all `discussed_with` involving Priya," the planner unions:
-- `relations_by_from` WHERE from = priya AND type = discussed_with
-- `relations_by_to` WHERE to = priya AND type = discussed_with
+Reads from either direction work because the forward and reverse edge tables both carry the relation. For a query "find all `discussed_with` involving Priya," the planner unions:
+- the forward table at `(priya, Typed(discussed_with), *)`
+- the reverse table at `(priya, Typed(discussed_with), *)`
 
-(After deduplication.)
+(After deduplication: Priya may be the canonical `from` of one relation and the canonical `to` of another.)
 
 ## Relation vs Statement: when to use which
 
@@ -225,6 +230,8 @@ pub enum Cardinality {
     ManyToMany = 3,
 }
 ```
+
+The DSL spells these `one-to-one`, `one-to-many`, `many-to-one`, `many-to-many`, and the validator refuses `symmetric: true` on either of the middle two — they are asymmetric by definition ([`../03_schema/03_validator.md`](../03_schema/03_validator.md) §2.5).
 
 Cardinality is declared on the `RelationType`, not on individual relations. All `Relation` rows of a given type share the cardinality of their type.
 
@@ -298,10 +305,11 @@ Most restrictive. Both directions hold simultaneously. If either `(from, type)` 
 When `symmetric = true`, the cardinality applies after canonicalisation. For `OneToOne + symmetric` (the `married_to` shape):
 
 - Canonical relation stores `(canonical_from, canonical_to)` with `from < to`.
-- The lookup "is canonical_from already in a current marriage?" queries `RELATIONS_BY_FROM` AND `RELATIONS_BY_TO` at `(canonical_from, type, 1)`.
+- The lookup "is canonical_from already in a current marriage?" prefix-scans the forward and reverse tables at `(canonical_from, Typed(type), *)`.
 - Same for `canonical_to`.
+- Current-ness is **not** in the key: each hit's sidecar is read, and `is_current` there is the derived answer to `!tombstoned && superseded_by.is_none()`.
 
-If either lookup finds a current relation, that's the one to supersede. The query unions the two indexes per §"Symmetric storage and indexing" below.
+If either lookup finds a current relation, that's the one to supersede. The query unions the two tables per §"Symmetric storage and indexing" below.
 
 ### Explicit supersession
 
@@ -309,7 +317,7 @@ If either lookup finds a current relation, that's the one to supersede. The quer
 
 ### Tombstone and cardinality
 
-Tombstoning a relation flips its `is_current` bit to 0. The slot it was "occupying" for cardinality purposes becomes free. A subsequent `RELATION_CREATE` of the same `(from, type)` no longer triggers auto-supersede.
+Tombstoning a relation sets its sidecar's `tombstoned` flag, which makes the derived `is_current` byte 0. The slot it was "occupying" for cardinality purposes becomes free: a subsequent `RELATION_CREATE` of the same `(from, type)` finds no current relation and no longer triggers auto-supersede. The edge rows themselves stay — the cardinality gate reads liveness from the sidecar, not from the edge key.
 
 ### Cardinality tests
 
@@ -365,17 +373,17 @@ The original caller-supplied direction is lost. Wire responses report the canoni
 The relation appears in **both** directional indexes:
 
 ```text
-RELATIONS_BY_FROM_TABLE.insert(
-    (canonical_from_bytes, relation_type_id, is_current),
-    relation_id_bytes,
+EDGES_TABLE.insert(
+    (canonical_from, Typed(relation_type_id), canonical_to, relation_id),
+    edge_data,
 )
-RELATIONS_BY_TO_TABLE.insert(
-    (canonical_to_bytes, relation_type_id, is_current),
-    relation_id_bytes,
+EDGES_REVERSE_TABLE.insert(
+    (canonical_to, Typed(relation_type_id), canonical_from, relation_id),
+    edge_data,
 )
 ```
 
-For asymmetric relations, only `RELATIONS_BY_FROM` carries the `from` side and only `RELATIONS_BY_TO` carries the `to` side. For symmetric relations, **both** sides participate in both indexes (the same relation_id is indexed under both endpoints).
+Every relation, symmetric or not, is written to both tables — that is how the forward and reverse scans work for any edge. What symmetry changes is not *whether* both are written but *which* direction is canonical: for a symmetric type the endpoints are ordered before the write, so the same logical edge always lands on the same key however the caller named it.
 
 This means `relation_list_from(entity, type, current_only)` returns all symmetric relations involving `entity` even when `entity` is the canonical `to`. Same for `list_to`. The dual-index population is what makes "find all `discussed_with` involving Priya" a single lookup regardless of which side Priya was on.
 
@@ -410,17 +418,18 @@ The cardinality lookups operate on the canonical direction. A `OneToOne + symmet
 
 ### Asymmetry verifier
 
-A worker-time invariant verifies:
+The invariant a sweeper would check is:
 
 ```text
-For each symmetric relation R in RELATIONS_TABLE:
-    assert R.from_entity < R.to_entity  // canonical order
-    assert R appears in BOTH RELATIONS_BY_FROM and RELATIONS_BY_TO
-        at (R.from, R.type, R.is_current) and
-        (R.to, R.type, R.is_current).
+For each symmetric relation R:
+    assert R.from < R.to                     // canonical order
+    assert R appears in the forward table at
+        (R.from, Typed(R.type), R.to, R.id)
+    and in the reverse table at
+        (R.to, Typed(R.type), R.from, R.id)
 ```
 
-Violations indicate a write-path bug. Brain ships the write path; the sweeper is deferred.
+A violation would mean a write-path bug. **No such sweeper exists.** Brain ships the write path that maintains the invariant and nothing that audits it; the check above is the shape one would take, not a job that runs.
 
 ### Wire-layer semantics
 
@@ -428,7 +437,7 @@ Violations indicate a write-path bug. Brain ships the write path; the sweeper is
 
 ### Cross-shard considerations (symmetric)
 
-Symmetric relations are sharded by `canonical_from`. The reverse index entry on `RELATIONS_BY_TO` lives on the canonical_to's shard when from / to are on different shards — cross-shard write, same mechanic as statements use for cross-shard subjects. Brain ships same-shard only; cross-shard reverse-index population is deferred.
+Brain ships single-node: every relation and both its index entries live on one shard, and the canonicalised pair is never split. A multi-shard deployment would have to place the reverse entry on the `canonical_to` endpoint's shard, making it a cross-shard write — that is the design for a cluster, **not shipped**, and not behaviour a deployment exhibits.
 
 ### Symmetric tests
 
@@ -484,20 +493,23 @@ If per-entry metadata becomes load-bearing later, the wire shape + storage shape
 
 ### Evidence cap
 
-`evidence_inline` is uncapped at the storage layer but capped at the wire layer:
+`evidence_inline` is uncapped at the storage layer and bounded at the wire layer, where `RelationCreateRequest.evidence` is a `Vec<[u8; 16]>` carrying a small set — realistic relation evidence is at most a handful of memories. A caller with more splits the creation into supersession steps, each gaining a few more entries.
 
-- `RelationCreateRequest.evidence` is `Vec<[u8; 16]>` with a soft cap of 32 entries. Beyond that, the caller splits the relation creation into multiple supersession steps (each step gaining a few more evidence entries).
-- Realistic relation evidence sets are ≤ 5 memories.
-
-The redb row stores all entries verbatim. The reverse index writes one row per evidence entry. If evidence ever needs to scale beyond ~32, an overflow table analogous to `EVIDENCE_OVERFLOW` for statements would be introduced.
+The redb row stores all entries verbatim; the reverse index writes one row per entry. There is **no relation-side overflow table**: statements have `evidence_overflow` for the high-degree case, and relations deliberately do not, because the flat list is not expected to reach a size the row cannot hold.
 
 ### Reverse index population
 
 For every memory in `evidence_inline`, `relation_create` writes:
 
 ```text
-RELATIONS_BY_EVIDENCE_TABLE.insert((mem_id, relation_id_bytes), ())
+RELATION_BY_EVIDENCE_TABLE.insert(
+    (namespace_id, space_id, mem_id, relation_id),
+    (),
+)
 ```
+
+The key carries the `(namespace, space)` scope prefix, so one tenant's
+evidence scan physically cannot walk into another's rows.
 
 `relation_supersede` follows the same pattern for the new relation; the old row's reverse-index entries are **preserved** (the old relation still cites those memories).
 
@@ -505,14 +517,14 @@ RELATIONS_BY_EVIDENCE_TABLE.insert((mem_id, relation_id_bytes), ())
 
 ### FORGET cascade (relations)
 
-When a memory is forgotten (the `FORGET` op runs), the FORGET worker queries `RELATIONS_BY_EVIDENCE_TABLE` at `(mem, *)` and finds every relation citing it.
+When a memory is forgotten (the `FORGET` op runs), the FORGET cascade worker queries `relation_by_evidence` at `(namespace, space, mem, *)` and finds every relation citing it.
 
 For each affected relation:
 
 ```text
 if relation.tombstoned:
     // Already gone; FORGET removes the reverse index entry only.
-    delete RELATIONS_BY_EVIDENCE row
+    delete relation_by_evidence row
     continue
 
 remaining_evidence = relation.evidence_inline.filter(|m| m != forgotten_mem)
@@ -525,16 +537,16 @@ else:
     relation.evidence_inline = remaining_evidence
     rewrite relation.
 
-delete RELATIONS_BY_EVIDENCE row for (forgotten_mem, relation_id)
+delete relation_by_evidence row for (forgotten_mem, relation_id)
 ```
 
-The cascade runs in a single redb txn per shard. Cross-shard cascade (when the relation lives on shard A and the forgotten memory on shard B) uses the same routing as the Memory-edge cross-shard path; the v1 implementation is same-shard only.
+The cascade runs in a single redb txn per shard. Brain ships single-node, so a relation and the memory it cites are always on the same shard; cross-shard routing is design for a cluster and **not shipped**.
 
-The FORGET cascade worker that calls this path automatically is deferred; Brain ships the entry point but doesn't wire the worker.
+The cascade is **wired and shipped**. The `forget_cascade` worker walks the evidence reverse index for the forgotten memory and applies exactly the rule above in the same pass that handles statements: it tombstones relations whose sole evidence was that memory and drops the evidence entry from multi-evidence ones, reporting both counts (`relations_tombstoned`, `relations_evidence_dropped`) on completion. See [`09_composition.md`](09_composition.md) Rule 3.
 
 ### Auto-tombstone discretion
 
-The "no evidence remaining → tombstone" rule is the v1.0 default. Operators wanting a more conservative policy — preserving the relation as a low-confidence claim rather than tombstoning it — can disable the rule via deployment config.
+"No evidence remaining → tombstone" is the rule, not a default: there is no configuration key that turns it off and no conservative mode that keeps the relation as a low-confidence claim. A relation whose every supporting memory is gone is tombstoned, and the tombstone's own grace window is where an operator intervenes if the forget was a mistake.
 
 ### Relation evidence tests
 
@@ -545,4 +557,4 @@ This section verifies:
 - Reverse index preserved through tombstone.
 - FORGET cascade with all-evidence-gone → relation tombstoned.
 - FORGET cascade with partial evidence → row rewrites with reduced list, `valid_to_unix_nanos` unchanged.
-- Cross-shard cascade: documented as same-shard only in v1.
+- The cascade covers relations in the same pass as statements, and reports the tombstoned and evidence-dropped counts.

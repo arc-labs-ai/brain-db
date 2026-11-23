@@ -1,7 +1,6 @@
 //! Integration tests for `brain-core`'s public API.
 //!
-//! As foundational types stabilise, these tests will grow. For now: a smoke
-//! test that the public surface is reachable and behaves sanely.
+//! A smoke test that the public surface is reachable and behaves sanely.
 
 use brain_core::{
     Edge, EdgeKind, EdgeOrigin, Error, Memory, MemoryId, MemoryKind, RequestId, Salience,

@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod capabilities;
+pub mod embed_credential;
 pub mod entity;
 pub mod extractor;
 pub mod graph;

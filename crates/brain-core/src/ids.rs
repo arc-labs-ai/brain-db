@@ -22,8 +22,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Runtime shard identifier. 16 bits → up to 65,535
-/// shards per cluster (id 0 reserved).
+/// Runtime shard identifier. 16 bits → up to 65,536 shards per cluster,
+/// numbered from 0.
 pub type ShardId = u16;
 
 /// Slot index within a shard's arena. Storage type is `u64`; the value
@@ -401,7 +401,7 @@ uuid_id! {
 }
 
 uuid_id! {
-    /// Entity-merge record identifier (— merge log).
+    /// Entity-merge record identifier — one row per merge in the merge log.
     MergeId
 }
 

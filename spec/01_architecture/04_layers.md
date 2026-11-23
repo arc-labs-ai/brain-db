@@ -78,9 +78,9 @@ This file presents the layers in summary, with cross-references to the detail sp
 
 ### Responsibilities
 
-- TCP accept loop on a configurable port (default `7474`).
+- TCP accept loop on the address `[server] listen_addr` names. It is **required** — there is no default port, so a config that omits it does not start. The shipped configurations bind `127.0.0.1:9090` for development and `0.0.0.0:8080` in the container.
 - Optional TLS termination via [rustls](https://github.com/rustls/rustls).
-- Session establishment: protocol version check, authentication, namespace selection.
+- Connection establishment: protocol version check, authentication, namespace selection. Token authentication is the only method the server advertises.
 - Frame parsing (binary-protocol; 32-byte header, CBOR-decoded bodies).
 - Dispatch into the embedding layer or the planner depending on opcode.
 - Backpressure: when downstream queues fill, the read loop awaits, the TCP window narrows, and the client experiences flow control end-to-end with no application-level signaling.
@@ -102,13 +102,15 @@ Approximately 1–2 µs per request on the warm path (frame parse + dispatch + f
 
 ### Per-shard affinity
 
-Within the connection layer, when a frame arrives, it is routed to the core that owns the target shard. This may not be the core that received the connection; if it isn't, the frame is forwarded via a per-core SPSC queue. Brain accepts this one cross-core hop because:
+A shard is owned by one **executor**, not by one core. The executor is `Placement::Unbound` — the OS schedules it on whatever core is free, and no configuration key asks for a pinned shard. There is no CPU-pinning path and no NUMA affinity anywhere in the engine. What thread-per-core buys here is that a shard's state never migrates between executors, not that it sits on a fixed core.
 
-- It's the only cross-core operation on the request path.
+Within the connection layer, when a frame arrives, it is routed to the executor that owns the target shard. This may not be the executor that received the connection; if it isn't, the frame is forwarded over a single-producer, single-consumer queue. Brain accepts this one cross-executor hop because:
+
+- It's the only cross-executor handoff on the request path.
 - It happens at the front of the request, before any expensive work.
-- It's a single atomic-write + wakeup, no shared data structures.
+- It's a single atomic write plus a wakeup, with no shared data structures.
 
-The alternative — routing connections to shard-owning cores at accept time — requires the client to know the shard layout, which complicates the protocol.
+The alternative — routing connections to shard-owning executors at accept time — requires the client to know the shard layout, which complicates the protocol.
 
 ---
 
@@ -143,11 +145,14 @@ The cost is making Brain ML-aware. Brain accepts this; it's the layer where this
 
 This layer dominates request latency in CPU-only deployments:
 
-- Cache hit: <0.001 ms (just a hashmap lookup).
-- Cache miss, CPU inference: 5–10 ms.
-- Cache miss, GPU batched: <1 ms amortized.
+**Inference is CPU-only.** The device is `Device::Cpu`; a GPU dispatcher is a future implementation of the same trait, not something a deployment can select, so no GPU figure belongs here.
 
-In a typical workload with high cue diversity (most cues are distinct), expect ~10 ms per encode/recall on CPU.
+The figures below are **engineering estimates, not measurements** — no percentile of this layer has been measured:
+
+- Cache hit: a hashmap lookup, effectively free.
+- Cache miss, CPU inference: single-digit to low-tens of milliseconds.
+
+In a workload with high cue diversity (most cues are distinct), embedding is expected to dominate request latency.
 
 ---
 
@@ -173,13 +178,14 @@ The planner sees:
 - The operation type (`RECALL`, `PLAN`, etc.).
 - The query parameters (cue, filters, top_k, budget, hints).
 - Current shard statistics (memory count, salience distribution, recent load).
-- Cached plans for similar query shapes.
 
 It does not see the actual data; the plan is structural, not value-dependent.
 
-### Plan caching
+### Planning is not cached
 
-Plans are cached for repeated query shapes (identical structure modulo cue text). The planner adds <1 µs to the request latency for cached plans, ~10 µs for fresh plans.
+**Every query is planned from scratch.** There is no plan cache: no keyed store of plans by query shape, nothing to warm, nothing to invalidate. Planning is a pure function of the routing decision and the request, so two identical requests against identical statistics produce identical plans without one being remembered.
+
+What the plan does carry is an `estimated_cost_ms`, surfaced through `EXPLAIN`. It is a **diagnostic, not admission control**: nothing degrades a plan to fewer retrievers or a narrower pool on the strength of its own estimate. A query the planner expects to be slow is planned and run as asked.
 
 ### What the planner is not
 
@@ -195,9 +201,9 @@ The planner does not execute the plan. It produces the plan and hands it off to 
 
 The execution engine consists of four parallel implementations, one per execution strategy:
 
-#### vector executor
+#### Vector executor
 
-Wraps the HNSW index. The hot loop is SIMD-accelerated dot products against candidate vectors. Reads are lock-free because the index is never mutated in place beneath them: a flush builds a whole new generation and publishes it atomically behind an [`ArcSwap`](https://github.com/vorner/arc-swap), so a reader loads one generation and searches it to completion. Writes are funneled through a single writer per shard.
+Wraps the HNSW index. The hot loop is a dot product against each candidate vector — a plain scalar loop over the 384 dimensions; only the brute-force retrieval lane uses explicit 8-wide SIMD. Reads are lock-free because the index is never mutated in place beneath them: a flush builds a whole new generation and publishes it atomically behind an [`ArcSwap`](https://github.com/vorner/arc-swap), so a reader loads one generation and searches it to completion. Writes are funneled through a single writer per shard.
 
 The vector executor is Brain's vector arm of every `RECALL` — it always contributes to the retrieval fusion, and is the sole contributor for the transactional substrate path (the only case where the lexical and graph retrievers are skipped). See [09. Indexing](../09_indexing/00_purpose.md).
 
@@ -213,16 +219,17 @@ Traverses the typed-edge graph in `redb`-backed metadata storage. Used during `P
 
 Implements bind, bundle, and unbind operations from Vector Symbolic Architectures. Used during `REASON` to manipulate compositional representations.
 
-### The shared invariant: no allocations on the hot path
+### Allocation discipline on the hot path
 
-The engine maintains preallocated scratch buffers per core; no allocations occur on the hot path after startup. This is critical for predictable p99 latency — allocation jitter is the most common cause of tail-latency spikes in async services.
+Keeping allocation off the hot path matters for tail latency — allocation jitter is a common cause of tail-latency spikes in async services. What Brain actually does about it is a set of local habits, **not a per-core buffer pool**: there is no pre-warmed scratch arena per core, and nothing guarantees zero allocations after startup.
 
-The implementation discipline:
+The discipline that does hold:
 
-- Per-core arenas for transient state.
-- Pre-warmed scratch buffers sized for typical operations.
-- `SmallVec` and similar stack-allocating structures for short collections.
-- Profiling rules out new allocations in any merged code on hot paths.
+- `SmallVec` and similar stack-allocating structures for short collections — a statement's inline evidence list is capped at eight for exactly this reason.
+- Sizing a collection up front where the length is known before the loop, rather than growing it.
+- Ids reserved before the write phase begins, so nothing is allocated mid-commit.
+
+This is a goal held by review, not an invariant enforced by the type system or by a test.
 
 ### The single-writer-per-shard discipline
 
@@ -246,15 +253,15 @@ Normative text, including the permit derivation and the yield-point rules the se
 
 #### Vector arena
 
-A memory-mapped flat file (`mmap` with `MAP_SHARED`), one slot per memory at fixed alignment. Slot reads are zero-copy `&[f32]` views — the bytes from disk are directly readable by the SIMD code without any conversion.
+A memory-mapped flat file (`mmap` with `MAP_SHARED`), one slot per memory at fixed alignment. A slot read is a cast over the mapped bytes rather than a parse. In production the arena is read exactly once per restart, to rebuild the vector index: the live write path never writes it, and a memory's write-time vector lives in the metadata store, which is its durable home.
 
-Slot size for our 384-dim `f32` vectors is 1600 bytes (1536 vector + 64 metadata/padding, aligned for AVX-512).
+Slot size for our 384-dim `f32` vectors is 1600 bytes (1536 vector + 64 metadata), 64-byte aligned, behind a 4096-byte file header.
 
 The arena is a **boot-time image, not a live mirror**. Exactly one path puts a vector into a slot: WAL replay during recovery. A live `ENCODE` writes no vector into the arena — the write-time vector's durable home is the `memory_vectors` table in redb. So the arena is authoritative for the set of memories that were durable at the last start, and stale for everything written since. Any consumer that needs the complete live set — the HNSW maintenance worker, the admin index-rebuild route — reads redb; only boot recovery's own rebuild may read the arena, because at that instant the arena is the freshly-replayed image of every durable memory. The one live mutation is in the other direction: a hard `FORGET` zeroes the slot at rest once its write commits, guarded by a slot-version check so a slot already reclaimed by a newer memory is left alone.
 
 #### Episodic WAL
 
-An append-only log of every state-mutating operation. Written via `O_DIRECT` with `RWF_DSYNC` for durability, using `io_uring` for batched submission. Per-shard WAL means group commits are localized; no cross-shard fsync coupling.
+An append-only log of every state-mutating operation. Durability is `write_at` followed by `fdatasync`, both through `io_uring` on the shard's own executor — the WAL uses a buffered file and **not** `O_DIRECT`, and not `pwritev2(RWF_DSYNC)`, which the typed file API does not expose. Group commit batches concurrent appends into one flush. Per-shard WAL means group commits are localized; no cross-shard fsync coupling. A failed flush is sticky for the process lifetime: every pending and subsequent append fails until the shard restarts.
 
 The WAL is the source of truth for crash recovery. Every other store (arena, metadata) can be reconstructed from the WAL.
 
@@ -307,7 +314,7 @@ All running on cores reserved away from the request-serving pool.
 
 #### Decay worker
 
-Periodically scans memories and lowers their salience according to the [Ebbinghaus forgetting curve](https://en.wikipedia.org/wiki/Forgetting_curve). High-salience memories decay slowly; low-salience memories decay quickly. Memories below a threshold become eligible for eviction.
+Periodically scans memories and lowers their salience according to the [Ebbinghaus forgetting curve](https://en.wikipedia.org/wiki/Forgetting_curve). The new value is recomputed as a closed form from the memory's immutable initial salience and creation time, so the pass is idempotent and restart-safe. It clamps at a floor and **removes nothing** — no threshold makes a memory eligible for deletion.
 
 #### Consolidation worker
 
@@ -329,9 +336,9 @@ The discipline: foreground (request-serving) cores never call into background wo
 
 ---
 
-## L7: Sharding and Clustering
+## L7: Sharding
 
-**Detail spec:** [16. Sharding & Clustering](../16_sharding/00_purpose.md).
+**Detail spec:** [16. Sharding](../16_sharding/00_purpose.md).
 
 ### Shard model
 
@@ -345,7 +352,9 @@ Shards are the unit of:
 
 ### Cluster topology
 
-A cluster is a set of nodes plus a stateless router. The router accepts client connections and forwards each to the node hosting the target shard. The router holds no state beyond the current shard-to-node mapping (which is gossiped or pulled from a consensus store).
+**This layer is single-node today.** A deployment is one process serving all its own shards: there is no second node, no router in front of it, no followers and no failover. What follows describes the shape a multi-node layer would take, and a caller must not plan around it.
+
+A cluster would be a set of nodes plus a stateless router. The router would accept client connections and forward each to the node hosting the target shard, holding no state beyond the current shard-to-node mapping.
 
 Nodes do not communicate with each other on the request path. Each node serves its assigned shards independently. This is a deliberate constraint: it keeps the per-request critical path short and avoids cross-node coordination overhead.
 
@@ -359,7 +368,7 @@ Moving a shard from one node to another (during scale-out, scale-in, or load bal
 4. Switching the routing table.
 5. Acknowledging the cutover.
 
-Specified in [16. Sharding & Clustering](../16_sharding/00_purpose.md).
+Specified in [16. Sharding](../16_sharding/00_purpose.md).
 
 ### What's deferred
 

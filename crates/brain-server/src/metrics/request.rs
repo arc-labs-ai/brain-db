@@ -1,6 +1,4 @@
-//! Per-operation request metrics.
-//!
-//! mandates three families:
+//! Per-operation request metrics. Three families:
 //!
 //! - `brain_request_total{op=, status=}` — counter, every completed
 //!   request bumps once.
@@ -9,11 +7,10 @@
 //! - `brain_request_active{op=}` — gauge, incremented when a request
 //!   begins dispatch and decremented when its response frame is sent.
 //!
-//! The spec also lists a `shard=` label on these families. We omit
-//! it deliberately: the dispatch path doesn't know the target shard
-//! until *after* validation, and emitting a partial `shard="?"` label
-//! would corrupt PromQL `sum by (shard)` queries. Per-shard request
-//! counts can be derived from worker / connection metrics.
+//! None of the three carries a `shard=` label: the dispatch path does
+//! not know the target shard until after validation, so a partial
+//! `shard="?"` would corrupt PromQL `sum by (shard)`. Per-shard
+//! request counts come from the worker / connection families instead.
 //!
 //! ## RAII timing
 //!

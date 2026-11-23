@@ -68,6 +68,7 @@ use brain_extractors::{
     ExtractionStatus, Extractor, ExtractorContext, ExtractorRegistry, MaterializeDeps,
     StatementMention, TemporalExtractor, TriggerDecision, SYSTEM_NAMESPACE,
 };
+use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::audit_write;
 use brain_metadata::relation::types::relation_type_intern_or_get;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -105,7 +106,7 @@ use brain_protocol::shared::enums::{
 };
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use redb::ReadableTable;
 use tracing::{debug, trace, warn};
 
@@ -113,6 +114,7 @@ use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
+use futures_lite::future::block_on;
 
 /// Worker-specific knobs that don't fit `WorkerConfig`. Defaults
 /// match the plan's "200ms–2s per memory with LLM, 6ms without"
@@ -155,39 +157,6 @@ pub const DEFAULT_EXTRACTOR_SKIP_AUDITED: bool = true;
 /// is a steady background trickle, and each changed neighborhood costs an
 /// LLM call.
 pub const DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE: usize = 8;
-/// Memories per micro-batch.
-///
-/// This one number does TWO jobs with different sweet spots, which is why it
-/// is worth stating both:
-///
-///   * the classifier's forward pass, where batching is a real win — a
-///     batched backbone pass over 8 memories costs about what one costs
-///     alone — and where the GEMM saturates around 8;
-///   * the LLM fan-out width, since the extractor and HyPE tiers issue one
-///     provider call per memory and overlap them across the micro-batch.
-///     That is network-bound and wants to be much wider than 8.
-///
-/// Measured end to end on a one-shard dev box, 120 memories each:
-///
-/// | width | drained | rate     |
-/// |-------|---------|----------|
-/// | 8     | 357 s   | 20 / min |
-/// | 32    | 181 s   | 40 / min |
-/// | 128   | —       | the WRITE path began returning 503 (9 of 120) |
-///
-/// So 32 it is: twice the throughput of 8, with nothing observed to pay for
-/// it. The classifier may lose a little at this width and the LLM stage wins
-/// far more, which is what the end-to-end number reflects.
-///
-/// DO NOT raise this much further on one shard. At 128 the single executor
-/// lane is saturated enough that writes start failing — derivation throughput
-/// is bought with write availability, which is never the right trade. More
-/// shards, not more width, is how this scales; `storage.shard_count` now
-/// sizes itself to the machine.
-///
-/// The honest follow-up is to split this into two knobs, since the two jobs
-/// want different numbers.
-pub const DEFAULT_EXTRACTOR_BATCH_SIZE: usize = 32;
 
 /// How many rows `load_pending_batch` over-drains per `want`: it scans up
 /// to `want * FACTOR` front rows (bounded by [`EXTRACTION_QUEUE_MAX_SCAN`])
@@ -201,63 +170,15 @@ const EXTRACTION_QUEUE_OVERDRAIN_FACTOR: usize = 8;
 /// of the queue is backing off.
 const EXTRACTION_QUEUE_MAX_SCAN: usize = 1024;
 
-/// Upper bound on how many memories may have their preparation stage
-/// resident at the same moment across a whole cycle.
+/// Micro-batches a derivation cycle may have in flight at once.
 ///
-/// A micro-batch's preparation — each memory's neighbour context, its
-/// candidate-predicate embeddings, and a cloned copy of its text — is held
-/// for the life of that batch and is NOT covered by the write path's byte
-/// admission control. Overlapping micro-batches multiply it, so the overlap
-/// has to be capped by the quantity that actually grows: memories in flight.
-///
-/// The number is this worker's own measurement, the one recorded on
-/// [`DEFAULT_EXTRACTOR_BATCH_SIZE`]: 32 memories in flight on a one-shard
-/// box is measured-good end to end, and 128 is measured-bad — the single
-/// executor lane saturates and the WRITE path starts returning 503, which
-/// is never a trade worth making. Everything this worker overlaps shares
-/// that one lane, so the ceiling is counted in memories rather than in
-/// batches, and it is the step that stays strictly between the two
-/// measurements.
-///
-/// Bytes one memory's own text is budgeted at while it waits to be priced.
-///
-/// Used only to size the pre-admission window below. It does not need to
-/// be accurate per memory — it is multiplied by a count to answer "how
-/// many memories may sit unpriced at once", and the real cost of a batch
-/// is measured from the loaded texts a moment later.
-const ESTIMATED_MEMORY_TEXT_BYTES: u64 = 4 * 1024;
-
-/// Share of the derivation budget the unpriced window may occupy.
-///
-/// The window holds text only; the priced stage that follows holds the
-/// same text plus every neighbour's full text, the candidate-predicate
-/// embeddings and the vocabulary blocks — roughly an order of magnitude
-/// more. A sixteenth leaves the budget overwhelmingly to the work that
-/// was actually measured.
-const PRE_ADMISSION_BUDGET_SHARE: u64 = 16;
-
-/// How many memories may sit in flight before their batch is priced.
-///
-/// `process_chunk` resolves every queued id to its text before
-/// `drain_batch` prices the batch and reserves against the machine
-/// budget, so that text is held unpriced. Byte admission bounds
-/// everything after the reservation; this bounds the window before it.
-///
-/// Derived from the same machine-sensed budget the reservation draws on,
-/// so a small container runs a narrower window without anyone configuring
-/// it — the engine's standing rule that a bound comes from the machine
-/// rather than from a constant someone measured once on their own box.
-/// Floored at one micro-batch's worth so derivation always makes
-/// progress, and capped at the width the write path was measured to
-/// tolerate: 32 memories in flight on one shard is measured-good end to
-/// end, 128 is measured-bad — the single executor lane saturates and the
-/// WRITE path starts returning 503, which is never a trade worth making.
-fn inflight_memory_ceiling() -> usize {
-    const FLOOR: u64 = 8;
-    const CEILING: u64 = 64;
-    let budget = brain_llm::admission::global().budget_bytes();
-    let affordable = budget / PRE_ADMISSION_BUDGET_SHARE / ESTIMATED_MEMORY_TEXT_BYTES;
-    usize::try_from(affordable.clamp(FLOOR, CEILING)).unwrap_or(FLOOR as usize)
+/// The window is counted in memories, because everything this worker overlaps
+/// shares the shard's one request lane and what grows with the overlap is
+/// memories resident, not batches. Never zero: a cycle that launches no batch
+/// derives nothing from a queue that is not empty.
+#[must_use]
+fn overlapped_batches(bounds: &brain_core::bounds::MachineBounds, micro_batch: usize) -> usize {
+    (bounds.inflight_memories / micro_batch.max(1)).max(1)
 }
 
 /// Bytes a single namespace's rendered vocabulary block is budgeted at.
@@ -274,7 +195,7 @@ impl Default for ExtractorKnobs {
         Self {
             drain_per_cycle: DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
             skip_already_extracted: DEFAULT_EXTRACTOR_SKIP_AUDITED,
-            batch_size: DEFAULT_EXTRACTOR_BATCH_SIZE,
+            batch_size: brain_core::bounds::active().llm_fanout,
             hype_refresh_per_cycle: DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
         }
     }
@@ -321,6 +242,12 @@ pub struct ExtractorWorker {
     /// newly-written statement's qname against `whitelist_qnames` and
     /// `try_send`s matching `StatementId`s.
     causal_edge: Option<CausalEdgeFeed>,
+    /// Per-shard question-bridge pool. When wired, a statement this worker
+    /// retires — the predecessor of an auto-superseding write, or a statement
+    /// an extracted retraction tombstoned — has its question points tombstoned
+    /// so the pool stops spending probe slots on it. `None` on a shard with no
+    /// bridge, where there are no probe slots to reclaim.
+    question_bridge: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Optional entity-HNSW + embedder bundle passed through to the
     /// resolver as tier-3b. `None` means the resolver runs in plain
     /// 4-tier mode (no embedding probe, no synchronous HNSW population
@@ -394,6 +321,7 @@ impl ExtractorWorker {
             queue,
             metrics: Arc::new(ExtractorMetrics::new()),
             causal_edge: None,
+            question_bridge: None,
             embed_deps: None,
             entity_disambiguator: None,
             hype: None,
@@ -462,6 +390,15 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_causal_edge_feed(mut self, feed: CausalEdgeFeed) -> Self {
         self.causal_edge = Some(feed);
+        self
+    }
+
+    /// Wire the per-shard question-bridge pool. Without this call the worker
+    /// retires statements in redb but leaves their question points spending
+    /// probe slots until the shard restarts.
+    #[must_use]
+    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
+        self.question_bridge = Some(bridge);
         self
     }
 
@@ -625,16 +562,17 @@ async fn do_extractor_cycle_inner(
     // texts, runs its own pipeline, and settles its own durable queue rows and
     // stage announcements. Running them strictly one after another made every
     // batch wait on the previous batch's LLM round-trips, which is the longest
-    // convoy on the derivation path. They overlap instead, inside a bounded
-    // window — see `inflight_memory_ceiling` for what the bound counts and
-    // where the number comes from.
+    // convoy on the derivation path. They overlap instead, inside a window
+    // counted in memories rather than in batches, because everything this
+    // worker overlaps shares the shard's one request lane: see
+    // `brain_core::bounds::MachineBounds::inflight_memories`.
     //
     // The runtime budget and the shutdown signal gate LAUNCHING only. Once
     // either trips, no further batch starts and the ones already in flight are
     // awaited to completion: abandoning a batch mid-flight would drop its
     // queue-row removals and its per-memory `StageCompleted` publishes, leaving
     // memories both extracted and un-announced, or extracted and still queued.
-    let max_in_flight = inflight_memory_ceiling() / micro_batch;
+    let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let processed = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::Chunks,
         run_bounded_concurrently(
@@ -1668,9 +1606,9 @@ async fn drain_batch(
     let candidate_predicates_started = std::time::Instant::now();
     let mut candidate_predicate_map: Option<HashMap<MemoryId, String>> =
         match worker.embed_deps.as_ref() {
-            Some(deps) if llm_exts_count(&extractors) > 0 => Some(
-                build_candidate_predicate_map(&ctx.ops.executor.metadata, deps, &live_mems).await,
-            ),
+            Some(_) if llm_exts_count(&extractors) > 0 => {
+                Some(build_candidate_predicate_map(ctx, &live_mems, &mem_namespaces).await)
+            }
             _ => None,
         };
 
@@ -3507,6 +3445,11 @@ struct ApplyBody {
     reason: String,
     causal_enqueues: Vec<brain_core::StatementId>,
     created_statement_ids: Vec<brain_core::StatementId>,
+    /// Statements an extracted retraction tombstoned in this pass. Drained by
+    /// the orchestrator after commit to retire their question points —
+    /// post-commit only, because a rolled-back txn must leave a live statement
+    /// probeable.
+    retracted_statement_ids: Vec<brain_core::StatementId>,
     /// Entity vectors this pass minted, published into the in-RAM entity
     /// HNSW only after the pass commits. The HNSW has no removal, so a
     /// discarded pass MUST drop these rather than insert them — dropping
@@ -3771,6 +3714,7 @@ async fn apply_outcome(
         reason,
         causal_enqueues,
         created_statement_ids,
+        retracted_statement_ids,
         staged_entity_vectors,
     } = body;
 
@@ -3830,11 +3774,35 @@ async fn apply_outcome(
     // by the helper and never blocks the durable write.
     if let Some(dispatcher) = ctx.ops.statement_text_dispatcher.as_ref() {
         let metadata = ctx.ops.executor.metadata.as_ref();
-        for sid in created_statement_ids {
+        for sid in &created_statement_ids {
             brain_ops::index::text_indexer::statement::dispatch_statement_text_upsert(
-                metadata, dispatcher, sid,
+                metadata, dispatcher, *sid,
             )
             .await;
+        }
+    }
+
+    // Statements this pass retired stop being recall probe targets: the prior
+    // current statement each auto-superseding write replaced, and every
+    // statement an extracted retraction tombstoned. The replaced statement is
+    // named by the committed replacement's `supersedes` field, which is why the
+    // read-back runs after the commit. A shard with no question-bridge pool has
+    // no probe slots to reclaim and reads nothing back.
+    if let Some(bridge) = worker.question_bridge.as_ref() {
+        let mut retired = retracted_statement_ids;
+        retired.extend(crate::workers::question_bridge::replaced_statement_ids(
+            ctx.ops.executor.metadata.as_ref(),
+            &created_statement_ids,
+        ));
+        let retired_count =
+            crate::workers::question_bridge::retire_question_points(bridge, &retired);
+        if retired_count > 0 {
+            trace!(
+                target: "brain_workers::extractor",
+                memory_id = ?memory_id,
+                retired_count,
+                "retired question points for statements this extraction replaced or retracted",
+            );
         }
     }
 
@@ -3936,6 +3904,9 @@ fn run_apply_body(
     // indexer. Extractor-created statements would otherwise never reach
     // `statements.tantivy/`. Post-commit only, same rolled-back-txn reason.
     let mut created_statement_ids: Vec<brain_core::StatementId> = Vec::new();
+    // Drained by the orchestrator after commit to retire question points.
+    // Post-commit only, same rolled-back-txn reason.
+    let mut retracted_statement_ids: Vec<brain_core::StatementId> = Vec::new();
     // Entity vectors minted by the resolver during this pass. The durable
     // half (the `entity_vectors` row) is written inside `wtxn`; the in-RAM
     // HNSW insert waits for the orchestrator's post-commit flush, because
@@ -4093,10 +4064,25 @@ fn run_apply_body(
             .map(|anchor_nanos| anchor_nanos / NANOS_PER_DAY)
     };
 
+    // Every embed this apply takes — the resolver's per-entity probes, a
+    // newly interned predicate's phrase, a newly interned relation type's
+    // phrase — runs on the credential the source memory's own namespace
+    // registered, at the narrowest scope holding one. A namespace with none
+    // embeds on the operator's key.
+    let tenant_embed_deps = worker.embed_deps.as_ref().map(|d| EmbeddingDeps {
+        hnsw: d.hnsw.clone(),
+        embedder: brain_ops::handlers::embed_credential::embedder_for(
+            &ctx.ops,
+            &mem_ns,
+            source_scope.space_id_bytes,
+        )
+        .into_owned(),
+        embed_threshold: d.embed_threshold,
+    });
     // Pass 1 — entity mentions, in source order. Resolving early gives
     // statements + relations a populated `entity_map` to look up
     // surface forms against.
-    let embed_deps = worker.embed_deps.as_ref();
+    let embed_deps = tenant_embed_deps.as_ref();
     // De-duplicate entity mentions by normalized surface BEFORE
     // resolving. Multiple tiers routinely emit the same surface — the
     // pattern tier's untyped capitalized-phrase guess and the
@@ -4631,6 +4617,7 @@ fn run_apply_body(
                                     .is_ok()
                                     {
                                         retired += 1;
+                                        retracted_statement_ids.push(s.id);
                                     }
                                 }
                             }
@@ -5244,6 +5231,7 @@ fn run_apply_body(
             reason,
             causal_enqueues,
             created_statement_ids,
+            retracted_statement_ids,
             staged_entity_vectors: staged,
         },
     ))
@@ -5587,7 +5575,7 @@ fn write_mention_edge(
     let data = EdgeData {
         weight: confidence.clamp(0.0, 1.0),
         origin: origin::AUTO_DERIVED,
-        derived_by: derived_by::SIMILARITY_WORKER,
+        derived_by: derived_by::EXTRACTOR_WORKER,
         created_at_unix_nanos: now,
         annotation: Some(surface.to_string()),
     };
@@ -5648,7 +5636,7 @@ fn embed_predicate_if_absent(
     // Predicate names are snake_case; the natural phrase ("works at")
     // embeds closer to a question's relation than the raw token.
     let phrase = name.replace('_', " ");
-    if let Ok(vec) = deps.embedder.embed(&phrase) {
+    if let Ok(vec) = block_on(deps.embedder.embed(&phrase)) {
         if let Err(e) = brain_metadata::predicate_embedding_put(wtxn, pid, &vec) {
             trace!(predicate = %name, error = %e, "predicate embedding store failed");
         }
@@ -5818,15 +5806,15 @@ fn select_candidate_predicates(
 /// per-memory embed failure simply omits that memory, so extraction proceeds
 /// with an empty `{CANDIDATE_PREDICATES}` rather than failing.
 async fn build_candidate_predicate_map(
-    metadata: &brain_metadata::MetadataDb,
-    deps: &EmbeddingDeps,
+    ctx: &WorkerContext,
     mems: &[CoreMemory],
+    mem_namespaces: &[String],
 ) -> HashMap<MemoryId, String> {
     let mut out = HashMap::new();
     // The candidate list is owned, so release the read snapshot before the
     // per-memory embedding loop.
     let candidates = {
-        let Ok(rtxn) = metadata.read_txn() else {
+        let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() else {
             return out;
         };
         match brain_metadata::schema::predicate::predicate_consolidation_candidates_rtxn(
@@ -5836,14 +5824,21 @@ async fn build_candidate_predicate_map(
             _ => return out,
         }
     };
-    for m in mems {
+    // `mem_namespaces` is positional against `mems`; zip rather than index so
+    // a length mismatch drops rows instead of mixing one tenant's embedding
+    // bill into another's.
+    for (m, ns) in mems.iter().zip(mem_namespaces.iter()) {
         let Some(text) = m.text.as_deref() else {
             continue;
         };
         if text.is_empty() {
             continue;
         }
-        let Ok(query) = brain_ops::embedding::embed_off_reactor(&deps.embedder, text).await else {
+        // Each memory's candidate recall is billed to the namespace that owns
+        // that memory, so one batch spanning tenants bills each its own share.
+        let embedder =
+            brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, ns, m.space.into());
+        let Ok(query) = brain_ops::embedding::embed_reactor_safe(&embedder, text).await else {
             continue;
         };
         let names = select_candidate_predicates(&query, &candidates, CANDIDATE_PREDICATE_K);
@@ -5953,7 +5948,7 @@ fn try_consolidate_predicate(
     // Embed the same natural phrase `embed_predicate_if_absent` stores, so
     // the query and the candidate vectors live in one space.
     let phrase = name.replace('_', " ");
-    let query = deps.embedder.embed(&phrase).ok()?;
+    let query = block_on(deps.embedder.embed(&phrase)).ok()?;
     let candidates =
         brain_metadata::schema::predicate::predicate_consolidation_candidates(wtxn, ns).ok()?;
     if candidates.is_empty() {
@@ -6340,7 +6335,7 @@ fn embed_relation_type_if_absent(
     // Relation-type names are snake_case; the natural phrase ("works at")
     // embeds closer to a question's relation than the raw token.
     let phrase = name.replace('_', " ");
-    if let Ok(vec) = deps.embedder.embed(&phrase) {
+    if let Ok(vec) = block_on(deps.embedder.embed(&phrase)) {
         if let Err(e) = brain_metadata::relation_type_embedding_put(wtxn, rt, &vec) {
             trace!(relation_type = %name, error = %e, "relation type embedding store failed");
         }
@@ -7646,7 +7641,7 @@ mod tests {
 
     #[test]
     fn candidate_predicate_embed_allows_sibling_progress() {
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         glommio_run(|| async {
@@ -7656,20 +7651,31 @@ mod tests {
             }
 
             impl Dispatcher for SlowDispatcher {
-                fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                    self.started.store(true, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    self.finished.store(true, Ordering::SeqCst);
-                    Ok([1.0; VECTOR_DIM])
+                fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                    Box::pin(async move {
+                        self.started.store(true, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        self.finished.store(true, Ordering::SeqCst);
+                        Ok([1.0; VECTOR_DIM])
+                    })
                 }
 
-                fn embed_batch(
-                    &self,
-                    texts: &[&str],
-                ) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                    texts.iter().map(|text| self.embed(text)).collect()
+                fn embed_batch<'a>(
+                    &'a self,
+                    texts: &'a [&'a str],
+                ) -> brain_embed::EmbedBatchFuture<'a> {
+                    Box::pin(async move {
+                        let mut out = Vec::with_capacity(texts.len());
+                        for t in texts {
+                            out.push(self.embed(t).await?);
+                        }
+                        Ok(out)
+                    })
                 }
 
+                fn query_prefix(&self) -> &str {
+                    ""
+                }
                 fn fingerprint(&self) -> [u8; 16] {
                     [0xAF; 16]
                 }
@@ -7698,18 +7704,28 @@ mod tests {
                 started: started.clone(),
                 finished: finished.clone(),
             });
-            let deps = EmbeddingDeps {
-                hnsw: Arc::new(parking_lot::RwLock::new(
-                    brain_index::entity_hnsw::EntityHnswIndex::new(
-                        brain_index::entity_hnsw::EntityHnswParams::default_v1(),
-                    )
-                    .unwrap(),
-                )),
+            use brain_index::{IndexParams, SharedHnsw};
+            use brain_ops::RealWriterHandle;
+            use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+            let metadata: SharedMetadataDb = Arc::new(metadata);
+            let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+            let executor = ExecutorContext::new(
                 embedder,
-                embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
+                shared,
+                metadata.clone(),
+                writer as Arc<dyn WriterHandle>,
+            );
+            #[allow(clippy::arc_with_non_send_sync)]
+            let ops =
+                Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+            let ctx = crate::context::WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
             };
             let mems = vec![make_mem(1, "memory")];
-            let embed = build_candidate_predicate_map(&metadata, &deps, &mems);
+            let mem_namespaces = vec!["brain".to_string()];
+            let embed = build_candidate_predicate_map(&ctx, &mems, &mem_namespaces);
             let probe = async {
                 while !started.load(Ordering::SeqCst) {
                     glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
@@ -7719,6 +7735,153 @@ mod tests {
             let (map, progressed) = futures_lite::future::zip(embed, probe).await;
             assert!(!map.is_empty());
             assert!(progressed);
+        });
+    }
+
+    #[test]
+    fn candidate_predicates_bill_each_memory_to_its_own_namespace() {
+        use brain_embed::{Dispatcher, VECTOR_DIM};
+        use std::sync::atomic::AtomicBool;
+
+        /// Counts the embeds it served, so a test can tell which key paid.
+        struct CountingEmbedder {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Dispatcher for CountingEmbedder {
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok([1.0; VECTOR_DIM])
+                })
+            }
+
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xB2; 16]
+            }
+        }
+
+        /// Serves one tagged embedder to exactly one namespace, and records
+        /// every scope it was asked about.
+        struct TenantEmbedderDouble {
+            serves: String,
+            embedder: Arc<dyn Dispatcher>,
+            asked: std::sync::Mutex<Vec<(String, [u8; 16])>>,
+        }
+
+        impl std::fmt::Debug for TenantEmbedderDouble {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("TenantEmbedderDouble")
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl brain_ops::embed_credential::TenantEmbedderResolver for TenantEmbedderDouble {
+            fn embedder_for(
+                &self,
+                namespace: &str,
+                space: [u8; 16],
+            ) -> Option<Arc<dyn Dispatcher>> {
+                self.asked
+                    .lock()
+                    .expect("asked log")
+                    .push((namespace.to_string(), space));
+                (namespace == self.serves).then(|| self.embedder.clone())
+            }
+        }
+
+        use brain_index::{IndexParams, SharedHnsw};
+        use brain_ops::RealWriterHandle;
+        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+
+        brain_ops::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let metadata =
+                brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+            {
+                let wtxn = metadata.write_txn().unwrap();
+                let predicate = predicate_intern_or_get(
+                    &wtxn,
+                    brain_metadata::DeclScope::base("brain"),
+                    "candidate_predicate",
+                    0,
+                    1,
+                )
+                .unwrap();
+                brain_metadata::predicate_embedding_put(&wtxn, predicate, &[1.0; VECTOR_DIM])
+                    .unwrap();
+                wtxn.commit().unwrap();
+            }
+            let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let resolver = Arc::new(TenantEmbedderDouble {
+                serves: "acme".to_string(),
+                embedder: Arc::new(CountingEmbedder {
+                    calls: tenant_calls.clone(),
+                }),
+                asked: std::sync::Mutex::new(Vec::new()),
+            });
+
+            let metadata: SharedMetadataDb = Arc::new(metadata);
+            let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+            let executor = ExecutorContext::new(
+                Arc::new(CountingEmbedder {
+                    calls: operator_calls.clone(),
+                }) as Arc<dyn Dispatcher>,
+                shared,
+                metadata.clone(),
+                writer as Arc<dyn WriterHandle>,
+            );
+            #[allow(clippy::arc_with_non_send_sync)]
+            let ops = Arc::new(
+                brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+                    .with_tenant_embedder_resolver(Some(resolver.clone())),
+            );
+            let ctx = crate::context::WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            };
+
+            let mems = vec![make_mem(1, "acme memory"), make_mem(2, "globex memory")];
+            let mem_namespaces = vec!["acme".to_string(), "globex".to_string()];
+            let map = build_candidate_predicate_map(&ctx, &mems, &mem_namespaces).await;
+            assert_eq!(map.len(), 2);
+
+            assert_eq!(
+                tenant_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "only the memory owned by the namespace that brought a key bills to it"
+            );
+            assert_eq!(
+                operator_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the memory whose namespace brought none bills to the operator"
+            );
+            assert_eq!(
+                resolver.asked.lock().expect("asked log").as_slice(),
+                &[
+                    ("acme".to_string(), mems[0].space.into()),
+                    ("globex".to_string(), mems[1].space.into()),
+                ],
+                "each memory must be resolved under its own namespace and space"
+            );
         });
     }
 
@@ -8477,11 +8640,40 @@ mod tests {
         assert!(surfaces.contains(&"Acme Corp"));
     }
 
+    /// The worker's own default width is the resolved fan-out, not a literal
+    /// this crate carries — a literal here was the figure a `cfg`-gated shim
+    /// in the server crate forked 4× against.
     #[test]
     fn default_knobs_batch_size_matches_constant() {
         let k = ExtractorKnobs::default();
-        assert_eq!(k.batch_size, DEFAULT_EXTRACTOR_BATCH_SIZE);
+        assert_eq!(k.batch_size, brain_core::bounds::active().llm_fanout);
         assert_eq!(k.drain_per_cycle, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE);
+    }
+
+    fn bounds_with_inflight(inflight: usize) -> brain_core::bounds::MachineBounds {
+        brain_core::bounds::MachineBounds {
+            inflight_memories: inflight,
+            ..brain_core::bounds::MachineBounds::default()
+        }
+    }
+
+    /// The overlap window is counted in memories, so how many micro-batches a
+    /// cycle may have in flight is the residency divided by the batch width.
+    #[test]
+    fn the_overlap_window_follows_the_resolved_residency() {
+        assert_eq!(overlapped_batches(&bounds_with_inflight(64), 30), 2);
+        assert_eq!(overlapped_batches(&bounds_with_inflight(64), 8), 8);
+        assert_eq!(overlapped_batches(&bounds_with_inflight(8), 8), 1);
+    }
+
+    /// A cycle that launches no batch derives nothing from a queue that is not
+    /// empty, so the window never falls to zero — not when the residency is
+    /// narrower than one batch, and not on a batch width of zero.
+    #[test]
+    fn a_cycle_always_launches_at_least_one_micro_batch() {
+        assert_eq!(overlapped_batches(&bounds_with_inflight(8), 30), 1);
+        assert_eq!(overlapped_batches(&bounds_with_inflight(0), 8), 1);
+        assert_eq!(overlapped_batches(&bounds_with_inflight(64), 0), 64);
     }
 
     #[test]
@@ -8652,7 +8844,7 @@ mod tests {
         use std::sync::Arc;
 
         use brain_core::{EntityType, MemoryId, StatementKind};
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
@@ -8669,11 +8861,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xCD; 16]
@@ -9010,7 +9205,7 @@ mod tests {
         use std::sync::Arc;
 
         use brain_core::{EntityType, MemoryId, StatementKind};
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
@@ -9027,11 +9222,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xCD; 16]
@@ -9257,7 +9455,7 @@ mod tests {
         use std::sync::Arc;
 
         use brain_core::{EntityType, MemoryId, StatementKind, StatementObject};
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -9272,11 +9470,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xCD; 16]
@@ -9534,7 +9735,7 @@ mod tests {
         use brain_core::{
             EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
         };
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -9551,11 +9752,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xDE; 16]
@@ -9753,7 +9957,7 @@ mod tests {
         use brain_core::{
             EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
         };
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -9772,11 +9976,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xDE; 16]
@@ -9963,7 +10170,7 @@ mod tests {
         use std::sync::Arc;
 
         use brain_core::{EntityType, MemoryId, StatementKind};
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -9978,11 +10185,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]
@@ -10407,7 +10617,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::MetadataDb;
         use brain_ops::RealWriterHandle;
@@ -10417,11 +10627,14 @@ mod tests {
 
         struct JoinDispatcher;
         impl Dispatcher for JoinDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xEF; 16]
@@ -11229,7 +11442,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::MetadataDb;
         use brain_ops::RealWriterHandle;
@@ -11239,11 +11452,14 @@ mod tests {
 
         struct ZeroDispatcher;
         impl Dispatcher for ZeroDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xCD; 16]
@@ -11933,17 +12149,28 @@ mod tests {
     #[test]
     fn declared_predicate_wins_over_brain_consolidation() {
         use brain_core::{MemoryId, StatementKind};
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
 
         struct ConstEmbed;
         impl Dispatcher for ConstEmbed {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                let mut v = [0.0; VECTOR_DIM];
-                v[0] = 1.0;
-                Ok(v)
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    let mut v = [0.0; VECTOR_DIM];
+                    v[0] = 1.0;
+                    Ok(v)
+                })
             }
-            fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                t.iter().map(|s| self.embed(s)).collect()
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(t.len());
+                    for t in t {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xCE; 16]
@@ -12003,6 +12230,142 @@ mod tests {
         assert!(
             __statements_for(&rtxn, scope, alice, "brain", "success_rates").is_empty(),
             "must not consolidate onto the brain: synonym"
+        );
+    }
+
+    #[test]
+    fn the_apply_pass_embeds_on_the_source_memorys_tenant_credential() {
+        use brain_core::{MemoryId, StatementKind};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        /// Counts the embeds it served, so the test can tell which key paid.
+        struct CountingEmbedder {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Dispatcher for CountingEmbedder {
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    let mut v = [0.0; VECTOR_DIM];
+                    v[0] = 1.0;
+                    Ok(v)
+                })
+            }
+            fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(t.len());
+                    for t in t {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xB3; 16]
+            }
+        }
+
+        /// Serves one embedder to exactly one namespace, and records every
+        /// scope it was asked about.
+        struct TenantEmbedderDouble {
+            serves: String,
+            embedder: Arc<dyn Dispatcher>,
+            asked: std::sync::Mutex<Vec<(String, [u8; 16])>>,
+        }
+
+        impl std::fmt::Debug for TenantEmbedderDouble {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("TenantEmbedderDouble")
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl brain_ops::embed_credential::TenantEmbedderResolver for TenantEmbedderDouble {
+            fn embedder_for(
+                &self,
+                namespace: &str,
+                space: [u8; 16],
+            ) -> Option<Arc<dyn Dispatcher>> {
+                self.asked
+                    .lock()
+                    .expect("asked log")
+                    .push((namespace.to_string(), space));
+                (namespace == self.serves).then(|| self.embedder.clone())
+            }
+        }
+
+        let (worker, ctx, metadata) = __join_env();
+        // The embedder the shard wired into the resolver bundle. Once the
+        // memory's namespace brings its own key this one must never run.
+        let wired_calls = Arc::new(AtomicUsize::new(0));
+        let tenant_calls = Arc::new(AtomicUsize::new(0));
+        let worker = worker.with_embed_deps(EmbeddingDeps {
+            hnsw: Arc::new(parking_lot::RwLock::new(
+                brain_index::entity_hnsw::EntityHnswIndex::new(
+                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
+                )
+                .unwrap(),
+            )),
+            embedder: Arc::new(CountingEmbedder {
+                calls: wired_calls.clone(),
+            }) as Arc<dyn Dispatcher>,
+            embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
+        });
+        let resolver = Arc::new(TenantEmbedderDouble {
+            serves: "mirror".to_string(),
+            embedder: Arc::new(CountingEmbedder {
+                calls: tenant_calls.clone(),
+            }),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = crate::context::WorkerContext {
+            #[allow(clippy::arc_with_non_send_sync)]
+            ops: Arc::new(
+                (*ctx.ops)
+                    .clone()
+                    .with_tenant_embedder_resolver(Some(resolver.clone())),
+            ),
+            shutdown: ctx.shutdown.clone(),
+        };
+
+        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let memory_id = MemoryId::pack(0, 1, 9);
+        __seed_memory_row(&metadata, memory_id, scope);
+        let outcome = __outcome(vec![
+            __alice(),
+            __entity_stmt(
+                "brain:zqx_unrelated_predicate",
+                "0.5",
+                false,
+                StatementKind::Fact,
+                None,
+            ),
+        ]);
+        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
+            .expect("apply_outcome");
+
+        assert!(
+            tenant_calls.load(AtomicOrdering::SeqCst) > 0,
+            "the apply pass must embed on the credential the source memory's \
+             namespace registered"
+        );
+        assert_eq!(
+            wired_calls.load(AtomicOrdering::SeqCst),
+            0,
+            "the shard's own embedder must not be billed for a namespace that \
+             brought a key"
+        );
+        let asked = resolver.asked.lock().expect("asked log").clone();
+        assert_eq!(
+            asked.as_slice(),
+            &[("mirror".to_string(), scope.space_id_bytes)],
+            "the apply pass resolves once, under the source memory's own scope"
         );
     }
 
@@ -12869,7 +13232,7 @@ mod registry_refresh_tests {
 
     use brain_core::MemoryId;
 
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_extractors::MaterializeDeps;
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::MetadataDb;
@@ -12882,11 +13245,14 @@ mod registry_refresh_tests {
 
     struct ZeroDispatcher;
     impl Dispatcher for ZeroDispatcher {
-        fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, t: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0; VECTOR_DIM]; t.len()])
+        fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; t.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0xCD; 16]

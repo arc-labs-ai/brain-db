@@ -315,7 +315,7 @@
     "name": "resp_reason_trace",
     "opcode": "0x00A3",
     "kind": "response",
-    "payload_len": 990
+    "payload_len": 1051
   },
   {
     "name": "resp_link",
@@ -441,13 +441,13 @@
     "name": "req_llm_credential_put",
     "opcode": "0x0076",
     "kind": "request",
-    "payload_len": 95
+    "payload_len": 148
   },
   {
     "name": "resp_llm_credential_put",
     "opcode": "0x00F6",
     "kind": "response",
-    "payload_len": 97
+    "payload_len": 150
   },
   {
     "name": "req_llm_credential_get",
@@ -459,7 +459,7 @@
     "name": "resp_llm_credential_get",
     "opcode": "0x00F7",
     "kind": "response",
-    "payload_len": 110
+    "payload_len": 163
   },
   {
     "name": "resp_llm_credential_get_absent",

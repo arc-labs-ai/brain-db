@@ -15,7 +15,9 @@ When contention is unavoidable (e.g., a global counter), use atomic operations r
 
 ## 2. Predictable latency over peak throughput
 
-Brain prioritizes predictable latency over maximum throughput. A 99th percentile latency of 25 ms with 5K RPS is preferred over 99th percentile of 100 ms with 10K RPS.
+Brain prioritizes predictable latency over maximum throughput: given the choice, a tighter tail at a lower rate beats a looser tail at a higher one.
+
+**No p99 has ever been measured.** Every latency and throughput percentile in this chapter is a design target, including the shape of that preference.
 
 This means:
 - Brain does not use techniques that add tail latency for throughput gains (e.g., aggressive batching that delays small requests).
@@ -28,15 +30,18 @@ Within a shard, all tasks share one thread. They cooperate via async-await:
 - Tasks yield at await points.
 - Long-running synchronous work is rare; when needed, explicit yields keep things fair.
 
-No OS-level session switches. No preemption. Just "I'm done with my chunk, take the thread."
+No OS-level context switches between tasks on a shard. No preemption. Just "I'm done with my chunk, take the thread."
+
+The flip side is in §3's own terms: a task that does not yield blocks the whole shard, and nothing preempts it. There is no watchdog that detects or aborts one — see [`05_failure_modes.md`](05_failure_modes.md).
 
 ## 4. Immutable views from reader's perspective
 
 Readers operate on stable views:
 
-- redb read transactions: a consistent snapshot.
-- ArcSwap.load() on the HNSW: a stable reference; the underlying data won't change.
-- The arena (mmap'd; readers see whatever bytes are present at slot offset).
+- redb read transactions: a consistent snapshot. The decode is a deserialization, not a zero-copy view.
+- `ArcSwap.load()` on the index: a stable reference to one published generation; it is immutable for as long as the reader holds it.
+
+The arena is not on this list, because it is not on the read path: in production it is read exactly once per restart, to rebuild the index. The one live write that reaches it is a hard `forget` zeroing a slot's floats.
 
 The writer may be modifying things, but the reader's specific view is frozen.
 
@@ -123,13 +128,11 @@ The rebuild path is rare; the steady-state path uses stable structures. Most ope
 
 ## 13. Testing the concurrency
 
-The concurrency code is exercised:
+The concurrency code is exercised by stress tests — many concurrent reads and writes, checked for crashes, leaks and corruption — and by tests that assert sequential semantics hold under concurrency.
 
-- Stress tests: many concurrent reads + writes; check for crashes, leaks, data corruption.
-- Correctness tests: sequential semantics in a concurrent setting (linearizability checks).
-- Loom (Rust's concurrency model checker): for the lowest-level lock-free code.
+**Loom is not a dependency.** No model-checked test exists for any lock-free code here. That is less of a gap than it would be in a typical lock-free design: the primitives are `ArcSwap` and `Arc`, both from well-tested crates, and Brain hand-rolls no lock-free data structure of its own to model-check (§11, §14). Adding Loom coverage is a design goal, not shipped.
 
-Concurrency bugs are notoriously hard to find without disciplined testing. Brain invests in this.
+Concurrency bugs are hard to find without disciplined testing, and the structural guarantee of §8 — the absence of an await in the transaction body — has no runtime check behind it at all.
 
 ## 14. The "boring" preference
 
@@ -143,17 +146,11 @@ Boring is good. Brain does not want to be on the cutting edge of concurrency res
 
 ## 15. The "performance scales with shards" model
 
-Brain doesn't try to scale a single shard to many cores. Each shard uses one core; throughput per shard is bounded.
+Brain doesn't try to scale a single shard to many cores. Each shard is one executor on one thread, so its throughput is bounded by what one thread can do; the thread is schedulable on any core rather than pinned to one.
 
-For more throughput, add more shards:
+For more throughput, add more shards. The design target is **linear** scaling in shard count — on the order of 5K RPS per shard, so four shards four times that.
 
-- 1 shard: ~5K RPS.
-- 4 shards: ~20K RPS.
-- 16 shards: ~80K RPS.
-
-This linear scaling is enabled by the single-thread-per-shard model.
-
-The "throughput per core" is high because there's no contention overhead. ~5K RPS per core is competitive with multi-threaded systems that fight contention.
+**These are targets, not measurements.** No per-shard or aggregate RPS figure has been measured, and neither has the linearity. What makes linearity plausible rather than measured is structural: shards share no mutable state (§16), so there is no cross-shard contention term to grow.
 
 ## 16. The "no shared mutable state across shards" reinforced
 
@@ -189,7 +186,9 @@ Each shard has a concurrency budget (CPU time, memory, etc.). Brain doesn't over
 
 If demand exceeds the budget, the shard parks on its receive channel and requests queue behind it. Latency rises but predictably, and in arrival order; nothing is dropped to make room.
 
-This is Brain's "fair scheduling" baseline. More sophisticated scheduling (priorities, weights) is possible but deferred to future versions.
+One weighting does exist and is not deferred: background workers run in a separate Glommio task queue at 250 shares against the request queue's 1 000, so derivation is scheduled behind request work. Finer scheduling — per-worker weights, per-operation priorities — is a design goal, not shipped.
+
+Note what the budget does **not** include: there is no CPU budget for background work, no memory cap on an index rebuild, and nothing that samples load to shed work.
 
 ---
 

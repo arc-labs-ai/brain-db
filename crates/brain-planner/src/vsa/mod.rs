@@ -20,10 +20,17 @@
 //! in [`analogy`] encodes two such triples and recovers "Stripe"
 //! from "Bob works_at ?" with cosine > 0.5.
 //!
-//! v1.0 ships this module standalone — PLAN/REASON cognitive ops
-//! still take the graph-traversal path; wiring HRR into them is a
-//! v1.1 follow-up. The shapes here (vector type, codebook surface,
-//! analogy entry point) are stable so that wiring is purely additive.
+//! Both cognitive ops that traverse the graph consume this module.
+//! REASON scores each surviving evidence item's analogical fit through
+//! [`crate::executor::analogical`], which bounds the result to a ±20 %
+//! multiplier — a soft re-weighting, never a hard filter. PLAN and
+//! REASON also use [`semantic_centroid`] and [`cosine_to_centroid`] to
+//! cue-condition traversal candidates. The HRR algebra is a ranking
+//! signal in both: it never decides whether a path or an inference is
+//! admissible.
+//!
+//! [`semantic_centroid`]: semantic_centroid::semantic_centroid
+//! [`cosine_to_centroid`]: semantic_centroid::cosine_to_centroid
 
 pub mod analogy;
 pub mod codebook;

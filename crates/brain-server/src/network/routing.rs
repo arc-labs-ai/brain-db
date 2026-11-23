@@ -9,10 +9,10 @@
 //!   `shard_count`. Optionally overridden via a startup-time map for
 //!   VIP / extra-large spaces.
 //!
-//! Out of scope for v1 (deferred to v2):
-//!   - Multi-shard spaces.
-//!   - "WrongShard" handling — connection layer's concern.
-//!   - Consistent hashing for elastic shard counts.
+//! Not implemented here:
+//!   - Multi-shard spaces: a space maps to exactly one shard.
+//!   - "WrongShard" handling — the connection layer's concern.
+//!   - Consistent hashing: changing `shard_count` re-routes every id.
 
 use std::collections::HashMap;
 
@@ -42,9 +42,8 @@ pub enum RoutingError {
 // RoutingTable
 // ---------------------------------------------------------------------------
 
-/// Immutable post-`new`. v1 has no dynamic shard reconfiguration —
-/// "loaded at startup; updates require explicit
-/// triggers (configuration reload or cluster events)".
+/// Immutable after `new`. The table is built at startup and never
+/// mutated: there is no dynamic shard reconfiguration.
 #[derive(Clone, Debug)]
 pub struct RoutingTable {
     shard_count: u16,

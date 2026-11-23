@@ -96,7 +96,9 @@ For a read to see a newly-encoded memory, the encode must complete the writer's 
 
 The index is served as two parts merged at search time: the published main graph, swapped via `ArcSwap`, and a **pending buffer** of full-precision vectors the writer appends to directly. A search scores the main graph, brute-forces the pending buffer at exact cosine, and merges the two, preferring the pending entry on a collision because its vector is the later write. A tombstone goes into the pending tombstone set and filters the very next search.
 
-So the read-after-write delay is **zero**, and there is no hint to pass. The epoch advance still happens, on its own cadence, but what it does is fold pending entries into the main graph — a cost-and-structure concern, not a visibility one. A client never has to know it exists.
+So this index's read-after-write delay is **zero**, and there is no hint to pass. The epoch advance still happens, on its own cadence, but what it does is fold pending entries into the main graph — a cost-and-structure concern, not a visibility one. A client never has to know it exists.
+
+What a client may still observe is the lexical lane arriving a moment later and changing the fused order (§11).
 
 The brute-force scan over pending is what makes this affordable: its size is bounded by how often the flush runs, not by corpus size, so the cost stays with the writer instead of leaking into every reader's mental model.
 
@@ -148,7 +150,9 @@ A search reads the buffer as well as the published graph, so there is no stalene
 
 ## 11. Read-after-write needs no hint
 
-When a client encodes and immediately recalls, the memory is there. The insert happens inside the write submission — before the metadata commit and before the ack — and the search merges the pending buffer, so there is nothing to flush and nothing to wait for.
+**In this index, read-after-write is immediate.** The insert happens inside the write submission — before the metadata commit and before the ack — and a search merges the pending buffer, so there is nothing to flush and nothing to wait for on the vector lane.
+
+A **fused** RECALL is a weaker guarantee, and the difference is not this index's. A fresh memory is returned by the first recall after its ack 47 times out of 57: the semantic lane has it from the moment the ack lands, but its lexical entry waits on tantivy's ~1 s group commit, and that entry's arrival shifts RRF fusion. So the measured end-to-end guarantee is "usually on the first call, always within about a second", not "always on the first call". See [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §3.
 
 The encode response still carries an `lsn`, but it is for **chaining a subscription** (`encode → subscribe --from-lsn lsn+1`), not for gating a read. There is no per-query wait and no opt-in.
 

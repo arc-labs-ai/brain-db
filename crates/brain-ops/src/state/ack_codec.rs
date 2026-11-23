@@ -122,7 +122,6 @@ mod tag {
     pub const UNLINKED: u8 = 7;
     pub const TOMBSTONED: u8 = 8;
     pub const SUPERSEDED: u8 = 9;
-    pub const SALIENCE_UPDATED: u8 = 10;
     pub const KIND_UPDATED: u8 = 11;
     pub const CONTEXT_UPDATED: u8 = 12;
     pub const EMBEDDING_UPDATED: u8 = 13;
@@ -207,7 +206,6 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             write_supersede_target(out, target);
             write_supersede_replacement_id(out, replacement);
         }
-        PhaseAck::SalienceUpdated => out.push(tag::SALIENCE_UPDATED),
         PhaseAck::KindUpdated => out.push(tag::KIND_UPDATED),
         PhaseAck::ContextUpdated => out.push(tag::CONTEXT_UPDATED),
         PhaseAck::EmbeddingUpdated => out.push(tag::EMBEDDING_UPDATED),
@@ -325,7 +323,6 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
             let repl = read_supersede_replacement_id(c)?;
             PhaseAck::Superseded(target, repl)
         }
-        tag::SALIENCE_UPDATED => PhaseAck::SalienceUpdated,
         tag::KIND_UPDATED => PhaseAck::KindUpdated,
         tag::CONTEXT_UPDATED => PhaseAck::ContextUpdated,
         tag::EMBEDDING_UPDATED => PhaseAck::EmbeddingUpdated,

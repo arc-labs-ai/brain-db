@@ -344,6 +344,7 @@ version = "0.4.3"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
  "smallvec",
  "thiserror 1.0.69",
  "tracing",
@@ -371,6 +372,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "criterion",
+ "futures-lite 2.6.1",
  "lru 0.12.5",
  "parking_lot",
  "serde",
@@ -466,10 +468,15 @@ dependencies = [
 name = "brain-llm"
 version = "0.4.3"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "brain-core",
+ "brain-embed",
+ "futures-lite 2.6.1",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
@@ -640,6 +647,7 @@ dependencies = [
  "brain-workers",
  "bytes",
  "flume 0.11.1",
+ "futures-lite 2.6.1",
  "glommio",
  "http",
  "http-body-util",

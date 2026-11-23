@@ -1,9 +1,14 @@
-//! Apply Phase::ReclaimSlots — physical slot reclamation.
+//! Apply Phase::ReclaimSlots.
 //!
-//! Today this is a metadata-side no-op: the actual mmap zeroing happens
-//! in the storage arena (out of redb's purview). What we do here is
-//! evict any FINGERPRINTS rows that referenced the reclaimed slots so
-//! a future encode with the same content can dedupe-or-not freely.
+//! Evicts the FINGERPRINTS row and the write-artifact bundle of every
+//! memory holding one of the named slots, so a later encode of the same
+//! content is free to dedupe or not, and the derived graph and stored
+//! embedding do not outlive the memory. Nothing zeroes the arena: slots
+//! are never reused, so there is no mmap write to pair with this.
+//!
+//! No production call site: nothing submits a `Phase::ReclaimSlots`.
+//! The slot-reclamation worker does the equivalent teardown itself,
+//! keyed by memory id rather than by slot.
 
 use brain_core::{SessionId, SpaceId};
 use brain_metadata::tables::fingerprint::{fingerprint_key, FINGERPRINTS_TABLE};

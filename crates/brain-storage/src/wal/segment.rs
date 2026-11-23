@@ -26,12 +26,14 @@ use glommio::io::{BufferedFile, OpenOptions};
 
 use crate::wal::record::WalRecord;
 
-/// Test-only counter: every successful call to `flush_durable` bumps this.
-/// Used by the 2.8 group-commit batching test to verify that N concurrent
-/// appends are coalesced into a small number of fsyncs.
+// Test-only counter: every successful call to `flush_durable` bumps this.
+// The group-commit batching test reads it to verify that N concurrent
+// appends are coalesced into a small number of fsyncs.
 #[cfg(test)]
-pub static FLUSH_DURABLE_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub static FLUSH_DURABLE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 thread_local! {
@@ -313,7 +315,7 @@ impl WalSegment {
         self.bytes_on_disk += got;
 
         #[cfg(test)]
-        FLUSH_DURABLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FLUSH_DURABLE_CALLS.with(|calls| calls.set(calls.get() + 1));
 
         Ok(())
     }

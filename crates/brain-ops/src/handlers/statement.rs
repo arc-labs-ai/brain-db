@@ -211,7 +211,7 @@ pub async fn handle_statement_create(
         other => {
             return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for STATEMENT_CREATE: {other:?}"
-            )))
+            )));
         }
     };
 
@@ -262,6 +262,14 @@ pub async fn handle_statement_create(
             now,
         )
         .await;
+    }
+
+    // An auto-superseded statement stops being current, so it stops being a
+    // question-bridge probe target. Only the superseded statement is retired:
+    // the replacement generates its own question points through the statement
+    // embed queue and must stay probeable.
+    if let Some(old_id) = auto_superseded {
+        real_writer.retire_statement_question_points(old_id);
     }
 
     // Statement text indexer dispatch.
@@ -452,7 +460,7 @@ pub async fn handle_statement_supersede(
         other => {
             return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for STATEMENT_SUPERSEDE: {other:?}"
-            )))
+            )));
         }
     };
 
@@ -1043,14 +1051,10 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
 // 1000 reachable).
 // ---------------------------------------------------------------------------
 
-// v3 drops the mutable discriminant columns (kind / predicate_id /
-// is_current / confidence_bucket) that v2 carried: the page walk now
-// resumes on the immutable statement id alone, so those columns are dead
-// weight and, worse, encoded a resume position that could move. Bumping
-// the internal discriminator makes any v2 cursor still in flight decode as
-// malformed rather than mis-resume. This is the opaque `bytes` cursor's
-// own layout version, not a wire/protocol version.
-const STATEMENT_CURSOR_VERSION: u8 = 3;
+/// Opaque cursor layout version for statement-list pagination. A matching
+/// value guarantees the cursor contains the scope, filter signature, and
+/// immutable statement id used to resume the page walk.
+const STATEMENT_CURSOR_VERSION: u8 = 1;
 /// `version(1) + namespace_id(4) + space_id(16) + filter_sig(8) + id(16)`.
 const STATEMENT_CURSOR_LEN: usize = 1 + 4 + 16 + 8 + 16;
 
@@ -2054,5 +2058,352 @@ mod supersession_walk_tests {
             resolve_supersession_head(&rtxn, standalone.id, current).expect("current row resolves");
         assert_eq!(same.id, standalone.id);
         assert!(!followed);
+    }
+}
+
+#[cfg(test)]
+mod auto_supersede_question_bridge_tests {
+    use crate::write::{EvidenceRefPhase, Phase, PhaseAck, Write, WriteId};
+    use crate::writer::RealWriterHandle;
+    use brain_core::{
+        Entity, EntityId, EntityType, ExtractorId, PredicateId, SessionId, Slot, SpaceId,
+        Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+    };
+    use brain_embed::VECTOR_DIM;
+    use brain_index::statement_question_hnsw::{
+        statement_question_default_params, StatementQuestionHnswIndex,
+    };
+    use brain_index::{IndexParams, SharedHnsw};
+    use brain_metadata::schema::predicate::predicate_intern;
+    use brain_metadata::{DeclScope, MetadataDb, RowScope};
+    use brain_planner::SharedMetadataDb;
+    use parking_lot::RwLock;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    struct Fixture {
+        _dir: TempDir,
+        writer: RealWriterHandle,
+        bridge: Arc<RwLock<StatementQuestionHnswIndex>>,
+        metadata: SharedMetadataDb,
+        space: SpaceId,
+    }
+
+    fn scope_for(space: SpaceId) -> RowScope {
+        RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), space.into())
+    }
+
+    /// Writer wired to a live question-bridge pool, with the pool and the
+    /// metadata handle returned so a test can insert points, read committed
+    /// rows back, and run real searches.
+    fn fixture() -> Fixture {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let metadata: SharedMetadataDb = Arc::new(db);
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let mut writer = RealWriterHandle::new(Arc::clone(&metadata), hnsw_writer);
+        let bridge = Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
+        ));
+        writer.set_statement_question_index(Arc::clone(&bridge));
+        Fixture {
+            _dir: dir,
+            writer,
+            bridge,
+            metadata,
+            space: SpaceId::new(),
+        }
+    }
+
+    /// A Person entity in the fixture's scope. An Attribute's subject must be
+    /// an existing entity or `statement_create` refuses the write.
+    fn make_entity(fx: &Fixture, name: &str) -> EntityId {
+        let id = EntityId::new();
+        let normalized = brain_metadata::entity::ops::normalize_name(name);
+        let e = Entity::new_active(id, EntityType::PERSON_ID, name.to_string(), normalized, NOW);
+        let wtxn = self_write_txn(fx);
+        brain_metadata::entity::ops::entity_put(&wtxn, scope_for(fx.space), SessionId::DEFAULT, &e)
+            .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn self_write_txn(fx: &Fixture) -> redb::WriteTransaction {
+        fx.metadata.write_txn().unwrap()
+    }
+
+    /// An Attribute-declaring, value-object predicate. `is_stateful: false`, so
+    /// the supersession under test is driven by the KIND, not the flag.
+    fn intern_attribute_pred(fx: &Fixture, name: &str) -> PredicateId {
+        let wtxn = self_write_txn(fx);
+        let id = predicate_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            name,
+            Some(StatementKind::Attribute),
+            2,
+            1,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    /// Submit one Attribute statement through the unified write path and return
+    /// the id the writer acked.
+    async fn write_attribute(
+        fx: &Fixture,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+    ) -> StatementId {
+        let s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Attribute,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(value.into())),
+            0.9,
+            brain_core::EvidenceRef::default(),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        let phase = Phase::UpsertStatement {
+            id: s.id,
+            kind: s.kind,
+            session: SessionId::DEFAULT,
+            subject: s.subject,
+            predicate: s.predicate,
+            object: s.object.clone(),
+            confidence: s.confidence,
+            evidence: EvidenceRefPhase::Inline(Vec::new()),
+            valid_from_unix_nanos: s.valid_from_unix_nanos,
+            extractor: s.extractor_id,
+            extracted_at_unix_nanos: s.extracted_at_unix_nanos,
+            schema_version: s.schema_version,
+            predicate_intern_hint: None,
+        };
+        let ack = fx
+            .writer
+            .submit(Write::single(WriteId::new(), fx.space, phase))
+            .await
+            .expect("attribute write must succeed");
+        match ack.single_phase() {
+            PhaseAck::UpsertedStatement(id, _) => *id,
+            other => panic!("expected statement upsert ack, got {other:?}"),
+        }
+    }
+
+    /// The committed row's `supersedes` field — exactly what the handler reads
+    /// to learn the auto-superseded id.
+    fn supersedes_of(fx: &Fixture, id: StatementId) -> Option<StatementId> {
+        let rtxn = fx.metadata.read_txn().unwrap();
+        brain_metadata::statement::statement_get(&rtxn, id)
+            .unwrap()
+            .expect("committed statement row must exist")
+            .supersedes
+    }
+
+    fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[seed % VECTOR_DIM] = 1.0;
+        v
+    }
+
+    /// Two Attribute writes for the same (subject, predicate), the second
+    /// auto-superseding the first, with question points for both in the pool.
+    /// Returns the two ids and each statement's independently probeable points.
+    async fn auto_superseded_pair(
+        fx: &Fixture,
+    ) -> (
+        StatementId,
+        StatementId,
+        [f32; VECTOR_DIM],
+        [f32; VECTOR_DIM],
+        [f32; VECTOR_DIM],
+        [f32; VECTOR_DIM],
+    ) {
+        let subject = make_entity(fx, "priya");
+        let predicate = intern_attribute_pred(fx, "city");
+        let first = write_attribute(fx, subject, predicate, "Paris").await;
+        let second = write_attribute(fx, subject, predicate, "Berlin").await;
+        assert_ne!(first, second, "the second write must mint its own row");
+        let first_object = one_hot(0);
+        let first_subject = one_hot(1);
+        let second_object = one_hot(2);
+        let second_subject = one_hot(3);
+        {
+            let mut index = fx.bridge.write();
+            index.insert(first, Slot::Object, &first_object);
+            index.insert(first, Slot::Subject, &first_subject);
+            index.insert(second, Slot::Object, &second_object);
+            index.insert(second, Slot::Subject, &second_subject);
+        }
+        let old = supersedes_of(fx, second)
+            .expect("an Attribute write must auto-supersede the prior current row");
+        assert_eq!(old, first, "the superseded row must be the first write");
+        (
+            first,
+            second,
+            first_object,
+            first_subject,
+            second_object,
+            second_subject,
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_supersede_retires_the_superseded_question_points() {
+        let fx = fixture();
+        let (first, _second, first_object, first_subject, _, _) = auto_superseded_pair(&fx).await;
+        assert!(
+            fx.bridge
+                .read()
+                .search(&first_object, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == first),
+            "the superseded statement must be probeable before it is retired"
+        );
+        assert!(
+            fx.bridge
+                .read()
+                .search(&first_subject, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == first),
+            "the superseded statement's subject point must be probeable before it is retired"
+        );
+
+        fx.writer.retire_statement_question_points(first);
+
+        assert!(
+            !fx.bridge
+                .read()
+                .search(&first_object, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == first),
+            "a retired statement must not come back from a real search"
+        );
+        assert!(
+            !fx.bridge
+                .read()
+                .search(&first_subject, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == first),
+            "a retired statement's subject point must not come back from a real search"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_supersede_keeps_the_replacement_probeable() {
+        let fx = fixture();
+        let (first, second, _, _, second_object, second_subject) = auto_superseded_pair(&fx).await;
+
+        fx.writer.retire_statement_question_points(first);
+
+        assert!(
+            fx.bridge
+                .read()
+                .search(&second_object, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == second),
+            "the replacement keeps its object question point and stays probeable"
+        );
+        assert!(
+            fx.bridge
+                .read()
+                .search(&second_subject, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == second),
+            "the replacement keeps its subject question point and stays probeable"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_attribute_write_supersedes_nothing() {
+        let fx = fixture();
+        let subject = make_entity(&fx, "arun");
+        let predicate = intern_attribute_pred(&fx, "team");
+        let only = write_attribute(&fx, subject, predicate, "platform").await;
+        assert_eq!(
+            supersedes_of(&fx, only),
+            None,
+            "a first Attribute for a (subject, predicate) supersedes nothing, \
+             so the handler retires nothing"
+        );
+        let object = one_hot(0);
+        let subject_vector = one_hot(1);
+        {
+            let mut index = fx.bridge.write();
+            index.insert(only, Slot::Object, &object);
+            index.insert(only, Slot::Subject, &subject_vector);
+        }
+        assert!(
+            fx.bridge
+                .read()
+                .search(&object, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == only),
+            "the sole statement must stay probeable"
+        );
+        assert!(
+            fx.bridge
+                .read()
+                .search(&subject_vector, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == only),
+            "the sole statement's subject point must stay probeable"
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_a_statement_with_no_question_points_is_a_no_op() {
+        let fx = fixture();
+        let subject = make_entity(&fx, "mira");
+        let predicate = intern_attribute_pred(&fx, "role");
+        let first = write_attribute(&fx, subject, predicate, "ic").await;
+        let second = write_attribute(&fx, subject, predicate, "lead").await;
+        // Only the replacement owns points; the superseded row owns none.
+        let object = one_hot(0);
+        let subject_vector = one_hot(1);
+        {
+            let mut index = fx.bridge.write();
+            index.insert(second, Slot::Object, &object);
+            index.insert(second, Slot::Subject, &subject_vector);
+        }
+
+        fx.writer.retire_statement_question_points(first);
+
+        assert!(
+            fx.bridge
+                .read()
+                .search(&object, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == second),
+            "retiring a statement that owns no points must not touch other statements"
+        );
+        assert!(
+            fx.bridge
+                .read()
+                .search(&subject_vector, 8)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == second),
+            "retiring a statement that owns no points must not touch the replacement's subject point"
+        );
     }
 }

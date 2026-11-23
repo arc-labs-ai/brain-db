@@ -27,6 +27,7 @@ use brain_protocol::StageKind;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::schema_scope;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::txn::{BufferedEncode, BufferedReplay};
 use crate::write::{Phase, PhaseAck, Write, WriteId};
@@ -150,6 +151,7 @@ pub async fn handle_encode(
     let t_validate = trace_enabled.then(Instant::now);
     let _plan = plan_encode_inner(&req, &ctx.planner_ctx)?;
     reject_if_no_llm_credential(ctx)?;
+    crate::handlers::embed_credential::reject_if_no_embed_credential(ctx)?;
     if let Some(start) = t_validate {
         trace_stages.push(EncodeTraceStage {
             name: "validate".into(),
@@ -214,7 +216,7 @@ pub async fn handle_encode(
                 // Dedup hit — no fresh write, so no background stages
                 // were queued. The client has nothing to wait for.
                 pending_stages: Vec::new(),
-                has_active_schema: true,
+                has_active_schema: schema_scope::has_active_schema(ctx),
                 trace: None,
             });
         }
@@ -226,7 +228,12 @@ pub async fn handle_encode(
     // whatever other writes are waiting on the same shard, so a loaded shard
     // spends one forward pass on many rows instead of one pass each.
     let t_embed = trace_enabled.then(Instant::now);
-    let vector = crate::embedding::embed_batched_off_reactor(&ctx.executor.embedder, &req.text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_batched_reactor_safe(&embedder, &req.text)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
     // Captured before `vector`/`req.text` are moved into the write phase, so
@@ -482,7 +489,7 @@ pub async fn handle_encode(
         edges_out_count: auto_edges_added,
         embedding_model_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace,
     })
 }
@@ -948,7 +955,7 @@ fn reconstruct_encode_response(
         edges_out_count: auto_edges_added,
         embedding_model_fp,
         pending_stages,
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }
@@ -1027,7 +1034,7 @@ async fn handle_encode_in_txn(
             // queued yet (workers fire post-commit). The COMMIT
             // ack carries the aggregated stages for the whole txn.
             pending_stages: Vec::new(),
-            has_active_schema: true,
+            has_active_schema: schema_scope::has_active_schema(ctx),
             trace: None,
         });
     }
@@ -1042,7 +1049,12 @@ async fn handle_encode_in_txn(
         })?;
 
     // 5. Embed, sharing a forward pass with the shard's other waiting writes.
-    let vector = crate::embedding::embed_batched_off_reactor(&ctx.executor.embedder, &req.text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_batched_reactor_safe(&embedder, &req.text)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
 
@@ -1126,7 +1138,7 @@ async fn handle_encode_in_txn(
         // Workers fire post-commit; the COMMIT ack carries the
         // aggregated stages for the whole txn.
         pending_stages: Vec::new(),
-        has_active_schema: true,
+        has_active_schema: schema_scope::has_active_schema(ctx),
         trace: None,
     })
 }

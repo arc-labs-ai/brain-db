@@ -21,7 +21,7 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use brain_embed::{CpuDispatcher, Dispatcher, EmbedderConfig, ModelHandle};
-    use brain_ops::embedding::embed_off_reactor;
+    use brain_ops::embedding::embed_reactor_safe;
 
     const MODEL_ENV: &str = "BRAIN_EMBED_MODEL_DIR";
     const SHARDS_ENV: &str = "BRAIN_BENCH_SHARDS";
@@ -100,7 +100,7 @@ mod linux {
                     // the input shape constant, preventing downstream reuse.
                     let text = format!("contention probe passage {sequence:08}");
                     let start = Instant::now();
-                    embed_off_reactor(&dispatcher, &text)
+                    embed_reactor_safe(&dispatcher, &text)
                         .await
                         .expect("embedding probe");
                     let micros = start.elapsed().as_micros();

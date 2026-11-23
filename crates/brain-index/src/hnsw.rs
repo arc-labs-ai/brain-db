@@ -6,9 +6,8 @@
 //!
 //! Pure HNSW is exact and fast up to ~10M vectors per shard, which is
 //! the operating range; search returns cosine similarity directly, so
-//! no re-rank against the arena is needed. Product quantization stays
-//! available in [`crate::pq`] as a future opt-in for corpora that
-//! outgrow full-precision RAM, but it is not the default path.
+//! nothing has to re-rank its results. This is the only index path a
+//! search takes.
 //!
 //! **Single-writer:** `insert` takes `&mut self`.
 

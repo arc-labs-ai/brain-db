@@ -1,22 +1,21 @@
 //! Relation wire-op handlers — `RELATION_CREATE / _GET / _SUPERSEDE /
 //! _TOMBSTONE / _LIST_FROM / _LIST_TO / _TRAVERSE`.
 //!
-//! Each handler:
+//! A write handler validates the request at the wire layer (cap checks,
+//! qname grammar), resolves the `relation_type` canonical string to a
+//! `RelationTypeId` against the registry — carrying an intern hint when
+//! the write is schemaless — builds its phase, submits it through the
+//! unified writer, and emits the matching subscription event once the
+//! commit lands. The relation id in the response comes from the ack, not
+//! from the freshly-minted one, so an idempotency replay returns the
+//! original row's id.
 //!
-//! 1. Validates the request at wire layer (cap checks, qname grammar).
-//! 2. Acquires the per-shard `MetadataDb` lock.
-//! 3. Resolves the `relation_type` canonical string → `RelationTypeId`
-//!    via the registry.
-//! 4. Projects wire → brain-core `Relation` (CREATE / SUPERSEDE).
-//! 5. Opens a redb txn (read for GET / LIST / TRAVERSE, write
-//!    otherwise) and calls into `brain_metadata`.
-//! 6. Commits writes.
-//! 7. Emits a post-commit subscription event (CREATE / SUPERSEDE /
-//!    TOMBSTONE).
-//! 8. Projects brain-core `Relation` → wire `RelationView`.
+//! A read handler (GET / LIST_FROM / LIST_TO / TRAVERSE) opens an rtxn,
+//! reads, and projects brain-core `Relation` values onto wire
+//! `RelationView`s.
 //!
-//! These handlers do NOT yet handle cross-shard relation reads
-//! or the relation embedding worker — both deferred.
+//! Every read is walled to the caller's own `(namespace, space)`, and
+//! stays on this shard: there is no cross-shard relation read.
 
 use crate::clock::now_unix_nanos;
 use brain_core::Relation;
@@ -709,7 +708,10 @@ fn run_list(
 // row so the next page seeks strictly past it in-store.
 // ---------------------------------------------------------------------------
 
-const RELATION_CURSOR_VERSION: u8 = 2;
+/// Opaque cursor layout version for relation-list pagination. A matching
+/// value guarantees the cursor contains the scope, filter signature, and
+/// raw edge key used to resume the page walk.
+const RELATION_CURSOR_VERSION: u8 = 1;
 /// `version(1) + namespace_id(4) + space_id(16) + filter_sig(8)` then the
 /// variable-length raw edge key.
 const RELATION_CURSOR_HEADER: usize = 1 + 4 + 16 + 8;
@@ -802,7 +804,7 @@ pub async fn handle_relation_traverse(
         other => {
             return Err(OpError::InvalidRequest(format!(
                 "direction must be 0..=2; got {other}"
-            )))
+            )));
         }
     };
 

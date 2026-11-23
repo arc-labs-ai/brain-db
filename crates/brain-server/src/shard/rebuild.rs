@@ -1,10 +1,14 @@
 //! Shared, authoritative-state rebuild routines for the shard's
 //! derived in-RAM indexes.
 //!
-//! Every derived index is reconstructed from the redb metadata store
-//! (the authoritative state) — never from the arena, which is empty in
-//! a live run (it is populated only by WAL recovery on restart). These
-//! routines are the single implementation shared by two callers:
+//! These routines rebuild the entity HNSW, the HyPE pool and the
+//! per-statement question pool from the redb metadata store, the
+//! authoritative state. None of them reads the arena. (The memory HNSW
+//! is not rebuilt here: `spawn_shard` rebuilds it from the arena, which
+//! WAL recovery has just repopulated, and the HNSW maintenance worker
+//! and `POST /v1/rebuild?index=memory_hnsw` rebuild it from redb.)
+//!
+//! They are the single implementation shared by two callers:
 //!
 //! - the **boot recovery** path (`spawn_shard`), which rebuilds each
 //!   index once at shard startup, and
@@ -27,6 +31,7 @@ use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::MetadataDb;
+use futures_lite::future::block_on;
 use parking_lot::RwLock;
 use tracing::{error, info};
 
@@ -134,7 +139,7 @@ pub(crate) fn rebuild_entity_hnsw(
             pairs.push((id, v));
             from_stored += 1;
         } else {
-            match dispatcher.embed(&name) {
+            match block_on(dispatcher.embed(&name)) {
                 Ok(v) => {
                     pairs.push((id, v));
                     from_reembed += 1;
@@ -236,8 +241,10 @@ pub(crate) fn log_boot_result(shard_id: ShardId, what: &str, result: Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::{Entity, EntityType, MemoryId, SessionId, Slot, StatementId};
-    use brain_embed::EmbedError;
+    use brain_core::{
+        Entity, EntityType, EvidenceRef, ExtractorId, MemoryId, SessionId, Slot, Statement,
+        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
+    };
     use brain_index::entity_hnsw::EntityHnswParams;
     use brain_index::hype_hnsw::hype_default_params;
     use brain_index::statement_question_hnsw::statement_question_default_params;
@@ -257,11 +264,14 @@ mod tests {
 
     struct StubDispatcher;
     impl Dispatcher for StubDispatcher {
-        fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok(onehot(0))
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok(onehot(0)) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![onehot(0); texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![onehot(0); texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
@@ -402,6 +412,129 @@ mod tests {
 
         let again = rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
         assert_eq!(again, 3);
+    }
+
+    /// The slot-projection probe asks the question bridge for a fixed
+    /// SLOT_PROJECTION_PROBE_K = 8 hits and only then discards tombstoned
+    /// statements, so a tombstoned statement that stays in the bridge spends
+    /// a probe slot a live statement could have used.
+    #[test]
+    fn tombstoned_statements_free_probe_slots_for_live_ones() {
+        // This mirrors SLOT_PROJECTION_PROBE_K in crates/brain-ops/src/handlers/recall.rs.
+        const PROBE_K: usize = 8;
+        let (_dir, db) = open_db();
+        let cue = onehot(0);
+        let mut dead_ids = Vec::new();
+        let mut live_ids = Vec::new();
+        let magnitudes: Vec<f32> = (1..=12).map(|i| i as f32 / 100.0).collect();
+        {
+            let wtxn = db.write_txn().unwrap();
+            let predicate = brain_metadata::predicate_intern(
+                &wtxn,
+                brain_metadata::DeclScope::base("question_probe_test"),
+                "question-probe-predicate",
+                Some(StatementKind::Fact),
+                2,
+                1,
+                "",
+                false,
+                NOW,
+            )
+            .unwrap();
+            for (index, magnitude) in magnitudes.iter().enumerate() {
+                let entity = Entity::new_active(
+                    brain_core::EntityId::new(),
+                    EntityType::PERSON_ID,
+                    format!("question-probe-{index}"),
+                    format!("question-probe-{index}"),
+                    NOW,
+                );
+                let subject = entity.id;
+                brain_metadata::entity_put(&wtxn, scope(), SessionId::DEFAULT, &entity).unwrap();
+                let statement = Statement::new_root(
+                    StatementId::new(),
+                    StatementKind::Fact,
+                    SubjectRef::Entity(subject),
+                    predicate,
+                    StatementObject::Value(StatementValue::Text(format!("value-{index}"))),
+                    0.9,
+                    EvidenceRef::default(),
+                    ExtractorId::from(0),
+                    NOW,
+                    1,
+                );
+                brain_metadata::statement_create(
+                    &wtxn,
+                    scope(),
+                    SessionId::DEFAULT,
+                    &statement,
+                    NOW,
+                )
+                .unwrap();
+                let mut vector = cue;
+                vector[1] = *magnitude;
+                brain_metadata::statement_question::ops::statement_question_put(
+                    &wtxn,
+                    statement.id,
+                    0,
+                    Slot::Object,
+                    &vector,
+                )
+                .unwrap();
+                if index < 4 {
+                    dead_ids.push(statement.id);
+                } else {
+                    live_ids.push(statement.id);
+                }
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let index = Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
+        ));
+        rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        let premise_hits = index.read().search(&cue, PROBE_K).unwrap();
+        for dead_id in &dead_ids {
+            assert!(
+                premise_hits.iter().any(|hit| hit.0 == *dead_id),
+                "premise: the statements about to be tombstoned are the cue's \
+                 nearest, so they really do occupy probe slots",
+            );
+        }
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            for dead_id in &dead_ids {
+                brain_metadata::statement_tombstone(
+                    &wtxn,
+                    *dead_id,
+                    TombstoneReason::UserRequest,
+                    NOW + 1,
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        rebuild_statement_question_hnsw(&index, &db, SHARD).unwrap();
+        let hits = index.read().search(&cue, PROBE_K).unwrap();
+        assert_eq!(hits.len(), PROBE_K, "the probe window is still full");
+        assert!(
+            hits.iter().all(|hit| !dead_ids.contains(&hit.0)),
+            "a tombstoned statement must not be a probe target",
+        );
+        for live_id in &live_ids {
+            assert!(
+                hits.iter().any(|hit| hit.0 == *live_id),
+                "every live statement reaches the probe window once the \
+                 tombstoned ones release their slots",
+            );
+        }
+        assert_eq!(
+            index.read().len(),
+            live_ids.len(),
+            "the bridge holds points for live statements only",
+        );
     }
 
     // ----- target parsing ------------------------------------------------

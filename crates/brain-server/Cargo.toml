@@ -97,6 +97,8 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 socket2.workspace = true
 
+futures-lite = { workspace = true }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = [

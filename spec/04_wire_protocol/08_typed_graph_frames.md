@@ -346,7 +346,7 @@ pub struct EntityListRequest {
 
 #### Response body — `EntityListResponse`
 
-Streaming response (one `STREAM_ITEM` per match, `STREAM_END` with cursor). Per-item shape:
+One frame per request, keyset-paginated: the frame carries one page of matches plus `next_cursor`, and the next page is a fresh request. There is no `STREAM_START` / `STREAM_ITEM` / `STREAM_END` envelope — that shape was considered for the typed-graph ops and rejected in favour of the substrate's per-frame model ([`01_design.md`](01_design.md) §14), and no such opcode exists. Per-item shape:
 
 ```rust
 pub struct EntityListItem {
@@ -361,7 +361,7 @@ pub struct EntityListResponseFrame {
 }
 ```
 
-The frame layout mirrors substrate `RECALL_RESP` — see [`./06_streaming.md`](./06_streaming.md).
+The frame layout mirrors substrate `RECALL_RESP`, which is likewise a single EOS-bearing frame — see [`./06_streaming.md`](./06_streaming.md) §3.2.
 
 #### Error responses
 

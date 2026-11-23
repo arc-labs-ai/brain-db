@@ -22,7 +22,6 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `api_keys_by_space` | `(namespace_id, space_id, key hash)` | `()` | Per-space key listing |
 | `namespaces` | `u32` (NamespaceId) | `NamespaceDefinition` | Interned tenant (company) registry; the `brain` system namespace is seeded at id `0` |
 | `namespace_by_name` | `&str` | `u32` (NamespaceId) | Namespace name → id reverse lookup (hit once per connection at AUTH) |
-| `model_fingerprints` | `ModelFingerprint` | `ModelInfo` | Registry of seen model fingerprints |
 | `fingerprints` | content hash | `MemoryId` | Content-dedup index for `ENCODE` |
 | `kinds` / `kinds_by_byte` | — | — | Memory-kind registry and its reverse lookup |
 | `checkpoints` | `u64` | `CheckpointInfo` | Checkpoint records |
@@ -40,9 +39,25 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `merge_review_by_status` | `(status_byte, proposal_id)` (17 B) | `()` | Scan-by-status index over the review queue |
 | `__schema_meta` | `&str` (`"schema_version"`) | `u32` | On-disk format version; refuses a database written by any other version (§6) |
 
-The typed-graph tables (entities, statements, relations, predicates, entity types, relation types, extractors, schema versions and their secondary indexes and audit tables) are catalogued in [`03_substrate_tables.md`](03_substrate_tables.md) and the sections that follow it. Together the database holds roughly seventy-five tables.
+The typed-graph tables (entities, statements, relations, predicates, entity types, relation types, extractors, schema versions and their secondary indexes and audit tables) are catalogued in §15 and in [`03_substrate_tables.md`](03_substrate_tables.md).
 
-Three tables are **deliberately not** in this catalog, because they are not in `metadata.redb`. `llm_credentials` has its own file at the data-directory root, and the `llm_responses` / `llm_response_ttl` cache pair has its own per-shard file; all three are in §16. A reader counting `TableDefinition`s across the metadata crate will therefore find three more than this database holds.
+`api_keys` and `api_keys_by_space` appear above for completeness, but they are **not in `metadata.redb`** — they have their own `api_keys.redb` at the data-directory root, because a credential's answer is the same for every shard. `ApiKeyDb::open` materializes both on a fresh file.
+
+Counting, exactly:
+
+| | Count |
+|---|---|
+| `TableDefinition`s in `crates/brain-metadata/src/tables/` | **77** |
+| of those, in their own files: `api_keys`, `api_keys_by_space` (`api_keys.redb`), `llm_credentials` (`llm_credentials.redb`) | 3 |
+| ⇒ in `metadata.redb` from that set | 74 |
+| plus `__schema_meta` from `storage_version.rs` | 1 |
+| **⇒ `metadata.redb` holds** | **75** |
+| plus `llm_responses` + `llm_response_ttl` in the per-shard `llm_cache.redb` | 2 |
+| **⇒ `TableDefinition`s in the crate, all files** | **80** |
+
+So a reader counting `TableDefinition`s across the metadata crate finds **five** more than this one database holds.
+
+Of the 74 in `metadata.redb`, `materialize_all_tables` opens 68 inside the version-stamping write transaction. Six are opened lazily by their own modules on first use instead: `memory_vectors`, `memory_artifacts`, `hype_question_vectors`, `hype_neighborhood_hash`, `entity_types_by_scope` and `predicate_review_queue`. They are in the same file; they just are not materialized at open, so a read path touching one must tolerate `TableDoesNotExist` on a database that has never written to it.
 
 The table count is intentional: each table has a single, focused purpose. Brain does not pack multiple types into one table.
 
@@ -52,12 +67,23 @@ The `namespaces` / `namespace_by_name` registry is always present (the `brain` s
 
 ## 2. Memory ID as primary key
 
-Most tables key by `MemoryId`. The 16-byte identifier is:
+Most tables key by `MemoryId`, as its 16 big-endian bytes. **`MemoryId` is not a UUID.** It is a packed `u128`:
 
-- Time-ordered (UUIDv7 prefix), so iterating gives chronological order.
-- Cluster-friendly (same space's memories share a high-bit prefix).
+| Bytes | Field | Width |
+|---|---|---|
+| 0..2 | `shard_id` | u16 |
+| 2..8 | `slot_id` | u48 |
+| 8..12 | `version` | u32 |
+| 12..16 | reserved, zero in v1 | — |
 
-Range queries by MemoryId are common: "all memories created in the last hour", "all memories in this agent".
+There is no timestamp anywhere in it. What byte order gives you follows from the layout:
+
+- **Shard-clustered**, because `shard_id` leads. Not space-clustered — a space's memories are scattered across a shard's slot space.
+- **Approximately creation-ordered within a shard**, because the leading field is constant there and slots come from a monotonic counter, so a later encode gets a higher slot. "Approximately" and not exactly: the counter is seeded from a boot-time high-water scan, and slot retirement leaves gaps.
+
+So a range scan by `MemoryId` approximates creation order within one shard, and that is the only ordering the key provides. "All memories created in the last hour" is **not** a key range — there is no timestamp to synthesize a bound from. It is the `created_at_ms` field on the row, or the `memories_by_space_timeline` index for a per-tenant timeline.
+
+Other identifiers are genuine UUIDv7s: `EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId` and `EvidenceOverflowId`. For those, byte order really is time order.
 
 ## 3. Edge tables: one logical relation, two physical directions
 
@@ -108,19 +134,19 @@ Every owner of data — memory rows and typed-graph rows (entity, statement, rel
 
 ## 5. Value encoding
 
-Values are encoded with **rkyv** (Brain's internal on-disk storage encoding). rkyv:
+Values are encoded with **rkyv** (Brain's internal on-disk storage encoding). rkyv is:
 
-- Zero-copy deserialization: read a value, get a typed reference into the redb-mmap'd page.
 - Compact: no per-field tags or alignment overhead.
 - Schema-aware: each value type has a defined layout.
+- Validated on read: `check_bytes` runs before the value is trusted, and a failure is treated as file corruption rather than a recoverable error.
 
 For variable-length values (text, edge lists), rkyv handles the indirection via offsets within the value blob.
 
-Two tables are exceptions, by design: `texts` stores raw UTF-8 bytes, and
-`memory_artifacts` stores a JSON string (§9a). Both are read-mostly, human-facing
-payloads whose consumers want the plain form, not a zero-copy typed view — the
-inspection bundle in particular is denormalized precisely so it can be handed to
-a UI as-is.
+**A read is a deserialization, not a zero-copy view.** rkyv is the on-disk encoding; getting a value out of redb copies the bytes into an aligned buffer and runs `rkyv::from_bytes` into an owned struct. Every value type does this, via one shared `impl_redb_rkyv_value!` macro body or a hand-written twin of it. No read path in the engine calls `rkyv::access`, so no caller ever holds a typed reference into a mapped page, and none of the lifetime care that would require applies here.
+
+That is a deliberate trade, and the consequence worth knowing is the cost model: a metadata read is O(value size) in deserialization work, not O(1) in pointer arithmetic. It is why a filtered search's per-candidate row read is a real cost bounded by HNSW visits rather than a free one ([09.05](../09_indexing/05_filtering.md) §3).
+
+Two tables are exceptions to the encoding, by design: `texts` stores raw UTF-8 bytes, and `memory_artifacts` stores a JSON string (§9a). Both are read-mostly, human-facing payloads whose consumers want the plain form — the inspection bundle in particular is denormalized precisely so it can be handed to a UI as-is.
 
 ## 6. Schema evolution
 
@@ -257,9 +283,7 @@ The table maps `slot_id → current_version`. Looked up:
 
 ## 14. Total table count
 
-In the v1 spec:
-
-Around seventy-five tables live in one `metadata.redb`, split roughly into the substrate set catalogued in §1 and the typed-graph set in §15.
+**Seventy-five** tables live in one `metadata.redb`: 74 `TableDefinition`s from `crates/brain-metadata/src/tables/` plus `__schema_meta`, split into the substrate set catalogued in §1 and the typed-graph set in §15. The full arithmetic, and the five more a crate-wide count finds, is in §1.
 
 Adding a table is **not** a format change. `materialize_all_tables` runs inside the same open-time write transaction that stamps the version, so every table this binary knows about exists after open — redb materializes a table on demand, and a new one adds no column to any existing row. That is what keeps the `__schema_meta` version (§6) for changes that really do make a stored row unreadable: a key or value encoding change. Tables are still not added lightly, but a new one costs no data directory.
 
@@ -306,15 +330,26 @@ Each primary table stays id-keyed with the owner scope on the row value; each se
 | `statements_by_subject_id` / `statements_by_predicate_id` | id-keyed variants | StatementId | Lookups that have the interned id rather than the qname |
 | `statement_embed_queue` | StatementId | queue entry | Pending statement embeddings |
 | `statement_question_vectors` | StatementId | vectors | Per-statement question embeddings |
-| `predicates_by_qname` | (namespace_id, qname) | PredicateId | Qname → id resolution per request |
-| `predicate_embeddings` | PredicateId | vector bytes | Predicate similarity for the supersession ladder |
-| `predicate_review_queue` | PredicateId | review item | Open-vocabulary predicates awaiting curation |
-| `relation_types_by_qname` | (namespace_id, qname) | RelationTypeId | Qname → id resolution |
+| `predicate_embeddings` | `u32` (PredicateId) | vector bytes | Predicate similarity for the supersession ladder |
+| `predicate_review_queue` | `&str` (qname) | `u64` | Open-vocabulary predicates awaiting curation. Keyed by the qname, not by an id — a predicate can be queued before it is interned |
 | `relation_type_embeddings` | RelationTypeId | vector bytes | Relation-type similarity |
-| `extractors_by_qname` | (namespace_id, qname) | ExtractorId | Extractor lookup by name |
-| `extractor_audit_by_memory` / `_by_extractor` / `_by_time` | scope-prefixed composites | AuditId | The three axes an operator queries the audit on |
+| `predicate_id_high_water` | `()` | `u32` | Singleton allocation mark for predicate ids |
+| `relation_type_id_high_water` | `()` | `u32` | Singleton allocation mark for relation-type ids |
+| `extractor_id_high_water` | `()` | `u32` | Singleton allocation mark for extractor ids |
+| `extractor_audit` | AuditId bytes | `ExtractionAudit` | One extraction call's outcome, cost and outputs |
+| `extractor_audit_by_memory` | (memory_id, audit_id) | `()` | Per-memory extraction history |
+| `extractor_audit_by_extractor` | (extractor_id, audit_id) | `()` | Per-extractor history |
+| `extractor_audit_by_time` | (started_at_unix_nanos, audit_id) | `()` | Global time-ordered history |
 | `extractor_pipeline_audit` | MemoryId | PipelineAudit | Per-memory record of which tiers ran and what they produced |
 | `schema_active_versions` | (namespace_id, space_id) | u32 | Which stored version is live for a scope. `space_id` all-zero is the namespace base; versions count per scope, so a space's first upload is version 1 even when the base is at 7 |
+
+There are no `predicates_by_qname` / `relation_types_by_qname` / `extractors_by_qname` tables either. Qname resolution goes through the `_by_scope` indexes above, whose key is `(qname, space_id)` — the qname already carries its namespace as `"namespace:name"`, so a separate namespace-prefixed index would be a second copy of the same lookup.
+
+### 15.1 The three high-water marks
+
+`predicate_id_high_water`, `relation_type_id_high_water` and `extractor_id_high_water` are singleton tables (key `()`) holding the next id for their registry. Each registry is keyed on the **bare** id, so one id space is shared by every namespace and space in the store.
+
+A store with no row seeds its mark from the highest id still witnessed **anywhere**, not merely from the highest live registry row — including statements, contradiction records, typed edges, relation metadata and leftover embeddings that may still carry a retired id. That is the point of the mark: without it a retired id could be reissued to the next name interned, and every row still carrying the old number would silently change meaning.
 
 There are no `relations_by_from` / `relations_by_to` tables. A typed relation is an edge, and every edge in Brain lives in the unified `edges` / `edges_reverse` pair (§3) — directional relation queries are prefix scans there, disambiguated by the trailing `RelationId`. The relation's non-edge fields (properties, evidence, validity window, supersession chain) live in `relation_metadata`.
 
@@ -322,9 +357,11 @@ The same composite-key + rkyv-value conventions apply (§4, §5).
 
 ## 16. Per-shard non-redb storage
 
-Every shard maintains derived indexes outside `metadata.redb`: two tantivy directories (memory text, statement text), three HNSW corpora (memory, entity, statement), and a separate redb file for the LLM response cache (`llm_responses` + `llm_response_ttl`). These are present from byte zero, not activated by a schema upload.
+Every shard maintains derived indexes outside `metadata.redb`: two tantivy **directories** (memory text, statement text), **five** HNSW corpora (memory, entity, statement, HyPE question, statement-question), and a separate redb file for the LLM response cache (`llm_responses` + `llm_response_ttl`). These are present from byte zero, not activated by a schema upload.
 
-One piece of durable state is **not** per shard. `llm_credentials.redb`, at the data-directory root, holds every tenant's sealed LLM provider key keyed `(namespace, space)`: there is one answer per scope and every shard has to resolve the same one. Its sealing key is `llm_credential_kek` in the same directory unless `[llm.credentials] kek` supplies one. A backup that captures the store without the key file restores nothing usable, and one that captures both together carries the plaintext-equivalent — so they are worth separating deliberately rather than by accident.
+Only one of the five HNSW corpora has an on-disk form at all, and it is not a file in the shard root: the memory HNSW's snapshot is a triple inside a snapshot bundle directory ([09.03](../09_indexing/03_hnsw_lifecycle.md) §5.1). The other four are **resident only** — `brain_storage::layout` declares `entity.hnsw` and `statement.hnsw` as constants, but nothing writes either path, and there is no name at all for the two question pools.
+
+Two pieces of durable state are **not** per shard, both at the data-directory root. `api_keys.redb` holds the minted credentials (`api_keys`, `api_keys_by_space`), and `llm_credentials.redb` holds every tenant's sealed LLM provider key keyed `(namespace, space)`: there is one answer per scope and every shard has to resolve the same one. Its sealing key is `llm_credential_kek` in the same directory unless `[llm.credentials] kek` supplies one. A backup that captures the store without the key file restores nothing usable, and one that captures both together carries the plaintext-equivalent — so they are worth separating deliberately rather than by accident.
 
 ```rust
 pub const LLM_CREDENTIALS_TABLE:
@@ -374,27 +411,37 @@ Indexes statement text representations. Fields:
 
 When a statement is created, a worker computes its text representation and indexes it. On supersession/tombstone, the worker removes the index entry.
 
-### 16.2 HNSW additions
+### 16.2 The four non-memory HNSW corpora
 
-Beyond the memory HNSW (section 06):
+All four are 384-dim, **resident only**, and rebuilt at startup from durable redb rows. None writes a file. Their parameters are compiled in, not configurable — `[hnsw]` governs the memory HNSW alone and there is no `[ann]` section ([09.01](../09_indexing/01_hnsw_basics.md) §23.1).
 
-#### `entity.hnsw`
+#### Entity HNSW
 
-384-dim HNSW for entity embeddings. Smaller than memory HNSW (entities are typically 100-1000x fewer than memories). Used by the entity resolver for tier-3 similarity matching.
+Used by the entity resolver for its embedding rung. Typically 100–1000× smaller than the memory corpus.
 
-Parameters: M=16, ef_construction=100, ef_search=64 (default).
+`M=16, ef_construction=100, ef_search=64, ef_search_max=500`, capacity hint 256.
 
-Maintenance: entity-embedding worker re-embeds on entity create or rename.
+Maintained **on the write path, not by a worker.** There is no entity-embedding worker. The resolver writes the vector into `entity_vectors` at resolve time, so the index's startup is a redb read plus a graph build with zero embedder calls. Re-embedding the canonical name is the fallback for a row whose vector is absent.
 
-#### `statement.hnsw`
+#### Statement HNSW
 
-384-dim HNSW for statement embeddings. Used by the semantic retriever to find statements similar to a query.
+Used by the semantic retriever to find statements similar to a query. Embedded representation: `subject + predicate + object` text.
 
-The embedded representation: `subject.canonical_name + " " + predicate.name + " " + object_text`. Compact and captures the statement's semantic core.
+`M=32, ef_construction=200, ef_search=128, ef_search_max=500`, capacity hint 1024.
 
-Parameters: M=32, ef_construction=200, ef_search=128 (tuned higher than the memory HNSW; statements may be ~0.1–1x as many as memories depending on extraction density).
+Maintained **only** by the `StatementEmbed` worker, which drains the per-shard `statement_embed_queue` table. There is no synchronous write path into this index, no durable statement vector, and no rebuild target for it on `/v1/rebuild`: it is refilled by re-seeding the queue. Without the worker running it stays empty indefinitely.
 
-Maintenance: statement-embedding worker re-embeds on statement create or update.
+#### HyPE question pool
+
+Hypothetical-question embeddings, probed alongside the direct memory lane. Rebuilt from `hype_question_vectors`, which the write path populates.
+
+`M=16, ef_construction=100, ef_search=64, ef_search_max=500`, capacity hint 4096 — larger than entity's because a memory contributes several questions.
+
+#### Statement-question pool
+
+The per-statement question bridge. Rebuilt from `statement_question_vectors`. Same parameters as the HyPE pool.
+
+Both pools reuse `EntityHnswParams` as their parameter type, and both are reachable on demand as `hype_hnsw` and `statement_question_hnsw` targets on `POST /v1/rebuild?index=<target>&shard=N`.
 
 ### 16.3 LLM extractor cache
 
@@ -425,29 +472,37 @@ The key states the **contract** — the inputs a cached extraction is allowed to
 
 The TTL index keys expiry in **seconds**, not nanoseconds — second granularity is all eviction needs and it keeps the key smaller. The sweeper walks `range(..=now)` and deletes the cache row along with the index entry.
 
-Cache size cap: configurable, default 10 GB per shard. When cap is hit, LRU eviction.
+**There is no size cap and no LRU.** The only thing that removes a cache row is its own TTL: the `LlmCacheSweeper` runs hourly, walks `range(..=now)` over the TTL index and deletes each expired row with its index entry. The TTL is 7 days by default, set per extraction at materialization time and overridable per extractor by a `cache_ttl` in the schema.
+
+So the file grows with extraction volume until the TTL retires rows, and nothing bounds it in the meantime. No config key caps it. The remedy is to delete `llm_cache.redb`: every row is recomputable by re-asking the model, and the cache lives in its own file precisely so it can be discarded without touching `metadata.redb`.
+
+The refusal at §16's BYOK note is enforced the same way: redb types a table by its key and value signatures, so `LlmCacheDb::open` fails with a signature mismatch on a cache file whose key lacks the credential-scope component, and the shard does not start. Deleting the file is the remedy there too.
 
 ## 17. Index rebuild
 
 Tantivy and HNSW indexes are derived, so either can be reconstructed on disaster recovery or operator request. They do not reconstruct the same way. A tantivy index is rebuilt wholesale from the authoritative redb tables and takes no part in the WAL's durability story — there is no log position for it to resume from. The memory HNSW does have one: its snapshot records the LSN it was taken at, and recovery replays the WAL past that point rather than rebuilding from scratch.
 
-The tantivy rebuild:
+Both are reached through one admin route, `POST /v1/rebuild?index=<target>&shard=N`, whose targets are exactly `memory_hnsw`, `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`, `all`, `tantivy_memory` and `tantivy_statement`. `shard` is required; an unknown target answers `400` listing the set. `POST /v1/rebuild-ann?shard=N` is the memory-HNSW alias. Both routes are **synchronous** — they answer `201` with an entry count and elapsed time once the work has finished — so there is no job to poll.
+
+`all` covers the four HNSW targets only; the tantivy targets have their own quiesce → rebuild → swap dance and must be asked for explicitly. There is **no statement-HNSW target**: that corpus is refilled by re-seeding its embed queue (§16.2).
+
+The tantivy statement rebuild:
 
 ```
-rebuild --index=statements.tantivy --shard=000
+POST /v1/rebuild?index=tantivy_statement&shard=0
   ├─ Open redb `statements` table
   ├─ For each non-tombstoned, non-superseded statement:
-  │     compute text repr
-  │     add to tantivy index
+  │     compute text repr (joining entities + predicates for the name fields)
+  │     add to the rebuild index
   ├─ Commit
-  └─ Mark index version
+  └─ Stamp the brain schema version into meta.json
 ```
 
-Rebuilds run in the background; the server continues to serve from existing indexes throughout, and a rebuild that fails leaves the existing one serving. What is atomic on completion is the **publish**: the new reader bundle is built in full and then swapped in as one store, so a read sees either the complete old index or the complete new one. The on-disk directory swap underneath it is not atomic, and the reconciliation that covers a crash mid-swap is in [`06_tantivy_layout.md`](06_tantivy_layout.md) §5.
+The server continues to serve from the existing indexes throughout, and a rebuild that fails leaves the existing one serving. What is atomic on completion is the **publish**: the new reader bundle is built in full and then swapped in as one store, so a read sees either the complete old index or the complete new one. The on-disk directory swap underneath it is not atomic, and the reconciliation that covers a crash mid-swap is in [`06_tantivy_layout.md`](06_tantivy_layout.md) §5.
 
 ## 18. Entity storage detail
 
-The entity tables introduced in §14 carry additional structure for the resolver pipeline and the merge / unmerge audit trail.
+The entity tables introduced in §15 carry additional structure for the resolver pipeline and the merge / unmerge audit trail.
 
 ### 18.1 `entities`
 
@@ -533,7 +588,7 @@ to `Resolved`. Surfaced to operators via `ADMIN_LIST_PENDING_CONTRADICTIONS`
 an active Fact on the same `(subject, predicate)` — the insert still
 proceeds (coexisting Facts are allowed).
 
-### 18.7 `entity_merge_log`
+### 18.7 `merge_log`
 
 ```
 key:   (timestamp_unix_nanos: u64, merge_id: [u8; 16])
@@ -597,10 +652,11 @@ value: MergeAuditOverflow { rerouted_statement_ids: Vec<[u8; 16]>, rerouted_rela
 
 A per-shard HNSW index, separate from the main memory HNSW:
 
-- Index: `entity_embeddings.hnsw`
-- Vector dim: 384 (same as memory)
-- Parameters: M=16, ef_construction=100 (lower than memory; entity count is smaller), ef_search=64
-- Tombstoned entities are removed via the standard HNSW tombstone+rebuild cycle.
+- **Resident only.** No file is written. `brain_storage::layout` declares an `entity.hnsw` constant, but the index module is in-memory only and the path is never created. The durable form is the `entity_vectors` table.
+- Vector dim: 384, the same as memory.
+- Parameters: `M=16, ef_construction=100` (lower than memory; entity count is smaller), `ef_search=64, ef_search_max=500`, capacity hint 256. Compiled in, not configurable.
+- Rebuilt at startup from `entity_vectors`, falling back to re-embedding `canonical_name` only for a row whose vector is absent. Also on demand via `POST /v1/rebuild?index=entity_hnsw&shard=N`, which reinserts in place so the result is immediately visible on the resolve path.
+- Tombstoned entities (`flags::TOMBSTONED`) are skipped by a rebuild, so they leave the index at the next one. As in every Brain HNSW, there is no per-node removal.
 
 ### 18.9 Entity storage costs
 
@@ -626,7 +682,7 @@ This is small relative to memory storage (memories are typically 2 KB of text + 
 | Embedding resolution | Entity HNSW search |
 | All memories mentioning entity | `entity_mentions` prefix scan |
 | All statements with subject = entity | `statements_by_subject` index |
-| All relations involving entity | `relations_by_from` + `relations_by_to` |
+| All relations involving entity | `edges` + `edges_reverse` prefix scans at `(entity, *, *)`, scope-filtered on each relation's sidecar (§20.2) |
 
 ### 18.11 Entity write paths
 
@@ -635,7 +691,7 @@ Entity creation (new):
 2. Write to `entities`.
 3. Write to `entity_by_canonical_name`.
 4. Write trigrams to `entity_trigrams`.
-5. Embed and write to entity HNSW (async, doesn't block).
+5. Write the embedding to `entity_vectors` and insert it into the entity HNSW. This is **on the write path, not asynchronous** — there is no entity-embedding worker, and persisting the vector here is what makes the index's startup a redb read with zero embedder calls.
 6. Commit redb transaction.
 
 All steps except 5 are in a single redb transaction (single-writer-per-shard discipline). Step 5 is async; embedding-based resolution may miss this entity for a few seconds.
@@ -650,7 +706,7 @@ Entity update (rename, attribute change):
 
 ## 19. Statement storage detail
 
-The 8 statement tables introduced in §14 carry the following structure.
+The statement tables introduced in §15 carry the following structure.
 
 ### 19.1 `statements` (primary)
 
@@ -854,145 +910,126 @@ Cross-shard concerns:
 
 ## 20. Relation storage detail
 
-The 4 relation tables introduced in §14 carry the following structure.
+A typed relation is **two** redb tables plus the shared edge pair. There are no
+`relations`, `relations_by_from` or `relations_by_to` tables — the directional
+index for a relation is the unified `edges` / `edges_reverse` pair of §3, the
+same structure cognitive and mention edges use.
 
-### 20.1 `relations` (primary)
+| Table | Key | Value |
+|---|---|---|
+| `relation_metadata` | `RelationId.to_bytes()` (`[u8; 16]`) | `RelationMetadata` |
+| `relation_by_evidence` | `(namespace_id: u32, space_id: [u8; 16], memory_id: [u8; 16], relation_id: [u8; 16])` | `()` |
 
-```
-key:   RelationId.to_bytes() ([u8; 16])
-value: RelationMetadata
-```
+`relation_type_embeddings` (`RelationTypeId.raw()` → 1536 bytes of little-endian
+`f32`) is a registry table, catalogued in §15.
 
-Primary lookup. `RelationMetadata` is the rkyv-archived sidecar carrying every relation field, including the owner `(namespace_id, space_id)` scope. The primary lookup is id-keyed and does not scope-check; the relation read path filters by the sidecar's scope.
+### 20.1 `relation_metadata`
 
-### 20.2 `relations_by_from`
+The sidecar carries every per-relation field that has no substrate analog:
+the owner `(namespace_id, space_id)` scope and the source `session_id`; the
+endpoints as `(from_tag, from_bytes)` and `(to_tag, to_bytes)` — a tag plus
+sixteen bytes, because an endpoint is a `NodeRef`, not necessarily an entity;
+`relation_type_id`; the supersession chain (`chain_root_bytes`, `version`,
+`supersedes_bytes`, `superseded_by_bytes`); `confidence`, `extractor_id` and
+`extracted_at_unix_nanos`; the validity window (`valid_from_unix_nanos`,
+`valid_to_unix_nanos`); `evidence_inline`; `tombstoned` with
+`tombstoned_at_unix_nanos`; the derived `is_current` and `is_symmetric` bytes;
+a `properties_blob`; and a `flags` word for schema-evolution markers.
 
-```
-key:   (from_entity_bytes: [u8; 16], relation_type_id: u32, is_current: u8)
-value: RelationId.to_bytes()
-```
+Carrying `from`, `to` and `relation_type_id` on the sidecar is what lets
+`relation_get(id)` reconstruct a whole `Relation` without a back-scan over the
+edge table.
 
-Outgoing-edges index. For asymmetric relations, populated only with the row's actual `from`. For symmetric relations, populated with the **canonical_from**.
+The lookup is id-keyed and does **not** scope-check. Tenant isolation on this
+path comes from filtering the sidecar's own `(namespace_id, space_id)` after
+the read.
 
-`is_current = 1` iff `superseded_by.is_none() && !tombstoned`. Derived bit; the `RelationMetadata` carries the source-of-truth fields.
+### 20.2 The directional index is the edge table
 
-**Not scope-prefixed.** The relation directional index is the shared unified edge table, which is **not** re-keyed with the `(namespace_id, space_id)` prefix. Tenant isolation on the directional read path comes from filtering each candidate by its sidecar's owner scope after the edge-table scan — not from a scoped key. (The relation evidence index §20.4 *is* scope-prefixed, like the other secondary indexes.)
+A relation's `(from, to, type)` pair lives in `edges` / `edges_reverse`, keyed
+`(from, kind, to, disambiguator)` and `(to, kind, from, disambiguator)` with
+`kind = EdgeKindRef::Typed(relation_type_id)` and the `RelationId` as the
+disambiguator (§3). So:
 
-### 20.3 `relations_by_to`
+- "Outgoing relations of entity X" is a prefix scan `edges[(X, *, *)]`, or
+  `edges[(X, Typed(rt), *)]` for one type.
+- "Incoming relations of entity X" is the same scan on `edges_reverse`.
+- The disambiguator is what keeps two relations of the same type between the
+  same pair from colliding on one key.
 
-```
-key:   (to_entity_bytes: [u8; 16], relation_type_id: u32, is_current: u8)
-value: RelationId.to_bytes()
-```
+**The edge tables are not scope-prefixed.** They are shared by every tenant on
+the shard, so a directional read filters each candidate by its sidecar's owner
+scope after the scan. `relation_by_evidence` *is* scope-prefixed, like the other
+secondary indexes.
 
-Incoming-edges index. For asymmetric relations, populated with `to`. For symmetric relations, populated with **canonical_to** — **plus** an entry under `(canonical_from, type, is_current)` so either endpoint queries return the relation.
+There is also no `is_current` component in the edge key, so a directional scan
+cannot terminate on currency: currency is a field on the sidecar and is filtered
+after the scan with the scope.
 
-### 20.4 `relations_by_evidence`
+### 20.3 `relation_by_evidence`
 
-```
-key:   (namespace_id: u32, space_id: [u8; 16], memory_id_bytes: [u8; 16], relation_id_bytes: [u8; 16])
-value: ()
-```
+The FORGET-cascade reverse index: one row per `(MemoryId, RelationId)` pair in
+`RelationMetadata.evidence_inline`, under the tenant's scope prefix. When a
+memory is forgotten this index finds every relation that cited it; the cascade
+then strips the evidence entry, recomputes confidence, and tombstones with
+reason `SourceMemoryForgotten` when the memory was the sole evidence — writing a
+`ForgetUndoRecord` first so a soft FORGET stays reversible within grace
+([`00_purpose.md`](00_purpose.md) §Reversibility).
 
-Reverse index for the FORGET cascade, scoped per tenant by the leading `(namespace_id, space_id)`. One row per `(MemoryId, RelationId)` pair in `RelationMetadata.evidence_inline`. When a memory is forgotten, this index finds all relations that referenced it; the FORGET worker decides per-cardinality whether to tombstone, supersede with reduced evidence, or just record provenance loss.
+Evidence rows are **preserved** across a relation's tombstone, so the cascade
+can still reach a tombstoned relation whose evidence is being deleted.
 
-### 20.5 Deferred: `relations_by_type`
+### 20.4 No per-type index
 
-A per-type index for "all current relations of type T" queries. Not present in v1.0 scaffolding. Deferred if traversal performance demands it — most queries filter by `from / to` first, which already narrows the candidate set.
+There is no `relations_by_type` table, and none is planned here. "All current
+relations of type T" is a scan of the edge table filtered by
+`EdgeKindRef::Typed(T)`, which already narrows on the kind component of the key
+without a third index to keep consistent.
 
-If added later, the key would be `(relation_type_id, is_current, created_at_unix_nanos)` and the value `RelationId.to_bytes()`. The `created_at` suffix gives time-ordered scans for admin queries.
+### 20.5 Storage costs
 
-### 20.6 Per-create index writes
+Per relation:
 
-`relation_create` writes to all relevant tables in one redb txn:
+- `RelationMetadata`: ~200 bytes of fixed fields.
+- `properties_blob`: 0 bytes unless the schema declares properties.
+- `evidence_inline`: 0–128 bytes (up to 8 × 16-byte `MemoryId`; beyond that an
+  overflow row).
+- Edge rows: the §3 figure, 51–55 bytes of key per physical row, and a typed
+  relation writes forward + reverse.
+- `relation_by_evidence`: 52 bytes of key per evidence memory.
 
-```text
-For each new Relation R:
-  1. RELATIONS_TABLE.insert(R.id, RelationMetadata::from(R))
-  2. RELATIONS_BY_FROM_TABLE.insert(
-        (effective_from_bytes, R.relation_type_id, is_current_bit),
-        R.id_bytes)
-  3. RELATIONS_BY_TO_TABLE.insert(
-        (effective_to_bytes, R.relation_type_id, is_current_bit),
-        R.id_bytes)
-  4. For each mem_id in R.evidence_inline:
-       RELATIONS_BY_EVIDENCE_TABLE.insert(
-           (mem_id_bytes, R.id_bytes), ())
-```
-
-For symmetric relations, **both** endpoints get an entry in **both** directional indexes — so the relation is reachable from either side regardless of which directional table the query consulted. Total index writes: 4 (BY_FROM × 2 + BY_TO × 2 if symmetric, else 1 each) plus per-evidence inserts.
-
-### 20.7 Per-supersede index updates
-
-`relation_supersede` runs `relation_create` for the new relation, then updates the **old** in place:
-
-```text
-old.superseded_by = Some(new.id)
-old.valid_to_unix_nanos = new.extracted_at  (if not pinned)
-
-Rewrite old in RELATIONS_TABLE.
-
-Remove old's RELATIONS_BY_FROM entry at is_current=1;
-re-insert at is_current=0.
-Same for RELATIONS_BY_TO (including symmetric dual-index removal).
-```
-
-### 20.8 Per-tombstone index updates
-
-```text
-Set fields:
-  tombstoned = true
-  tombstoned_at_unix_nanos = now
-
-Rewrite in RELATIONS_TABLE.
-
-Re-insert in BY_FROM / BY_TO with is_current=0 (flipping the bit).
-```
-
-Reverse-evidence index entries (§20.4 `relations_by_evidence`) are **preserved** so FORGET cascade can still find tombstoned relations whose evidence is being deleted.
-
-### 20.9 Hard reclamation
-
-V1.0 doesn't ship a `RELATION_RETRACT` opcode — tombstone is soft by default; a future GC sweeper analogous to the statement retract path may add this.
-
-### 20.10 Relation storage costs
-
-For a deployment with R relations averaging:
-
-- Fixed fields (`RelationMetadata`): ~200 bytes.
-- `properties_blob`: 0 bytes (no schema-DSL properties in v1.0 minimal).
-- Inline evidence: 0–128 bytes (8 × 16-byte MemoryIds, max).
-- Indexes: ~80 bytes per relation across BY_FROM + BY_TO + BY_EVIDENCE.
-
-Total: ~400–500 bytes per relation primary row + indexes. 10M relations ≈ 4–5 GB.
-
-### 20.11 Relation read paths
+### 20.6 Read paths
 
 | Query | Path |
 |---|---|
-| Get relation by id | `RELATIONS_TABLE` point lookup (O(log R)). |
-| Outgoing for entity | `RELATIONS_BY_FROM_TABLE` prefix scan at `(entity, *)`. |
-| Incoming for entity | `RELATIONS_BY_TO_TABLE` prefix scan at `(entity, *)`. |
-| Filtered by type | Same with type byte in key. |
-| Current-only | Prefix terminates at `is_current = 1`. |
-| Relations dependent on memory M | `RELATIONS_BY_EVIDENCE_TABLE` prefix scan at `(M, *)`. |
+| Get relation by id | `relation_metadata` point lookup, then scope-filter the sidecar |
+| Outgoing for entity | `edges` prefix scan at `(entity, *, *)`, scope-filter each sidecar |
+| Incoming for entity | `edges_reverse` prefix scan at `(entity, *, *)`, same filter |
+| Filtered by type | the same scans at `(entity, Typed(rt), *)` |
+| Current only | filtered on the sidecar's `is_current` after the scan |
+| Relations citing memory M | `relation_by_evidence` prefix scan at `(ns, space, M, *)` |
 
-### 20.12 Relation write paths summary
+### 20.7 Write paths
+
+Every relation write runs inside one redb `WriteTransaction`, so a half-written
+index is never observed.
 
 | Operation | Tables written |
 |---|---|
-| `relation_create` (asymmetric) | RELATIONS + BY_FROM + BY_TO + BY_EVIDENCE (4 + evidence count) |
-| `relation_create` (symmetric)  | RELATIONS + BY_FROM × 2 + BY_TO × 2 + BY_EVIDENCE (5 + evidence count) |
-| `relation_supersede` | All create writes for new + 2 rewrites (old RELATIONS + flip is_current in BY_FROM / BY_TO) |
-| `relation_tombstone` | RELATIONS rewrite + flip is_current in BY_FROM / BY_TO |
+| create | `relation_metadata` + the `edges` / `edges_reverse` rows + one `relation_by_evidence` row per evidence memory |
+| supersede | the create writes for the new relation, plus a rewrite of the old sidecar (`superseded_by_bytes`, `valid_to_unix_nanos`, `is_current`) |
+| tombstone | a sidecar rewrite setting `tombstoned`, `tombstoned_at_unix_nanos` and `is_current` |
 
-All operations execute inside one redb `WriteTransaction`.
+Because currency lives on the sidecar rather than in the edge key, supersede and
+tombstone are **sidecar rewrites** — they do not delete and re-insert index
+rows.
 
-### 20.13 Relation sharding
+### 20.8 Sharding
 
-Relations are sharded by `canonical_from` (or `from` for asymmetric) EntityId. Cross-shard concerns:
-
-- A symmetric relation with `canonical_from` on shard A and `canonical_to` on shard B: primary lives on A, but the `RELATIONS_BY_TO` entry for `canonical_to` belongs on B's shard. V1.0 ships same-shard only; cross-shard reverse-index writes follow the entity-side path later.
+Relations are sharded by the source endpoint's entity. A relation whose two
+endpoints land on different shards is not supported: the deployment ships
+same-shard only, and the cross-shard reverse-index write follows the entity-side
+path.
 
 ---
 

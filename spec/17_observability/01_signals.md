@@ -51,7 +51,7 @@ brain_request_active{op=}                # currently in-flight
 The request family is **process-wide, not per-shard**. It is recorded at the
 connection layer before the request reaches a shard, so there is no `shard`
 label on any of the three
-(`crates/brain-server/src/metrics/format.rs:1595-1635`). Per-shard read and
+(`crates/brain-server/src/metrics/format.rs:1620-1661`). Per-shard read and
 write volume comes from `brain_query_*` and `brain_writer_*`, which are
 recorded inside the shard and do carry one.
 
@@ -65,11 +65,11 @@ txn_begin, txn_commit, txn_abort
 
 The subscribe family, `ping`, `hello`, `auth` and `bye` are **not** on that
 path and are not counted here; they are visible through the connection and
-frame counters instead (`crates/brain-server/src/metrics/request.rs:122-125`).
+frame counters instead (`crates/brain-server/src/metrics/request.rs:123-130`).
 There is no `admin_*` op: admin traffic arrives on its own HTTP listener.
 
 `status` takes exactly three values — `success`, `error`, `timeout`
-(`crates/brain-server/src/metrics/request.rs:51-56`). `error` is the catch-all
+(`crates/brain-server/src/metrics/request.rs:52-57`). `error` is the catch-all
 for every wire-level error response; there is no `error_<code>` form, so a
 matcher like `status=~"error.*"` buys nothing over `status="error"` and a
 per-code breakdown has to come from the logs.
@@ -213,7 +213,7 @@ on: extraction tiers on `tier_runs_total`, resolution strategies on
 `schema_filtered_total` is the one family here whose label value is **not** a
 fixed set: it keys on `predicate`, the qname that was rejected, so its
 cardinality follows the open predicate vocabulary a deployment actually
-produces (`crates/brain-server/src/metrics/format.rs:1391-1403`). Watch it
+produces (`crates/brain-server/src/metrics/format.rs:1412-1425`). Watch it
 with that in mind.
 
 Two of these are easy to confuse and are deliberately separate:
@@ -325,6 +325,39 @@ The peak gauges are the sizing input. The budget is a byte bound, and the
 footprint of one call — a long text with a large response schema is not the
 same load as a one-liner at the same call count — is what the peaks measure.
 
+## 8c. Degraded-read metrics
+
+The one family that reports the store lying rather than failing:
+
+```
+brain_read_degraded_rows_total{reason=}   # rows returned with a part that could not be resolved
+```
+
+Two read projections name a row's vocabulary from a registry, and one resolves
+a statement's citations from an overflow row. When the thing they read is gone,
+**the read does not fail** — it returns the row with the missing part blanked,
+because one broken row must not deny a caller the healthy rows beside it on the
+same page (`crates/brain-ops/src/metrics/read_degrade.rs:1-30`).
+
+The cost of that choice is that the degraded row is shaped like a healthy one.
+An empty evidence list is an ordinary value for a statement that cites nothing,
+and while an empty qname is a value no write can produce, a client has no way
+to know that. **This family is the only signal that it happened.**
+
+`reason` takes exactly three values
+(`crates/brain-ops/src/metrics/read_degrade.rs:51-55`), and the split matters
+because the remedies do not match:
+
+| `reason` | What is missing | Whose problem |
+|---|---|---|
+| `predicate_qname_missing` | a statement's predicate has no registry row, so it projects with an empty predicate qname | the schema catalog |
+| `relation_type_qname_missing` | a relation's type has no registry row, so the edge projects with an empty relation-type qname | the schema catalog |
+| `evidence_overflow_missing` | a statement points at an evidence-overflow row the store no longer has, so it projects citing nothing | evidence storage |
+
+Process-global, with **no `shard` label**: the counts answer "is the store
+rotting, and how fast", which is a property of the process an operator scrapes.
+Any sustained nonzero rate is worth investigating — the healthy value is zero.
+
 ## 9. Worker metrics
 
 Every worker, whatever it does, exposes the same set:
@@ -384,7 +417,7 @@ classify the reason (`crates/brain-server/src/metrics/format.rs:311-321`).
 
 `closed_total` does carry `reason`, over five values — `bye`,
 `protocol_error`, `timeout`, `eof`, `fatal`
-(`crates/brain-server/src/network/connection.rs:270-271`). `bye` is an orderly
+(`crates/brain-server/src/network/connection.rs:269-270`). `bye` is an orderly
 client goodbye; the other four are not.
 
 Every family in this section is process-wide. None of them carries a `shard`
@@ -483,7 +516,13 @@ spaces that is a metrics-system outage, not a slow dashboard.
 Sampling is the design for two HNSW signals — search visits on every Nth
 search, a recall-quality estimate on an hourly exact-search comparison — and
 the sampling infrastructure those need does not exist yet, so neither series is
-emitted (`crates/brain-server/src/metrics/mod.rs:31-40`).
+emitted. Three families are declared deferred in the same place and are
+likewise absent from the body (`crates/brain-server/src/metrics/mod.rs:31-40`):
+the HNSW sampling set (`brain_hnsw_search_visits`,
+`brain_hnsw_recall_estimate`, the `brain_hnsw_rebuild_*` quantiles),
+`brain_embedder_*` (needs instrumentation hooks inside the embedder), and
+`brain_executor_*` (needs Glommio reactor counters). A query against any of
+them returns empty.
 
 Everything in the families above is every-event, which is affordable because
 all of them are fixed-cardinality counters, gauges or fixed-bucket histograms
@@ -583,6 +622,15 @@ walks the server state and renders the whole `/metrics` body in a stable order
 (`crates/brain-server/src/metrics/format.rs:53-81`). Reading that function is
 how a name gets settled when a dashboard disagrees with a document.
 
+**The body carries 94 metric families: 88 `brain_` and six `process_`.** Each
+one is declared by exactly one `emit_header` call in that file, and a test
+asserts the declared set and the emitted set are identical — a header with no
+emission site, or an emission site with no header, fails CI
+(`crates/brain-server/tests/metrics_catalog/mod.rs`). Counting `brain_*` string
+literals in `crates/` gives a larger number and is the wrong way to count:
+crate names, log targets and `_bucket` / `_sum` / `_count` suffixes all match
+that pattern without being families.
+
 The shipped alert rules are checked against it in CI: the suite parses the
 emitted names out of the exposition and rejects any rule referencing a series
 the server does not emit, so an alert cannot silently point at a metric that
@@ -607,33 +655,48 @@ Two formatters, selected by `[monitoring.logging] format`
 - `json` — newline-delimited JSON. What production sets; ingestible by Loki,
   Elastic or Splunk.
 
-Under `json`:
+Both are `tracing-subscriber`'s own formatters. **There is no custom
+`FormatEvent` implementation anywhere in the engine**, so the JSON shape is the
+library's and not Brain's: a `timestamp`, a `level`, the `target`, a `fields`
+object holding `message` plus the event's own fields, and the enclosing span
+context.
 
 ```json
 {
-  "ts": "2026-05-07T12:00:00.123Z",
-  "level": "info",
-  "logger": "brain.executor",
-  "shard": 3,
-  "operation": "encode",
-  "space_id": "agent-001",
-  "request_id": "...",
-  "duration_ms": 8,
-  "msg": "encode completed"
+  "timestamp": "2026-05-07T12:00:00.123456Z",
+  "level": "INFO",
+  "fields": { "message": "encode completed", "shard_id": 3, "duration_ms": 8 },
+  "target": "brain_server::shard",
+  "span": { "name": "client.request", "brain.space_id": "..." },
+  "spans": [ { "name": "client.request", "...": "..." } ]
 }
 ```
 
-One JSON object per line. Readable with `jq`, ingestible by Loki / Elastic / Splunk / etc.
+Three things to get right when writing a query against this:
+
+- The keys are `timestamp`, `level`, `target`, `fields`, `span`, `spans`.
+  There is no `ts`, no `logger` and no `msg`; the message is
+  `fields.message`.
+- `level` is uppercase — `INFO`, not `info`.
+- An event's own fields are **nested under `fields`**, and the request's
+  identity is on the enclosing span rather than on the event, so a per-space
+  filter reads `.span["brain.space_id"]` (or searches `spans`), not a
+  top-level key.
+
+One JSON object per line. Readable with `jq`, ingestible by Loki / Elastic / Splunk.
 
 ## 22. The log levels
 
 - **TRACE**: per-frame protocol details. Used during deep debugging.
 - **DEBUG**: per-request details. Used during development.
 - **INFO**: normal lifecycle events (startup, shutdown, worker cycles).
-- **WARN**: unusual conditions (retries, slow queries, capacity warnings).
-- **ERROR**: errors that need attention (failed operations, etc.).
+- **WARN**: unusual conditions (retries, dropped derivation enqueues, lagging
+  fanout subscribers, capacity warnings).
+- **ERROR**: errors that need attention (failed operations, refusals to start).
 
-Default level: INFO. Production deployments may use WARN to reduce volume.
+Default level: `info`, from `[monitoring.logging] level` — `config/dev.toml`
+and `config/docker.toml` both set it explicitly. A deployment may use `warn` to
+reduce volume.
 
 There is exactly one level knob with one override: `[monitoring.logging] level`
 is the source of truth and `BRAIN_LOG` overrides it at runtime. `RUST_LOG` is
@@ -651,14 +714,20 @@ container runtime already does:
 - A log aggregator, via stdout capture in containers.
 - syslog, via the runtime's log driver.
 
-Config (`crates/brain-server/src/config/mod.rs:1344-1360`):
+Config:
 
 ```toml
 [monitoring.logging]
-level = "info"               # trace | debug | info | warn | error
+level = "info"               # trace | debug | info | warn | error,
+                             # or any EnvFilter directive string (§36)
 output = "stdout"
-format = "compact"           # or "json"
+format = "json"              # or "compact"
 ```
+
+`format` takes exactly `compact` or `json`; an unrecognised string falls back
+to `compact` with a warning at install time rather than failing
+(`crates/brain-server/src/bootstrap/logging.rs:71-93`). `config/dev.toml` ships
+`format = "json"`.
 
 The config section is `[monitoring.logging]`, grouped with
 `[monitoring.tracing]`, and it rejects unknown fields — a file naming a knob
@@ -666,45 +735,55 @@ that does not exist fails to load rather than silently ignoring it.
 
 ## 24. The fields
 
-Common fields in all entries:
+The formatter supplies four keys on every entry:
 
-- `ts`: ISO 8601 timestamp.
-- `level`: severity.
-- `logger`: which subsystem (brain.executor, brain.worker.decay, etc.).
-- `msg`: human-readable message.
+- `timestamp`: RFC 3339.
+- `level`: severity, uppercase.
+- `target`: the emitting Rust module path — `brain_server::network::dispatch`,
+  `brain_workers::workers::decay`.
+- `fields.message`: the human-readable message.
 
-Operation-specific fields:
+The event's own fields sit beside `message` inside `fields`. Field **names are
+per call site, not a schema** — there is no central list and nothing enforces
+one. The ones that recur:
 
-- `operation`: encode, recall, etc.
-- `shard`: shard index, an integer counting from zero.
-- `space_id`: agent (when applicable).
-- `request_id`: request UUID.
-- `duration_ms`: latency.
+- `shard_id` / `shard`: the runtime shard index, an integer counting from zero.
+- `error` / `detail`: the failure's own text, which for a client-facing refusal
+  is often the only place the real reason appears.
+- `skipped`, `worker`, `lsn`, and per-worker counts.
 
-Error-specific fields:
+The request's identity is on the enclosing `client.request` span rather than on
+the event: `brain.operation`, `brain.space_id` (the **effective** identity),
+`brain.shard`, `brain.stream_id`, and `trace_id` / `span_id` once known. Under
+delegation it also carries `brain.act_as`, `brain.principal_space_id`,
+`brain.principal_key_hash` and `brain.effective_namespace`.
 
-- `error_code`: stable error identifier.
-- `error_message`: human-readable.
-- `stack`: Rust backtrace (DEBUG/TRACE only).
+There is **no `request_id` log field** and **no `stack` field**: no call site
+records a backtrace.
 
-## 25. The "logger" hierarchy
+## 25. The `target` hierarchy
 
-The logger is a dotted path:
+There is no dotted `brain.*` logger namespace. The `target` is the **Rust
+module path of the emitting code**, with underscores, which is also exactly
+what the level directives in §36 match against:
 
-- `brain` — top level.
-- `brain.executor` — request handlers.
-- `brain.worker.<name>` — workers.
-- `brain.storage.arena` — arena layer.
-- `brain.storage.wal` — WAL layer.
-- `brain.hnsw` — index.
-- `brain.embedder` — embedding service.
-- `brain.network` — connection layer.
+- `brain_server::network::dispatch` — the connection layer and dispatch.
+- `brain_server::shard` — shard spawn, recovery, shutdown.
+- `brain_server::admin::...` — the admin handlers.
+- `brain_workers::workers::<name>` — workers.
+- `brain_storage::wal::...` — the WAL.
+- `brain_index::...` — HNSW and lexical indexes.
+- `brain_ops::...` — the write path and handlers.
 
-Operators can filter by logger to focus:
+Operators filter on that:
 
 ```
-| jq 'select(.logger | startswith("brain.worker"))'
+| jq 'select(.target | startswith("brain_workers"))'
 ```
+
+Filtering at the source costs nothing by comparison —
+`BRAIN_LOG=info,brain_workers=debug` keeps the volume out of the pipeline
+entirely.
 
 ## 26. The per-level guidance
 
@@ -727,9 +806,12 @@ INFO:
 
 WARN:
   - Retries.
-  - Slow operations (> p99 expectation).
+  - Slow operations, against the latency **targets** in chapter 19. No
+    percentile has been measured, so a "slower than p99" line is slower than
+    an intention.
   - Approaching capacity.
-  - Recovered from transient error.
+  - Recovered from transient error, including a dropped derivation enqueue and
+    a lagging fanout subscriber.
 
 ERROR:
   - Failed operations after retries.
@@ -816,15 +898,20 @@ hands the trail out for external storage, which is also where regulatory
 retention (1–7 years) and tamper evidence belong, since neither is something a
 metadata table should be asked to guarantee.
 
-## 30. Log sampling
+## 30. Log sampling — there is none
 
-For very high-volume operations, Brain may sample:
+**Brain does not sample logs, and there is no knob to make it.** No sampling
+rate, no per-level probability, no opt-in. Every event that passes the level
+filter is emitted.
 
-- 100% of errors.
-- 10% of warnings.
-- 1% of info.
+The only lever on log volume is the level, and it is a good one: the filter
+takes `EnvFilter` directives (§36), so a noisy module is silenced without
+touching the rest. Statement-level SQL-style tracing is not a concern here —
+Brain has no SQL layer; its storage is redb and tantivy, and their per-operation
+detail is behind `trace` on the owning module.
 
-Default is no sampling (full fidelity). Sampling is opt-in for cost-conscious deployments.
+Sampling that *does* exist is for **traces**, not logs: `[monitoring.tracing]
+sampler` and `sample_ratio` (§42).
 
 ## 31. Per-request logging
 
@@ -836,14 +923,24 @@ Each request, by default, emits one INFO log at completion:
 
 For DEBUG, additional logs at start, mid-points, end.
 
-## 32. Log-rate adaptive
+## 32. There is no adaptive log-rate control
 
-Under load, log volume can become a problem. Brain has:
+Under load, log volume can become a problem, and **Brain does nothing about it
+automatically**. There is no error-log rate limiter, no deduplication of a
+repeated message, and no backpressure or drop policy on the log pipeline: a
+failure mode that fires per request logs per request.
 
-- Rate-limited error logging (don't log "same error" thousands of times).
-- Backpressure on the log pipeline (drop with warning if backed up).
+Two consequences worth planning for:
 
-These prevent observability from becoming a performance issue.
+- A hot error path at `info` or above is unbounded output. The remedy is the
+  level filter on that module, applied live via
+  `POST /v1/config?key=monitoring.logging.level`.
+- Writes to stdout are synchronous. A blocked or slow log consumer is
+  back-pressure onto the thread that is logging, which is why production sets
+  `format = "json"` and lets the container runtime's driver own the sink.
+
+The pipeline that *does* drop under pressure is the trace exporter, and it
+counts what it drops — `brain_tracing_spans_dropped_total` (§9b, §51).
 
 ## 33. The "message" field guidance
 
@@ -866,16 +963,23 @@ Good:
 "salience": 0.8
 ```
 
-## 34. The "trace ID" propagation
+## 34. There is no inbound trace-context propagation
 
-If the client provides a trace ID (per OpenTelemetry):
+**A client cannot pass a trace id to Brain.** The wire protocol carries no
+`traceparent` field, so a client-supplied context is not consumed and nothing
+of the caller's reaches the logs (§46).
 
+What *is* on the log line is Brain's **own** ids. The `client.request` span
+records `trace_id` and `span_id` once the OTel pipeline has assigned them, and
+the JSON formatter emits span fields, so an entry can be pivoted to Brain's
+trace — not to the caller's:
+
+```json
+{"span":{"name":"client.request","trace_id":"...","span_id":"..."}}
 ```
-"trace_id": "abc...",
-"span_id": "def..."
-```
 
-These propagate through to Brain's logs. Operators can join logs and traces by trace ID.
+Joining a client trace to a Brain trace is done by timestamp and by
+`brain.space_id`, not by a shared id.
 
 ## 35. The "structured exception" handling
 
@@ -907,7 +1011,7 @@ registered provider key has its writes refused terminally, naming the namespace
 
 **Do not alert on `QuotaExceeded` or `RateLimited`.** Brain enforces no
 per-space quota and no rate limit: `OpError::QuotaExceeded` is constructed only
-in a test (`crates/brain-ops/src/lib.rs:113`), so neither code is ever emitted
+in a test (`crates/brain-ops/src/lib.rs:114`), so neither code is ever emitted
 and an alert on either is dead. The limits that do refuse a write are physical
 or per-field — arena capacity, disk, and the byte caps in
 `crates/brain-ops/src/handlers/limits.rs`.
@@ -933,18 +1037,24 @@ stdout and the surrounding system decides what to keep. Retention lives in the
 container runtime's log driver, in the aggregator (Loki, Elastic), or in
 whatever rotates the file the output is redirected into.
 
-## 38. The "graceful logging shutdown"
+## 38. What flushes at shutdown
 
-On shutdown, Brain flushes pending log buffers:
+Logs need no flush step: they are written to stdout per event, not buffered by
+Brain, so an event that has been emitted has left the process.
+
+The pipeline that does need one is **tracing**. The OTLP exporter's batch
+processor is flushed by dropping the `TracerProvider` the server holds alive
+(`crates/brain-server/src/bootstrap/tracing.rs:48-50`); spans still in that
+batch at an abrupt exit are lost and are not counted, because the counter lives
+in the same process.
 
 ```
-1. Stop accepting new operations.
-2. Existing ones complete and emit logs.
-3. Logger flushes to disk / network.
-4. Process exits.
+1. Stop accepting new connections.
+2. In-flight requests drain and emit their logs.
+3. Each shard takes a final checkpoint and closes its files.
+4. The tracer provider drops, flushing the span batch.
+5. Process exits.
 ```
-
-This avoids losing logs at shutdown.
 
 ---
 
@@ -961,18 +1071,27 @@ Brain uses [OpenTelemetry](https://opentelemetry.io/) — the industry standard.
 A typical request produces a hierarchy:
 
 ```
-[client.request] (span, opened at the connection layer)
-  └── [brain.encode] (span, on the shard)
-        ├── [brain.wal.append] (span)
-        ├── [brain.metadata.write] (span)
-        └── [brain.hnsw.insert] (span)
+[client.request]              root, opened at the connection layer
+  ├── [brain.embed]           on the shard, in the embed phase
+  │     └── [brain.embedder.cache_lookup]
+  ├── [brain.wal.append]      in the writer's submit path
+  ├── [brain.metadata.write]
+  └── [brain.hnsw.insert]
 ```
 
-`client.request` is the trace root, opened in the connection layer; the shard
-re-enters a clone of it so the handler span nests under it across the
-Tokio→Glommio hop (`crates/brain-server/src/bootstrap/tracing.rs:17-32`). The
-storage spans are opened inside the writer's submit path
-(`crates/brain-ops/src/writer/submit.rs:316-368`).
+`client.request` is the trace root, opened in the connection layer
+(`crates/brain-server/src/network/dispatch.rs:876-888`); the shard re-enters a
+clone of it so the storage spans nest under it across the Tokio→Glommio hop
+(`crates/brain-server/src/bootstrap/tracing.rs:17-32`). The three storage spans
+are opened inside the writer's submit path
+(`crates/brain-ops/src/writer/submit.rs:316,344,368`).
+
+**There is no per-opcode handler span** — no `brain.encode`, no `brain.recall`.
+The storage spans attach directly to the request root. The admin listener has
+its own pair, `http.connection` and `http.request`
+(`crates/brain-http/src/observability/span.rs:19,43`), and the connection loop
+opens one more request-level span, `brain.request`
+(`crates/brain-server/src/network/connection.rs:845`).
 
 Each span has:
 
@@ -984,17 +1103,36 @@ Each span has:
 
 ## 41. The instrumented operations
 
-Brain creates spans for:
+The engine creates **eight span kinds, and no others**. No `#[instrument]`
+attribute is used anywhere, so the list is exactly the explicit macro call
+sites:
 
-- Each request.
-- Major phases (planning, execution).
-- Storage operations (arena, WAL, metadata).
-- HNSW operations.
-- Embedder calls.
-- Cross-shard fan-outs.
-- Background worker cycles.
+| Span | Where |
+|---|---|
+| `client.request` | data-plane root, connection layer |
+| `brain.request` | request-level span in the connection loop |
+| `brain.embed` | the embed phase of a write |
+| `brain.embedder.cache_lookup` | inside that |
+| `brain.wal.append` | writer submit path |
+| `brain.metadata.write` | writer submit path |
+| `brain.hnsw.insert` | writer submit path |
+| `http.connection` / `http.request` | the admin listener |
 
-This gives operators a complete picture of where time is spent.
+What is **not** traced, and therefore not diagnosable from a trace:
+
+- Query planning and execution — no planner or retriever span, so a slow
+  RECALL's lane breakdown comes from `brain_retriever_latency_ms`, not a trace.
+- The lexical index. `brain.wal.append`, `metadata.write` and `hnsw.insert`
+  cover three of the five write stages; `tantivy_index` and `redb_commit` have
+  no span, only a bucket in `brain_writer_stage_duration_ms`.
+- The arena, which the live write path does not touch at all.
+- Cross-shard fan-out.
+- Background worker cycles — those are metrics only
+  (`brain_worker_*`), which is also why a worker's cost is a cycle duration
+  rather than a tree.
+
+So a trace covers the synchronous write path and the request's identity. For
+read-path and worker timing, read the metrics.
 
 ## 42. Sampling
 
@@ -1077,17 +1215,17 @@ are two separate traces, joined by timestamp and by `brain.space_id`, not by a
 shared trace id. Carrying the standard W3C `traceparent` on the wire is what
 would make them one tree.
 
-## 47. The cross-shard propagation (future)
+## 47. Cross-node propagation — not shipped
 
-In a clustered deployment, a cross-node call propagates trace context:
+**Brain does not cluster**, so there is no cross-node call to propagate a
+context across: no node, no membership, no node-to-node frame (see
+[16.04](../16_sharding/04_clustered.md), which describes a subsystem that does
+not exist).
 
-```
-Node A's span (parent)
-  Cross-node call carries trace context
-    Node B's span (child, on a different node)
-```
-
-The trace shows the call across nodes — useful for diagnosing latency in distributed setups.
+Cross-**shard** work is not traced either. A namespace-wide RECALL fans out to
+every shard's executor and merges, and no span is opened for the fan-out or for
+any shard's part in it, so the whole operation appears as one
+`client.request` with no children on the read path.
 
 ## 48. The sampling propagation
 
@@ -1097,26 +1235,30 @@ to read, so `parent_based` falls through to its own root decision and the
 client's choice has no effect on what Brain samples. Set the sampler to match
 the client's rate rather than expecting it to be inherited.
 
-## 49. Span events
+## 49. Span events — not used
 
-Within a span, point-in-time events:
+Brain records **no span events**: there is no `add_event` call anywhere in
+`crates/`, so no trace carries a point-in-time marker inside a span.
 
-```rust
-span.add_event("hnsw.search.start", attrs);
-span.add_event("hnsw.search.end", attrs);
-```
-
-Events are like logs but tied to a span. Used for fine-grained timing within a span.
+Fine-grained timing inside a span comes from child spans where they exist
+(§41), and otherwise from the histogram families — `brain_writer_stage_duration_ms`
+for the write stages, `brain_retriever_latency_ms` for the read lanes. The
+`tracing` events the code *does* emit arrive as log records, correlated to the
+span through the `span` / `spans` keys the JSON formatter adds (§34).
 
 ## 50. The performance overhead
 
-Tracing has overhead:
+Tracing has overhead. **None of the figures below has been measured on Brain**
+— they are order-of-magnitude budgets, not results:
 
 - Span creation: ~1 µs.
 - Attribute setting: ~100 ns per attribute.
-- Export: batched, async, ~1% CPU at modest sample rates.
+- Export: batched and async, around 1% CPU at modest sample rates.
 
-For 1% sampling: < 0.1% overhead. For 100%: 1-2% overhead.
+Under 0.1% at 1% sampling, and 1-2% at 100%, are what the design aims at.
+Measure before relying on either. What *is* certain is the floor: with
+`enabled = false` or the sampler resolving to `always_off`, no pipeline is
+built at all, so the cost is zero rather than small.
 
 ## 51. The "trace not exported" path
 

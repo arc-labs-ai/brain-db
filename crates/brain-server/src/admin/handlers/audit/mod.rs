@@ -10,7 +10,7 @@
 //! **Scope.** With `?shard=N` omitted the query is **deployment-wide**: it
 //! fans out to every shard and merges their pages into the single global
 //! order the selected index implies. Passing `?shard=N` slices a single
-//! shard (back-compat). `by=memory` is always single-shard — a `MemoryId`
+//! shard. `by=memory` is always single-shard — a `MemoryId`
 //! encodes its owning shard in its high bits, so the handler routes
 //! straight to that shard and never fans out.
 //!

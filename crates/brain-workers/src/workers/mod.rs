@@ -1,5 +1,11 @@
-//! Twelve concrete workers. Each is a peer module here; the crate root
+//! The concrete workers. Each is a peer module here; the crate root
 //! re-exports the public surface.
+//!
+//! There are more modules here than there are [`WorkerKind`] variants:
+//! `hype` is not independently scheduled. The extractor worker owns it
+//! and spawns it per shard.
+//!
+//! [`WorkerKind`]: crate::config::WorkerKind
 
 use brain_core::MemoryId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -26,6 +32,7 @@ pub mod hype;
 pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
 pub mod predicate_gc;
+pub mod question_bridge;
 pub mod schema_migration;
 pub mod slot_reclaim;
 pub mod snapshot;

@@ -1,12 +1,21 @@
 //! Worker configuration.
 //!
-//! `WorkerKind` enumerates the 12 workers. `WorkerConfig` is the shared
-//! bag of knobs every worker shares; per-worker configs add their own
-//! fields on top.
+//! `WorkerKind` enumerates every shipped worker — one variant per
+//! scheduler registry key. `WorkerConfig` is the bag of knobs every
+//! worker shares; per-worker configs add their own fields on top.
+//!
+//! [`WorkerConfig::defaults_for`] is the single source of truth for
+//! which workers run without operator configuration. Three ship
+//! disabled — [`WorkerKind::StatementReclaim`],
+//! [`WorkerKind::PredicateGc`] and [`WorkerKind::EntityGc`], the
+//! reclaimers an operator opts into. A fourth,
+//! [`WorkerKind::SupersessionSweeper`], is scheduled but inert until a
+//! non-zero retention is configured.
 
 use std::time::Duration;
 
-/// — one variant per shipped worker.
+/// One variant per shipped worker. [`WorkerKind::name`] is the
+/// scheduler's registry key, so two workers can never share a name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum WorkerKind {
     Decay,
@@ -25,11 +34,15 @@ pub enum WorkerKind {
     Backfill,
     ForgetCascade,
     SchemaMigration,
+    /// Hard-deletes superseded statements past the configured retention.
+    /// Scheduled by default but inert: retention defaults to 0, which
+    /// means keep superseded statements forever. It sweeps nothing until
+    /// an operator sets a non-zero retention.
     SupersessionSweeper,
     /// Physically reclaims retracted statement rows (and their
     /// secondary-index + evidence-overflow entries) once the retract
     /// grace period elapses. **Off by default** — enabled via the
-    /// worker's `[workers.<w>].enabled` TOML knob (C2). Closes the
+    /// worker's `[workers.<w>].enabled` TOML knob. Closes the
     /// tombstone-grace-then-reclaim loop on the statement side, the way
     /// slot reclamation does for memories.
     StatementReclaim,
@@ -42,6 +55,11 @@ pub enum WorkerKind {
     AuditLogSweeper,
     LlmCacheSweeper,
     StaleExtractionDetector,
+    /// Tombstones entities with no inbound references once a grace
+    /// period elapses, and writes an audit row. It never deletes a row:
+    /// physical reclamation rides the shared tombstone-grace-then-reclaim
+    /// flow. **Off by default** — enabled via
+    /// `[workers.entity_gc] enabled`.
     EntityGc,
     /// Derives `SimilarTo` edges from HNSW knn after each successful
     /// ENCODE. Turns the substrate's static vector store into a graph

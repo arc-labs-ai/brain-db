@@ -21,13 +21,10 @@ pub struct ClassifierConfig {
     /// classifier model is configured — the extractor will run in
     /// degraded mode.
     pub model_path: Option<PathBuf>,
-    /// Inference device. v1: `Device::Cpu`.
+    /// Inference device. Defaults to `Device::Cpu`.
     pub device: Device,
-    /// Tensor dtype. v1 default: `DType::F32` — exercises every candle
-    /// kernel without F16/F32 broadcasting edge cases that surface in
-    /// the GLiNER head's add/matmul mix. F16 halves memory but trips
-    /// over a `dtype mismatch in add` panic inside the BiLSTM today;
-    /// keep F32 until the head is audited end-to-end for F16 cleanliness.
+    /// Tensor dtype. Defaults to `DType::F32`. F16 is not supported: the
+    /// BiLSTM panics with `dtype mismatch in add` under it.
     pub dtype: DType,
     /// Tokens past this length are truncated. Default 384 (matches
     /// `gliner_config.json`).
@@ -39,7 +36,7 @@ pub struct ClassifierConfig {
 }
 
 impl ClassifierConfig {
-    /// Default config — model unloaded, CPU, F16.
+    /// Default config — model unloaded, CPU, F32.
     #[must_use]
     pub fn unloaded() -> Self {
         Self {

@@ -72,7 +72,7 @@ For 1M memories: ~150 MB.
 - `space_id` — owning agent (the inner half of the owner scope). Searches typically filter by agent.
 - `session_id` — bucket the memory belongs to (one of an space's sessions).
 
-The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)` owner scope lives on the row value and is the leading prefix of the per-tenant `memories_by_agent_timeline` index ([`02_table_layout.md`](02_table_layout.md) §4), so a timeline scan for one `(namespace, space)` can never traverse another tenant's rows.
+The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)` owner scope lives on the row value and is the leading prefix of the per-tenant `memories_by_space_timeline` index ([`02_table_layout.md`](02_table_layout.md) §4), so a timeline scan for one `(namespace, space)` can never traverse another tenant's rows.
 - `slot_id` and `slot_version` — locate the vector in the arena. Version disambiguates reused slots.
 
 #### 2.2 Kind
@@ -107,13 +107,17 @@ The fingerprint of the model that produced this memory's vector. Used for cross-
 
 #### 2.7 Flags (bit-packed)
 
-| Bit | Meaning |
-|---|---|
-| 0 | Active (1) vs tombstoned (0) |
-| 1 | Hard-forgotten (vector zeroed) |
-| 2 | Pinned (won't be auto-evicted) |
-| 3 | Reserved for staleness flag (set if vector hasn't been re-embedded after model change) |
-| 4-31 | Reserved |
+| Bit | Constant | Meaning |
+|---|---|---|
+| 0 | `ACTIVE` | Active (1) vs tombstoned (0) |
+| 1 | `HARD_FORGOTTEN` | Vector was zeroed by a hard FORGET |
+| 2 | `PINNED` | Inert. See below |
+| 3 | `STALE` | Vector is stale: the model fingerprint changed and the memory has not been re-embedded |
+| 4–31 | `RESERVED_MASK` | Reserved |
+
+Bit 3 is a live flag, not a reservation — `STALE` is defined and set.
+
+Bit 2 is **inert**: `PINNED` is defined and nothing in the engine reads it. It would protect a memory from eviction, and **there is no eviction** — nothing removes a memory for capacity pressure or low salience. Removal is always an explicit FORGET followed by tombstone and, after the grace window, slot retirement. Decay clamps salience at a floor of 0.05 and erases nothing. So the bit is reserved space with a name, and setting it changes no behaviour.
 
 #### 2.8 Edge counts
 
@@ -127,25 +131,35 @@ The fingerprint of the model that produced this memory's vector. Used for cross-
 
 The most common access. O(log N) lookup.
 
-#### 3.2 By agent
+#### 3.2 By space
 
-To list an space's memories: a range scan of `memories` by MemoryId range corresponding to the agent. Since MemoryIds encode their shard in the high bits, this is a tight range.
+A `MemoryId` is **shard**-clustered, not space-clustered: `shard_id` leads, then `slot_id`, then `version`. So within a shard, ids are slot-ordered — roughly creation order — and a space's memories are scattered across that slot space. A key range cannot isolate one space.
 
-Note — looking at the MemoryId layout ([02.02 Memory](../02_data_model/02_memory.md)) — MemoryIds are not strictly space-clustered. The shard_id_runtime is in the high bits, then slot_id, then slot_version. So MemoryIds within a shard are slot-id-ordered (which is roughly creation-time-ordered).
+The auxiliary index this needs **exists**: `memories_by_space_timeline`, keyed on a scope-prefixed composite whose leading field is `(namespace_id, space_id)`. A timeline scan for one `(namespace, space)` is therefore a contiguous range that cannot traverse another tenant's rows.
 
-To list an space's memories, an auxiliary index would be required. Brain does not currently have one in the table layout above; an `(SpaceId, MemoryId) → ()` index table would need to be added. This is an open question.
-
-In v1, listing an space's memories means scanning all memories in the shard and filtering by space_id. For shards with thousands of spaces, this is wasteful. For shards with one or few spaces per shard, it's fine.
+That index is what the single-space exact-scan lane range-scans before resolving each candidate's vector ([09.02](../09_indexing/02_hnsw_operations.md) §24), which is also where the per-space size gate lives.
 
 #### 3.3 By session
 
-`(SpaceId, SessionId, MemoryId) → ()` index would enable this efficiently. Same open question as agent index.
+There is no `(SpaceId, SessionId, MemoryId)` index, and the read paths do not want one.
 
-For v1, `RECALL` with a session filter applies the filter post-search; no metadata-side index is used for it.
+On the vector lane, session is one predicate in the per-candidate admission closure — and a free one, because the closure already reads the full `MemoryMetadata` row for the space, kind and created-at checks, so `session_id` is a field it has in hand. The cost stays bounded by HNSW visits rather than by corpus size ([09.05](../09_indexing/05_filtering.md) §4).
+
+On the lexical lane, session **is** indexed: `memory_text.tantivy/` carries a `session` u64 field as `INDEXED | FAST`, so the front filter narrows to one session as a term filter before any expensive stage runs ([`06_tantivy_layout.md`](06_tantivy_layout.md) §2).
+
+`sessions` and `session_by_scope` serve the session *registry* — `SESSION_LIST` ordered by activity — not memory lookup.
 
 #### 3.4 Range scans by time
 
-UUIDv7's time-ordered prefix means range scans by MemoryId approximate range scans by creation time. "Memories created since X" is a tight range scan starting from a synthetic MemoryId derived from X.
+**A `MemoryId` carries no timestamp**, so there is no synthetic id to derive from a time and no key range that means "since X". The layout is `shard_id` (u16), `slot_id` (u48), `version` (u32), reserved — see [`02_table_layout.md`](02_table_layout.md) §2.
+
+What a keyed scan gives you is slot order within one shard, which approximates creation order because slots come from a monotonic counter. That is enough to iterate a shard oldest-first; it is not enough to seek to a time.
+
+Time-bounded reads go through a field or an index instead:
+
+- `created_at_ms` on the row, which is what the vector lane's `created_at_ms` filter compares against.
+- `memories_by_space_timeline`, the per-tenant timeline index, whose key is scope-prefixed and carries the timestamp.
+- `statements_by_event_time` for the statement side.
 
 ### 4. Updates
 
@@ -885,12 +899,9 @@ Earlier drafts considered a refcount table (so a single stored text could back N
 
 ### 7. Text size limits
 
-The text byte size is configurable:
+**There is no `[memory]` config section and no `max_text_bytes` key.** The top-level config uses `deny_unknown_fields`, so a TOML file naming either is a boot failure, not a default.
 
-```
-[memory]
-max_text_bytes = 1048576    # 1 MB default
-```
+What actually bounds a memory's text is the wire frame: `MAX_PAYLOAD_BYTES` is `(1 << 24) - 1` — 16 MiB less one byte — enforced by the header's 24-bit length field. The ENCODE handler applies no byte cap of its own. (Other client-supplied strings *are* capped per field — entity names and session titles at 256 bytes, audit reasons at 4 KiB, statement values at 64 KiB, query text at 16 KiB, a schema document at 1 MiB — but memory text is not among them.)
 
 Practical limits:
 
@@ -961,22 +972,17 @@ For 10M memories: ~5 GB.
 
 Text typically dominates the metadata store's disk footprint. Operators planning capacity should size for text at the expected average size.
 
-### 14. The "store-text=no" mode
+### 14. There is no "store-text=no" mode
 
-For deployments that don't want text stored in Brain (e.g., text is in another system; Brain just holds vectors):
+**No `store_text` key exists, and there is no `[memory]` section to put one in.**
+Brain always writes a memory's text to `texts`, and the top-level config's
+`deny_unknown_fields` turns an attempt to disable that into a boot failure.
 
-```
-[memory]
-store_text = false
-```
-
-In this mode:
-- The wire protocol's ENCODE still requires text (so Brain can embed it).
-- After embedding, the text is discarded — not written to `texts`.
-- RECALL responses can't return text.
-- Migration can't re-embed (it would need the text); migration is unsupported in this mode.
-
-The mode is a niche optimization. Most deployments store text.
+The mode would not be free if it existed: a hard FORGET zeroes the stored text
+and the plaintext-derived vector precisely because the text is the thing that
+has to be destroyable, re-extraction reads the text, and the statement index
+rebuilds from `subject + predicate + object` text rather than from a stored
+vector. Several paths read `texts` and none of them has a vector-only fallback.
 
 ### 15. Text vs metadata coupling
 

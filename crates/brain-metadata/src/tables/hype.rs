@@ -1,8 +1,11 @@
-//! HyPE family — 1 table.
+//! HyPE family — 2 tables.
 //!
 //! - [`HYPE_QUESTION_VECTORS_TABLE`] — durable hypothetical-question
 //!   embeddings, the source from which the in-RAM HyPE HNSW is rebuilt
 //!   on boot.
+//! - [`HYPE_NEIGHBORHOOD_HASH_TABLE`] — the per-memory neighbourhood
+//!   hash the worker compares against to decide whether a memory's
+//!   questions need regenerating.
 //!
 //! HyPE ("Hypothetical Prompt Embeddings") is a write-time bridge for
 //! the query↔memory phrasing gap: an LLM generates several questions

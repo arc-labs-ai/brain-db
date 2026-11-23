@@ -2,15 +2,13 @@
 //!
 //! `OpsContext` hands out the writer as a trait object, but the unified write
 //! path is not part of that trait: `submit(Write)`, the idempotency cache and
-//! the phase acks all live on the concrete [`RealWriterHandle`]. So every
-//! handler on the unified path has to recover the concrete type first, and
-//! sixteen of them did — through a `pub(crate)` helper that lived in `link.rs`
-//! and carried a `_pub` suffix marking that it had been widened for exactly
-//! that reach-around. Nothing about recovering a writer handle belongs to
-//! LINK; `link.rs` was just the first module to migrate.
+//! the phase acks all live on the concrete [`RealWriterHandle`]. Every handler
+//! that writes therefore has to recover the concrete type first, and does it
+//! through `real_writer_handle`.
 //!
-//! The module boundary is "how a handler gets the concrete writer it submits
-//! through", not "whichever handler migrated to the unified path first".
+//! A context whose writer is some other `WriterHandle` impl (a test
+//! double) cannot serve the unified path at all, so the recovery fails
+//! loudly rather than silently degrading the write.
 
 use crate::context::OpsContext;
 use crate::error::OpError;

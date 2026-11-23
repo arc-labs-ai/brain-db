@@ -454,7 +454,6 @@ mod tests {
     use crate::wal::record::Lsn;
     use crate::wal::segment::{glommio_run, FAIL_NEXT_FLUSH_DURABLE, FLUSH_DURABLE_CALLS};
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
 
     fn uuid(byte: u8) -> [u8; 16] {
         [byte; 16]
@@ -590,8 +589,7 @@ mod tests {
         // single counter local to the test future (no Mutex needed).
         let dir = tempfile::tempdir().unwrap();
         let path = segment_path(dir.path(), 0);
-        let before = FLUSH_DURABLE_CALLS.load(Ordering::SeqCst);
-        glommio_run(move || async move {
+        let flushes = glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
             let committer = std::rc::Rc::new(GroupCommitter::start(
                 seg,
@@ -621,6 +619,7 @@ mod tests {
             };
             let seg = committer.shutdown().await.unwrap();
             seg.close().await.unwrap();
+            FLUSH_DURABLE_CALLS.with(|calls| calls.get())
         });
 
         let reader = WalReader::open(dir.path(), uuid(1)).unwrap();
@@ -629,11 +628,10 @@ mod tests {
 
         // Group-commit invariant: 50 concurrent appends produce far fewer
         // fsyncs than 50.
-        let after = FLUSH_DURABLE_CALLS.load(Ordering::SeqCst);
         assert!(
-            after - before < 50,
+            flushes < 50,
             "50 concurrent appends produced {} flush_durable calls; expected < 50",
-            after - before
+            flushes
         );
     }
 
@@ -641,8 +639,7 @@ mod tests {
     fn queued_overlapping_records_share_one_flush() {
         let dir = tempfile::tempdir().unwrap();
         let path = segment_path(dir.path(), 0);
-        let before = FLUSH_DURABLE_CALLS.load(Ordering::SeqCst);
-        glommio_run(move || async move {
+        let flushes = glommio_run(move || async move {
             let seg = fresh_segment(path, 0, 1).await;
             let committer = GroupCommitter::start(
                 seg,
@@ -657,9 +654,9 @@ mod tests {
             }
             let seg = committer.shutdown().await.unwrap();
             seg.close().await.unwrap();
+            FLUSH_DURABLE_CALLS.with(|calls| calls.get())
         });
-        let after = FLUSH_DURABLE_CALLS.load(Ordering::SeqCst);
-        assert_eq!(after - before, 1);
+        assert_eq!(flushes, 1);
     }
 
     // ----- Shutdown / Drop ----------------------------------------------

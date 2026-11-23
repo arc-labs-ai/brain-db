@@ -8,10 +8,16 @@ Admin operations are exposed as HTTP routes under `/v1/*` on a dedicated **loopb
 
 Authentication is required: admin keys are distinct from agent keys (see §12). Bind the listener to loopback or front it with mTLS; the surface is operationally sensitive.
 
+**Every parameter on this plane is a query parameter, not a JSON body**, except
+the routes that genuinely carry one (`POST /v1/api-keys`,
+`POST /v1/snapshots/{id}/restore`, the backfill routes). A body sent to a
+query-parameter route is **read and discarded**, and `?shard=` defaults to
+shard 0 — so a `-d '{"shard":3}'` silently operates on shard 0:
+
 ```bash
 curl -s http://127.0.0.1:9092/v1/shards
-curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
-curl -s -X POST http://127.0.0.1:9092/v1/snapshots -d '{"name":"my-snapshot"}'
+curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
+curl -s -X POST 'http://127.0.0.1:9092/v1/snapshots?shard=3'
 ```
 
 Health and metrics live on a separate **public listener** (`[server] metrics_addr`, default `127.0.0.1:9091`), which carries exactly three routes and no authentication: `GET /healthz` (liveness — is the accept loop running), `GET /readyz` (readiness — `200` with `{"ready":true,"shards":N,"alive":N}` iff the node has at least one shard and every shard's executor is still draining, `503` otherwise), and `GET /metrics` (Prometheus text exposition). Database-wide counters (shard count, WAL size, HNSW node counts, request rates) come from `GET /metrics`; a dedicated JSON stats-summary route is not implemented.
@@ -71,17 +77,37 @@ metrics exposition, and per-shard detail is on `GET /v1/shards`.
 
 ### Info
 
-Version, build info, and a configuration summary are returned by `GET /v1/config` (see §7), alongside the running configuration.
+`GET /v1/config` returns the **loaded configuration** and nothing else (see
+§7), with secrets redacted — `admin.token`, `llm.credentials.kek`, and any key
+named `api_key` / `token` / `secret` / `password` / `kek` or ending in `_key`,
+at any depth. It carries no version and no build info.
+
+Version and build identity come from `brain_build_info{version=,git_commit=}`
+in the metrics exposition, or from `brain-server --version` on the host. There
+is no `/v1/info` route.
 
 ## 4. Maintenance operations
 
 ### Rebuild ANN
 
 ```bash
-curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
+curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
+# → 201 {"entries":104233,"elapsed_ms":8411,"shard":3}
 ```
 
-Triggers an immediate HNSW rebuild on the shard. Async; the call returns a job handle immediately. There is no progress metric — `brain_hnsw_rebuild_*` is a deferred family (`crates/brain-server/src/metrics/mod.rs:31-40`). Watch `brain_worker_cycles_total{worker="hnsw_maintenance"}` and `brain_hnsw_node_count` for the shard, and `brain_hnsw_tombstone_ratio` to confirm the rebuild did its job.
+Rebuilds the shard's memory HNSW from redb — the authoritative write-time
+vectors, not the arena, which the live write path never touches.
+
+**The call is synchronous.** It awaits the rebuild and answers `201` with the
+result: entry count, elapsed milliseconds, and the shard. There is no job
+handle and no job id, so size the client's timeout to the rebuild rather than
+expecting to poll. `shard` is a **query parameter**; omitting it rebuilds shard
+0, and an index out of range is a `404`.
+
+There is no progress metric — `brain_hnsw_rebuild_*` is a deferred family
+(`crates/brain-server/src/metrics/mod.rs:31-40`). From outside the call, watch
+`brain_hnsw_node_count` and `brain_hnsw_tombstone_ratio` for the shard; the
+tombstone ratio dropping is the confirmation the rebuild did its job.
 
 ### GC
 
@@ -144,18 +170,40 @@ internals, so it is logged rather than returned
 ### Restore a snapshot
 
 ```bash
-curl -s -X POST http://127.0.0.1:9092/v1/snapshots/pre-upgrade-2026-05-07/restore
+curl -s -X POST 'http://127.0.0.1:9092/v1/snapshots/7/restore?shard=3' \
+  -H 'content-type: application/json' -d '{"confirm":true}'
 ```
 
-Restores from a snapshot. **Destructive** — current data is lost. The restore is gated server-side; send the confirmation field the server requires (e.g. `-d '{"confirm":true}'`).
+Restores one shard from one of its own snapshot bundles. **Destructive** — it
+overwrites that shard's `arena.bin`, `metadata.redb` and `wal/`, and the next
+spawn replays the bundled WAL to the snapshot LSN.
+
+Four things the route insists on, each a different failure:
+
+- The path segment is the **numeric snapshot id**, the `id` the create call
+  returned. A name is `400 snapshot id must be a u64` — there are no snapshot
+  names anywhere in the API.
+- `?shard=N` selects the shard, and **omitting it restores shard 0**.
+- The body must be exactly `{"confirm": true}`; an empty body or anything else
+  is a `400`.
+- **The shard must be offline.** Restore places files and then lets normal
+  recovery run; it never hot-swaps a live mmap or an open redb file. While the
+  shard is serving it answers **`409 Conflict`** with the offline-restore
+  instruction, after verifying the bundle (BLAKE3 of every file plus a
+  `shard_uuid` match) without touching the data directory
+  (`crates/brain-server/src/admin/handlers/snapshot/restore.rs:1-17`).
+
+A bundle whose `shard_uuid` does not match the target is refused: restore is
+same-shard recovery, not a way to move or clone a shard.
 
 ### Delete a snapshot
 
 ```bash
-curl -s -X DELETE http://127.0.0.1:9092/v1/snapshots/my-snapshot
+curl -s -X DELETE 'http://127.0.0.1:9092/v1/snapshots/7?shard=3'
 ```
 
-Removes a snapshot.
+Removes one snapshot. Numeric id, and `?shard=N` — omitting it deletes from
+shard 0.
 
 ## 6. Worker operations
 
@@ -181,19 +229,34 @@ There is no `next_run`: a worker's next tick is its interval from `last_run`,
 and the fields that matter for triage are `pending_work` (the backlog estimate),
 `errors` / `panics`, and `paused`.
 
-That interval is **fixed in the binary, per worker kind**
-(`crates/brain-workers/src/config.rs:152-228`), and is not operator-tunable.
-The `[workers] *_interval_sec` keys are parsed and validated, but eleven of
-them reach no scheduler at all — a test enumerates that set and asserts its
-size so the condition stays deliberate
-(`crates/brain-server/src/config/mod.rs:2078-2145`). The scheduler also reads
-the interval once before entering its loop
-(`crates/brain-workers/src/scheduler.rs:377`, `:462`), so nothing moves a
-cadence at runtime either. Reading one of those keys back from
-`GET /v1/config` reports what the file says, **not** what the scheduler is
-doing.
+Each worker kind has a **built-in default** interval
+(`crates/brain-workers/src/config.rs:152-228`), and eleven of them are
+**operator-tunable** through `[workers] *_interval_sec`. The key is resolved
+against the kind's default by `WorkersConfig::maintenance_worker_configs()`
+(`crates/brain-server/src/config/mod.rs:666-674`), ferried into the per-shard
+spawn config (`crates/brain-server/src/lib.rs:761`), and applied per worker by
+`register_phase8_workers`, which reads the kind off the instance so a cadence
+cannot be paired with the wrong worker
+(`crates/brain-server/src/shard/mod.rs:2692-2734`). An omitted key leaves its
+worker on the built-in cadence. `access_boost` is the twelfth registered
+maintenance worker and has no key — twelve workers, eleven keys.
 
-The levers that do work are the three control actions below.
+Two limits on that tunability:
+
+- **It is restart-only.** The scheduler reads the interval once into `cfg`
+  before entering its loop and sleeps on `cfg.interval` every iteration
+  (`crates/brain-workers/src/scheduler.rs:377`, `:462`), and `POST /v1/config`
+  refuses every key but `monitoring.logging.level`. Changing a cadence means
+  editing the file and restarting.
+- **It moves only the cadence.** A `[workers]` interval cannot enable or
+  disable a worker, change its batch size, or change its max runtime; a test
+  asserts each of those separately
+  (`crates/brain-server/src/config/mod.rs:2146-2286`).
+
+So `GET /v1/config` reporting a cadence key does describe what the scheduler is
+doing — as of the last restart.
+
+`run-now` below is the only way to make a worker act off-cadence without one.
 
 The fan-out is **partial-tolerant and says so**. If some shards answer and
 others fail, the status is `207 Multi-Status` with a top-level `errors` array
@@ -292,22 +355,46 @@ observe. `BRAIN_LOG` sets the same filter at boot.
 ### Query audit log
 
 ```bash
+# By time window. since/until are UNIX NANOSECONDS, not dates.
 curl -s -G http://127.0.0.1:9092/v1/audit \
-  --data-urlencode 'since=2026-05-01' \
-  --data-urlencode 'until=2026-05-07' \
-  --data-urlencode 'space=<space-id>'
+  --data-urlencode 'by=time' \
+  --data-urlencode 'since=1762000000000000000' \
+  --data-urlencode 'until=1763000000000000000' \
+  --data-urlencode 'limit=100'
+
+# By memory — always single-shard, since a MemoryId encodes its owner.
+curl -s -G http://127.0.0.1:9092/v1/audit --data-urlencode 'by=memory' \
+  --data-urlencode 'memory=<hex MemoryId>'
 ```
 
-Returns audit log entries matching the filter.
+`by=` is required and selects the index: `memory` (`memory=<hex MemoryId>`),
+`extractor` (`extractor=<u32>`), `time` (`since`/`until` over the extractor
+audit) or `resolution` (`since`/`until` over the entity-resolution audit).
+`since` defaults to `0` and `until` to `u64::MAX`; `limit` defaults to 100 and
+caps at 1000; `cursor=` pages.
+
+**There is no `space=` selector**, and no per-tenant scoping of any kind: the
+admin token owns the deployment, so the route is deployment-wide. With
+`?shard=N` omitted it fans out to every shard and merges into the global order
+the selected index implies, carrying a compound cursor bound to the shard count
+it was minted under — replaying one against a different topology is a `400`.
+The namespace a row is billed to is a **field on the row**, which is how a
+per-tenant total is produced without a tenant filter
+(`crates/brain-server/src/admin/handlers/audit/mod.rs:1-46`).
 
 ### Export audit log
 
 ```bash
-curl -s -X POST http://127.0.0.1:9092/v1/audit/export \
-  -d '{"output":"/backup/audit-2026-05.jsonl"}'
+curl -s -G http://127.0.0.1:9092/v1/audit/export \
+  --data-urlencode 'by=time' \
+  --data-urlencode 'since=1762000000000000000' > audit.json
 ```
 
-Exports audit logs to a file. For long-term archival.
+A **`GET`** over the same selection, and it writes nothing: there is no
+`output` field and no server-side file. The rows come back in the response, so
+redirect it yourself. It ignores `limit`, walks fixed 1000-row pages
+internally, and returns up to 100 000 rows in one array — a `next_cursor` only
+if that ceiling is hit.
 
 ## 9. Diagnostic operations
 
@@ -323,8 +410,12 @@ CPU profiler for a shard's Glommio executor is not built.
 
 Profile from outside the process instead — `perf record` / `perf top` against
 the `brain-shard-<id>` thread, which is named precisely so it can be picked out
-(`crates/brain-server/src/shard/mod.rs:3113`). A shard is pinned to one core
-when a cpu is assigned, so the thread and the core are interchangeable targets.
+(`crates/brain-server/src/shard/mod.rs:3164`).
+
+**Target the thread, not a core.** A shard's executor is `Placement::Unbound`
+and no configuration key asks for a pinned shard
+(`crates/brain-server/src/shard/mod.rs:2948-2952`), so the shard can be
+scheduled anywhere and a hot core does not identify a hot shard.
 
 ### Debug snapshot
 
@@ -334,12 +425,22 @@ curl -s 'http://127.0.0.1:9092/v1/diagnostics/debug-snapshot?shard=3' > debug.js
 
 A **GET** with a query parameter — no body, and no `output` field; the snapshot
 comes back in the response, so redirect it to a file yourself
-(`crates/brain-server/src/admin/router.rs:270-274`,
-`crates/brain-server/src/admin/handlers/diagnostics/debug_snapshot.rs:1-2`).
+(`crates/brain-server/src/admin/router.rs:266-272`,
+`crates/brain-server/src/admin/handlers/diagnostics/debug_snapshot.rs:1-17`).
 
-It captures a **partial** snapshot of one shard's runtime state — pending
-requests from the dispatch-queue depth, and the in-memory state summary. As
-with the other `?shard=` routes, omitting the parameter reports on shard 0.
+It captures a **partial** snapshot of one shard's runtime state, and says so:
+the response carries `"partial":true` and a `deferred` array naming the fields
+that are not populated. What it does carry is the worker scheduler snapshot,
+`pending_requests` from the dispatch-queue depth, `derivation_queue` from the
+extraction backlog, and an in-memory state summary from the HNSW and storage
+stats — which is where a **live** entry count comes from, since no metric
+reports one.
+
+`pending_requests` and `derivation_queue` are deliberately separate: the first
+is requests waiting milliseconds for the executor, the second is memories
+waiting minutes to hours to become graph.
+
+As with the other `?shard=` routes, omitting the parameter reports on shard 0.
 
 For deep debugging, paired with `perf` from outside the process.
 
@@ -498,9 +599,18 @@ curl -s -X DELETE http://127.0.0.1:9092/v1/api-keys/<key-hash-hex> \
   -H "Authorization: Bearer $BRAIN__ADMIN__TOKEN"
 ```
 
-`permissions` is either a list of names or a raw `u32` bitfield. Names are matched case-insensitively and cover the single bits — `ENCODE`, `RECALL`, `FORGET`, `LINK`, `SCHEMA_UPLOAD`, `ADMIN`, `ACT_AS`, `LLM_CREDENTIAL` — plus the bundles `STANDARD_SPACE`, `READ_ONLY`, `READ_WRITE` and `FULL` (`crates/brain-server/src/admin/handlers/api_keys.rs:72-98`). An unknown name is refused rather than silently dropped. `org_id_hex`, `user_id_hex`, `may_act` and `service_principal` are optional. The reply carries the raw secret once and never again.
+`permissions` is either a list of names or a raw `u32` bitfield. Names are matched case-insensitively and cover **exactly twelve** values — the single bits `ENCODE`, `RECALL`, `FORGET`, `LINK`, `SCHEMA_UPLOAD`, `ADMIN`, `ACT_AS`, `LLM_CREDENTIAL`, plus the bundles `STANDARD_SPACE`, `READ_ONLY`, `READ_WRITE` and `FULL` (`crates/brain-server/src/admin/handlers/api_keys.rs:72-98`). An unknown name is refused rather than silently dropped — there is **no `SUBSCRIBE` permission**, so naming one is a `400`.
 
-There is no `agent` field: a key names a space, and the space is the identity.
+The body's whole field set is `space_id_hex` and `namespace` (required),
+`permissions`, and the optional `org_id_hex`, `user_id_hex`, `may_act` and
+`service_principal` (`crates/brain-server/src/admin/handlers/api_keys.rs:30-62`).
+The reply carries the raw secret once and never again — capture it at mint, because
+it is unrecoverable afterwards.
+
+**There is no `agent` field and no `user` field on the mint body.** A key names
+a space, and the space is the identity; `user_id_hex` is a 16-byte audit tag,
+not a name. The body is not `deny_unknown_fields`, so an invented `"agent"` key
+is silently ignored rather than refused — which is why it is worth stating.
 
 #### The `ACT_AS` permission and the `may_act` allowlist
 
@@ -514,7 +624,8 @@ gateway — never a normal agent key.
 
 An `ACT_AS` key MUST carry a **`may_act` allowlist**: the set of namespaces the
 principal may impersonate within. It is stored as a field on the key's row in
-the `api_keys` table (alongside `namespace`, `agent`, `permissions`), and Brain
+the `api_keys` table (`crates/brain-metadata/src/tables/api_keys.rs:102`,
+alongside `namespace` and `permissions`), and Brain
 honors an `act_as` request **only** when the target namespace is in this
 allowlist. A principal can never act as a namespace outside its `may_act` set,
 and the mint never crosses its own namespace boundary — cross-tenant isolation
@@ -537,20 +648,27 @@ transport, never to a tenant key.
 ```jsonc
 // Mint an edge/gateway service principal that may act for two named tenants:
 {
-  "namespace": "edge",             // the principal's own home namespace
-  "agent": "arc-gateway",
-  "permissions": ["encode", "recall", "forget", "ACT_AS"],
-  "may_act": ["acme", "globex"]    // the namespaces it may impersonate within
+  "space_id_hex": "00000000000000000000000000000001",
+  "namespace": "edge",                  // the principal's own home namespace
+  "permissions": ["ENCODE", "RECALL", "FORGET", "ACT_AS"],
+  "may_act": ["acme", "globex"],        // namespaces it may impersonate within
+  "service_principal": true
 }
 
 // Or a front-door principal that may act for ANY tenant (multi-tenant SaaS):
 {
+  "space_id_hex": "00000000000000000000000000000001",
   "namespace": "edge",
-  "agent": "arc-gateway",
-  "permissions": ["encode", "recall", "forget", "ACT_AS"],
-  "may_act": ["*"]                 // wildcard: any namespace, resolved per request
+  "permissions": ["ENCODE", "RECALL", "FORGET", "ACT_AS"],
+  "may_act": ["*"],                     // wildcard, resolved per request
+  "service_principal": true
 }
 ```
+
+`service_principal: true` is required for the wildcard: it defaults to `false`,
+and the customer-facing path refuses `may_act = ["*"]` without it, since a
+wildcard customer key is a cross-tenant hole
+(`crates/brain-server/src/admin/handlers/api_keys.rs:54-61`).
 
 **Observability.** Emit and track `act_as` ops per
 `(service_principal → target namespace)`. A sudden fan-out — one principal
@@ -560,25 +678,32 @@ analogue of Kubernetes impersonation auditing.
 
 ### 12.1 Scope-bound API keys
 
-Authentication is **mandatory** on every data-plane connection, and identity is derived 100% from the key. There is no anonymous mode, no default agent, and no default namespace. The server reads the connection's effective `(namespace, agent, permissions)` — plus a non-authoritative `user` audit tag — from the key resolved at AUTH; it never trusts a client-supplied `space_id` or `namespace` on the wire. A connection with no key, an unresolvable key, or a revoked key is rejected at AUTH (`Unauthenticated`).
+Authentication is **mandatory** on every data-plane connection, and identity is derived 100% from the key. There is no anonymous mode, no default space, and no default namespace. The server reads the connection's effective `(namespace, space, permissions)` — plus a non-authoritative `user_id` audit tag — from the key resolved at AUTH; it never trusts a client-supplied `space_id` or `namespace` on the wire. A connection with no key, an unresolvable key, or a revoked key is rejected at AUTH (`Unauthenticated`).
 
-Minting binds the scope to the key at issuance time:
+Minting binds the scope to the key at issuance time. The body's real shape:
 
 ```jsonc
 {
-  "key_id": "...",
+  "space_id_hex": "...",      // 16-byte space id as 32 hex chars; the identity
   "namespace": "acme",        // tenant boundary; interned (created) if new
-  "agent": "support-bot",     // application within the namespace
-  "user": "...",              // optional, non-authoritative audit tag
-  "permissions": ["encode", "recall", "subscribe"]
+  "user_id_hex": "...",       // optional 16-byte, non-authoritative audit tag
+  "permissions": ["ENCODE", "RECALL"]
 }
 ```
 
-This closes the agent-impersonation surface: an authenticated client at one `agent` cannot construct a request claiming a different `agent` (or another `namespace`) and have the server honor it. Every shard-side handler reads the bound scope from the connection's session state, not from the request payload.
+The scope the connection ends up carrying is `(namespace, space,
+permissions)`, derived from this row at AUTH.
 
-**Provisioning is the only way identity enters the system.** Minting a key creates/interns its namespace and binds its agent; the data plane never creates identity. The mint route itself is gated by the operator admin secret (above), so identity creation is an operator privilege, not an agent one.
+This closes the impersonation surface: an authenticated client bound to one space cannot construct a request claiming a different space (or another namespace) and have the server honor it. Every shard-side handler reads the bound scope from the connection's session state, not from the request payload. The one sanctioned exception is `act_as`, which needs the `ACT_AS` bit and stays inside the key's `may_act` allowlist.
 
-The key-issuance flow + the `api_keys` redb table live under `crates/brain-server/src/admin/api_key.rs`; operator UX for key rotation rides on the `/v1/api-keys` routes.
+**Provisioning is the only way identity enters the system.** Minting a key creates/interns its namespace and binds its space; the data plane never creates identity. The mint route itself is gated by the operator admin secret (above), so identity creation is an operator privilege, not a tenant one.
+
+The key store is its own redb file, `api_keys.redb`, directly under the data
+directory rather than inside any shard: the table definitions and the
+`ApiKeyRow` are `crates/brain-metadata/src/tables/api_keys.rs`, and the mint /
+resolve / revoke flow is `crates/brain-metadata/src/api_keys/mod.rs`. The HTTP
+surface over it is `crates/brain-server/src/admin/handlers/api_keys.rs`, and
+operator UX for key rotation rides on the `/v1/api-keys` routes.
 
 ## 13. Dry runs
 
@@ -590,8 +715,8 @@ stays on loopback.
 Where a dry run does exist, it is a worker control, not an HTTP flag. Two
 sweepers take `dry_run` in their config sections and log what they would reclaim
 instead of reclaiming it — the supersession sweeper
-(`crates/brain-server/src/config/mod.rs:664`) and the predicate GC
-(`:711`):
+(`crates/brain-server/src/config/mod.rs:730`) and the predicate GC
+(`:777`):
 
 ```toml
 [workers.predicate_gc]
@@ -645,14 +770,29 @@ own wire reads.
 
 ## 16. The "background ops" tracking
 
-Async operations (rebuild, restore, etc.) return a job ID in the response body:
+**There are no job ids on this plane.** No admin route returns one, and no
+status route would accept one. Long operations are of two kinds:
 
-```bash
-$ curl -s -X POST http://127.0.0.1:9092/v1/rebuild-ann -d '{"shard":"<shard-id>"}'
-{"job":"abc-123","status":"started"}
-```
+- **Synchronous.** `POST /v1/rebuild-ann` and `POST /v1/rebuild` await the
+  rebuild and answer `201` with the result; the snapshot routes answer with the
+  snapshot's numeric id. The client's timeout, not a poll loop, is what has to
+  be sized for them.
 
-The returned job id is not pollable: there is no per-job status route and no rebuild-progress metric. Completion is inferred from `brain_hnsw_tombstone_ratio` dropping for that shard. Per-job status polling is future work.
+  ```bash
+  $ curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=3'
+  {"entries":104233,"elapsed_ms":8411,"shard":3}
+  ```
+
+- **Worker-backed and separately queryable.** `POST /v1/backfill` drives the
+  durable BackfillWorker, `GET /v1/backfill` reports its progress, and
+  `DELETE /v1/backfill/<id>` cancels. That is the one resumable, cancellable,
+  pollable admin operation, and its id is a backfill id rather than a generic
+  job handle.
+
+Everything else is observed through metrics: a rebuild's effect through
+`brain_hnsw_node_count` and `brain_hnsw_tombstone_ratio` dropping for that
+shard, an extraction nudge through `brain_extraction_queue_depth`. There is no
+rebuild-progress metric.
 
 ## 16.5. Identity binding for admin keys
 
@@ -662,25 +802,35 @@ The admin secret carries **no scope claims**. It is unscoped by construction —
 
 The consequence for callers: an admin route's `space_id` or `shard_id` argument is not checked against claims, because there are none to check against. It is checked for existence and range only.
 
-This means an admin key issued for "inspect agent A only" cannot rebuild agent B's HNSW even if the request syntactically allows it; the server rejects the operation at dispatch with an authorization error. Audit logs record the key's claims alongside the operation, so post-incident review can verify that an action was authorized at the moment it ran, not just that the operator had access at some point.
+**So there is no such thing as an admin credential scoped to one space.** A
+holder of the secret can rebuild any shard's index and delete any space; the
+only authorization decision on the plane is whether the presented bearer token
+equals the configured one, compared in constant time. Nor is the action
+attributed: the audit trail records extraction and entity resolution, not
+operator operations (§17), so reviewing an admin action after the fact means
+the process log, not the audit tables.
 
-Key rotation, revocation, and claim updates flow through the `/v1/api-keys` routes; changes take effect on subsequent AUTH attempts.
+Data-plane key rotation and revocation flow through the `/v1/api-keys` routes
+and take effect on subsequent AUTH attempts. The **admin secret itself** has no
+rotation route: it is `[admin] token` / `BRAIN__ADMIN__TOKEN`, so rotating it
+is a config change and a restart.
 
-## 17. The "audit of admin ops"
+## 17. Admin operations are NOT audit-logged
 
-All admin operations are audit-logged:
+**There is no audit of admin operations.** Nothing records who called which
+admin route, with what parameters, to what result. No `actor` field exists,
+because the plane has one unscoped secret and no notion of an operator
+identity.
 
-```json
-{
-  "ts": "...",
-  "actor": "operator-name",
-  "operation": "snapshot_create",
-  "params": {"name": "pre-upgrade-2026-05-07"},
-  "result": "success"
-}
-```
+What the audit trail records is **extraction and entity resolution** — which
+extractor ran against which memory, at which extractor and schema version,
+with what outcome, cost and outputs, plus the namespace it is billed to. See
+[17.01 Signals](01_signals.md) §28 for the row shape and
+[`00_purpose.md`](00_purpose.md) §11 for what it does and does not prove.
 
-This documents who did what, when. Important for compliance.
+A deployment that needs operator-action audit gets it where the call is made:
+the process log, or a proxy in front of the admin listener recording the
+requests it forwards. Nothing inside Brain provides it.
 
 ---
 

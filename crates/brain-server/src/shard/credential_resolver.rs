@@ -16,42 +16,51 @@
 //!
 //! # Rotation needs no invalidation protocol
 //!
-//! Provider clients are cached so that resolving does not rebuild an HTTP
-//! client per call, and the cache entry is keyed by the credential's
-//! registration timestamp alongside its namespace and model. Registering a
-//! new key moves that timestamp, so the old entry becomes unreachable the
-//! moment the store changes and every shard picks up the new key on its next
-//! resolve. There is no generation counter to keep in step and no window in
-//! which a revoked key keeps working.
+//! Nothing here holds a client. Each resolve builds one over the transport
+//! `brain_llm::providers::pool` holds for that endpoint, and a pooled
+//! transport carries no key, so a newly registered key is in force on the
+//! next resolve with nothing to invalidate and no window in which a revoked
+//! key keeps working.
+//!
+//! What the pool bounds is the sockets: one connection pool per endpoint
+//! rather than one per tenant, capped and evicted, and one tenant's in-flight
+//! calls and bytes held to its own share.
+//!
+//! # A tenant's embeds reach the same pooled endpoint
+//!
+//! The embedding tier resolves its own credential and asks this module for a
+//! transport. One endpoint is one entry whichever shape reaches it, so a
+//! tenant's embeds and its derivation calls share that endpoint's sockets and
+//! are held to that tenant's own ceiling. A tenant at its ceiling waits
+//! inside the request; it is never answered with the operator's key, which
+//! would bill a tenant's write to the deployment.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use brain_llm::embedding::{AuthScheme, EmbedTransport, ReqwestTransport};
+use brain_llm::providers::pool::ClientPool;
 use brain_llm::{
-    AnthropicClient, CredentialFuture, CredentialOutcome, CredentialScope, LlmClient,
-    LlmCredentialResolver, OpenAIClient, ResolvedCredential,
+    CredentialFuture, CredentialOutcome, CredentialScope, LlmClient, LlmCredentialResolver,
+    Provider, ResolvedCredential,
 };
 use brain_metadata::llm_credential::LlmCredentialAccess;
+use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::SPACE_BASE;
-use parking_lot::Mutex;
+
+use crate::shard::tenant_embedder::EmbedTransportPool;
 
 use super::llm_bridge::bridge;
-
-/// Identifies a cached provider client. The timestamp is what makes a
-/// rotation self-invalidating: a replaced key carries a new one, so the
-/// previous entry can never be selected again.
-type ClientKey = (String, String, u64);
 
 /// Resolves each namespace's credential from the shared credential store.
 pub struct StoreCredentialResolver {
     credentials: Arc<LlmCredentialAccess>,
-    clients: Mutex<HashMap<ClientKey, Arc<dyn LlmClient>>>,
+    pool: &'static ClientPool,
 }
 
 impl std::fmt::Debug for StoreCredentialResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreCredentialResolver")
-            .field("cached_clients", &self.clients.lock().len())
+            .field("pooled_transports", &self.pool.pooled_transports())
             .finish_non_exhaustive()
     }
 }
@@ -60,9 +69,9 @@ impl std::fmt::Debug for StoreCredentialResolver {
 enum Lookup {
     /// A credential is installed; these are the parts needed to serve it.
     Found {
-        provider: String,
+        kind: ProviderKind,
+        base_url: String,
         model: String,
-        created_at_unix_nanos: u64,
         api_key: String,
     },
     /// The namespace has registered nothing. Terminal.
@@ -74,12 +83,17 @@ enum Lookup {
 }
 
 impl StoreCredentialResolver {
+    /// Resolves against the process-wide provider pool.
     #[must_use]
     pub fn new(credentials: Arc<LlmCredentialAccess>) -> Self {
-        Self {
-            credentials,
-            clients: Mutex::new(HashMap::new()),
-        }
+        Self::over_pool(credentials, brain_llm::providers::pool::global())
+    }
+
+    /// Resolves against a given pool, so a caller can serve a namespace from
+    /// a pool with caps of its own.
+    #[must_use]
+    pub fn over_pool(credentials: Arc<LlmCredentialAccess>, pool: &'static ClientPool) -> Self {
+        Self { credentials, pool }
     }
 
     /// Read and open the credential for `namespace`.
@@ -89,12 +103,15 @@ impl StoreCredentialResolver {
     /// carry the space this far; the registration path refuses that scope
     /// rather than accepting a key that would be ignored here.
     fn lookup(&self, namespace: &str) -> Lookup {
-        match self.credentials.open(namespace, SPACE_BASE) {
+        match self
+            .credentials
+            .open(namespace, SPACE_BASE, CredentialPurpose::Chat)
+        {
             Ok(Some((status, key))) => match String::from_utf8(key.to_vec()) {
                 Ok(api_key) => Lookup::Found {
-                    provider: status.provider,
+                    kind: status.kind,
+                    base_url: status.base_url,
                     model: status.model,
-                    created_at_unix_nanos: status.created_at_unix_nanos,
                     api_key,
                 },
                 // A sealed key that is not valid UTF-8 was never a provider
@@ -114,50 +131,28 @@ impl StoreCredentialResolver {
         }
     }
 
-    /// The client for an opened credential, built once and reused.
+    /// The client for an opened credential, over the pooled transport for its
+    /// endpoint and held to this namespace's own share of provider capacity.
+    ///
+    /// `None` when the stored row names a dialect this build does not frame or
+    /// carries a key that cannot sign a request. Neither is servable, and
+    /// retrying cannot make either one servable.
     fn client_for_lookup(
         &self,
         namespace: &str,
-        provider: &str,
+        kind: ProviderKind,
+        base_url: &str,
         model: &str,
-        created_at_unix_nanos: u64,
         api_key: &str,
     ) -> Option<Arc<dyn LlmClient>> {
-        let key: ClientKey = (
-            namespace.to_string(),
-            model.to_string(),
-            created_at_unix_nanos,
-        );
-        if let Some(found) = self.clients.lock().get(&key) {
-            return Some(found.clone());
-        }
-
-        // The provider is stored with the credential rather than guessed from
-        // the model id, so a tenant on a provider-specific model name is
-        // never routed to the wrong wire dialect.
-        let built: Arc<dyn LlmClient> = match provider {
-            "anthropic" => Arc::new(AnthropicClient::with_key(
-                model.to_string(),
-                api_key.to_string(),
-            )?),
-            "openai" => Arc::new(OpenAIClient::with_key(
-                model.to_string(),
-                api_key.to_string(),
-            )?),
-            other => {
-                tracing::error!(
-                    target: "brain_server::credential_resolver",
-                    namespace,
-                    provider = other,
-                    "stored credential names a provider this build cannot serve",
-                );
-                return None;
-            }
-        };
-
-        let bridged = bridge(built);
-        self.clients.lock().insert(key, bridged.clone());
-        Some(bridged)
+        let client = self.pool.client_for(
+            Provider::from_name(kind.as_str()),
+            base_url,
+            model,
+            api_key,
+            CredentialScope::from_identifier(namespace),
+        )?;
+        Some(bridge(client))
     }
 }
 
@@ -173,17 +168,11 @@ impl LlmCredentialResolver for StoreCredentialResolver {
         Box::pin(async move {
             match self.lookup(namespace) {
                 Lookup::Found {
-                    provider,
+                    kind,
+                    base_url,
                     model,
-                    created_at_unix_nanos,
                     api_key,
-                } => match self.client_for_lookup(
-                    namespace,
-                    &provider,
-                    &model,
-                    created_at_unix_nanos,
-                    &api_key,
-                ) {
+                } => match self.client_for_lookup(namespace, kind, &base_url, &model, &api_key) {
                     Some(client) => CredentialOutcome::Ready(ResolvedCredential {
                         client,
                         scope: CredentialScope::from_identifier(namespace),
@@ -219,5 +208,329 @@ impl LlmCredentialResolver for StoreCredentialResolver {
             "namespace `{namespace}` has no LLM provider credential: register one with \
              LLM_CREDENTIAL_PUT before extraction and HyPE can run"
         )
+    }
+}
+
+/// Serves the embedding tier its transports out of the process's bounded
+/// provider pool.
+#[derive(Debug)]
+pub struct PooledEmbedTransports {
+    pool: &'static ClientPool,
+}
+
+impl PooledEmbedTransports {
+    /// Serves out of the process-wide provider pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::over_pool(brain_llm::providers::pool::global())
+    }
+
+    /// Serves out of a given pool, so a caller can meter a namespace against
+    /// caps of its own.
+    #[must_use]
+    pub fn over_pool(pool: &'static ClientPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl Default for PooledEmbedTransports {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmbedTransportPool for PooledEmbedTransports {
+    /// Always serves. An embeddings request is framed in one shape whatever
+    /// dialect the credential names, so there is no endpoint this cannot
+    /// build a transport for, and a tenant at its ceiling waits inside the
+    /// request rather than having its write billed to the operator.
+    ///
+    /// The dialect stays in the pool's key, so a dialect that frames its own
+    /// shape can never be served by an entry built for another.
+    fn transport_for(
+        &self,
+        namespace: &str,
+        kind: ProviderKind,
+        base_url: &str,
+    ) -> Option<Arc<dyn EmbedTransport>> {
+        Some(self.pool.embed_transport(
+            Provider::from_name(kind.as_str()),
+            base_url,
+            CredentialScope::from_identifier(namespace),
+            |pooled| {
+                Arc::new(ReqwestTransport::over(
+                    pooled,
+                    kind.as_str(),
+                    AuthScheme::BEARER,
+                ))
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialDb};
+    use brain_metadata::tables::scope::DeclScope;
+
+    const NS: &str = "acme";
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
+        let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
+        let store = LlmCredentialDb::open(dir.path().join("provider_credentials.redb"))
+            .expect("the credential store");
+        StoreCredentialResolver::over_pool(
+            Arc::new(brain_metadata::llm_credential::LlmCredentialAccess::new(
+                store,
+                Arc::new(ring),
+            )),
+            Box::leak(Box::new(ClientPool::new(
+                8,
+                8,
+                4,
+                1 << 20,
+                std::time::Duration::from_secs(300),
+            ))),
+        )
+    }
+
+    fn register(r: &StoreCredentialResolver, base_url: &str, key: &str) {
+        r.credentials
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: CredentialPurpose::Chat,
+                    kind: ProviderKind::OpenAi,
+                    provider: "acme-public",
+                    base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: key,
+                },
+                NOW,
+            )
+            .expect("register");
+    }
+
+    /// A credential re-pointed at another host must not be served by the
+    /// client built for the old one, even when nothing else about it moved.
+    #[test]
+    fn two_hosts_never_share_a_pooled_transport() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        register(&r, "https://api.openai.com/v1", "sk-tenant");
+        let first = r.lookup(NS);
+        let Lookup::Found {
+            kind,
+            base_url,
+            model,
+            api_key,
+        } = first
+        else {
+            panic!("a credential is installed");
+        };
+        assert_eq!(base_url, "https://api.openai.com/v1");
+        r.client_for_lookup(NS, kind, &base_url, &model, &api_key)
+            .expect("a client for the first host");
+
+        // Same namespace, same model, same registration instant: the endpoint
+        // is the only thing that moved.
+        register(
+            &r,
+            "https://acme-eu.openai.azure.example/openai/v1",
+            "sk-tenant",
+        );
+        let Lookup::Found {
+            kind,
+            base_url,
+            model,
+            api_key,
+        } = r.lookup(NS)
+        else {
+            panic!("the re-pointed credential is installed");
+        };
+        assert_eq!(base_url, "https://acme-eu.openai.azure.example/openai/v1");
+        r.client_for_lookup(NS, kind, &base_url, &model, &api_key)
+            .expect("a client for the second host");
+
+        assert_eq!(
+            r.pool.pooled_transports(),
+            2,
+            "one pooled transport per host; sharing one would send a tenant's \
+             key to the host they moved off"
+        );
+    }
+
+    /// Two credentials alike in every cached part but the dialect must not
+    /// share a client: the cached one frames requests in the other's shape.
+    #[test]
+    fn two_dialects_never_share_a_pooled_transport() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
+            r.client_for_lookup(
+                NS,
+                kind,
+                "https://llm.acme.example/v1",
+                "a-model",
+                "sk-tenant",
+            )
+            .expect("a client per dialect");
+        }
+        assert_eq!(r.pool.pooled_transports(), 2);
+    }
+
+    /// The dialect decides the wire shape, and a stored credential can only
+    /// carry one this build frames.
+    #[test]
+    fn each_dialect_builds_its_own_client() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
+            assert!(
+                r.client_for_lookup(
+                    NS,
+                    kind,
+                    "https://llm.acme.example/v1",
+                    "a-model",
+                    "sk-tenant"
+                )
+                .is_some(),
+                "{} must build a client",
+                kind.as_str()
+            );
+        }
+    }
+
+    /// An empty stored key cannot sign anything, so no client is built for it.
+    #[test]
+    fn an_empty_stored_key_builds_no_client() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        assert!(r
+            .client_for_lookup(
+                NS,
+                ProviderKind::OpenAi,
+                "https://llm.acme.example/v1",
+                "a-model",
+                ""
+            )
+            .is_none());
+    }
+
+    /// Two namespaces on one endpoint are one connection pool. A pool per
+    /// namespace would be one set of sockets per tenant.
+    #[test]
+    fn two_namespaces_at_one_endpoint_share_one_pooled_transport() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        for namespace in ["acme", "globex"] {
+            r.client_for_lookup(
+                namespace,
+                ProviderKind::OpenAi,
+                "https://llm.acme.example/v1",
+                "a-model",
+                "sk-tenant",
+            )
+            .expect("a client per namespace");
+        }
+        assert_eq!(
+            r.pool.pooled_transports(),
+            1,
+            "one endpoint is one connection pool however many namespaces reach it"
+        );
+    }
+
+    /// A namespace is held to its own share of provider capacity, so one
+    /// tenant's slow endpoint cannot occupy what another tenant's write needs.
+    #[test]
+    fn each_namespace_is_held_to_its_own_share() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = resolver(&dir);
+
+        for namespace in ["acme", "globex"] {
+            r.client_for_lookup(
+                namespace,
+                ProviderKind::OpenAi,
+                "https://llm.acme.example/v1",
+                "a-model",
+                "sk-tenant",
+            )
+            .expect("a client per namespace");
+        }
+        assert_eq!(
+            r.pool.tenant_gates(),
+            2,
+            "a share one namespace could spend on another's behalf is no share"
+        );
+    }
+
+    /// Two namespaces embedding at one endpoint are one set of sockets.
+    #[test]
+    fn two_namespaces_embedding_at_one_endpoint_share_one_entry() {
+        let pool: &'static ClientPool = Box::leak(Box::new(ClientPool::new(
+            8,
+            8,
+            4,
+            1 << 20,
+            std::time::Duration::from_secs(300),
+        )));
+        let transports = PooledEmbedTransports::over_pool(pool);
+        for namespace in ["acme", "globex"] {
+            assert!(
+                transports
+                    .transport_for(
+                        namespace,
+                        ProviderKind::OpenAi,
+                        "https://embed.acme.example/v1"
+                    )
+                    .is_some(),
+                "an embed transport is always served"
+            );
+        }
+        assert_eq!(
+            pool.pooled_transports(),
+            1,
+            "one endpoint is one connection pool however many namespaces embed at it"
+        );
+        assert_eq!(
+            pool.tenant_gates(),
+            2,
+            "a share one namespace could spend on another's behalf is no share"
+        );
+    }
+
+    /// Every dialect a credential can name is served, because an embeddings
+    /// request is framed in one shape whatever the dialect.
+    #[test]
+    fn every_dialect_is_served_an_embed_transport() {
+        let pool: &'static ClientPool = Box::leak(Box::new(ClientPool::new(
+            8,
+            8,
+            4,
+            1 << 20,
+            std::time::Duration::from_secs(300),
+        )));
+        let transports = PooledEmbedTransports::over_pool(pool);
+        for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
+            assert!(
+                transports
+                    .transport_for(NS, kind, "https://embed.acme.example/v1")
+                    .is_some(),
+                "{} must be served",
+                kind.as_str()
+            );
+        }
+        assert_eq!(
+            pool.pooled_transports(),
+            2,
+            "a dialect that frames its own shape must never be served by another's entry"
+        );
     }
 }

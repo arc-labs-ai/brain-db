@@ -1,6 +1,6 @@
 # 16.02 Routing and Shard Assignment
 
-> **TL;DR.** How Brain routes a request to the right shard (MemoryId-based bit extraction or SpaceId hash) and how a space is durably assigned to a shard at first contact (`hash(space_id) % shard_count`, override table for VIPs, persistence so the assignment survives restart). The router is stateless and consults no peer node on the request path.
+> **TL;DR.** How Brain routes a request to the right shard: bit extraction from a `MemoryId`, or `BLAKE3(space_id)[..8] % shard_count` from a `SpaceId`, with an override map that nothing populates. The assignment is a **pure function** — nothing is recorded at first contact and nothing survives to be looked up, which is why `shard_count` is pinned by the storage-layout record. Routing is a local immutable value; no peer is consulted, because there are no peers.
 
 ## Routing
 
@@ -32,16 +32,21 @@ The memory-based route is a free function rather than a table field, because it 
 
 A MemoryId encodes the runtime `shard_id` in specific bits:
 
+A `MemoryId` is a packed `u128`, big-endian on the wire
+(`crates/brain-core/src/ids.rs:152-206`):
+
 ```
-MemoryId = (shard_id, slot_id, slot_version)
-            ^^^^ 16 bits  ^^^^^ 64 bits  ^^^^^ 32 bits
+bytes 0..2    shard_id   u16
+bytes 2..8    slot_id    u48
+bytes 8..12   version    u32
+bytes 12..16  reserved   u32   (must be zero in v1)
 ```
 
 To route by MemoryId:
 
 ```rust
-fn shard_for_memory(memory_id: &MemoryId) -> ShardId {
-    memory_id.shard_bits()    // Bit extraction
+pub fn shard_for_memory(memory_id: MemoryId) -> ShardId {
+    memory_id.shard()         // (raw >> 112) as u16
 }
 ```
 
@@ -83,22 +88,28 @@ The hash is not security-critical here (it is not protecting against adversarial
 
 When the shard count changes (operator adds shards), the modulo formula gives different shard assignments for many spaces. Their data would need to migrate to new shards.
 
-Brain doesn't support transparent shard count changes in v1. The shard count is fixed at deployment.
+Brain does not support shard-count changes at all. The count is recorded in
+`layout.json` when the data directory is created and checked on every open: a
+pinned count that disagrees with the record refuses to start, and an unpinned
+one yields to the record rather than re-deriving itself from the new machine
+(`crates/brain-server/src/storage_layout.rs:51-61,118-128`). That refusal is
+the feature — without it, moving a data directory to a host with a different
+core count would quietly re-route every existing id.
 
-In a future major version, **consistent hashing** would minimize migration:
-- Each shard owns a range of hash values.
-- Adding a shard just moves a portion of one shard's range.
-- Most spaces' assignments are unchanged.
-
-In v1, the simple modulo is sufficient because Brain does not change shard count.
+**Consistent hashing is not shipped**, and no flag enables it. The routing
+module names it as deferred work alongside multi-shard spaces and `WrongShard`
+handling (`crates/brain-server/src/network/routing.rs:12-15`). Were it ever
+built, each shard would own a range of hash values so that adding one moved a
+portion of one range rather than re-routing roughly every space; the plain
+modulo is sufficient precisely because the count never changes.
 
 ## 7. The override map
 
 `RoutingTable` carries a `HashMap<SpaceId, ShardId>` of overrides, consulted
 before the hash, and validates at construction that every target is inside
-`[0, shard_count)` (`crates/brain-server/src/network/routing.rs:56-91`). It has
+`[0, shard_count)` (`crates/brain-server/src/network/routing.rs:55-92`). It has
 no configuration surface: the server constructs the table with an empty map
-(`crates/brain-server/src/lib.rs:460`), and the config schema has no
+(`crates/brain-server/src/lib.rs:505`), and the config schema has no
 `[shards]` section at all — every config struct is
 `#[serde(deny_unknown_fields)]`, so inventing one is a boot failure, not an
 ignored key.
@@ -125,7 +136,7 @@ distributed-coordination work, not a TOML entry.
 When an existing memory is referenced — `FORGET memory_id`, `MEMORY_INSPECT`, a
 `LINK` endpoint — the `MemoryId` already encodes its owning shard in its high
 16 bits, so routing is a bit extraction and not a hash
-(`routing::shard_for_memory`, `crates/brain-server/src/network/routing.rs:119-125`).
+(`routing::shard_for_memory`, `crates/brain-server/src/network/routing.rs:115-121`).
 
 This is the same shard the space hash would give, since the space is whole, but
 the id path is used anyway: it is O(1) and it stays correct for an id whose
@@ -147,65 +158,63 @@ by the storage-layout record rather than taken from config on every boot —
 changing it would silently re-route every existing id
 (`crates/brain-server/src/storage_layout.rs:1-13`).
 
-## 11. The router in single-node mode
+## 11. Where routing happens
 
-In single-node, the router is a small in-memory data structure consulted by request handlers. ~100 ns per lookup. Very fast.
+The `RoutingTable` is a small immutable in-memory value held by the connection
+layer's `Topology` and read per request. The lookup is a hash and a modulo, or
+a `HashMap` probe when the space is in the override map — fast enough that it
+is invisible next to the work the request then does.
 
-The router is stateless and doesn't need RPC; everything is in-process.
+Routing never leaves the process, and there is no RPC to make: every shard the
+table can name is a thread in this process.
 
-## 12. The router in clustered mode (future)
+## 12. There is no routing to a node
 
-In clustered mode, the router maps the runtime `shard_id` to network addresses:
+Routing resolves a space or a memory to a **shard index**, never to an address.
+No deployment mode maps a shard to a host, no membership table exists, and
+nothing gossips. A clustered routing layer is sketched in
+[`04_clustered.md`](04_clustered.md), which describes a subsystem that does not
+exist.
 
-```rust
-fn endpoint_for_shard(shard_id: ShardId) -> SocketAddr {
-    self.endpoints.get(shard_id).unwrap()
-}
-```
+## 13. The routing cache
 
-Each node has an identical local copy of this table. Updates propagate via cluster gossip in a future version. The request path itself remains node-to-node-stateless.
+There is no cache — the lookup is already O(1), so there is nothing to amortise.
 
-## 13. The router cache
+## 14. The `WrongShard` error code
 
-The router doesn't cache lookups — they're already O(1). No cache needed.
+`WrongShard` is a real wire error code (`0x0032`,
+`crates/brain-protocol/src/shared/enums.rs:529`) and nothing on the request
+path raises it. Its handling is named as deferred work in the routing module
+(`crates/brain-server/src/network/routing.rs:12-15`), and it cannot arise
+anyway: one listener fronts every shard in the process, and the server itself
+computes the route from the space id the authenticated key is bound to.
 
-## 14. The "wrong shard" handling
-
-If a request lands on the wrong shard (a stale routing table, or a misconfigured client):
-
-- The shard recognizes the request isn't for it.
-- Returns an error: `WrongShard { correct_shard: ShardId }`.
-- Optionally, Brain proxies the request to the right shard.
-
-Proxying isn't implemented in v1. Clients are expected to use the correct routing.
+There is no proxying step, because there is nothing to proxy between.
 
 ## 15. The client's role
 
-Clients handle routing transparently:
-
-- The client has the routing table.
-- Each request is sent directly to the correct shard.
-- If the routing table is stale, the client handles `WrongShard` errors and refreshes.
-
-For most users, routing is invisible. The client abstracts it away.
+**Clients do not route.** A client opens one connection to one data-plane
+listener and sends its request; the server derives the space from the
+connection's authenticated key and resolves the shard itself. No client holds a
+routing table, no client sees a shard index, and no SDK handles a `WrongShard`
+retry. For callers, sharding is not abstracted away — it is invisible because
+it is entirely server-side.
 
 ## 16. The "all shards" fan-out
 
-Some operations target all shards:
+Three reads and three admin listings touch every shard:
 
-- `GET /v1/shards` and `GET /v1/workers` (listings that fan out across shards).
-- Cross-space queries (rare).
+- Namespace-wide `RECALL` (see §25), `SPACE_LIST`, and `SUBSCRIBE`.
+- `GET /v1/shards`, `GET /v1/workers` and `GET /v1/audit` with no `?shard=`.
 
-For these, Brain iterates the routing table and calls each shard:
+Each is a fan-out of channel sends to every shard's executor, awaited together
+and merged by the caller. `SPACE_LIST` reports `cross_shard_complete` so a
+caller knows whether it saw the whole deployment; the worker listing answers
+`207 Multi-Status` with an `errors` array when some shards answer and others do
+not.
 
-```rust
-async fn fan_out_admin_stats() -> Vec<ShardStats> {
-    let futures = self.shard_count_iter().map(|shard| stats_for_shard(shard));
-    futures::future::join_all(futures).await
-}
-```
-
-In single-node, all shards are in-process; the calls are fast. In clustered mode, network latency adds up.
+Fan-out inside the **query planner** does not exist: a plan that would need it
+is refused as `PlanError::Unsupported("cross-shard fan-out")`.
 
 ## 17. The routing's stability
 
@@ -244,7 +253,11 @@ fn shard_for_space(space_id: SpaceId, shard_count: usize) -> ShardId {
 }
 ```
 
-For UUIDv7 space IDs, this gives roughly uniform distribution. With 16 shards and 1000 spaces, each shard gets ~62-63 spaces.
+A space's storage id is a `UUIDv5` of its structured space string, and BLAKE3
+over those 16 bytes distributes uniformly. With 16 shards and 1000 spaces, each
+shard gets ~62-63 spaces; a unit test asserts the spread stays inside
+±50% of the mean over 10 000 spaces
+(`crates/brain-server/src/network/routing.rs:171-193`).
 
 ## 20. The override map
 
@@ -267,40 +280,43 @@ tracked as larger architectural changes in
 [`ROADMAP.md`](../../ROADMAP.md), each gated on an operator need the
 single-node architecture cannot meet.
 
-## 22. The persistent assignment record
+## 22. There is no persistent assignment record
 
-For spaces whose assignment shouldn't change (even if shard count changes), the assignment is persisted:
+**Nothing stores a space-to-shard mapping.** The `spaces` table on a shard is a
+registry of the spaces that shard holds — it carries the original space string,
+timestamps and display counts, and it carries no shard field at all
+(`crates/brain-metadata/src/tables/space.rs:38-60`). The assignment is
+recomputed from the space id on every request.
 
-```
-spaces table:
-  space_id → ShardId
-```
+That is a deliberate consequence of §10: a stored mapping would be a second
+source of truth that could disagree with the hash, and the storage-layout
+record already makes the only input that could change — `shard_count` —
+immutable for the life of the directory.
 
-This is checked at space creation. Once recorded, it's the source of truth.
-
-For deployments that don't need this stability, the hash-based dynamic assignment is sufficient. Persistent assignment is opt-in.
-
-## 23. The "first-encode wins" semantics
+## 23. The "first-encode" semantics
 
 When a space's first ENCODE arrives:
 
 ```
-1. Compute the candidate shard (hash or override).
-2. Record the assignment in the spaces table on that shard.
-3. Process the encode.
+1. Check the override map; if the space is present, use that shard.
+2. Otherwise hash the space id.
+3. Create the space's registry row on that shard, and process the encode.
 ```
 
-Subsequent encodes for the same space route to the recorded shard, regardless of hash changes.
+The registry row records what the space *is* — its structured string, its
+creation time — not where it lives. Every later request recomputes the same
+shard from the same id.
 
 ## 24. The shard-count-change scenario
 
-If the operator changes shard count (very rare in v1):
+The operator cannot change the shard count under an existing data directory.
+`layout.json` records what the directory was created with and every open is
+checked against it, so a changed count is a refusal to start rather than a
+re-routing (`crates/brain-server/src/storage_layout.rs:51-61`).
 
-- New spaces (no recorded assignment) use the new hash → new shard.
-- Existing spaces (with records) stay where they are.
-- Distribution may become uneven (since old spaces are on old shards).
-
-A future enhancement: rebalance to redistribute. v1 doesn't auto-rebalance.
+There is therefore no skew to redistribute and **no rebalance path to
+redistribute it with** — nothing in the engine moves a space, and no worker,
+route or wire verb does either.
 
 ## 25. The space's one shard
 
@@ -316,46 +332,51 @@ connection layer merges the pools, and one shard then shapes the merged input
 (`ShardRequest::RecallShapeMerged`) so membership and abstention are decided
 exactly once — `crates/brain-server/src/shard/mod.rs:155-175`.
 
-## 26. The assignment metadata
+## 26. The space registry row
 
-Per-space metadata in the `spaces` table (see [10. Metadata + Graph Store](../10_metadata/03_substrate_tables.md)):
+Per-space metadata in the `spaces` table (see [10. Metadata + Graph Store](../10_metadata/03_substrate_tables.md)). The
+`(namespace_id, space_id)` scope lives in the table **key**, so the row itself
+carries only what the space is
+(`crates/brain-metadata/src/tables/space.rs:38-60`):
 
 ```rust
-struct SpaceMetadata {
-    space_id: SpaceId,
-    primary_shard: ShardId,
-    extra_shards: Vec<ShardId>,
-    created_at: Timestamp,
-    quota_memories: Option<u64>,
-    quota_contexts: Option<u32>,
-    config_overrides: Option<AgentConfig>,
+pub struct SpaceMetadata {
+    pub space_string: String,              // the structured string the caller presented
+    pub created_at_unix_nanos: u64,
+    pub last_active_unix_nanos: u64,
+    pub memory_count: u64,                 // denormalized, display-only
+    pub session_count: u32,                // denormalized, display-only
+    pub metadata: Option<Vec<u8>>,         // opaque caller-supplied blob
 }
 ```
 
-This is the durable record of the assignment.
+No shard field, no quota fields and no per-space config: the shard is
+recomputed, quotas are not enforced anywhere in Brain, and a shard's tunables
+are global. The two counts are reconciled by the counter-reconcile maintenance
+worker and are not authoritative.
 
-## 27. The "wrong shard" detection
+The `space_string` is the one thing only this row holds. The 16-byte
+`space_id` is a non-invertible `UUIDv5` of it, so losing the row loses the
+original string even though the data stays reachable by id.
 
-If a request arrives at the wrong shard for a space:
+## 27. The "wrong shard" case does not arise
 
-- The shard checks the spaces table; finds no record (the space isn't here).
-- Returns a `WrongShard` error with the correct shard's ID.
-- The client retries on the correct shard.
-
-This handles routing-table staleness gracefully. The client refreshes its routing and retries.
+A request cannot arrive at the wrong shard. The server computes the route from
+the space the authenticated key is bound to, and the one listener fronts every
+shard in the process, so there is no second party whose routing could be stale.
+No handler consults the `spaces` table to decide whether a space belongs to it,
+and nothing raises `WrongShard`.
 
 ## 28. The "space doesn't exist" case
 
-For ENCODE on an unknown space:
+For ENCODE on an unknown space: the space is created implicitly on the shard
+the hash names — a zero-ceremony create, with `space_string` recorded and
+`metadata` left `None` — and the encode proceeds.
 
-- The shard's spaces table doesn't have the space.
-- Brain creates a space record (using the hash to determine the shard).
-- The encode proceeds.
-
-For RECALL/FORGET/etc. on an unknown space:
-
-- Returns `AgentNotFound`.
-- No data exists for the space.
+For RECALL and the other reads on a space with no rows: an **empty answer**,
+not an error. There is no `SpaceNotFound` or `AgentNotFound` wire code; the
+`*NotFound` codes name a memory, context, subscription, snapshot, transaction,
+entity or statement (`crates/brain-protocol/src/shared/enums.rs:537-584`).
 
 ## 29. The "delete space" operation
 
@@ -368,34 +389,43 @@ For RECALL/FORGET/etc. on an unknown space:
 
 This is irreversible. Brain logs the operation for audit.
 
-## 30. The "transfer space" operation (future)
+## 30. There is no "transfer space" operation
 
-In a future major version, an admin could transfer a space between shards:
+Nothing moves a space between shards: no admin route, no wire verb, no worker.
+A space's shard is a function of its id, and its memories' ids encode that
+shard, so a transfer would be an id rewrite across the whole typed graph rather
+than a file copy — see
+[`05_rebalancing_and_replication.md`](05_rebalancing_and_replication.md) §2.
+The only way to land a space on a different shard is a new data directory at a
+different `shard_count` and a re-ingest.
 
-- Mark the space for transfer.
-- Copy its data to the new shard.
-- Update the assignment record.
-- Tombstone the old data.
+## 31. Losing the registry row
 
-Not implemented in v1. Operators can simulate via export-import.
+There is **no reseeding path**. Nothing reconstructs the `spaces` table by
+scanning memories, and nothing needs to for the data to stay reachable:
+routing is a pure function of the space id, and every row already carries its
+`(namespace_id, space_id)` scope in its key.
 
-## 31. The reseeding scenario
+What a lost row costs is the `space_string` — the structured string the caller
+presented. The storage id is a non-invertible `UUIDv5` of it, so the string
+cannot be recovered from the data, and `SPACE_LIST` reports an empty string for
+a space first seen without one.
 
-If the spaces table is lost or corrupted, Brain can reseed:
+What *does* reseed from storage is the memory HNSW, rebuilt from the arena on
+restart (`crates/brain-server/tests/shard.rs:289`) — a different mechanism for
+a different file.
 
-- Iterate all memories on the shard.
-- Reconstruct the space metadata from memory rows (memories carry space_id).
-- Rebuild the spaces table.
+## 32. Space id uniqueness
 
-This is a recovery path, not a routine operation.
+A space's storage id is `UUIDv5(namespace, space_string)`, so it is unique by
+construction for a given namespace and string, and two callers presenting the
+same string inside the same namespace are addressing the same space on purpose.
+Their writes mix, which is what "the same space" means.
 
-## 32. The cross-shard space uniqueness
-
-A space's ID must be unique across Brain. Brain doesn't enforce this rigorously — there's no global registry of space IDs.
-
-If two clients use the same space_id, they'll write to the same shard (same hash). Their writes mix.
-
-For operators wanting strict uniqueness, the application layer must enforce it. Brain trusts the space_id.
+There is no global registry of space ids to check against and none is needed:
+the id is derived, not claimed, and the namespace is taken from the
+authenticated key rather than from the request, so a caller cannot derive an id
+inside a namespace it does not hold.
 
 ## 33. The tenancy model
 

@@ -9,7 +9,17 @@ publish.workspace = true
 description = "LLM transport clients (Anthropic, OpenAI) for Brain's LLM extractor tier."
 
 [dependencies]
+# The resolved sizing table carries the derivation budget and the provider
+# runtime's width.
+brain-core = { path = "../brain-core" }
+# The embedding dispatcher implements `brain_embed::Dispatcher` and hashes its
+# fingerprint with `brain_embed`'s own derivation. The edge runs this way and
+# not the other so `reqwest` and `tokio` stay out of `brain-embed`, which is
+# the crate an embedder of the engine compiles.
+brain-embed = { path = "../brain-embed" }
+base64 = { workspace = true }
 blake3 = { workspace = true }
+parking_lot = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,6 +31,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+# Embedding dispatch is async; its tests drive one future at a time against a
+# scripted transport and need no reactor.
+futures-lite.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
 http-body-util.workspace = true

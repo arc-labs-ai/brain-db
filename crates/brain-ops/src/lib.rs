@@ -1,13 +1,16 @@
 //! # brain-ops
 //!
-//! The five cognitive primitives plus LINK / UNLINK and transactions.
-//! Wires together the planner, storage, metadata, embedder, and
-//! index. Idempotency lives at this layer.
+//! Every data-plane verb's handler: the cognitive primitives
+//! (ENCODE / RECALL / FORGET / PLAN / REASON), LINK / UNLINK,
+//! transactions, the typed graph (entity / statement / relation /
+//! schema), the registries (space / session), the enumeration and
+//! introspection reads, and the LLM-credential ops. Wires together the
+//! planner, storage, metadata, embedder and index. Idempotency lives at
+//! this layer.
 //!
 //! ## Surface
 //!
-//! - [`OpsContext`] — handle bag (currently a thin wrapper over
-//!   `brain_planner::ExecutorContext`; later work adds fields).
+//! - [`OpsContext`] — the per-shard handle bag every handler takes.
 //! - [`OpError`] + [`ErrorCode`] error taxonomy
 //!   with `error_code()` mappings.
 //! - [`dispatch()`] — top-level async entry; exhaustive `match` over
@@ -24,6 +27,7 @@ pub mod apply;
 pub mod clock;
 pub mod context;
 pub mod dispatch;
+pub mod embed_credential;
 pub mod embedding;
 pub mod error;
 pub mod grounded;
@@ -266,7 +270,7 @@ mod tests {
     fn fake_context() -> OpsContext {
         use std::sync::Arc;
 
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_planner::{
             ExecutorContext, SharedMetadataDb, WriterError as PlannerWriterError, WriterHandle,
@@ -274,11 +278,17 @@ mod tests {
 
         struct NopDispatcher;
         impl Dispatcher for NopDispatcher {
-            fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0; 16]

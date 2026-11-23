@@ -23,13 +23,9 @@
 //! first insert, tantivy on first index write, redb on `open`). This
 //! module is responsible for *directories only* — see [`ensure_dirs`].
 //!
-//! ## Migration note
-//!
-//! Some callers outside `brain-storage` and the
-//! `spawn_shard` site still use literal path strings (test code,
-//! integration tests). Migrating them to the constants below is a
-//! separate cleanup and not blocking — the constants here remain the
-//! single source of truth for production paths.
+//! The constants below are the single source of truth for every
+//! production path. Test code that builds a shard directory by hand uses
+//! literal strings and must match them.
 
 use std::path::{Path, PathBuf};
 

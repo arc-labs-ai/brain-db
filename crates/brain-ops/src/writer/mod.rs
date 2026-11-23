@@ -6,9 +6,10 @@
 //! **same redb txn** as the memory row, so a replay can never observe
 //! a committed row without its cached response.
 //!
-//! **No WAL yet** — the group-commit channel-fed writer lands later.
-//! The trait surface doesn't change; production swaps the
-//! implementation.
+//! Every write appends to the per-shard WAL through the writer's
+//! [`WalSink`] before it mutates redb. A writer built without a sink
+//! (unit tests, no shard) commits to redb with no WAL append and lets
+//! the EventBus mint the LSN.
 //!
 //! Concurrency: every interior mutable piece is `Mutex`-wrapped.
 //! Concurrent submits serialise on the metadata mutex; throughput is
@@ -36,26 +37,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use brain_core::{MemoryId, ShardId, SpaceId};
+use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::subscribe::EventBus;
 
-/// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. No
-/// WAL yet — a WAL-backed implementation swaps in later
-/// without changing `WriterHandle`'s public surface.
+/// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. A
+/// production writer additionally carries the WAL sink, the event bus
+/// and the derivation-worker channels; each of those is optional so a
+/// unit-test writer can run without a shard around it.
 pub struct RealWriterHandle {
     metadata: SharedMetadataDb,
     hnsw_writer: Mutex<HnswWriter>,
-    /// In-process slot counter. Replaced later with the
-    /// arena allocator. Starts at 1.
+    /// In-process arena-slot counter. Starts at 1 and is raised to the
+    /// persisted high-water mark at boot by
+    /// [`RealWriterHandle::seed_next_slot`].
     next_slot: AtomicU64,
-    /// Space id stamped on every memory metadata row. Eventually
-    /// derived from the authenticated connection; for now it's
-    /// nil. Carried as a field so tests + the future server can pin
-    /// it without re-creating the writer.
+    /// The embedding model this shard's vectors were produced by,
+    /// read from the arena header at boot by
+    /// [`RealWriterHandle::seed_embedding_model`]. Every vector-bearing
+    /// write must carry this fingerprint; one that does not is refused
+    /// before the WAL append. `None` on a writer with no arena behind
+    /// it — the unit-test writers — which enforce nothing.
+    embedding_model_fp_active: Option<[u8; 16]>,
+    /// The space this writer reports through
+    /// [`WriterHandle::space_id`], which the typed-graph event
+    /// emitter stamps on every envelope it publishes. Memory and
+    /// typed-graph rows take their scope from the submitted `Write`,
+    /// not from here. No production caller sets it, so on a running
+    /// shard it stays nil and only tests pin it.
     space_id: SpaceId,
     /// Shard id stamped into every `MemoryId` this writer issues.
     /// Routing back to the owning shard (LINK / UNLINK / FORGET in
@@ -75,9 +88,9 @@ pub struct RealWriterHandle {
     /// record to the WAL **before** mutating redb — establishing the
     /// durability barrier. The returned LSN is stamped
     /// onto the published event so subscribe-replay finds the right
-    /// position. When `None`, the writer falls back to the legacy
-    /// "redb-first, EventBus mints LSN" path used by unit tests that
-    /// don't spin up a shard.
+    /// position. When `None`, the write commits to redb with no WAL
+    /// append and the EventBus mints the LSN — the shape unit tests
+    /// that don't spin up a shard run in.
     wal_sink: Option<Arc<dyn wal_sink::WalSink>>,
     /// Optional non-blocking sender feeding the per-shard
     /// AutoEdgeWorker. Each successful ENCODE enqueues
@@ -165,6 +178,13 @@ pub struct RealWriterHandle {
     /// Lives on the writer (not the outer handler) so the batch
     /// path doesn't have to know about lexical indexing.
     memory_text_dispatcher: Option<Arc<crate::index::text_indexer::MemoryTextDispatcher>>,
+    /// Per-shard question-bridge pool, shared with the retriever, the
+    /// StatementEmbedWorker and the rebuild path. A committed
+    /// `Phase::Tombstone(Statement)` tombstones every question point the
+    /// statement owns, so the pool stops spending probe slots on a
+    /// retired statement before the next rebuild. `None` on a writer
+    /// with no shard behind it, where the phase has no index effect.
+    statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Per-writer idempotency cache for the universal `submit(Write)`
     /// path. Distinct from the redb-backed substrate cache (which keys
     /// by `RequestId` and lives in `IDEMPOTENCY_TABLE`). The two will
@@ -524,10 +544,10 @@ pub enum ForgetCascadeMode {
     Hard,
 }
 
-/// Apply vs revert. v1 implements only Apply; the revert path (used
-/// when a soft FORGET is reversed within grace) is a follow-up. The
-/// discriminant rides along so adding revert later doesn't change
-/// the channel payload shape.
+/// Apply vs revert. A committed `Phase::Tombstone(Memory)` enqueues
+/// `Apply`; a committed `Phase::RestoreMemory` enqueues `Revert`, which
+/// the forget-cascade worker serves by replaying the soft FORGET's undo
+/// journal and re-attaching every dependent statement and relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgetCascadeKind {
     Apply,
@@ -573,6 +593,7 @@ impl RealWriterHandle {
             metadata,
             hnsw_writer: Mutex::new(hnsw_writer),
             next_slot: AtomicU64::new(1),
+            embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
             shard_id: 0,
             events: None,
@@ -588,6 +609,7 @@ impl RealWriterHandle {
             schema_flag_sweep_tx: None,
             schema_flag_sweep_metrics: None,
             memory_text_dispatcher: None,
+            statement_question_index: None,
             write_idempotency: Arc::new(submit::WriteIdempotencyCache::new()),
             writer_metrics: Arc::new(crate::metrics::WriterMetrics::new()),
             redb_committed_watermark: RedbCommittedWatermark::new(),
@@ -622,6 +644,23 @@ impl RealWriterHandle {
     pub fn seed_next_slot(&self, next_slot: u64) {
         self.next_slot
             .fetch_max(next_slot.max(1), Ordering::Relaxed);
+    }
+
+    /// Bind this writer to the embedding model the shard's arena is
+    /// holds. The shard reads it from the arena header at boot and
+    /// seeds it here; from then on a vector-bearing write carrying any
+    /// other fingerprint is refused. Left unseeded the writer accepts
+    /// every fingerprint, which is what a writer with no arena behind
+    /// it must do.
+    pub fn seed_embedding_model(&mut self, fp: [u8; 16]) {
+        self.embedding_model_fp_active = Some(fp);
+    }
+
+    /// The embedding model every vector-bearing write to this shard
+    /// must carry, or `None` when the writer has no arena behind it.
+    #[must_use]
+    pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
+        self.embedding_model_fp_active
     }
 
     /// Accessor for the writer-level metric family. Production wires
@@ -908,6 +947,25 @@ impl RealWriterHandle {
         dispatcher: Arc<crate::index::text_indexer::MemoryTextDispatcher>,
     ) {
         self.memory_text_dispatcher = Some(dispatcher);
+    }
+
+    /// Share the per-shard question-bridge pool. After this call a
+    /// committed `Phase::Tombstone(Statement)` tombstones the
+    /// statement's question points in this pool. Without it the phase
+    /// leaves the pool untouched and a retired statement keeps its
+    /// probe slots until the next rebuild.
+    pub fn set_statement_question_index(&mut self, index: Arc<RwLock<StatementQuestionHnswIndex>>) {
+        self.statement_question_index = Some(index);
+    }
+
+    /// Retire every question-bridge point owned by `statement_id`. A statement
+    /// that stops being current stops being a probe target. A statement that
+    /// owns no question points, and a writer with no question-bridge pool
+    /// behind it, are both no-ops.
+    pub(crate) fn retire_statement_question_points(&self, statement_id: brain_core::StatementId) {
+        if let Some(index) = &self.statement_question_index {
+            index.write().mark_statement_tombstoned(statement_id);
+        }
     }
 }
 

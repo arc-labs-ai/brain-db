@@ -20,16 +20,21 @@
 //! }
 //! ```
 //!
-//! When the request has a single uncached system block we fall back
-//! to the string-style `"system": "..."` shape. That keeps simple
-//! callers off the array path while extractor / judge calls (which
-//! want cache breakpoints) use the structured form.
+//! A single uncached system block goes out in the string-style
+//! `"system": "..."` shape instead of the array; no system blocks at all
+//! omits the field. `temperature` is omitted when it is zero, which is
+//! the default.
+//!
+//! A request carrying a `response_schema` is sent as a FORCED TOOL CALL —
+//! a one-entry `tools` array holding the schema plus a `tool_choice`
+//! naming it — because that is Anthropic's structured-output mechanism.
+//! The reply then arrives in a `tool_use` block rather than as text.
 //!
 //! Response body:
 //! ```json
 //! {
 //!   "id": "msg_...",
-//!   "model": "claude-haiku-4-5-20240307",
+//!   "model": "claude-haiku-4-5-<snapshot>",
 //!   "content": [{"type": "text", "text": "..."}],
 //!   "usage": {
 //!     "input_tokens": 100,
@@ -50,11 +55,11 @@ use crate::pricing::ModelPricing;
 use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
 
-/// Anthropic client. Construct via [`Self::with_endpoint`] (for tests
-/// against mock servers).
+/// Anthropic client. Built over a pooled transport by
+/// [`crate::providers::pool`]; [`Self::with_endpoint`] builds one against a
+/// mock server.
 pub struct AnthropicClient {
     http: reqwest::Client,
     base_url: String,
@@ -74,16 +79,28 @@ impl std::fmt::Debug for AnthropicClient {
 }
 
 impl AnthropicClient {
-    /// Construct with an explicit API key against the default endpoint.
-    /// The key comes from the single resolved credential (`[llm] api_key`
-    /// from the credential store). Returns `None` for an empty key so
-    /// callers can fall back uniformly.
-    pub fn with_key(model: impl Into<String>, api_key: impl Into<String>) -> Option<Self> {
-        let key = api_key.into();
+    /// Build over a transport the caller owns, so every tenant reaching this
+    /// endpoint sends on one connection pool. Returns `None` for an empty key:
+    /// a key that cannot sign a request is not a credential.
+    pub fn over(
+        http: reqwest::Client,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Option<Self> {
+        let key: String = api_key.into();
         if key.is_empty() {
             return None;
         }
-        Some(Self::new(model, key, DEFAULT_BASE_URL))
+        let model_s = model.into();
+        let hash = model_id_hash(&model_s);
+        Some(Self {
+            http,
+            base_url: base_url.into(),
+            api_key: key,
+            model_id_hash: hash,
+            model: model_s,
+        })
     }
 
     /// Construct with an explicit endpoint (for tests against
@@ -104,9 +121,7 @@ impl AnthropicClient {
         let model_s = model.into();
         let hash = model_id_hash(&model_s);
         Self {
-            http: reqwest::Client::builder()
-                .build()
-                .expect("invariant: reqwest::Client::build is infallible with defaults"),
+            http: crate::egress::client(),
             base_url: base_url.into(),
             api_key: api_key.into(),
             model_id_hash: hash,
@@ -178,6 +193,15 @@ impl LlmClient for AnthropicClient {
             if api_key.is_empty() {
                 return Err(LlmError::Auth {
                     provider: crate::router::PROVIDER_ANTHROPIC,
+                });
+            }
+
+            // An endpoint written as a literal address never reaches a
+            // resolver, so the URL carries the only chance to refuse one.
+            if let Err(denied) = crate::egress::global().check_url(&url) {
+                return Err(LlmError::EgressRefused {
+                    provider: crate::router::PROVIDER_ANTHROPIC,
+                    detail: denied.to_string(),
                 });
             }
 
@@ -529,9 +553,8 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
 
 /// Cache hit ratio of an Anthropic response: cached reads divided by
 /// total input tokens routed through the call (live + write + read).
-/// Returns 0.0 when no input was billed at all (degenerate empty
-/// call). Production target is ≥ 0.7 steady-state for extractor +
-/// judge prompts that share role + schema blocks across calls.
+/// Returns 0.0 when no input was billed at all (degenerate empty call).
+/// Reported on every call's `log_call` line.
 #[must_use]
 pub fn cache_hit_ratio(resp: &LlmResponse) -> f64 {
     let total = resp.tokens_in + resp.cache_creation_input_tokens + resp.cache_read_input_tokens;
@@ -1032,5 +1055,105 @@ mod tests {
             "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
         );
         assert_eq!(parse_retry_after(&headers), 0);
+    }
+
+    /// A namespace whose registered endpoint names the cloud metadata address
+    /// is refused before a connection is attempted, and the call is terminal:
+    /// the same endpoint is named on every retry.
+    #[tokio::test]
+    async fn an_endpoint_naming_cloud_metadata_is_refused() {
+        let client = AnthropicClient::with_endpoint(
+            "claude-haiku-4-5",
+            "sk-supersecret-value",
+            "http://169.254.169.254",
+        );
+        let request = LlmRequest {
+            model: "claude-haiku-4-5".into(),
+            system_blocks: Vec::new(),
+            messages: vec![LlmMessage {
+                role: LlmRole::User,
+                content: "u".into(),
+            }],
+            response_schema: None,
+            temperature: 0.0,
+            max_tokens: 256,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let refused = client
+            .complete(request)
+            .await
+            .expect_err("the cloud metadata address is refused");
+        assert!(
+            matches!(refused, LlmError::EgressRefused { .. }),
+            "{refused}"
+        );
+        assert_eq!(
+            refused.failure_class(),
+            crate::error::FailureClass::Permanent
+        );
+        let reported = refused.to_string();
+        assert!(reported.contains("cloud metadata"), "{reported}");
+        assert!(
+            !reported.contains("sk-supersecret-value"),
+            "the credential must not reach an error: {reported}"
+        );
+    }
+    /// A client built over a caller-owned transport carries that transport, so
+    /// the sockets it keeps warm are the pool's and not its own.
+    #[test]
+    fn a_client_built_over_a_transport_refuses_an_empty_key() {
+        let http = crate::egress::pooled_client(4);
+        assert!(
+            AnthropicClient::over(
+                http.clone(),
+                "claude-haiku-4-5",
+                "",
+                "https://llm.acme.example/v1"
+            )
+            .is_none(),
+            "an empty key is not a credential"
+        );
+        let built = AnthropicClient::over(
+            http,
+            "claude-haiku-4-5",
+            "sk-tenant",
+            "https://llm.acme.example/v1",
+        )
+        .expect("a non-empty key builds");
+        assert_eq!(built.model(), "claude-haiku-4-5");
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    /// A tenant's row names the host. This build holds no default one, so a
+    /// registered credential is reached at exactly the endpoint it carries.
+    #[test]
+    fn a_registered_credential_is_reached_at_the_host_it_names() {
+        let client = AnthropicClient::over(
+            crate::egress::pooled_client(4),
+            "claude-haiku-4-5",
+            "sk-tenant",
+            "https://llm.acme.example/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(client.base_url, "https://llm.acme.example/v1");
+        assert!(
+            !client.base_url.contains("api.anthropic.com"),
+            "no vendor host may be substituted for the one the row names"
+        );
+    }
+
+    #[test]
+    fn an_empty_key_yields_no_client_whatever_host_it_names() {
+        assert!(AnthropicClient::over(
+            crate::egress::pooled_client(4),
+            "claude-haiku-4-5",
+            "",
+            "https://llm.acme.example/v1",
+        )
+        .is_none());
     }
 }

@@ -16,7 +16,7 @@ Cross-references:
 ## 1. The idempotency tuple
 
 The LLM tier's response cache is keyed on a five-component tuple
-(`crates/brain-extractors/src/llm/cache.rs:21-41`):
+(`crates/brain-extractors/src/llm/cache.rs:22-42`):
 
 ```rust
 (input_hash, extractor_id, extractor_version, model_id_hash, credential_scope)
@@ -27,7 +27,7 @@ The LLM tier's response cache is keyed on a five-component tuple
 the **fully materialized prompt** — memory text, anchor date, declared entity
 types and kinds, candidate predicates, prior entities and the bounded
 neighbor/summary context, all already substituted in
-(`crates/brain-extractors/src/llm/extractor.rs:372-396`, reachable as
+(`crates/brain-extractors/src/llm/extractor.rs:383-408`, reachable as
 `brain_extractors::idempotency::hash_prompt_context`). Its components are
 domain-separated — fixed-width `space` and `schema_version`, then a
 length-prefixed body — so no two distinct inputs can collide by concatenation
@@ -40,7 +40,7 @@ memory-level identity a reader might expect, because the per-memory inputs are
 inside it rather than beside it:
 
 - The memory id and its text are both in `prompt_body`
-  (`llm/extractor.rs:385-395`), so a change to either changes `input_hash`.
+  (`llm/extractor.rs:396-405`), so a change to either changes `input_hash`.
   An admin edit-in-place of memory text therefore invalidates the entry
   without needing a separate text-hash component.
 - `schema_version` is its own hashed component, so the active schema is part
@@ -65,8 +65,8 @@ The memory's text hash is not a cache-key component; it is the **audit row's**
 `input_hash`. That one is a BLAKE3 over the memory's source text read from
 `TEXTS_TABLE` inside the open extraction write transaction, computed by
 `memory_text_hash` calling `blake3::hash` directly
-(`crates/brain-workers/src/workers/extractor.rs:3530-3541`) and written at
-`:5225`. It is what an operator reads to tell whether a re-extraction ran over
+(`crates/brain-workers/src/workers/extractor.rs:3532-3537`) and called at
+`:5232`. It is what an operator reads to tell whether a re-extraction ran over
 edited text, and it returns the all-zero hash when the text row is missing
 rather than failing the audit.
 
@@ -105,7 +105,7 @@ surfaces reach it, in ascending order of deliberateness:
 Replay has no per-dispatch form. The dispatch surface carries no replay
 option: `Extractor::run(&self, ctx, mem)` and `Extractor::run_batch(&self,
 ctx, mems)` take only the extraction context and the memories
-(`crates/brain-extractors/src/framework/extractor.rs:138`, `:150-154`), so
+(`crates/brain-extractors/src/framework/extractor.rs:140`, `:152-156`), so
 every replay comes from one of the three surfaces above and none of them is a
 per-call flag. Nor does any path re-emit an audit row's stored outputs in
 place of running an extractor: a replay re-runs the pipeline and leans on the

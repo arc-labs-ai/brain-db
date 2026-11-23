@@ -26,8 +26,11 @@ const QUESTION_STARTS: &[&str] = &[
 
 // Regex literals are static-compiled via `LazyLock` so per-
 // query routing has zero compile cost.
+// An exact identifier (`ACME-1247`). The ASCII word boundary keeps the id
+// recognisable against text in any script (`課題ABC-123`) while refusing one
+// glued to a longer alphanumeric run.
 static EXACT_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]+-\d+\b").expect("invariant: literal"));
+    LazyLock::new(|| Regex::new(r"(?-u:\b[A-Z][A-Z0-9]+-[0-9]+\b)").expect("invariant: literal"));
 static TITLE_CASE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b").expect("invariant: literal")
 });
@@ -44,9 +47,13 @@ static LIST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("invariant: literal")
 });
+// Temporal cues that make the filter chain push the time predicate into the
+// retrievers. The date branches are numeral-keyed — an ISO date and a
+// numeral-and-marker date (`2024年5月`, `5월 3일`) — and bound by an ASCII word
+// boundary, so a date abutting text in any script is a cue.
 static TEMPORAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(yesterday|today|tomorrow|last\s+(week|month|year|\d+\s+days?|\d+\s+weeks?|\d+\s+months?)|next\s+(week|month|year)|\d{4}-\d{2}-\d{2})\b",
+        r"\b(yesterday|today|tomorrow|last\s+(week|month|year|\d+\s+days?|\d+\s+weeks?|\d+\s+months?)|next\s+(week|month|year))\b|(?-u:\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b)|(?-u:\b[0-9]{4})\s*[年년]|(?-u:\b[0-9]{1,2})\s*[月월]\s*[0-9]{1,2}\s*[日일]",
     )
     .expect("invariant: literal")
 });
@@ -115,10 +122,14 @@ pub struct FusionConfig {
     pub weights: PerRetrieverWeights,
 }
 
-/// Per-retriever RRF weight. Semantic / lexical / graph default
-/// to 1.0; temporal is reserved for a future temporal retriever
-/// and defaults to 0.5 so that — when wired — it never dominates
-/// the three primary signals.
+/// Per-retriever RRF weight. Semantic / lexical / graph default to 1.0
+/// and are the three weights fusion reads — there are exactly three
+/// retrievers.
+///
+/// `temporal` is not a retriever weight. It scales the post-fusion
+/// recency boost ([`crate::retrieval::recency::apply_recency_boost`]),
+/// and at its 0.5 default a brand-new memory earns at most half of one
+/// top-rank vote. A non-positive value disables the boost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PerRetrieverWeights {
     pub semantic: f32,
@@ -146,34 +157,40 @@ impl Default for PerRetrieverWeights {
 pub enum QueryClass {
     /// Caller supplied an `EntityId` anchor, or the text contains
     /// a Title-Case mention strong enough to be treated as one.
-    /// Graph retriever is the precision driver — we widen its
-    /// weight and narrow per-retriever pool.
+    /// The graph retriever is the precision driver and carries this
+    /// class's heaviest weight.
     EntityAnchored,
     /// Text contains an exact identifier (`ACME-1247`) or all-caps
     /// tokens. Lexical match is more reliable than semantic.
     ExactTerm,
     /// Free-form natural language with no exact-term or anchor
-    /// signal. Semantic embedding does the heavy lifting; pool
-    /// widens so RRF has overlap to fuse.
+    /// signal. Semantic embedding carries the weight.
     Paraphrase,
     /// Free-text query with enumerative intent ("list all X", "how many
-    /// Y"). Semantic-led like Paraphrase but with a much wider
-    /// per-retriever pool: set members ranked deep still need to reach
-    /// fusion before the merge/diversity stage spreads them. A purely
-    /// internal classification — the client never asks for it.
+    /// Y"), matched by `LIST_INTENT_RE`. Weighted like Paraphrase, but
+    /// list intent raises the per-retriever pool ceiling from
+    /// `MAX_TOP_N` to `LIST_MAX_TOP_N`, so set members that rank deep
+    /// still reach fusion. A purely internal classification — the client
+    /// never asks for it.
     ListAggregation,
     /// Everything else — used when no other class fits and as the
     /// fallback for empty / filter-only queries.
     Default,
 }
 
-/// What the planner should plug into the per-query fusion config
-/// based on the [`QueryClass`]. Weights tune which retriever's
-/// rank-1 hit dominates; per-retriever top-N tunes how wide each
-/// retriever's pool is before fusion narrows it back down.
+/// What the planner plugs into the per-query fusion config, based on the
+/// [`QueryClass`]. The weights tune which retriever's rank-1 hit
+/// dominates fusion. A profile never lowers a weight the caller or the
+/// router asked for: the planner takes the maximum of all three.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetrievalProfile {
     pub weights: PerRetrieverWeights,
+    /// Per-retriever pool-width hint. It is only a hint: the planner
+    /// takes `max(limit * 3, hint)` and clamps that into
+    /// `[MIN_TOP_N, ceiling]`, so the hint changes the pool width only
+    /// for the narrow band of `limit` where `limit * 3` falls below it.
+    /// A pool is widened past `MAX_TOP_N` by list intent alone, never by
+    /// this hint.
     pub per_retriever_top_n: usize,
     pub final_top_k: usize,
 }
@@ -365,9 +382,9 @@ pub enum OverrideKind {
     Explicit,
 }
 
-/// Features extracted from the request — the router's
-/// transparent decision input. Surfaces in EXPLAIN/TRACE
-/// so operators can see why a query routed the way it did.
+/// Features extracted from the request — the router's decision input.
+/// EXPLAIN reports the features that drove the routing decision; not
+/// every field here reaches it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassificationFeatures {
     pub has_text: bool,
@@ -377,6 +394,9 @@ pub struct ClassificationFeatures {
     pub has_predicate_filter: bool,
     pub contains_exact_id: bool,
     pub is_all_caps_tokens: bool,
+    /// Cue text is at most four whitespace tokens and contains no `?`.
+    /// Nothing reads it: no routing rule, no profile, no filter and not
+    /// EXPLAIN. It is computed on every classified query and discarded.
     pub is_short_and_noun_heavy: bool,
     pub is_question: bool,
     pub contains_entity_mention_heuristic: bool,

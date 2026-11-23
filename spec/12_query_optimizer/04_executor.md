@@ -19,15 +19,17 @@ pub struct ExecutorContext {
     pub txn: Option<Arc<TxnSnapshot>>,
     pub caller_namespace: NamespaceId,
     pub caller_space: SpaceId,
-    // ...
+    pub caller_space_string: String,
+    /// The per-shard by-slot vector source; `None` when not wired.
+    pub space_vectors: Option<Rc<dyn SpaceVectorSource>>,
 }
 
-pub async fn execute_path(plan: PathPlan, ctx: &ExecutorContext, trace: bool)
-    -> Result<PathResult, ExecError>;
-pub async fn execute_reason(plan: ReasonPlan, ctx: &ExecutorContext, trace: bool)
-    -> Result<ReasonResult, ExecError>;
-// plus `execute_path_stream` / `execute_reason_stream` for the streamed forms.
-// `trace` is what QUERY_TRACE sets (§02 §15).
+pub async fn execute_path_stream(plan: PathPlan, ctx: &ExecutorContext, trace: bool) -> ...;
+pub async fn execute_reason_stream(plan: ReasonPlan, ctx: &ExecutorContext, trace: bool) -> ...;
+// The handlers call the streamed forms (`handlers/plan.rs:43`,
+// `handlers/reason.rs:55`); `execute_path` / `execute_reason` are the
+// collected forms, used by tests and in-process callers.
+// `trace` is what the request's `trace` flag sets (§02 §15).
 ```
 
 One `ExecutorContext` is built per shard and cloned per request, where
@@ -65,13 +67,16 @@ joins the futures rather than awaiting them in turn.
 
 ## 3. Cooperative yields
 
-Within steps, long-running work yields:
+A request yields at its await points — the embed, the HNSW probe, each read
+transaction, the writer handoff. There is **no node-count or row-count yield
+inside** a single HNSW search or a single metadata range scan: those run to
+completion on the executor.
 
-- During HNSW search: every ~1000 nodes visited, yield.
-- During metadata range scans: every ~100 rows, yield.
-- During response building: when assembling large payloads, yield periodically.
-
-This keeps the executor's task fair to other tasks on the same core.
+The explicit `glommio::executor().yield_if_needed()` calls, which yield only
+when the executor says this task has had its turn, are in the background
+workers' batch loops and the shard's long scans — not on the per-request read
+path. Fairness on that path comes from each request's work between awaits being
+small, not from pre-emption inside a step.
 
 ## 4. Error propagation
 
@@ -115,7 +120,8 @@ The executor uses handles:
 - `index: SharedHnsw` — the published HNSW generation.
 - `writer: Arc<dyn WriterHandle>` — the shard's single writer.
 - `embedder: Arc<dyn Dispatcher>` — the embedder service.
-- `vectors` — the per-shard by-slot vector source.
+- `space_vectors: Option<Rc<dyn SpaceVectorSource>>` — the per-shard by-slot
+  vector source, `None` when not wired.
 
 They are fields of `ExecutorContext` (§1) rather than separate handle types,
 and every one is an `Arc` or already cheap to clone. A request gets a clone of
@@ -166,69 +172,78 @@ This means writes can't be canceled mid-flight. They complete and become durable
 
 ## 12. Timeouts
 
-Each request has an implicit timeout (configurable, default 30 sec). If the executor exceeds the timeout, it's canceled and a `Timeout` error is returned.
+**There is no per-request execution deadline.** A long-running execution is not
+cancelled and no `QueryTimeout` is raised on its behalf.
 
-Timeouts apply to the whole request lifecycle, not individual steps. A request that's making progress slowly times out; one that's stuck on a single step will be canceled when the overall timeout hits.
+The two timeouts that exist belong to the connection, not to the executor
+(`crates/brain-server/src/network/connection.rs:166,168`):
 
-## 13. The execution log
+- `read_timeout`, default 30 s — how long a frame read may stall mid-frame.
+- `idle_timeout`, default 300 s — silence after which the server sends a
+  SERVER_PING and expects a CLIENT_PONG.
 
-Each execution produces a log entry:
+What bounds the cost of a single request is the planner's budget check, which
+refuses an estimate above `cost_budget_ms` before any work starts
+([03. Cost estimation](03_cost_estimation.md) §5), and the per-verb wall-time
+budgets a PLAN or REASON request carries.
 
-```
-{
-    request_id, request_kind, space_id,
-    plan: {...},
-    steps: [{name, latency_ms, ...}, ...],
-    total_latency_ms, success/error,
-}
-```
+## 13. What an execution leaves behind
 
-This is visible in the observability layer. Operators can query it for analysis.
+There is no per-execution structured log entry carrying the plan and a per-step
+latency breakdown. What an execution produces is:
+
+- Metrics — the process-global families in
+  [17.01](../17_observability/01_signals.md), including RECALL's own
+  (`record_recall_metrics`).
+- A trace **in the response**, when the request asked for one: `QUERY_TRACE`,
+  or `trace = true` on PLAN / REASON, which carries the per-stage data the
+  pipeline computed anyway.
+- A `warn` from the planner when an estimate exceeded 100 ms.
+
+The per-request breakdown an operator wants is therefore fetched by asking for
+it, not found in a log.
 
 ## 14. Backpressure
 
-If the executor is overwhelmed (queue depths growing, latency rising), backpressure propagates upstream:
+If the executor is overwhelmed, backpressure propagates upstream:
 
-- The connection layer's frame-receive limits prevent runaway requests.
-- The embedder's queue has a max length; new requests fail with `EmbedderOverloaded`.
-- The writer's queue has a max length; new writes fail with `WriterOverloaded`.
+- `max_concurrent_streams` per connection (default 1024) bounds one client's
+  in-flight requests; exceeding it is `StreamLimitExceeded`.
+- A shard admits a bounded number of in-flight dispatches, and a saturated
+  shard **parks its receive loop** rather than failing requests — it stops
+  reading the request channel, which is where backpressure comes from
+  ([05. Runtime](05_runtime.md) §3).
+- Overload that does surface to a client is `Overloaded` (`0x0091`), with
+  `ShardUnavailable` and `Restarting` for a shard that cannot serve at all.
 
-These are explicit "circuit breaker" signals. Clients see structured errors and can retry with backoff.
+There is no `EmbedderOverloaded` and no `WriterOverloaded` error code; an
+embedder fault is `EmbeddingError`. The error envelope carries an optional
+`retry_after_ms`, which is how a client is told to back off.
 
-## 15. The "fast" vs "slow" path within executor
+## 15. Fast and slow shapes
 
-For simple plans (single-shard RECALL with cache hit):
+The executor has no separate code paths; it runs the plan it is given, and the
+plan's shape determines the latency. Design targets, not measurements:
 
-- Direct embedding cache lookup.
-- Direct HNSW search.
-- Direct metadata read.
-- ~1-2 ms total.
+- A space-scoped RECALL with an embedding cache hit: 1-2 ms.
+- A PLAN at depth 4: 30-100 ms.
 
-For complex plans (cross-shard PLAN):
+## 16. The runtime model
 
-- Multiple sequential and parallel steps.
-- 30-100 ms.
-
-The executor doesn't have separate code paths; it just runs the plan. The plan's complexity determines the latency.
-
-## 16. The "synchronous" alternative
-
-Brain considered making the executor synchronous (no async/await), running on a dedicated thread per shard:
-
-- Pros: no future overhead, simpler control flow.
-- Cons: no cooperative concurrency; one stuck request blocks others on the shard.
-
-Glommio's async-on-thread model provides thread-per-core (preserving NUMA locality) plus cooperative concurrency. The async overhead is minimal.
+The executor is async on a thread-per-core Glommio runtime: one OS thread per
+shard, with many cooperative tasks on it. The thread is **not pinned** — placement
+is unbound and no configuration key asks for a fixed core — so what the model
+guarantees is that a shard's tasks never migrate between threads, not that they
+stay on one core. That is what lets a request waiting on IO hand the thread to
+another request without a second thread, and it is why a step that blocks
+without awaiting stalls every other request on that shard rather than only
+itself.
 
 ## 17. The executor's footprint
 
-A typical executor task:
-
-- Memory: ~10 KB (the plan, intermediate buffers, futures).
-- CPU: ~10 ms over its lifetime.
-- Yields: ~10-20 yields per request.
-
-For 10K concurrent requests: ~100 MB of executor state. Reasonable.
+Design targets, not measurements. A typical executor task holds its plan,
+intermediate buffers and futures — on the order of 10 KB — and spends on the
+order of 10 ms of wall time, most of it waiting.
 
 ---
 

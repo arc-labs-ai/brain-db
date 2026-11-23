@@ -22,11 +22,9 @@
 //! passes and slot reclamation runs, the undo rows for that memory are
 //! deleted too — after grace the forget can no longer be undone.
 //!
-//! ## Additive, not a schema migration
-//!
-//! This table is created lazily by [`crate::tables::materialize_all_tables`]
-//! on open — redb materializes tables on demand. It adds no column to any
-//! existing row and requires no `CURRENT_SCHEMA_VERSION` bump.
+//! The table is materialized by
+//! [`crate::tables::materialize_all_tables`] on open, so a reader never
+//! has to handle its absence.
 
 use redb::TableDefinition;
 

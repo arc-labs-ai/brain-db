@@ -82,9 +82,8 @@ pub struct ApiKeyRow {
     pub user_id: [u8; 16],
     /// Schema namespace this key is permitted to address (e.g.
     /// `"brain"` for the built-in noun set, `"acme"` for a tenant's
-    /// custom schema). Empty string means "no namespace lock" (legacy
-    /// keys; rejected when strict mode is on and the request requires
-    /// a namespace).
+    /// custom schema). An empty string is no namespace lock, and
+    /// dispatch refuses such a connection outright.
     pub namespace: String,
     /// The space identity this key acts as. Every operation issued
     /// while authenticated with this key is stamped with this space.

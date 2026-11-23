@@ -290,7 +290,10 @@ fn build_real_dispatcher(model_dir: PathBuf) -> Arc<dyn Dispatcher> {
     let cfg = brain_embed::EmbedderConfig::new(model_dir);
     let handle = brain_embed::ModelHandle::load(&cfg).expect("load BGE embed model");
     let cpu = brain_embed::CpuDispatcher::new(handle);
-    Arc::new(brain_embed::CachingDispatcher::new(cpu, 4096))
+    Arc::new(brain_embed::CachingDispatcher::new(
+        cpu,
+        4096 * brain_embed::ENTRY_BYTES as u64,
+    ))
 }
 
 /// Sum of `brain_extractor_items_written_total` across kinds, scraped from the

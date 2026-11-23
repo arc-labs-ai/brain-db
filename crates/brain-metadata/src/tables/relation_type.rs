@@ -3,8 +3,8 @@
 //! `Cardinality` is encoded as `u8` per the discriminant in
 //! `brain_core::Cardinality`. The row matches `brain_core::RelationType`:
 //! namespace, name, cardinality, symmetric, from/to, schema_version,
-//! description, created_at, plus a `relation_types_by_qname` lookup
-//! index.
+//! description, created_at. A `relation_types_by_scope` index resolves
+//! `(qname, space)` to a `RelationTypeId`.
 
 use crate::impl_redb_rkyv_value;
 use brain_core::RelationType;
@@ -35,9 +35,9 @@ pub const RELATION_TYPE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 ///
 /// The qname already carries the namespace, so a relation type needs no
 /// system-namespace rung — `brain:reports_to` is addressed as itself.
-/// `space` adds the dimension the key lacked: two applications inside a
-/// tenant can mean different things by the same relation, and before this
-/// they shared one row.
+/// `space` separates applications: two applications inside a tenant can
+/// mean different things by the same relation, and each keeps its own
+/// row.
 ///
 /// `SPACE_BASE` is the namespace-wide declaration, and a lookup consults the
 /// caller's space before falling back to it, so a space that declares

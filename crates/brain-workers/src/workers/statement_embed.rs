@@ -24,7 +24,10 @@
 //!    `subject + predicate + object` text, embeds the batch through
 //!    the shared BGE dispatcher, inserts the vectors into
 //!    [`StatementHnswIndex`], then opens a write txn and removes the
-//!    drained queue rows.
+//!    drained queue rows. The cycle is bounded by the worker's
+//!    `max_runtime`: a forward pass cannot be interrupted, so the
+//!    budget is checked between batches and a row the cycle did not
+//!    reach keeps its queue entry for the next tick.
 //! 3. Tombstoned / superseded rows surfaced by the peek are skipped
 //!    and removed from the queue; the worker never embeds a row that
 //!    `SemanticRetriever` would post-filter away.
@@ -62,51 +65,28 @@ use parking_lot::RwLock;
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 
-/// Run the embedder off the shard's reactor thread.
-///
-/// Workers are `glommio::spawn_local` tasks, so they share the shard's single
-/// reactor thread, and `embed_batch` is a synchronous candle forward pass —
-/// uninterruptible CPU work with no `.await` in it. Running it inline blocked
-/// every other task on the shard for the length of the batch: a trace of
-/// STATEMENT_CREATE showed writes stalling 16.4-16.6 s at a time, matching
-/// this worker's `cycle_duration_ms` to within ~100 ms, and overshooting the
-/// 5 s `max_runtime` ceiling because that bound can only be checked between
-/// batches.
-///
-/// Handing the forward pass to glommio's blocking pool keeps the reactor free
-/// while it runs. The texts are copied because the pool needs `'static`; that
-/// is a few KB against a multi-second matmul.
-async fn embed_batch_off_reactor(
-    embedder: &Arc<dyn Dispatcher>,
-    texts: Vec<String>,
-) -> Result<Vec<[f32; brain_embed::VECTOR_DIM]>, brain_embed::EmbedError> {
-    let embedder = Arc::clone(embedder);
-    glommio::executor()
-        .spawn_blocking(move || {
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            embedder.embed_batch(&refs)
-        })
-        .await
-}
-
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// Per-tick limits. Defaults match the master plan budget: 1 s tick
-/// × 32-statement batch × 384-d BGE-small forward pass ≈ ~20 ms on
-/// CPU, well under the worker's 5 s `max_runtime` ceiling.
+/// Per-tick limits. Neither bounds the cycle's wall clock: a full
+/// `max_per_tick` queue is eight 32-wide forward passes, and the
+/// question bridge adds one more pass per statement on top of them.
+/// Batching amortises a pass to about three quarters of what its rows
+/// cost separately, so no per-pass figure brings that count inside the
+/// worker's 5 s `max_runtime`. The budget is what ends a loaded tick;
+/// the rows it did not reach stay in the queue.
 #[derive(Clone, Copy, Debug)]
 pub struct StatementEmbedKnobs {
     /// How many statements to forward through the embedder in one
-    /// `embed_batch` call. Larger batches amortise BGE-small's matmul
-    /// across more rows, smaller batches give the scheduler tighter
-    /// preemption windows. 32 is the sweet spot on CPU.
+    /// `embed_batch` call. A wider batch amortises BGE-small's matmul
+    /// across more rows; it is also the granularity at which the cycle
+    /// checks its `max_runtime`, so it bounds how far past the budget a
+    /// tick can run to one forward pass.
     pub batch_size: usize,
     /// Hard cap on rows the worker pulls off the queue per cycle.
-    /// Defends against unbounded queue growth flooding one tick: at
-    /// 256 statements/cycle and a 1 s tick the worker drains
-    /// ~256 statements/sec, which exceeds any LLM-bound extractor
-    /// production rate.
+    /// Bounds the peek's read txn and the per-tick allocation; it is not
+    /// the drain rate, because a loaded tick ends on `max_runtime` well
+    /// before it reaches this cap.
     pub max_per_tick: usize,
 }
 
@@ -277,25 +257,26 @@ impl StatementEmbedWorker {
         let mut embedded: Vec<StatementId> = Vec::with_capacity(to_embed.len());
         let chunk = self.knobs.batch_size.max(1);
         for slice in to_embed.chunks(chunk) {
-            if ctx.is_shutdown() {
+            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
                 break;
             }
             let texts: Vec<String> = slice.iter().map(|(_, t)| t.clone()).collect();
-            let vectors = match embed_batch_off_reactor(&self.embedder, texts).await {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(m) = &self.metrics {
-                        m.inc_embed_errors();
+            let vectors =
+                match brain_ops::embedding::embed_batch_reactor_safe(&self.embedder, texts).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(m) = &self.metrics {
+                            m.inc_embed_errors();
+                        }
+                        tracing::warn!(
+                            target: "brain_workers::statement_embed",
+                            batch = slice.len(),
+                            error = %e,
+                            "embedder batch failed; leaving rows in queue for next tick",
+                        );
+                        continue;
                     }
-                    tracing::warn!(
-                        target: "brain_workers::statement_embed",
-                        batch = slice.len(),
-                        error = %e,
-                        "embedder batch failed; leaving rows in queue for next tick",
-                    );
-                    continue;
-                }
-            };
+                };
             if vectors.len() != slice.len() {
                 if let Some(m) = &self.metrics {
                     m.inc_embed_errors();
@@ -328,14 +309,39 @@ impl StatementEmbedWorker {
             }
         }
 
-        // 4. Drop the queue entries: rows we just embedded + rows we
-        //    found already in the HNSW + ineligible rows.
-        let removable_total = embedded.len() + already_in_hnsw.len() + to_drop.len();
-        if removable_total > 0 {
-            let mut removable: Vec<StatementId> = Vec::with_capacity(removable_total);
-            removable.extend_from_slice(&embedded);
-            removable.extend_from_slice(&already_in_hnsw);
-            removable.extend_from_slice(&to_drop);
+        // 4. Per-statement question bridge (best-effort, only when wired).
+        //    Generates a few templated questions per eligible statement and
+        //    embeds them into the question-bridge pool, idempotent on the
+        //    statement's own stored question vectors. A failure here never
+        //    fails the tick — the bridge is read-time enrichment, not the
+        //    durable statement embed, so a failed bridge still drains the
+        //    queue. Runs before the drain because the queue row is the only
+        //    trigger for bridge generation: a statement the budget stopped
+        //    short of keeps its row and is bridged on a later tick.
+        let mut bridge_deferred: Vec<StatementId> = Vec::new();
+        if self.question_bridge.is_some() {
+            match self.embed_question_bridge(&pending, ctx, started).await {
+                Ok(deferred) => bridge_deferred = deferred,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_workers::statement_embed",
+                        error = %e,
+                        "question-bridge generation failed this tick; will retry on next ingest",
+                    );
+                }
+            }
+        }
+
+        // 5. Drop the queue entries: rows we just embedded + rows we
+        //    found already in the HNSW + ineligible rows, less any row the
+        //    question bridge deferred.
+        let mut removable: Vec<StatementId> =
+            Vec::with_capacity(embedded.len() + already_in_hnsw.len() + to_drop.len());
+        removable.extend_from_slice(&embedded);
+        removable.extend_from_slice(&already_in_hnsw);
+        removable.extend_from_slice(&to_drop);
+        removable.retain(|id| !bridge_deferred.contains(id));
+        if !removable.is_empty() {
             let wtxn = self
                 .metadata
                 .write_txn()
@@ -344,22 +350,6 @@ impl StatementEmbedWorker {
                 .map_err(|e| WorkerError::Internal(format!("queue remove: {e}")))?;
             wtxn.commit()
                 .map_err(|e| WorkerError::Internal(format!("queue commit: {e}")))?;
-        }
-
-        // 5. Per-statement question bridge (best-effort, only when wired).
-        //    Generates a few templated questions per eligible statement and
-        //    embeds them into the question-bridge pool, idempotent on the
-        //    statement's own stored question vectors. A failure here never
-        //    fails the tick — the bridge is read-time enrichment, not the
-        //    durable statement embed.
-        if self.question_bridge.is_some() {
-            if let Err(e) = self.embed_question_bridge(&pending, ctx).await {
-                tracing::warn!(
-                    target: "brain_workers::statement_embed",
-                    error = %e,
-                    "question-bridge generation failed this tick; will retry on next ingest",
-                );
-            }
         }
 
         if let Some(m) = &self.metrics {
@@ -376,14 +366,20 @@ impl StatementEmbedWorker {
     /// vectors. Inserts the vectors into the bridge HNSW and persists them to
     /// the `statement_question_vectors` table so a restart rebuilds without
     /// re-embedding.
+    ///
+    /// Returns the statements it did not reach, because the cycle hit
+    /// `max_runtime` or a shutdown. Those rows must keep their queue entries:
+    /// the queue is the only trigger for bridge generation.
     async fn embed_question_bridge(
         &self,
         pending: &[StatementId],
         ctx: &WorkerContext,
-    ) -> Result<(), WorkerError> {
+        started: Instant,
+    ) -> Result<Vec<StatementId>, WorkerError> {
         let Some(bridge) = self.question_bridge.as_ref() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let mut deferred: Vec<StatementId> = Vec::new();
 
         // Render questions for statements that lack them. Each question is
         // tagged with the reified-fact slot it leaves unbound (Object / Subject
@@ -394,8 +390,9 @@ impl StatementEmbedWorker {
                 .metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
-            for &id in pending {
-                if ctx.is_shutdown() {
+            for (i, &id) in pending.iter().enumerate() {
+                if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                    deferred.extend_from_slice(&pending[i..]);
                     break;
                 }
                 if statement_question_has_vectors(&rtxn, id)
@@ -418,54 +415,56 @@ impl StatementEmbedWorker {
             }
         }
         if to_generate.is_empty() {
-            return Ok(());
+            return Ok(deferred);
         }
 
-        // Embed every question (one flat batch), then insert + persist per
-        // statement. `u8` index caps a statement at 256 questions; we generate
-        // a handful, so the cast is safe.
-        for (id, questions) in to_generate {
-            if ctx.is_shutdown() {
+        // One forward pass per statement, carrying that statement's questions,
+        // then insert + persist. `u8` index caps a statement at 256 questions;
+        // we generate a handful, so the cast is safe.
+        for (i, (id, questions)) in to_generate.iter().enumerate() {
+            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                deferred.extend(to_generate[i..].iter().map(|(id, _)| *id));
                 break;
             }
             let owned: Vec<String> = questions.iter().map(|(_, q)| q.clone()).collect();
             let want = owned.len();
-            let vectors = match embed_batch_off_reactor(&self.embedder, owned).await {
-                Ok(v) if v.len() == want => v,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::debug!(
-                        target: "brain_workers::statement_embed",
-                        statement_id = ?id,
-                        error = %e,
-                        "question-bridge embed failed for statement; skipping",
-                    );
-                    continue;
-                }
-            };
+            let vectors =
+                match brain_ops::embedding::embed_batch_reactor_safe(&self.embedder, owned).await {
+                    Ok(v) if v.len() == want => v,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "brain_workers::statement_embed",
+                            statement_id = ?id,
+                            error = %e,
+                            "question-bridge embed failed for statement; skipping",
+                        );
+                        continue;
+                    }
+                };
             {
                 let mut idx = bridge.write();
                 // Insert each question under the slot it leaves unbound, so a
                 // read-time hit knows exactly which slot to project.
                 for ((slot, _q), v) in questions.iter().zip(&vectors) {
-                    idx.insert(id, *slot, v);
+                    idx.insert(*id, *slot, v);
                 }
             }
             let wtxn = self
                 .metadata
                 .write_txn()
                 .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
-            for (i, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
-                let qi = u8::try_from(i).unwrap_or(u8::MAX);
+            for (index, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
+                let qi = u8::try_from(index).unwrap_or(u8::MAX);
                 // Persist the (question_index, slot, vector) triple so a restart
                 // rebuilds the slot-tagged index without re-embedding.
-                statement_question_put(&wtxn, id, qi, *slot, v)
+                statement_question_put(&wtxn, *id, qi, *slot, v)
                     .map_err(|e| WorkerError::Internal(format!("question_put: {e}")))?;
             }
             wtxn.commit()
                 .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
         }
-        Ok(())
+        Ok(deferred)
     }
 }
 
@@ -692,7 +691,7 @@ mod tests {
     use super::*;
     use brain_core::{Entity, EntityType, EvidenceEntry, EvidenceRef};
     use brain_core::{EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind};
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM};
     use brain_index::statement_hnsw::StatementHnswParams;
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::entity::ops::entity_put;
@@ -720,24 +719,87 @@ mod tests {
         }
     }
 
+    /// Unit vector keyed on a hash of the text, so distinct texts land in
+    /// distinct HNSW neighbourhoods and every vector is normalisable.
+    fn one_hot(text: &str) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0_f32; VECTOR_DIM];
+        let h = blake3::hash(text.as_bytes());
+        let bytes = h.as_bytes();
+        let idx =
+            (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize) % VECTOR_DIM;
+        v[idx] = 1.0;
+        v
+    }
+
     impl Dispatcher for HashDispatcher {
-        fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            self.embed_count.fetch_add(1, Ordering::Relaxed);
-            let mut v = [0.0_f32; VECTOR_DIM];
-            let h = blake3::hash(text.as_bytes());
-            let bytes = h.as_bytes();
-            let idx = (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-                % VECTOR_DIM;
-            v[idx] = 1.0;
-            Ok(v)
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.embed_count.fetch_add(1, Ordering::Relaxed);
+                Ok(one_hot(text))
+            })
         }
 
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            texts.iter().map(|t| self.embed(t)).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(texts.len());
+                for text in texts {
+                    out.push(self.embed(text).await?);
+                }
+                Ok(out)
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
         }
 
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]
+        }
+    }
+
+    /// Dispatcher whose forward pass costs a fixed wall clock per batch,
+    /// whatever the batch's width. Lets a test drive the cycle's
+    /// `max_runtime` ceiling without a real model: a BGE-small pass is
+    /// uninterruptible CPU work, which is the property the ceiling has to be
+    /// enforced around.
+    struct SlowDispatcher {
+        per_batch: std::time::Duration,
+        batches: AtomicUsize,
+    }
+
+    impl SlowDispatcher {
+        fn new(per_batch: std::time::Duration) -> Self {
+            Self {
+                per_batch,
+                batches: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Dispatcher for SlowDispatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(self.per_batch);
+                Ok(one_hot(text))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(self.per_batch);
+                Ok(texts.iter().map(|t| one_hot(t)).collect())
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xEF; 16]
         }
     }
 
@@ -746,16 +808,89 @@ mod tests {
     struct FailingDispatcher;
 
     impl Dispatcher for FailingDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Err(EmbedError::WarmupFailed("synthetic failure".into()))
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async { Err(EmbedError::WarmupFailed("synthetic failure".into())) })
         }
 
-        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Err(EmbedError::WarmupFailed("synthetic failure".into()))
+        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async { Err(EmbedError::WarmupFailed("synthetic failure".into())) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
         }
 
         fn fingerprint(&self) -> [u8; 16] {
             [0xCD; 16]
+        }
+    }
+
+    /// Dispatcher that records the thread each pass was polled on, and
+    /// declares its own thread occupancy. A pass that only waits belongs on
+    /// the shard's reactor; one that occupies the thread polling it belongs
+    /// on a blocking lane.
+    struct ThreadLoggingDispatcher {
+        occupies: bool,
+        threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+        names: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ThreadLoggingDispatcher {
+        fn new(occupies: bool) -> Arc<Self> {
+            Arc::new(Self {
+                occupies,
+                threads: std::sync::Mutex::new(Vec::new()),
+                names: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn threads(&self) -> Vec<std::thread::ThreadId> {
+            self.threads.lock().expect("pass thread log").clone()
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.names.lock().expect("pass thread name log").clone()
+        }
+
+        fn record(&self) {
+            self.threads
+                .lock()
+                .expect("pass thread log")
+                .push(std::thread::current().id());
+            self.names.lock().expect("pass thread name log").push(
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unnamed")
+                    .to_string(),
+            );
+        }
+    }
+
+    impl Dispatcher for ThreadLoggingDispatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.record();
+                Ok(one_hot(text))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.record();
+                Ok(texts.iter().map(|t| one_hot(t)).collect())
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            self.occupies
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xA7; 16]
         }
     }
 
@@ -1158,6 +1293,60 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_provider_embeds_on_the_reactor_and_takes_no_blocking_lane() {
+        let fx = fixture();
+        let embedder = ThreadLoggingDispatcher::new(false);
+        for i in 0..3 {
+            seed_statement(&fx.metadata, i);
+        }
+        let worker =
+            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), embedder.clone());
+        let reactor = on_shard(async {
+            worker.tick(&fx.worker_ctx).await.expect("tick");
+            std::thread::current().id()
+        });
+        let passes = embedder.threads();
+        assert!(!passes.is_empty(), "the tick embedded nothing to measure");
+        for thread in passes {
+            assert_eq!(
+                thread, reactor,
+                "a provider whose pass is a wait must be awaited on the shard's own reactor, \
+                 holding no blocking lane for the round trip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_that_occupies_its_thread_still_runs_off_the_reactor() {
+        let fx = fixture();
+        let embedder = ThreadLoggingDispatcher::new(true);
+        for i in 0..3 {
+            seed_statement(&fx.metadata, i);
+        }
+        let worker =
+            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), embedder.clone());
+        let reactor = on_shard(async {
+            worker.tick(&fx.worker_ctx).await.expect("tick");
+            std::thread::current().id()
+        });
+        let passes = embedder.threads();
+        assert!(!passes.is_empty(), "the tick embedded nothing to measure");
+        for thread in passes {
+            assert_ne!(
+                thread, reactor,
+                "an uninterruptible pass must keep off the thread the shard's other tasks run on"
+            );
+        }
+        for name in embedder.names() {
+            assert!(
+                name.starts_with("brain-embed-intra-"),
+                "an uninterruptible pass must run inside the intra-op pool that confines its \
+                 matmul, not on whichever Rayon pool happens to be current; ran on {name}"
+            );
+        }
+    }
+
+    #[test]
     fn tick_skips_tombstoned_statements() {
         let fx = fixture();
         let active = seed_statement(&fx.metadata, 0);
@@ -1240,6 +1429,106 @@ mod tests {
             s.embed_errors_total >= 1,
             "embed_errors_total = {}",
             s.embed_errors_total
+        );
+    }
+
+    #[test]
+    fn tick_stops_at_max_runtime_and_leaves_queue() {
+        // A forward pass is uninterruptible, so the cycle's only chance to
+        // honour `max_runtime` is between batches. Twenty batches at 50 ms
+        // each is 1 s of passes against a 120 ms budget: the cycle must stop
+        // at the budget, embed only the batches that fit, and leave every
+        // row it did not reach in the queue.
+        let fx = fixture();
+        for i in 0..40 {
+            seed_statement(&fx.metadata, i);
+        }
+        assert_eq!(queue_len(&fx.metadata), 40);
+
+        let budget = std::time::Duration::from_millis(120);
+        let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
+        cfg.max_runtime = budget;
+        let worker =
+            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), dispatcher.clone())
+                .with_config(cfg)
+                .with_knobs(StatementEmbedKnobs {
+                    batch_size: 2,
+                    max_per_tick: 40,
+                });
+
+        let started = Instant::now();
+        let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            processed < 40,
+            "cycle drained the whole queue past its budget: processed {processed}",
+        );
+        assert_eq!(
+            queue_len(&fx.metadata),
+            40 - processed as u64,
+            "rows the cycle did not reach must keep their queue entries",
+        );
+        assert_eq!(
+            fx.hnsw.read().len(),
+            processed,
+            "every processed row landed"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "cycle ran {elapsed:?} against a {budget:?} budget",
+        );
+        assert!(
+            dispatcher.batches.load(Ordering::Relaxed) < 20,
+            "every batch ran, so the budget bounded nothing",
+        );
+    }
+
+    #[test]
+    fn question_bridge_stops_at_max_runtime_and_keeps_queue_rows() {
+        // The bridge embeds one batch per statement, so it is the longer half
+        // of a loaded cycle. It is bounded by the same budget, and because the
+        // queue row is the only trigger for bridge generation, a statement the
+        // budget stopped short of keeps its row.
+        let fx = fixture();
+        for i in 0..20 {
+            seed_statement(&fx.metadata, i);
+        }
+        assert_eq!(queue_len(&fx.metadata), 20);
+
+        let bridge = Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(
+                brain_index::statement_question_hnsw::statement_question_default_params(),
+            )
+            .unwrap(),
+        ));
+        let budget = std::time::Duration::from_millis(200);
+        let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
+        let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
+        cfg.max_runtime = budget;
+        let worker =
+            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), dispatcher.clone())
+                .with_config(cfg)
+                .with_question_bridge(bridge.clone());
+
+        let started = Instant::now();
+        on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(fx.hnsw.read().len(), 20, "the durable embed completed");
+        let remaining = queue_len(&fx.metadata);
+        assert!(
+            remaining > 0,
+            "statements the bridge did not reach must keep their queue rows",
+        );
+        assert!(
+            remaining < 20,
+            "the bridge must make progress before the budget stops it",
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(700),
+            "cycle ran {elapsed:?} against a {budget:?} budget",
         );
     }
 }

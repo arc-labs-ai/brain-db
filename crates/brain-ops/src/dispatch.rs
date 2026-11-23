@@ -603,6 +603,29 @@ pub async fn dispatch(
                 .await
                 .map(|b| single(ResponseBody::LlmCredentialVerify(b)))
         }
+
+        // -----------------------------------------------------------
+        // A tenant's own embedding key. Same shape as the LLM credential
+        // ops above: the namespace is the authenticated one, and PUT needs
+        // to know whether the connection can carry a plaintext key. PUT is
+        // async because it exercises the key against the provider before
+        // storing it.
+        // -----------------------------------------------------------
+        RequestBody::EmbedCredentialPut(r) => {
+            crate::handlers::embed_credential::handle_embed_credential_put(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::EmbedCredentialPut(b)))
+        }
+
+        RequestBody::EmbedCredentialGet(_) => {
+            crate::handlers::embed_credential::handle_embed_credential_get(&caller, ctx)
+                .map(|b| single(ResponseBody::EmbedCredentialGet(b)))
+        }
+
+        RequestBody::EmbedCredentialDelete(_) => {
+            crate::handlers::embed_credential::handle_embed_credential_delete(&caller, ctx)
+                .map(|b| single(ResponseBody::EmbedCredentialDelete(b)))
+        }
     }
 }
 
@@ -817,6 +840,11 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         RequestBody::LlmCredentialGet(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_GET"),
         RequestBody::LlmCredentialDelete(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_DELETE"),
         RequestBody::LlmCredentialVerify(_) => (perm_bits::LLM_CREDENTIAL, "LLM_CREDENTIAL_VERIFY"),
+        RequestBody::EmbedCredentialPut(_) => (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_PUT"),
+        RequestBody::EmbedCredentialGet(_) => (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_GET"),
+        RequestBody::EmbedCredentialDelete(_) => {
+            (perm_bits::LLM_CREDENTIAL, "EMBED_CREDENTIAL_DELETE")
+        }
 
         // typed-graph writes ride under ENCODE.
         RequestBody::EntityCreate(_)

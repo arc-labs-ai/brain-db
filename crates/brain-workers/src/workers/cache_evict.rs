@@ -1,20 +1,18 @@
 //! Embedder cache eviction worker.
 //!
 //! The LRU on `brain_embed::CachingDispatcher` evicts on access
-//! automatically (size-bound). This worker handles the
-//! **age-based** prune of entries older than 7 days.
+//! automatically (size-bound). This worker is the **age-based** prune
+//! of entries older than 7 days, through the [`CacheEvictionSource`]
+//! seam.
 //!
-//! ## v1 deviation (documented)
-//!
-//! brain-embed's `CachingDispatcher` doesn't expose a
-//! `prune_older_than(Duration)` method, and brain-ops's
-//! `OpsContext.executor.embedder` is `Arc<dyn Dispatcher>` — no way
-//! to reach the cache through the trait. So v1 ships the worker
-//! against a pluggable seam ([`CacheEvictionSource`]) with a no-op
-//! default. The brain-embed method and an `Arc<CachingDispatcher>`
-//! carrier on OpsContext are added later, then a real source is
-//! injected. Same shape as the HNSW maintenance and WAL retention
-//! workers.
+//! **The worker prunes nothing.** Every shard injects
+//! [`DisabledCacheEvictionSource`], the only implementor, and it is a
+//! no-op. There is no other one to inject: `CachingDispatcher` exposes
+//! no age-based prune, and the embedder reaches brain-ops only as
+//! `Arc<dyn Dispatcher>`, through which the cache is unreachable. The
+//! worker is scheduled and enabled, so it wakes on its interval, finds
+//! a disabled source, and records a zero-eviction cycle. Embedder-cache
+//! entries are bounded by size alone, never by age.
 
 use std::future::Future;
 use std::pin::Pin;

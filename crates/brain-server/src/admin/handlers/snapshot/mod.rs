@@ -6,8 +6,9 @@
 //! - `GET  /v1/snapshots`                          → list across all shards
 //! - `DELETE /v1/snapshots/<id>[?shard=N]`         → delete
 //!
-//! One prefix-registered entry-point dispatches on `(method, path)`
-//! because all routes share the `/v1/snapshots*` family.
+//! One handler serves all four. It is registered on three prefixes
+//! (POST and GET `/v1/snapshots`, DELETE `/v1/snapshots/`) and
+//! dispatches on `(method, path)` internally.
 
 mod create;
 mod delete;

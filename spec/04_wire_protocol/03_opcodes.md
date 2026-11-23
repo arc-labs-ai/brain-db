@@ -27,11 +27,11 @@ The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byt
 | 0x0020 | `ENCODE_REQ` | C → S | Encode a memory |
 | 0x00A0 | `ENCODE_RESP` | S → C | Encode result (memory_id) |
 | 0x0021 | `RECALL_REQ` | C → S | Recall memories matching a cue |
-| 0x00A1 | `RECALL_RESP` | S → C | Recall result (streaming) |
+| 0x00A1 | `RECALL_RESP` | S → C | Recall result — one frame carrying the whole answer set, with EOS |
 | 0x0022 | `PLAN_REQ` | C → S | Plan from start to goal |
-| 0x00A2 | `PLAN_RESP` | S → C | Plan result (streaming) |
+| 0x00A2 | `PLAN_RESP` | S → C | Plan result (streaming; one frame per scored path plus a terminal frame) |
 | 0x0023 | `REASON_REQ` | C → S | Reason about an observation |
-| 0x00A3 | `REASON_RESP` | S → C | Reason result (streaming) |
+| 0x00A3 | `REASON_RESP` | S → C | Reason result (streaming; one frame per inference step) |
 | 0x0024 | `FORGET_REQ` | C → S | Forget a memory |
 | 0x00A4 | `FORGET_RESP` | S → C | Forget result (acknowledgment) |
 | 0x0025 | `LINK_REQ` | C → S | Create an edge between two memories |
@@ -199,6 +199,37 @@ request is what covers it in flight. The reads are not gated this way — they
 return a provider, a model and a display fingerprint, and nothing a key can be
 rebuilt from.
 
+### 1.6c Tenant embedding credentials
+
+| Opcode | Name | Direction | Purpose |
+|---|---|---|---|
+| 0x007A | `EMBED_CREDENTIAL_PUT_REQ` | C → S | Register (or replace) this namespace's embedding key |
+| 0x00FA | `EMBED_CREDENTIAL_PUT_RESP` | S → C | Provider, model, vector space, display fingerprint, `replaced` flag |
+| 0x007B | `EMBED_CREDENTIAL_GET_REQ` | C → S | What this namespace resolves |
+| 0x00FB | `EMBED_CREDENTIAL_GET_RESP` | S → C | A credential view, or absent when none is registered |
+| 0x007C | `EMBED_CREDENTIAL_DELETE_REQ` | C → S | Revoke this namespace's embedding key |
+| 0x00FC | `EMBED_CREDENTIAL_DELETE_RESP` | S → C | Revoke ack (`existed`) |
+
+**A tenant brings a key, never a model.** `EMBED_CREDENTIAL_PUT_REQ` carries a
+provider name and a key, and no model or dimension field. The provider names
+an entry in the operator's embedding-provider registry, and that entry fixes
+the endpoint, the model, the width and the vector space. A shard's HNSW
+indexes hold vectors from exactly one embedding model — the arena binds one
+embedding-model fingerprint and the writer refuses any other — while a shard
+hosts many tenants, so two tenants embedding with different models would build
+index edges out of cross-model distances. Registration is refused unless the
+named provider's vector space is the one this shard is bound to, and the
+refusal names both.
+
+**Permission.** These require the same `LLM_CREDENTIAL` bit (bit 7) as §1.6b
+and are likewise not delegable: a key that can store a memory must not also be
+able to replace the key that pays for embedding it.
+
+**Transport.** `EMBED_CREDENTIAL_PUT` carries a plaintext provider key and is
+refused unless the connection is TLS, mTLS, or a loopback peer, exactly as
+§1.6b. The reads return a provider, a model, a vector space and a display
+fingerprint, and nothing a key can be rebuilt from.
+
 **Scope.** Each request carries a `scope` selector (`Namespace` = 0, `Space` =
 1), always encoded. `Space` is accepted by the storage layer but **refused at
 the op** while derivation resolves credentials at the namespace: a space-scoped
@@ -260,6 +291,7 @@ The low byte's high bit selects direction within this namespace, mirroring the s
 | 0x0136 | `ENTITY_RESOLVE` | candidate_name, session, hint | ResolutionOutcome |
 | 0x0137 | `ENTITY_LIST` | filter (type, name_prefix, mention_count_min) | EntityIds |
 | 0x0138 | `ENTITY_TOMBSTONE` | EntityId, reason | confirmation |
+| 0x0139 | `ENTITY_TYPE_LIST` | (none beyond `act_as`) | the entity-type registry rows a caller may name: `entity_type_id` + `<ns>:<Name>` qname per row, plus a total (resp `0x01B9`) |
 
 ### 2.3 Statement operations (0x0140–0x014F)
 
@@ -382,8 +414,9 @@ Within the substrate namespace (`0x00xx`), the following low-byte ranges are res
 
 - 0x70–0x75 / 0xF0–0xF5 — **allocated** to the space & session registry (§1.6a).
 - 0x76–0x79 / 0xF6–0xF9 — **allocated** to the tenant LLM provider credential ops (§1.6b).
-- 0x7A–0x7F (server-bound, `0x007A–0x007F`) — reserved for future C → S substrate operations.
-- 0xFA–0xFE (client-bound, `0x00FA–0x00FE`) — reserved for future S → C substrate operations.
+- 0x7A–0x7C / 0xFA–0xFC — **allocated** to the tenant embedding credential ops (§1.6c).
+- 0x7D–0x7F (server-bound, `0x007D–0x007F`) — reserved for future C → S substrate operations.
+- 0xFD–0xFE (client-bound, `0x00FD–0x00FE`) — reserved for future S → C substrate operations.
 
 Within the typed-graph namespace (`0x01xx`):
 
@@ -412,7 +445,7 @@ When the server receives a frame:
 1. Validates the header (CRC, magic, version, reserved bytes).
 2. Dispatches by opcode and stream_id.
 3. For server-bound opcodes (low byte `< 0x80`, in any namespace): processes the operation. Most operations carry a stream_id and the response uses the same stream_id.
-4. For client-bound opcodes (low byte `≥ 0x80`): protocol error — clients shouldn't send these. The server responds with `ERROR(InvalidOpcode)`.
+4. For client-bound opcodes (low byte `≥ 0x80`): protocol error — clients shouldn't send these. The server answers `BadOpcode` and keeps the connection open, exactly as it does for a value no namespace assigns (§3). There is no separate wrong-direction code.
 
 The reverse on the client side: the client expects only client-bound opcodes from the server.
 
@@ -431,7 +464,7 @@ The single frame in each direction carries the entire request/response. The stre
 
 ### 6.2 Single-frame request → streaming response
 
-Examples: `RECALL_REQ` → multiple `RECALL_RESP` frames, similarly for `PLAN`, `REASON`.
+`PLAN` and `REASON` are the only two ops that emit more than one response frame: `PLAN_REQ` → multiple `PLAN_RESP` frames, `REASON_REQ` → multiple `REASON_RESP` frames. `RECALL_REQ` → one `RECALL_RESP` with EOS, and the list ops return one page plus a keyset cursor — pagination, not streaming.
 
 ```
 client: REQ (stream_id=N, EOS)
@@ -489,21 +522,17 @@ S → C: ENCODE_RESP(stream_id=1, EOS)
        payload: {memory_id: <id>, status: ok}
 ```
 
-### 7.2 Streaming RECALL flow
+### 7.2 RECALL flow
 
 ```
 C → S: RECALL_REQ(stream_id=3, EOS)
-       payload: {cue_text: "what about budgets", top_k: 5, ...}
+       payload: {cue_text: "what about budgets", max_results: 0, ...}
 
-S → C: RECALL_RESP(stream_id=3, !EOS)
-       payload: {results: [r1, r2]}  (first batch streamed as ANN finds them)
-S → C: RECALL_RESP(stream_id=3, !EOS)
-       payload: {results: [r3]}
 S → C: RECALL_RESP(stream_id=3, EOS)
-       payload: {results: [r4, r5]}  (final batch, EOS)
+       payload: {answer_kind: Many, memories: [r1..r5], is_final: true, ...}
 ```
 
-The client may begin processing results as soon as the first frame arrives.
+One request frame, one response frame. The membership band that decides `answer_kind` has to see the whole filtered candidate pool before it can say whether the answer is `Single`, `Many` or `None`, so there is no partial result to emit early. A client that wants incremental frames wants `PLAN` or `REASON`.
 
 ### 7.3 PING/PONG
 
@@ -520,13 +549,13 @@ The client measures RTT from the timestamp difference.
 
 Adding new opcodes is a wire-protocol-version bump (see §"Versioning" below). The protocol's design accommodates additions:
 
-- Reserved ranges in both namespaces (substrate 0x70–0x7F / 0xF0–0xFE; typed-graph 0x0100–0x011F / 0x0180–0x018F) leave room.
+- Reserved ranges in both namespaces (substrate 0x7D–0x7F / 0xFD–0xFE; typed-graph 0x0100–0x011F / 0x0180–0x018F) leave room. `0x70`–`0x7C` and `0xF0`–`0xFC` are allocated (§1.6a, §1.6b, §1.6c), not reserved.
 - Existing opcodes are stable; their semantics don't change within a version.
 - Negotiation at handshake gives both sides a chance to know what the other supports.
 
 A future major-version bump might add opcodes for replication-related operations, multi-modal operations, etc.
 
-**Per-request identity (`act_as`) adds no opcode.** The `act_as` mechanism (see [`04_handshake.md`](04_handshake.md) §10a) is an **optional field on existing data-plane op requests** (`ENCODE_REQ` / `RECALL_REQ` / `FORGET_REQ`), not a new operation. The `can_act_as` grant is minted over the admin HTTP surface, not a wire op. Because Brain is pre-release (v0.1.0) with no published wire, the field sits **in place** on those existing requests — no new opcode, and no wire-version bump (the version stays `1`; see [`02_wire_format.md`](02_wire_format.md) §11.3).
+**Per-request identity (`act_as`) adds no opcode.** The `act_as` mechanism (see [`04_handshake.md`](04_handshake.md) §10a) is an **optional field on existing tenant-scoped request bodies** — every data-plane op, the registry ops, and the typed-graph ops carry it; the handshake, liveness, stream-control, mid-transaction and operator-admin frames do not. [`05_frame_layouts.md`](05_frame_layouts.md) §1 lists both sides. It is not a new operation. The `can_act_as` grant is minted over the admin HTTP surface, not a wire op. Because Brain is pre-release with no published wire, the field sits **in place** on those existing requests — no new opcode, and no wire-version bump (the version stays `1`; see [`02_wire_format.md`](02_wire_format.md) §11.3).
 
 ## Versioning
 
@@ -534,35 +563,32 @@ The wire protocol carries a single version field. Clients at any other version a
 
 ### The version byte
 
-Every frame carries a `wire_version: u8` byte in the frame header. The value is **`1`**. Frames with any other value are protocol errors.
+Every frame carries a `version: u8` byte at header offset 4 (the header field is named `version`, not `wire_version`; see [`02_wire_format.md`](02_wire_format.md) §3.2). The value is **`1`**. Frames with any other value are protocol errors.
 
-The byte exists so that pre-handshake frames (HELLO, WELCOME) self-identify; a server that reads a HELLO with `wire_version != 1` closes the connection with `BadVersion` and no further dialog.
+The byte exists so that pre-handshake frames (HELLO, WELCOME) self-identify; a server that reads a HELLO whose header `version` is not 1 closes the connection with no further dialog. The codec's own error for that is `BadVersion`; the frame reader reports it to the peer as `BadFrame` with the received and expected values in the message (see [`07_error_handling.md`](07_error_handling.md) §14.2).
 
 ### Handshake
 
-The HELLO frame's payload includes:
+Version negotiation rides the handshake payloads defined in [`04_handshake.md`](04_handshake.md) §2–§3. The negotiation-relevant fields are:
 
 ```
 struct HelloPayload {
-    wire_version: u8,                   // must be 1
-    client_name: String,
-    client_version: String,
-    feature_flags_requested: Vec<String>,
+    client_id: String,                  // free-form, e.g. "my-app/1.0"
+    supported_versions: Vec<u8>,        // currently [1]
+    capabilities: HelloCapabilities,    // the three feature flags
+    client_connection_token: Option<[u8; 32]>,
 }
-```
 
-The WELCOME frame's payload includes:
-
-```
 struct WelcomePayload {
-    wire_version: u8,                   // 1
-    server_version: String,             // Brain server build version
-    feature_flags_enabled: Vec<String>,
-    session_id: SessionId,
+    server_id: String,                  // e.g. "brain-server/0.1.0"
+    chosen_version: u8,                 // highest mutual; 1
+    connection_id: [u8; 16],
+    capabilities: HelloCapabilities,    // AND-intersection
+    server_features: ServerFeatures,
 }
 ```
 
-A server that receives a HELLO whose header `wire_version` differs from its own returns `BadVersion` and closes the connection; the header check runs before the payload is read, so the HELLO's own contents never matter. A HELLO that passes the header check but offers no version the server supports is `VersionNotSupported`. The header version itself is fixed, not negotiated.
+There is no `wire_version` field in either payload, and neither carries a feature-flag string list — the flags are the three booleans of `HelloCapabilities`. A HELLO frame whose **header** `version` the server does not support is refused at header validation, before the payload is read, so the HELLO's own contents never matter. A HELLO that passes the header check but whose `supported_versions` shares nothing with the server's is `VersionNotSupported`, carrying both maxima, and the connection closes. The header version itself is fixed, not negotiated.
 
 ### Feature flags
 
@@ -578,8 +604,8 @@ If, after handshake, the server receives a frame whose `wire_version` differs fr
 
 ### Diagnostic surfaces
 
-- The `ADMIN_STATS` opcode reports the server's wire version.
-- Logs record connections that fail handshake with `BadVersion` or `VersionNotSupported`.
+- `WELCOME.chosen_version` is the wire version a connection settled on, and `WELCOME.server_id` carries the server build. There is no wire op that reports the version separately: `ADMIN_STATS` (`0x0060`) is refused on this plane (§1.6), so the operator's view of a running server is the HTTP admin listener's `GET /metrics` and `GET /v1/diagnostics/debug-snapshot`.
+- Logs record connections that fail handshake with a version mismatch.
 
 ### Client responsibilities
 

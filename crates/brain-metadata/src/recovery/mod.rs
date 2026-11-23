@@ -1,6 +1,6 @@
 //! `impl MetadataSink for MetadataDb`.
 //!
-//! Translates the 15 `WalPayload` variants into redb table writes,
+//! Translates all 20 `WalPayload` variants into redb table writes,
 //! one variant per `apply_*` helper. Recovery feeds records in LSN
 //! order; the sink commits each `apply` call as its own redb write
 //! transaction.
@@ -12,7 +12,8 @@
 //! into the appropriate family function (each implemented as an `impl
 //! MetadataDb` block in its own file).
 //!
-//! - [`memory`] — Encode / Forget / UpdateSalience / UpdateKind / UpdateSession / MigrateEmbedding
+//! - [`memory`] — Encode / Forget / RestoreMemory /
+//!   UpdateKind / UpdateSession / MigrateEmbedding
 //! - [`edge`] — Link / Unlink
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
 //! - [`reclaim`] — Reclaim / Consolidate
@@ -23,15 +24,11 @@
 //! sink's only job for them is to advance `next_lsn` (see comments at the
 //! match arms).
 //!
-//! ## Deliberate placeholders (documented in module docs)
+//! ## Fields replay cannot fill
 //!
-//! - `ModelInfo.model_name` is filled with `""` — `EncodePayload`
-//!   carries the fingerprint bytes but not the human-readable name.
-//!   `ADMIN_REGISTER_MODEL` or the embedding loader fills it later.
-//! - `ModelInfo.memory_count_at_fingerprint` stays at 0; the
-//!   maintenance worker reconciles it by scanning `memories`.
 //! - `MemoryMetadata.edges_out_count` / `edges_in_count` aren't
-//!   maintained on Link/Unlink. The maintenance worker reconciles.
+//!   maintained on Link/Unlink. The CounterReconcileWorker recomputes
+//!   them against the edge tables.
 
 use std::sync::atomic::Ordering;
 
@@ -72,7 +69,6 @@ impl MetadataSink for MetadataDb {
             WalPayload::Forget(p) => self.apply_forget(lsn, timestamp_ns, p),
             WalPayload::Link(p) => self.apply_link(lsn, timestamp_ns, p),
             WalPayload::Unlink(p) => self.apply_unlink(lsn, timestamp_ns, p),
-            WalPayload::UpdateSalience(p) => self.apply_update_salience(lsn, p),
             WalPayload::Reclaim(p) => self.apply_reclaim(lsn, p),
             WalPayload::Consolidate(p) => self.apply_consolidate(lsn, timestamp_ns, p),
             WalPayload::UpdateKind(p) => self.apply_update_kind(lsn, timestamp_ns, p),
@@ -156,8 +152,9 @@ impl MetadataDb {
     }
 
     /// Bump `next_lsn` in its own transaction. Used by variants whose
-    /// apply has no other table writes (TxnBegin/Commit/Abort,
-    /// CheckpointBegin).
+    /// apply has no other table writes — TxnBegin/Commit/Abort,
+    /// CheckpointBegin, and any `PhaseBody` record kind the dispatch
+    /// does not decode.
     pub(super) fn bump_next_lsn(&self, lsn: u64) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -172,9 +169,9 @@ impl MetadataDb {
 
 /// Project an [`EdgePayload`] (the WAL-side, payload-flavoured shape)
 /// to an [`EdgeData`] row (the redb-side, table-flavoured shape).
-/// Used by the Encode and Link recovery paths — every WAL-replayed
-/// edge is `derived_by::CLIENT` because recovery only sees what the
-/// live writer recorded.
+/// Used by the Encode recovery path — every WAL-replayed edge is
+/// `derived_by::CLIENT` because recovery only sees what the live writer
+/// recorded.
 pub(super) fn edge_payload_to_data(e: &EdgePayload, timestamp_ns: u64) -> EdgeData {
     EdgeData::new(e.weight, e.origin as u8, derived_by::CLIENT, timestamp_ns)
 }
@@ -211,7 +208,6 @@ mod tests {
     use crate::tables::memory::{flags, memory_kind_to_u8, MEMORIES_TABLE};
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
-    use crate::tables::model_fingerprint::MODEL_FINGERPRINTS_TABLE;
     use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
     use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
     use crate::tables::text::TEXTS_TABLE;
@@ -219,8 +215,8 @@ mod tests {
     use brain_storage::wal::payload::{
         CheckpointBeginPayload, CheckpointEndPayload, EdgePayload, EncodePayload, ForgetMode,
         ForgetPayload, ForgetReason, LinkPayload, MigrateEmbeddingPayload, ReclaimPayload,
-        RestorePayload, SalienceReason, SalienceUpdate, TxnBeginPayload, UnlinkPayload,
-        UpdateKindPayload, UpdateSaliencePayload, UpdateSessionPayload, WalPayload,
+        RestorePayload, TxnBeginPayload, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload,
+        WalPayload,
     };
     use std::path::PathBuf;
 
@@ -333,6 +329,9 @@ mod tests {
         assert_eq!(m.kind, memory_kind_to_u8(MemoryKind::Episodic));
         assert_eq!(m.slot_id, slot_id);
         assert_eq!(m.slot_version, slot_version);
+        // Replay rebuilds the row with the model that wrote it, not the
+        // one running at recovery time.
+        assert_eq!(m.embedding_model_fp, fp);
 
         let t = rtxn.open_table(TEXTS_TABLE).unwrap();
         assert_eq!(
@@ -344,9 +343,6 @@ mod tests {
         let entry = i.get(&req_bytes).unwrap().unwrap().value();
         assert_eq!(entry.response_kind, response_kind::ENCODE);
         assert_eq!(entry.memory_id_bytes, Some(id_bytes));
-
-        let f = rtxn.open_table(MODEL_FINGERPRINTS_TABLE).unwrap();
-        assert!(f.get(&fp).unwrap().is_some());
 
         let s = rtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
         assert_eq!(s.get(&slot_id).unwrap().unwrap().value(), slot_version);
@@ -1066,39 +1062,6 @@ mod tests {
                 .count(),
             0
         );
-    }
-
-    // ---------- UpdateSalience ----------
-
-    #[test]
-    fn update_salience_changes_memory_salience() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
-        let enc = sample_encode(1, 1);
-        let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::UpdateSalience(UpdateSaliencePayload {
-                updates: vec![SalienceUpdate {
-                    memory_id: id,
-                    new_salience: 0.95,
-                    reason: SalienceReason::Access,
-                }],
-            }),
-        )
-        .unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let m = rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert!((m.salience - 0.95).abs() < 1e-6);
     }
 
     // ---------- Reclaim ----------

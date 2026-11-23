@@ -61,13 +61,21 @@ widens past the caller's namespace — they only widen *within* it. A
 request that names another namespace, or a redundant namespace at all, is
 rejected (the namespace is taken from the authenticated key, see §3).
 
-**Fail-closed.** Namespace is a required attribute of every write. A
-write whose namespace cannot be resolved to a real, provisioned tenant
-namespace is **rejected** — never silently bucketed. See
-[`../04_wire_protocol/07_error_handling.md`](../04_wire_protocol/07_error_handling.md)
-(`NamespaceRequired` / `NamespaceUnknown`). The reserved `brain`
-namespace (§6) is **read-only to users**: it owns only the system
-schema's own type/registry rows and is never a valid owner for user
+**Fail-closed by construction.** Namespace is a required attribute of every
+write, and it is never client-supplied: the interned `namespace_id` comes from
+the authenticated key and is stamped by the writer. A row cannot be built
+without naming its owner, so there is no path by which a write arrives without
+a namespace to be bucketed under a default. A caller whose authenticated
+namespace id has no registry row is a server-side impossibility and surfaces as
+an internal error, not as a client-correctable validation code.
+
+What a client *can* get wrong is naming someone else's namespace in a schema
+document, and that is refused as unauthorized before any persisted state is
+consulted — so neither the response nor a would-be version number can serve as
+an existence oracle for another tenant.
+
+The reserved `brain` namespace (§6) is **read-only to users**: it owns only the
+system schema's own type/registry rows and is never a valid owner of user
 data.
 
 **Owner namespace vs type namespace.** These are distinct and must not
@@ -162,12 +170,22 @@ Every read path filters to the caller's `(namespace, space)` scope:
 ## 6. Reserved namespace `brain`
 
 The `brain` namespace is reserved for the system schema (§06) and is
-**read-only to users**: built-in types (`brain:related_to`,
-`brain:Person`, `brain:is_a`, …) are seeded at `MetadataDb::open` and may
-be *referenced* by any namespace, but user `SCHEMA_UPLOAD` /
-`SCHEMA_REPLACE` declaring `namespace brain` are rejected, and no user
-data is ever *owned* by `brain` (`NamespaceId::SYSTEM` is reserved for
-the system's own registry rows only).
+**read-only to users**. Its seeded vocabulary — six entity types
+(`brain:Person`, `brain:Organization`, `brain:Project`, `brain:Event`,
+`brain:Place`, `brain:Concept`), five `behavior_*` predicates, four relation
+types (`brain:related_to`, `brain:reports_to`, `brain:co_authored`,
+`brain:family_of`) and three extractors — is written at `MetadataDb::open` and
+may be *referenced* by any namespace. A user `SCHEMA_UPLOAD` / `SCHEMA_REPLACE`
+declaring `namespace brain` is rejected, and no user data is ever *owned* by
+`brain` (`NamespaceId::SYSTEM`, id `0`, is reserved for the system's own
+registry rows).
+
+The reservation is on the namespace, not on the names: a user namespace may
+declare its own `Person` or `related_to`, because the qname carries the
+namespace and `acme:Person` is not `brain:Person`.
+
+`brain` is also the one namespace other than its own that a caller may *read*:
+`SCHEMA_GET` accepts `namespace = "brain"` from everyone.
 
 ## 7. Listing
 
@@ -194,5 +212,7 @@ This section verifies:
   RECALL / STATEMENT_LIST / RELATION_LIST / ENTITY_RESOLVE /
   capabilities result crosses the namespace boundary; the same entity
   name resolves to distinct entities per `(namespace, space)`.
-- A write whose namespace can't be resolved is rejected
-  (`NamespaceRequired` / `NamespaceUnknown`), never bucketed.
+- A schema document naming a namespace other than the caller's is refused as
+  unauthorized, before any persisted state for that namespace is read.
+- Every written row carries the caller's interned `namespace_id`; no write path
+  accepts a client-supplied owner namespace.

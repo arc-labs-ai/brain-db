@@ -1,6 +1,6 @@
 # 14. Concurrency + Publication Model
 
-> **TL;DR.** Brain eliminates contention rather than synchronizing it. One writer per shard removes writer-vs-writer locks; readers run lock-free against an `ArcSwap`-published, immutable snapshot and hold it by `Arc`, which also reclaims the old one once the last reader lets go — there is no epoch protocol and no reader pin. Each shard pins to one CPU core under Glommio's cooperative-async executor, where a bounded number of requests are in flight at once and the redb write transaction — which contains no await — serializes them structurally. No mutex on the read path, no global locks anywhere, no shared mutable state — the writer mutates its own copies and atomically publishes.
+> **TL;DR.** Brain eliminates contention rather than synchronizing it. One writer per shard removes writer-vs-writer locks; readers run lock-free against an `ArcSwap`-published, immutable snapshot and hold it by `Arc`, which also reclaims the old one once the last reader lets go — there is no epoch protocol and no reader pin. Each shard is one Glommio executor on one thread under a cooperative-async model — **schedulable on any core, not pinned to one** — where a bounded number of requests are in flight at once and the redb write transaction, which contains no await, serializes them structurally. No mutex on the read path, no global locks anywhere, no shared mutable state: the writer mutates its own copies and atomically publishes.
 
 ## Status
 
@@ -10,7 +10,7 @@
 | Audience | Storage-layer authors; engine implementers |
 | Voice | Third-person factual + RFC2119 normative |
 | Depends on | [08. Storage](../08_storage/00_purpose.md), [09. Indexing](../09_indexing/00_purpose.md), [10. Metadata + Graph Store](../10_metadata/00_purpose.md), [12. Query Optimizer](../12_query_optimizer/00_purpose.md) |
-| Referenced by | [15. Background Workers](../15_background_workers/00_purpose.md), [16. Sharding & Clustering](../16_sharding/00_purpose.md) |
+| Referenced by | [15. Background Workers](../15_background_workers/00_purpose.md), [16. Sharding](../16_sharding/00_purpose.md) |
 
 ## What this spec defines
 
@@ -38,18 +38,20 @@ These mechanisms together let readers run lock-free against a stable snapshot wh
 
 ## What this document does not cover
 
-- **Cross-shard coordination.** Defined in [16. Sharding & Clustering](../16_sharding/00_purpose.md).
+- **Cross-shard coordination.** Defined in [16. Sharding](../16_sharding/00_purpose.md).
 - **Background workers' specific concurrency.** Defined in [15. Background Workers](../15_background_workers/00_purpose.md).
 - **Storage-layer transactions.** Defined in [08. Storage](../08_storage/00_purpose.md) and [10. Metadata + Graph Store](../10_metadata/00_purpose.md).
 
 ## 1. The big picture
 
-Each shard runs on a dedicated OS thread, pinned to a CPU core. On that thread, Glommio runs a cooperative-async executor that schedules many tasks:
+Each shard runs on a dedicated OS thread with `Placement::Unbound` — **the thread is schedulable on any core; Brain does not pin it**. `Placement::Fixed` is not reachable from configuration: no key feeds it and the spawn path never sets it. On that thread, Glommio runs a cooperative-async executor over two task queues:
 
-- Connection handlers.
-- Request executors.
-- The write path, dispatched concurrently and committing one transaction at a time.
-- Background workers.
+| Task queue | Shares | Contents |
+|---|---|---|
+| default | 1 000 | Connection handlers, request executors, the write path, both text indexers |
+| `brain-workers` | 250 | Every registered background worker |
+
+Glommio splits CPU between queues by share, so background work is scheduled behind request work without being starved: shares bind only when something else wants to run.
 
 Tasks share the shard's data structures: the arena, the metadata, the HNSW. Concurrency is between these tasks; they all run on the same thread (no preemption between them; cooperative yields).
 
@@ -67,7 +69,7 @@ The shard's receive loop does not run one request to completion before taking th
 
 Consequence: no writer-vs-writer locks; no two-phase commit; simple control flow.
 
-Trade-off: write throughput is bounded by how fast one shard can commit (~10K writes/sec sustained). Scaling is by adding more shards.
+Trade-off: write throughput is bounded by how fast one shard can commit. The design target is on the order of 10K writes/sec sustained — **a target, not a measurement**. Scaling is by adding more shards.
 
 ### Decision: concurrent dispatch, structurally serialized commits.
 
@@ -79,7 +81,9 @@ Trade-off: a bound is required, and the dispatch path must keep the redb transac
 
 Consequence: readers never block on writers; reads have predictable latency.
 
-Trade-off: brief delay between write and visibility (~10 ms publication interval).
+Trade-off: **not a visibility delay.** Publication is not a visibility gate — a fresh vector is in the index's pending tier and found by search before any publish folds it into the main graph, and the HNSW insert itself lands synchronously before the write's ack. There is no publication interval to wait out and no `consistency` request parameter.
+
+The real trade-off is in the lexical lane: a memory's tantivy entry waits on a group commit (`[index] tantivy_commit_ms`, 1 s), and its arrival shifts RRF fusion. A memory written and immediately recalled is returned on the first call 47 times in 57 — the measured visibility guarantee, and the one to state rather than "immediately visible".
 
 ### Decision: reclaim whole published generations by refcount.
 
@@ -171,17 +175,18 @@ Each component has its own discipline:
 
 | Component | Concurrency control |
 |---|---|
-| Storage (arena, WAL) | One group committer per shard; lock-free reads via mmap |
-| Metadata (redb) | redb's MVCC |
-| ANN (HNSW) | ArcSwap publication of immutable generations + `Arc` refcount reclamation |
+| Storage (arena, WAL) | One group committer per shard; the arena is read in production exactly once per restart, to rebuild the HNSW |
+| Metadata (redb) | redb's MVCC. Reads are deserialize-on-read, **not** zero-copy — rkyv is the on-disk encoding, and the read decodes it |
+| Vector index (HNSW) | `ArcSwap` publication of immutable generations + `Arc` refcount reclamation; recent inserts answered from a brute-forced pending tier behind an `RwLock` |
+| Lexical index (tantivy) | Per-shard writer behind its own `ArcSwap`, fed by a backpressuring post-commit drain task, group-committing on `tantivy_commit_n` / `tantivy_commit_ms` |
 
 Each is well-suited to its component's access pattern. Together they form a coherent system.
 
 ## 9. The "no global locks" principle
 
-There's no global lock that any operation must take. Even shard-wide events (like a snapshot) don't take global locks — they coordinate per-shard.
+There's no global lock that any operation must take. Even a snapshot takes none: it `load`s the published index generation and does not pause writes, because the durable watermark already tells it what it may claim.
 
-This means a misbehaving operation on one shard doesn't affect other shards. Failure modes are contained.
+This means a misbehaving operation on one shard doesn't affect other shards. Failure modes are contained — within a shard, though, every task shares one executor, so a task that never yields blocks that shard entirely.
 
 ## 10. The compositional reasoning
 

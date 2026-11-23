@@ -5,7 +5,6 @@
 //! - [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
 //!   drop timeline + dedup fingerprint; hard mode also sets HARD_FORGOTTEN
 //!   and purges text + artifact + vector (converges with the live apply)
-//! - [`UpdateSaliencePayload`] — batched salience writes
 //! - [`UpdateKindPayload`] — change a memory's kind
 //! - [`UpdateSessionPayload`] — change a memory's session_id
 //! - [`MigrateEmbeddingPayload`] — swap the embedding fingerprint (re-encode)
@@ -17,7 +16,7 @@ use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord}
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload, RestorePayload,
-    SalienceUpdate, UpdateKindPayload, UpdateSaliencePayload, UpdateSessionPayload,
+    UpdateKindPayload, UpdateSessionPayload,
 };
 use redb::ReadableTable;
 
@@ -33,7 +32,6 @@ use crate::tables::memory::{
 };
 use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
-use crate::tables::model_fingerprint::{ModelInfo, MODEL_FINGERPRINTS_TABLE};
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
 
@@ -127,17 +125,6 @@ impl MetadataDb {
                 let entry = FingerprintEntry::new(memory_id, timestamp_ns);
                 let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
                 t.insert(&key, &entry).map_err(transient)?;
-            }
-
-            // model_fingerprints — insert if absent.
-            {
-                let mut t = wtxn
-                    .open_table(MODEL_FINGERPRINTS_TABLE)
-                    .map_err(transient)?;
-                if t.get(&p.embedding_model_fp).map_err(transient)?.is_none() {
-                    let info = ModelInfo::new(String::new(), timestamp_ns);
-                    t.insert(&p.embedding_model_fp, &info).map_err(transient)?;
-                }
             }
 
             // edges
@@ -489,24 +476,6 @@ impl MetadataDb {
         Ok(())
     }
 
-    pub(super) fn apply_update_salience(
-        &self,
-        lsn: u64,
-        p: &UpdateSaliencePayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-            for u in &p.updates {
-                update_one_salience(&mut t, u)?;
-            }
-            drop(t);
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
     pub(super) fn apply_update_kind(
         &self,
         lsn: u64,
@@ -577,21 +546,4 @@ impl MetadataDb {
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
-}
-
-/// Apply one [`SalienceUpdate`] inside the caller's already-open
-/// memories table. Missing memory rows are silently skipped — the
-/// WAL may carry a salience update for a memory that was forgotten
-/// in a later record, and we don't want recovery to fail on that.
-fn update_one_salience(
-    t: &mut redb::Table<'_, [u8; 16], MemoryMetadata>,
-    u: &SalienceUpdate,
-) -> Result<(), MetadataSinkError> {
-    let key = u.memory_id.to_be_bytes();
-    let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-    if let Some(mut mem) = existing {
-        mem.salience = u.new_salience;
-        t.insert(&key, &mem).map_err(transient)?;
-    }
-    Ok(())
 }

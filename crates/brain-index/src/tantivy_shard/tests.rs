@@ -8,9 +8,9 @@ use tantivy::{Index, TantivyDocument};
 use tempfile::TempDir;
 
 use super::{
-    build_analyzer, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
-    IndexStatus, LexicalScope, RebuildReason, TantivyShard, BRAIN_SCHEMA_VERSION,
-    BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
+    active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
+    statements_schema, BrainSchemaPayload, IndexStatus, LexicalScope, RebuildReason, TantivyShard,
+    BRAIN_SCHEMA_VERSION, BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
 };
 
 // ---------------------------------------------------------------------------
@@ -132,6 +132,7 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let stale_payload = serde_json::to_string(&BrainSchemaPayload {
         brain_schema_version: 99,
+        lexical_language: brain_index_active_language(),
     })
     .expect("serialize stale payload");
     meta["payload"] = serde_json::Value::String(stale_payload);
@@ -183,6 +184,47 @@ fn schema_payload_json_round_trips() {
     let s = schema_payload_json();
     let parsed: BrainSchemaPayload = serde_json::from_str(&s).expect("parse");
     assert_eq!(parsed.brain_schema_version, BRAIN_SCHEMA_VERSION);
+    assert_eq!(parsed.lexical_language, active_lexical_language());
+}
+
+/// The language a stamped payload must carry to be accepted by this process.
+fn brain_index_active_language() -> String {
+    active_lexical_language().to_string()
+}
+
+#[test]
+fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
+    let dir = TempDir::new().expect("tempdir");
+    let _ = TantivyShard::open(dir.path()).expect("first open");
+
+    // Stamp a payload whose schema version is current but whose terms were
+    // produced by another stemmer: the index holds words this process would
+    // never ask for.
+    let meta_path = dir.path().join("memory_text.tantivy").join("meta.json");
+    let raw = fs::read_to_string(&meta_path).expect("read meta.json");
+    let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
+    let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
+        brain_schema_version: BRAIN_SCHEMA_VERSION,
+        lexical_language: "turkish".to_string(),
+    })
+    .expect("serialize payload");
+    meta["payload"] = serde_json::Value::String(foreign_payload);
+    fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&meta).expect("serialize meta"),
+    )
+    .expect("write meta.json");
+
+    let again = TantivyShard::open(dir.path()).expect("re-open");
+    match again.memory_status {
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::LexicalLanguageMismatch { found, expected },
+        } => {
+            assert_eq!(found, "turkish");
+            assert_eq!(expected, active_lexical_language());
+        }
+        other => panic!("expected LexicalLanguageMismatch, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

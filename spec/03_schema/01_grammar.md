@@ -1,6 +1,8 @@
 # 03.01 Schema DSL — Formal Grammar
 
-EBNF-style grammar for the the typed graph schema DSL.
+EBNF-style grammar for the typed-graph schema DSL. The authoritative form is
+the pest grammar at `crates/brain-protocol/src/schema/grammar.pest`; this file
+is the same language in EBNF shape.
 
 ## Top level
 
@@ -9,6 +11,7 @@ schema           := whitespace? (statement whitespace?)*
 statement        := namespace_decl
                   | use_decl
                   | entity_type_def
+                  | kind_def
                   | predicate_def
                   | relation_type_def
                   | extractor_def
@@ -47,27 +50,77 @@ attr_type        := "text"
                   | "ref" ws? "<" ws? identifier ws? ">"
 modifier         := "required" | "optional" | "unique" | "indexed"
                   | "default" ws literal
-identifier_list  := identifier (ws? "," ws? identifier)*
+identifier_list  := identifier (ws? "," ws? identifier)* (ws? ",")?
 ```
 
 ## Predicates
 
 ```ebnf
-predicate_def    := "define" ws "predicate" ws qualified_identifier ws? "{" ws?
-                       "kind:" ws? statement_kind ws?
-                       "object:" ws? object_type ws?
-                       ("description:" ws? string_literal ws?)?
-                       ("retention:" ws? duration_literal ws?)?
+predicate_def    := "define" ws "predicate" ws identifier ws? "{" ws?
+                       (predicate_field ws?)+
                     "}"
 
+predicate_field  := "kind:" ws? statement_kind
+                  | "subject:" ws? subject_type
+                  | "object:" ws? object_type
+                  | "stateful:" ws? bool_literal
+                  | "description:" ws? string_literal
+                  | "retention:" ws? duration_literal
+
 statement_kind   := "Fact" | "Preference" | "Event"
+                  | "Attribute" | "Relation" | "Directive" | "Any"
+
+subject_type     := "Entity" ws? "<" ws? identifier ws? ">"
+                  | "Any"     # the explicit spelling of the default
 
 object_type      := "Value" ws? "<" ws? attr_type ws? ">"
                   | "Entity" ws? "<" ws? identifier ws? ">"
                   | "Memory"
                   | "Statement"
-                  | "Any"     # falls back to Value<text> at storage level
+                  | "Any"     # stored as Value<text> at the storage layer
 ```
+
+The fields are unordered and each may appear at most once; the name is a local
+identifier, and the qname is `{namespace}:{name}`.
+
+`subject` (optional) names the entity type that may carry this predicate.
+Omitted means `Any`. It is the one constraint `object` cannot express — a
+predicate could say "takes a text value" but not "and it belongs to a Person",
+so nothing stopped it landing on the wrong kind of thing. A `subject` naming an
+undeclared type fails at upload.
+
+`stateful` (optional) is the explicit per-predicate supersession flag. Set, a
+new statement on the same `(subject, predicate)` tombstones the prior active
+one; unset, observations accumulate. Omitting it defers to the kind-derived
+default, which is stateful **only** for `Attribute` and `Directive` — `Fact`,
+`Preference`, `Event`, `Relation` and `Any` accumulate. A single-valued
+preference therefore has to declare `stateful: true`.
+
+## User-declared kinds
+
+```ebnf
+kind_def         := "define" ws "kind" ws identifier ws? "{" ws?
+                       (kind_field ws?)+
+                    "}"
+
+kind_field       := "cardinality:" ws? ("single" | "set")
+                  | "temporal:" ws? ("state" | "event" | "none")
+                  | "object:" ws? "[" ws? object_kind_list ws? "]"
+                  | "polarity:" ws? bool_literal
+                  | "hint:" ws? string_literal
+
+object_kind      := "entity" | "value" | "time" | "quantity" | "list"
+object_kind_list := object_kind (ws? "," ws? object_kind)* (ws? ",")?
+```
+
+`define kind` is how the statement-kind set is extended. It declares the
+*shape* of a class of facts — how many current values a `(subject, predicate)`
+pair may hold, how the kind relates to time, which object shapes it accepts,
+whether polarity is meaningful — plus a natural-language `hint` the extractor's
+kind classifier reads to decide when a fact belongs to it. A kind name matches
+`[a-z][a-z0-9_]*` and may not collide with a built-in kind name. Declaring a
+kind is the expansion lever; declaring predicates is not, because predicates
+are open-vocabulary and coined at write time.
 
 `retention` (optional) is an explicit time-to-live for statements of this predicate — distinct
 from confidence decay, which only dims a statement's confidence and never removes it. When set, a
@@ -80,6 +133,11 @@ statements persist indefinitely (subject only to decay, supersession, and explic
 `24h`); units are `s`/`m`/`h`/`d`. Retention is a per-predicate (hence per-namespace, per-domain)
 policy declared in the tenant's uploaded schema — Brain seeds none.
 
+The worker that acts on it, `StatementReclaim`, is **off by default**. A
+declared `retention` is persisted on the predicate row and read back, but no
+statement expires until the operator sets `[workers.statement_reclaim] enabled
+= true`.
+
 ## Relation types
 
 ```ebnf
@@ -89,6 +147,7 @@ relation_type_def := "define" ws "relation_type" ws identifier ws? "{" ws?
                        ("cardinality:" ws? cardinality ws?)?
                        ("symmetric:" ws? bool_literal ws?)?
                        ("properties" ws? "{" ws? (attribute_decl ws?)* "}")?
+                       ("description:" ws? string_literal ws?)?
                     "}"
 
 cardinality      := "one-to-one"
@@ -101,10 +160,11 @@ cardinality      := "one-to-one"
 
 ```ebnf
 extractor_def    := "define" ws "extractor" ws identifier ws? "{" ws?
-                       "kind:" ws? extractor_kind ws?
-                       "target:" ws? target_decl ws?
-                       (extractor_field ws?)*
+                       (extractor_field ws?)+
                     "}"
+
+# `kind:` and `target:` are two of the fields below; the grammar accepts them
+# in any position and the validator requires them.
 
 extractor_kind   := "pattern" | "classifier" | "llm"
 
@@ -113,7 +173,9 @@ target_decl      := "entity" ws identifier                    # produces entitie
                   | "relation" ws identifier                  # produces relations of this type
                   | "entity_or_statement"                     # produces either; type inferred
 
-extractor_field  := "patterns" ws? "[" ws? (regex_literal ws?)* "]"     # pattern only
+extractor_field  := "kind:" ws? extractor_kind
+                  | "target:" ws? target_decl
+                  | "patterns" ws? "[" ws? (regex_literal ws?)* "]"     # pattern only
                   | "model:" ws? string_literal                          # classifier/llm
                   | "feature_extraction:" ws? ("builtin" | identifier)   # classifier
                   | "prompt:" ws? heredoc_or_string                      # llm
@@ -163,7 +225,7 @@ heredoc_or_string := '"""' any_char* '"""'
 regex_literal    := "/" any_char_except_unescaped_slash+ "/"
 duration         := digit+ ("s" | "m" | "h" | "d")
 cost_expr        := "$" number ws "per" ws ("memory" | "request" | "day")
-cron_string      := string_literal                  # validated as cron at parse time
+cron_string      := string_literal                  # stored verbatim; not parsed as cron
 json_object      := any well-formed JSON object
 json_array       := any well-formed JSON array
 
@@ -178,6 +240,10 @@ whitespace       := ws
 newline          := "\n" | "\r\n"
 ```
 
+`examples:` and `schema:` capture their braces balanced and then decode with
+`serde_json`, so their contents are JSON — quoted keys, commas between members.
+A DSL-shaped block there is refused as invalid JSON, not parsed as DSL.
+
 ## Examples covered by this grammar
 
 All examples in `00_purpose.md` parse under this grammar. Edge cases the parser must handle:
@@ -189,14 +255,18 @@ All examples in `00_purpose.md` parse under this grammar. Edge cases the parser 
 - Escaped characters in strings (`\n`, `\t`, `\"`, `\\`).
 - Heredoc strings (`"""..."""`) for multiline prompts.
 
-## Parser implementation choice
+## Parser
 
-Use `pest` (PEG parser generator) for the implementation. Reasons:
-- Grammar is mostly LL parseable; PEG is a natural fit.
-- Pest grammar file mirrors EBNF closely; readability preserved.
-- Good error messages out of the box.
+The parser is generated by `pest` from
+`crates/brain-protocol/src/schema/grammar.pest`. Whitespace and comments are
+implicit between tokens via silent rules; string, heredoc, regex and JSON
+literals do their own inner-character handling so the silent rules do not leak
+inside them. A `use` declaration parses and is discarded — nothing resolves
+through it.
 
-`nom` is an alternative; either works.
+The AST carries no source spans. A validator error is positioned afterwards, by
+matching the error's message against the DSL text the document was parsed from
+(§03 §3); a document with no source text therefore carries no positions.
 
 ## What's NOT in the grammar
 

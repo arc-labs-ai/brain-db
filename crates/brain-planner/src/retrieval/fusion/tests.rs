@@ -3,7 +3,7 @@
 use brain_core::{EntityId, MemoryId, StatementId};
 use brain_index::{RankedItem, RankedItemId};
 
-use super::{fuse, fuse_rrf, FusedItem, FusionMethod, DEFAULT_K};
+use super::{fuse_rrf, FusedItem, DEFAULT_K};
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 // ---------------------------------------------------------------------------
@@ -18,7 +18,6 @@ fn memory_item(slot: u64, rank: u32, score: f32) -> RankedItem {
         snippet: None,
     }
 }
-
 fn statement_item(byte: u8, rank: u32, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Statement(StatementId::from([byte; 16])),
@@ -27,7 +26,6 @@ fn statement_item(byte: u8, rank: u32, score: f32) -> RankedItem {
         snippet: None,
     }
 }
-
 fn entity_item(byte: u8, rank: u32, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Entity(EntityId::from([byte; 16])),
@@ -43,47 +41,6 @@ fn find<'a>(out: &'a [FusedItem], id: &RankedItemId) -> Option<&'a FusedItem> {
 
 fn approx_eq(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
-}
-
-// ---------------------------------------------------------------------------
-// Score-aware fusion — magnitude is preserved (RRF's blind spot).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn relative_score_preserves_magnitude_unlike_rrf() {
-    // One retriever, three hits with a sharp score gap between #1 and
-    // the rest. Rank-only RRF flattens that gap (ranks 1/2/3 differ by
-    // ~1/61 vs 1/62); relative-score fusion keeps it (norm 1.0 vs 0.1).
-    let items = vec![
-        memory_item(1, 1, 0.95),
-        memory_item(2, 2, 0.50),
-        memory_item(3, 3, 0.45),
-    ];
-    let outputs = vec![(Retriever::Semantic, items)];
-    let weights = PerRetrieverWeights::default(); // all 1.0
-
-    let rrf = fuse_rrf(&outputs, DEFAULT_K, &weights);
-    let rel = fuse(&outputs, DEFAULT_K, &weights, FusionMethod::RelativeScore);
-
-    // Both rank the strong hit first.
-    let strong = RankedItemId::Memory(MemoryId::pack(0, 1, 0));
-    let mid = RankedItemId::Memory(MemoryId::pack(0, 2, 0));
-    assert_eq!(rrf[0].id, strong);
-    assert_eq!(rel[0].id, strong);
-
-    // RRF gap #1 vs #2 is tiny (rank-driven); relative-score gap is
-    // large (score-driven): min-max maps 0.95->1.0 and 0.50->0.1.
-    let rrf_gap = find(&rrf, &strong).unwrap().fused_score - find(&rrf, &mid).unwrap().fused_score;
-    let rel_gap = find(&rel, &strong).unwrap().fused_score - find(&rel, &mid).unwrap().fused_score;
-    assert!(
-        rrf_gap < 0.001,
-        "rrf gap should be negligible, got {rrf_gap}"
-    );
-    assert!(
-        rel_gap > 0.85,
-        "relative-score gap should reflect the score gap, got {rel_gap}"
-    );
-    assert!(approx_eq(find(&rel, &strong).unwrap().fused_score, 1.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +420,7 @@ mod property {
 #[test]
 fn fuse_rrf_uniform_weights_matches_unweighted() {
     // Backward-compat sanity: passing the default (all-1.0)
-    // weights must reproduce the historical (uniform) fused
+    // weights must reproduce the uniform fused
     // ordering and scores.
     let outputs = vec![
         (
@@ -678,26 +635,6 @@ mod rrf_properties {
                     w[0].fused_score,
                     w[1].fused_score,
                 );
-            }
-        }
-
-        /// Every fusion strategy (RRF + both relative-score variants)
-        /// is NaN-safe under the same arbitrary inputs.
-        #[test]
-        fn all_methods_are_nan_safe(outputs in outputs_strategy()) {
-            for method in [
-                FusionMethod::Rrf,
-                FusionMethod::RelativeScore,
-                FusionMethod::RelativeScoreZScore,
-            ] {
-                let fused = fuse(&outputs, DEFAULT_K, &weights(), method);
-                for f in &fused {
-                    prop_assert!(
-                        !f.fused_score.is_nan(),
-                        "{:?} produced NaN score",
-                        method,
-                    );
-                }
             }
         }
 

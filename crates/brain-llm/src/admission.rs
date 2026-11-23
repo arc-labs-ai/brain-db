@@ -7,11 +7,11 @@
 //! and thirty-two of each are not the same load.
 //!
 //! So nothing here counts tasks. Work is admitted while the bytes it holds fit
-//! a budget the machine decides, and a caller that cannot fit yet simply
-//! waits. Waiting is nearly free: a future parked on a permit owns no stack —
-//! unlike a goroutine — is not polled, and holds only itself. Millions may be
-//! created; the budget decides how many are *resident*, which is the only
-//! resource that was ever scarce.
+//! a budget `brain_core::bounds` resolves and installs, and a caller that
+//! cannot fit yet simply waits. Waiting is nearly free: a future parked on a
+//! permit owns no stack — unlike a goroutine — is not polled, and holds only
+//! itself. Millions may be created; the budget decides how many are
+//! *resident*, which is the only resource that was ever scarce.
 //!
 //! Nothing is refused. The durable extraction queue is the buffer, so pressure
 //! here defers work rather than losing it.
@@ -49,29 +49,14 @@ use crate::types::LlmRequest;
 /// that `acquire_many` takes.
 const BYTES_PER_PERMIT: u64 = 1024;
 
-/// Budget used when nothing configured one.
-///
-/// Deliberately modest: an unconfigured process is one whose memory nobody has
-/// measured, and the failure that matters is exhausting it. 64 MiB of
-/// resident derivation is enough to keep a small deployment busy and small
-/// enough that it cannot be the thing that kills the process.
-const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-
 static ADMISSION: OnceLock<Admission> = OnceLock::new();
 
-/// Set the derivation budget. First call wins.
-///
-/// Must run before the first provider call, which in practice means during
-/// startup, before any shard is spawned. A later call is ignored rather than
-/// panicking: losing a tuning value is not worth refusing to serve, and the
-/// returned flag lets a caller log the fact.
-pub fn configure(budget_bytes: u64) -> bool {
-    ADMISSION.set(Admission::new(budget_bytes)).is_ok()
-}
-
-/// The live admission control.
+/// The live admission control, built on first use at the budget the resolved
+/// sizing table carries. The budget is fixed for the life of the process,
+/// because a bound that changed underneath its callers would make the same
+/// request admissible and then not.
 pub fn global() -> &'static Admission {
-    ADMISSION.get_or_init(|| Admission::new(DEFAULT_BUDGET_BYTES))
+    ADMISSION.get_or_init(|| Admission::new(brain_core::bounds::active().derivation_budget_bytes))
 }
 
 /// Admit `request` when its payload fits the budget, accounting for it until
@@ -102,7 +87,8 @@ pub struct Admission {
 }
 
 impl Admission {
-    fn new(budget_bytes: u64) -> Self {
+    /// A budget for everything derivation holds at once, in bytes.
+    pub fn new(budget_bytes: u64) -> Self {
         // At least one permit: a budget rounding to zero would admit nothing
         // and stall derivation completely, which is worse than overshooting a
         // tiny budget by one call.
@@ -203,6 +189,16 @@ mod tests {
 
     fn admission(budget: u64) -> &'static Admission {
         Box::leak(Box::new(Admission::new(budget)))
+    }
+
+    /// A budget the table does not carry is one no operator reading
+    /// `GET /v1/bounds` could account for.
+    #[test]
+    fn the_global_budget_is_the_one_the_resolved_table_carries() {
+        assert_eq!(
+            global().budget_bytes(),
+            brain_core::bounds::active().derivation_budget_bytes
+        );
     }
 
     /// Long enough that a semaphore handoff would certainly have happened,

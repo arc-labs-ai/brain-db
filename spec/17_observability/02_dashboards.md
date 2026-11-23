@@ -41,7 +41,9 @@ Panels:
 - **Request rate by op**: `sum by (op) (rate(brain_request_total[5m]))`.
 - **Latency p50 / p99**:
   `histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m])))`.
-  Add `op` to the `by` clause for a per-operation breakdown.
+  Add `op` to the `by` clause for a per-operation breakdown. Whatever threshold
+  line the panel draws is a **target**, not a level the engine has been
+  measured at — see §13.
 - **Error rate**: `sum(rate(brain_request_total{status="error"}[5m]))`. The
   status values are `success`, `error` and `timeout` exactly — there is no
   `error_<code>` form to match with a regex.
@@ -290,11 +292,20 @@ Some panels have associated alert rules (next file). Grafana shows alert state o
 
 ```
 [Latency p99 panel]
-  Current: 23ms
-  Alert: OK (threshold: 50ms)
+  Current:  <whatever this deployment is doing>
+  Alert:    OK   (threshold: 50 ms — a TARGET, not a measured figure)
 ```
 
-Visual feedback when something's off.
+**The 50 ms threshold is a design target.** No p99 has ever been measured on
+Brain — not for a request, not for a retriever lane, not for a write stage.
+Every percentile in this chapter and in chapter 19 is an intention, and the
+alert threshold is set from the intention.
+
+The practical consequence for a panel: a threshold line is a statement about
+what the deployment wants, so it has to be re-set against what the deployment
+actually does. Read the "current" value as the only measurement on the panel,
+and treat a breach as "slower than we intended", not "slower than Brain is
+known to be".
 
 ## 14. The "annotations"
 

@@ -16,9 +16,7 @@
 //! loading a small number of atomics.
 //!
 //! Worker families live one-per-file under this module; shared
-//! histogram machinery + label arrays live in [`histograms`]. The
-//! `crate::worker_metrics` alias (in `lib.rs`) preserves the
-//! pre-split external import path.
+//! histogram machinery + label arrays live in [`histograms`].
 //!
 //! The `read_degrade` family is process-global because the read projections
 //! that feed it hold no shard handle.

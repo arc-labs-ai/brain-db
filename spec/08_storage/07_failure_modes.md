@@ -2,34 +2,28 @@
 
 What can go wrong in the storage layer and Brain's response. Failures that span multiple layers are documented in [18. Failure Recovery](../18_failure_recovery/00_purpose.md); this file covers the storage-specific cases.
 
-## 1. WAL write failure (transient)
+## 1. WAL write failure
 
-**Failure mode.** A `pwritev2` returns an error (e.g., transient I/O issue, queue full).
+**There is no transient case.** A durability failure is terminal for the process on its first occurrence. Brain draws no distinction between a one-off I/O error and a failing device, because it cannot: a shard that could not prove one write reached stable storage cannot prove it for the next one either.
 
-**Detection.** The completion entry from io_uring carries a non-zero error code.
+**Failure mode.** A `write_at` or an `fdatasync` fails — device removed, kernel allocation failure, ENOSPC — or a `write_at` lands fewer bytes than it was given.
 
-**Response.**
-
-- The current group of pending records is failed with `WalUnavailable`.
-- Brain retries the next attempt; if it succeeds, normal operation resumes.
-- If multiple consecutive failures occur within a window, the WAL is marked broken.
-
-**Implication.** Clients receiving `WalUnavailable` should back off and retry. Clients should do this with exponential backoff.
-
-## 2. WAL write failure (persistent)
-
-**Failure mode.** Multiple consecutive WAL writes fail. The disk is unavailable, has hardware issues, or is full.
-
-**Detection.** A circuit breaker tracks consecutive failures over a sliding window.
+**Detection.** The io_uring completion carries an error, which Glommio surfaces from the awaited call. A short write is detected by comparing the bytes written to the bytes submitted, and reported as `ShortWrite { wanted, got }`.
 
 **Response.**
 
-- Brain marks the WAL as "broken".
-- All write operations on the shard fail with `ShardReadOnly`.
-- Reads continue (the existing arena and metadata are still readable).
-- The shard does not auto-recover — operator intervention is required.
+- The shard's `WalFault` latch is set, carrying the reason.
+- Every in-flight `AppendHandle` receives `CommitError::WalBroken`.
+- Every subsequent append receives the same, for the life of the process.
+- The latch is shared by every committer the shard will ever start, including one a segment rollover installs, so replacing the committer task cannot lose the refusal.
 
-**Operator action.** Investigate disk health, free disk space, or restore from backup.
+**No retry, no circuit breaker, no sliding window, and no threshold.** The first failure latches.
+
+**Clients** see `ShardStorageFaulted` (`0x00A0`, category `OperatorIntervention`). It is explicitly terminal: do **not** back off and retry. Reads continue to work — the arena and metadata store are still readable — but every write on that shard is refused.
+
+**Operator action.** Investigate disk health, free space, or restore from backup, then **restart the shard process.** That is the only thing that clears the latch, because a restart re-derives the WAL tail from the bytes actually on disk. If the underlying cause persists, the first flush after restart latches again immediately.
+
+**Nothing is written to disk to record the fault.** A sticky on-disk marker would turn a transient device fault into a shard that refuses to boot until an operator deletes an undocumented file, and recovery already derives `next_lsn` and the physical tail from the bytes themselves, so the dangerous divergence cannot survive a restart.
 
 ## 3. Arena page cache OOM
 
@@ -55,46 +49,51 @@ What can go wrong in the storage layer and Brain's response. Failures that span 
 
 **Failure mode.** A vector in the arena has a bit flipped (cosmic ray, RAM error, disk error).
 
-**Detection.**
+**Detection. None.**
 
-- **On read** — norm check during search may flag the vector if the bit flip changed the norm meaningfully. (For small bit flips in the mantissa, the norm change is negligible.)
-- **Background scrub** — periodic recomputation of the slot's metadata CRC catches arbitrary bit flips.
+- **Not on read.** No read path recomputes a vector's norm or checks it for finiteness. The boot rebuild inserts the slot's bytes as they stand.
+- **Not in the background.** There is no scrubbing worker. None of the 29 `WorkerKind` variants walks arena slots; `EdgeScrub` walks the edge tables. The per-slot `metadata_crc32c` is refreshed on every slot write and **verified by nothing**.
+- **Not at startup.** The arena *header's* CRC is checked at open, over bytes `[0..80]`. No slot is.
 
-**Response.**
+**Response. None, and none is needed.** The arena is derived state: a corrupt slot produces a wrong HNSW edge for one memory, not a wrong stored memory. The durable full-precision vector lives in redb's `memory_vectors`, untouched, and the next restart's replay overwrites the slot from the same WAL record. There is no repair path because there is nothing to repair — the damage is confined to one boot's index.
 
-- If the slot's metadata CRC fails, the slot is flagged corrupted.
-- Brain may attempt repair: re-embed the text from the metadata store. If the model is still available and the text is intact, repair succeeds.
-- Otherwise, the memory is unrecoverable; the slot is tombstoned and a corrupted-memory event is logged.
+**What this does cost.** Until that restart, searches may rank that one memory wrongly, silently. Nothing tells an operator it happened, and nothing can.
+
+**Operator implication.** If a shard is on hardware you suspect, the cheap mitigation is a restart: it rebuilds the whole arena from the WAL. Use ECC memory and a checksumming filesystem if the content matters.
 
 ## 6. Slot version overflow
 
 **Failure mode.** A slot's `slot_version` reaches `u32::MAX` after many reclamation cycles.
 
-**Detection.** At reclaim time, Brain checks if the version would overflow.
+**Detection.** `retire_slot` reads the slot's current version and refuses to write when it is already `u32::MAX`, returning `Exhausted { slot_id }`. The check is before the write, so no wrap ever reaches disk.
 
-**Response.** The slot is permanently retired; it's not added back to the free list. The arena has one fewer usable slot. A counter tracks total retired slots.
+**Response.** The write is refused and the caller decides. **Brain does not auto-retire**: the storage layer surfaces the error and nothing above it implements a retirement strategy, so a reclaim of that slot fails rather than completing silently. Nothing counts exhausted slots.
 
-**Operator implication.** In practice, this never happens — 4 billion reclamations of a single slot would take centuries at typical write rates. The defensive check is for correctness, not capacity.
+Why refusing rather than wrapping: a wrapped version would let one `MemoryId` identify two different memories, which breaks the single identifier guarantee the engine makes — that an id which once named memory M never names a different one.
+
+**Operator implication.** Unreachable in practice, and not for the reason it looks. Slot indexes are **retired, not recycled**: the live path mints each index from a monotonic counter and reclamation never hands one back, so a given index's version is bumped once, not four billion times. The guard is correctness insurance against a future recycling path, not a capacity limit.
 
 ## 7. Segment file deleted externally
 
 **Failure mode.** A WAL segment file is deleted by an external actor (operator mistake, runaway script).
 
-**Detection.** At the next WAL append after the deletion, Brain notices the file is gone.
+**Detection.** Not at deletion time — nothing watches the directory. If the deleted file is the active segment, the next flush fails and latches the terminal fault (§1). If it is an older one, the running server may never notice, because nothing re-reads a closed segment.
 
-**Response.** Brain logs the error and treats the WAL as broken. Recovery on next restart will detect the gap (segments aren't consecutive).
+**Response on the next restart** is where it surfaces: `WalReader::open` requires each segment's `starting_lsn` to equal its predecessor's last plus one, so a missing segment in the middle breaks the contiguity check and the shard refuses to spawn.
 
-**Operator action.** Restore from backup. Don't delete WAL segments by hand.
+A segment the retention sweep would have deleted anyway is the benign case: once every record it held is at or below `durable_lsn`, recovery skips that range, and the sweep itself deletes from the oldest end so the remaining set stays contiguous.
+
+**Operator action.** Restore from backup. Don't delete WAL segments by hand — the sweep already does it safely ([`05_checkpointing.md`](05_checkpointing.md) §6).
 
 ## 8. Segment file truncated externally
 
 **Failure mode.** A WAL segment file is truncated by an external actor.
 
-**Detection.** At the next WAL append (if it falls in the truncated region), Brain notices the offset doesn't match expected.
+**Detection.** Not reliably while running. Appends go to `WAL_SEGMENT_HEADER_LEN + bytes_on_disk`, an offset the segment tracks in memory, so a write after an external truncation lands at the tracked offset and leaves a sparse hole behind it rather than failing.
 
-**Response.** Same as deletion — WAL marked broken.
+The next restart finds it: the reader reports a durability hole, and §10.3 of [`04_recovery.md`](04_recovery.md) decides. In the **active** segment, with no surviving record at or below `durable_lsn` past the hole, recovery truncates to the last good record and continues with a warn. Anywhere else — a rolled-over segment, or an acknowledged survivor past the hole — it returns `AcknowledgedDataBehindHole` and the shard does not come up.
 
-**Implication.** The truncation may have happened to the active segment. Records that Brain believed were durable may now be lost. This is a serious incident.
+**Implication.** Records Brain acknowledged as durable may be gone. That is the one case the engine refuses to paper over, which is why the second branch refuses to boot rather than quietly truncating.
 
 ## 9. Metadata store corruption
 
@@ -110,15 +109,16 @@ What can go wrong in the storage layer and Brain's response. Failures that span 
 
 **Failure mode.** No disk space for new WAL records or arena growth.
 
-**Detection.** `pwritev2` returns ENOSPC; `fallocate` returns ENOSPC.
+**Detection.** `write_at` or `fdatasync` returns ENOSPC; `fallocate` returns ENOSPC.
 
 **Response.**
 
-- WAL writes fail with `OutOfStorage`. The shard transitions to read-only.
-- Arena growth fails; subsequent encodes fail with `OutOfStorage` until space is available.
-- Existing operations (reads, in-progress writes already past the WAL fsync) complete normally.
+- **A WAL write failing is terminal** (§1). The shard latches its `WalFault` and refuses every subsequent write with `ShardStorageFaulted` until the process restarts. It does **not** transition to a recoverable read-only mode and does **not** auto-resume when space is freed.
+- **Arena growth** only happens during replay, so ENOSPC there fails recovery with `RecoveryError::ArenaGrow` and the shard does not spawn. A client write never grows the arena ([`01_arena.md`](01_arena.md) §6 under Growth).
+- **Segment pre-allocation** is best-effort and logs a warn on failure, so it is not an early warning for this: a deployment whose `pre_allocate` silently no-ops meets ENOSPC mid-record instead.
+- Reads continue throughout.
 
-**Operator action.** Free disk space (delete old snapshots, expand storage). Once space is available, the shard auto-resumes — write operations succeed.
+**Operator action.** Free disk space — delete old snapshots, which accumulate with no retention policy ([`06_snapshots.md`](06_snapshots.md) §6), or expand storage. Then **restart the shard.** Freeing space alone does not bring writes back.
 
 ## 11. Filesystem corruption
 
@@ -154,38 +154,42 @@ What can go wrong in the storage layer and Brain's response. Failures that span 
 
 **Failure mode.** During arena growth, `mremap` relocates the mapping to a new address. Code that captured the old base pointer would now see invalid memory.
 
-**Detection.** Implementation-level: Brain uses `arc-swap` to publish the current mmap, and readers always reload it for each access.
+**Detection.** Compile-time, by the borrow checker. `grow_to` takes `&mut ArenaFile` and `slot` takes `&ArenaFile`, so a borrow into the old mapping cannot be alive across the call that moves it. The bug class is unrepresentable rather than guarded against.
 
-**Response.** Readers using the old pointer continue with valid data until they release it (the old mapping is kept alive via Arc). New reads use the new pointer. The old mapping is unmapped after no readers reference it.
+**There is no `arc-swap` on the arena** and no published generation. Those exist on the HNSW and Tantivy handles, which do have concurrent readers; the arena does not, because growth happens during replay before the shard serves anything, and the only runtime arena write is a hard forget on the shard's own executor.
 
-**Implication.** None operationally; this is internal correctness handled by Brain.
+**Implication.** None operationally.
 
 ## 15. Arena read past end of file
 
 **Failure mode.** A bug somewhere in Brain causes a read at an offset beyond the arena file's allocated size.
 
-**Detection.** The mmap region is bounded by the file size at mmap time. Reads beyond it are SIGBUS errors (the kernel sees no backing for the page).
+**Detection.** An explicit bounds check. `slot` and `slot_mut` assert `idx < capacity_slots` and **panic** with the index and the capacity before computing any pointer, so an out-of-range index never reaches the mapping. `hard_forget_slot` returns `false` instead of panicking, since a stale index there is an expected condition rather than a bug.
 
-**Response.** Brain's panic handler catches the SIGBUS and logs the offending address. The process may abort.
+A SIGBUS would require a read inside `capacity_slots` but outside the file, which the `FileSizeInconsistent` check at open rules out: the file is exactly `4096 + capacity × 1600` bytes or the shard does not start. **There is no SIGBUS handler** — nothing installs one, and nothing needs to.
 
-**Operator action.** This is a bug; report it. Brain should not produce out-of-bounds reads in practice.
+**Response.** The panic aborts the shard's task with a message naming the index.
+
+**Operator action.** This is a bug; report it with the panic message.
 
 ## 16. Snapshot file corruption
 
-**Failure mode.** Snapshot files become corrupted (e.g., bit flip on archival storage).
+**Failure mode.** Snapshot files become corrupted — a bit flip on archival storage, a bad copy to another host.
 
-**Detection.** When the snapshot is restored, the BLAKE3 verification fails.
+**Detection.** At **restore** time, and only then: every file listed in `manifest.json` is re-hashed with BLAKE3 and checked against its recorded size and digest. Taking a snapshot records digests without re-reading to verify them, and there is no periodic verification sweep ([`06_snapshots.md`](06_snapshots.md) §11).
 
-**Response.** Brain refuses to restore the snapshot. Operator must use a different snapshot.
+**Response.** Restore refuses, naming the file and the mismatch, and **the data directory is not touched.** Verification is deliberately the first step, before any placement. The operator uses a different bundle.
 
-**Implication.** Verify snapshots periodically; keep multiple copies in different locations.
+Two things the manifest does not cover: the `hnsw.*` triple, excluded because restore rebuilds the index rather than trusting it, and a bundle with **no manifest at all** — which is what an interrupted snapshot leaves, and which the same step rejects.
 
-## 17. Operating system upgrade changes RWF_DSYNC behavior
+**Implication.** Keep multiple bundles, in more than one place. A bundle's integrity is unknown until someone restores it; if that matters, restore one into a scratch data directory on a schedule.
 
-**Failure mode.** A kernel upgrade changes the behavior of `RWF_DSYNC` (e.g., a regression where dsync doesn't wait for completion).
+## 17. A kernel upgrade changes fdatasync behaviour
 
-**Detection.** None automatic.
+**Failure mode.** A kernel upgrade regresses `fdatasync` — it returns before the data is durable, or an io_uring `fdatasync` completion no longer means what it meant.
+
+**Detection.** None automatic. Brain's entire durability claim rests on that completion meaning the data is on stable storage; there is no independent check, and there could not usefully be one.
 
 **Response.** None automatic. Brain trusts the kernel's documented semantics.
 
-**Implication.** Test kernel upgrades on staging before production. The Linux kernel has historically been very stable in this area, but defensive testing is wise.
+**Implication.** Test kernel upgrades on staging before production. The surface is `BufferedFile::write_at` and `BufferedFile::fdatasync` through io_uring — not `pwritev2(RWF_DSYNC)`, which Brain does not use ([`02_wal.md`](02_wal.md) §2 under Durability).

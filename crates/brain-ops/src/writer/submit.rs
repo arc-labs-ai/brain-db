@@ -9,19 +9,23 @@
 //!
 //! For every submitted [`Write`] the writer does:
 //!
-//! 1. Idempotency check (in-memory cache for now; a durable redb-backed
-//!    cache lands later).
-//! 2. Open ONE `WriteTransaction`.
-//! 3. For each phase: call [`crate::apply::dispatch`] against the wtxn.
-//! 4. Commit.
-//! 5. Stamp the idempotency cache.
-//! 6. Return the [`WriteAck`].
+//! 1. Idempotency check against [`WriteIdempotencyCache`] — an
+//!    in-memory hot cache fronting the durable `IDEMPOTENCY_TABLE`. A
+//!    matching replay returns the cached ack; the same `WriteId` with a
+//!    different `request_hash` is a `Conflict`.
+//! 2. WAL append: a single-phase write gets one typed payload, a
+//!    multi-phase write gets TxnBegin + N payloads + TxnCommit.
+//! 3. HNSW side effects (insert / mark_tombstoned), before redb is
+//!    touched, so a failure aborts the write and recovery replays it.
+//! 4. Open ONE `WriteTransaction`.
+//! 5. For each phase: call [`crate::apply::dispatch`] against the wtxn.
+//! 6. Stamp the idempotency row in that same wtxn, then commit.
+//! 7. Publish one event per phase that has a wire-side counterpart.
+//! 8. Fan out to the lexical indexer and the derivation workers.
+//! 9. Return the [`WriteAck`].
 //!
-//! WAL framing and post-commit event publishing layer on
-//! top — both are additive to this skeleton. The phase apply functions
-//! never read clocks / mint ids / publish events, so the writer is the
-//! only place those side-effects live; adding them later doesn't
-//! require apply changes.
+//! The phase apply functions never read clocks, mint ids or publish
+//! events, so the writer is the only place those side-effects live.
 
 use crate::clock::now_unix_nanos;
 use std::sync::Arc;
@@ -37,7 +41,7 @@ use crate::apply::{dispatch, ApplyError};
 use crate::handlers::subscribe::{edge_payload_to_event, EventEnvelope};
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
-use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteAck, WriteId};
+use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
 use brain_metadata::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 
 use super::wal_map::phase_to_wal_payload;
@@ -281,12 +285,24 @@ impl RealWriterHandle {
     ///   wtxn auto-rolls-back on drop).
     /// - [`WriterError::StorageFaulted`] when the shard WAL is terminally
     ///   broken and requires an operator restart.
-    /// - [`WriterError::Conflict`] for idempotency mismatch — same
-    ///   `WriteId`, different phases. (Not yet wired; the cache
-    ///   just returns the cached ack on hit.)
+    /// - [`WriterError::Conflict`] for idempotency mismatch — the same
+    ///   `WriteId` replayed under a different `request_hash`.
     pub async fn submit(&self, write: Write) -> Result<Arc<WriteAck>, WriterError> {
         let start = Instant::now();
         let metrics = self.writer_metrics().clone();
+
+        // 0. Embedding-model gate. A vector produced by a model other
+        //    than the one this shard's arena holds is refused
+        //    here — ahead of the WAL append, so no record survives for
+        //    recovery to replay, and ahead of the HNSW side effects and
+        //    the redb wtxn, so the vector reaches neither the graph nor
+        //    the arena.
+        if let Some(active) = self.embedding_model_fp_active() {
+            if let Err(e) = refuse_cross_model_write(&write, active) {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(e);
+            }
+        }
 
         // 1. Idempotency. A `request_hash` mismatch on the same
         //    WriteId is a conflict — the caller re-used a request_id
@@ -530,6 +546,7 @@ impl RealWriterHandle {
                         .dispatch(crate::index::text_indexer::MemoryTextOp::Upsert {
                             id: *id,
                             text: text.clone(),
+                            questions: Vec::new(),
                             space: write.space_id,
                             kind: *kind,
                             created_at_unix_ms: *created_at_unix_nanos / 1_000_000,
@@ -819,6 +836,36 @@ pub fn writer_error_from_wal_sink(e: WalSinkError) -> WriterError {
     }
 }
 
+/// Refuse a write whose vectors were produced by an embedding model
+/// other than the one the shard's arena holds.
+///
+/// Vectors from two models are not comparable: such a vector scores as
+/// noise, and the HNSW edges built from its distances degrade the
+/// same-model vectors around it until the graph is rebuilt. Neither is
+/// repairable from the read side, so the write is refused.
+///
+/// `UpsertMemory` is the only phase that both carries a vector and
+/// names the model that produced it. `UpdateEmbedding` carries a
+/// vector and no fingerprint; `ADMIN_MIGRATE_EMBEDDINGS` is refused on
+/// the wire, so no caller submits one.
+fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), WriterError> {
+    for phase in write.phases.iter() {
+        if let Phase::UpsertMemory {
+            embedding_model_fp, ..
+        } = phase
+        {
+            if *embedding_model_fp != active {
+                return Err(WriterError::InvalidRequest(format!(
+                    "embedding model mismatch: this write's vector was produced by \
+                     {embedding_model_fp:02x?} but the shard's index holds {active:02x?}; \
+                     vectors from two models are not comparable, so the write is refused"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// HNSW writes per phase. Runs after WAL append and before the
 /// redb wtxn opens. A HNSW failure here aborts the write before any
 /// metadata commits; the WAL record stays and recovery's replay will
@@ -828,12 +875,18 @@ pub fn writer_error_from_wal_sink(e: WalSinkError) -> WriterError {
 /// - `UpsertMemory`     → HNSW insert
 /// - `UpdateEmbedding`  → HNSW insert (HNSW's insert replaces by id)
 /// - `Tombstone(Memory)`→ HNSW mark_tombstoned
+/// - `Tombstone(Statement)`→ question-bridge mark_statement_tombstoned
+/// - `Supersede(Statement)`→ question-bridge mark_statement_tombstoned on the
+///   superseded id
 ///
-/// Other phases (Link, UpdateSalience, etc.) have no HNSW effect.
+/// Other phases (Link, UpdateKind, etc.) have no HNSW effect.
 ///
-/// Note: the arena is NOT written in the live path — arena bytes are
-/// populated only by WAL recovery on shard restart, then HNSW serves
-/// vectors from its own in-memory storage.
+/// Note: no phase here writes a vector to the arena. The embedding's
+/// durable home is the by-id `MEMORY_VECTORS_TABLE` row; arena bytes
+/// are populated only by WAL recovery on shard restart, and HNSW serves
+/// vectors out of its own in-memory storage. The one live arena write
+/// is a hard FORGET zeroing its slot, which happens at the
+/// shard/storage boundary and not here.
 fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         match phase {
@@ -863,6 +916,29 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 // not surfacing" — treat as no-op.
                 let _ = writer.hnsw_writer_lock().mark_tombstoned(*id);
             }
+            Phase::Tombstone {
+                target: TombstoneTarget::Statement(id),
+                ..
+            } => {
+                // Tombstoning points a statement does not own is a no-op,
+                // so a repeated tombstone and a statement with no question
+                // vectors both succeed.
+                if let Some(index) = &writer.statement_question_index {
+                    index.write().mark_statement_tombstoned(*id);
+                }
+            }
+            Phase::Supersede {
+                target: SupersedeTarget::Statement(old),
+                ..
+            } => {
+                // A superseded statement stops being answerable, so it stops
+                // being a probe target. Only the superseded row is retired:
+                // the replacement generates its own question points through
+                // the embed queue and must stay probeable.
+                if let Some(index) = &writer.statement_question_index {
+                    index.write().mark_statement_tombstoned(*old);
+                }
+            }
             _ => {}
         }
     }
@@ -873,7 +949,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
 ///
 /// Memory phases (UpsertMemory, Tombstone(Memory), Link, Unlink) and
 /// typed-graph phases (UpsertEntity, ...) publish their corresponding
-/// event types. Phases without a wire surface (UpdateSalience,
+/// event types. Phases without a wire surface (UpdateKind,
 /// ReclaimSlots, …) don't publish — they affect observability through
 /// metrics, not subscribers.
 fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_unix_nanos: u64) {
@@ -1067,14 +1143,13 @@ fn phase_to_envelope(
         | Phase::RejectMerge { .. } => None,
 
         // Substrate phases without a subscribe-feed surface — their
-        // observability is metrics-only. SalienceUpdated / KindUpdated /
+        // observability is metrics-only. KindUpdated /
         // ContextUpdated / EmbeddingUpdated don't trigger a wire event
         // because subscribers don't filter on them; ReclaimSlots is an
         // internal-ish maintenance op.
         // RestoreMemory publishes no memory-subscribe event — it is an
         // admin-plane lifecycle op, not a client write with a wire surface.
         Phase::RestoreMemory { .. }
-        | Phase::UpdateSalience { .. }
         | Phase::UpdateKind { .. }
         | Phase::UpdateSession { .. }
         | Phase::UpdateEmbedding { .. }
@@ -1213,14 +1288,24 @@ mod tests {
         ));
     }
 
-    use crate::write::{Phase, Write, WriteId};
+    use crate::write::{
+        EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, TombstoneTarget, Write, WriteId,
+    };
     use crate::writer::RealWriterHandle;
-    use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SpaceId};
+    use brain_core::{
+        EdgeKind, EdgeKindRef, EvidenceEntry, ExtractorId, MemoryId, MemoryKind, NodeRef,
+        PredicateId, SessionId, Slot, SpaceId, StatementId, StatementKind, StatementObject,
+        StatementValue, SubjectRef,
+    };
     use brain_embed::VECTOR_DIM;
+    use brain_index::statement_question_hnsw::{
+        statement_question_default_params, StatementQuestionHnswIndex,
+    };
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
+    use parking_lot::RwLock;
 
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -1240,6 +1325,335 @@ mod tests {
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let writer = RealWriterHandle::new(metadata, hnsw_writer);
         (dir, writer, shared)
+    }
+
+    /// Writer wired to a live question-bridge pool, with the pool handle
+    /// returned so a test can insert points and run real searches
+    /// against it.
+    fn build_writer_with_question_bridge() -> (
+        TempDir,
+        RealWriterHandle,
+        Arc<RwLock<StatementQuestionHnswIndex>>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let metadata: SharedMetadataDb = Arc::new(db);
+        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let mut writer = RealWriterHandle::new(metadata, hnsw_writer);
+        let bridge = Arc::new(RwLock::new(
+            StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
+        ));
+        writer.set_statement_question_index(Arc::clone(&bridge));
+        (dir, writer, bridge)
+    }
+
+    /// Create a statement row through the unified write path, in `space`,
+    /// and return the id `statement_create` settled on (content dedup can
+    /// settle on a pre-existing identical row, and only the acked id
+    /// is guaranteed to name a row).
+    async fn upsert_statement(
+        writer: &RealWriterHandle,
+        space: SpaceId,
+        object_text: &str,
+    ) -> StatementId {
+        let phase = Phase::UpsertStatement {
+            id: StatementId::new(),
+            kind: StatementKind::Fact,
+            session: SessionId(0),
+            subject: SubjectRef::Memory(MemoryId::pack(0, 1, 0)),
+            predicate: PredicateId::default(),
+            object: StatementObject::Value(StatementValue::Text(object_text.into())),
+            confidence: 0.9,
+            evidence: EvidenceRefPhase::Inline(vec![EvidenceEntry::from_parts(
+                MemoryId::pack(0, 1, 0),
+                0.9,
+                1_700_000_000_000,
+                ExtractorId::default(),
+            )]),
+            valid_from_unix_nanos: None,
+            extractor: ExtractorId::default(),
+            extracted_at_unix_nanos: 1_700_000_000_000,
+            schema_version: 1,
+            predicate_intern_hint: Some(("acme".into(), "prefers".into())),
+        };
+        let ack = writer
+            .submit(Write::single(WriteId::new(), space, phase))
+            .await
+            .expect("statement upsert must succeed");
+        match ack.single_phase() {
+            PhaseAck::UpsertedStatement(id, _) => *id,
+            other => panic!("expected statement upsert ack, got {other:?}"),
+        }
+    }
+
+    fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[seed % VECTOR_DIM] = 1.0;
+        v
+    }
+
+    #[tokio::test]
+    async fn submit_tombstone_statement_evicts_its_question_points() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let dead = upsert_statement(&writer, space, "dead").await;
+        let live = upsert_statement(&writer, space, "live").await;
+        let vector = one_hot(0);
+        {
+            let mut index = bridge.write();
+            for slot in [Slot::Object, Slot::Subject] {
+                index.insert(dead, slot, &vector);
+                index.insert(live, slot, &vector);
+            }
+        }
+        let before = bridge.read().search(&vector, 8).unwrap();
+        assert!(
+            before.iter().any(|(id, _, _)| *id == dead),
+            "both statements must be returned before tombstoning"
+        );
+        assert!(
+            before.iter().any(|(id, _, _)| *id == live),
+            "the surviving statement must be returned before tombstoning"
+        );
+        writer
+            .submit(Write::single(
+                WriteId::new(),
+                space,
+                Phase::Tombstone {
+                    target: TombstoneTarget::Statement(dead),
+                    reason: 0,
+                    at_unix_nanos: 1_700_000_002_000,
+                },
+            ))
+            .await
+            .expect("statement tombstone must succeed");
+        let after = bridge.read().search(&vector, 8).unwrap();
+        assert!(
+            after.iter().all(|(id, _, _)| *id != dead),
+            "no returned triple may name the tombstoned statement with no rebuild in between"
+        );
+        assert!(
+            after.iter().any(|(id, _, _)| *id == live),
+            "the surviving statement must still be returned"
+        );
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            2,
+            "both question points owned by the dead statement must be tombstoned"
+        );
+        assert_eq!(
+            bridge.read().len(),
+            4,
+            "tombstoned question points must remain in the graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_tombstone_statement_eviction_is_idempotent() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let dead = upsert_statement(&writer, space, "dead").await;
+        let vector = one_hot(0);
+        {
+            let mut index = bridge.write();
+            index.insert(dead, Slot::Object, &vector);
+            index.insert(dead, Slot::Subject, &vector);
+        }
+        for _ in 0..2 {
+            writer
+                .submit(Write::single(
+                    WriteId::new(),
+                    space,
+                    Phase::Tombstone {
+                        target: TombstoneTarget::Statement(dead),
+                        reason: 0,
+                        at_unix_nanos: 1_700_000_002_000,
+                    },
+                ))
+                .await
+                .expect("repeated statement tombstone must succeed");
+        }
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            2,
+            "a repeated statement tombstone must not increase the tombstone count"
+        );
+        assert!(
+            bridge.read().search(&vector, 8).unwrap().is_empty(),
+            "a tombstoned statement must not be returned after repeated eviction"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_tombstone_statement_without_question_points_succeeds() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let statement = upsert_statement(&writer, space, "no points").await;
+        let ack = writer
+            .submit(Write::single(
+                WriteId::new(),
+                space,
+                Phase::Tombstone {
+                    target: TombstoneTarget::Statement(statement),
+                    reason: 0,
+                    at_unix_nanos: 1_700_000_002_000,
+                },
+            ))
+            .await
+            .expect("statement tombstone without question points must succeed");
+        assert!(
+            matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }),
+            "a statement tombstone must return a Tombstoned phase ack"
+        );
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            0,
+            "a statement with no question points must not create tombstones"
+        );
+        assert!(
+            bridge.read().is_empty(),
+            "a statement with no question points must leave the bridge empty"
+        );
+    }
+
+    /// Build a `Phase::Supersede` that supersedes `old` with a fresh row.
+    /// The replacement is cloned off the committed old row so kind, subject
+    /// and predicate match — `statement_supersede` refuses a mismatch on any
+    /// of the three — with only the id and the object text changed.
+    fn supersede_phase_for(
+        writer: &RealWriterHandle,
+        old: StatementId,
+        new_object_text: &str,
+    ) -> (Phase, StatementId) {
+        let old_row = {
+            let rtxn = writer.metadata().read_txn().expect("read_txn");
+            brain_metadata::statement::statement_get(&rtxn, old)
+                .expect("statement_get")
+                .expect("old statement row must exist")
+        };
+        let mut replacement = old_row.clone();
+        let new_id = StatementId::new();
+        replacement.id = new_id;
+        replacement.object = StatementObject::Value(StatementValue::Text(new_object_text.into()));
+        let phase = Phase::Supersede {
+            target: SupersedeTarget::Statement(old),
+            replacement: SupersedeReplacement::Statement(Box::new(replacement)),
+            at_unix_nanos: 1_700_000_003_000,
+        };
+        (phase, new_id)
+    }
+
+    #[tokio::test]
+    async fn submit_supersede_statement_evicts_the_superseded_question_points() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let old = upsert_statement(&writer, space, "old").await;
+        let live = upsert_statement(&writer, space, "live").await;
+        let vector = one_hot(0);
+        {
+            let mut index = bridge.write();
+            for slot in [Slot::Object, Slot::Subject] {
+                index.insert(old, slot, &vector);
+                index.insert(live, slot, &vector);
+            }
+        }
+        let before = bridge.read().search(&vector, 8).unwrap();
+        assert!(
+            before.iter().any(|(id, _, _)| *id == old),
+            "the statement about to be superseded must be returned before the supersede"
+        );
+        let (phase, _new_id) = supersede_phase_for(&writer, old, "new");
+        writer
+            .submit(Write::single(WriteId::new(), space, phase))
+            .await
+            .expect("statement supersede must succeed");
+        let after = bridge.read().search(&vector, 8).unwrap();
+        assert!(
+            after.iter().all(|(id, _, _)| *id != old),
+            "no returned triple may name the superseded statement with no rebuild in between"
+        );
+        assert!(
+            after.iter().any(|(id, _, _)| *id == live),
+            "a statement sharing the superseded row's question vector must still be returned"
+        );
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            2,
+            "both question points owned by the superseded statement must be tombstoned"
+        );
+        assert_eq!(
+            bridge.read().len(),
+            4,
+            "tombstoned question points must remain in the graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_supersede_statement_leaves_the_replacement_probeable() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let old = upsert_statement(&writer, space, "old").await;
+        let vector = one_hot(0);
+        // Both ids own a point before the supersede, so which one the write
+        // retires is observable: a write that retired the replacement — or
+        // both — would drop it from the search below.
+        let (phase, new_id) = supersede_phase_for(&writer, old, "new");
+        {
+            let mut index = bridge.write();
+            index.insert(old, Slot::Object, &vector);
+            index.insert(new_id, Slot::Object, &vector);
+        }
+        writer
+            .submit(Write::single(WriteId::new(), space, phase))
+            .await
+            .expect("statement supersede must succeed");
+        let found = bridge.read().search(&vector, 8).unwrap();
+        assert!(
+            found.iter().any(|(id, _, _)| *id == new_id),
+            "the replacement statement must stay probeable after the supersede"
+        );
+        assert!(
+            found.iter().all(|(id, _, _)| *id != old),
+            "the superseded statement must not be returned after the supersede"
+        );
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            1,
+            "exactly one question point — the superseded row's — may be tombstoned"
+        );
+        assert_eq!(
+            bridge.read().len(),
+            2,
+            "tombstoned question points must remain in the graph"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_supersede_statement_without_question_points_succeeds() {
+        let (_dir, writer, bridge) = build_writer_with_question_bridge();
+        let space = SpaceId::new();
+        let old = upsert_statement(&writer, space, "old").await;
+        let (phase, _new_id) = supersede_phase_for(&writer, old, "new");
+        let ack = writer
+            .submit(Write::single(WriteId::new(), space, phase))
+            .await
+            .expect("statement supersede without question points must succeed");
+        assert!(
+            matches!(
+                ack.single_phase(),
+                PhaseAck::Superseded(SupersedeTarget::Statement(_), _)
+            ),
+            "a statement supersede must return a Superseded phase ack naming the old statement"
+        );
+        assert_eq!(
+            bridge.read().tombstone_count(),
+            0,
+            "a superseded statement with no question points must not create tombstones"
+        );
+        assert!(
+            bridge.read().is_empty(),
+            "a superseded statement with no question points must leave the bridge empty"
+        );
     }
 
     #[tokio::test]
@@ -1451,6 +1865,94 @@ mod tests {
             shared.contains(id),
             "HNSW must contain the upserted memory_id"
         );
+    }
+
+    /// Build an `UpsertMemory` phase stamped with `fp`.
+    fn upsert_stamped(id: MemoryId, fp: [u8; 16]) -> Phase {
+        Phase::UpsertMemory {
+            id,
+            text: "hello".into(),
+            vector: Box::new([0.5_f32; VECTOR_DIM]),
+            kind: MemoryKind::Episodic,
+            salience: brain_core::Salience::default(),
+            session_id: SessionId(0),
+            created_at_unix_nanos: 1_700_000_000_000,
+            arena_slot: 1,
+            embedding_model_fp: fp,
+            content_hash: None,
+            occurred_at_unix_nanos: None,
+            deduplicate: false,
+        }
+    }
+
+    fn memory_row_present(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
+        let rtxn = metadata.read_txn().expect("read txn");
+        let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
+            return false;
+        };
+        table.get(&id.raw().to_be_bytes()).expect("get").is_some()
+    }
+
+    #[tokio::test]
+    async fn submit_accepts_a_vector_from_the_claimed_model() {
+        let (_dir, mut writer, shared) = build_writer_with_shared();
+        writer.seed_embedding_model([0xAA; 16]);
+        let id = MemoryId::pack(0, 1, 0);
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::new(),
+            upsert_stamped(id, [0xAA; 16]),
+        );
+        writer
+            .submit(write)
+            .await
+            .expect("the claimed model's own vector is accepted");
+        assert!(shared.contains(id));
+    }
+
+    #[tokio::test]
+    async fn submit_refuses_a_vector_from_another_model() {
+        let (_dir, mut writer, shared) = build_writer_with_shared();
+        let metadata = writer.metadata().clone();
+        writer.seed_embedding_model([0xAA; 16]);
+        let id = MemoryId::pack(0, 1, 0);
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::new(),
+            upsert_stamped(id, [0xCD; 16]),
+        );
+
+        let err = writer
+            .submit(write)
+            .await
+            .expect_err("a vector from another embedding model must not be stored");
+        assert!(
+            matches!(err, WriterError::InvalidRequest(ref m) if m.contains("embedding model mismatch")),
+            "got {err:?}"
+        );
+        assert!(
+            !shared.contains(id),
+            "the refused vector must not reach the HNSW: its edges cannot be unbuilt"
+        );
+        assert!(
+            !memory_row_present(&metadata, id),
+            "the refused write must commit no metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unseeded_writer_enforces_no_model() {
+        // A writer with no arena behind it has no claimed model, so it
+        // refuses nothing.
+        let (_dir, writer, shared) = build_writer_with_shared();
+        let id = MemoryId::pack(0, 1, 0);
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::new(),
+            upsert_stamped(id, [0xCD; 16]),
+        );
+        writer.submit(write).await.expect("submit");
+        assert!(shared.contains(id));
     }
 
     #[tokio::test]

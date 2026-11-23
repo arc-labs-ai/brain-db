@@ -2,8 +2,8 @@
 //!
 //! Exercises the resolver path that fires when the embedding tier
 //! lands a candidate in the ambiguous band (`[PARTIAL_MATCH_FLOOR,
-//! EMBED_RESOLVE_THRESHOLD)`). The disambiguator is faked so the
-//! tests pin the resolver's *act on the verdict* behaviour:
+//! embed_threshold)`). The disambiguator is faked so the tests pin the
+//! resolver's *act on the verdict* behaviour:
 //!
 //! - `Confirmed` -> alias onto the existing entity, tier =
 //!   `Disambiguated`, no merge proposal.
@@ -12,7 +12,7 @@
 //! - `Uncertain` -> mint a fresh entity, tier = `Created`, merge
 //!   proposal enqueued (existing fallback).
 //!
-//! The fakes deliberately bypass `BrainLlmDisambiguator` and the
+//! The fakes deliberately bypass `EntityDisambiguator` and the
 //! `LlmCandidateView` views — the production resolver's
 //! single-candidate confirmation calls its own one-line prompt grammar
 //! (`YES <conf>` / `NO` / `UNCERTAIN`), so the fake `LlmClient` just
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use brain_core::{Entity, EntityId, EntityType, EntityTypeId};
-use brain_embed::{Dispatcher, EmbedError};
+use brain_embed::Dispatcher;
 use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, EntityDisambiguator,
     LlmCandidateView, MatchVerdict, PrecomputedVerdicts, Resolution, ResolutionTier,
@@ -135,28 +135,39 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 64))
-            + 64;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 64))
+                + 64;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }

@@ -9,14 +9,17 @@
 use std::path::Path;
 use std::time::Duration;
 
-use brain_core::{MemoryId, MemoryKind, SpaceId};
-use brain_index::{IndexStatus, TantivyShard};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+use brain_index::{expanded_memory_body, IndexStatus, TantivyShard};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::MetadataDb;
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::Value;
-use tantivy::TantivyDocument;
+use tantivy::query::{QueryParser, TermQuery};
+use tantivy::schema::{IndexRecordOption, Value};
+use tantivy::{TantivyDocument, Term};
 use tempfile::TempDir;
 
 use crate::index::text_indexer::{
@@ -33,6 +36,44 @@ fn fresh_shard() -> (TempDir, brain_index::IndexHandle) {
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     let handle = startup.shard.memory_text.clone();
     (dir, handle)
+}
+
+fn fresh_metadata(dir: &Path) -> MetadataDb {
+    MetadataDb::open(dir.join("metadata.redb")).expect("open metadata")
+}
+
+fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&str>, active: bool) {
+    let mut meta = MemoryMetadata::new_active(
+        id,
+        NamespaceId::SYSTEM,
+        SpaceId::from([0x2Au8; 16]),
+        SessionId::from(37),
+        11,
+        3,
+        MemoryKind::Semantic,
+        [0x5Bu8; 16],
+        0.75,
+        text.map_or(0, str::len) as u32,
+        1_700_000_123_456_789_000,
+    );
+    if !active {
+        meta.flags &= !brain_metadata::tables::memory::flags::ACTIVE;
+    }
+
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).expect("open MEMORIES");
+        memories
+            .insert(&id.to_be_bytes(), &meta)
+            .expect("insert memory");
+        if let Some(text) = text {
+            let mut texts = wtxn.open_table(TEXTS_TABLE).expect("open TEXTS");
+            texts
+                .insert(&id.to_be_bytes(), text.as_bytes())
+                .expect("insert text");
+        }
+    }
+    wtxn.commit().expect("commit");
 }
 
 /// Drive the drain loop on the current Glommio executor. Returns the
@@ -82,6 +123,7 @@ fn dispatch_upsert_then_query_returns_hit() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 7, 0),
                 text: "ticket ACME-1247 broke production".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -106,6 +148,66 @@ fn dispatch_upsert_then_query_returns_hit() {
 }
 
 #[test]
+fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
+    run_in_glommio(|| async {
+        let (_dir, handle) = fresh_shard();
+        let (dispatcher, task) = spawn_drain(
+            handle.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        let id = MemoryId::pack(0, 8, 0);
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id,
+                text: "the passage contains only ordinary prose".into(),
+                questions: vec!["Which nebula has the unusual designation?".into()],
+                space: SpaceId::new(),
+                kind: MemoryKind::Episodic,
+                created_at_unix_ms: 0,
+                session: 0,
+            })
+            .await;
+        drop(dispatcher);
+        task.await;
+        assert_eq!(count_hits(&handle.index, "nebula"), 1);
+
+        let (dispatcher, task) = spawn_drain(
+            handle.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id,
+                text: "the passage contains only ordinary prose".into(),
+                questions: Vec::new(),
+                space: SpaceId::new(),
+                kind: MemoryKind::Episodic,
+                created_at_unix_ms: 0,
+                session: 0,
+            })
+            .await;
+        drop(dispatcher);
+        task.await;
+        assert_eq!(count_hits(&handle.index, "nebula"), 0);
+        assert_eq!(count_hits(&handle.index, "ordinary"), 1);
+    })
+}
+
+#[test]
+fn expanded_memory_body_preserves_order_and_skips_blank_questions() {
+    let text = "memory";
+    let questions = vec!["first cue".into(), "   ".into(), "second cue".into()];
+    let expanded = expanded_memory_body(text, &questions);
+    assert!(expanded.find("first cue").unwrap() < expanded.find("second cue").unwrap());
+    assert_ne!(
+        expanded,
+        expanded_memory_body(text, &["second cue".into(), "first cue".into()])
+    );
+    assert_eq!(expanded_memory_body(text, &[]), text);
+    assert_eq!(expanded_memory_body(text, &["   ".into()]), text);
+}
+
+#[test]
 fn forget_removes_doc() {
     run_in_glommio(|| async {
         let (_dir, handle) = fresh_shard();
@@ -117,6 +219,7 @@ fn forget_removes_doc() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "hello world".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -164,6 +267,7 @@ fn hard_forget_purges_text_from_segments() {
             .dispatch(MemoryTextOp::Upsert {
                 id: secret,
                 text: "confidential plaintext alphaword".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -174,6 +278,7 @@ fn hard_forget_purges_text_from_segments() {
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "public record betaword".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -219,6 +324,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
             .dispatch(MemoryTextOp::Upsert {
                 id: drop_me,
                 text: "recoverable gammaword".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -229,6 +335,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
             .dispatch(MemoryTextOp::Upsert {
                 id: keep,
                 text: "retained deltaword".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -269,6 +376,7 @@ fn commit_by_time_flushes_below_n() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "elapsed timeout flushes".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -303,6 +411,7 @@ fn commit_by_count_flushes_at_n() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, slot, 0),
                     text: format!("batchword{slot}"),
+                    questions: Vec::new(),
                     space: SpaceId::new(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
@@ -342,6 +451,7 @@ fn payload_stamped_on_commit_survives_reopen() {
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, 1, 0),
                     text: "payload survives".into(),
+                    questions: Vec::new(),
                     space: SpaceId::new(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
@@ -376,6 +486,7 @@ fn dispatching_without_drain_eventually_blocks() {
         let op = || MemoryTextOp::Upsert {
             id: MemoryId::pack(0, 1, 0),
             text: "x".into(),
+            questions: Vec::new(),
             space: SpaceId::new(),
             kind: MemoryKind::Episodic,
             created_at_unix_ms: 0,
@@ -413,6 +524,7 @@ fn upsert_round_trips_metadata_fields() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "round trip the stored fields".into(),
+                questions: Vec::new(),
                 space,
                 kind: MemoryKind::Semantic,
                 created_at_unix_ms: 1_700_000_000_000,
@@ -460,6 +572,165 @@ fn upsert_round_trips_metadata_fields() {
 }
 
 #[test]
+fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
+    run_in_glommio(|| async {
+        let metadata_dir = TempDir::new().expect("metadata tempdir");
+        let mut metadata = fresh_metadata(metadata_dir.path());
+        let id = MemoryId::pack(4, 77, 2);
+        put_memory_metadata(
+            &mut metadata,
+            id,
+            Some("the launch retrospective covered staffing"),
+            true,
+        );
+
+        let (_dir, handle) = fresh_shard();
+        let policy = CommitPolicy::new(1, Duration::from_secs(60));
+        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let space = SpaceId::from([0x2Au8; 16]);
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id,
+                text: "the launch retrospective covered staffing".into(),
+                questions: Vec::new(),
+                space,
+                kind: MemoryKind::Semantic,
+                created_at_unix_ms: 1_700_000_123_456,
+                session: 37,
+            })
+            .await;
+        drop(dispatcher);
+        task.await;
+
+        assert_eq!(count_hits(&handle.index, "retrospective"), 1);
+        assert_eq!(count_hits(&handle.index, "pulsar"), 0);
+
+        let (dispatcher, task) = spawn_drain(
+            handle.clone(),
+            CommitPolicy::new(1, Duration::from_secs(60)),
+        );
+        assert_eq!(
+            crate::index::text_indexer::memory::reindex_with_questions(
+                &metadata,
+                &dispatcher,
+                id,
+                vec!["Which pulsar did the team discuss?".into()],
+            )
+            .await
+            .expect("reindex"),
+            crate::index::text_indexer::ReindexOutcome::Dispatched
+        );
+        drop(dispatcher);
+        task.await;
+
+        assert_eq!(count_hits(&handle.index, "pulsar"), 1);
+        assert_eq!(count_hits(&handle.index, "retrospective"), 1);
+
+        let schema = handle.index.schema();
+        let pulsar = schema.get_field("text").expect("text");
+        let reader = handle.index.reader().expect("reader");
+        let searcher = reader.searcher();
+        let query = QueryParser::for_index(&handle.index, vec![pulsar])
+            .parse_query("pulsar")
+            .expect("query");
+        let top = searcher
+            .search(&query, &TopDocs::with_limit(10).order_by_score())
+            .expect("search");
+        assert_eq!(top.len(), 1);
+        let doc: TantivyDocument = searcher.doc(top[0].1).expect("doc");
+
+        let space_bytes = doc
+            .get_first(schema.get_field("space_id").expect("space_id"))
+            .and_then(|value| value.as_bytes())
+            .expect("space_id stored");
+        assert_eq!(space_bytes, &[0x2Au8; 16]);
+
+        // `kind` is indexed, not stored: a term query on it is the only
+        // reader, so assert the re-indexed doc answers the kind it was
+        // written with and refuses the one it was not.
+        let kind_field = schema.get_field("kind").expect("kind");
+        assert_eq!(count_kind_hits(&handle.index, kind_field, 1), 1);
+        assert_eq!(count_kind_hits(&handle.index, kind_field, 0), 0);
+
+        // `created_at` and `session` are fast fields.
+        let segment = searcher.segment_reader(top[0].1.segment_ord);
+        let fast = segment.fast_fields();
+        assert_eq!(
+            fast.u64("created_at")
+                .expect("created_at fast")
+                .first(top[0].1.doc_id),
+            Some(1_700_000_123_456)
+        );
+        assert_eq!(
+            fast.u64("session")
+                .expect("session fast")
+                .first(top[0].1.doc_id),
+            Some(37)
+        );
+    })
+}
+
+/// Count docs whose indexed `kind` term equals `kind`.
+fn count_kind_hits(index: &tantivy::Index, field: tantivy::schema::Field, kind: u64) -> usize {
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let query = TermQuery::new(Term::from_field_u64(field, kind), IndexRecordOption::Basic);
+    searcher
+        .search(&query, &tantivy::collector::Count)
+        .expect("search")
+}
+
+#[test]
+fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
+    run_in_glommio(|| async {
+        let metadata_dir = TempDir::new().expect("metadata tempdir");
+        let mut metadata = fresh_metadata(metadata_dir.path());
+        let unknown = MemoryId::pack(5, 1, 1);
+        let inactive = MemoryId::pack(5, 2, 1);
+        let textless = MemoryId::pack(5, 3, 1);
+        put_memory_metadata(&mut metadata, inactive, Some("inactive source"), false);
+        put_memory_metadata(&mut metadata, textless, None, true);
+
+        let (_dir, handle) = fresh_shard();
+        let cases = [
+            (
+                unknown,
+                "unknown-memory-term",
+                crate::index::text_indexer::ReindexOutcome::MemoryAbsent,
+            ),
+            (
+                inactive,
+                "inactive-memory-term",
+                crate::index::text_indexer::ReindexOutcome::MemoryInactive,
+            ),
+            (
+                textless,
+                "textless-memory-term",
+                crate::index::text_indexer::ReindexOutcome::TextMissing,
+            ),
+        ];
+        for (id, term, expected) in cases {
+            let (dispatcher, task) = spawn_drain(
+                handle.clone(),
+                CommitPolicy::new(1, Duration::from_secs(60)),
+            );
+            let indexed = crate::index::text_indexer::memory::reindex_with_questions(
+                &metadata,
+                &dispatcher,
+                id,
+                vec![format!("Question containing {term}")],
+            )
+            .await
+            .expect("reindex");
+            assert_eq!(indexed, expected);
+            drop(dispatcher);
+            task.await;
+            assert_eq!(count_hits(&handle.index, term), 0);
+        }
+    })
+}
+
+#[test]
 fn end_to_end_indexer_to_retriever() {
     run_in_glommio(|| async {
         // Smoke: an Upsert via the dispatcher must surface
@@ -485,6 +756,7 @@ fn end_to_end_indexer_to_retriever() {
             .dispatch(MemoryTextOp::Upsert {
                 id,
                 text: "ticket ACME-1247 reproduces under load".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -568,6 +840,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
                         "the quarterly planning meeting covered roadmap and staffing {nonce} \
                          and the team agreed on next steps for item {i}"
                     ),
+                    questions: Vec::new(),
                     space: SpaceId::new(),
                     kind: MemoryKind::Episodic,
                     created_at_unix_ms: 0,
@@ -671,6 +944,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -733,6 +1007,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 3, 0),
                 text: "gamma".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,
@@ -782,6 +1057,7 @@ fn resume_writer_rebuild_failure_drops_ack_instead_of_faking_success() {
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
+                questions: Vec::new(),
                 space: SpaceId::new(),
                 kind: MemoryKind::Episodic,
                 created_at_unix_ms: 0,

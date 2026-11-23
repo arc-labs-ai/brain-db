@@ -110,9 +110,8 @@ pub struct RelationMetadata {
     pub tombstoned_at_unix_nanos: Option<u64>,
     pub is_current: u8,
     pub is_symmetric: u8,
-    /// Bit-flag scratch space for schema-evolution markers
-    /// (`OUTSIDE_ACTIVE_SCHEMA`, `IMPLICIT_PREDICATE`, …). Bits are
-    /// reserved as they're claimed.
+    /// Bit-flag scratch space for schema-evolution markers. No bit is
+    /// defined or written for relation rows.
     pub flags: u32,
 }
 

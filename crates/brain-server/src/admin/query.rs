@@ -1,13 +1,9 @@
-//! Shared query-string parsers for admin handlers.
-//!
-//! Consolidates the four near-identical `parse_shard` / `parse_key`
-//! copies that previously lived in `snapshot.rs`, `rebuild.rs`,
-//! `worker.rs`, `diagnostics.rs`, and `config_route.rs`.
+//! Shared query-string parsers for admin handlers: `?shard=N`
+//! (required and optional forms), `?key=…` and `?value=…`.
 
 /// Parse `?shard=N` from a URI query string. Returns `0` when the
-/// query is empty or has no `shard=` parameter — the historical
-/// default for handlers that always target a specific shard
-/// (snapshot, rebuild, debug-snapshot).
+/// query is empty or has no `shard=` parameter, for handlers that
+/// always target a specific shard (snapshot, rebuild, debug-snapshot).
 pub fn shard_required(query: &str) -> Result<usize, String> {
     if query.is_empty() {
         return Ok(0);
@@ -60,8 +56,9 @@ pub fn config_key(query: &str) -> Option<&str> {
 /// Parse `?value=…` returning `None` if absent or empty. Used by the
 /// config-set handler for the new value of a runtime-settable key.
 /// Everything after `value=` up to the next `&` is returned verbatim
-/// (no URL-decoding) — the settable knobs (log level / format) never
-/// contain `&`, and an `EnvFilter` directive's `=` and `,` are safe.
+/// (no URL-decoding) — the one settable knob,
+/// `monitoring.logging.level`, never contains `&`, and an `EnvFilter`
+/// directive's `=` and `,` are safe.
 pub fn config_value(query: &str) -> Option<&str> {
     if query.is_empty() {
         return None;

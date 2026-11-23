@@ -35,7 +35,7 @@ But making it actually work — handling modality-specific salience, modality-aw
 
 Brain's architecture supports swapping the embedding model — the embedding layer is well-defined — but a deployment is configured for a single model at a time. Mixed-language deployments need either:
 
-- One Brain cluster per language family.
+- One Brain deployment per language family.
 - A single multilingual model accepted as the configured choice (with the latency and storage costs).
 
 Brain does not try to be all things to all languages in v1.
@@ -105,7 +105,7 @@ Brain does **not** enforce:
 - I/O quotas across spaces on shared NVMe.
 - Network quotas across spaces on shared NIC.
 
-This is not multi-tenancy in the cloud-provider sense. For hard isolation between mutually-distrusting tenants, run separate Brain clusters.
+This is not multi-tenancy in the cloud-provider sense. For hard isolation between mutually-distrusting tenants, run separate Brain deployments.
 
 For cooperative multi-tenancy (multiple agents from the same organization, all trusted), Brain's per-space shard isolation is sufficient.
 
@@ -119,7 +119,7 @@ If you find yourself wanting cross-shard transactions, you're probably modeling 
 
 ## 11. Browser/client-side embedded use
 
-Brain is a server. There is no embedded mode that runs in a browser, a mobile process, or a serverless function.
+Brain is a server. **There is no embedded mode at all** — not in a browser, not in a mobile process, not in a serverless function, and not linked into a host process on a server either.
 
 The architecture (mmap'd files, glommio, io_uring, persistent connections) is fundamentally server-side. Embedded vector libraries exist ([usearch](https://github.com/unum-cloud/usearch), [annoy](https://github.com/spotify/annoy)) and serve a different need.
 

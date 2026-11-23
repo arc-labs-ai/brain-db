@@ -226,7 +226,7 @@ a late result still reaches fusion
 
 ## 8. Performance
 
-Pinned in §19 (perf targets):
+**Targets, not measurements.** The figures below are pinned in §19 as acceptance criteria a release is held against. No percentile of this retriever has been measured, so none of these numbers may be quoted as something Brain has been observed to do.
 
 | Operation | p50 | p99 |
 |---|---|---|

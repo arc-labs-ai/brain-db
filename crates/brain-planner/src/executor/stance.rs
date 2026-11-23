@@ -8,12 +8,12 @@
 //!    login flow" in embedding space while saying the opposite. Every
 //!    base hit counted as supporting evidence pins the aggregate
 //!    confidence at `1.0` and lists the refutation as support.
-//!    [`classify`] sorts each hit into supports / contradicts / unrelated
-//!    from (a) topical overlap with the observation and (b) the state
-//!    polarity each text asserts (a blocked/failing state vs. a
-//!    fixed/ready state). Recency then decides which side is stale:
-//!    evidence older than the newest opposing evidence is damped by
-//!    [`STALE_FACTOR`].
+//!    [`classify`] sorts each hit into supports / contradicts /
+//!    undetermined / unrelated from (a) topical overlap with the
+//!    observation and (b) the state polarity each text asserts (a
+//!    blocked/failing state vs. a fixed/ready state). Recency then
+//!    decides which side is stale: evidence older than the newest
+//!    opposing evidence is damped by [`STALE_FACTOR`].
 //!
 //! 2. **Derived claims.** Echoing the observation back is not an
 //!    inference. [`derive_claims`] draws claims outward from
@@ -25,9 +25,14 @@
 //!    opposite-polarity memories, closed `valid_to` / superseded rows) and
 //!    its own confidence.
 //!
-//! The polarity lexicon is deliberately small and conservative: an
-//! observation without a detectable state polarity falls back to plain
-//! topical support, exactly as before, minus the unrelated hits.
+//! The polarity cue lexicons are English. Text in any other language
+//! therefore reads as [`Polarity::Neutral`] — no state could be read,
+//! not "no state asserted" — and an observation whose own state could
+//! not be read supports nothing: every topical hit is
+//! [`Stance::Undetermined`], which counts towards neither side of the
+//! aggregate. Topicality is language-neutral: it windows unsegmented
+//! scripts into code-point bigrams rather than assuming whitespace
+//! delimits words.
 
 use std::collections::{HashMap, HashSet};
 
@@ -72,7 +77,10 @@ const OUTWARD_MAX_SUBJECTS: usize = 16;
 /// The state a text asserts about its topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Polarity {
-    /// No detectable blocked/fixed state.
+    /// No blocked/fixed state could be read. The cue lexicons are
+    /// English, so this is every text in another language as well as
+    /// every English text that asserts no such state; a caller may not
+    /// conclude the text is state-free, only that no state was read.
     Neutral,
     /// A blocked / failing / not-ready state.
     Negative,
@@ -123,10 +131,12 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// State polarity of `text`. When a text carries both kinds of cue the
-/// LAST one wins: "the OAuth blocker is fixed and it is now ready" is a
-/// resolution, "we fixed the reward; still blocked by OAuth" is not.
-/// A negated cue flips ("not ready", "no longer blocked").
+/// State polarity of `text`, read from the English cue lexicons. When a
+/// text carries both kinds of cue the LAST one wins: "the OAuth blocker
+/// is fixed and it is now ready" is a resolution, "we fixed the reward;
+/// still blocked by OAuth" is not. A negated cue flips ("not ready", "no
+/// longer blocked"). Text the lexicons cannot read — any other language
+/// — yields [`Polarity::Neutral`].
 #[must_use]
 pub fn text_polarity(text: &str) -> Polarity {
     let toks = words(text);
@@ -170,20 +180,92 @@ const STOPWORDS: &[&str] = &[
     "longer", "never", "isn't", "wasn't", "hasn't", "aren't",
 ];
 
-/// Topic-bearing tokens: split on every non-alphanumeric character (so
-/// `linear-sandbox-8001` contributes `linear`, `sandbox`, `8001`),
-/// lowercased, length ≥ 3, minus stopwords and polarity cue words (the
-/// cue is the stance, not the topic).
+/// Code points of scripts written without word separators: Han,
+/// Hiragana, Katakana, Thai, Lao, Khmer, Myanmar and Tibetan. A run of
+/// these carries no whitespace or punctuation for a tokeniser to split
+/// on, so words cannot be recovered from it by splitting.
+fn is_unsegmented(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0E00..=0x0EFF      // Thai, Lao
+        | 0x0F00..=0x0FFF    // Tibetan
+        | 0x1000..=0x109F    // Myanmar
+        | 0x1780..=0x17FF    // Khmer
+        | 0x3040..=0x30FF    // Hiragana, Katakana
+        | 0x3400..=0x4DBF    // CJK Unified Extension A
+        | 0x4E00..=0x9FFF    // CJK Unified
+        | 0xF900..=0xFAFF    // CJK Compatibility
+        | 0x2_0000..=0x2_EBEF // CJK Unified Extensions B onwards
+    )
+}
+
+/// Topic tokens of one unsegmented run: every overlapping window of two
+/// code points ("北京的" → `北京`, `京的`), or the single code point when
+/// the run is one character long. Windows are taken over Unicode code
+/// points, never bytes — the rule `brain_core::resolution::trigrams`
+/// uses — and two is the floor because two characters is a whole word in
+/// these scripts.
+fn push_unsegmented(run: &[char], out: &mut HashSet<String>) {
+    match run.len() {
+        0 => {}
+        1 => {
+            out.insert(run[0].to_string());
+        }
+        _ => {
+            for window in run.windows(2) {
+                out.insert(window.iter().collect());
+            }
+        }
+    }
+}
+
+/// Topic token of one whitespace-delimited word: lowercased, kept only
+/// at three code points or longer and only when it is neither a stopword
+/// nor a polarity cue word (the cue is the stance, not the topic).
+fn push_word(word: &mut String, out: &mut HashSet<String>) {
+    if word.is_empty() {
+        return;
+    }
+    let w = std::mem::take(word).to_lowercase();
+    if w.chars().count() >= 3
+        && !STOPWORDS.contains(&w.as_str())
+        && !RESOLUTION_WORDS.contains(&w.as_str())
+        && !NEGATIVE_WORDS.contains(&w.as_str())
+    {
+        out.insert(w);
+    }
+}
+
+/// Topic-bearing tokens, in any script. Every non-alphanumeric
+/// character is a boundary (so `linear-sandbox-8001` contributes
+/// `linear`, `sandbox`, `8001`), and so is the edge between a
+/// whitespace-delimited script and an unsegmented one (so
+/// `OAuthブロッカー` contributes `oauth` plus the katakana bigrams).
+/// Whitespace-delimited words keep the stopword and cue-word filters;
+/// unsegmented runs become code-point bigrams, which is what makes a
+/// text with no spaces in it yield more than one token.
 #[must_use]
 pub fn salient_tokens(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|w| w.chars().count() >= 3)
-        .filter(|w| !STOPWORDS.contains(&w.as_str()))
-        .filter(|w| {
-            !RESOLUTION_WORDS.contains(&w.as_str()) && !NEGATIVE_WORDS.contains(&w.as_str())
-        })
-        .collect()
+    let mut out: HashSet<String> = HashSet::new();
+    let mut word = String::new();
+    let mut run: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if !c.is_alphanumeric() {
+            push_word(&mut word, &mut out);
+            push_unsegmented(&run, &mut out);
+            run.clear();
+        } else if is_unsegmented(c) {
+            push_word(&mut word, &mut out);
+            run.push(c);
+        } else {
+            push_unsegmented(&run, &mut out);
+            run.clear();
+            word.push(c);
+        }
+    }
+    push_word(&mut word, &mut out);
+    push_unsegmented(&run, &mut out);
+    out
 }
 
 /// A pre-analysed observation (or claim) the candidates are compared to.
@@ -223,27 +305,32 @@ impl Profile {
 pub enum Stance {
     Supports,
     Contradicts,
-    /// Off-topic, or on-topic without asserting the observation's state.
+    /// On topic, but one of the two texts asserts no state the other can
+    /// agree or disagree with, so agreement is not established. Counts
+    /// towards neither side of the aggregate: a caller may conclude only
+    /// that the memory is about the same topic.
+    Undetermined,
+    /// Off topic.
     Unrelated,
 }
 
 /// Classify one candidate text against the observation profile. `sim` is
 /// the candidate's ANN cosine to the observation (`0.0` when unknown).
+///
+/// Support requires both texts to assert the same state and refutation
+/// requires them to assert opposing states, so a text whose state could
+/// not be read — any text in a language the cue lexicons do not cover —
+/// yields [`Stance::Undetermined`], never support.
 #[must_use]
 pub fn classify(observation: &Profile, candidate_text: &str, sim: f32) -> Stance {
     let cand = Profile::of(candidate_text);
     if !observation.topical(&cand.tokens, sim) {
         return Stance::Unrelated;
     }
-    match observation.polarity {
-        // No state asserted: topical similarity is the support signal, as
-        // before this module existed.
-        Polarity::Neutral => Stance::Supports,
-        obs if cand.polarity == obs => Stance::Supports,
-        obs if obs.opposes(cand.polarity) => Stance::Contradicts,
-        // On topic but silent about the asserted state ("Priya wants a
-        // clone called linear-sandbox") — context, not support.
-        _ => Stance::Unrelated,
+    match (observation.polarity, cand.polarity) {
+        (Polarity::Neutral, _) | (_, Polarity::Neutral) => Stance::Undetermined,
+        (obs, c) if obs == c => Stance::Supports,
+        _ => Stance::Contradicts,
     }
 }
 
@@ -363,10 +450,42 @@ pub struct StancedItem {
     pub tokens: HashSet<String>,
 }
 
+/// The base set after stance classification: the two sides that count
+/// towards the aggregate confidence, and the two populations that do not.
+///
+/// `undetermined` and `unrelated` are reported rather than merely dropped
+/// because the aggregate cannot tell them apart: both leave the evidence
+/// lists empty and the confidence at `0.0`, and the two say opposite
+/// things about whether the space holds anything on the topic at all.
+#[derive(Debug, Default)]
+pub struct StancePass {
+    /// Hits asserting the same state as the observation, scores damped.
+    pub supporting: Vec<StancedItem>,
+    /// Hits asserting the opposing state, scores damped, plus the
+    /// statement-level rivals ANN never returned.
+    pub contradicting: Vec<StancedItem>,
+    /// Hits on the observation's topic whose agreement could not be
+    /// established, because one of the two texts asserts no state the
+    /// other can agree or disagree with. Evidence about the topic exists
+    /// and a caller may conclude only that: never agreement, and never
+    /// that the topic is unknown here.
+    pub undetermined: Vec<MemoryId>,
+    /// Hits that are not about the observation's topic. They bear on
+    /// nothing the observation claims, so a base set that is entirely
+    /// unrelated means the space holds no evidence on the topic either
+    /// way.
+    pub unrelated: Vec<MemoryId>,
+}
+
 /// Classify every base hit against `observation`, then apply recency and
-/// statement-supersession damping. Returns the supporting and
-/// contradicting items (scores already damped); unrelated hits are
-/// dropped. `now` is the wall clock used for `valid_to` checks.
+/// statement-supersession damping.
+///
+/// Only the supporting and contradicting items count towards the
+/// aggregate, with their scores already damped; the undetermined and
+/// unrelated hits are reported by id so an empty aggregate can still be
+/// explained. A hit whose text or memory row cannot be read is in no
+/// population at all: nothing was read, so nothing was classified.
+/// `now` is the wall clock used for `valid_to` checks.
 #[must_use]
 pub fn stance_pass(
     rtxn: &redb::ReadTransaction,
@@ -374,7 +493,7 @@ pub fn stance_pass(
     observation: &Profile,
     base: &[(MemoryId, f32)],
     now: u64,
-) -> (Vec<StancedItem>, Vec<StancedItem>) {
+) -> StancePass {
     let mut items: Vec<StancedItem> = Vec::with_capacity(base.len());
     for &(id, sim) in base {
         let Some(text) = memory_text(rtxn, id) else {
@@ -437,11 +556,14 @@ pub fn stance_pass(
 
     let mut supporting: Vec<StancedItem> = Vec::new();
     let mut contradicting: Vec<StancedItem> = extra_contra;
+    let mut undetermined: Vec<MemoryId> = Vec::new();
+    let mut unrelated: Vec<MemoryId> = Vec::new();
     for item in items {
         match item.stance {
             Stance::Supports => supporting.push(item),
             Stance::Contradicts => contradicting.push(item),
-            Stance::Unrelated => {}
+            Stance::Undetermined => undetermined.push(item.memory_id),
+            Stance::Unrelated => unrelated.push(item.memory_id),
         }
     }
 
@@ -460,7 +582,12 @@ pub fn stance_pass(
             c.score *= STALE_FACTOR;
         }
     }
-    (supporting, contradicting)
+    StancePass {
+        supporting,
+        contradicting,
+        undetermined,
+        unrelated,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +791,8 @@ pub fn derive_claims(
 
 #[cfg(test)]
 mod tests {
+    use brain_metadata::MetadataDb;
+
     use super::*;
 
     const OBS: &str = "linear-sandbox is blocked by the OAuth login flow";
@@ -707,8 +836,10 @@ mod tests {
         let obs = Profile::of(OBS);
         assert_eq!(classify(&obs, SUPPORT, 0.8), Stance::Supports);
         assert_eq!(classify(&obs, REFUTE, 0.8), Stance::Contradicts);
-        // On topic (linear-sandbox) but silent on the blocked state.
-        assert_eq!(classify(&obs, CONTEXT, 0.8), Stance::Unrelated);
+        // On topic (linear-sandbox) but silent on the blocked state:
+        // undetermined, which the aggregate drops exactly as it drops an
+        // off-topic hit.
+        assert_eq!(classify(&obs, CONTEXT, 0.8), Stance::Undetermined);
         assert_eq!(
             classify(
                 &obs,
@@ -720,8 +851,182 @@ mod tests {
     }
 
     #[test]
-    fn neutral_observation_keeps_topical_support() {
+    fn neutral_observation_is_undetermined_not_support() {
+        // The observation asserts no readable state, so no candidate can
+        // agree with it: claiming support here is what pinned the
+        // aggregate at its ANN similarity.
         let obs = Profile::of("linear-sandbox uses Playwright");
-        assert_eq!(classify(&obs, CONTEXT, 0.7), Stance::Supports);
+        assert_eq!(classify(&obs, CONTEXT, 0.7), Stance::Undetermined);
+    }
+
+    // -----------------------------------------------------------------
+    // Non-English. The cue lexicons are English, so every text below has
+    // `Polarity::Neutral` and the stance must stay non-committal.
+    // -----------------------------------------------------------------
+
+    /// "linear-sandbox is blocked by the OAuth login flow."
+    const JA_OBS: &str = "linear-sandboxはOAuthログインフローでブロックされています。";
+    /// "The OAuth blocker is fixed and linear-sandbox is now ready." —
+    /// the direct refutation of `JA_OBS`.
+    const JA_REFUTE: &str = "OAuthのブロッカーは修正され、linear-sandboxは準備完了です。";
+
+    #[test]
+    fn non_english_contradiction_is_not_reported_as_support() {
+        let obs = Profile::of(JA_OBS);
+        assert_eq!(text_polarity(JA_OBS), Polarity::Neutral);
+        assert_eq!(text_polarity(JA_REFUTE), Polarity::Neutral);
+        let stance = classify(&obs, JA_REFUTE, 0.85);
+        assert_ne!(stance, Stance::Supports, "a refutation is not support");
+        assert_eq!(stance, Stance::Undetermined);
+    }
+
+    #[test]
+    fn unsegmented_text_is_topical_without_whitespace_or_equality() {
+        // Two different Japanese sentences about the same topic: topical
+        // on shared bigrams, with no whitespace and no shared ASCII.
+        let obs = Profile::of("東京の天気は晴れです。");
+        let cand = salient_tokens("東京の天気は雨です。");
+        assert!(
+            obs.tokens.len() > 1,
+            "one token per sentence: {:?}",
+            obs.tokens
+        );
+        assert!(
+            obs.topical(&cand, 0.0),
+            "topical below the high-similarity gates: {:?} vs {:?}",
+            obs.tokens,
+            cand
+        );
+        assert_eq!(
+            classify(&obs, "東京の天気は雨です。", 0.0),
+            Stance::Undetermined,
+            "on topic, so not Unrelated"
+        );
+    }
+
+    #[test]
+    fn two_character_words_survive_the_length_floor() {
+        // A Chinese word is two code points; the ≥ 3 floor applies to
+        // whitespace-delimited words only.
+        assert!(!salient_tokens("北京").is_empty());
+        let obs = Profile::of("北京的天气很好");
+        assert!(obs.topical(&salient_tokens("北京的天气不好"), 0.0));
+    }
+
+    #[test]
+    fn mixed_script_run_yields_both_the_word_and_the_bigrams() {
+        let t = salient_tokens("OAuthブロッカー");
+        assert!(t.contains("oauth"), "latin run kept as a word: {t:?}");
+        assert!(t.contains("ブロ"), "katakana run windowed: {t:?}");
+        assert!(
+            !t.contains("oauthブロッカー"),
+            "the script edge is a token boundary: {t:?}"
+        );
+    }
+
+    #[test]
+    fn english_tokenisation_is_unchanged_by_the_script_split() {
+        // Latin text takes the same path as before: every non-alphanumeric
+        // character splits, the ≥ 3 floor and both filters still apply.
+        let t = salient_tokens("linear-sandbox-8001: the OAuth login flow is blocked");
+        let expect: HashSet<String> = ["linear", "sandbox", "8001", "oauth", "login", "flow"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(t, expect);
+    }
+
+    // -----------------------------------------------------------------
+    // Base-set stance pass: the populations that count towards neither
+    // side of the aggregate are reported, not merely dropped.
+    // -----------------------------------------------------------------
+
+    /// A metadata store holding one row and one text per entry, all in
+    /// the returned scope.
+    fn store_with(texts: &[(MemoryId, &str)]) -> (tempfile::TempDir, MetadataDb, RowScope) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let metadata = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+        let space = brain_core::SpaceId::new();
+        let wtxn = metadata.write_txn().expect("wtxn");
+        {
+            let mut rows = wtxn.open_table(MEMORIES_TABLE).expect("memories");
+            let mut bodies = wtxn.open_table(TEXTS_TABLE).expect("texts");
+            for (i, (id, text)) in texts.iter().enumerate() {
+                let row = brain_metadata::tables::memory::MemoryMetadata::new_active(
+                    *id,
+                    brain_core::NamespaceId::SYSTEM,
+                    space,
+                    brain_core::SessionId::from(0),
+                    id.slot(),
+                    id.version(),
+                    brain_core::MemoryKind::Episodic,
+                    [0u8; 16],
+                    0.5,
+                    0,
+                    1_000 + i as u64,
+                );
+                rows.insert(id.to_be_bytes(), row).expect("insert row");
+                bodies
+                    .insert(id.to_be_bytes(), text.as_bytes())
+                    .expect("insert text");
+            }
+        }
+        wtxn.commit().expect("commit");
+        let scope = RowScope::new(brain_core::NamespaceId::SYSTEM, space);
+        (dir, metadata, scope)
+    }
+
+    #[test]
+    fn stance_pass_reports_the_undetermined_population_behind_a_zero_aggregate() {
+        // Both hits are on the observation's topic, and neither text
+        // asserts a state the observation can agree or disagree with, so
+        // neither side of the aggregate gets anything. A caller reading
+        // only the confidence sees the same `0.0` an empty space gives;
+        // the undetermined list is what tells the two apart.
+        let a = MemoryId::pack(0, 1, 0);
+        let b = MemoryId::pack(0, 2, 0);
+        let (_dir, metadata, scope) = store_with(&[(a, CONTEXT), (b, CONTEXT)]);
+        let rtxn = metadata.read_txn().expect("rtxn");
+
+        let obs = Profile::of("linear-sandbox uses Playwright");
+        let pass = stance_pass(&rtxn, scope, &obs, &[(a, 0.9), (b, 0.8)], 2_000);
+
+        assert!(pass.supporting.is_empty(), "no state was agreed with");
+        assert!(pass.contradicting.is_empty(), "no state was opposed");
+        assert_eq!(
+            pass.undetermined,
+            vec![a, b],
+            "both on-topic hits must be reported, in ANN-rank order"
+        );
+        assert!(
+            pass.unrelated.is_empty(),
+            "an on-topic hit is not off-topic: {:?}",
+            pass.unrelated
+        );
+    }
+
+    #[test]
+    fn stance_pass_reports_off_topic_hits_apart_from_undetermined_ones() {
+        // The observation's own state is readable, and the only hit is
+        // about something else entirely. The aggregate is empty for the
+        // opposite reason: nothing on this topic is stored, so there is
+        // no undetermined stance to report.
+        let a = MemoryId::pack(0, 3, 0);
+        let (_dir, metadata, scope) =
+            store_with(&[(a, "The billing team holds a retro every second Friday.")]);
+        let rtxn = metadata.read_txn().expect("rtxn");
+
+        let obs = Profile::of(OBS);
+        let pass = stance_pass(&rtxn, scope, &obs, &[(a, 0.3)], 2_000);
+
+        assert!(pass.supporting.is_empty());
+        assert!(pass.contradicting.is_empty());
+        assert!(
+            pass.undetermined.is_empty(),
+            "an off-topic hit establishes nothing about the topic, so it \
+             must not be reported as topical evidence: {:?}",
+            pass.undetermined
+        );
+        assert_eq!(pass.unrelated, vec![a]);
     }
 }
