@@ -389,12 +389,12 @@ impl WalSink for ChannelWalSink {
 // Convenience: build a (sink, receiver) pair the shard wires together.
 // ---------------------------------------------------------------------------
 
-/// Default bound on the writer→WAL-drain channel. Sized to hold
-/// ~100 ms of writes at 10K ops/sec — beyond that the writer waits
-/// for the drain to catch up, applying backpressure all the way up
-/// to the client's ENCODE call. Operators tune via the per-shard
-/// `wal_drain_capacity` config knob (a future addition; this
-/// constant is the floor).
+/// Bound on the writer→WAL-drain channel: ~100 ms of writes at 10K
+/// ops/sec. Beyond that the writer waits for the drain to catch up,
+/// applying backpressure all the way to the client's ENCODE call. There
+/// is no operator knob — the shard spawns its sink through
+/// [`channel_wal_sink`], which always takes this value;
+/// [`channel_wal_sink_with_capacity`] exists for tests.
 pub const DEFAULT_WAL_DRAIN_CAPACITY: usize = 1024;
 
 /// Construct a `ChannelWalSink` plus the matching receiver. The shard

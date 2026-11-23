@@ -1,0 +1,414 @@
+//! An operator-declared embedding endpoint.
+//!
+//! Brain reaches a hosted embedder at a host the operator names. Real
+//! deployments do not point at one vendor: an OpenAI-compatible endpoint may
+//! be OpenAI itself, a forwarding or rate-limiting proxy in front of it, a
+//! gateway, or a vLLM or Ollama process on the same machine. What they have in
+//! common is the wire shape, not the host, so the host is configuration and
+//! this module is what a configured host becomes once it has been checked.
+//!
+//! An [`EmbedEndpoint`] is the whole answer to one provider name: where to
+//! POST, what model to ask for, how wide a row to expect, how the credential
+//! is presented, and which vector space the rows belong to. Resolution is
+//! therefore `name -> endpoint`, and the capabilities that only a live call can
+//! establish are measured separately — see [`crate::embedding::probe`].
+//!
+//! ## What this refuses
+//!
+//! - **A credential over cleartext.** `https` is required, except against a
+//!   loopback host, which is the local vLLM and Ollama case.
+//! - **A base URL that is not an absolute http(s) URL with a host.**
+//!
+//! Following a redirect is refused too, but that belongs to the transport
+//! rather than to the URL: see [`crate::embedding::transport::ReqwestTransport`].
+
+use std::fmt;
+
+/// Hosts a cleartext credential may be sent to.
+///
+/// Exactly these names and nothing else. A private address is not on the list:
+/// `10.x`, `172.16.x` and a `.internal` name all cross a network where a key
+/// can be read off the wire, and a deployment that wants one of them wants TLS.
+const CLEARTEXT_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Suffix of a name that resolves to the loopback by convention.
+const CLEARTEXT_HOST_SUFFIX: &str = ".localhost";
+
+/// Where a provider wants its credential presented.
+///
+/// Carried as a header name and a value prefix rather than as a closed set of
+/// providers, so an endpoint family that authenticates differently is a value
+/// here and not a branch everywhere a request is built. OpenAI-shaped
+/// endpoints use [`AuthScheme::BEARER`]; an endpoint wanting `api-key: <key>`
+/// is `AuthScheme { header: "api-key", prefix: "" }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthScheme {
+    /// Header the credential travels in.
+    pub header: &'static str,
+    /// What precedes the credential in that header's value.
+    pub prefix: &'static str,
+}
+
+impl AuthScheme {
+    /// `Authorization: Bearer <key>` — what every OpenAI-shaped endpoint takes.
+    pub const BEARER: Self = Self {
+        header: "authorization",
+        prefix: "Bearer ",
+    };
+
+    /// Render `key` into this scheme's header value.
+    #[must_use]
+    pub fn render(&self, key: &str) -> String {
+        let mut value = String::with_capacity(self.prefix.len() + key.len());
+        value.push_str(self.prefix);
+        value.push_str(key);
+        value
+    }
+}
+
+/// Why a declared endpoint cannot be served.
+///
+/// Every variant names the provider it belongs to. None carries a credential:
+/// nothing here has read one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointError {
+    /// `base_url` is not an absolute URL.
+    MalformedUrl { provider: String, detail: String },
+    /// `base_url` names a scheme that carries no embeddings request.
+    UnsupportedScheme { provider: String, scheme: String },
+    /// `base_url` has no host to send a request to.
+    NoHost { provider: String },
+    /// `base_url` is `http://` against a host that is not the loopback, so the
+    /// credential would cross the network in cleartext.
+    CleartextCredential { provider: String, host: String },
+    /// `model` is blank.
+    Blank { provider: String, field: String },
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedUrl { provider, detail } => write!(
+                f,
+                "provider `{provider}`: `base_url` is not an absolute URL: {detail}"
+            ),
+            Self::UnsupportedScheme { provider, scheme } => write!(
+                f,
+                "provider `{provider}`: `base_url` uses the `{scheme}` scheme; a provider \
+                 endpoint is reached over https, or over http on the loopback"
+            ),
+            Self::NoHost { provider } => {
+                write!(f, "provider `{provider}`: `base_url` names no host")
+            }
+            Self::CleartextCredential { provider, host } => write!(
+                f,
+                "provider `{provider}`: `base_url` is http:// against `{host}`, which \
+                 would send the provider key across the network in cleartext. \
+                 Use https, or one of {} and *{CLEARTEXT_HOST_SUFFIX} for a local engine",
+                CLEARTEXT_HOSTS.join(", ")
+            ),
+            Self::Blank { provider, field } => {
+                write!(f, "provider `{provider}`: `{field}` must not be blank")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
+/// A base URL a credential may be sent to, checked.
+///
+/// Constructing one is the only way to get a URL this crate will send a
+/// credential to, so the cleartext and host rules cannot be bypassed by
+/// assembling the parts by hand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedBaseUrl {
+    base_url: String,
+    host: String,
+}
+
+impl CheckedBaseUrl {
+    /// Check a credential destination.
+    ///
+    /// # Errors
+    /// Every variant of [`EndpointError`] except `Blank { field: "model" }`.
+    pub fn new(provider: &str, base_url: &str) -> Result<Self, EndpointError> {
+        let url =
+            reqwest::Url::parse(base_url.trim()).map_err(|e| EndpointError::MalformedUrl {
+                provider: provider.to_owned(),
+                detail: e.to_string(),
+            })?;
+        let scheme = url.scheme();
+        if scheme != "https" && scheme != "http" {
+            return Err(EndpointError::UnsupportedScheme {
+                provider: provider.to_owned(),
+                scheme: scheme.to_owned(),
+            });
+        }
+        let host = url
+            .host_str()
+            .map(str::to_owned)
+            .ok_or_else(|| EndpointError::NoHost {
+                provider: provider.to_owned(),
+            })?;
+        if scheme == "http" && !is_cleartext_host(&host) {
+            return Err(EndpointError::CleartextCredential {
+                provider: provider.to_owned(),
+                host,
+            });
+        }
+
+        Ok(Self {
+            base_url: base_url.trim().trim_end_matches('/').to_owned(),
+            host,
+        })
+    }
+
+    /// The trimmed URL, with trailing slashes removed.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The host named by the URL.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+/// One declared endpoint, checked.
+///
+/// Constructing one is the only way to get a URL this crate will send a
+/// credential to, so the safety rules cannot be bypassed by assembling the
+/// parts by hand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedEndpoint {
+    name: String,
+    base_url: String,
+    host: String,
+    model: String,
+    dimensions: u32,
+}
+
+impl EmbedEndpoint {
+    /// Check a declared endpoint.
+    ///
+    /// `base_url` is the prefix every path is appended to — `.../v1` for an
+    /// OpenAI-shaped endpoint — and a trailing slash is dropped so one URL is
+    /// produced whichever way an operator wrote it.
+    ///
+    /// # Errors
+    /// Every variant of [`EndpointError`].
+    pub fn new(
+        name: &str,
+        base_url: &str,
+        model: &str,
+        dimensions: u32,
+    ) -> Result<Self, EndpointError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(EndpointError::Blank {
+                provider: name.to_owned(),
+                field: "model".to_owned(),
+            });
+        }
+        let checked_base_url = CheckedBaseUrl::new(name, base_url)?;
+
+        Ok(Self {
+            name: name.to_owned(),
+            base_url: checked_base_url.as_str().to_owned(),
+            host: checked_base_url.host().to_owned(),
+            model: model.to_owned(),
+            dimensions,
+        })
+    }
+
+    /// The registry name an operator selects this endpoint by.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The configured prefix, trailing slash removed. A key is bound to this
+    /// together with [`Self::name`].
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Host this endpoint is reached at.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Model id asked for, as this endpoint spells it.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Lanes this endpoint is asked to answer in.
+    #[must_use]
+    pub fn dimensions(&self) -> u32 {
+        self.dimensions
+    }
+
+    /// Absolute URL of the embeddings endpoint.
+    #[must_use]
+    pub fn embeddings_url(&self) -> String {
+        format!("{}/embeddings", self.base_url)
+    }
+}
+
+/// Whether a cleartext credential may be sent to `host`.
+fn is_cleartext_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    CLEARTEXT_HOSTS.contains(&host) || host.ends_with(CLEARTEXT_HOST_SUFFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(base_url: &str) -> Result<EmbedEndpoint, EndpointError> {
+        EmbedEndpoint::new("p", base_url, "text-embedding-3-small", 384)
+    }
+
+    #[test]
+    fn an_https_endpoint_is_accepted_and_keeps_its_path_prefix() {
+        let e = endpoint("https://api.betterrate.staging.scalerailabs.com/v1").expect("accepted");
+        assert_eq!(
+            e.embeddings_url(),
+            "https://api.betterrate.staging.scalerailabs.com/v1/embeddings"
+        );
+        assert_eq!(e.host(), "api.betterrate.staging.scalerailabs.com");
+    }
+
+    /// One URL whichever way an operator wrote it: the binding a key is held
+    /// to is compared as text, so a trailing slash must not read as a move.
+    #[test]
+    fn a_trailing_slash_is_not_a_different_endpoint() {
+        let bare = endpoint("https://api.openai.com/v1").expect("accepted");
+        let slashed = endpoint("https://api.openai.com/v1/").expect("accepted");
+        assert_eq!(bare.base_url(), slashed.base_url());
+        assert_eq!(bare.embeddings_url(), slashed.embeddings_url());
+    }
+
+    /// A key sent over plain http is readable by everything on the path. The
+    /// refusal names the host so an operator can see which entry is wrong.
+    #[test]
+    fn http_to_a_host_that_is_not_the_loopback_is_refused() {
+        for base in [
+            "http://api.openai.com/v1",
+            "http://10.0.0.7:8000/v1",
+            "http://172.16.4.2/v1",
+            "http://embed.internal/v1",
+            "http://127.0.0.2:8000/v1",
+            "http://localhost.evil.example/v1",
+        ] {
+            let err = endpoint(base).expect_err("cleartext must be refused");
+            match &err {
+                EndpointError::CleartextCredential { host, .. } => {
+                    assert!(
+                        err.to_string().contains(host),
+                        "the refusal must name the host: {err}"
+                    );
+                }
+                other => panic!("{base} must be refused as cleartext, got {other:?}"),
+            }
+        }
+    }
+
+    /// Local vLLM and Ollama development is the whole reason the exception
+    /// exists, and it is these names, not "any address that looks private".
+    #[test]
+    fn http_to_the_loopback_is_allowed() {
+        for base in [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8000/v1",
+            "http://vllm.localhost/v1",
+        ] {
+            assert!(
+                endpoint(base).is_ok(),
+                "{base} is a local engine and must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn https_to_the_loopback_is_allowed_too() {
+        assert!(endpoint("https://localhost:8000/v1").is_ok());
+    }
+
+    #[test]
+    fn a_base_url_that_is_not_a_url_is_refused() {
+        let err = endpoint("api.openai.com/v1").expect_err("refused");
+        assert!(
+            matches!(err, EndpointError::MalformedUrl { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_scheme_that_carries_no_request_is_refused() {
+        for base in ["ftp://api.openai.com/v1", "file:///tmp/embed"] {
+            let err = endpoint(base).expect_err("refused");
+            assert!(
+                matches!(
+                    err,
+                    EndpointError::UnsupportedScheme { .. } | EndpointError::NoHost { .. }
+                ),
+                "{base} gave {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_model_is_refused() {
+        let err =
+            EmbedEndpoint::new("p", "https://api.openai.com/v1", "  ", 384).expect_err("refused");
+        assert_eq!(
+            err,
+            EndpointError::Blank {
+                provider: "p".to_owned(),
+                field: "model".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn the_bearer_scheme_renders_the_header_an_openai_endpoint_wants() {
+        assert_eq!(AuthScheme::BEARER.header, "authorization");
+        assert_eq!(AuthScheme::BEARER.render("sk-test"), "Bearer sk-test");
+    }
+
+    /// The scheme is a value so an endpoint family wanting another header is a
+    /// different value rather than a branch at every request site.
+    #[test]
+    fn another_scheme_renders_its_own_header() {
+        let scheme = AuthScheme {
+            header: "api-key",
+            prefix: "",
+        };
+        assert_eq!(scheme.render("sk-test"), "sk-test");
+    }
+
+    /// These refusals reach a log and an operator's terminal. Nothing in this
+    /// module has read a credential, and nothing it renders may look like one.
+    #[test]
+    fn a_refusal_names_the_provider_entry_and_nothing_read() {
+        let err = EmbedEndpoint::new(
+            "betterrate",
+            "http://api.betterrate.staging.scalerailabs.com/v1",
+            "text-embedding-3-small",
+            384,
+        )
+        .expect_err("refused");
+        let rendered = err.to_string();
+        assert!(rendered.contains("betterrate"), "{rendered}");
+        assert!(!rendered.contains("sk-"), "{rendered}");
+    }
+}

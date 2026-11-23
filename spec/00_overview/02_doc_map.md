@@ -14,7 +14,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 02. Data Model
 
-**Summary.** The four record types Brain stores — Memory, Entity, Statement, Relation. Identifiers, edges, sessions, salience, memory kinds, lifecycle. The three Statement kinds (Fact / Preference / Event) with their mutation rules. Entity merge / unmerge. Statement supersession, contradiction, confidence (noisy-OR + decay), evidence. Relation cardinality, symmetry, traversal. Composition (how Statements / Relations cite Memories as evidence). Property-graph rationale.
+**Summary.** The four record types Brain stores — Memory, Entity, Statement, Relation. Identifiers, edges, sessions, salience, memory kinds, lifecycle. The six built-in Statement kinds — Fact, Preference, Event, Attribute, Relation, Directive — plus the open `Custom` space beyond them, each with the behaviour triple that sets its mutation rules. Entity merge / unmerge. Statement supersession, contradiction, confidence (noisy-OR + decay), evidence. Relation cardinality, symmetry, traversal. Composition (how Statements / Relations cite Memories as evidence). Property-graph rationale.
 
 **Depends on.** [01](../01_architecture/00_purpose.md). **Depended on by.** Every other section.
 
@@ -46,7 +46,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 06. Client Interface
 
-**Summary.** A stub. Brain ships no first-party SDK or client library. Clients talk to Brain directly over the wire protocol (§04) — portable binary framing, self-describing CBOR payloads, documented per-opcode field schemas, plus the conformance corpus (§19). Building client libraries in any language is out of scope / future work.
+**Summary.** This engine ships no SDK of its own. A client talks to Brain directly over the wire protocol (§04) — portable binary framing, self-describing CBOR payloads, documented per-opcode field schemas, plus the conformance corpus (§19). The client SDKs and the HTTP edge are separate repositories with their own contracts, and this spec does not define them.
 
 **Depends on.** [04](../04_wire_protocol/00_purpose.md). **Depended on by.** Third-party client implementers.
 
@@ -62,7 +62,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 08. Storage: Arena & WAL
 
-**Summary.** The vector arena (mmap'd, MAP_SHARED, 1600-byte slots). The per-shard WAL (O_DIRECT append-only, 256 MiB segments, `pwritev2(RWF_DSYNC)` group commit). Durability barrier sequence, recovery, retention.
+**Summary.** The vector arena (mmap'd, MAP_SHARED, 1600-byte slots behind a 4 KiB header), written by log replay at startup rather than by the live write path. The per-shard WAL (append-only, 256 MiB segments, io_uring `write_at` + `fdatasync`, group commit). Durability barrier sequence, recovery, retention.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md). **Depended on by.** [09](../09_indexing/00_purpose.md), [14](../14_concurrency/00_purpose.md), [18](../18_failure_recovery/00_purpose.md).
 
@@ -70,7 +70,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 09. Indexing (HNSW)
 
-**Summary.** HNSW graph: layers, `M`, `ef_construction`, `ef_search`. Insertion, search, deletion, parameter tuning, maintenance worker. Applies to memory, entity, and statement vector indexes.
+**Summary.** HNSW graph: layers, `M`, `ef_construction`, `ef_search`. Insertion, search, deletion, parameter tuning, maintenance worker. Five corpora per shard — memory, entity, statement, HyPE question, statement question — each with its own compiled-in parameters. Product quantization is specified in the chapter but wired to nothing.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md), [08](../08_storage/00_purpose.md). **Depended on by.** [12](../12_query_optimizer/00_purpose.md), [15](../15_background_workers/00_purpose.md).
 
@@ -78,7 +78,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 10. Metadata + Graph Store
 
-**Summary.** All per-shard durable state in a single redb database: substrate tables (memories, texts, memory vectors, edges, spaces, sessions, idempotency, model fingerprints, checkpoints, api_keys) plus the typed-graph tables (entities + secondary indexes, statements + secondary indexes, relations + secondary indexes, predicates, entity types, relation types, extractors, schema versions, audit tables). Per-shard tantivy indexes. LLM response cache (credential-scoped). Memory / entity / statement HNSW co-located on disk. Subscription state is in-memory only, not durable.
+**Summary.** All per-shard durable state in redb — one main database plus separate files for `api_keys` and the LLM cache: substrate tables (memories, texts, memory vectors, edges, spaces, sessions, idempotency, model fingerprints, checkpoints, api_keys) plus the typed-graph tables (entities + secondary indexes, statements + secondary indexes, relations + secondary indexes, predicates, entity types, relation types, extractors, schema versions, audit tables). Per-shard tantivy indexes. LLM response cache (credential-scoped). Memory / entity / statement HNSW co-located on disk. Subscription state is in-memory only, not durable.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md), [08](../08_storage/00_purpose.md). **Depended on by.** [12](../12_query_optimizer/00_purpose.md), [05](../05_operations/00_purpose.md), [11](../11_extractors/00_purpose.md), [13](../13_retrievers/00_purpose.md), [15](../15_background_workers/00_purpose.md).
 
@@ -86,7 +86,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 11. Extractors
 
-**Summary.** Three-tier pipeline (pattern → GLiNER classifier → LLM). Triggers (on ENCODE; bounded context with top-m similar memories + rolling summary). Resolver gauntlet (Tier 0 exact qname / Tier 1 canonical name / Tier 2 alias / Tier 3 fuzzy trigram / Tier 4 HNSW embedding). Per-extraction audit, idempotency cache (LLM responses keyed on `(input_hash, extractor_id, extractor_version, model_id, credential_scope)` with TTL — `credential_scope` is the component that keeps one tenant's paid completion from being served to another, and `input_hash` covers the fully materialized prompt, not the memory text alone, so a grown neighbourhood or a schema bump misses rather than serving a stale extraction). Anthropic prompt-cache scaffolding. Plugin surface (`EnricherPlugin`, `ConnectorPlugin`).
+**Summary.** Three-tier pipeline (pattern → GLiNER classifier → LLM). Triggers (on ENCODE; bounded context with top-m similar memories + rolling summary). Resolver gauntlet — nine lookup steps then a create step: exact, alias, cross-type exact, trigram fuzzy, token-containment coref, diminutive coref, retroactive nickname absorption, embedding over the entity HNSW, a second-opinion disambiguator consulted in both directions, then mint. The reported `ResolutionTier` is coarser than the step list, and `Fuzzy` is never produced. Per-extraction audit, idempotency cache (LLM responses keyed on `(input_hash, extractor_id, extractor_version, model_id, credential_scope)` with TTL — `credential_scope` is the component that keeps one tenant's paid completion from being served to another, and `input_hash` covers the fully materialized prompt, not the memory text alone, so a grown neighbourhood or a schema bump misses rather than serving a stale extraction). Anthropic prompt-cache scaffolding. A plugin surface that is **traits only** — `EnricherPlugin` and `ConnectorPlugin` are declared and registrable, but no connector is implemented and the enricher hook has no production call site.
 
 **Depends on.** [02](../02_data_model/00_purpose.md), [03](../03_schema/00_purpose.md), [07](../07_embedding/00_purpose.md), [10](../10_metadata/00_purpose.md). **Depended on by.** [13](../13_retrievers/00_purpose.md).
 
@@ -94,7 +94,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 12. Query Optimizer
 
-**Summary.** The planner (pure function from query+stats to plan) and executors. Strategy selection, cost estimation, executor, runtime concerns, VSA algebra module (HRR at D=512).
+**Summary.** The planner (pure function from query+stats to plan) and the four executors — vector, lexical, graph and VSA algebra. Strategy selection, cost estimation, runtime concerns. The VSA module is live on two paths: semantic-centroid bundling in the 384-dim embedding space, and HRR bind / bundle / unbind at D=512 behind the analogical-fit nudge that REASON applies as a bounded re-rank. Planning itself is **not** cached.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md), [09](../09_indexing/00_purpose.md), [10](../10_metadata/00_purpose.md), [14](../14_concurrency/00_purpose.md). **Depended on by.** [05](../05_operations/00_purpose.md), [13](../13_retrievers/00_purpose.md).
 
@@ -102,7 +102,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 13. Retrievers
 
-**Summary.** Three retrievers (semantic, lexical, graph). Weighted RRF rank fusion (k=60) with adaptive top-K. Query router (entity-anchored / exact-term / time-filtered / type-filtered / default rules). Filter chain (type / temporal / confidence / tombstone / supersession). Post-processing: optional cross-encoder reranker (bge-reranker-base), per-hit graph enrichment side-channel, relation traversal (depth, branching, cycle detection).
+**Summary.** Three retrievers (semantic, lexical, graph) — three, and no fourth. Weighted RRF rank fusion with an adaptive smoothing constant (15 / 30 / 60 by candidate-pool size) and adaptive top-K. Query router with five classes: entity-anchored, exact-term, list/aggregation, paraphrase, default. Filter chain (type / temporal / confidence / tombstone / supersession). Post-processing: per-hit graph enrichment side-channel, relation traversal (depth, branching, cycle detection), and a cross-encoder rerank stage for which **no model ships** — enabling it without one refuses the boot.
 
 **Depends on.** [02](../02_data_model/00_purpose.md), [07](../07_embedding/00_purpose.md), [09](../09_indexing/00_purpose.md), [10](../10_metadata/00_purpose.md), [11](../11_extractors/00_purpose.md), [12](../12_query_optimizer/00_purpose.md). **Depended on by.** [05](../05_operations/00_purpose.md), [06](../06_sdk/00_purpose.md), [19](../19_benchmarks/00_purpose.md).
 
@@ -124,9 +124,9 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ---
 
-## 16. Sharding & Clustering
+## 16. Sharding
 
-**Summary.** Shard model, routing, shard assignment, single-node deployment, clustered deployment, rebalancing (snapshot → stream → catch-up → cutover), replication, failure modes.
+**Summary.** Shard model, routing, shard assignment, single-node deployment. The chapter also carries clustering, rebalancing and replication material, which is a design sketch: **a deployment is one process with no followers and no failover.**
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [08](../08_storage/00_purpose.md), [15](../15_background_workers/00_purpose.md). **Depended on by.** [06](../06_sdk/00_purpose.md), [17](../17_observability/00_purpose.md).
 

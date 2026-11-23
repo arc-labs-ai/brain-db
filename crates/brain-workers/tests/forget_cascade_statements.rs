@@ -16,7 +16,7 @@ use brain_core::{
 use brain_core::{
     EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId, SpaceId,
 };
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::ops::{entity_put, normalize_name};
 use brain_metadata::schema::predicate::predicate_intern;
@@ -39,11 +39,20 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 struct MockDispatcher;
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0f32; VECTOR_DIM])
+    fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0f32; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xCD; 16]

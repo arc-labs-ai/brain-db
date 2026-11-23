@@ -80,6 +80,105 @@ wins over everything else. The directory must contain `config.json`,
 Changing the embedding model changes the embedding fingerprint; vectors written
 under one model are not comparable with another. Re-embed rather than mixing.
 
+### Embedding through an OpenAI-compatible endpoint
+
+The deployment embeds through an OpenAI-compatible endpoint by declaring
+`[embedder.fallback]`. There is **no default endpoint and no base URL compiled
+in**. The table names its own host, which may be OpenAI, a forwarding or
+rate-limiting proxy, a gateway, or a local vLLM or Ollama — whatever answers
+there must answer the OpenAI embeddings shape. 384 dimensions are asked for so
+every storage layer keeps the width it has. Omit the table and the deployment
+embeds on the built-in model.
+
+```toml
+[embedder]
+model = "bge-small-en-v1.5"   # unread while a fallback endpoint is declared
+
+[embedder.fallback]
+base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
+model      = "text-embedding-3-small"
+dimensions = 384              # must be 384; refused at load otherwise
+key_env    = "BRAIN_EMBED_FALLBACK_KEY"
+# key_file = "/run/secrets/embed-key"   # or the key's file, not both
+```
+
+The table is checked at load, before any key is read.
+
+**`https` is required, except on the loopback.** `base_url` may be `http://`
+only against `localhost`, `127.0.0.1`, `[::1]` or a name ending `.localhost`,
+which is how a local vLLM or Ollama is reached without a certificate. A private
+address is still a network and is refused: a key over cleartext is readable by
+everything on the path. A redirect is never followed, so a 30x from an
+embeddings endpoint fails the request rather than carrying the key to whatever
+host its `Location` named.
+
+**The vector space is measured, not declared.** There is no `vector_space` key,
+and an operator cannot assert one. At startup the endpoint embeds three frozen
+probe inputs twice; each row is L2-normalised, and the two answers must agree at
+cosine 0.9999 or better on every row or the endpoint is refused as unstable,
+naming both. The first boot records the rows it measured in the data directory
+and binds the arena to a name derived from them. A later boot compares its
+endpoint's answer against those rows by cosine and keeps the recorded name, so
+the same model on another kernel, at another batch shape or at bfloat16
+precision is the same space and nothing is re-embedded. An endpoint answering
+another model's rows refuses the boot, naming the space the arena holds and the
+space the endpoint serves.
+
+**The endpoint is probed once at startup.** Whether it honours `dimensions`,
+whether its rows are already unit length, which byte order its base64 rows are
+in, which vector space its rows live in, and how long a round trip takes are
+properties of *that host*, not of the wire shape it copies, so the frozen probe
+set is embedded before the dispatcher is built. A refused credential, a lane
+count that disagrees with `dimensions`, a magnitude no embedding has, a
+redirect, or an answer in another vector space refuses the boot, naming what
+was wrong. A
+throttle or an upstream fault says nothing about the credential: on a deployment
+that has already bound a vector space the endpoint is accepted unverified,
+logged as such, and the first write finds out; on a first boot there is no space
+to bind, so the boot is refused. The measured round trip is logged as what
+every write pays before its ack.
+
+**A key is bound to the `base_url` it was first used with.** The pairing is
+recorded in the data directory — the host and a salted digest, never the key.
+Editing a `base_url` in place under an unchanged key is refused at startup,
+naming both hosts, rather than sending the old credential somewhere new. Obtain
+a key from the new host and set it in the table's key source; rotating a key at
+the same host is routine and is not refused. The same record holds the vector
+space the arena is bound to, and a key rotated at the same host leaves it
+untouched.
+
+**Switching an existing deployment refuses every write.** An arena binds its
+embedding model on first boot. A vector-bearing write whose fingerprint differs
+is refused ahead of the WAL append, and a query embedded by another model fails
+the semantic lane while the other lanes still fuse. So pointing a deployment
+that already holds data at another vector space — or back at the local model —
+refuses every write and returns no semantic results, by design. It needs a fresh
+data directory or a full re-embed. Moving to an endpoint whose rows measure
+into the space this deployment already bound is the one case that is not a
+switch.
+
+**The key is never a value in this file.** The table holds the name of an
+environment variable or the path to a file, and exactly one of the two must be
+set. The key is read once at startup, is never logged, never rendered in
+`Debug` output, and never appears in `GET /v1/config`, which has no field it
+could be written into. There is one key per deployment: a namespace's stored
+provider credential is keyed on `(namespace, space)` with no purpose, so
+it cannot distinguish an embedding key from a completion key.
+
+**Every write is a billed call.** The embedding cache keys single cue texts, so
+it serves recall-side query embeds and nothing else — `embed_batch` is a
+passthrough by design, and the write path embeds through the shard's batch
+window, which is a batch call. One ENCODE is one embedded text; the shard's HyPE
+questions, statement texts and entity names are each embedded too, so the billed
+tokens per memory are several times the memory's own text.
+
+**Input length differs from the local model.** The built-in model truncates
+every input at 512 tokens; an OpenAI-shaped endpoint accepts 8192 and the whole
+text is sent.
+The same memory therefore gets a vector covering more of itself on this path,
+which is one more reason the two fingerprints must never mix. A memory beyond
+8192 tokens is refused by the provider.
+
 ### Cross-encoder rerank is not available in this release
 
 `[rerank]` ships `enabled = false` and the image carries no cross-encoder model.
@@ -176,6 +275,7 @@ The image bakes defaults at `/etc/brain/config.toml`. Two override paths:
    | Env var | Effect |
    |---|---|
    | `BRAIN_EMBED_MODEL_DIR` | absolute path to the embedder, first branch of the model-path cascade (shown above) |
+   | the variable `[embedder.fallback] key_env` names | the hosted embedder's key. Brain reads whatever name is configured; it has no default |
    | `BRAIN_LOG` | tracing filter, overriding `[monitoring.logging] level`. `RUST_LOG` is deliberately ignored so there is one way to set the level |
 
    Everything else goes through `BRAIN__SECTION__FIELD` or the file. **Every

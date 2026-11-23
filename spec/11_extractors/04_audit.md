@@ -25,7 +25,7 @@ what it produced and what it cost. Its field set, types and key encoding are in
 | `memory_id_bytes`, `extractor_id`, `extractor_version`, `schema_version` | What ran over what, under which versions. The same four values the idempotency contract holds an extractor to ([`./05_idempotency.md`](./05_idempotency.md) §1). |
 | `started_at_unix_nanos`, `completed_at_unix_nanos` | How long the call took — the only durable record of an LLM round trip's latency. |
 | `status`, `status_reason` | The outcome (§3). `status_reason` is empty on success and carries the operator-actionable text on every other outcome. |
-| `outputs` | The entity / statement / relation ids this call produced — the only durable link from an extraction back to the rows it created. Capped at 64 per row. |
+| `outputs` | The entity / statement / relation ids this call produced — the only durable link from an extraction back to the rows it created. Hard-capped at 64; a row over the cap is refused (§9). |
 | `cost_micro_usd` | What the call was billed. Zero for the pattern and classifier tiers; the LLM tier fills it, including when the reply was billed but unusable. |
 | `model_metadata` | Model version, token counts and the cache-hit flag. Empty for non-LLM tiers. |
 | `input_hash` | BLAKE3 of the memory text as it was when this call ran. Comparing it against the memory's current text is what detects an **edit** — outputs describing text that no longer exists (§8). |
@@ -97,29 +97,21 @@ and it converts to and from the byte at the storage boundary.
 
 ## 4. Audit query API
 
+Five reads and one write, all in `crates/brain-metadata/src/audit/ops.rs`:
+
 ```rust
-pub fn audit_get(
-    rtxn: &ReadTransaction,
-    audit_id: AuditId,
-) -> Result<Option<ExtractionAudit>, AuditOpError>;
+pub fn audit_write(wtxn: &WriteTransaction, audit: &ExtractionAudit) -> Result<(), AuditOpError>;
 
-pub fn audit_by_memory(
-    rtxn: &ReadTransaction,
-    memory_id: MemoryId,
-    limit: usize,
-) -> Result<Vec<ExtractionAudit>, AuditOpError>;
-
-pub fn audit_by_extractor(
-    rtxn: &ReadTransaction,
-    extractor_id: u32,
-    limit: usize,
-) -> Result<Vec<ExtractionAudit>, AuditOpError>;
-
-pub fn audit_recent_failures(
-    rtxn: &ReadTransaction,
-    since_unix_nanos: u64,
-    limit: usize,
-) -> Result<Vec<ExtractionAudit>, AuditOpError>;
+pub fn audit_get(rtxn: &ReadTransaction, audit_id: AuditId)
+    -> Result<Option<ExtractionAudit>, AuditOpError>;
+pub fn audit_by_memory(rtxn: &ReadTransaction, memory_id: MemoryId, limit: usize)
+    -> Result<Vec<ExtractionAudit>, AuditOpError>;
+pub fn audit_by_extractor(rtxn: &ReadTransaction, extractor_id: u32, limit: usize)
+    -> Result<Vec<ExtractionAudit>, AuditOpError>;
+pub fn audit_recent(rtxn: &ReadTransaction, since_unix_nanos: u64, limit: usize)
+    -> Result<Vec<ExtractionAudit>, AuditOpError>;
+pub fn audit_recent_failures(rtxn: &ReadTransaction, since_unix_nanos: u64, limit: usize)
+    -> Result<Vec<ExtractionAudit>, AuditOpError>;
 ```
 
 Every listing query takes a `limit` and returns **newest-first**, which the
@@ -130,17 +122,27 @@ so recency ordering needs no timestamp index.
 the time index, filters, and stops at `limit`, so in the worst case it scans
 more rows than it returns.
 
-The operator surface for these queries is `GET /v1/audit` on the admin
-plane (bulk: `GET /v1/audit/export`); the API
-internally only.
+The operator surface is `GET /v1/audit` on the admin plane, selected by a `by`
+parameter — `by=memory`, `by=extractor`, `by=time` and `by=resolution`, the
+last reading the `entity_resolution_audit` table instead of this one. `limit`
+defaults to 100 and is capped at 1000, and a `cursor` pages through. `GET
+/v1/audit/export` is the bulk convenience over the same selection.
 
 ## 5. Retention
 
-Default 90 days, configurable per deployment. A periodic worker
-(`audit_log_sweeper`, see
+**90 days, and not configurable.** `DEFAULT_AUDIT_RETENTION_SECONDS` is
+`90 * 24 * 60 * 60`; the worker exposes a `with_retention_seconds` builder, but
+the shard spawns `AuditLogSweeper::new()` without calling it, so no deployment
+runs a different window. There is no TOML key for it.
+
+The worker (`audit_log_sweeper`, see
 [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md))
-iterates `EXTRACTOR_AUDIT_BY_TIME_TABLE` and deletes rows older than the
-cutoff plus their index entries.
+iterates `EXTRACTOR_AUDIT_BY_TIME_TABLE`, deletes rows past the cutoff along
+with their index entries, and sweeps the neighbouring
+`ENTITY_RESOLUTION_AUDIT_TABLE` on the same pass. Merge and unmerge audit rows
+are **not** swept — they are kept.
+
+A retention of zero disables the sweep rather than deleting everything.
 
 ## 6. Atomicity
 
@@ -161,14 +163,17 @@ success but no output" or vice versa.
 
 ## 7. Performance budget
 
-Per [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
+**Targets, not measurements.** Per
+[`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
-| `write_audit_row` (single wtxn cost) | 200 µs | 1 ms |
+| `audit_write` (single wtxn cost) | 200 µs | 1 ms |
 
-Three index inserts + one primary insert. Verified by the
-audit-table criterion bench.
+Three index inserts and one primary insert.
+`crates/brain-metadata/benches/audit_ops.rs` exercises the path and measures
+it; a criterion bench asserts no ceiling, so nothing fails when a target is
+missed and no percentile here has been reconciled against it.
 
 ## 8. What stops repeated work
 
@@ -200,7 +205,10 @@ mechanism.
 
 ## 9. Open questions
 
-- `outputs` could be unbounded; v1 caps at 64 entries per row,
-  overflow written to a follow-on row.
-- `cost_micro_usd` is 0 for pattern and classifier extractors;
-  the LLM tier fills it.
+- **`outputs` overflow is refused, not continued.** `OUTPUTS_CAP` is 64 and
+  there is no follow-on row. `audit_write` returns
+  `AuditOpError::OutputsOverCap { cap, got }` before touching the transaction,
+  so an extraction that produced more than 64 outputs fails to write its audit
+  row at all — and because the row shares the outputs' transaction (§6), the
+  outputs roll back with it. Follow-on rows are the unbuilt fix.
+- Whether the retention window should be configurable at all (§5).

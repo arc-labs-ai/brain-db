@@ -41,54 +41,50 @@ for item in large_collection {
 }
 ```
 
-The `yield_if_needed` checks if other tasks are waiting; if so, it yields.
+`yield_if_needed` checks whether other tasks are waiting and yields only then, so it is nearly free on an idle shard. It is the **only** explicit-yield idiom Brain uses.
 
-Brain uses explicit yields in:
+Where the call sites actually are:
 
-- Long iterations (metadata scans, edge enumeration).
-- Heavy in-memory computation (HNSW search visits many nodes).
-- Background workers (any heavy lifting yields).
+- **Every worker's loop**, once per cycle, in the shared `Worker` driver.
+- **Inside the scans that can be long**: decay, the confidence sweep, edge scrub, slot reclamation, idempotency cleanup, entity GC, WAL retention, and the auto-edge, temporal-edge and extractor drains.
+- **Two loops on the shard's own path**, in the recovery and fanout code.
+
+**Not in the index search.** Nothing in the vector-index or planner crates yields: an HNSW search runs to completion as one unit of work. §5 is about that.
 
 ## 4. The "yield budget"
 
-Each task has an implicit budget — about 1 ms of work between yields. Beyond that, other tasks may starve.
+The intended discipline is on the order of a millisecond of work between yields: beyond that, other tasks on the shard wait.
 
-Brain's hot paths are designed to fit within this budget. For paths that exceed it (rare), explicit yields are added.
+**It is a convention, not a budget.** Nothing measures time between yields, nothing enforces a ceiling, and nothing reports a violation. Brain's hot paths are designed to fit, and explicit yields are added where a loop would not — but a path that exceeds it does so silently.
 
 ## 5. The HNSW search yields
 
-HNSW search visits many nodes. For a search with ef=64, ~500-1000 nodes are visited.
+**The HNSW search does not yield.** There is no yield call anywhere in the vector-index or planner crates: a search is synchronous from its entry to its results, visiting however many nodes `ef` implies, and the executor cannot interleave anything into it.
 
-```rust
-fn search(&self, query: &[f32], ef: usize) -> Vec<Result> {
-    let mut visited = 0;
-    while !done {
-        let node = next_candidate();
-        let dist = compute_distance(query, node.vector());
-        // ...
-        visited += 1;
-        if visited % 100 == 0 {
-            yield_if_needed_blocking();   // Coop yield
-        }
-    }
-}
-```
+Two things make that acceptable rather than a hazard:
 
-Yielding every 100 nodes ≈ every ~5 µs. Frequent enough for fairness; rare enough to amortize the yield overhead.
+- A search is bounded work. It visits on the order of `ef` times the graph's degree, with no I/O and no unbounded loop, so its duration is a function of parameters the caller set rather than of data volume.
+- The pending tier, which *is* a linear scan, is bounded by how much lands between flush rebuilds — which is the operational reason to fold it in rather than let it grow.
+
+The consequence to keep in mind is the tail: a search at a large `ef` is one indivisible unit, so it delays every other task on the shard for its whole duration. No percentile for it has been measured.
+
+Yielding inside the search is a design goal, not shipped; it would need yield points threaded through the graph walk.
 
 ## 6. The metadata scan yields
 
-For range scans over many rows:
+For range scans over many rows — the pattern every sweeper and scan-based worker follows:
 
 ```rust
 for (key, value) in metadata.range(...)? {
     process(key, value);
-    if scanned_count % 100 == 0 {
-        yield_if_needed().await;
+    if scanned_count % N == 0 {
+        glommio::executor().yield_if_needed().await;
     }
     scanned_count += 1;
 }
 ```
+
+A scan inside a redb **write** transaction is the exception and must not yield at all (§8); those workers take their read snapshot first and apply the deltas in a separate, short, await-free transaction.
 
 ## 7. The write path yields
 
@@ -113,36 +109,27 @@ Brain's convention follows from that: short, synchronous, no-await transaction b
 
 ## 9. The yield-cost trade-off
 
-Each yield costs ~50-100 ns (saving and restoring task state). For very tight loops, this adds up.
+A yield is cheap — saving and restoring task state, tens of nanoseconds — and `yield_if_needed` is cheaper still when nothing else is waiting, because it does not yield at all.
 
-Brain's calibration: yield often enough for fairness, rarely enough that overhead is < 1% of total cost.
-
-For Brain's workloads, yielding every 100 ops is the right cadence.
+No yield cost has been measured here, and no overhead ratio has been measured. The calibration is a convention: yield often enough that a long loop does not hold the shard, rarely enough that the check is lost in the per-iteration work.
 
 ## 10. The "stuck task" detection
 
-If a task fails to yield (a bug or runaway loop), other tasks starve:
+If a task fails to yield (a bug or a runaway loop), other tasks on that shard starve: latency rises sharply and no other handler on it makes progress.
 
-- Latency rises sharply.
-- Other request handlers can't make progress.
+**There is no watchdog.** Nothing tracks a task's last run, nothing logs on a threshold, and nothing aborts a task. A non-yielding task holds the shard until it returns or the process is restarted.
 
-Brain has a watchdog:
+What exists instead is per-worker liveness in the metrics: `brain_worker_last_run_unixtime{worker}` stagnating while `brain_worker_cycles_total` stops rising says a worker is not completing cycles. That is a report an operator reads, not a mechanism that acts — and it covers registered workers only, not request tasks.
 
-- Each task's "last ran" is tracked.
-- If a task hasn't run in 100 ms, the watchdog logs.
-- If 1 sec, the watchdog tries to abort.
-
-In practice, this catches few real bugs but is a useful safety net.
+A task watchdog is a design goal, not shipped.
 
 ## 11. The "background worker" generosity
 
-Background workers (decay, consolidation, maintenance) yield very generously:
+Background workers yield at every point they can: once per cycle in the shared driver, and between rows inside each long scan.
 
-- After every batch.
-- After every redb transaction commit.
-- Whenever request load is high.
+**They do not yield in response to load.** Nothing samples request rate or CPU, and no worker yields more often because the shard is busy. What puts request work ahead of them is the share split — 250 against the request queue's 1 000 (§12) — which binds automatically without anyone measuring anything.
 
-The workers should never affect request latency. Their work is done in the gaps.
+The limit of that: a share split cannot preempt a unit of work that holds no await. A worker inside a redb write transaction, or inside a classifier forward pass, runs to the end of it regardless of request pressure. The forward pass is offloaded to the blocking pool for exactly this reason.
 
 ## 12. Task queues and shares
 
@@ -167,12 +154,12 @@ A task that genuinely doesn't yield (e.g., a tight loop with no awaits) blocks t
 - No writes are processed.
 - The connection layer can't accept new requests.
 
-This is a serious bug. The watchdog catches it eventually, but for the duration, the shard is unresponsive.
+This is a serious bug, and **nothing catches it at runtime** (§10): for as long as the task runs, the shard is unresponsive, and recovery means restarting the process.
 
-Brain tests for this:
+The defences are all ahead of time:
 - Stress tests with synthetic long-running tasks.
 - Profiling to identify long-running synchronous code.
-- Code review focusing on awaits in long iterations.
+- Code review focusing on awaits in long iterations — which is also the only enforcement of §8's rule.
 
 ## 14. The "io_uring" and yields
 
@@ -186,11 +173,9 @@ This is Brain's main I/O path. Each WAL fsync, each disk read, is an opportunity
 
 ## 15. The "yield then unyield" cost
 
-A yield is two atomic operations (mark task as ready-to-run, atomically pick next task). ~100 ns.
+A yield marks the task ready-to-run and picks the next one — a handful of atomic operations, tens of nanoseconds, unmeasured here.
 
-For tight loops, yielding too often (every iteration) is wasteful. Yielding too rarely (every minute) is unfair.
-
-The sweet spot for Brain: every 10-100 iterations, depending on per-iteration cost.
+Yielding every iteration is wasteful; yielding once per long scan is unfair. Brain's convention is every few tens of iterations, scaled to the per-iteration cost. `yield_if_needed` makes erring toward *more often* cheap, since it is a no-op when nothing is waiting.
 
 ## 16. The "yield in critical sections" bug
 
@@ -223,24 +208,22 @@ The `yield_if_needed` only yields if other tasks are pending; if not, it's effec
 
 ## 18. The "long-running task" pattern
 
-For tasks that genuinely take a long time (e.g., consolidation, rebuild):
+For work that genuinely takes a long time, Brain's answer is not a different yield call — `yield_now` is not used anywhere in the tree — but a bound on the chunk:
 
 ```rust
-async fn long_task() {
-    while !done {
-        do_chunk();
-        glommio::executor().yield_now().await;   // Always yields
-    }
+while processed < config.batch_size && start.elapsed() < config.max_runtime {
+    do_one_unit().await;
+    glommio::executor().yield_if_needed().await;
 }
 ```
 
-`yield_now` always yields, regardless of pending tasks. This forces fairness.
+The cycle ends at whichever bound trips first and resumes on the next tick, so a long job is spread across cycles rather than forced to yield mid-unit. Both bounds are checked **between** units, which is why a single long unit — an index rebuild, a classifier forward pass — is not covered by either and needs the blocking pool instead.
 
 ## 19. The "parallelism via shards" reminder
 
-Cooperative yielding within a shard means the shard's tasks share one core. For more parallelism, add more shards.
+Cooperative yielding within a shard means that shard's tasks share one thread. For more parallelism, add more shards.
 
-A 4-shard server has 4 cores' worth of work running in parallel. Within each, cooperative yielding ensures fairness.
+The threads are **not pinned**: a shard runs with `Placement::Unbound`, so the OS schedules it on whatever core is free. A 4-shard server offers four threads' worth of parallelism to the scheduler; which cores they land on is not Brain's decision, and there is no configuration that makes it one.
 
 ## 20. The summary
 
@@ -251,7 +234,9 @@ Cooperative yielding is Brain's fairness mechanism on a shared shard. Tasks yiel
 
 The combination keeps all tasks responsive. No task starves; latency is bounded.
 
-The cost of yielding (~100 ns per yield) is small enough to not affect throughput meaningfully when applied at appropriate cadence.
+The cost of a yield is small enough not to affect throughput at any sensible cadence — and `yield_if_needed` costs nothing at all when no other task wants the thread.
+
+What the mechanism does **not** cover is worth restating: a single unit of work that holds no await point. An index search, an index rebuild and a classifier forward pass each run to completion with the shard to themselves, and no yield discipline, share split or watchdog changes that.
 
 ---
 

@@ -270,13 +270,23 @@ runtime (no wire op). `EXTRACTOR_LIST` remains for read-only introspection.
 
 ### Schema authorization
 
-All schema-namespace opcodes (`0x0120–0x0123`) require **admin** permissions in the agent's `SpacePermissions` (see [`04_handshake.md`](./04_handshake.md)). `SCHEMA_GET`, `SCHEMA_LIST`, `EXTRACTOR_LIST` are readable by any authenticated agent. `SCHEMA_REPLACE` (`0x0127`) is admin-only and destructive; the handler rejects the call unless `force_drop_existing` is exactly `true` (see [`./03_opcodes.md`](./03_opcodes.md) §2.1).
+Each schema opcode carries its own required permission bit from the minted key, and they are not all `ADMIN`:
+
+| Opcode | Required bit |
+|---|---|
+| `SCHEMA_UPLOAD` (`0x0120`) | `SCHEMA_UPLOAD` — an additive merge, so a routine schema-writer key suffices |
+| `SCHEMA_GET` (`0x0121`), `SCHEMA_LIST` (`0x0122`), `SCHEMA_VALIDATE` (`0x0123`) | `RECALL` — readable by any key that can read |
+| `EXTRACTOR_LIST` (`0x0124`) | `ADMIN` — **not** readable by an ordinary authenticated caller |
+| `SCHEMA_DROP` (`0x0125`) | `ADMIN` — it narrows a declaration destructively |
+| `SCHEMA_REPLACE` (`0x0127`) | `ADMIN`, and the handler additionally rejects the call unless `force_drop_existing` is exactly `true` (see [`./03_opcodes.md`](./03_opcodes.md) §2.1) |
+
+The split is deliberate: a key that may add declarations must not be able to drop or narrow a namespace. Note that `SpacePermissions` in `AUTH_OK` ([`04_handshake.md`](./04_handshake.md) §5.2) surfaces `can_admin` but has no boolean for the `SCHEMA_UPLOAD` bit, so a client cannot read its schema-write capability off the handshake — it discovers it by being refused.
 
 Unauthorized requests return substrate `ErrorCategory::Authorization` with code `AdminPermissionRequired`.
 
 ### Schema cross-shard semantics
 
-Schema is a **cluster-wide** concept; `SCHEMA_UPLOAD` on any shard takes effect across all shards. The implementation routes the upload through a coordinated commit on an authoritative shard (see §"Multi-shard schema state" below).
+Schema is **server-wide**: `SCHEMA_UPLOAD` on any shard takes effect across every shard of that server. (There is no cluster — Brain is a single server with many shards; replication and multi-node deployment are not shipped.) The implementation routes the upload through a coordinated commit on an authoritative shard (see §"Multi-shard schema state" below).
 
 `SCHEMA_LIST` / `SCHEMA_GET` are local reads — every shard holds an identical registry copy. Inconsistencies (a shard with a stale registry) are recovery bugs, not client-facing concerns.
 
@@ -337,7 +347,7 @@ pub struct SubscriptionEvent {
 }
 ```
 
-One envelope carries every event family; the four optional sidecars are populated per family and omitted otherwise. For cognitive events all four are `None` and the standard fields carry the data. The envelope and the full `EventType` discriminant table are defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §43.
+One envelope carries every event family through **five** optional sidecar fields — `graph_payload`, `edge_payload`, and the three `stage_*` fields — each populated per family and omitted otherwise. For cognitive events all five are `None` and the standard fields carry the data. The envelope and the full `EventType` discriminant table are defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §43.
 
 ### `GraphEventPayload` union
 

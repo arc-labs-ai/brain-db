@@ -80,11 +80,11 @@ Two input modes:
   `brain_core::VECTOR_DIM`; mismatch → `QueryParseFailed`.
 - **`SemanticQuery::Text`** — retriever calls into the
   per-shard embedder (`brain-embed`) to encode the
-  text. The model fingerprint is the same one Brain
-  uses for ingest; mismatch between the corpus's embedding and
-  the query's would silently produce poor recall, so the
-  retriever rejects queries whose embedder fingerprint differs
-  from the indexed corpus's via `SemanticError::EmbedderFingerprintMismatch`.
+  text. Both cue forms are produced by the shard's own embedder,
+  so the check is the same for either: the retriever refuses a
+  query whose embedder fingerprint differs from the model the
+  indexes hold, via `SemanticError::EmbedderFingerprintMismatch`,
+  before the cue is embedded and before any index is read.
 
 The Text path adds the embedder's wall-time to the query
 budget. §19 perf-target numbers assume Text input.
@@ -196,7 +196,7 @@ see a consistent snapshot between worker commits.
 | `IndexUnavailable` | HNSW index mid-rebuild (§09/03) or missing. | Yes — clients retry. |
 | `QueryParseFailed` | Vector dim mismatch, scope+filter mismatch, `ef_search` above cap. | Yes — client bug. |
 | `Timeout` | Query exceeded `config.timeout_ms` (combined embed + search). | Yes — degraded response. |
-| `EmbedderFingerprintMismatch` | `SemanticQuery::Text` path; encoder model fingerprint differs from corpus's. | Yes — operator misconfiguration. |
+| `EmbedderFingerprintMismatch` | Either cue form; embedder fingerprint differs from the model the indexes hold. | Yes — operator misconfiguration. |
 | `EmbedderFailure` | `SemanticQuery::Text` path; brain-embed returned an error. | Yes — degraded. |
 
 An **empty result** (`Ok(vec![])`) is NOT an error. The
@@ -204,7 +204,7 @@ retriever does not interpret zero matches.
 
 ## 8. Performance
 
-Pinned in §19 (perf targets):
+**Targets, not measurements.** The figures below are pinned in §19 as acceptance criteria a release is held against. No percentile of this retriever has been measured, so none of these numbers may be quoted as something Brain has been observed to do.
 
 | Operation | p50 | p99 |
 |---|---|---|
@@ -216,15 +216,14 @@ Push-down filtering reduces ef_search escalations; the numbers
 above assume push-down available. Fall-back to post-filter
 adds ~30% under typical filter selectivity.
 
-The `+2 ms / +10 ms` text-path row is the embed increment measured as an
-index-adjacent cost. It is the one figure in this table that is a
-property of the host rather than of the index: the forward pass is
-confined to one core (§2), so it scales with that core's throughput and
-with input length, and it does not improve on a wider machine. A
-deployment reading this table on hardware unlike the reference box
-should re-measure this row first — a per-core embed figure is the
-quantity most likely to move, and it moves the whole `Text`-path budget
-with it.
+The `+2 ms / +10 ms` text-path row is the embed increment, budgeted as
+an index-adjacent cost. It is the one figure in this table that is a
+property of the host rather than of the index: the forward pass runs on
+the CPU and is confined to one core (§2), so it scales with that core's
+throughput and with input length, and it does not improve on a wider
+machine. A deployment on hardware unlike the reference box should
+**measure** this row first — a per-core embed figure is the quantity
+most likely to move, and it moves the whole `Text`-path budget with it.
 
 ## 9. Limitations
 

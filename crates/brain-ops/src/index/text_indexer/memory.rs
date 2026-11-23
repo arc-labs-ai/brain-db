@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, MemoryKind, SpaceId};
 use brain_index::{schema_payload_json, IndexHandle, LexicalScope};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::MetadataDb;
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -24,6 +27,10 @@ pub enum MemoryTextOp {
     Upsert {
         id: MemoryId,
         text: String,
+        /// The memory's HyPE questions, appended to the indexed body so the
+        /// lexical lane matches a cue phrased as a question. Empty at encode
+        /// time — HyPE generates them after the write acks and re-upserts.
+        questions: Vec<String>,
         space: SpaceId,
         kind: MemoryKind,
         created_at_unix_ms: u64,
@@ -90,6 +97,67 @@ pub enum IndexerError {
     Writer(#[from] TantivyError),
 }
 
+#[derive(Debug, Error)]
+pub enum ReindexError {
+    #[error("metadata read transaction: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("metadata table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("metadata storage: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("invalid memory kind: {0}")]
+    InvalidKind(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReindexOutcome {
+    Dispatched,
+    MemoryAbsent,
+    MemoryInactive,
+    TextMissing,
+}
+
+/// Re-index a memory's lexical doc with its HyPE questions appended.
+///
+/// The questions are generated after the write acks, so the doc the
+/// encode path indexed carries none. Reads the memory's own row and
+/// text from metadata and re-upserts; a memory with no active row or
+/// no text row is not indexed and the call is a no-op.
+pub async fn reindex_with_questions(
+    metadata: &MetadataDb,
+    dispatcher: &MemoryTextDispatcher,
+    id: MemoryId,
+    questions: Vec<String>,
+) -> Result<ReindexOutcome, ReindexError> {
+    let op = {
+        let rtxn = metadata.read_txn()?;
+        let memories = rtxn.open_table(MEMORIES_TABLE)?;
+        let key = id.to_be_bytes();
+        let Some(meta_guard) = memories.get(&key)? else {
+            return Ok(ReindexOutcome::MemoryAbsent);
+        };
+        let meta = meta_guard.value();
+        if !meta.is_active() {
+            return Ok(ReindexOutcome::MemoryInactive);
+        }
+        let texts = rtxn.open_table(TEXTS_TABLE)?;
+        let Some(text_guard) = texts.get(&key)? else {
+            return Ok(ReindexOutcome::TextMissing);
+        };
+        MemoryTextOp::Upsert {
+            id,
+            text: String::from_utf8_lossy(text_guard.value()).into_owned(),
+            questions,
+            space: SpaceId::from(meta.space_id_bytes),
+            kind: kind_from_u64(u64::from(meta.kind))?,
+            created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
+            session: meta.session_id,
+        }
+    };
+    dispatcher.dispatch(op).await;
+    Ok(ReindexOutcome::Dispatched)
+}
+
 /// Resolved schema fields, looked up once at worker construction
 /// time so the hot path is allocation-free.
 #[derive(Clone, Copy)]
@@ -124,12 +192,12 @@ impl MemoryFields {
 /// Spawn the drain loop using `glommio::spawn_local` and hand the
 /// caller its [`glommio::Task`]. Server-side path.
 ///
-/// **The task must be awaited at shard teardown.** It was previously
-/// `.detach()`ed, which loses the final commit: a Glommio executor
-/// polls its main future to completion and then drops whatever tasks
-/// are still pending, so an op applied (or still queued) when the
-/// shard's main loop returned never reached `commit()`. That is
-/// observable — a hard FORGET purges the redb `TEXTS` row in the
+/// **The task must be awaited at shard teardown.** Detaching it loses
+/// the final commit: a Glommio executor polls its main future to
+/// completion and then drops whatever tasks are still pending, so an op
+/// applied (or still queued) when the shard's main loop returned never
+/// reaches `commit()`. That is observable — a hard FORGET purges the
+/// redb `TEXTS` row in the
 /// tombstone's own write txn, but its lexical delete rode this queue,
 /// so the memory's text stayed on disk and keyword-searchable after a
 /// graceful shutdown. Returning the handle is what lets
@@ -182,9 +250,11 @@ pub async fn run_memory_text_indexer(
 
 fn build_writer(handle: &IndexHandle) -> Result<IndexWriter, IndexerError> {
     debug_assert!(matches!(handle.scope, LexicalScope::MemoryText));
-    // 50 MB heap, 1 writer thread. Tantivy enforces a minimum of
-    // ~15 MB; 50 MB is comfortable for the 256-doc batch shape.
-    Ok(handle.index.writer_with_num_threads(1, 50_000_000)?)
+    // One writer thread, on the heap this process holds for every lexical
+    // writer.
+    Ok(handle
+        .index
+        .writer_with_num_threads(1, super::writer_heap::bytes())?)
 }
 
 /// Outcome of the per-iteration wait inside `run_loop`. Decouples
@@ -377,6 +447,7 @@ fn apply_op(
 
     if let MemoryTextOp::Upsert {
         text,
+        questions,
         space,
         kind,
         created_at_unix_ms,
@@ -386,7 +457,8 @@ fn apply_op(
     {
         let mut doc = TantivyDocument::default();
         doc.add_bytes(fields.memory_id, &id_bytes);
-        doc.add_text(fields.text, text);
+        let body = brain_index::expanded_memory_body(text, questions);
+        doc.add_text(fields.text, &body);
         doc.add_bytes(fields.space_id, &space_bytes(*space));
         doc.add_u64(fields.kind, kind_to_u64(*kind));
         doc.add_u64(fields.created_at, *created_at_unix_ms);
@@ -411,6 +483,15 @@ fn kind_to_u64(kind: MemoryKind) -> u64 {
         MemoryKind::Episodic => 0,
         MemoryKind::Semantic => 1,
         MemoryKind::Consolidated => 2,
+    }
+}
+
+fn kind_from_u64(kind: u64) -> Result<MemoryKind, ReindexError> {
+    match kind {
+        0 => Ok(MemoryKind::Episodic),
+        1 => Ok(MemoryKind::Semantic),
+        2 => Ok(MemoryKind::Consolidated),
+        other => Err(ReindexError::InvalidKind(other.to_string())),
     }
 }
 

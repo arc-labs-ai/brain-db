@@ -55,9 +55,10 @@ pub fn llm_spend_get(
     Ok(table.get(&(namespace, stage))?.map_or(0, |v| v.value()))
 }
 
-/// Every recorded `(namespace, stage, micro_usd)` triple, in key order — the
-/// reconciliation read an operator runs against a provider invoice. Empty when
-/// nothing has ever been recorded.
+/// Every recorded `(namespace, stage, micro_usd)` triple, in key order.
+/// Empty when nothing has ever been recorded.
+///
+/// No production call site: nothing exposes the full ledger.
 pub fn llm_spend_iter(rtxn: &ReadTransaction) -> Result<Vec<(String, u8, u64)>, LlmSpendError> {
     let table = match rtxn.open_table(LLM_SPEND_TABLE) {
         Ok(table) => table,

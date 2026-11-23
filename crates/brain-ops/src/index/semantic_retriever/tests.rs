@@ -4,7 +4,7 @@ use brain_metadata::DeclScope;
 use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
     IndexParams, RankedItemId, SemanticError, SemanticFilters, SemanticFiltersConfigSlot,
     SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope, SharedHnsw,
@@ -29,11 +29,14 @@ struct FixedDispatcher {
 }
 
 impl Dispatcher for FixedDispatcher {
-    fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok(self.vector)
+    fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok(self.vector) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(texts.iter().map(|_| self.vector).collect())
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(texts.iter().map(|_| self.vector).collect()) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         self.fingerprint
@@ -142,6 +145,60 @@ fn build_retriever(metadata: MetadataDb) -> BrainSemanticRetriever {
         fingerprint: [0u8; 16],
     });
     BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata))
+}
+
+/// Retriever whose embedder reports `embedder_fp` and whose indexes are
+/// built from `index_fp`.
+fn build_retriever_with_models(
+    metadata: MetadataDb,
+    embedder_fp: [u8; 16],
+    index_fp: [u8; 16],
+) -> BrainSemanticRetriever {
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: one_hot(0),
+        fingerprint: embedder_fp,
+    });
+    BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata))
+        .with_active_model_fp(index_fp)
+}
+
+// ---------------------------------------------------------------------------
+// Embedding-model gate.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_cue_from_another_model_is_refused() {
+    let (_dir, metadata) = fresh_metadata();
+    let retriever = build_retriever_with_models(metadata, [0xAB; 16], [0xCD; 16]);
+
+    let err = retriever
+        .retrieve(
+            &SemanticQuery::Text("anything".into()),
+            SemanticScope::Memory,
+            &SemanticRetrieverConfig::default(),
+            None,
+        )
+        .expect_err("a cue from another embedding model must not be scored");
+    assert!(
+        matches!(err, SemanticError::EmbedderFingerprintMismatch { .. }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn a_cue_from_the_indexed_model_is_served() {
+    let (_dir, metadata) = fresh_metadata();
+    let retriever = build_retriever_with_models(metadata, [0xAB; 16], [0xAB; 16]);
+
+    retriever
+        .retrieve(
+            &SemanticQuery::Text("anything".into()),
+            SemanticScope::Memory,
+            &SemanticRetrieverConfig::default(),
+            None,
+        )
+        .expect("the indexed model's own cue is served");
 }
 
 // ---------------------------------------------------------------------------

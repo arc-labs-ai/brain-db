@@ -21,13 +21,13 @@
 //! blocks on its workers and panics if done from async context; a client
 //! dropped on a shard thread would hit exactly that.
 //!
-//! How wide it is belongs to the machine, not to this file: see
-//! [`crate::providers::sizing`], which counts these threads against the shard
-//! threads so the process does not run more than its cores.
+//! How wide it is belongs to the machine, not to this file —
+//! `brain_core::bounds` resolves this tier's width alongside the shard
+//! executors, the connection runtime and the glommio-to-tokio bridge, and
+//! refuses to start a process whose tiers together exceed its cores while any
+//! tier is above its floor.
 
 use std::sync::OnceLock;
-
-use crate::providers::sizing;
 
 /// The process-wide runtime for provider HTTP, or `None` when it could not be
 /// built. The outcome is cached for the process lifetime, failure included:
@@ -38,10 +38,10 @@ fn provider_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            // Reading the size here is what fixes it: the first provider call
-            // in the process settles it, and every later caller gets this same
-            // runtime.
-            let worker_threads = sizing::worker_threads();
+            // This is the width the resolved sizing table carries for this
+            // tier; the runtime is built at it on the first provider call in
+            // the process.
+            let worker_threads = brain_core::bounds::active().provider_worker_threads;
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(worker_threads)
                 .thread_name("brain-llm-provider")
@@ -111,6 +111,9 @@ mod tests {
             // completions rather than failing the process.
             return;
         };
-        assert_eq!(runtime.metrics().num_workers(), sizing::worker_threads());
+        assert_eq!(
+            runtime.metrics().num_workers(),
+            brain_core::bounds::active().provider_worker_threads
+        );
     }
 }

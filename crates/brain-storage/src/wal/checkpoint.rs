@@ -9,8 +9,12 @@
 //!
 //! Failure of any step leaves the previous checkpoint as the recovery
 //! target. The sink learns about the new checkpoint via
-//! `apply(CheckpointEnd)` on the next `recover` — we don't push it
-//! at runtime to avoid runtime sink/WAL disagreement windows.
+//! `apply(CheckpointEnd)` on the next `recover`; nothing pushes it to the
+//! sink at runtime.
+//!
+//! No production call site: the shard's snapshot path writes the same
+//! three steps itself, so that the arena borrow never spans an `.await`.
+//! Only this crate's tests call [`write_checkpoint`].
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,10 +71,10 @@ pub enum CheckpointError {
 ///
 /// On success, the WAL contains `CHECKPOINT_BEGIN` followed by
 /// `CHECKPOINT_END(durable_lsn)` records, and every arena page that was
-/// dirty at the moment of step 3 is durable. On the next `recover`, the
-/// sink picks up the new `durable_lsn` via `apply(CheckpointEnd)`.
+/// dirty when the `msync` ran is durable. On the next `recover`, the sink
+/// picks up the new `durable_lsn` via `apply(CheckpointEnd)`.
 ///
-/// If step 3 (arena `msync`) fails, `CHECKPOINT_END` is not written and the
+/// If the arena `msync` fails, `CHECKPOINT_END` is not written and the
 /// caller receives [`CheckpointError::Msync`]. The next recovery sees a
 /// `CHECKPOINT_BEGIN` without a matching `END` and ignores it —
 /// the previous checkpoint stays valid.

@@ -23,8 +23,6 @@
 //! and 7 vectors of 384 f32s, ~10 KB resident) and is already bounded by the
 //! arena and the index configuration.
 
-use std::sync::OnceLock;
-
 /// The share of the sensed ceiling that derivation may hold in flight.
 ///
 /// One tenth. The process is not an LLM client with a database attached: the
@@ -37,15 +35,6 @@ use std::sync::OnceLock;
 /// concurrent derivations — the fraction constrains a pathological burst, not
 /// normal operation.
 pub const DERIVATION_MEMORY_PERCENT: u64 = 10;
-
-/// The smallest derivation budget this server will operate with.
-///
-/// Two cases land here: sensing failed entirely, and the sensed ceiling is so
-/// small that a tenth of it rounds towards nothing. In both, a budget of zero
-/// would stall derivation permanently with no way for an operator to see why,
-/// which is strictly worse than admitting a few requests under memory
-/// pressure. 8 MiB holds a handful of concurrent prompt-and-response pairs.
-pub const MIN_DERIVATION_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The minimum locked-memory limit for a shard to start.
 ///
@@ -74,21 +63,6 @@ pub const MIN_LOCKED_MEMORY_BYTES: u64 = 512 * 1024;
 /// 1 GiB per shard was really asking the kernel for.
 pub const METADATA_CACHE_MEMORY_PERCENT: u64 = 15;
 
-/// The smallest metadata page cache a shard will run with.
-///
-/// A cache below the B-tree's interior nodes turns every lookup into a file
-/// read, and the metadata database is on the path of every read and every
-/// write — a shard that reached that state would look hung rather than slow.
-/// 4 MiB is a thousand 4 KiB pages: enough for the upper levels of all
-/// thirteen tables plus a working set of leaves.
-///
-/// Reached on a machine too small for the fraction to clear it, and on one
-/// that would not say how large it is. The floor wins there, so a 256 MiB box
-/// running nine shards spends ~36 MiB on metadata caches rather than the
-/// ~38 MiB the fraction would allow — the overshoot against the fraction is
-/// deliberate, because the alternative is a cache that cannot do its job.
-pub const MIN_METADATA_CACHE_BYTES: u64 = 4 * 1024 * 1024;
-
 /// The share of the sensed ceiling the LLM response caches may occupy, summed
 /// over every shard.
 ///
@@ -100,22 +74,102 @@ pub const MIN_METADATA_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// per-shard multiplication only half fixed.
 pub const LLM_CACHE_MEMORY_PERCENT: u64 = 5;
 
-/// The smallest LLM response cache a shard will run with.
+/// The share of the sensed ceiling the lexical index writers may occupy,
+/// summed over every writer in the process.
 ///
-/// Smaller floor for the same reason as the smaller share: a miss here is
-/// absorbed by a network call, not paid in a read the caller is waiting on.
-pub const MIN_LLM_CACHE_BYTES: u64 = 1024 * 1024;
+/// Ten percent. A tantivy writer heap is a watermark rather than a
+/// reservation: the arena grows a megabyte at a time as terms are buffered,
+/// and the writer closes a segment once the remaining budget falls below
+/// tantivy's own margin. So the figure is the point at which a segment is
+/// flushed, and it is reached only under sustained write load — the same
+/// asymmetry the metadata page cache has, which is why it gets a comparable
+/// share.
+///
+/// What the share buys is segment size. A larger heap means fewer, larger
+/// segments and less merge work for the same corpus; a smaller one means the
+/// writer flushes more often. Neither is a correctness boundary, so the share
+/// is divided rather than floored high.
+pub const TEXT_WRITER_HEAP_MEMORY_PERCENT: u64 = 10;
 
-/// The three machine-derived memory shares cannot promise more than the
-/// machine has.
+/// Blocking threads one shard's executor runs.
 ///
-/// Thirty percent in total, leaving the HNSW graphs, the write arena, the
+/// Everything a shard moves off its reactor shares this pool: every ENCODE's
+/// embed, both text indexers, statement embedding, and glommio's own rename
+/// and truncate. Glommio's default is one thread, which makes that pool a
+/// single queue with no priority, so one multi-second item — a classifier pass
+/// runs ~3.8 s on CPU — delays every embed queued behind it, each of which
+/// costs a fraction of that even at the batch window's full width. A second
+/// lane means the slow item occupies one and the embeds keep flowing through
+/// the other.
+///
+/// Two, not the core count: the pool is built per executor, so the figure is
+/// per shard and multiplies by the shard count. At nine shards a ten-wide pool
+/// would be ninety blocking threads on ten cores, which is the
+/// oversubscription that sizing the embed fan-out to cores-per-shard exists to
+/// remove. What is wanted here is one lane that a slow item cannot monopolise,
+/// not parallelism within a shard.
+///
+/// It is also the bound on how many batches a shard's CPU embedder may have
+/// inside the model at once, because such a batch holds one of these lanes for
+/// the whole forward pass. [`configure_embed_passes`] is what tells
+/// `brain-embed` the figure.
+pub const SHARD_BLOCKING_THREADS: usize = 2;
+
+/// Bound this process's CPU embedding passes by the pool they run in.
+///
+/// A batch inside the CPU embedder holds one of a shard's blocking lanes for
+/// the whole forward pass, so the bound a request is admitted against and the
+/// width of that pool are one number. A bound above the pool admits a pass
+/// that queues inside it, delaying the pass in front of it and amortising
+/// nothing; a bound below it leaves a lane idle.
+///
+/// `brain-embed` cannot see the executor this process builds per shard, so it
+/// is told. The figure is the resolved `embed_passes_per_shard`, which the
+/// sizing table has already checked against the pool's width; passing it in
+/// rather than reading the constant keeps one number in one place. Call after
+/// the bounds are installed and before any shard embeds: the figure is fixed
+/// on first read. `false` means something settled it first, which the caller
+/// should log because the process is then running a bound nobody chose.
+pub fn configure_embed_passes(passes: usize) -> bool {
+    brain_embed::passes::configure(passes)
+}
+
+/// The share of the sensed ceiling the embedding cache may occupy.
+///
+/// Five percent, and not divided by the shard count: the dispatcher is built
+/// once for the process and every shard holds the same `Arc`, so there is one
+/// cache however many shards read it.
+///
+/// The cache holds a 384-dimensional vector and the fingerprint of the model
+/// that produced it per cued text, and it reaches the share only when that
+/// many distinct cues have been embedded — at which point the memory is
+/// buying hit rate on a forward pass measured in tens of milliseconds. Below
+/// that it costs what it holds and no more.
+pub const EMBED_CACHE_MEMORY_PERCENT: u64 = 5;
+
+/// The smallest embedding cache this server will run with.
+///
+/// 4 MiB holds a few thousand vectors. Below a cache that can span one
+/// request's cues the hit rate collapses to zero and every repeat pays the
+/// forward pass again, so the floor wins over a share that rounds towards
+/// nothing.
+pub const MIN_EMBED_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The machine-derived memory shares cannot promise more than the machine has.
+///
+/// Forty-five percent in total, leaving the HNSW graphs, the write arena, the
 /// embedding weights (~130 MiB, loaded once for the whole process), the
-/// request path and the allocator's own slack the remaining seventy. The
-/// assertion is here so that raising any one share has to be argued against
-/// the others at compile time rather than discovered under memory pressure.
+/// classifier weights (~582 MiB, loaded once *per shard*), the request path
+/// and the allocator's own slack the remaining fifty-five. The assertion is
+/// here so that raising any one share has to be argued against the others at
+/// compile time rather than discovered under memory pressure.
 const _: () = assert!(
-    DERIVATION_MEMORY_PERCENT + METADATA_CACHE_MEMORY_PERCENT + LLM_CACHE_MEMORY_PERCENT <= 50,
+    DERIVATION_MEMORY_PERCENT
+        + METADATA_CACHE_MEMORY_PERCENT
+        + LLM_CACHE_MEMORY_PERCENT
+        + TEXT_WRITER_HEAP_MEMORY_PERCENT
+        + EMBED_CACHE_MEMORY_PERCENT
+        <= 50,
     "the machine-derived shares must leave the majority of memory to the \
      indexes, the arena, the model weights and the request path"
 );
@@ -126,7 +180,7 @@ const _: () = assert!(
 /// A live reading, not a cached one: `MemAvailable` moves with the rest of the
 /// host and a caller asking a second time wants the second answer. Callers
 /// that need a number to stay still for the life of the process should derive
-/// it once — [`derivation_memory_budget_bytes`] does exactly that.
+/// it once and pass that reading to [`probe`].
 #[must_use]
 pub fn available_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -159,85 +213,102 @@ pub fn locked_memory_limit_bytes() -> Option<u64> {
     }
 }
 
-/// The share of available memory derivation may hold in flight at once.
+/// Derivation's share of a given ceiling, before the floor.
 ///
-/// Sensed once and then fixed for the life of the process. Admission control
-/// compares against this on every request; a bound that drifted with host
-/// memory pressure would make the same request admissible and then not, which
-/// is indistinguishable from a bug from the outside.
+/// The floor on
+/// [`brain_core::bounds::MachineBounds::derivation_budget_bytes`] is what keeps
+/// admission from handing out nothing at all; it is not a statement about how
+/// much memory the machine has. A caller sizing something else against the
+/// same share wants the share itself, because below the floor the floor is the
+/// only thing it would ever read and the bound it derived could never respond
+/// to a small machine.
+/// `None` when the machine would not say, which is an answer and not a zero.
 #[must_use]
-pub fn derivation_memory_budget_bytes() -> u64 {
-    static BUDGET: OnceLock<u64> = OnceLock::new();
-    *BUDGET.get_or_init(|| derivation_budget_for(available_memory_bytes()))
+pub fn derivation_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, DERIVATION_MEMORY_PERCENT)
 }
 
-/// The budget that a given ceiling implies.
+/// A process-wide share of a sensed ceiling, before any division or floor.
 ///
-/// Separated from the sensing so a caller holding its own number — an operator
-/// override, a figure from a different machine — can apply the same rule, and
-/// so the rule itself is testable without a machine that exhibits it.
-#[must_use]
-pub fn derivation_budget_for(available_bytes: Option<u64>) -> u64 {
-    available_bytes
-        // Divide before multiplying: the product of a plausible byte count and
-        // a percentage cannot overflow, but the rule should not depend on that
-        // being true of every future percentage. The cost is under 100 bytes.
-        .map_or(0, |bytes| (bytes / 100).saturating_mul(DERIVATION_MEMORY_PERCENT))
-        .max(MIN_DERIVATION_BUDGET_BYTES)
+/// `None` when the machine would not say, which is an answer and not a zero:
+/// every bound derived from it then lands on its own floor instead of on a
+/// guess. The division across the shards or the writers that open the thing
+/// being sized, and the floor under it, both belong to the sizing resolver —
+/// this is the percentage and nothing else.
+fn share_for(available_bytes: Option<u64>, percent: u64) -> Option<u64> {
+    // Divide before multiplying: the product of a plausible byte count and a
+    // percentage cannot overflow, but the rule should not depend on that being
+    // true of every future percentage. The cost is under 100 bytes.
+    available_bytes.map(|bytes| (bytes / 100).saturating_mul(percent))
 }
 
-/// The metadata page cache one shard may hold, given a ceiling and how many
-/// shards divide it.
+/// Bytes the metadata page caches may occupy, summed over every shard.
 ///
-/// Every shard opens its own metadata database, so the figure an operator
-/// cares about is the product of this and the shard count. Taking the division
-/// here rather than at the call site keeps the promise the process makes
-/// visible in one expression: whatever the shard count, the shards together
-/// ask for the fraction and no more.
+/// Every shard opens its own metadata database, so the resolver divides this
+/// by the shard count and floors the result at
+/// [`brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES`]; whatever the shard
+/// count the shards together ask for the fraction and no more, except on a
+/// box too small for the fraction to clear the floor.
 #[must_use]
-pub fn metadata_cache_for(available_bytes: Option<u64>, shards: usize) -> u64 {
-    per_shard_share(
-        available_bytes,
+pub fn metadata_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, METADATA_CACHE_MEMORY_PERCENT)
+}
+
+/// The LLM response page caches' share, on the same terms, floored at
+/// [`brain_core::bounds::MIN_LLM_PAGE_CACHE_BYTES`].
+#[must_use]
+pub fn llm_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, LLM_CACHE_MEMORY_PERCENT)
+}
+
+/// Bytes the lexical index writers may occupy, summed over every writer in
+/// the process.
+///
+/// A shard holds [`brain_core::bounds::TEXT_WRITERS_PER_SHARD`]
+/// of them, so the resolver divides this by that times the shard count and
+/// clamps the result to the heap range tantivy accepts.
+#[must_use]
+pub fn text_writer_heap_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, TEXT_WRITER_HEAP_MEMORY_PERCENT)
+}
+
+/// What the sizing resolver reads about this machine.
+///
+/// One reading of each fact, taken before anything derived from it is
+/// installed. The memory cascade is the sensor's own — a cgroup v2 limit, then
+/// a cgroup v1 limit, then what the host reports available, whichever binds
+/// first — so no caller senses memory a second time.
+#[must_use]
+pub fn probe(available_bytes: Option<u64>, shards: usize) -> brain_core::bounds::Probe {
+    brain_core::bounds::Probe {
+        cores: std::thread::available_parallelism()
+            .ok()
+            .map(std::num::NonZeroUsize::get),
+        available_memory_bytes: available_bytes,
+        derivation_share_bytes: derivation_share_for(available_bytes),
+        metadata_cache_share_bytes: metadata_cache_share_for(available_bytes),
+        llm_cache_share_bytes: llm_cache_share_for(available_bytes),
+        text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
         shards,
-        METADATA_CACHE_MEMORY_PERCENT,
-        MIN_METADATA_CACHE_BYTES,
-    )
+        blocking_pool_width: SHARD_BLOCKING_THREADS,
+        text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,
+    }
 }
 
-/// The LLM response cache one shard may hold, on the same terms.
-#[must_use]
-pub fn llm_cache_for(available_bytes: Option<u64>, shards: usize) -> u64 {
-    per_shard_share(
-        available_bytes,
-        shards,
-        LLM_CACHE_MEMORY_PERCENT,
-        MIN_LLM_CACHE_BYTES,
-    )
-}
-
-/// One shard's slice of a process-wide share, never below `floor`.
+/// The embedding cache this process may hold, given a ceiling.
 ///
-/// An unknown ceiling lands on the floor rather than on a guess. redb's own
-/// default for an unconfigured cache is 1 GiB, which is the bug this rule
-/// exists to remove, not a fallback worth inheriting: a process that could not
-/// read its own cgroup is the *least* entitled to assume a gigabyte, since not
-/// being able to sense the machine is itself what a hostile sandbox looks
-/// like. The two failure modes are not symmetric — a cache that is too small
-/// costs latency an operator can measure and correct, while one that is too
-/// large costs an OOM kill that reads as a crash — so the unknown case takes
-/// the loss that can be recovered from.
-fn per_shard_share(available_bytes: Option<u64>, shards: usize, percent: u64, floor: u64) -> u64 {
-    // A shard count of zero is not a configuration anyone can run, but it is a
-    // number this function can be handed, and dividing by it would abort the
-    // process at the one moment it is trying to be careful about resources.
-    let shards = u64::try_from(shards).unwrap_or(u64::MAX).max(1);
+/// Takes no shard count: one cache serves every shard, so the share is the
+/// whole of [`EMBED_CACHE_MEMORY_PERCENT`] and not a slice of it.
+#[must_use]
+pub fn embed_cache_for(available_bytes: Option<u64>) -> u64 {
     available_bytes
-        // Divide before multiplying, as the derivation budget does, so the
-        // rule does not rely on every future percentage being small enough for
-        // the product to fit.
-        .map_or(0, |bytes| (bytes / 100).saturating_mul(percent))
-        .div_euclid(shards)
-        .max(floor)
+        // Divide before multiplying, as the other shares do, so the rule does
+        // not rely on every future percentage being small enough for the
+        // product to fit.
+        .map_or(0, |bytes| {
+            (bytes / 100).saturating_mul(EMBED_CACHE_MEMORY_PERCENT)
+        })
+        .max(MIN_EMBED_CACHE_BYTES)
 }
 
 /// The environment variable that decides how wide one embedding forward pass
@@ -851,19 +922,30 @@ mod linux {
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    fn resolved(available: Option<u64>, shards: usize) -> brain_core::bounds::MachineBounds {
+        brain_core::bounds::resolve(
+            &probe(available, shards),
+            &brain_core::bounds::Overrides::default(),
+        )
+    }
+
     #[test]
-    fn the_budget_is_a_tenth_of_what_was_sensed() {
+    fn the_derivation_share_is_a_tenth_of_what_was_sensed() {
         assert_eq!(
-            derivation_budget_for(Some(8 * 1024 * 1024 * 1024)),
-            858_993_450,
-            "8 GiB sensed"
+            derivation_share_for(Some(8 * GIB)),
+            Some(8 * GIB / 100 * DERIVATION_MEMORY_PERCENT),
         );
-        assert_eq!(derivation_budget_for(Some(512 * 1024 * 1024)), 53_687_090);
     }
 
     #[test]
     fn an_unknown_machine_gets_the_floor_rather_than_the_benefit_of_the_doubt() {
-        assert_eq!(derivation_budget_for(None), MIN_DERIVATION_BUDGET_BYTES);
+        assert_eq!(
+            resolved(None, 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES
+        );
     }
 
     #[test]
@@ -871,47 +953,146 @@ mod tests {
         // A tenth of 16 MiB is 1.6 MiB, below what one derivation needs; a
         // tenth of 50 bytes is zero, which would stall derivation forever.
         assert_eq!(
-            derivation_budget_for(Some(16 * 1024 * 1024)),
-            MIN_DERIVATION_BUDGET_BYTES
+            resolved(Some(16 * MIB), 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES
         );
-        assert_eq!(derivation_budget_for(Some(50)), MIN_DERIVATION_BUDGET_BYTES);
-        assert_eq!(derivation_budget_for(Some(0)), MIN_DERIVATION_BUDGET_BYTES);
+        assert_eq!(
+            resolved(Some(50), 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES
+        );
+        assert_eq!(
+            resolved(Some(0), 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES
+        );
     }
 
     #[test]
     fn an_implausible_ceiling_does_not_overflow_the_budget() {
         assert_eq!(
-            derivation_budget_for(Some(u64::MAX)),
-            (u64::MAX / 100) * DERIVATION_MEMORY_PERCENT
+            derivation_share_for(Some(u64::MAX)),
+            Some((u64::MAX / 100) * DERIVATION_MEMORY_PERCENT)
         );
     }
 
+    /// A share this sensor computes and does not put on the probe is a share
+    /// the resolved table cannot see and nothing reports.
     #[test]
-    fn the_budget_is_the_same_number_every_time_it_is_asked_for() {
+    fn every_share_this_sensor_computes_reaches_the_probe() {
+        let p = probe(Some(8 * GIB), 9);
         assert_eq!(
-            derivation_memory_budget_bytes(),
-            derivation_memory_budget_bytes()
+            p.derivation_share_bytes,
+            derivation_share_for(Some(8 * GIB))
         );
-        assert!(derivation_memory_budget_bytes() >= MIN_DERIVATION_BUDGET_BYTES);
+        assert_eq!(
+            p.metadata_cache_share_bytes,
+            metadata_cache_share_for(Some(8 * GIB))
+        );
+        assert_eq!(p.llm_cache_share_bytes, llm_cache_share_for(Some(8 * GIB)));
+        assert_eq!(
+            p.text_writer_heap_share_bytes,
+            text_writer_heap_share_for(Some(8 * GIB))
+        );
+        assert_eq!(
+            p.text_writers_per_shard,
+            brain_core::bounds::TEXT_WRITERS_PER_SHARD
+        );
+        assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
     }
 
     #[test]
     fn a_shard_gets_its_slice_of_the_metadata_share() {
         // 8 GiB sensed, four shards: 15% is ~1.2 GiB, a shard holds ~307 MiB,
         // and the four together still ask for the fraction and no more.
-        let eight_gib = 8 * 1024 * 1024 * 1024;
-        let per_shard = metadata_cache_for(Some(eight_gib), 4);
-        assert_eq!(per_shard, 322_122_543);
-        assert!(per_shard * 4 <= eight_gib / 100 * METADATA_CACHE_MEMORY_PERCENT);
+        assert_eq!(
+            resolved(Some(8 * GIB), 9).metadata_page_cache_bytes,
+            metadata_cache_share_for(Some(8 * GIB)).unwrap() / 9
+        );
     }
 
     #[test]
     fn one_shard_holds_the_whole_share() {
-        let eight_gib = 8 * 1024 * 1024 * 1024;
         assert_eq!(
-            metadata_cache_for(Some(eight_gib), 1),
-            eight_gib / 100 * METADATA_CACHE_MEMORY_PERCENT
+            resolved(Some(8 * GIB), 1).metadata_page_cache_bytes,
+            metadata_cache_share_for(Some(8 * GIB)).unwrap()
         );
+    }
+
+    /// The share rule and the budget rule are the same percentage. A caller
+    /// sizing something else against the share must get the share, not the
+    /// floor, or every bound it derives saturates on any machine — which is
+    /// how a `budget / 65536` clamp came to return its ceiling on every box.
+    #[test]
+    fn the_share_is_the_budget_without_its_floor() {
+        let huge = Some(100 * 1024 * 1024 * 1024u64);
+        assert_eq!(
+            derivation_share_for(huge),
+            Some(resolved(huge, 1).derivation_budget_bytes),
+            "above the floor the two rules agree"
+        );
+
+        let tiny = Some(16 * 1024 * 1024u64);
+        assert_eq!(derivation_share_for(tiny), Some(1_677_720));
+        assert_eq!(
+            resolved(tiny, 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES,
+            "the floor is what admission hands out"
+        );
+        assert!(
+            derivation_share_for(tiny).expect("a sensed machine")
+                < resolved(tiny, 1).derivation_budget_bytes,
+            "below the floor the share is the only number that still responds \
+             to the machine"
+        );
+    }
+
+    /// An unsensed machine reports the absence of a number, not a zero and not
+    /// a guess. A bound derived from it then lands on its own floor.
+    #[test]
+    fn an_unsensed_machine_has_no_share() {
+        assert_eq!(derivation_share_for(None), None);
+        assert_eq!(metadata_cache_share_for(None), None);
+        assert_eq!(llm_cache_share_for(None), None);
+        assert_eq!(text_writer_heap_share_for(None), None);
+        assert_eq!(
+            resolved(None, 1).derivation_budget_bytes,
+            brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES
+        );
+    }
+
+    /// The probe reports the shard count it was given and the blocking-pool
+    /// width the shard executors are actually built with. A probe restating
+    /// the pool width would let the two drift, which is what left one lane
+    /// idle per shard.
+    #[test]
+    fn the_probe_reports_the_pool_width_the_executors_are_built_with() {
+        let p = probe(available_memory_bytes(), 7);
+        assert_eq!(p.shards, 7);
+        assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
+        assert_eq!(p.available_memory_bytes, p.available_memory_bytes);
+        assert_eq!(
+            p.derivation_share_bytes,
+            derivation_share_for(p.available_memory_bytes),
+            "the probe applies this module's share rule and no other"
+        );
+    }
+
+    /// Whatever this host senses, the table the probe resolves is one the
+    /// process can run: every cross-bound invariant holds and the engine does
+    /// not refuse to start on its own derivation.
+    #[test]
+    fn the_resolved_table_for_this_host_is_consistent() {
+        for shards in [1usize, 2, 9, 64] {
+            let bounds = brain_core::bounds::resolve(
+                &probe(available_memory_bytes(), shards),
+                &brain_core::bounds::Overrides::default(),
+            );
+            brain_core::bounds::check(&bounds)
+                .expect("this host resolves a consistent sizing table");
+            assert_eq!(bounds.shards, shards);
+            assert!(bounds.requests_per_shard >= 2);
+            assert!(bounds.classifier_batch >= 1);
+            assert!(bounds.inflight_memories >= bounds.llm_fanout);
+        }
     }
 
     #[test]
@@ -919,13 +1100,16 @@ mod tests {
         // 2 GiB across 64 shards: 15% is ~307 MiB, a shard's slice is ~4.8
         // MiB and still clears the floor.
         let two_gib = 2 * 1024 * 1024 * 1024;
-        assert_eq!(metadata_cache_for(Some(two_gib), 64), 5_033_164);
+        assert_eq!(
+            resolved(Some(two_gib), 64).metadata_page_cache_bytes,
+            5_033_164
+        );
         // 128 shards takes the same budget under the floor, and the floor
         // wins: the shards now collectively promise more than the fraction,
         // which is the documented cost of refusing to run a useless cache.
         assert_eq!(
-            metadata_cache_for(Some(two_gib), 128),
-            MIN_METADATA_CACHE_BYTES
+            resolved(Some(two_gib), 128).metadata_page_cache_bytes,
+            brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES
         );
     }
 
@@ -933,59 +1117,94 @@ mod tests {
     fn a_small_container_lands_on_the_floor_rather_than_on_nothing() {
         // 256 MiB with nine shards: 15% is ~38 MiB, ~4.2 MiB a shard, just
         // over the floor. 128 MiB with the same shard count is under it.
-        assert_eq!(metadata_cache_for(Some(256 * 1024 * 1024), 9), 4_473_923);
         assert_eq!(
-            metadata_cache_for(Some(128 * 1024 * 1024), 9),
-            MIN_METADATA_CACHE_BYTES
+            resolved(Some(256 * MIB), 9).metadata_page_cache_bytes,
+            4_473_923
         );
-        assert_eq!(metadata_cache_for(Some(0), 1), MIN_METADATA_CACHE_BYTES);
+        assert_eq!(
+            resolved(Some(128 * MIB), 9).metadata_page_cache_bytes,
+            brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES
+        );
+        assert_eq!(
+            resolved(Some(0), 1).metadata_page_cache_bytes,
+            brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES
+        );
     }
 
     #[test]
     fn an_unknown_machine_gets_the_floor_not_redbs_gibibyte() {
         // redb's own unconfigured default is 1 GiB. A process that could not
         // read its own limits is the last one that should claim it.
-        assert_eq!(metadata_cache_for(None, 1), MIN_METADATA_CACHE_BYTES);
-        assert_eq!(metadata_cache_for(None, 64), MIN_METADATA_CACHE_BYTES);
-        const { assert!(MIN_METADATA_CACHE_BYTES < 1024 * 1024 * 1024) };
-        assert_eq!(llm_cache_for(None, 9), MIN_LLM_CACHE_BYTES);
+        assert_eq!(
+            resolved(None, 1).metadata_page_cache_bytes,
+            brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES
+        );
+        assert_eq!(
+            resolved(None, 64).metadata_page_cache_bytes,
+            brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES
+        );
+        const { assert!(brain_core::bounds::MIN_METADATA_PAGE_CACHE_BYTES < 1024 * 1024 * 1024) };
+        assert_eq!(
+            resolved(None, 9).llm_page_cache_bytes,
+            brain_core::bounds::MIN_LLM_PAGE_CACHE_BYTES
+        );
     }
 
     #[test]
     fn a_shard_count_of_zero_does_not_divide_by_zero() {
         let eight_gib = 8 * 1024 * 1024 * 1024;
         assert_eq!(
-            metadata_cache_for(Some(eight_gib), 0),
-            metadata_cache_for(Some(eight_gib), 1),
+            resolved(Some(eight_gib), 0).metadata_page_cache_bytes,
+            resolved(Some(eight_gib), 1).metadata_page_cache_bytes,
             "an impossible shard count is read as the one shard that must exist"
         );
         assert_eq!(
-            llm_cache_for(Some(eight_gib), 0),
-            llm_cache_for(Some(eight_gib), 1)
+            resolved(Some(eight_gib), 0).llm_page_cache_bytes,
+            resolved(Some(eight_gib), 1).llm_page_cache_bytes
         );
     }
 
     #[test]
     fn an_implausible_ceiling_does_not_overflow_the_cache_size() {
         assert_eq!(
-            metadata_cache_for(Some(u64::MAX), 1),
-            (u64::MAX / 100) * METADATA_CACHE_MEMORY_PERCENT
+            metadata_cache_share_for(Some(u64::MAX)),
+            Some((u64::MAX / 100) * METADATA_CACHE_MEMORY_PERCENT)
         );
         assert_eq!(
-            metadata_cache_for(Some(u64::MAX), usize::MAX),
-            MIN_METADATA_CACHE_BYTES,
-            "an implausible shard count divides the share away, and the floor catches it"
+            llm_cache_share_for(Some(u64::MAX)),
+            Some((u64::MAX / 100) * LLM_CACHE_MEMORY_PERCENT),
         );
     }
 
     #[test]
     fn the_llm_response_cache_takes_the_smaller_share() {
         let eight_gib = 8 * 1024 * 1024 * 1024;
-        assert!(llm_cache_for(Some(eight_gib), 4) < metadata_cache_for(Some(eight_gib), 4));
+        assert!(llm_cache_share_for(Some(eight_gib)) < metadata_cache_share_for(Some(eight_gib)));
         assert_eq!(
-            llm_cache_for(Some(eight_gib), 1),
+            resolved(Some(eight_gib), 1).llm_page_cache_bytes,
             eight_gib / 100 * LLM_CACHE_MEMORY_PERCENT
         );
+    }
+
+    /// A batch inside the CPU embedder holds one blocking lane for the whole
+    /// forward pass, so the bound the embedder admits against and the width
+    /// of the pool those lanes come from are one number. A bound above the
+    /// pool admits a pass that queues inside it, delaying the pass in front
+    /// of it and amortising nothing; a bound below it leaves a lane idle.
+    #[test]
+    fn the_embedder_is_bounded_by_the_pool_its_passes_run_in() {
+        configure_embed_passes(SHARD_BLOCKING_THREADS);
+        assert_eq!(
+            brain_embed::passes::max_concurrent_passes(),
+            SHARD_BLOCKING_THREADS,
+        );
+    }
+
+    #[test]
+    fn a_shard_has_a_lane_a_slow_offload_cannot_monopolise() {
+        // One lane is a single queue with no priority: a classifier pass of
+        // several seconds then sits in front of every embed behind it.
+        const { assert!(SHARD_BLOCKING_THREADS >= 2) }
     }
 
     #[test]
@@ -993,16 +1212,135 @@ mod tests {
         // The compile-time assertion covers the percentages; this covers the
         // bytes a real shard count actually produces, floors included.
         let gib = 1024 * 1024 * 1024;
+        let writers_per_shard = u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD)
+            .expect("a plausible writer count");
         for shards in [1_u64, 2, 4, 9, 16] {
             let count = usize::try_from(shards).expect("a plausible shard count");
-            let promised = derivation_budget_for(Some(gib))
-                + metadata_cache_for(Some(gib), count) * shards
-                + llm_cache_for(Some(gib), count) * shards;
+            let bounds = resolved(Some(gib), count);
+            let promised = bounds.derivation_budget_bytes
+                + bounds.metadata_page_cache_bytes * shards
+                + bounds.llm_page_cache_bytes * shards
+                + bounds.text_writer_heap_bytes * shards * writers_per_shard
+                + embed_cache_for(Some(gib));
             assert!(
                 promised < gib,
                 "{shards} shards promise {promised} of a {gib}-byte machine"
             );
         }
+    }
+
+    #[test]
+    fn a_writer_heap_is_divided_across_every_writer_not_every_shard() {
+        // 8 GiB, nine shards: 10% is ~819 MiB, and the eighteen writers those
+        // shards hold divide it rather than the nine shards.
+        let eight_gib = 8 * 1024 * 1024 * 1024;
+        let per_writer = resolved(Some(eight_gib), 9).text_writer_heap_bytes;
+        assert_eq!(per_writer, 47_721_858);
+        let writers =
+            9 * u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD).expect("writer count");
+        assert!(per_writer * writers <= eight_gib / 100 * TEXT_WRITER_HEAP_MEMORY_PERCENT);
+    }
+
+    #[test]
+    fn the_writer_heap_bounds_are_the_ones_tantivy_imposes() {
+        // Outside these, tantivy refuses to build the writer and the shard
+        // indexes no text at all, so the bounds are the library's contract
+        // rather than a judgement about working sets.
+        const { assert!(brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES >= 15_000_000) };
+        assert!(brain_core::bounds::MAX_TEXT_WRITER_HEAP_BYTES < (u32::MAX as u64) - 1_000_000);
+        const {
+            assert!(
+                brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES
+                    < brain_core::bounds::MAX_TEXT_WRITER_HEAP_BYTES
+            )
+        };
+    }
+
+    #[test]
+    fn a_small_container_cannot_divide_a_heap_below_what_tantivy_accepts() {
+        // 512 MiB across nine shards leaves ~2.8 MiB a writer, and tantivy
+        // refuses anything under 15 MB — a refused writer is a shard that
+        // indexes no text at all, so the floor wins and the writers together
+        // then promise more than the share.
+        assert_eq!(
+            resolved(Some(512 * MIB), 9).text_writer_heap_bytes,
+            brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES
+        );
+        assert_eq!(
+            resolved(None, 1).text_writer_heap_bytes,
+            brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES
+        );
+        assert_eq!(
+            resolved(Some(0), 1).text_writer_heap_bytes,
+            brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES
+        );
+    }
+
+    #[test]
+    fn the_writer_floors_dominate_a_small_container() {
+        // What a 512 MiB box actually promises at the default shard count for
+        // a ten-core machine: the writer floors alone are over half of it.
+        let half_gib = 512 * 1024 * 1024;
+        let writers =
+            9 * u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD).expect("writer count");
+        let heaps = resolved(Some(half_gib), 9).text_writer_heap_bytes * writers;
+        assert_eq!(heaps, 270_000_000);
+        assert!(
+            heaps > half_gib / 2,
+            "{heaps} of a {half_gib}-byte machine is the floor, not the share"
+        );
+    }
+
+    #[test]
+    fn a_large_machine_cannot_ask_tantivy_for_more_than_it_accepts() {
+        // A terabyte with one shard divides to ~51 GiB a writer, past the
+        // u32-addressed arena tantivy will build.
+        let tib = 1024 * 1024 * 1024 * 1024;
+        assert_eq!(
+            resolved(Some(tib), 1).text_writer_heap_bytes,
+            brain_core::bounds::MAX_TEXT_WRITER_HEAP_BYTES
+        );
+        assert_eq!(
+            resolved(Some(u64::MAX), 1).text_writer_heap_bytes,
+            brain_core::bounds::MAX_TEXT_WRITER_HEAP_BYTES
+        );
+    }
+
+    #[test]
+    fn a_shard_count_of_zero_still_yields_a_writer_heap() {
+        assert_eq!(
+            resolved(Some(8 * GIB), 0).text_writer_heap_bytes,
+            resolved(Some(8 * GIB), 1).text_writer_heap_bytes,
+            "an impossible shard count is read as the one shard that must exist"
+        );
+    }
+
+    #[test]
+    fn the_embedding_cache_is_one_share_however_many_shards_read_it() {
+        let eight_gib = 8 * 1024 * 1024 * 1024;
+        assert_eq!(
+            embed_cache_for(Some(eight_gib)),
+            eight_gib / 100 * EMBED_CACHE_MEMORY_PERCENT
+        );
+        assert_eq!(embed_cache_for(Some(512 * 1024 * 1024)), 26_843_545);
+    }
+
+    #[test]
+    fn a_tiny_ceiling_still_yields_a_usable_embedding_cache() {
+        assert_eq!(
+            embed_cache_for(Some(16 * 1024 * 1024)),
+            MIN_EMBED_CACHE_BYTES
+        );
+        assert_eq!(embed_cache_for(Some(0)), MIN_EMBED_CACHE_BYTES);
+        assert_eq!(embed_cache_for(None), MIN_EMBED_CACHE_BYTES);
+    }
+
+    #[test]
+    fn an_implausible_ceiling_does_not_overflow_the_embedding_cache() {
+        assert_eq!(
+            embed_cache_for(Some(u64::MAX)),
+            (u64::MAX / 100) * EMBED_CACHE_MEMORY_PERCENT
+        );
     }
 
     #[test]
@@ -1012,9 +1350,23 @@ mod tests {
         // the one reason this module is allowed to behave that way.
         let ceiling = available_memory_bytes().unwrap_or(0);
         assert!(
-            derivation_memory_budget_bytes() <= ceiling.max(MIN_DERIVATION_BUDGET_BYTES),
+            resolved(Some(ceiling), 1).derivation_budget_bytes
+                <= ceiling.max(brain_core::bounds::MIN_DERIVATION_BUDGET_BYTES),
             "budget {} over ceiling {ceiling}",
-            derivation_memory_budget_bytes()
+            resolved(Some(ceiling), 1).derivation_budget_bytes
+        );
+    }
+
+    /// The tiers this host resolves must satisfy the invariants the install
+    /// refuses to start on.
+    #[test]
+    fn the_runtime_tiers_this_host_resolves_are_consistent() {
+        let shards = crate::config::shards_for_this_machine();
+        let bounds = resolved(available_memory_bytes(), shards);
+        brain_core::bounds::check(&bounds)
+            .expect("resolved runtime tiers satisfy their invariants");
+        assert!(
+            bounds.runtime_threads_total >= brain_core::bounds::runtime_thread_floor_total(shards)
         );
     }
 

@@ -40,9 +40,8 @@ pub struct ModelHandle {
 }
 
 impl ModelHandle {
-    /// Load the model directory 's six-step sequence:
-    /// config → tokenizer → weights (safetensors only) → fingerprint →
-    /// build → warm up.
+    /// Load the model directory in six steps: config → tokenizer →
+    /// weights (safetensors only) → fingerprint → build → warm up.
     pub fn load(config: &EmbedderConfig) -> Result<Self, EmbedError> {
         // 1. Validate device + dtype before doing I/O.
         if !matches!(config.device, Device::Cpu) {
@@ -152,8 +151,8 @@ impl ModelHandle {
 
     /// Forward pass on already-tokenised input. Returns the raw
     /// last-hidden-state tensor of shape `(batch, seq_len, hidden)`.
-    /// The caller wraps this with mean-pool + L2-normalise to produce the
-    /// user-visible `[f32; 384]` vector.
+    /// The caller takes `[CLS]` (sequence position 0) and L2-normalises
+    /// it to produce the user-visible `[f32; 384]` vector.
     pub(crate) fn forward(
         &self,
         input_ids: &Tensor,

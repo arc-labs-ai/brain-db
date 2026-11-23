@@ -9,12 +9,14 @@
 //!
 //! # The binding is load-bearing
 //!
-//! Each secret is sealed against the namespace and provider it belongs to,
-//! and that pair is authenticated alongside the ciphertext. Moving one
-//! tenant's stored row into another tenant's slot therefore fails to open
-//! rather than yielding a usable key, which is what keeps write access to the
-//! credential table from becoming a way to spend someone else's provider
-//! budget.
+//! Each secret is sealed against the namespace, the provider and the purpose
+//! it belongs to, and those three are authenticated alongside the ciphertext.
+//! Moving one tenant's stored row into another tenant's slot therefore fails
+//! to open rather than yielding a usable key, which is what keeps write access
+//! to the credential table from becoming a way to spend someone else's
+//! provider budget. The purpose is in the binding for the same reason: a key
+//! registered for chat completion cannot be opened as an embedding credential
+//! and sent to an embedding endpoint.
 //!
 //! # Rotation
 //!
@@ -55,31 +57,42 @@ pub enum CryptoError {
     #[error("sealing failed")]
     SealFailed,
     /// Opening failed: wrong key, tampered ciphertext, or a secret sealed for
-    /// a different namespace or provider.
+    /// a different namespace, provider or purpose.
     #[error("opening failed")]
     OpenFailed,
 }
 
-/// What a secret is bound to. Both halves are authenticated with the
+/// What a secret is bound to. All three parts are authenticated with the
 /// ciphertext, so a sealed secret only ever opens in the place it was sealed
 /// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'a> {
     /// The tenant namespace that owns the credential.
     pub namespace: &'a str,
-    /// The provider the key authenticates against (`"openai"`, `"anthropic"`).
+    /// The tenant's label for the credential this key belongs to. A row
+    /// cannot be moved to another of the tenant's credentials and still
+    /// open, so re-registering under a new label makes the old row dead.
     pub provider: &'a str,
+    /// What the key may be spent on — chat completion or embedding. A key
+    /// registered for one must not be sendable to the other's endpoint, so
+    /// the purpose is authenticated rather than merely recorded beside the
+    /// row: a chat row read as an embedding credential fails to open.
+    pub purpose: &'a str,
 }
 
 impl Binding<'_> {
-    /// The authenticated byte string. The separator cannot appear in a
-    /// namespace or a provider name, so two different bindings can never
-    /// produce the same bytes.
+    /// The authenticated byte string: namespace, provider and purpose, each
+    /// separated by a NUL. No valid namespace, provider or purpose name
+    /// contains a NUL, so two different bindings can never produce the same
+    /// bytes.
     fn as_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.namespace.len() + self.provider.len() + 1);
+        let mut out =
+            Vec::with_capacity(self.namespace.len() + self.provider.len() + self.purpose.len() + 2);
         out.extend_from_slice(self.namespace.as_bytes());
         out.push(0);
         out.extend_from_slice(self.provider.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.purpose.as_bytes());
         out
     }
 }
@@ -297,6 +310,7 @@ mod tests {
         Binding {
             namespace,
             provider,
+            purpose: "chat",
         }
     }
 
@@ -325,6 +339,34 @@ mod tests {
         let sealed = ring.seal(b"sk-acme", binding(NS, "openai")).unwrap();
         assert_eq!(
             ring.open(&sealed, binding(NS, "anthropic")),
+            Err(CryptoError::OpenFailed)
+        );
+    }
+
+    #[test]
+    fn a_row_does_not_open_under_a_different_purpose() {
+        // A chat key opened as an embedding credential would be signed into a
+        // request to an embedding endpoint the tenant never authorised it for.
+        let ring = ring();
+        let sealed = ring
+            .seal(
+                b"sk-acme",
+                Binding {
+                    namespace: NS,
+                    provider: "openai",
+                    purpose: "chat",
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ring.open(
+                &sealed,
+                Binding {
+                    namespace: NS,
+                    provider: "openai",
+                    purpose: "embedding",
+                }
+            ),
             Err(CryptoError::OpenFailed)
         );
     }

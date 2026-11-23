@@ -23,8 +23,8 @@ Text → tokens:
 2. **Pre-tokenize** — split on whitespace and punctuation.
 3. **WordPiece encode** — break each pre-token into vocabulary subwords. `"unaffordable"` → `["un", "##afford", "##able"]`.
 4. **Add special tokens** — prepend `[CLS]`, append `[SEP]`.
-5. **Truncate** — if longer than max length, truncate to `max_length - 1` tokens then append `[SEP]`.
-6. **Pad** — pad to a uniform length within a batch using `[PAD]`.
+5. **Truncate** — if longer than `max_length`, keep the first `max_length` ids and overwrite the last with `[SEP]`.
+6. **Pad** — pad to the longest row in the batch (capped at `max_length`) using `[PAD]`, and build the attention mask alongside.
 7. **Output** — token_ids, attention_mask, token_type_ids (always zeros for single-segment inputs).
 
 Steps 1–4 produce a logical sequence; steps 5–6 prepare it for the model.
@@ -44,7 +44,8 @@ The truncation behavior:
 
 - The cap is a hard limit; longer inputs lose tail content.
 - The original text is stored in full; only the embedded vector is computed from the truncated portion.
-- A warning may be logged or returned in metadata when truncation happens, so the agent can adjust if it notices.
+- The last kept token is overwritten with `[SEP]`, so the model still sees its sentinel. Truncation keeps the first 512 ids and replaces the last one, rather than keeping 511 and appending.
+- Truncation is **logged, not reported**. A `WARN` at target `brain_embed::truncation` names the row index and the pre-truncation length. `Tokenized` carries a `truncated_flags` vector, but no wire field surfaces it — a client cannot tell from the response that its text was truncated.
 
 ### 4. Long-text strategies
 
@@ -81,26 +82,24 @@ If a deployment regularly encodes content with many `[UNK]`s, that's a signal to
 
 ### 6. Performance
 
-Tokenization is fast — < 0.1 ms per text in normal cases. The HuggingFace `tokenizers` library is heavily optimized:
+Tokenization is fast — the HuggingFace `tokenizers` crate is native Rust with no FFI and no interpreter in the path. Against a transformer forward pass it is a rounding error. Worth getting right, not worth optimizing further.
 
-- Compiled in Rust (no Python overhead).
-- Uses fast string algorithms.
-- Releases the GIL when called from Python.
-
-In the embedding layer's latency budget (5–10 ms total CPU), tokenization is < 2% of the cost. Worth getting right but not worth optimizing further.
+One thing it must not do is mutate shared state: Brain never calls `with_truncation` or `with_padding` on the shared tokenizer at encode time. It calls a no-limit `encode_batch_char_offsets`, then truncates and pads by hand. That is what keeps the tokenizer read-only and therefore safely shared across every shard without a lock (§8).
 
 ### 7. Tokenizer configuration
 
-The tokenizer is loaded from a tokenizer.json file in the model directory:
+The tokenizer is loaded from a `tokenizer.json` in the model directory, whose path is resolved by the cascade in [`01_model_choice.md`](01_model_choice.md) §7:
 
 ```
-/var/brain/models/bge-small-en-v1.5/
+<model dir>/
 ├── tokenizer.json       # tokenizer config + vocab
 ├── config.json          # model config
 ├── model.safetensors    # the weights — the only accepted format (§23)
 ```
 
-`tokenizer.json` is loaded at startup and held for the process lifetime. Tokenizer state is read-only and shared across all embedding calls.
+All three are required; the loader refuses a directory missing any of them.
+
+`tokenizer.json` is loaded at startup and held for the process lifetime. Its bytes also feed the model fingerprint, so a tokenizer change produces a different fingerprint even with identical weights. Tokenizer state is read-only and shared across all embedding calls.
 
 ### 8. Threading
 
@@ -130,9 +129,13 @@ Numbers are tokenized as digit sequences. Long numbers may be split into pieces 
 
 ### 10. The role of [CLS]
 
-BERT-family models output a representation per input token. For embeddings, the convention is to use the `[CLS]` token's output as the sentence representation, possibly with mean-pooling over all tokens.
+BERT-family models output a representation per input token. Two conventions exist for collapsing them into one sentence vector: take the `[CLS]` token's row, or mean-pool across all non-padding tokens.
 
-For `bge-small-en-v1.5`, the official approach is to use the `[CLS]` representation (after a final linear projection). The implementation follows this convention.
+For `bge-small-en-v1.5` the correct choice is `[CLS]`, and there is **no pooler MLP** — `last_hidden_state[:, 0]` *is* the embedding. `candle_transformers`' `BertModel` returns the hidden states without applying `BertPooler`, so taking sequence position 0 is the whole of the pooling step. Mean-pooling this model is a quality regression, not an equivalent.
+
+`forward_pooled` therefore narrows the `(batch, seq, hidden)` output to position 0 and squeezes, then validates and normalizes each row (`crates/brain-embed/src/model/forward.rs:62-137`). A pooled row carrying NaN or Inf, or whose pre-normalization norm is below `1e-8`, is refused rather than stored.
+
+The attention mask is passed into the forward pass. Without it the model attends to `[PAD]` positions and contaminates the `[CLS]` row of every short text in a mixed-length batch — which is exactly what the request-path batch window produces.
 
 ### 11. Token-level introspection
 
@@ -162,15 +165,15 @@ Brain applies this asymmetry through a dispatcher-level split:
 
 | Code path | Method | Why |
 |---|---|---|
-| ENCODE memory text | `Dispatcher::embed` | passage — stored vector |
-| Entity-create canonical name | `Dispatcher::embed` | passage — stored vector (resolver tier-3 looks up by passage similarity) |
+| ENCODE memory text | `Dispatcher::embed_batch`, via the shard's batch window | passage — stored vector |
+| Entity-create canonical name | `Dispatcher::embed` | passage — stored vector (the resolver's embedding rung, tier 4 of six, looks up by passage similarity) |
 | RECALL cue, PLAN cue, REASON cue | `Dispatcher::embed_query` | query — looked up against passage vectors |
 | Retrieval SemanticRetriever query | `Dispatcher::embed_query` | query |
 | Statement embed worker | `Dispatcher::embed` | passage — stored vector |
 
 `embed_query` is a default-implemented trait method that concatenates the prefix and forwards to `embed`. Implementations may override the default (for example, a multilingual deployment swapping to a model whose prefix differs, or to no prefix). The model fingerprint covers the choice of model but **not** the prefix; a deployment that overrides the prefix and then changes back without rebuilding the index will see degraded recall until the cue cache cycles. (Operator-visible knob; not a correctness invariant.)
 
-Cue-cache impact: §05's cache is keyed on the input text. The prefix is applied **before** the cache lookup, so query and passage entries for the same surface text are independent cache rows. No new cache machinery is needed.
+Cue-cache impact: the cache of [`03_caching.md`](03_caching.md) is keyed on the input text. The prefix is applied **before** the cache lookup, so query and passage entries for the same surface text are independent cache rows. No new cache machinery is needed. The `ENCODE` row above is the exception for a different reason: the batch path is an uncached pass-through, so a passage embed never reaches the cache at all.
 
 ## Inference
 
@@ -208,13 +211,13 @@ The default. Inference uses candle's optimized CPU kernels. On modern x86_64 wit
 - Per-text inference: 5–10 ms.
 - Concurrent inference across cores: scales on the **shard** axis — one in-flight embed per shard, each confined to its shard's core — until memory bandwidth saturates. Measured 2.2× from 4 shards to 9 on a 10-CPU box (§19). Splitting a single forward pass wider does not add throughput and costs some; §19 has the numbers and the reason.
 
-Candle uses BLAS where available (via `mkl-sys` or `accelerate` on macOS). For predictable performance in production, running with [Intel MKL](https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html) on x86 or BLIS on AMD is recommended.
+Candle's own kernels do the work. The dependency is plain `candle-core` / `candle-nn` / `candle-transformers` with **no features enabled**, so neither candle's `mkl` nor its `accelerate` BLAS backend is compiled in. A deployment that wants a vendor BLAS has to enable that feature and rebuild; there is no runtime switch.
 
 #### 14.2 GPU
 
 **Not available.** `EmbedderConfig::device` is a forward-compatibility slot: the loader checks it first, before any file I/O, and anything other than `Device::Cpu` — `Device::Cuda(_)` included — is refused with `EmbedError::UnsupportedDevice`. There is no CUDA feature to compile in and no configuration that dispatches a forward pass to a GPU.
 
-The design below, and [`04_batching_gpu.md`](04_batching_gpu.md) in full, describe the shape the GPU path takes when it lands. What a GPU would buy is throughput (10K+ items/s on an A100) at the cost of:
+The design below, and [`04_batching_gpu.md`](04_batching_gpu.md) in full, describe the shape the GPU path takes when it lands. What a GPU would buy is throughput — there is no device to measure, so no figure is quoted — at the cost of:
 
 - Additional memory (GPU VRAM for weights and activations).
 - Latency floor for single-item inference (slightly higher than CPU due to kernel launch overhead).
@@ -227,26 +230,25 @@ GPU is most useful for high-throughput workloads with batching. See [`04_batchin
 For `bge-small-en-v1.5`, the forward pass:
 
 1. **Embeddings layer** — token IDs → 384-dim embeddings, plus position embeddings.
-2. **Transformer encoder** — 6 layers of multi-head self-attention + feed-forward.
-3. **Pooling** — take the `[CLS]` token's output.
-4. **Projection** — final linear layer maps to the 384-dim output space.
-5. **Normalization** — applied next (see the L2 Normalization section below).
+2. **Transformer encoder** — 6 layers of multi-head self-attention + feed-forward, with the attention mask applied.
+3. **Pooling** — take the `[CLS]` token's row of the last hidden state. There is **no projection layer after it** (§10); the row is the embedding.
+4. **Validation** — reject the row if any element is non-finite.
+5. **Normalization** — L2, in place (see the L2 Normalization section below).
 
 The model's weights:
 
 - ~33 million parameters total.
 - ~130 MiB at FP32 precision.
-- ~33 MiB at INT8 quantization (smaller, slightly less accurate).
 
-FP32 ships by default; Brain does not quantize the weights.
+FP32 is the only precision the loader accepts (§17). Brain does not quantize the weights and ships no quantized artifact.
 
 ### 16. Memory layout
 
 The model's weights are loaded into memory at startup and stay resident. Loading takes 100–500 ms depending on disk speed.
 
-The model's activations (intermediate tensors during the forward pass) are allocated per-call. Candle handles this; it pools allocations for efficiency.
+The model's activations (intermediate tensors during the forward pass) are allocated per-call. Candle handles this.
 
-For batched inference (GPU path), the activations scale with batch size. Limits on batch size are governed by available GPU memory.
+For a batched pass, the activations scale with the batch's row count **times the longest row's token count**, because every row is padded to that length. This is why the request-path window is capped at 32 texts (§19) rather than left unbounded.
 
 ### 17. Precision
 
@@ -262,20 +264,23 @@ Both are future work. The precision a deployment gets is FP32.
 
 ### 18. Latency profile
 
-For a single CPU inference:
+The forward pass is the whole of a single inference's cost; tokenization and normalization are rounding error beside it. The pass's cost is **not a fixed figure** and is strongly superlinear in sequence length.
 
-- Tokenization: 0.05 ms.
-- Model forward pass: 5–10 ms (sequence-length-dependent).
-- Normalization: 0.005 ms.
-- Total: 5–10 ms.
+Reference measurements, `bge-small-en-v1.5` on aarch64 Linux in the devcontainer with 10 CPUs exposed:
 
-Variability depends on:
+| Input | Intra-op width | Measured |
+|---|---|---|
+| 9-word text | 1 | 16.8 ms |
+| 9-word text | 10 | ~51 ms |
+| ~500-token text | 1 | ~652 ms |
 
-- **Sequence length.** Shorter sequences are faster (fewer attention computations).
-- **CPU load.** Concurrent inferences contend for SIMD execution units.
-- **Cache state.** First inference after model load is slower due to cold caches; warm steady state is faster.
+Those are measurements of one machine, not a contract. Variability depends on:
 
-For p99 latency, the dominant factor is concurrent load. A heavily-loaded server with 16 cores all doing inference will see p99 of 15–25 ms; a lightly-loaded server stays at p50 ≈ 7 ms.
+- **Sequence length.** Attention is quadratic in it, and a batch pays for its longest row.
+- **Intra-op width.** Wider is slower here, not faster (§19).
+- **CPU contention.** Every shard embeds on its own core; a shard competing with work placed on that core slows down.
+
+**No p99 has ever been measured.** Every percentile named anywhere in this chapter is a design target. Size the write path by measuring the deployment ([`../08_storage/03_write_path.md`](../08_storage/03_write_path.md) §14).
 
 ### 19. Concurrency
 
@@ -283,20 +288,26 @@ Multiple Glommio executors can call inference concurrently. Each call leaves its
 
 The offload is the contract, not an optimisation. A caller with no reactor to protect wants the dispatcher directly; the off-reactor helpers refuse loudly rather than quietly blocking the calling thread for the duration of a forward pass.
 
-#### Intra-op width is placement, not configuration
+#### Intra-op width is one number, settled once at startup
 
-**Parallelism comes from shards, not from splitting one forward pass.** Candle chooses the matmul split count itself and offers no setter, while the gemm layer hands the pieces to whichever Rayon pool is current. That pool is the only place the shard's placement can be applied, so the forward pass runs inside a Rayon pool whose purpose is to *confine* the fan-out to the shard's own core rather than to provide parallelism.
+**Parallelism comes from shards, not from splitting one forward pass.** Two independent consumers decide how wide a pass fans out, and both read the same environment variable:
 
-The pool is **thread-local to the blocking thread**, and its width is `available_parallelism()` evaluated on that thread. Both properties follow from the shard's placement rather than from a constant or an environment variable:
+- **Candle** picks the matmul split count itself through `get_num_threads`, which consults `RAYON_NUM_THREADS` and otherwise falls back to the host's core count. It exposes no setter, so no in-process call can narrow the split any other way.
+- **Rayon**, whose pool the gemm layer hands the pieces to. A pool built with no explicit width reads the same variable.
 
-- There is **no thread-count knob**: no config key, no compiled-in cap, and nothing read from the environment. A width is not a policy choice; it is a reading of where the thread was placed, and anything an operator could set would be a worse answer than the one the placement already gives.
-- The width is passed explicitly, and that explicitness is load-bearing: without it Rayon reads `RAYON_NUM_THREADS` from the environment, and the width must be the thread's, not the environment's.
-- The pool's workers inherit the blocking thread's CPU affinity mask, so placement follows too. A shard pinned to one CPU gets a pool confined to that CPU.
-- One pool **per blocking thread**, not one per process. `install()` runs the closure on the pool's workers and blocks the caller, so a process-global single-worker pool would funnel every shard's embeds through one worker and serialize embedding across the whole process. Per-thread pools keep shards independent. Each is built once per thread and reused.
+Aiming both at one number is the mechanism. The server writes `RAYON_NUM_THREADS` exactly once, before the model loads and before any shard spawns (`crates/brain-server/src/machine.rs:255-275`), to `available_parallelism() / shard_count`, floored at 1. That is the cores a single pass may claim given the shards competing for them — one at the default shard count of one per core less one, five for two shards on ten cores. A machine whose core count cannot be read lands on 1.
+
+Why one shared number rather than two settings: measured on 10 cores, one shard, `ENCODE` through the real dispatch path, with the Rayon width and candle's split varied independently — 10 and 10 gave a p50 of 46.0 ms, 10 and 1 gave 26.4 ms, 1 and 10 gave 30.2 ms, and 1 and 1 gave 20.7 ms. Narrowing either half alone leaves most of the difference unclaimed, and two settings that can disagree is the slowest arrangement of the four.
+
+The write is the process's **only** environment mutation and happens while it is still single-threaded, so no thread can be reading the variable as it changes. Both consumers latch it: a Rayon pool fixes its width when it is built and never consults the variable again.
+
+The pool itself is **thread-local to the blocking thread** (`crates/brain-ops/src/embedding.rs:49-53`), not one per process. `install()` runs the closure on the pool's workers and blocks the caller, so a process-global single-worker pool would funnel every shard's embeds through one worker and serialize embedding across the whole process. Per-thread pools keep shards independent; each is built on that thread's first embed and reused. Building it lazily is also why the variable must be written before a shard first embeds.
+
+There is **no operator knob**. No `[embedder]` key reaches the width, and `RAYON_NUM_THREADS` set in the deployment's environment is overwritten at startup.
 
 #### What the width is worth
 
-Measured by the process-oriented contention harness (`brain-server/benches/embed_contention.rs`) on a 10-CPU box. Because the width is derived rather than configured, there is no width to sweep in production; the harness reports the width the derivation produced alongside what it measured.
+Measured by the process-oriented contention harness (`crates/brain-server/benches/embed_contention.rs`) on a 10-CPU box. Because the width is derived from the machine and the shard count rather than configured, there is no width to sweep in production; the harness reports the width the derivation produced alongside what it measured.
 
 Isolated embedding throughput, embeds per second across all shards:
 
@@ -311,9 +322,15 @@ Shard-side scheduling latency is unaffected by a concurrent embed: p95 inflation
 
 The harness probe is a multiply-accumulate sweep over a resident 384-float buffer, shaped like an HNSW distance computation. It shows whether embedding work takes CPU from a shard reactor; it models neither redb page-cache pressure, Tantivy I/O, nor memory-bandwidth contention.
 
-CPU inference is not internally batched. Each request goes through the model independently. CPU batching has marginal benefits at small batch sizes and adds complexity; it is not used.
+#### CPU inference *is* batched, on the request path
 
-Batching is where the GPU path would earn its keep — gathering in-flight requests within a small time window and submitting them together ([`04_batching_gpu.md`](04_batching_gpu.md)). That path is not available (§14.2), so no deployment batches.
+Where throughput comes from on a loaded shard is not a wider split — it is collecting the texts already waiting on that shard into one forward pass. `ENCODE` goes through a per-shard batch window that does exactly that (`crates/brain-ops/src/embedding.rs:204-233`), capped at 32 texts, with **one batch inside the model at a time**. A full thirty-two-text pass costs about three quarters of what its rows cost separately, and per-text cost is flat from about eight rows on, so collecting the waiting texts buys a bounded saving — a fraction of a pass, not a multiple of the throughput.
+
+The window is **adaptive without a timer**: a batch is exactly what arrived during the previous forward pass. A lone request under no load collects a batch of one and waits on nothing; a saturated shard turns most of each pass into extra rows instead of extra passes. [`04_batching_gpu.md`](04_batching_gpu.md) §3 specifies the mechanism.
+
+Only `ENCODE` uses it. `RECALL` / `PLAN` / `REASON` cues, entity canonical names and the worker-side embeds take the single-text path, where the cue cache is what absorbs repeats.
+
+A GPU would widen the same idea much further ([`04_batching_gpu.md`](04_batching_gpu.md) §1–§2), and that path is not available (§14.2).
 
 ### 20. Inference errors
 
@@ -323,8 +340,9 @@ Batching is where the GPU path would earn its keep — gathering in-flight reque
 - `TensorBuild` — building one of the BERT input tensors from the token ids failed. Kept distinct from a forward-pass failure because it happens at tensor-construction time.
 - `NumericFailure` — the forward pass returned a pathological vector: NaN, Inf, or a norm too near zero to normalize. Detected after inference by the norm check; the embedding is rejected rather than stored, and logged for investigation.
 - `OutputDimMismatch { expected, got }` — the model's output dimension is not `VECTOR_DIM` (384). Almost always means the model directory points at a non-BGE-small model.
+- `BatchFailed` — this text shared a forward pass with others and that pass failed, or the pass returned a different number of rows than the batch had texts. One pass is one fate: the underlying error cannot be handed to more than one requester, so every request in the batch receives this variant carrying the original message. The row-count mismatch fails the whole batch deliberately — pairing rows to requesters by position when the counts disagree is the silent corruption this path must never produce.
 
-There is no queue-depth rejection at the embedding-layer entry and no `ServiceUnavailable`. Concurrency is bounded structurally instead: one in-flight embed per shard, each on that shard's blocking thread, confined to that shard's core (§19). A saturated shard slows down; it does not shed embeds.
+There is no queue-depth rejection at the embedding-layer entry and no `ServiceUnavailable`. Concurrency is bounded structurally instead: one batch inside the model per shard, on that shard's blocking thread, confined to that shard's core (§19). Texts past that wait in the shard's embed queue and join the next batch. A saturated shard slows down; it does not shed embeds.
 
 Load-time variants (`ModelPathInvalid`, `ConfigRead` / `ConfigParse`, `TokenizerRead` / `TokenizerParse`, `WeightsMissing`, `WeightsLoad`, `WeightsHash`, `UnsupportedDevice`, `WarmupFailed`) all fail shard spawn rather than degrading it.
 
@@ -336,11 +354,15 @@ At startup:
 1. Read `config.json` for model architecture parameters.
 2. Read `tokenizer.json` for the tokenizer (raw bytes for the fingerprint, and the tokenizer instance, from the same path).
 3. Load weights from `model.safetensors`. Nothing else is accepted (§23).
-4. Compute the model fingerprint (BLAKE3 over a canonical form of model + tokenizer + version metadata).
-5. Build the model on CPU.
-6. Run warm-up inferences — `warmup_iters`, default 3 — to eagerly initialize caches.
+4. Compute the model fingerprint — BLAKE3 over `config.json`, `tokenizer.json`, the weights' own BLAKE3, the vector dimension and the normalize flag ([`05_fingerprinting.md`](05_fingerprinting.md) §3). The weights file is stream-hashed in 64 KiB chunks so hashing does not need a second copy in memory.
+5. Build the model on CPU from the safetensors tensors.
+6. Run warm-up inferences — `warmup_iters`, default 3 — on a minimal `[CLS] [SEP]` input, discarding the result.
 
-The full startup is typically 1–3 seconds. Every step fails shard spawn rather than degrading it.
+Startup is dominated by step 3's full-file weight read and step 6's passes. Every step fails shard spawn rather than degrading it.
+
+The loader also runs a friendly pre-check one layer up: before it is called, the three required files are existence-checked by name so a missing file is reported as a path rather than as a candle diagnostic (`crates/brain-server/src/lib.rs:441-446`).
+
+The model is loaded **once per process**, not once per shard, and shared through `Arc<ModelHandle>`.
 
 ### 22. Reload and hot-swap
 
@@ -363,14 +385,14 @@ The weights file's bytes are hashed into the model fingerprint at load, which is
 
 ### 24. Deterministic inference
 
-For a given input, the model is deterministic — repeated inference produces the same vector. The cue cache depends on this.
+For a given input on a given machine, the model is deterministic — repeated inference produces the same vector. The cue cache depends on this, and so does the boot-time entity-HNSW fallback, which re-embeds canonical names and expects to reproduce the vector that was indexed.
 
 Caveats:
 
-- **CPU vs GPU** may produce slightly different outputs due to different rounding modes. For most retrieval purposes, the difference is negligible (cosine similarity changes in the 6th–8th decimal place).
-- **Different CPU instruction sets** (AVX-512 vs AVX2) may produce slightly different outputs. Same negligibility.
+- **Different CPU instruction sets** (AVX-512 vs AVX2, x86_64 vs aarch64) may produce slightly different outputs from different summation orders. Cosine similarity changes in the 6th–8th decimal place.
+- **A different intra-op width** changes how a matmul is split and therefore the summation order, with the same magnitude of effect. The width is derived from the machine and the shard count (§19), so it is stable for a given deployment but not across deployments.
 
-CPU and GPU are not made bit-identical. They are treated as equivalent for the cache (the same fingerprint maps to either device's output; inconsistency between cached and freshly-computed vectors is accepted as noise).
+Brain makes no bit-identity promise across machines. It does promise determinism within one process, which is the property the cache and the rebuild paths rely on.
 
 ## L2 Normalization
 
@@ -421,87 +443,71 @@ But "approximately" isn't good enough. The norm typically falls in [0.95, 1.05].
 
 ### 28. Implementation
 
+`l2_normalize_in_place` (`crates/brain-embed/src/model/forward.rs:44-55`) normalizes in place and returns the **pre-normalization** norm, so the caller — not the helper — decides whether to reject:
+
 ```rust
-fn l2_normalize(v: &mut [f32; 384]) {
+pub fn l2_normalize_in_place(v: &mut [f32; VECTOR_DIM]) -> f32 {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
     let norm = norm_sq.sqrt();
-
-    if norm < 1e-8 {
-        // Pathological: zero vector. Should never happen post-inference,
-        // but defensive: leave as-is and let downstream handle.
-        return;
+    if norm < ZERO_NORM_EPS {
+        return norm;          // contents untouched; caller must check
     }
-
-    let inv_norm = 1.0 / norm;
+    let inv = 1.0 / norm;
     for x in v.iter_mut() {
-        *x *= inv_norm;
+        *x *= inv;
     }
+    norm
 }
 ```
 
-SIMD-accelerated versions exist for AVX2 and NEON; they are used on supported architectures. The non-SIMD version is the reference.
+`ZERO_NORM_EPS` is `1e-8`. Below it the contents are left exactly as they were and the small norm is returned; `forward_pooled` turns that into `NumericFailure` (§20) rather than storing a vector it could not normalize.
 
-Cost: ~50 ns on modern CPU. Negligible compared to the 5–10 ms of inference.
+This is a plain scalar loop. There is no hand-written SIMD variant and no architecture-specific path — the compiler's auto-vectorization is the whole of the optimization, and at 384 elements against a transformer forward pass the cost does not justify more.
 
-### 29. Pre vs post normalization
+### 29. Where normalization sits
 
-A subtle point: should normalization happen before or after the model's projection layer?
+Normalization happens **after pooling**, inside `forward_pooled`, on the `[CLS]` row. There is no projection layer to sit before or after (§10) — pooling is the last thing the model does and normalization is the first thing Brain does.
 
-The bge-small-en-v1.5 model outputs are already roughly normalized — meaning the projection layer is trained to produce normalizable vectors. Normalization happens **after** the model's output, which:
+That placement is the single point where a vector enters Brain's storage and indexing, which is what makes the unit-norm invariant checkable: every stored vector and every query vector passed through this one function, or through `ENCODE_VECTOR_DIRECT`'s validation (§30).
 
-- Doesn't affect retrieval quality.
-- Gives guaranteed unit norm.
-- Costs ~50 ns.
+### 30. Validation on input
 
-Some literature suggests normalizing before downstream operations rather than after the model. For this use case, post-output normalization is the right place — it's the single point where vectors enter Brain's storage and indexing.
+For `ENCODE_VECTOR_DIRECT` (clients submitting their own vectors), the handler runs three checks before anything else happens, in this order (`crates/brain-ops/src/handlers/encode_vector_direct.rs:64-93`):
 
-### 30. Norm validation on input
+1. **Dimension.** `vector.len()` must equal `VECTOR_DIM`. The error names both the supplied and the server's dimension.
+2. **Finiteness.** Every element must be finite; a vector containing NaN or Inf is refused with a message saying so.
+3. **Unit norm.** The L2 norm must lie inside the unit-norm tolerance. The error carries the computed norm so the caller can see how far off its pipeline is.
 
-For `ENCODE_VECTOR_DIRECT` (clients submitting their own vectors), the norm is validated:
+A zero vector fails check 3, since its norm is 0.
 
-```rust
-const NORM_TOLERANCE: f32 = 1e-3;
+All three are **validation refusals**, not a distinct error family: there is no `InvalidVector` type in the engine, and no per-check error name a client can match on. The refusal arrives as a validation-category error with the message above.
 
-fn validate_unit_norm(v: &[f32; 384]) -> Result<(), InvalidVector> {
-    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
-    let norm = norm_sq.sqrt();
+Client vectors are **not** auto-normalized. A non-unit vector is a bug in the caller's pipeline, and a vector normalized on the caller's behalf would rank against the stored set as though it had always been right, hiding the bug. Refusing catches it on the first write.
 
-    if (norm - 1.0).abs() > NORM_TOLERANCE {
-        return Err(InvalidVector::NotNormalized { norm });
-    }
-    Ok(())
-}
-```
+### 31. There is no validation on read
 
-The tolerance (1e-3) accommodates floating-point precision while catching gross errors (a vector with norm 0.5 or 1.5 is clearly not normalized).
+A vector read from the arena or from redb is used as it stands. Nothing recomputes its norm, nothing recomputes its slot CRC, and nothing re-embeds it:
 
-If a client submits a non-unit vector, the request is rejected with `InvalidVector::NotNormalized`. The error includes the actual norm so the client can debug.
+- **On the search path**, by design — a norm check per candidate would cost more than the distance computation it guards.
+- **In the background**, because no worker does it. None of the 29 `WorkerKind` variants scans arena slots or vectors; `EdgeScrub` walks the edge tables, not the arena. A slot's `metadata_crc32c` is written on every slot write and verified by nothing on a running server.
 
-Client vectors are not auto-normalized. The reasoning: if the client supplies a non-unit vector, that's a bug in their pipeline, not something to silently fix. The strict policy catches mistakes early.
+The consequence is stated plainly in [`../08_storage/07_failure_modes.md`](../08_storage/07_failure_modes.md) §5: a bit flip in a stored vector is not detected.
 
-### 31. Norm validation on read
+### 32. NaN and Inf
 
-When a vector is read from the arena (during HNSW search, attractor dynamics, etc.), the norm is optionally re-validated. By default, this is **off** on the hot path — too expensive for every read.
+A non-finite element is refused at both entry points and nowhere else:
 
-The integrity-check worker periodically scans vectors and validates norms. Vectors with bad norms are flagged for re-embedding. See [15. Background Workers](../15_background_workers/00_purpose.md) §Integrity.
-
-### 32. NaN and Inf handling
-
-Vectors with NaN or Inf elements are invalid. These are detected:
-
-- During normalization: dividing by NaN propagates NaN; the result is rejected.
-- On client input (`ENCODE_VECTOR_DIRECT`): explicit check rejects vectors containing NaN/Inf.
-
-Errors return `InvalidVector::ContainsNaN` or `InvalidVector::ContainsInf`.
+- **From the model**: `forward_pooled` scans the pooled row before normalizing and returns `NumericFailure` naming the offending row and element index (§20). Dividing by a NaN norm is never reached.
+- **From clients**: `ENCODE_VECTOR_DIRECT`'s check 2 (§30).
 
 ### 33. Zero vectors
 
-A zero vector (all elements 0.0) has zero norm and is undefined under normalization. Zero vectors are refused:
+A zero vector has zero norm and is undefined under normalization. It is refused at both entry points:
 
-- **From the model:** if the model emits an exact-zero output, something is wrong. Log and reject.
-- **From clients:** `ENCODE_VECTOR_DIRECT` with a zero vector is rejected with `InvalidVector::ZeroVector`.
+- **From the model**: the pre-normalization norm comes back below `ZERO_NORM_EPS` (`1e-8`), the contents are left untouched, and `forward_pooled` returns `NumericFailure` naming the norm. The vector is not stored.
+- **From clients**: it fails the unit-norm check (§30).
 
-In practice, well-trained models never emit exact zero vectors for reasonable inputs.
+In practice a well-trained model never emits an exact zero vector for a reasonable input; the guard exists so that if one ever does, the failure is loud rather than a division by zero propagated into the index.
 
 ### 34. Norm drift over operations
 

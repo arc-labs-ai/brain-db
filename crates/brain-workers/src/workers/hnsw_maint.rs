@@ -9,19 +9,23 @@
 //!   4. Publishes the new epoch via `SharedHnsw::flush_with_rebuild`,
 //!      which atomically swaps main and drains pending in one step.
 //!
-//! ## v1 deviations (documented)
+//! ## What the decision does not use
 //!
-//! - **No `recall_estimate`**: query-sample logging is not yet wired.
-//!   The worker stamps `recall_estimate = 1.0` so the recall-based
-//!   thresholds never fire; `decide_action` is still tested for them
-//!   via pure-function tests.
-//! - **No catch-up phase**: wants WAL replay between build-start LSN
-//!   and swap; no WAL is wired yet.
-//! - **No partial rebuild**: is an open question.
-//! - **No `ann.rebuild_max_memory_gb` cap**: server config.
-//! - **Default [`DisabledRebuildSource`]**: production deployments
-//!   inject an arena-backed source. Until then, the worker collects +
-//!   logs but doesn't rebuild.
+//! - **`recall_estimate` is always `1.0`.** Nothing samples queries to
+//!   measure recall, so the worker stamps `1.0` and the recall-based
+//!   thresholds can never fire. `decide_action` still honours them, and
+//!   pure-function tests cover that, but a rebuild in a running shard is
+//!   only ever triggered by the tombstone thresholds.
+//! - **No catch-up phase.** A rebuild folds in the `SharedHnsw` pending
+//!   buffer and nothing else; there is no WAL replay between
+//!   build-start and swap.
+//! - **Rebuilds are whole-index.** There is no partial rebuild and no
+//!   memory cap on one.
+//!
+//! A shard injects a real [`RebuildSource`] — `ArenaRebuildSource` over
+//! the per-shard arena, falling back to a redb-backed source. With the
+//! default [`DisabledRebuildSource`] the worker collects stats and logs
+//! a decision but never rebuilds.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -49,13 +53,12 @@ pub struct IndexStats {
     /// `tombstone_count / total_entries`, with `total_entries == 0`
     /// mapped to 0.0.
     pub tombstone_ratio: f32,
-    /// — sampled recall@K estimate. v1 always
-    /// `1.0` (no query-sample logging yet).
+    /// Sampled recall@K estimate. Nothing measures it, so the worker
+    /// always stamps `1.0` and the recall thresholds never fire.
     pub recall_estimate: f32,
 }
 
-/// — configurable thresholds for the decision
-/// function.
+/// Configurable thresholds for the rebuild decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RebuildThresholds {
     pub tombstone_full_rebuild: f32,
@@ -104,7 +107,8 @@ pub fn decide_action(stats: IndexStats, t: RebuildThresholds) -> Action {
 
 #[derive(Debug, Error)]
 pub enum RebuildSourceError {
-    /// v1 default. No arena → no per-id vector lookup → no rebuild.
+    /// The source cannot supply vectors by id, so no rebuild is
+    /// possible. What [`DisabledRebuildSource`] always returns.
     #[error("rebuild source disabled")]
     Disabled,
     #[error("rebuild source failed: {0}")]

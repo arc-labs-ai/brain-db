@@ -18,7 +18,7 @@ use brain_core::{MemoryKind, PredicateId, RelationTypeId, SpaceId};
 use brain_index::Direction as GraphDirection;
 
 use crate::retrieval::filters::FilterChain;
-use crate::retrieval::fusion::{FusionMethod, DEFAULT_K};
+use crate::retrieval::fusion::DEFAULT_K;
 use crate::retrieval::router::{
     route, GraphAnchorMode, PerRetrieverWeights, QueryRequest, RetrievalProfile, Retriever,
     RoutingDecision, TimeRange,
@@ -156,7 +156,6 @@ pub enum PreFilter {
 pub struct FusionStep {
     pub k: u32,
     pub weights: PerRetrieverWeights,
-    pub method: FusionMethod,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -382,24 +381,7 @@ fn build_fusion_step(
         },
     };
 
-    FusionStep {
-        k,
-        weights,
-        method: fusion_method_from_config(),
-    }
-}
-
-/// Deploy-time fusion-method selector. Defaults to RRF (the
-/// score-scale-invariant rank fusion the spec mandates as the default);
-/// `[retrieval] fusion_method = "relative"|"zscore"` opts into the score-aware
-/// strategies so they can be A/B'd on a fixed corpus. Sourced from the parsed
-/// deploy config (installed at boot); an unrecognized value falls back to RRF.
-fn fusion_method_from_config() -> FusionMethod {
-    match brain_core::RetrievalTuning::active().fusion_method.trim() {
-        "relative" | "relative_score" => FusionMethod::RelativeScore,
-        "zscore" | "relative_zscore" => FusionMethod::RelativeScoreZScore,
-        _ => FusionMethod::Rrf,
-    }
+    FusionStep { k, weights }
 }
 
 fn router_weights_from(retrievers: &[PlannedRetriever]) -> PerRetrieverWeights {

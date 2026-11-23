@@ -1,6 +1,6 @@
 # 13.06 Post-Processing (Enrichment, Rerank, Traversal)
 
-> **TL;DR.** Three post-processing stages applied after RRF fusion and before final response: per-hit enrichment (attach entities / statements / relations to each hit via the include_graph side-channel, opt-in via the request flag), cross-encoder rerank (`BAAI/bge-reranker-base`) over the top-50, **off by default and not part of the current release** — gated by the deploy-time `[rerank] enabled` load switch, with no per-request toggle — and multi-hop relation traversal with depth caps and cycle detection.
+> **TL;DR.** Three post-processing stages applied after RRF fusion and before final response: per-hit enrichment (attach entities / statements / relations to each hit via the include_graph side-channel, opt-in via the request flag), cross-encoder rerank (`BAAI/bge-reranker-base`) over the top-50 — **no cross-encoder ships, so this stage never runs**; the `[rerank] enabled` switch defaults false and enabling it without a model on disk refuses the boot, and there is no per-request toggle — and multi-hop relation traversal with depth caps and cycle detection.
 
 ## Per-Hit Enrichment
 
@@ -194,7 +194,7 @@ Per call:
 
 Two degradations are deliberate. A flat batch (every logit equal) collapses the rerank term to 0 for every item, so the fused order simply wins. A score/candidate length mismatch skips the rerank entirely with a warning rather than applying it partially, since a partial application would silently treat unscored candidates as worst-in-batch.
 
-Step 3 is the cost driver. On CPU, 50 pairs through bge-reranker-base land at ~6-9 ms p99 at typical text lengths. Like the embedder figure in §13/03, this is a per-core model-inference cost and is the number in this file most sensitive to the host it was measured on.
+Step 3 would be the cost driver. **No figure is given, because none can be: no cross-encoder ships, so this stage has never run and nothing about it has been measured.** An operator who supplies a model should expect the cost to be a per-core model-inference cost over 50 pairs, scaling with text length and with that core's throughput, and should measure it on their own host before relying on a number.
 
 ## Latency budget
 

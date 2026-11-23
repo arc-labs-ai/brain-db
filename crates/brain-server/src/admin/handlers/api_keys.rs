@@ -1,4 +1,4 @@
-//! Admin HTTP routes for scope-bound API keys (W2.5).
+//! Admin HTTP routes for scope-bound API keys.
 //!
 //! Three actions:
 //!

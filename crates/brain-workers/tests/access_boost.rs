@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
@@ -32,11 +32,14 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -308,15 +311,29 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         // actually produce vectors.
         struct MockDispatcher;
         impl Dispatcher for MockDispatcher {
-            fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                let mut v = [0.0f32; VECTOR_DIM];
-                for (i, b) in text.as_bytes().iter().enumerate() {
-                    v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
-                }
-                Ok(v)
+            fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    let mut v = [0.0f32; VECTOR_DIM];
+                    for (i, b) in text.as_bytes().iter().enumerate() {
+                        v[i % VECTOR_DIM] += f32::from(*b) / 255.0;
+                    }
+                    Ok(v)
+                })
             }
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                texts.iter().map(|t| self.embed(t)).collect()
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]

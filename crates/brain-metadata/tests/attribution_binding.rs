@@ -20,7 +20,7 @@ use brain_core::{
     NodeRef, SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
 };
 use brain_metadata::attribution::{
-    attribution_admits, memory_binding, AttributionVerdict, MemoryBinding,
+    attribution_admits, memory_binding, person_anchors, AttributionVerdict, MemoryBinding,
 };
 use brain_metadata::entity::ops::entity_put;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -51,17 +51,53 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 }
 
 fn put_entity(db: &redb::Database, name: &str) -> EntityId {
+    put_typed_entity(db, name, EntityTypeId(1))
+}
+
+fn put_typed_entity(db: &redb::Database, name: &str, entity_type: EntityTypeId) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.begin_write().unwrap();
     entity_put(
         &wtxn,
         scope(),
         SessionId::DEFAULT,
-        &Entity::new_active(id, EntityTypeId(1), name.into(), name.into(), T0),
+        &Entity::new_active(id, entity_type, name.into(), name.into(), T0),
     )
     .unwrap();
     wtxn.commit().unwrap();
     id
+}
+
+#[test]
+fn person_anchors_returns_only_person_entities() {
+    let (_dir, md) = open_db();
+    let db = md.db();
+    let person = put_entity(db, "Melanie");
+    let event = put_typed_entity(db, "Race", EntityTypeId(4));
+    let rtxn = db.begin_read().unwrap();
+
+    assert_eq!(
+        person_anchors(&rtxn, &set(&[person, event])),
+        set(&[person])
+    );
+}
+
+#[test]
+fn person_anchors_returns_empty_for_only_event_entities() {
+    let (_dir, md) = open_db();
+    let event = put_typed_entity(md.db(), "Race", EntityTypeId(4));
+    let rtxn = md.db().begin_read().unwrap();
+
+    assert!(person_anchors(&rtxn, &set(&[event])).is_empty());
+}
+
+#[test]
+fn person_anchors_returns_empty_for_an_unwritten_entity() {
+    let (_dir, md) = open_db();
+    let unwritten = EntityId::new();
+    let rtxn = md.db().begin_read().unwrap();
+
+    assert!(person_anchors(&rtxn, &set(&[unwritten])).is_empty());
 }
 
 /// Write one statement citing `memory` as evidence. `mutate` is handed the

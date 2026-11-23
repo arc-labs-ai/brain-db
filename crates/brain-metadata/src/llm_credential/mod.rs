@@ -1,10 +1,19 @@
-//! Tenant LLM provider credential store.
+//! Tenant provider credential store.
 //!
-//! A tenant registers their own OpenAI or Anthropic key and Brain's
-//! extraction and HyPE stages bill to it. The store lives in its own redb
-//! file, independent of the per-shard metadata database, because every shard
-//! resolves credentials for the namespaces it processes writes for and there
-//! is exactly one answer per scope for all of them.
+//! A tenant registers their own provider keys here: a chat key the extraction
+//! and HyPE stages bill to, and an embedding key every write and every
+//! semantic read bills to. The store lives in its own redb file, independent
+//! of the per-shard metadata database, because every shard resolves
+//! credentials for the namespaces it processes writes for and there is exactly
+//! one answer per scope and purpose for all of them.
+//!
+//! # One credential per purpose
+//!
+//! A scope holds one credential per [`CredentialPurpose`], so registering an
+//! embedding key never displaces the chat key the same tenant's derivation
+//! depends on. The purpose is also authenticated into the seal, so a chat row
+//! cannot be opened as an embedding credential and signed into a request to an
+//! embedding endpoint.
 //!
 //! # Writes land exactly, reads walk the ladder
 //!
@@ -27,7 +36,9 @@ use parking_lot::RwLock;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use zeroize::Zeroizing;
 
-use crate::tables::llm_credential::{LlmCredentialRow, LLM_CREDENTIALS_TABLE};
+use crate::tables::llm_credential::{
+    CredentialPurpose, LlmCredentialRow, ProviderKind, LLM_CREDENTIALS_TABLE,
+};
 use crate::tables::scope::{space_chain, DeclScope, SPACE_BASE};
 
 /// Errors returned by the credential store.
@@ -121,6 +132,30 @@ impl LlmCredentialDb {
     }
 }
 
+/// Everything a registration supplies about one key.
+///
+/// Three of the four are strings, and a call site that transposed `provider`
+/// and `model` would seal cleanly and then fail every request made with the
+/// credential, so they travel named rather than positional.
+///
+/// No `Debug`. This holds a plaintext provider key, and a derived `Debug` is
+/// one tracing call away from putting it in a log line.
+pub struct CredentialWrite<'a> {
+    /// What the key may be spent on.
+    pub purpose: CredentialPurpose,
+    /// The wire dialect this endpoint speaks.
+    pub kind: ProviderKind,
+    /// The tenant's own label for this credential.
+    pub provider: &'a str,
+    /// Everything a request path is appended to.
+    pub base_url: &'a str,
+    /// The model the work runs on. For an embedding credential this comes
+    /// from the deployment's embedding configuration, never from the tenant.
+    pub model: &'a str,
+    /// The plaintext key, sealed before the call that carries this returns.
+    pub api_key: &'a str,
+}
+
 /// A resolved credential together with its opened provider key.
 ///
 /// The key is in a wrapper that clears itself on drop, so it lives only as
@@ -131,7 +166,11 @@ pub type OpenedCredential = (CredentialStatus, Zeroizing<Vec<u8>>);
 /// key is in place, never enough to use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialStatus {
+    /// What this key may be spent on.
+    pub purpose: CredentialPurpose,
+    pub kind: ProviderKind,
     pub provider: String,
+    pub base_url: String,
     pub model: String,
     pub fingerprint: String,
     pub created_at_unix_nanos: u64,
@@ -142,9 +181,12 @@ pub struct CredentialStatus {
 }
 
 impl CredentialStatus {
-    fn from_row(row: &LlmCredentialRow, space: [u8; 16]) -> Self {
+    fn from_row(row: &LlmCredentialRow, space: [u8; 16], purpose: CredentialPurpose) -> Self {
         Self {
+            purpose,
+            kind: row.kind,
             provider: row.provider.clone(),
+            base_url: row.base_url.clone(),
             model: row.model.clone(),
             fingerprint: row.fingerprint.clone(),
             created_at_unix_nanos: row.created_at_unix_nanos,
@@ -153,11 +195,11 @@ impl CredentialStatus {
     }
 }
 
-/// Register (or replace) the credential at exactly `scope`.
+/// Register (or replace) the credential for `purpose` at exactly `scope`.
 ///
-/// The key is sealed against the scope's namespace and the provider, so the
-/// stored row cannot be moved to another tenant or another provider and still
-/// open.
+/// The key is sealed against the scope's namespace, the provider and the
+/// purpose, so the stored row cannot be moved to another tenant, another
+/// provider or another purpose and still open.
 ///
 /// # Errors
 /// [`LlmCredentialError`] on a storage failure or if sealing fails.
@@ -165,33 +207,38 @@ pub fn llm_credential_put(
     wtxn: &WriteTransaction,
     ring: &KeyRing,
     scope: DeclScope<'_>,
-    provider: &str,
-    model: &str,
-    api_key: &str,
+    write: CredentialWrite<'_>,
     now_unix_nanos: u64,
 ) -> Result<CredentialStatus, LlmCredentialError> {
+    let purpose = write.purpose;
     let sealed = ring.seal(
-        api_key.as_bytes(),
+        write.api_key.as_bytes(),
         Binding {
             namespace: scope.namespace(),
-            provider,
+            provider: write.provider,
+            purpose: purpose.as_str(),
         },
     )?;
 
     let row = LlmCredentialRow {
-        provider: provider.to_string(),
-        model: model.to_string(),
+        kind: write.kind,
+        provider: write.provider.to_string(),
+        base_url: write.base_url.to_string(),
+        model: write.model.to_string(),
         sealed,
-        fingerprint: brain_crypto::fingerprint(api_key),
+        fingerprint: brain_crypto::fingerprint(write.api_key),
         created_at_unix_nanos: now_unix_nanos,
     };
 
     {
         let mut t = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-        t.insert(&(scope.namespace(), scope.space_id()), &row)?;
+        t.insert(
+            &(scope.namespace(), scope.space_id(), purpose.as_u8()),
+            &row,
+        )?;
     }
 
-    Ok(CredentialStatus::from_row(&row, scope.space_id()))
+    Ok(CredentialStatus::from_row(&row, scope.space_id(), purpose))
 }
 
 /// What is installed at exactly `scope`, without walking the ladder.
@@ -205,10 +252,13 @@ pub fn llm_credential_put(
 pub fn llm_credential_get_exact(
     rtxn: &ReadTransaction,
     scope: DeclScope<'_>,
+    purpose: CredentialPurpose,
 ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
     let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-    Ok(t.get(&(scope.namespace(), scope.space_id()))?
-        .map(|v| CredentialStatus::from_row(&v.value(), scope.space_id())))
+    Ok(
+        t.get(&(scope.namespace(), scope.space_id(), purpose.as_u8()))?
+            .map(|v| CredentialStatus::from_row(&v.value(), scope.space_id(), purpose)),
+    )
 }
 
 /// The credential a caller in `space` resolves, walking narrowest-first.
@@ -219,11 +269,12 @@ pub fn llm_credential_resolve(
     rtxn: &ReadTransaction,
     namespace: &str,
     space: [u8; 16],
+    purpose: CredentialPurpose,
 ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
     let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(v) = t.get(&(namespace, sp))? {
-            return Ok(Some(CredentialStatus::from_row(&v.value(), sp)));
+        if let Some(v) = t.get(&(namespace, sp, purpose.as_u8()))? {
+            return Ok(Some(CredentialStatus::from_row(&v.value(), sp, purpose)));
         }
     }
     Ok(None)
@@ -242,19 +293,21 @@ pub fn llm_credential_open(
     ring: &KeyRing,
     namespace: &str,
     space: [u8; 16],
+    purpose: CredentialPurpose,
 ) -> Result<Option<OpenedCredential>, LlmCredentialError> {
     let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(v) = t.get(&(namespace, sp))? {
+        if let Some(v) = t.get(&(namespace, sp, purpose.as_u8()))? {
             let row = v.value();
             let key = ring.open(
                 &row.sealed,
                 Binding {
                     namespace,
                     provider: &row.provider,
+                    purpose: purpose.as_str(),
                 },
             )?;
-            return Ok(Some((CredentialStatus::from_row(&row, sp), key)));
+            return Ok(Some((CredentialStatus::from_row(&row, sp, purpose), key)));
         }
     }
     Ok(None)
@@ -271,14 +324,21 @@ pub fn llm_credential_open(
 pub fn llm_credential_delete(
     wtxn: &WriteTransaction,
     scope: DeclScope<'_>,
+    purpose: CredentialPurpose,
 ) -> Result<bool, LlmCredentialError> {
     let mut t = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-    let existed = t.remove(&(scope.namespace(), scope.space_id()))?.is_some();
+    let existed = t
+        .remove(&(scope.namespace(), scope.space_id(), purpose.as_u8()))?
+        .is_some();
     Ok(existed)
 }
 
-/// Every scope in `namespace` that has a credential of its own, narrowest
-/// scopes included. The namespace base is reported as [`SPACE_BASE`].
+/// Every credential `namespace` owns, for every scope and every purpose.
+/// The namespace base is reported as [`SPACE_BASE`].
+///
+/// A row whose stored purpose this build does not serve is skipped: it cannot
+/// be opened under any binding this build can construct, so reporting it as a
+/// usable credential would be a lie.
 ///
 /// # Errors
 /// [`LlmCredentialError`] on a storage failure.
@@ -288,13 +348,15 @@ pub fn llm_credential_list(
 ) -> Result<Vec<CredentialStatus>, LlmCredentialError> {
     let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
     let mut out = Vec::new();
-    for entry in t.range((namespace, SPACE_BASE)..=(namespace, [0xffu8; 16]))? {
+    for entry in t.range((namespace, SPACE_BASE, u8::MIN)..=(namespace, [0xffu8; 16], u8::MAX))? {
         let (k, v) = entry?;
-        let (ns, sp) = k.value();
+        let (ns, sp, raw_purpose) = k.value();
         if ns != namespace {
             break;
         }
-        out.push(CredentialStatus::from_row(&v.value(), sp));
+        if let Some(purpose) = CredentialPurpose::from_u8(raw_purpose) {
+            out.push(CredentialStatus::from_row(&v.value(), sp, purpose));
+        }
     }
     Ok(out)
 }
@@ -309,6 +371,8 @@ mod tests {
     const TEAM: [u8; 16] = [7u8; 16];
     const OTHER_TEAM: [u8; 16] = [9u8; 16];
     const NOW: u64 = 1_700_000_000_000_000_000;
+    const CHAT: CredentialPurpose = CredentialPurpose::Chat;
+    const EMBEDDING: CredentialPurpose = CredentialPurpose::Embedding;
 
     struct Fixture {
         db: LlmCredentialDb,
@@ -328,32 +392,76 @@ mod tests {
             }
         }
 
-        fn put(&mut self, scope: DeclScope<'_>, provider: &str, model: &str, key: &str) {
+        fn put_for(
+            &mut self,
+            scope: DeclScope<'_>,
+            purpose: CredentialPurpose,
+            provider: &str,
+            model: &str,
+            key: &str,
+        ) {
+            let base_url = format!("https://{provider}.example/v1");
             let wtxn = self.db.write_txn().unwrap();
-            llm_credential_put(&wtxn, &self.ring, scope, provider, model, key, NOW).unwrap();
+            llm_credential_put(
+                &wtxn,
+                &self.ring,
+                scope,
+                CredentialWrite {
+                    purpose,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model,
+                    api_key: key,
+                },
+                NOW,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
 
-        fn resolve(&self, namespace: &str, space: [u8; 16]) -> Option<CredentialStatus> {
+        fn put(&mut self, scope: DeclScope<'_>, provider: &str, model: &str, key: &str) {
+            self.put_for(scope, CHAT, provider, model, key);
+        }
+
+        fn resolve_for(
+            &self,
+            namespace: &str,
+            space: [u8; 16],
+            purpose: CredentialPurpose,
+        ) -> Option<CredentialStatus> {
             let rtxn = self.db.read_txn().unwrap();
-            llm_credential_resolve(&rtxn, namespace, space).unwrap()
+            llm_credential_resolve(&rtxn, namespace, space, purpose).unwrap()
+        }
+
+        fn resolve(&self, namespace: &str, space: [u8; 16]) -> Option<CredentialStatus> {
+            self.resolve_for(namespace, space, CHAT)
         }
 
         fn exact(&self, scope: DeclScope<'_>) -> Option<CredentialStatus> {
             let rtxn = self.db.read_txn().unwrap();
-            llm_credential_get_exact(&rtxn, scope).unwrap()
+            llm_credential_get_exact(&rtxn, scope, CHAT).unwrap()
         }
 
-        fn open(&self, namespace: &str, space: [u8; 16]) -> Option<String> {
+        fn open_for(
+            &self,
+            namespace: &str,
+            space: [u8; 16],
+            purpose: CredentialPurpose,
+        ) -> Option<String> {
             let rtxn = self.db.read_txn().unwrap();
-            llm_credential_open(&rtxn, &self.ring, namespace, space)
+            llm_credential_open(&rtxn, &self.ring, namespace, space, purpose)
                 .unwrap()
                 .map(|(_, key)| String::from_utf8(key.to_vec()).unwrap())
         }
 
+        fn open(&self, namespace: &str, space: [u8; 16]) -> Option<String> {
+            self.open_for(namespace, space, CHAT)
+        }
+
         fn delete(&mut self, scope: DeclScope<'_>) -> bool {
             let wtxn = self.db.write_txn().unwrap();
-            let removed = llm_credential_delete(&wtxn, scope).unwrap();
+            let removed = llm_credential_delete(&wtxn, scope, CHAT).unwrap();
             wtxn.commit().unwrap();
             removed
         }
@@ -512,6 +620,204 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_key_and_an_embedding_key_coexist_at_one_scope() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "anthropic",
+            "claude-haiku-4-5",
+            "sk-chat",
+        );
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed",
+        );
+
+        assert_eq!(
+            f.open_for(NS, SPACE_BASE, CHAT).unwrap(),
+            "sk-chat",
+            "registering an embedding key must not displace the chat key"
+        );
+        assert_eq!(f.open_for(NS, SPACE_BASE, EMBEDDING).unwrap(), "sk-embed");
+        assert_eq!(
+            f.resolve_for(NS, SPACE_BASE, CHAT).unwrap().model,
+            "claude-haiku-4-5"
+        );
+        assert_eq!(
+            f.resolve_for(NS, SPACE_BASE, EMBEDDING).unwrap().model,
+            "text-embedding-3-small"
+        );
+    }
+
+    #[test]
+    fn registering_one_purpose_leaves_the_other_unresolvable() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed",
+        );
+
+        assert!(
+            f.resolve_for(NS, SPACE_BASE, CHAT).is_none(),
+            "an embedding key is not a chat credential"
+        );
+    }
+
+    #[test]
+    fn a_credential_sealed_for_one_purpose_does_not_open_for_the_other() {
+        // Row-level write access to the store: copy a chat row verbatim into
+        // the same tenant's embedding slot. Opening it would send a key the
+        // tenant registered for chat completion to an embedding endpoint.
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "openai",
+            "gpt-4.1-mini",
+            "sk-chat",
+        );
+
+        let chat_row = {
+            let rtxn = f.db.read_txn().unwrap();
+            let t = rtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
+            t.get(&(NS, SPACE_BASE, CHAT.as_u8()))
+                .unwrap()
+                .unwrap()
+                .value()
+        };
+        {
+            let wtxn = f.db.write_txn().unwrap();
+            {
+                let mut t = wtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
+                t.insert(&(NS, SPACE_BASE, EMBEDDING.as_u8()), &chat_row)
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let rtxn = f.db.read_txn().unwrap();
+        assert!(
+            llm_credential_open(&rtxn, &f.ring, NS, SPACE_BASE, EMBEDDING).is_err(),
+            "a chat row must not open as an embedding credential"
+        );
+        assert!(
+            llm_credential_open(&rtxn, &f.ring, NS, SPACE_BASE, CHAT).is_ok(),
+            "the row still opens for the purpose it was sealed under"
+        );
+    }
+
+    #[test]
+    fn each_purpose_walks_its_own_ladder() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "openai",
+            "gpt-4.1-mini",
+            "sk-chat-ns",
+        );
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed-ns",
+        );
+        f.put_for(
+            DeclScope::space(NS, TEAM),
+            EMBEDDING,
+            "team-openai",
+            "text-embedding-3-small",
+            "sk-embed-team",
+        );
+
+        let embed = f.resolve_for(NS, TEAM, EMBEDDING).unwrap();
+        assert_eq!(embed.space, TEAM, "the space's own row wins");
+        assert_eq!(f.open_for(NS, TEAM, EMBEDDING).unwrap(), "sk-embed-team");
+
+        let chat = f.resolve_for(NS, TEAM, CHAT).unwrap();
+        assert_eq!(
+            chat.space, SPACE_BASE,
+            "a space-scoped embedding key must not shadow the namespace's chat key"
+        );
+        assert_eq!(f.open_for(NS, TEAM, CHAT).unwrap(), "sk-chat-ns");
+    }
+
+    #[test]
+    fn deleting_one_purpose_leaves_the_other_standing() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "openai",
+            "gpt-4.1-mini",
+            "sk-chat",
+        );
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed",
+        );
+
+        let wtxn = f.db.write_txn().unwrap();
+        assert!(llm_credential_delete(&wtxn, DeclScope::base(NS), EMBEDDING).unwrap());
+        wtxn.commit().unwrap();
+
+        assert!(f.resolve_for(NS, SPACE_BASE, EMBEDDING).is_none());
+        assert_eq!(f.open_for(NS, SPACE_BASE, CHAT).unwrap(), "sk-chat");
+    }
+
+    #[test]
+    fn a_status_names_the_purpose_it_came_from() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed",
+        );
+        assert_eq!(
+            f.resolve_for(NS, SPACE_BASE, EMBEDDING).unwrap().purpose,
+            EMBEDDING
+        );
+    }
+
+    #[test]
+    fn a_listing_reports_every_purpose_a_namespace_owns() {
+        let mut f = Fixture::new();
+        f.put_for(
+            DeclScope::base(NS),
+            CHAT,
+            "openai",
+            "gpt-4.1-mini",
+            "sk-chat",
+        );
+        f.put_for(
+            DeclScope::base(NS),
+            EMBEDDING,
+            "house-openai",
+            "text-embedding-3-small",
+            "sk-embed",
+        );
+
+        let rtxn = f.db.read_txn().unwrap();
+        let listed = llm_credential_list(&rtxn, NS).unwrap();
+        let mut purposes: Vec<_> = listed.iter().map(|c| c.purpose).collect();
+        purposes.sort_unstable();
+        assert_eq!(purposes, vec![CHAT, EMBEDDING]);
+    }
+
+    #[test]
     fn a_row_moved_between_tenants_fails_to_open_rather_than_leaking() {
         let mut f = Fixture::new();
         f.put(DeclScope::base(NS), "openai", "gpt-4.1-mini", "sk-acme");
@@ -521,20 +827,24 @@ mod tests {
         let stolen = {
             let rtxn = f.db.read_txn().unwrap();
             let t = rtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
-            t.get(&(NS, SPACE_BASE)).unwrap().unwrap().value()
+            t.get(&(NS, SPACE_BASE, CHAT.as_u8()))
+                .unwrap()
+                .unwrap()
+                .value()
         };
         {
             let wtxn = f.db.write_txn().unwrap();
             {
                 let mut t = wtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
-                t.insert(&(OTHER_NS, SPACE_BASE), &stolen).unwrap();
+                t.insert(&(OTHER_NS, SPACE_BASE, CHAT.as_u8()), &stolen)
+                    .unwrap();
             }
             wtxn.commit().unwrap();
         }
 
         let rtxn = f.db.read_txn().unwrap();
         assert!(
-            llm_credential_open(&rtxn, &f.ring, OTHER_NS, SPACE_BASE).is_err(),
+            llm_credential_open(&rtxn, &f.ring, OTHER_NS, SPACE_BASE, CHAT).is_err(),
             "the sealing binding must reject a replayed row"
         );
     }
@@ -547,14 +857,21 @@ mod tests {
 
         {
             let mut db = LlmCredentialDb::open(&path).unwrap();
+            let provider = "openai";
+            let base_url = format!("https://{provider}.example/v1");
             let wtxn = db.write_txn().unwrap();
             llm_credential_put(
                 &wtxn,
                 &ring,
                 DeclScope::base(NS),
-                "openai",
-                "gpt-4.1-mini",
-                "sk-durable",
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-durable",
+                },
                 NOW,
             )
             .unwrap();
@@ -563,7 +880,7 @@ mod tests {
 
         let db = LlmCredentialDb::open(&path).unwrap();
         let rtxn = db.read_txn().unwrap();
-        let (_, key) = llm_credential_open(&rtxn, &ring, NS, SPACE_BASE)
+        let (_, key) = llm_credential_open(&rtxn, &ring, NS, SPACE_BASE, CHAT)
             .unwrap()
             .unwrap();
         assert_eq!(key.as_slice(), b"sk-durable");
@@ -628,14 +945,21 @@ mod tests {
         {
             let original = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
             let mut db = LlmCredentialDb::open(&path).unwrap();
+            let provider = "openai";
+            let base_url = format!("https://{provider}.example/v1");
             let wtxn = db.write_txn().unwrap();
             llm_credential_put(
                 &wtxn,
                 &original,
                 DeclScope::base(NS),
-                "openai",
-                "gpt-4.1-mini",
-                "sk-live",
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-live",
+                },
                 NOW,
             )
             .unwrap();
@@ -643,9 +967,14 @@ mod tests {
                 &wtxn,
                 &original,
                 DeclScope::base(OTHER_NS),
-                "openai",
-                "gpt-4.1-mini",
-                "sk-live-2",
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-live-2",
+                },
                 NOW,
             )
             .unwrap();
@@ -666,15 +995,78 @@ mod tests {
     fn a_store_with_its_own_key_audits_fully_openable() {
         let dir = tempfile::tempdir().unwrap();
         let access = fresh_access(&dir);
+        let provider = "openai";
+        let base_url = format!("https://{provider}.example/v1");
         access
-            .put(DeclScope::base(NS), "openai", "gpt-4.1-mini", "sk-a", NOW)
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-a",
+                },
+                NOW,
+            )
             .unwrap();
         access
             .put(
                 DeclScope::base(OTHER_NS),
-                "openai",
-                "gpt-4.1-mini",
-                "sk-b",
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
+                    provider,
+                    base_url: &base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-b",
+                },
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(access.audit_openable().unwrap(), (2, 2));
+    }
+
+    #[test]
+    fn the_audit_sweeps_both_purposes() {
+        // The failure this audit exists to catch is a store restored without
+        // its sealing key. An embedding row left out of the sweep would make
+        // that restore look partially healthy and keep the deployment serving
+        // writes it can never embed.
+        let dir = tempfile::tempdir().unwrap();
+        let access = fresh_access(&dir);
+        let chat_provider = "openai";
+        let chat_base_url = format!("https://{chat_provider}.example/v1");
+        let embedding_provider = "house-openai";
+        let embedding_base_url = format!("https://{embedding_provider}.example/v1");
+        access
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: CHAT,
+                    kind: ProviderKind::from_wire_name(chat_provider)
+                        .unwrap_or(ProviderKind::OpenAi),
+                    provider: chat_provider,
+                    base_url: &chat_base_url,
+                    model: "gpt-4.1-mini",
+                    api_key: "sk-chat",
+                },
+                NOW,
+            )
+            .unwrap();
+        access
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: EMBEDDING,
+                    kind: ProviderKind::from_wire_name(embedding_provider)
+                        .unwrap_or(ProviderKind::OpenAi),
+                    provider: embedding_provider,
+                    base_url: &embedding_base_url,
+                    model: "text-embedding-3-small",
+                    api_key: "sk-embed",
+                },
                 NOW,
             )
             .unwrap();
@@ -689,7 +1081,7 @@ mod tests {
         let other_ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
         let rtxn = f.db.read_txn().unwrap();
         assert!(
-            llm_credential_open(&rtxn, &other_ring, NS, SPACE_BASE).is_err(),
+            llm_credential_open(&rtxn, &other_ring, NS, SPACE_BASE, CHAT).is_err(),
             "a different key-encryption key must not open the row"
         );
     }
@@ -739,26 +1131,16 @@ impl LlmCredentialAccess {
     pub fn put(
         &self,
         scope: DeclScope<'_>,
-        provider: &str,
-        model: &str,
-        api_key: &str,
+        write: CredentialWrite<'_>,
         now_unix_nanos: u64,
     ) -> Result<(CredentialStatus, bool), LlmCredentialError> {
         let mut guard = self.store.write();
         let replaced = {
             let rtxn = guard.read_txn()?;
-            llm_credential_get_exact(&rtxn, scope)?.is_some()
+            llm_credential_get_exact(&rtxn, scope, write.purpose)?.is_some()
         };
         let wtxn = guard.write_txn()?;
-        let status = llm_credential_put(
-            &wtxn,
-            &self.ring,
-            scope,
-            provider,
-            model,
-            api_key,
-            now_unix_nanos,
-        )?;
+        let status = llm_credential_put(&wtxn, &self.ring, scope, write, now_unix_nanos)?;
         wtxn.commit()?;
         Ok((status, replaced))
     }
@@ -771,10 +1153,11 @@ impl LlmCredentialAccess {
         &self,
         namespace: &str,
         space: [u8; 16],
+        purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
         let guard = self.store.read();
         let rtxn = guard.read_txn()?;
-        llm_credential_resolve(&rtxn, namespace, space)
+        llm_credential_resolve(&rtxn, namespace, space, purpose)
     }
 
     /// What is registered at exactly `scope`, without walking the ladder.
@@ -784,10 +1167,11 @@ impl LlmCredentialAccess {
     pub fn get_exact(
         &self,
         scope: DeclScope<'_>,
+        purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
         let guard = self.store.read();
         let rtxn = guard.read_txn()?;
-        llm_credential_get_exact(&rtxn, scope)
+        llm_credential_get_exact(&rtxn, scope, purpose)
     }
 
     /// Resolve and open the credential a caller in `space` should use.
@@ -799,10 +1183,11 @@ impl LlmCredentialAccess {
         &self,
         namespace: &str,
         space: [u8; 16],
+        purpose: CredentialPurpose,
     ) -> Result<Option<OpenedCredential>, LlmCredentialError> {
         let guard = self.store.read();
         let rtxn = guard.read_txn()?;
-        llm_credential_open(&rtxn, &self.ring, namespace, space)
+        llm_credential_open(&rtxn, &self.ring, namespace, space, purpose)
     }
 
     /// Remove the credential at exactly `scope`, reporting whether one was
@@ -810,10 +1195,14 @@ impl LlmCredentialAccess {
     ///
     /// # Errors
     /// [`LlmCredentialError`] on a storage failure.
-    pub fn delete(&self, scope: DeclScope<'_>) -> Result<bool, LlmCredentialError> {
+    pub fn delete(
+        &self,
+        scope: DeclScope<'_>,
+        purpose: CredentialPurpose,
+    ) -> Result<bool, LlmCredentialError> {
         let mut guard = self.store.write();
         let wtxn = guard.write_txn()?;
-        let existed = llm_credential_delete(&wtxn, scope)?;
+        let existed = llm_credential_delete(&wtxn, scope, purpose)?;
         wtxn.commit()?;
         Ok(existed)
     }
@@ -829,9 +1218,9 @@ impl LlmCredentialAccess {
     /// evidence of a missing key — so derivation fails on every write, forever,
     /// with no signal a tenant or operator would notice.
     ///
-    /// Returns `(total, openable)`. A store with rows where `openable == 0` is
-    /// that restore, and the caller should refuse to start rather than serve
-    /// writes it can never ground.
+    /// Returns `(total, openable)` across every scope and every purpose. A
+    /// store with rows where `openable == 0` is that restore, and the caller
+    /// should refuse to start rather than serve writes it can never ground.
     ///
     /// # Errors
     /// [`LlmCredentialError`] on a storage failure.
@@ -842,20 +1231,25 @@ impl LlmCredentialAccess {
         let (mut total, mut openable) = (0usize, 0usize);
         for entry in t.iter()? {
             let (k, v) = entry?;
-            let (namespace, _) = k.value();
+            let (namespace, _, raw_purpose) = k.value();
             let row = v.value();
             total += 1;
-            if self
-                .ring
-                .open(
-                    &row.sealed,
-                    Binding {
-                        namespace,
-                        provider: &row.provider,
-                    },
-                )
-                .is_ok()
-            {
+            // A row stored under a purpose this build does not serve counts
+            // towards the total and never towards openable: no binding this
+            // build can construct will open it.
+            let opened = CredentialPurpose::from_u8(raw_purpose).is_some_and(|purpose| {
+                self.ring
+                    .open(
+                        &row.sealed,
+                        Binding {
+                            namespace,
+                            provider: &row.provider,
+                            purpose: purpose.as_str(),
+                        },
+                    )
+                    .is_ok()
+            });
+            if opened {
                 openable += 1;
             }
         }
@@ -870,5 +1264,290 @@ impl LlmCredentialAccess {
         let guard = self.store.read();
         let rtxn = guard.read_txn()?;
         llm_credential_list(&rtxn, namespace)
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use crate::tables::llm_credential::ProviderKind;
+    use brain_crypto::generate_kek;
+
+    const NS: &str = "acme";
+    const TEAM: [u8; 16] = [7u8; 16];
+    const OTHER_TEAM: [u8; 16] = [9u8; 16];
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    struct Store {
+        db: LlmCredentialDb,
+        ring: KeyRing,
+        dir: tempfile::TempDir,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = LlmCredentialDb::open(dir.path().join("provider_credentials.redb")).unwrap();
+            let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+            Self { db, ring, dir }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn put(
+            &mut self,
+            scope: DeclScope<'_>,
+            purpose: CredentialPurpose,
+            kind: ProviderKind,
+            provider: &str,
+            base_url: &str,
+            model: &str,
+            key: &str,
+        ) -> CredentialStatus {
+            let wtxn = self.db.write_txn().unwrap();
+            let status = llm_credential_put(
+                &wtxn,
+                &self.ring,
+                scope,
+                CredentialWrite {
+                    purpose,
+                    kind,
+                    provider,
+                    base_url,
+                    model,
+                    api_key: key,
+                },
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            status
+        }
+
+        fn resolve(&self, space: [u8; 16], purpose: CredentialPurpose) -> Option<CredentialStatus> {
+            let rtxn = self.db.read_txn().unwrap();
+            llm_credential_resolve(&rtxn, NS, space, purpose).unwrap()
+        }
+
+        fn open(
+            &self,
+            space: [u8; 16],
+            purpose: CredentialPurpose,
+        ) -> Option<(CredentialStatus, String)> {
+            let rtxn = self.db.read_txn().unwrap();
+            llm_credential_open(&rtxn, &self.ring, NS, space, purpose)
+                .unwrap()
+                .map(|(status, key)| (status, String::from_utf8(key.to_vec()).unwrap()))
+        }
+
+        /// Drop the handle and open the same file again, so an assertion is
+        /// made against what landed on disk rather than what was returned.
+        fn reopen(self) -> Self {
+            let path = self.db.path().to_path_buf();
+            let Self { db, ring, dir } = self;
+            drop(db);
+            Self {
+                db: LlmCredentialDb::open(path).unwrap(),
+                ring,
+                dir,
+            }
+        }
+    }
+
+    /// A tenant's row fully describes how to reach their provider: the
+    /// dialect a request is framed in, the host it goes to, and the model.
+    #[test]
+    fn a_tenants_row_round_trips_the_dialect_and_the_host_it_names() {
+        let mut s = Store::new();
+        let written = s.put(
+            DeclScope::base(NS),
+            CredentialPurpose::Chat,
+            ProviderKind::Anthropic,
+            "acme-vpc-proxy",
+            "https://llm.acme.example/v1",
+            "claude-haiku-4-5",
+            "sk-acme-chat",
+        );
+        assert_eq!(written.kind, ProviderKind::Anthropic);
+        assert_eq!(written.base_url, "https://llm.acme.example/v1");
+
+        let s = s.reopen();
+        let read = s.resolve(SPACE_BASE, CredentialPurpose::Chat).unwrap();
+        assert_eq!(read.kind, ProviderKind::Anthropic);
+        assert_eq!(read.base_url, "https://llm.acme.example/v1");
+        assert_eq!(
+            read.provider, "acme-vpc-proxy",
+            "`provider` is the tenant's own label, not the dialect"
+        );
+        assert_eq!(read.model, "claude-haiku-4-5");
+        assert_eq!(
+            s.open(SPACE_BASE, CredentialPurpose::Chat).unwrap().1,
+            "sk-acme-chat"
+        );
+    }
+
+    /// The whole point of moving the registry into the row: two scopes of one
+    /// namespace speak one dialect against two different hosts, with no
+    /// deployment restart and nothing in a TOML.
+    #[test]
+    fn two_scopes_in_one_namespace_reach_different_hosts() {
+        let mut s = Store::new();
+        s.put(
+            DeclScope::base(NS),
+            CredentialPurpose::Chat,
+            ProviderKind::OpenAi,
+            "public-openai",
+            "https://api.openai.com/v1",
+            "gpt-4.1-mini",
+            "sk-public",
+        );
+        s.put(
+            DeclScope::space(NS, TEAM),
+            CredentialPurpose::Chat,
+            ProviderKind::OpenAi,
+            "acme-azure",
+            "https://acme-eu.openai.azure.example/openai/v1",
+            "gpt-4.1-mini",
+            "sk-azure",
+        );
+
+        let team = s.resolve(TEAM, CredentialPurpose::Chat).unwrap();
+        assert_eq!(
+            team.base_url,
+            "https://acme-eu.openai.azure.example/openai/v1"
+        );
+        assert_eq!(team.kind, ProviderKind::OpenAi);
+        assert_eq!(s.open(TEAM, CredentialPurpose::Chat).unwrap().1, "sk-azure");
+
+        let sibling = s.resolve(OTHER_TEAM, CredentialPurpose::Chat).unwrap();
+        assert_eq!(
+            sibling.base_url, "https://api.openai.com/v1",
+            "a space with no row of its own must inherit the namespace's host, \
+             not another space's"
+        );
+        assert_eq!(
+            s.open(OTHER_TEAM, CredentialPurpose::Chat).unwrap().1,
+            "sk-public"
+        );
+    }
+
+    /// One scope holds one row per purpose, and each keeps its own endpoint:
+    /// a tenant's extraction host and their embedding host are unrelated.
+    #[test]
+    fn a_chat_row_and_an_embedding_row_coexist_at_one_scope_with_their_own_hosts() {
+        let mut s = Store::new();
+        s.put(
+            DeclScope::base(NS),
+            CredentialPurpose::Chat,
+            ProviderKind::Anthropic,
+            "acme-chat",
+            "https://chat.acme.example/v1",
+            "claude-haiku-4-5",
+            "sk-chat-key",
+        );
+        s.put(
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            ProviderKind::OpenAi,
+            "acme-embed",
+            "https://embed.acme.example/v1",
+            "text-embedding-3-small",
+            "sk-embed-key",
+        );
+
+        let chat = s.resolve(SPACE_BASE, CredentialPurpose::Chat).unwrap();
+        let embed = s.resolve(SPACE_BASE, CredentialPurpose::Embedding).unwrap();
+        assert_eq!(chat.base_url, "https://chat.acme.example/v1");
+        assert_eq!(chat.kind, ProviderKind::Anthropic);
+        assert_eq!(embed.base_url, "https://embed.acme.example/v1");
+        assert_eq!(embed.kind, ProviderKind::OpenAi);
+        assert_eq!(
+            s.open(SPACE_BASE, CredentialPurpose::Chat).unwrap().1,
+            "sk-chat-key"
+        );
+        assert_eq!(
+            s.open(SPACE_BASE, CredentialPurpose::Embedding).unwrap().1,
+            "sk-embed-key"
+        );
+    }
+
+    /// A row sealed for one purpose must not open as the other's, so a chat
+    /// key can never be signed into a request to an embedding endpoint.
+    #[test]
+    fn an_endpoint_bearing_row_is_still_sealed_to_its_purpose() {
+        let mut s = Store::new();
+        s.put(
+            DeclScope::base(NS),
+            CredentialPurpose::Chat,
+            ProviderKind::OpenAi,
+            "acme-chat",
+            "https://chat.acme.example/v1",
+            "gpt-4.1-mini",
+            "sk-chat-only",
+        );
+
+        let rtxn = s.db.read_txn().unwrap();
+        let t = rtxn.open_table(LLM_CREDENTIALS_TABLE).unwrap();
+        let row = t
+            .get(&(NS, SPACE_BASE, CredentialPurpose::Chat.as_u8()))
+            .unwrap()
+            .expect("the row just written")
+            .value();
+
+        assert!(
+            s.ring
+                .open(
+                    &row.sealed,
+                    Binding {
+                        namespace: NS,
+                        provider: &row.provider,
+                        purpose: CredentialPurpose::Embedding.as_str(),
+                    },
+                )
+                .is_err(),
+            "a chat row opening under the embedding binding would let one key be \
+             spent on the other tier"
+        );
+        assert!(s
+            .ring
+            .open(
+                &row.sealed,
+                Binding {
+                    namespace: NS,
+                    provider: &row.provider,
+                    purpose: CredentialPurpose::Chat.as_u8().to_string().as_str(),
+                },
+            )
+            .is_err());
+    }
+
+    /// The row encoding changed incompatibly. A store written by a build
+    /// without `kind` and `base_url` must refuse to open, rather than hand an
+    /// archive two fields short to rkyv on every read.
+    #[test]
+    fn a_store_written_under_the_previous_row_encoding_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider_credentials.redb");
+
+        const STALE: redb::TableDefinition<'static, (&str, [u8; 16], u8), &[u8]> =
+            redb::TableDefinition::new("provider_credentials");
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut t = wtxn.open_table(STALE).unwrap();
+                t.insert(
+                    &(NS, SPACE_BASE, CredentialPurpose::Chat.as_u8()),
+                    &b"a row this build cannot decode"[..],
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let err = LlmCredentialDb::open(&path).expect_err("a stale encoding must not open");
+        assert!(
+            matches!(err, LlmCredentialError::Table(_)),
+            "the refusal must come from redb's type check, got {err:?}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `MATERIALIZE_PROCEDURAL` handler (W3.1, wire v2).
+//! `MATERIALIZE_PROCEDURAL` handler.
 //!
 //! Reads the calling space's stored `brain:behavior_*` Preferences,
 //! sorts by confidence, applies the `top_k` cap, and renders a single

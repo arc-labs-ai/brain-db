@@ -27,27 +27,32 @@ mod linux {
     struct StubDispatcher;
 
     impl brain_embed::Dispatcher for StubDispatcher {
-        fn embed(
-            &self,
-            text: &str,
-        ) -> Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError> {
-            // A deterministic unit vector makes the control run exercise the
-            // write path without spending time in a model forward pass.
-            let mut v = [0.0_f32; brain_embed::VECTOR_DIM];
-            let h = text.bytes().fold(0usize, |hash, byte| {
-                hash.wrapping_mul(31).wrapping_add(byte as usize)
-            }) % brain_embed::VECTOR_DIM;
-            v[h] = 1.0;
-            Ok(v)
+        fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                // A deterministic unit vector makes the control run exercise the
+                // write path without spending time in a model forward pass.
+                let mut v = [0.0_f32; brain_embed::VECTOR_DIM];
+                let h = text.bytes().fold(0usize, |hash, byte| {
+                    hash.wrapping_mul(31).wrapping_add(byte as usize)
+                }) % brain_embed::VECTOR_DIM;
+                v[h] = 1.0;
+                Ok(v)
+            })
         }
 
-        fn embed_batch(
-            &self,
-            texts: &[&str],
-        ) -> Result<Vec<[f32; brain_embed::VECTOR_DIM]>, brain_embed::EmbedError> {
-            texts.iter().map(|text| self.embed(text)).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(texts.len());
+                for t in texts {
+                    out.push(self.embed(t).await?);
+                }
+                Ok(out)
+            })
         }
 
+        fn query_prefix(&self) -> &str {
+            ""
+        }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
         }
@@ -171,9 +176,8 @@ mod linux {
             "preflight gamma",
             "preflight delta",
         ];
-        let refs = texts.iter().copied().collect::<Vec<_>>();
-        let batch = dispatcher
-            .embed_batch(&refs)
+        let refs = texts.to_vec();
+        let batch = futures_lite::future::block_on(dispatcher.embed_batch(&refs))
             .unwrap_or_else(|error| failed_run(format!("preflight batch embed: {error}")));
         if batch.len() != texts.len() {
             failed_run(format!("preflight batch returned {} rows", batch.len()));
@@ -181,8 +185,7 @@ mod linux {
         let singles = texts
             .iter()
             .map(|text| {
-                dispatcher
-                    .embed(text)
+                futures_lite::future::block_on(dispatcher.embed(text))
                     .unwrap_or_else(|error| failed_run(format!("preflight single embed: {error}")))
             })
             .collect::<Vec<_>>();
@@ -281,8 +284,7 @@ mod linux {
                         let request = RequestBody::Encode(EncodeRequest {
                             text: format!(
                                 "warmup {warmup_index} shard {shard_index} writer {writer_id}"
-                            )
-                            .into(),
+                            ),
                             session_id: 1,
                             request_id: *uuid::Uuid::now_v7().as_bytes(),
                             txn_id: None,
@@ -318,7 +320,7 @@ mod linux {
                             "write path probe shard {shard_index} writer {writer_id} seq {sequence:08}"
                         );
                         let request = RequestBody::Encode(EncodeRequest {
-                            text: text.into(),
+                            text,
                             session_id: 1,
                             request_id: *uuid::Uuid::now_v7().as_bytes(),
                             txn_id: None,
@@ -478,9 +480,9 @@ mod linux {
             batch_vs_single_min = batch_vs_single_min,
             distinct_cosine_max = distinct_cosine_max,
         );
-        // Fifteen is the shard's documented in-flight bound: the 60 KiB
-        // group-commit batch divided by the 4 KiB record budget in
-        // `max_in_flight_for_wal`; higher concurrency crosses admission backpressure.
+        // Fifteen is the shard's in-flight bound at the shipped group-commit
+        // budget: `brain_core::bounds::MachineBounds::requests_per_shard`.
+        // Higher concurrency crosses admission backpressure.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(available)
             .enable_all()
@@ -490,11 +492,7 @@ mod linux {
         let mut failed = false;
         for mut result in results {
             let completions_total = result.latencies_us.len();
-            if result
-                .completions_per_writer
-                .iter()
-                .any(|count| *count == 0)
-            {
+            if result.completions_per_writer.contains(&0) {
                 eprintln!(
                     "failed run: writer completed nothing at concurrency {}",
                     result.concurrency

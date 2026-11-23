@@ -1,22 +1,31 @@
 //! ConfidenceSweepWorker — periodic Statement confidence refresh.
 //!
-//! ## Why this exists
+//! ## What it guarantees
 //!
 //! A Statement's stored confidence is a snapshot, computed at write or
 //! touch time (statement_create / statement_supersede / evidence
-//! changes). It is *not* lazily recomputed at read. Without periodic
-//! refresh the stored value drifts: Facts whose evidence has aged out
-//! still report yesterday's confidence, Preferences whose 60-day
-//! half-life has elapsed still rank as if they were fresh, and the
-//! query ranker (which uses confidence as a weight) keeps surfacing
-//! stale rows.
+//! changes). It is *not* recomputed at read. This worker is the only
+//! thing that ages it: without a sweep, a Statement whose evidence has
+//! aged keeps reporting the confidence it was written with, forever.
 //!
-//! This worker walks active Statement rows on a slow cadence,
-//! recomputes their confidence via the noisy-OR aggregation from
-//! `brain_core::aggregate_confidence`, and writes the new
-//! value back when it moved beyond a small floor. Rows under a
-//! minimum age (default 1 day) are left alone — they were just
-//! touched, no point sweeping them.
+//! Confidence is a retrieval **floor**, not a ranking weight — the
+//! filter chain drops a row whose confidence is below the query's
+//! `confidence_min` and otherwise ignores it. So a stale-high
+//! confidence does not inflate a row's rank; it lets a row through a
+//! floor it should no longer clear.
+//!
+//! The worker walks active Statement rows on a slow cadence, recomputes
+//! confidence via the noisy-OR aggregation in
+//! `brain_core::aggregate_confidence`, and writes the new value back
+//! when it moved beyond a small floor. Rows under a minimum age
+//! (default 1 day) are left alone.
+//!
+//! A row is swept only when at least one of its evidence entries
+//! carries per-entry confidence (`confidence_milli > 0`), the same
+//! condition the write path aggregates under. A statement whose
+//! evidence cites memory ids without per-entry confidence has no
+//! aggregate to derive, so it keeps the confidence its writer set and
+//! this worker never overwrites it with a zero.
 //!
 //! ## Idempotency
 //!
@@ -368,15 +377,20 @@ impl ConfidenceSweepWorker {
                         && self.confidence_config.event_decay_disabled;
                     if !skip_event {
                         match materialise_evidence(&rtxn, &meta) {
-                            Ok(evidence) if !evidence.is_empty() => out.push(Candidate {
-                                id: StatementId::from(id_bytes),
-                                kind,
-                                kind_byte: meta.kind,
-                                stored_confidence: meta.confidence,
-                                predicate_id: meta.predicate_id,
-                                evidence,
-                            }),
-                            Ok(_) => {} // no evidence — nothing to recompute
+                            Ok(evidence) if evidence.iter().any(|e| e.confidence_milli > 0) => out
+                                .push(Candidate {
+                                    id: StatementId::from(id_bytes),
+                                    kind,
+                                    kind_byte: meta.kind,
+                                    stored_confidence: meta.confidence,
+                                    predicate_id: meta.predicate_id,
+                                    evidence,
+                                }),
+                            // No evidence, or evidence that cites memory
+                            // ids without per-entry confidence: there is
+                            // no aggregate to derive, so the statement
+                            // keeps the confidence its writer set.
+                            Ok(_) => {}
                             Err(e) => {
                                 warn!(
                                     target: "brain_workers::confidence_sweep",
@@ -630,7 +644,7 @@ mod tests {
     use brain_core::{
         EntityId, EvidenceOverflowId, ExtractorId, MemoryId, PredicateId, SessionId, StatementId,
     };
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::entity::ops::entity_put;
@@ -750,11 +764,14 @@ mod tests {
 
     struct NoopDispatcher;
     impl Dispatcher for NoopDispatcher {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0_f32; VECTOR_DIM])
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0_f32; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0u8; 16]

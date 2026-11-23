@@ -1,6 +1,8 @@
 # 15. Background Workers
 
-> **TL;DR.** Per-shard async tasks that maintain state outside the request path. Thirty-one workers in five families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, statistics, embedder-cache eviction, snapshot), **write-derivation** (auto-edge, temporal-edge, causal-edge, extractor, HyPE — the four that emit `StageCompleted`, plus causal-edge downstream of the extractor), typed-graph maintenance (statement embed, forget cascade, schema migration, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, predicate GC, statement reclaim, stale-extraction detector), operator-triggered (backfill), and housekeeping (audit-log sweeper, LLM-cache sweeper). Bounded queues with explicit overflow policy, cooperative yielding, idempotent on restart. Workers are lower-priority than request handlers.
+> **TL;DR.** Per-shard async tasks that maintain state outside the request path. `WorkerKind` has **exactly 29** variants in four families: substrate maintenance (decay, access boost, consolidation, HNSW maintenance, idempotency cleanup, slot reclamation, WAL retention, edge scrub, counter reconciliation, statistics, embedder-cache eviction, snapshot — twelve), **write derivation** (auto-edge, temporal-edge, extractor, causal-edge — four), typed-graph maintenance (statement embed, forget cascade, schema migration, supersession sweeper, confidence sweep, ambiguity resolver, entity GC, predicate GC, statement reclaim, stale-extraction detector — ten), and operator-triggered plus housekeeping (backfill, audit-log sweeper, LLM-cache sweeper — three). HyPE is not one of the 29: it rides inside the extractor worker's cycle. Three ship off by default — entity GC, predicate GC and statement reclaim. Bounded queues that drop on overflow and record it, cooperative yielding, idempotent on restart. Workers run in a task queue of their own with a minority share of the shard's executor, so they are scheduled behind request work.
+>
+> **No worker removes a memory.** Nothing in the engine evicts: decay only lowers a salience number and clamps at a floor, and consolidation only skips rows already tombstoned. Removal is always explicit — `forget` tombstones, slot reclamation retires the slot after the grace window, and slot ids are retired rather than recycled.
 
 ## Status
 
@@ -24,18 +26,20 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 |---|---|
 | Decay | applies time-based decay to memory salience |
 | Access boost | applies salience boost from recent accesses |
-| Consolidation | promotes Episodic memories to Consolidated when criteria are met |
+| Consolidation | clusters recent Episodic memories in one `(namespace, space, session)` and encodes each cluster's summary as a Consolidated memory. **A no-op in the shipped image** — see below |
 | HNSW maintenance | folds the pending buffer into the main graph; rebuilds when tombstone ratio degrades it |
 | Idempotency cleanup | prunes expired idempotency records |
-| Slot reclamation | reclaims tombstoned arena slots after the grace period |
+| Slot reclamation | retires a tombstoned memory's slot after the grace window: deletes the metadata row, its adjacent edges, its text and its write-artifact bundle, and records the slot's next version so the id is never reissued |
 | WAL retention | deletes WAL segments older than the checkpoint |
 | Edge scrub | removes orphan edges |
 | Counter reconciliation | recomputes the denormalized space / session counts from authoritative data |
 | Statistics | refreshes per-shard stats |
-| Embedder cache eviction | bounds the embedding cache |
-| Snapshot | takes scheduled snapshots |
+| Embedder cache eviction | age-prunes the embedder's cue cache. The cache seam is wired to a disabled source, so the worker ticks and prunes nothing |
+| Snapshot | hourly snapshot of the memory HNSW graph, which bounds the next restart's WAL replay. On by default |
 
-**Write derivation** — these run after each `ENCODE` and are what `pending_stages` on the encode response refers to. The first four emit `StageCompleted` events; causal-edge runs downstream of the extractor rather than off the encode directly.
+**Consolidation never fires in a default deployment.** The worker reaches its model through a `Summarizer` seam whose substrate default reports `enabled() == false`; `config/docker.toml` sets `[summarizer] backend = "disabled"`, and a backend at all requires a build with `--features summarizer-llm` or `summarizer-ollama`. A default deployment therefore never produces a `Consolidated` memory. The worker checks the seam once per cycle and returns before clustering.
+
+**Write derivation** — these run after each `ENCODE` and are what `pending_stages` on the encode response refers to. Four of the rows below are `StageKind`s and emit `StageCompleted`: auto-edge (0), temporal-edge (1), extractor (2) and HyPE (3). **Causal-edge is a worker but not a `StageKind`** — it runs downstream of the extractor's commit rather than off the encode directly, and emits no stage event. The post-ack pipeline has eight stations, split by the WAL-fsync barrier.
 
 | Worker | Role |
 |---|---|
@@ -55,7 +59,7 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 | Supersession sweeper | settles supersession chains |
 | Confidence sweep | re-aggregates stored statement confidence (noisy-OR with kind decay) so aged evidence stops over-ranking |
 | Ambiguity resolver | re-checks `[0.7, 0.78)`-band merge proposals as the entity index grows; promotes, rejects, or expires them |
-| Entity GC | reclaims unreferenced entities |
+| Entity GC *(off by default)* | tombstones entities past their grace window that nothing live references |
 | Predicate GC *(off by default)* | reclaims coined (`ImplicitFromWrite`) predicates no live statement references |
 | Statement reclaim *(off by default)* | physically deletes retracted statement rows after the grace window |
 | Stale-extraction detector | flags extractions left incomplete |
@@ -84,8 +88,8 @@ This document specifies Brain's background workers — the asynchronous tasks th
 Some maintenance can't (or shouldn't) happen in the request path:
 
 - **Decay** of salience: doesn't make sense to do on every read. Periodic batch update is right.
-- **Consolidation** of memories: an aggregate operation that takes minutes; can't block client requests.
-- **HNSW rebuild**: takes 5-30 seconds at scale; must run async.
+- **Consolidation** of memories: an aggregate operation that calls a model per cluster; can't block client requests.
+- **HNSW rebuild**: rebuilding a whole index is seconds of work at scale (a design target, never measured); must run async.
 - **Idempotency pruning**: a TTL-driven cleanup; doesn't need to happen on every write.
 
 Background workers handle these.
@@ -112,54 +116,53 @@ async fn worker_loop(state: Arc<ShardState>) {
 
 ## 3. Per-shard workers
 
-Most workers are per-shard. Each shard has its own instance of each worker. The shard-local worker operates only on that shard's data.
-
-Some workers are global (one instance for the whole server):
-
-- Cluster topology refresh (in distributed deployments).
-- Cross-shard load balancing decisions.
-
-The vast majority are per-shard.
+**Every worker is per-shard.** Each shard owns one `WorkerScheduler` and one instance of each worker kind, living on that shard's single Glommio executor, and operating only on that shard's data. There is no server-global worker and no cross-shard scheduling.
 
 ## 4. Worker priority
 
-Workers run at lower priority than request handlers. Glommio's task priority system enforces this:
+Workers run behind request handlers, and the mechanism is a task queue rather than a per-task priority — Glommio exposes no per-task priority. `WorkerConfig` has no priority field.
 
-- High: request handlers, the writer task.
-- Medium: cross-shard call handlers.
-- Low: background workers.
+`WorkerScheduler` creates one queue on its first `register` and spawns every worker into it:
 
-When the shard is busy with requests, workers wait. When there's spare capacity, they run.
+```rust
+create_task_queue(Shares::Static(250), Latency::NotImportant, "brain-workers")
+```
+
+250 shares against the default queue's 1000, where the default queue is the one serving incoming requests. Under contention workers get roughly a fifth of the lane; with the request path idle they get all of it, because shares only bind when something else wants to run. There are exactly these two queues per shard — no medium tier and no third lane.
+
+A shard cannot be split across threads to widen this: `OpsContext` is `!Send` by design, so a worker and the requests it competes with necessarily share one executor. Priority is the only lever that exists here.
 
 ## 5. Worker resource limits
 
-Workers can consume:
-- CPU.
-- Disk I/O (writes during consolidation, reads during reconciliation).
-- Memory (during HNSW rebuild, both old and new index in memory).
+Workers consume CPU, disk I/O and — during an HNSW rebuild — enough memory to hold both the old and the new index.
 
-Brain caps:
-- Per-worker concurrent operations.
-- Total background-work CPU (default 50% of the shard's core).
-- Memory consumption (depends on worker; HNSW rebuild has explicit limits).
+Two soft caps bound a cycle, and they are the only caps: `batch_size` (units of work) and `max_runtime` (wall-clock), both checked **between** units of work. Whichever trips first ends the cycle; the worker sleeps its interval and continues next tick. Neither can interrupt a single unit, which is why the extractor's classifier forward pass is offloaded to Glommio's blocking pool rather than capped.
 
-If a worker would exceed limits, it pauses or splits its work.
+There is **no CPU budget and no memory cap**. Nothing samples CPU, no worker reduces its batch because the shard is busy, and no rebuild is refused on a memory ceiling. The share split of §4 is the whole of the automatic response to load.
 
 ## 6. The "idle" state
 
 When a worker has no work, it sleeps. Wake-ups are timer-based (most common) or event-based (e.g., post-write triggers a deferred consolidation check).
 
-Sleep periods are configurable; defaults are conservative.
+Eleven of the maintenance cadences are settable from `[workers]`, and the derivation and typed-graph workers each have their own section; everything else is a property of the build. See [`01_worker_architecture.md`](01_worker_architecture.md) §16 for the exact surface — the config uses `deny_unknown_fields`, so a key that is not there fails boot.
 
 ## 7. Worker observability
 
-Each worker exposes:
-- `last_run_at`, `last_run_duration_ms` — for monitoring.
-- `pending_work` — what the worker has queued.
-- `errors_total` — counter of errors.
-- `progress_indicator` — for long-running cycles.
+Each registered worker exposes the same series, labelled `shard` and `worker`:
 
-These appear in Brain's metrics endpoint.
+```
+brain_worker_cycles_total
+brain_worker_processed_total
+brain_worker_errors_total
+brain_worker_panics_total
+brain_worker_last_run_unixtime
+brain_worker_pending_work
+brain_worker_cycle_duration_ms
+```
+
+`brain_worker_panics_total` is deliberately separate from `brain_worker_errors_total`: a cycle's panic is caught, counted in both, logged, and the loop survives to the next tick, so a panicking worker must not hide among ordinary error cycles.
+
+These appear on Brain's metrics endpoint. `GET /v1/workers` lists every registered worker with its live state.
 
 ## 8. The work-coalescing pattern
 
@@ -198,11 +201,10 @@ These all complete quickly with low overhead.
 ## 12. The "very busy" case
 
 When Brain is under heavy load:
-- Workers wait for capacity.
-- Their cycles may extend.
-- Some workers may shed work (e.g., decay might process fewer memories per cycle).
+- Workers are scheduled less, because the share split binds.
+- Their cycles may extend, and a cycle that reaches `max_runtime` ends early and resumes next tick.
 
-Brain prioritizes serving client requests over keeping workers fully on schedule.
+**No worker sheds work.** Nothing samples load and no worker shrinks its batch in response to it; the share split and `max_runtime` are the whole mechanism, and an operator can pause a worker outright. Brain prioritizes serving client requests over keeping workers fully on schedule.
 
 ## 13. Worker correctness expectations
 
@@ -210,16 +212,18 @@ Workers should:
 - Be **safe to interrupt** at any point (no half-done state corruption).
 - Be **idempotent** (running a cycle twice produces the same end state).
 - Be **incremental** (large work can be broken into smaller pieces).
-- **Yield** generously (per [10.07 Yields](../14_concurrency/04_yields.md)).
+- **Yield** generously (per [14.04 Cooperative Yielding](../14_concurrency/04_yields.md)).
 
 ## 14. Per-worker chapters
 
 Workers are documented across these files:
 
-- [Memory maintenance: decay, consolidation, HNSW maintenance](02_memory_maintenance.md)
+- [Worker architecture: registry, scheduling, config surface](01_worker_architecture.md)
+- [Memory maintenance: decay, access boost, consolidation, HNSW maintenance](02_memory_maintenance.md)
 - [Substrate sweepers: idempotency cleanup, slot reclamation, WAL retention](03_substrate_sweepers.md)
 - [Misc workers: edge scrub, counter reconciliation, statistics, embedder cache, snapshot](04_misc_workers.md)
-- [Typed-graph workers: extractors, text indexers, sweepers, state-carrying, entity GC](06_typed_graph_workers.md)
+- [Typed-graph workers: extractor pipeline, text indexers, the periodic sweepers, the state-carrying workers, entity GC](06_typed_graph_workers.md)
+- [Worker failure modes](05_failure_modes.md)
 
 ## 15. Typed-graph workers
 
@@ -238,18 +242,18 @@ shared I/O budget no single worker can monopolize.
 | **Auto-edge** | on ENCODE | bounded queue (1024), drops with a metric |
 | **Temporal-edge** | on ENCODE | bounded queue (1024), drops with a metric |
 | **Causal-edge** | on extractor commit | bounded queue (1024), drops with a metric |
-| **Statement embed** | durable `statement_embed_queue` table | the queue is a redb table, so it survives restart rather than overflowing |
+| **Statement embed** | the durable per-shard `STATEMENT_EMBED_QUEUE` redb table | the queue is a redb table, so it survives restart rather than overflowing |
 | **FORGET cascade** | on memory tombstone | none (rare events) |
-| **Supersession sweeper** | periodic | none |
+| **Supersession sweeper** | periodic (daily; off by default, and a zero retention sweeps nothing even when on) | none |
 | **Confidence sweep** | periodic (1 h) | none |
 | **LLM cache sweeper** | periodic (1 h) | none |
 | **Schema migration** | on schema update | none |
-| **Entity GC** | periodic | none |
-| **Predicate GC** | periodic (off by default) | none |
-| **Statement reclaim** | periodic (off by default) | none |
+| **Entity GC** | periodic (daily; off by default) | none |
+| **Predicate GC** | periodic (daily; off by default) | none |
+| **Statement reclaim** | periodic (daily; off by default) | none |
 | **Ambiguity resolver** | periodic (1 h) | none |
 | **Audit log sweeper** | periodic (daily) | none |
-| **Stale-extraction detector** | periodic | none |
+| **Stale-extraction detector** | periodic (hourly) | none |
 
 **There is no separate entity-resolver, entity-embedding or tantivy-indexer worker.** Resolution runs inside the extractor's own pipeline, against the resolver gauntlet; entity vectors are written by the same path that creates the entity; and text indexing is a dispatcher on the write path with its own group-commit cadence (`tantivy_commit_n` / `tantivy_commit_ms`), not a scheduled worker. Entity merge is a synchronous admin operation, not a worker at all.
 
@@ -258,7 +262,8 @@ The **drop counters are the ones that matter**. An enqueue dropped because a cha
 Detailed mechanics:
 
 - The **extractor pipeline**, the **statement embed worker**, and the **state-carrying workers** (backfill, FORGET cascade, schema migration) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md).
-- The **periodic sweepers** (supersession sweeper, audit log sweeper, LLM cache sweeper, entity GC, stale-extraction detection) are documented in [`./03_substrate_sweepers.md`](./03_substrate_sweepers.md).
+- The **periodic typed-graph sweepers** (supersession sweeper, audit log sweeper, LLM cache sweeper, stale-extraction detector, entity GC, confidence sweep) are documented in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) under "Sweeper workers". [`./03_substrate_sweepers.md`](./03_substrate_sweepers.md) covers the three *substrate* sweepers — idempotency cleanup, slot reclamation and WAL retention.
+- The **ambiguity resolver** is specified with the resolver it serves, in [`../11_extractors/03_resolver.md`](../11_extractors/03_resolver.md); its cadence and knobs are in [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) §"Sweeper configuration summary".
 
 ### 15.2. Pattern extractor
 
@@ -280,23 +285,9 @@ Runs in the per-shard extractor worker (pattern is the first tier the worker run
 
 ### 15.3. Statement embedding worker
 
-Statements created or updated by an extractor are enqueued onto the `statement_embed` worker's bounded queue. The worker dequeues in batches, embeds the statement's surface form via the same embedder pool the encode path uses, and inserts the resulting vector into the per-shard **statement HNSW** (parameters in [`../09_indexing/01_hnsw_basics.md`](../09_indexing/01_hnsw_basics.md)).
+Statements created or updated by an extractor are enqueued onto the per-shard **`STATEMENT_EMBED_QUEUE` redb table** — a durable queue, not a channel, which is why it cannot overflow and survives a restart with its backlog intact. Each cycle the worker drains up to `batch_size` (256) pending rows, embeds each statement's `subject + predicate + object` text through the shared BGE dispatcher the encode path also uses, and inserts the resulting 384-dimension vector into the per-shard **statement HNSW** (parameters in [`../09_indexing/01_hnsw_basics.md`](../09_indexing/01_hnsw_basics.md)). The cycle ticks every second; `max_runtime` caps it at five.
 
-```rust
-async fn run_statement_embed(ctx: &OpsContext) -> Result<(), ()> {
-    loop {
-        let batch = ctx.queues.dequeue_batch(StatementEmbed, BATCH_CAP).await?;
-        let texts: Vec<&str> = batch.iter().map(|i| i.surface.as_str()).collect();
-        let vectors = ctx.embedder.embed_batch(&texts).await?;
-        for (item, vector) in batch.iter().zip(vectors) {
-            ctx.statement_hnsw.insert(item.statement_id, vector)?;
-            ctx.metadata.statement_set_embedded_at(item.statement_id, now_ns())?;
-        }
-    }
-}
-```
-
-The worker tracks `embedded_at_unix_nanos` on each statement row so a re-scan after restart skips already-embedded statements (idempotency on restart, per the Idempotency reminders section below).
+The worker stamps `embedded_at_unix_nanos` on each statement row and removes the queue row, so a re-scan after restart skips already-embedded statements.
 
 Without this worker the statement HNSW stays empty and the SemanticRetriever's statement-corpus mode returns no candidates — retrieval degrades to BM25 + graph only. Populating it is what makes the typed graph pull its weight in RECALL.
 
@@ -365,57 +356,52 @@ Failures are retried under a bounded, widening budget rather than at the cycle r
 
 ### 15.6. Worker queue semantics
 
-Each worker has a bounded queue:
+The derivation workers are each fed by a bounded `flume` channel from the writer's post-commit step, with `channel_capacity` (default 1 024) per worker. There is no policy enum to choose from — the behaviour on a full channel is fixed per queue, and there are only two:
 
-```rust
-struct WorkerQueue<T> {
-    capacity: usize,
-    items: VecDeque<T>,
-    overflow_policy: OverflowPolicy,
-}
+- **Drop and record.** Auto-edge, temporal-edge, causal-edge and the extractor. The enqueue is non-blocking: a full channel discards the item, bumps `brain_<worker>_drops_total` and logs at warn. The write itself never fails, so the memory is committed and its derivation silently did not happen. **Any nonzero drop counter is signal loss**, and the recovery path is `POST /v1/extract/backfill`.
+- **Backpressure.** The memory and statement text indexers await a slot instead of dropping, because lexical recall is a correctness property: a memory present in redb but absent from tantivy would give clients incomplete results with no audit trail. The post-commit step waits; the ack is delayed by the wait.
 
-enum OverflowPolicy {
-    Drop { metric: &'static str },     // record and discard new items
-    DropOldest { metric: &'static str }, // discard oldest, accept new
-    Block { timeout: Duration },        // backpressure into caller
-}
-```
+The statement-embed queue is neither, because it is a redb table rather than a channel: it has no capacity to exceed.
 
-For LLM extractors specifically, the default is `Drop` with a prominent metric: if the queue is overflowing, the operator sees it and tunes (lower extraction density via `trigger` conditions, raise the extractor's `channel_capacity`, scale out to more shards).
+An operator facing a drop counter that is not flat lowers the work (tighter extractor `trigger` conditions), raises that worker's `channel_capacity`, or adds shards.
 
 ### 15.7. Idempotency reminders
 
-Every worker that produces persistent state must be idempotent on its inputs:
+Everything that produces persistent state must be idempotent on its inputs — the registered workers, and the two text-indexer drain tasks alongside them:
 
 - Pattern extractor: deterministic by regex over text.
 - Classifier: deterministic by pinned model + features.
-- LLM extractor: deterministic via cache; cache miss leads to potential drift.
-- Statement embedder: deterministic by text → embedding model.
-- Tantivy indexer: deterministic by record content.
+- LLM extractor: deterministic via cache; a cache miss leaves room for drift.
+- Statement embedder: deterministic by text → embedding model, and gated on `embedded_at_unix_nanos` so a restart skips what is already embedded.
+- Text indexers: `delete_term` then `add_document`, so a replay overwrites a document with the same content.
+- Decay: recomputed from immutable `salience_initial` and `created_at_unix_nanos`, so it converges rather than compounding.
 
-Idempotency is enforced by checking existence/staleness before writing. A re-run that produces identical output is a no-op write.
+Idempotency is enforced by checking existence or staleness before writing. A re-run that produces identical output is a no-op write.
+
+This is what makes the in-process cursors safe. Decay, counter reconciliation, edge scrub and the confidence sweep all lose their cursor on restart and re-scan from the top; the cost is a repeated scan, not a wrong result.
 
 ### 15.8. Scheduling priorities and budgets
 
-| Priority | Use | Budget |
-|---|---|---|
-| Foreground | ENCODE / RECALL op handling, backpressured index writes | 50% of shard time |
-| Near-foreground | Tantivy indexing | 25% of shard time |
-| Background | Extractor worker (pattern/classifier/LLM + resolver), embedding, FORGET cascade | 20% of shard time |
-| Low | Sweepers, GC, audit log sweeper | 5% of shard time |
+There are two lanes, not four, and no lane carries a percentage budget:
 
-Within a priority, FIFO within each worker's queue. Across priorities, higher priority preempts lower at yield points.
+| Task queue | Shares | Latency class | Contents |
+|---|---|---|---|
+| default | 1 000 | latency-sensitive | Connection handlers, request dispatch, the write path, both text indexers |
+| `brain-workers` | 250 | `Latency::NotImportant` | Every registered worker — derivation, extraction, maintenance, sweepers |
 
-Configurable per deployment; defaults work for most workloads.
+Glommio splits CPU between *queues* by share, so every worker competes with every other worker inside one lane; there is no per-worker or per-family allocation and no preemption. Under contention the worker lane gets roughly a fifth; with the request path idle it gets all of it. Within the lane, each worker's own channel is FIFO.
+
+Neither the shares nor the lane membership is configurable.
 
 ### 15.9. Observability
 
-Per-worker metrics:
-- `worker_queue_depth{worker}` — current items.
-- `worker_queue_overflow_total{worker}` — overflows.
-- `worker_latency_seconds{worker}` — histogram.
-- `worker_throughput{worker}` — items/sec.
-- `worker_errors_total{worker}` — error count.
+Per-worker metrics, labelled `shard` and `worker` — §7 lists the family in full:
+- `brain_worker_cycles_total` / `brain_worker_processed_total` — cycles run and units of work done.
+- `brain_worker_pending_work` — gauge of what the worker still has queued.
+- `brain_worker_errors_total` / `brain_worker_panics_total` — failed cycles, and the subset that panicked.
+- `brain_worker_cycle_duration_ms` / `brain_worker_last_run_unixtime` — per-cycle cost and liveness.
+
+Each derivation worker additionally exports its own `brain_<worker>_drops_total`, `_cycle_duration_seconds` and work counters.
 
 Per-extractor metrics (in addition):
 - `brain_extractor_tier_runs_total{shard, tier, status}` — per-tier outcome, `status` ∈ `{ran, skipped, failed}`.
@@ -427,12 +413,12 @@ The full family, with label values, is in [`./06_typed_graph_workers.md`](./06_t
 ### 15.10. Graceful shutdown
 
 On shutdown:
-1. Stop accepting new work into queues.
-2. Drain pending work (with timeout, e.g., 30 s).
-3. Persist queue state to disk if not drained.
-4. On restart, restore queue state.
+1. The dispatcher stops accepting new work into the channels.
+2. Workers drain pending work under a 30 s timeout.
 
-Persisted queues handle: pending LLM extractions that are mid-call, pending tantivy commits, pending HNSW updates. WAL handles persistence of completed work; queue persistence handles in-flight work.
+That is all that ships. **Channel-held work that does not drain is lost**, and nothing writes a record of what was in flight; the only queue that survives a restart is the statement-embed queue, because it is a redb table rather than a channel. Writing audit stubs for the undrained remainder is specified and deferred — see [`./06_typed_graph_workers.md`](./06_typed_graph_workers.md) §"Graceful shutdown".
+
+Durability of *completed* work is the WAL's job and is unaffected: every worker's output is committed transactionally or not at all, and every worker recomputes what it needs on the next cycle.
 
 ---
 

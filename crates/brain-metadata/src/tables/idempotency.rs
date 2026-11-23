@@ -9,8 +9,8 @@
 //! - [`IDEMPOTENCY_TABLE`] — `RequestId` → [`IdempotencyEntry`].
 //! - [`IdempotencyEntry`] — cached response bytes + a hash of the
 //!   canonical request form + a `created_at` for the TTL sweep.
-//! - [`prune_expired`] — pure helper the maintenance worker calls
-//!   on a cadence.
+//! - [`prune_expired_bounded`] — the capped sweep the
+//!   idempotency-cleanup worker calls on a cadence.
 //!
 //! ## What does NOT live here
 //!
@@ -177,12 +177,11 @@ impl redb::Value for IdempotencyEntry {
 /// number of rows removed.
 ///
 /// `now_unix_nanos` and `ttl_nanos` are explicit parameters so the
-/// storage layer stays decision-free and testable. The maintenance
-/// worker is responsible for choosing the cadence (roughly hourly)
-/// and for the wall-clock source.
+/// storage layer stays decision-free and testable.
 ///
-/// Implementation collects keys-to-remove first, then deletes them — we
-/// can't call `remove` while `iter` borrows the table.
+/// Unbounded: the whole table is scanned in one transaction. No
+/// production call site — the idempotency-cleanup worker uses
+/// [`prune_expired_bounded`].
 pub fn prune_expired(
     table: &mut Table<'_, [u8; 16], IdempotencyEntry>,
     now_unix_nanos: u64,
@@ -211,8 +210,9 @@ pub fn prune_expired(
 /// hitting the `max` cap.
 ///
 /// The idempotency-cleanup worker uses this to bound work per
-/// transaction (1000 per txn, multiple iterations) without blocking
-/// the writer for too long on a large initial sweep.
+/// transaction to its configured `batch_size` (10 000 by default),
+/// looping until a pass reaches the end, so a large initial sweep never
+/// blocks the writer in one transaction.
 pub fn prune_expired_bounded(
     table: &mut Table<'_, [u8; 16], IdempotencyEntry>,
     now_unix_nanos: u64,

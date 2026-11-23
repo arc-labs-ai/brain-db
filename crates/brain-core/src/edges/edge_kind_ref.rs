@@ -41,9 +41,9 @@ use crate::ids::RelationTypeId;
 pub enum EdgeKindRef {
     /// One of the eight substrate edge kinds.
     Builtin(EdgeKind),
-    /// `Memory →(mentions)→ Entity`. Reserved for the extractor
-    /// pipeline; the writer for this kind lands with the mention
-    /// extractor.
+    /// `Memory →(mentions)→ Entity`. The extractor worker writes one of
+    /// these per resolved entity; the kind is intrinsically directional
+    /// and is never auto-mirrored.
     Mentions,
     /// Open-vocabulary typed relation. Carries the *type* id so the
     /// unified edge table prefix-scans by `(from, Typed(rt_id), *)`

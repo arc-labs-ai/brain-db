@@ -98,6 +98,7 @@ pub fn metadata_point_lookup_cost() -> f32 {
     METADATA_POINT_LOOKUP_MS
 }
 
+/// No caller: no planner charges a metadata range scan.
 #[must_use]
 pub fn metadata_range_scan_cost(rows: usize) -> f32 {
     #[allow(clippy::cast_precision_loss)]
@@ -110,6 +111,9 @@ pub fn wal_append_fsync_cost() -> f32 {
     WAL_FSYNC_GROUP_MS
 }
 
+/// One arena slot write. Charged by [`cost_encode`] and, for a hard
+/// forget, by [`cost_forget`]. Only the hard forget actually performs
+/// one: the live encode path does not write the arena.
 #[must_use]
 pub fn arena_io_cost() -> f32 {
     ARENA_IO_MS
@@ -266,7 +270,12 @@ pub fn cost_recall(k: usize, selectivity: f32, cache_hit: bool, ctx: &PlannerCon
     ms
 }
 
-/// Sum of phase costs from.
+/// Sum of the modelled ENCODE phases.
+///
+/// The modelled phases are not the executed ones: this charges an
+/// [`arena_io_cost`] that the live encode path does not pay, because
+/// that path never writes the arena. The number is an upper bound on
+/// ENCODE, not a description of it.
 #[must_use]
 pub fn cost_encode(cache_hit: bool, edge_count: usize) -> f32 {
     #[allow(clippy::cast_precision_loss)]
@@ -297,7 +306,6 @@ pub fn cost_forget(hard: bool) -> f32 {
 }
 
 /// PLAN cost: two embeddings + two RECALLs + bidirectional traversal.
-/// cites 30-100 ms for typical inputs (max_depth=4).
 #[must_use]
 pub fn cost_path(max_depth: usize, max_branches: usize, ctx: &PlannerContext) -> f32 {
     let embed = 2.0 * embedding_cost(false);
@@ -307,12 +315,11 @@ pub fn cost_path(max_depth: usize, max_branches: usize, ctx: &PlannerContext) ->
     embed + recall + traversal
 }
 
-/// REASON cost: one embedding + base RECALL + two parallel traversals
-/// (supports + contradicts) cites 30-50 ms, plus the VSA analogical-fit
-/// nudge (one bind/unbind + cosine-rank lookup per surviving evidence
-/// item, bounded by `max_inferences`; see `ANALOGICAL_*_MS`). REASON has
-/// no RRF dependency, so this is a plain additive term — no cost-model
-/// redesign, just one more phase in the same heuristic sum.
+/// REASON cost: one embedding + base RECALL + two traversals (supports
+/// and contradicts), plus the VSA analogical-fit term — one
+/// bind/unbind and one cosine-rank lookup per inference, bounded by
+/// `max_inferences` (see `ANALOGICAL_*_MS`). Every term is additive;
+/// REASON has no fusion phase to model.
 #[must_use]
 pub fn cost_reason(depth: usize, max_inferences: usize, ctx: &PlannerContext) -> f32 {
     let embed = embedding_cost(false);

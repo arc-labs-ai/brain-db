@@ -50,12 +50,13 @@ pub enum GraphNodeKindWire {
 
 /// Kind of a graph edge.
 ///
-/// The first four variants are the typed-graph projections. The remaining
+/// The first four variants are the typed-graph projections. The next
 /// eight are the stored memory↔memory edge kinds, one variant each, so a
 /// `SimilarTo` link is distinguishable from a `FollowedBy` link by the
 /// single `kind` byte alone — no companion field. Their discriminants are
 /// `4 + brain_core::EdgeKind as u8`, i.e. they preserve `EdgeKind`'s own
-/// ordering.
+/// ordering. `Unknown` is the thirteenth and absorbs any kind byte this
+/// build does not know.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]

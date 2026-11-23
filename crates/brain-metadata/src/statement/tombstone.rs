@@ -6,6 +6,7 @@ use brain_core::StatementId;
 use brain_core::TombstoneReason;
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE, STATEMENT_EMBED_QUEUE_TABLE};
 
 use super::StatementOpError;
@@ -79,6 +80,15 @@ pub fn statement_tombstone(
         let mut q = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
         q.remove(&row.statement_id_bytes)?;
     }
+    // A tombstoned statement is no longer a probe target for the question
+    // bridge, so its question vectors go. The bridge is rebuilt from these
+    // rows, so a surviving row would come back as a probe target after the
+    // statement was retired. The delete is idempotent, so a replay is a
+    // no-op.
+    statement_question_delete(wtxn, id).map_err(|err| match err {
+        StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
+        StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
+    })?;
     Ok(())
 }
 
@@ -105,9 +115,11 @@ mod tests {
     use crate::entity::ops::{entity_put, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
+    use crate::statement_question::ops::statement_question_put;
+    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use brain_core::{
-        Entity, EntityType, EvidenceRef, Statement, StatementKind, StatementObject, StatementValue,
-        SubjectRef,
+        Entity, EntityType, EvidenceRef, Slot, Statement, StatementKind, StatementObject,
+        StatementValue, SubjectRef,
     };
     use brain_core::{EntityId, ExtractorId, PredicateId};
 
@@ -170,6 +182,20 @@ mod tests {
             1_700_000_000_000_000_000,
             1,
         )
+    }
+
+    fn question_rows(db: &crate::MetadataDb, id: StatementId) -> usize {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+        let prefix = id.to_bytes();
+        table
+            .iter()
+            .unwrap()
+            .filter(|entry| {
+                let (key, _) = entry.as_ref().unwrap();
+                key.value()[..16] == prefix
+            })
+            .count()
     }
 
     #[test]
@@ -294,5 +320,147 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let got = statement_get(&rtxn, s.id).unwrap().unwrap();
         assert_eq!(got.record_invalidated_at_unix_nanos, Some(first));
+    }
+
+    #[test]
+    fn tombstone_removes_the_statements_question_vectors() {
+        let (_dir, mut db) = open_db();
+        let first_subject = make_entity(&mut db, "tombstone-first");
+        let second_subject = make_entity(&mut db, "tombstone-second");
+        let first_predicate = intern_fact(&mut db, "tombstone-first-predicate");
+        let second_predicate = intern_fact(&mut db, "tombstone-second-predicate");
+        let first = fresh_fact(first_subject, first_predicate, "first");
+        let second = fresh_fact(second_subject, second_predicate, "second");
+        {
+            let wtxn = db.write_txn().unwrap();
+            statement_create(
+                &wtxn,
+                test_scope(),
+                brain_core::SessionId::DEFAULT,
+                &first,
+                1,
+            )
+            .unwrap();
+            statement_create(
+                &wtxn,
+                test_scope(),
+                brain_core::SessionId::DEFAULT,
+                &second,
+                1,
+            )
+            .unwrap();
+            for (index, slot) in [Slot::Object, Slot::Subject, Slot::Time]
+                .into_iter()
+                .enumerate()
+            {
+                statement_question_put(&wtxn, first.id, index as u8, slot, &[0.0; 384]).unwrap();
+            }
+            for index in 0..2 {
+                statement_question_put(&wtxn, second.id, index, Slot::Object, &[0.0; 384]).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
+        wtxn.commit().unwrap();
+
+        // A tombstoned statement must not remain a probe target in the question bridge.
+        assert_eq!(question_rows(&db, first.id), 0);
+        assert_eq!(question_rows(&db, second.id), 2);
+        let rtxn = db.read_txn().unwrap();
+        assert!(statement_get(&rtxn, first.id).unwrap().unwrap().tombstoned);
+    }
+
+    #[test]
+    fn tombstone_of_a_statement_without_question_vectors_is_clean() {
+        let (_dir, mut db) = open_db();
+        let first_subject = make_entity(&mut db, "tombstone-empty");
+        let second_subject = make_entity(&mut db, "tombstone-neighbour");
+        let first = fresh_fact(
+            first_subject,
+            intern_fact(&mut db, "tombstone-empty-p"),
+            "first",
+        );
+        let second = fresh_fact(
+            second_subject,
+            intern_fact(&mut db, "tombstone-neighbour-p"),
+            "second",
+        );
+        let wtxn = db.write_txn().unwrap();
+        statement_create(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &first,
+            1,
+        )
+        .unwrap();
+        statement_create(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &second,
+            1,
+        )
+        .unwrap();
+        statement_question_put(&wtxn, second.id, 0, Slot::Object, &[0.0; 384]).unwrap();
+        wtxn.commit().unwrap();
+
+        let wtxn = db.write_txn().unwrap();
+        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(statement_get(&rtxn, first.id).unwrap().unwrap().tombstoned);
+        assert_eq!(question_rows(&db, first.id), 0);
+        assert_eq!(question_rows(&db, second.id), 1);
+    }
+
+    #[test]
+    fn re_tombstoning_leaves_the_question_table_untouched() {
+        let (_dir, mut db) = open_db();
+        let first = fresh_fact(
+            make_entity(&mut db, "retombstone-first"),
+            intern_fact(&mut db, "retombstone-first-p"),
+            "first",
+        );
+        let second = fresh_fact(
+            make_entity(&mut db, "retombstone-second"),
+            intern_fact(&mut db, "retombstone-second-p"),
+            "second",
+        );
+        let wtxn = db.write_txn().unwrap();
+        statement_create(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &first,
+            1,
+        )
+        .unwrap();
+        statement_create(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &second,
+            1,
+        )
+        .unwrap();
+        for index in 0..2 {
+            statement_question_put(&wtxn, first.id, index, Slot::Object, &[0.0; 384]).unwrap();
+            statement_question_put(&wtxn, second.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.write_txn().unwrap();
+        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
+        wtxn.commit().unwrap();
+        let wtxn = db.write_txn().unwrap();
+        assert!(statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 3).is_ok());
+        wtxn.commit().unwrap();
+
+        assert_eq!(question_rows(&db, first.id), 0);
+        assert_eq!(question_rows(&db, second.id), 2);
     }
 }

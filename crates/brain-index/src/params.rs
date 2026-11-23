@@ -2,8 +2,7 @@
 //!
 //! These are the HNSW knobs; the shipped defaults are
 //! `M=16, ef_construction=200, ef_search=64, ef_search_max=500`. Indexes run
-//! at full precision — product quantization lives in [`crate::pq`] and is not
-//! driven from these parameters.
+//! at full precision.
 
 use thiserror::Error;
 

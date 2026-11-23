@@ -95,9 +95,11 @@ A more recent pure-Rust LSM-tree library. Still maturing.
 redb organizes data into **tables**, each table being a typed B-tree:
 
 ```rust
-const MEMORIES_TABLE: TableDefinition<&MemoryId, &MemoryMetadata> 
+pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata>
     = TableDefinition::new("memories");
 ```
+
+The key is the `MemoryId`'s sixteen big-endian bytes, not a reference to a `MemoryId`: redb types a table by its key and value signatures, so the byte array is what fixes the ordering the B-tree gives. Every table in Brain is a plain `TableDefinition`; **no table is a `MultimapTableDefinition`** — a one-to-many relationship is expressed as a composite key with a `()` value instead.
 
 Within a table:
 - Keys are sorted (B-tree property).
@@ -121,9 +123,9 @@ Write transactions see their own modifications in addition to the snapshot.
 
 ## 6. Performance characteristics
 
-For Brain's access patterns:
+For Brain's access patterns. **Targets, not measurements** — none of these has been measured on this engine, and each read includes the rkyv deserialization the value type performs on the way out ([`02_table_layout.md`](02_table_layout.md) §5), not a pointer into a page:
 
-| Operation | Latency |
+| Operation | Latency target |
 |---|---|
 | Get by key (cached) | < 1 µs |
 | Get by key (cold) | ~5-10 µs |
@@ -168,7 +170,11 @@ The metadata file's size grows roughly linearly with the number of live records.
 
 The redb library guarantees that, within a redb major version, files written by one minor version load in any other minor version. Across redb major versions, the library provides migration tooling.
 
-Brain pins to a specific minor version of redb during a release cycle and bumps deliberately during upgrades.
+Brain pins redb to an **exact** version rather than a range (§13) and bumps deliberately.
+
+Brain also has its own format gate underneath redb's, and it is stricter: `__schema_meta` holds a `schema_version` and Brain **refuses a database written by any other version**, rather than migrating it ([`02_table_layout.md`](02_table_layout.md) §6). redb's own minor-version compatibility therefore does not decide whether a Brain data directory opens.
+
+A second, narrower gate sits on the LLM cache: redb types a table by its key and value signatures, so a cache file whose key predates the credential-scope component fails to open and the shard refuses to start ([`02_table_layout.md`](02_table_layout.md) §16.3).
 
 ## 11. The risks of redb
 
@@ -184,7 +190,7 @@ Brain treats redb as a stable, ACID-compliant key-value store. Brain does not as
 
 ## 13. The version Brain ships with
 
-At the time of writing, Brain is targeting redb v2.x. The exact version is in the project's `Cargo.toml`.
+Brain pins redb at `=4.1.0` in the workspace `Cargo.toml`. The pin is exact, not a caret range, so a `cargo update` cannot move the on-disk format under a running deployment. `brain-metadata`'s dev-dependency adds the `cache_metrics` feature.
 
 ---
 

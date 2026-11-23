@@ -1,14 +1,13 @@
-//! Enricher hook — the trait object the pipeline calls between
-//! extraction and persistence.
+//! Enricher hook — the seam through which extracted candidates would be
+//! handed to plugin code between extraction and persistence.
 //!
-//! This crate intentionally does not depend on `brain-plugins`. The
-//! plugin registry implements [`EnricherHook`] from the `brain-plugins`
-//! side; the pipeline holds an `Option<Arc<dyn EnricherHook>>` and
-//! invokes it at the candidate-aggregation point.
+//! No production call site. `brain-plugins`'s `PluginRegistry` implements
+//! [`EnricherHook`], but nothing in the extractor worker, the ops layer or
+//! the server constructs or invokes one: [`run_pipeline_enrichers`] is
+//! called only from this module's own tests.
 //!
-//! Splitting the surface this way keeps the dep DAG one-directional
-//! (`brain-plugins` -> `brain-extractors`) while still giving the
-//! pipeline a way to call into plugin code.
+//! The trait lives here rather than in `brain-plugins` so the dep DAG
+//! stays one-directional (`brain-plugins` -> `brain-extractors`).
 
 use std::fmt;
 

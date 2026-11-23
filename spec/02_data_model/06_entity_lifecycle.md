@@ -22,19 +22,27 @@ Entities are distinct from:
 struct Entity {
     id: EntityId,                       // UUIDv7
     namespace_id: NamespaceId,          // owning tenant; 0 = reserved `brain` system namespace
-    space_id: SpaceId,                  // owning agent
+    space_id: SpaceId,                  // owning space
+    session_id: SessionId,              // first-mention provenance only (see below)
     entity_type_id: EntityTypeId,       // interned u32; "Person", "Organization", ...
-    canonical_name: String,             // normalized display name
-    aliases: Vec<String>,               // alternative surface forms
-    attributes: EntityAttributes,       // typed key-value pairs per the schema
+    canonical_name: String,             // display form, as written
+    normalized_name: String,            // the resolution key
+    aliases: Vec<String>,               // alternative surface forms; capped at 32
+    attributes_blob: Vec<u8>,           // rkyv BTreeMap<String, Value> per the schema
+    mention_count: u32,                 // how many mentions have resolved here
     created_at_unix_nanos: u64,
-    last_seen_at_unix_nanos: u64,       // last time a write touched this entity
-    tombstoned: bool,
+    updated_at_unix_nanos: u64,
     merged_into: Option<EntityId>,      // None for live entities; Some(id) after merge
+    embedding_version: u32,
+    flags: u32,                         // carries the tombstone bit
 }
 ```
 
-The `entity_type_id` is interned from the schema's entity-type declarations. Built-in types (`Person`, `Organization`, `Project`, `Place`, `Concept`, `Event`) are seeded in the system schema; user schemas add deployment-specific types.
+`canonical_name` and `normalized_name` are both stored: the first is what a reader sees, the second is what the exact-match index is keyed on, so normalization never loses the original spelling. The alias cap of 32 is enforced by the CRUD layer, not by the row.
+
+**`session_id` is first-mention provenance only.** Entity identity is session-**agnostic** — the same "Priya" appears across sessions 3 and 7 and is one entity — so this field records the session that first created the row and is never overwritten by a later mention. It is a grouping and filter column, never part of the `(namespace, space)` isolation prefix. Per-utterance session lives on statements and relations, not here.
+
+The `entity_type_id` is interned from the schema's entity-type declarations. The six built-in types (`Person` 1, `Organization` 2, `Project` 3, `Event` 4, `Place` 5, `Concept` 6) are seeded in the system schema; user types are allocated from 7 upward.
 
 **Owner scope (`namespace_id` + `space_id`).** Every entity is owned by exactly one `(namespace, space)` tenant pair, stamped from the caller's authenticated scope at create time (fail-closed by construction). This owner namespace is **distinct** from the qname namespace of `entity_type_id` — an entity owned by `acme` may have the shared `brain:Person` type. The reserved `brain` system namespace (id `0`) owns only seeded rows and is never a valid owner of user-written entities.
 
@@ -65,7 +73,7 @@ The merge / unmerge code covers all 15 mechanics steps in §"Mechanics" below: a
 A merge is the resolver's (or operator's) declaration that two entities refer to the same real-world thing. After merge:
 
 - The **survivor** is the canonical entity. Queries by id or name return it.
-- The **merged** entity becomes a redirect — `merged.merged_into = Some(survivor.id)`. Queries through the merged id transparently follow the redirect (per §"Resolution ambiguity" + tier 5 in this file).
+- The **merged** entity becomes a redirect — `merged.merged_into = Some(survivor.id)`. A resolved `entity_get` through the merged id follows the redirect (§"Multi-hop merge").
 - All statements / relations that referenced the merged entity get re-routed to the survivor.
 
 ### Inputs
@@ -81,7 +89,7 @@ pub struct MergeInputs {
 }
 ```
 
-`Actor::Agent(SpaceId)` for human-initiated merges (via `ENTITY_MERGE` opcode). `Actor::System` for resolver-initiated merges (when the auto-merge threshold passes — see §"Confidence-banded behavior").
+`Actor::Agent(SpaceId)` for caller-initiated merges (via the `ENTITY_MERGE` opcode). `Actor::System` for merges a worker applies — see §"Confidence-banded behavior". The stored row keeps the pair as an `actor_kind` byte plus the actor's space bytes, all-zero for `System`.
 
 ### Pre-conditions
 
@@ -113,8 +121,10 @@ When `actor = Actor::Agent(_)` — the merge came from `ENTITY_MERGE` over the w
 When `actor = Actor::System` — the merge came from an internal worker (the LLM-tier resolver):
 
 - `confidence >= 0.95`: **autonomous merge.** Audit row written; `MERGED` event emitted. Operators see the merge after the fact through the audit query on the admin listener.
-- `0.7 <= confidence < 0.95`: **review required.** The merge is **not** applied. The proposal is written to the `merge_review_queue` table and an audit row is stamped with `outcome = Pending`. The queue is written but not yet read back: there is no wire op and no admin route that lists the proposals or confirms one, so a pending merge stays pending and is visible only in the audit trail.
-- `confidence < 0.7`: not a merge candidate; the resolver shouldn't even surface it.
+- Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is written and swept but never read back by a caller: three handlers exist for listing, approving and rejecting proposals, and **none of them is reachable** — there is no wire op and no admin route for any of the three. A proposal's only caller-visible trace is the audit log.
+- `confidence < 0.7`: not a merge candidate; the resolver does not surface it.
+
+The `0.78` floor is `[extractors.resolver] embed_threshold`; the band's lower edge is 0.7.
 
 #### The `merge_review_queue` table
 
@@ -123,35 +133,40 @@ pub const MERGE_REVIEW_QUEUE_TABLE:
     TableDefinition<'static, [u8; 16], MergeReviewProposal>;
 
 pub struct MergeReviewProposal {
-    pub proposal_id: AuditId,
-    pub survivor_id: EntityId,
-    pub merged_id: EntityId,
-    pub confidence: f32,            // [0.7, 0.95)
-    pub confidence_band: u8,        // 0 (0.70-0.80), 1 (0.80-0.90), 2 (0.90-0.95)
-    pub created_at_unix_nanos: u64,
-    pub last_revisited_at_unix_nanos: u64,
-    pub reason: String,
-    pub evidence_summary: Vec<u8>,  // rkyv-archived blob with surrounding session
+    pub proposal_id: [u8; 16],
+    pub source_entity: [u8; 16],      // the freshly-written surface form
+    pub candidate_entity: [u8; 16],   // the close existing entity
+    pub confidence: f32,              // cosine at proposal time, in [0, 1]
+    pub tier_that_proposed: u8,
+    pub proposed_at_unix_nanos: u64,
+    pub status: u8,                   // Pending / AutoApplied / Rejected / Expired
+    pub resolved_at_unix_nanos: u64,  // 0 while pending
+    pub last_recheck_confidence: f32, // 0.0 until the first sweep visits it
+    pub last_recheck_unix_nanos: u64, // 0 until the first sweep visits it
 }
 ```
 
-The `confidence_band` is a coarse bucket the admin UI uses to surface the highest-confidence proposals first. Bands let operators prioritize without sorting through a long flat list.
+The two endpoints are `source` and `candidate`, not survivor and merged: which would survive is decided if and when the proposal is promoted. The two `last_recheck_*` fields are what let an operator reading the audit log see *why* a proposal is sticking in `Pending` — the cosine the last sweep computed, and when. A companion `merge_review_by_status` index makes the pending set a prefix scan.
+
+There is no confidence band field and no priority bucketing.
 
 #### Ambiguity resolver worker
 
-A periodic `ambiguity_resolver` worker re-runs entity resolution against every active proposal as new session arrives — additional statements citing one or the other entity, additional aliases, new mentions in fresh memories. When the re-run produces a confidence outcome that crosses a band boundary:
+A periodic sweeper walks the pending set and re-scores each proposal: it re-embeds the source entity's canonical name and re-queries the entity HNSW. As the index absorbs new aliases and paraphrases, the cosine between a queued pair shifts, and the worker acts on the new value:
 
-- New confidence ≥ 0.95 → auto-merge promoted; proposal dequeued; `MERGED` event emitted.
-- New confidence < 0.7 → proposal dequeued as "no longer a candidate"; both entities remain separate.
-- Confidence still in `[0.7, 0.95)` → proposal updated in place; `last_revisited_at` bumped; band may shift.
+- **Promote** — recomputed cosine clears the auto-apply threshold (default 0.95): it executes the merge and stamps the proposal `AutoApplied`.
+- **Reject** — the cosine has dropped below the partial-match floor (default 0.7): the entities diverged, so the proposal is stamped `Rejected` and both stay separate.
+- **Expire** — a proposal still `Pending` past `expire_after_secs` (default 30 days) is stamped `Expired`.
 
-The worker is the path that makes `Pending(audit_id)` statement subjects eventually resolve without forcing an operator into every borderline case — as evidence accumulates, the resolver's confidence rises, and once it crosses 0.95 the merge applies on its own.
+A terminal proposal is **stamped, not deleted**; the status index keeps it out of later scans.
 
-Cadence default: every 6 hours. Bounded batches per tick.
+Cadence default: hourly, in bounded batches (64 proposals per tick by default). Re-running is safe: an `AutoApplied` row is filtered out by the pending-status scan, and a promotion that crashed between the merge committing and the status update is retried — the merge refuses the double-merge, so the worker logs it and stamps the status alone.
+
+This worker is what lets a borderline pair resolve without an operator in the loop for every case. It is also, given the three unreachable review handlers, the **only** path by which a proposal is ever acted on.
 
 #### Operator-initiated implementation
 
-The operator-initiated path is wired. The handler always sets `actor_kind = Agent` (from the connection's authenticated agent) and applies the merge if pre-conditions pass. The review-queue path lands alongside the LLM-tier resolver.
+The operator-initiated path is wired. The handler sets `actor_kind = Agent` from the connection's authenticated scope and applies the merge if the pre-conditions pass.
 
 ### Mechanics (autonomous path)
 
@@ -161,20 +176,23 @@ Single redb write transaction. All steps below are atomic — either every table
 1. Load survivor and merged rows.
 2. Re-check pre-conditions inside the txn (TOCTOU defense).
 3. Allocate AuditId (UUIDv7) for the merge audit.
-4. Write merge audit row to `entity_merge_log`:
+4. Write merge audit row to `merge_log`:
        MergeRecord {
-           merge_id,
-           survivor_id,
-           merged_id,
+           merge_id_bytes,
+           survivor_bytes,
+           merged_bytes,
+           merged_at_unix_nanos: now,
+           grace_period_until_unix_nanos: now + DEFAULT_MERGE_GRACE_NANOS,
            confidence,
-           reason,
-           actor,
-           created_at: now,
-           grace_period_expires_at: now + DEFAULT_MERGE_GRACE_PERIOD,
-           statements_rerouted: <count after step 8>,
-           relations_rerouted: <count after step 9>,
+           reason,                      // capped at 4 KiB
+           actor_kind, actor_space_bytes,
+           aliases_added, trigrams_added,
            attribute_conflicts: Vec<AttributeConflictRecord>,
-           unmerged_at: None,
+           statements_rerouted, relations_rerouted, mention_count_added,
+           rerouted_statements, rerouted_relations,
+           survivor_attributes_before,  // verbatim pre-merge blob
+           finalized: 0,                // 0 = reversible within grace
+           unmerged_at_unix_nanos: 0,   // 0 = still merged
        }
 5. Merge aliases: survivor.aliases |= merged.aliases (deduplicated on normalize_name).
    Add merged.canonical_name to survivor.aliases (deduplicated).
@@ -186,10 +204,12 @@ Single redb write transaction. All steps below are atomic — either every table
        SELECT * FROM statements WHERE object = StatementObject::Entity(merged.id);
        UPDATE: object = StatementObject::Entity(survivor.id).
 9. Re-route relations:
-       SELECT * FROM relations WHERE from_entity = merged.id;
-       UPDATE: from_entity = survivor.id.
-       SELECT * FROM relations WHERE to_entity = merged.id;
-       UPDATE: to_entity = survivor.id.
+       SELECT * FROM relation_metadata WHERE from = merged.id;
+       UPDATE: from = survivor.id, and rewrite the edge-table key.
+       SELECT * FROM relation_metadata WHERE to = merged.id;
+       UPDATE: to = survivor.id, and rewrite the edge-table key.
+       (Both endpoints are in the edge key, so a re-route moves the row
+        rather than patching it in place.)
 10. Update survivor row in `entities`.
 11. Mark merged: merged.merged_into = Some(survivor.id); merged.updated_at = now.
     Write back to `entities`.
@@ -217,15 +237,19 @@ The merged entity's HNSW entry is tombstoned during step 12 (knowledge HNSW tomb
 
 When both entities have a value for the same attribute key, conflict policy decides:
 
-| Policy | Behavior | Configurable by |
-|---|---|---|
-| `survivor_wins` (default) | Keep survivor's value. Log conflict in audit. | per entity type, schema DSL |
-| `merged_wins` | Replace with merged's value. Log conflict. | per entity type, schema DSL |
-| `newest_wins` | Whichever entity has a more recent `updated_at` for the attribute (when tracked) wins. | per entity type |
-| `concat_text` | For text-typed attributes, concatenate with `"; "` separator. | per attribute |
-| `reject_merge` | Pre-condition fail — return `ENTITY_MERGE_CONFLICT`. | per attribute |
+**`survivor_wins` is the only policy, and it is not configurable.** The merge keeps the survivor's value for every conflicting key and records the conflict in the audit row; the survivor's whole pre-merge attribute blob is stored verbatim so the unmerge can restore it. The schema DSL has no conflict-policy syntax — there is no per-entity-type or per-attribute override to declare, and a reader should not look for one.
 
-`AttributeConflictRecord` rows record the conflicts in the merge audit:
+The policies a future version could add, and what each would mean:
+
+| Policy | Behavior |
+|---|---|
+| `survivor_wins` | **The shipped behaviour.** Keep the survivor's value; log the conflict. |
+| `merged_wins` | Replace with the merged entity's value; log the conflict. |
+| `newest_wins` | Whichever side has the more recent per-attribute `updated_at` wins — which would require tracking that, and nothing does. |
+| `concat_text` | For text attributes, join with `"; "`. |
+| `reject_merge` | Fail the pre-condition and return `ENTITY_MERGE_CONFLICT`. |
+
+`AttributeConflictRecord` rows record the conflicts in the merge audit. Every row a shipped merge writes carries `policy = survivor_wins` and `outcome = KeptSurvivor`:
 
 ```rust
 pub struct AttributeConflictRecord {
@@ -237,19 +261,17 @@ pub struct AttributeConflictRecord {
 }
 ```
 
-For v1.0 the default is `survivor_wins` for every attribute; per-attribute overrides land here's schema DSL.
-
 ### Grace period
 
-The merge is **reversible** during a grace period (default 7 days, configurable per deployment via `DEFAULT_MERGE_GRACE_PERIOD`). During the window:
+The merge is **reversible** during a grace period of 7 days (`DEFAULT_MERGE_GRACE_NANOS`). During the window:
 
 - `ENTITY_UNMERGE` can reverse the merge (see §"Entity unmerge" below).
 - The merged entity's row is preserved with full pre-merge attribute snapshot in the audit.
 
 After the grace period:
 
-- Unmerge is **permanently disallowed**. The merge is canonical.
-- The merged entity's row may be hard-reclaimed by the GC sweep once tombstoned.
+- Unmerge is **permanently disallowed**. The merge is canonical, and the audit row's `finalized` byte says so.
+- The merged entity's row may be reclaimed once tombstoned, by the standard tombstone-grace-then-reclaim flow.
 
 ### Multi-hop merge
 
@@ -260,25 +282,22 @@ A merged_into B
 B merged_into C
 ```
 
-Queries through `A` need two redirects to reach `C`. The implementation **collapses chains** during read:
+Queries through `A` need two redirects to reach `C`. The chain is collapsed **at read time only**:
 
-- On `entity_get(A)`: read A, follow merged_into to B, follow to C, return C's row but with audit trail showing both merges.
-- On periodic GC: physically collapse the chain — set `A.merged_into = Some(C)` directly (skipping B).
+- On a resolved `entity_get(A)`: read A, follow `merged_into` to B, follow to C, and return C's row. Each merge keeps its own audit row, so the trail of both survives.
 
-The chain-collapse pass is part of the periodic consolidation worker; it's idempotent and safe to interleave with concurrent merges.
+There is **no physical collapse pass.** Nothing rewrites `A.merged_into` to point at `C` directly, so a long chain costs a hop per link on every resolved read. The read-time walk is the whole mechanism.
 
 ### Concurrent merge handling
 
-Per-shard single-writer discipline ([`../08_storage/`](../08_storage/00_purpose.md)) makes concurrent merges on the same shard impossible at the storage layer. Cross-shard merges (entities live on different shards in a multi-shard deployment) require a 2PC dance:
+Per-shard single-writer discipline ([`../08_storage/`](../08_storage/00_purpose.md)) makes concurrent merges on the same shard impossible at the storage layer, and Brain ships single-node, so that is the whole story: both entities, their statements, their relations and the audit row are always on one shard, under one writer.
 
-1. Lock both shards (sorted by shard id to avoid deadlock).
-2. Run §"Mechanics" steps on each shard (statements / relations live on the subject's shard).
-3. Coordinate the merge audit row (lives on the survivor's shard).
+A multi-shard deployment would need a two-phase commit across the shards holding each entity. That is design for a cluster and **not shipped**; no deployment exercises it.
 
 
 ### Audit retention
 
-The `entity_merge_log` row is kept indefinitely (no automatic deletion). Operators may query and export the audit trail from the admin listener and prune with offline tooling, but Brain doesn't garbage-collect merge audits as part of normal operations.
+The `merge_log` row is kept indefinitely (no automatic deletion). Operators may query and export the audit trail from the admin listener and prune with offline tooling, but Brain doesn't garbage-collect merge audits as part of normal operations.
 
 ### What merge must hold
 
@@ -291,9 +310,7 @@ The requirements an implementation of the mechanics above is bound to:
 - A multi-hop merge (A→B, then B→C) collapses the chain rather than leaving a two-step indirection.
 - Concurrent merges on different shards do not interfere.
 - A crash mid-transaction leaves either the whole merge applied or none of it.
-- The grace boundary is exact: an unmerge succeeds up to `expires_at` and fails after it.
-
-Exercised in `crates/brain-server/tests/knowledge_entity_merge.rs` (lands _(later)_).
+- The grace boundary is exact: an unmerge succeeds up to `grace_period_until_unix_nanos` and fails after it.
 
 ## Entity unmerge
 
@@ -382,7 +399,7 @@ The audit row's `statements_rerouted` / `relations_rerouted` lists store id + or
 
 For an entity with 100 statements re-routed, the audit row is ~10 KB. Bounded by the number of references the merged entity had. For most production entities (typical mention_count < 1000), audits are small.
 
-For entities with very high mention counts (popular topics, frequently-mentioned people), the audit row may exceed redb's per-value cap (configurable, default 1 MiB). The implementation handles this by writing audit overflow rows to a separate `entity_merge_log_overflow` table keyed by `(audit_id, chunk_index)`.
+The re-route diffs are **inlined** in the audit row, because a typical mention count is well under a thousand and the row stays far below redb's per-value cap. An `entity_merge_audit_overflow` table is defined for the very-high-degree case and is **reserved** — nothing writes to it yet, so an entity whose diff genuinely exceeded the cap would fail the merge rather than spill.
 
 ### Statements / relations added since the merge
 
@@ -416,7 +433,7 @@ The same `(survivor, merged)` pair can be re-merged after an unmerge. Each merge
 - The grace boundary is exact, as for merge.
 - A re-merge after an unmerge is permitted, and writes a fresh audit row.
 - A crash mid-transaction leaves either the whole unmerge applied or none of it.
-- An audit row whose statement re-route list exceeds the inline bound takes the overflow path rather than failing the unmerge.
+- An audit row's inlined re-route lists round-trip exactly, at the mention counts a real entity reaches.
 
 ## What follows in this section
 

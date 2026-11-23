@@ -143,7 +143,10 @@ disk, so both are bundled (~720 MB of the image, no egress at any boot):
 
 Override either with a mount plus `BRAIN_EMBED_MODEL_DIR` or
 `BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH`. Changing the embedding model
-changes the embedding fingerprint — re-embed, never mix.
+changes the embedding fingerprint, and a shard refuses it: every write and
+every semantic query on a shard whose vectors came from another model is
+refused, naming both fingerprints. Re-ingest into a fresh data set, or put the
+original model back.
 
 ### Build from source
 

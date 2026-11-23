@@ -6,7 +6,8 @@
 
 use crate::envelope::request::WireMemoryId;
 
-/// — three durable kinds.
+/// The durable memory kinds. The set is closed: a wire value outside
+/// `0..=2` is a decode error, not a forward-compatible unknown.
 #[derive(
     Clone,
     Copy,
@@ -24,7 +25,9 @@ pub enum MemoryKindWire {
     Consolidated = 2,
 }
 
-/// — eight built-in edge kinds.
+/// The built-in memory-to-memory edge kinds. The set is closed: a
+/// client cannot coin an edge kind, and a wire value outside `0..=7` is
+/// a decode error.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]

@@ -1,8 +1,7 @@
 //! `fingerprints` table: per-shard opt-in content-dedup index.
 //!
-//! — opt-in fingerprint deduplication. When an
-//! `EncodeRequest` arrives with `deduplicate = true`, the substrate
-//! consults this table; on a hit, the existing `MemoryId` is
+//! When an `EncodeRequest` arrives with `deduplicate = true`, the
+//! substrate consults this table; on a hit, the existing `MemoryId` is
 //! returned without allocating a new slot.
 //!
 //! ## Key
@@ -16,9 +15,9 @@
 //! ```
 //!
 //! Partitioning by `space_id` is privacy + ownership: one space's
-//! encoded text never matches against another's index. Partitioning
-//! by `session_id` matches — the same utterance in
-//! different episodic contexts is a different memory.
+//! encoded text never matches against another's index. Partitioning by
+//! `session_id` keeps the same utterance in two episodic contexts two
+//! distinct memories. The key carries no `namespace_id`.
 //!
 //! ## Value
 //!
@@ -29,9 +28,8 @@
 //!
 //! ## What does NOT live here
 //!
-//! - A refcount. v1 deliberately does not refcount — a dedup hit
-//!   returns the **same** `MemoryId`, not a new one backed by
-//!   shared storage.
+//! - A refcount. A dedup hit returns the **same** `MemoryId`, not a
+//!   new one backed by shared storage.
 //! - Cross-shard entries. The fingerprint table is per-shard;
 //!   routing already hashes the space to one shard.
 //! - Tombstone state. The eviction discipline keeps this table
@@ -128,9 +126,8 @@ pub fn fingerprint_key(
     key
 }
 
-/// Compute the canonical content hash for the given text. Currently
-/// a BLAKE3 over the raw UTF-8 bytes; future revisions may add NFC
-/// normalisation.
+/// Compute the canonical content hash for the given text: a BLAKE3 over
+/// the raw UTF-8 bytes, with no Unicode normalisation.
 #[must_use]
 pub fn content_hash(text: &str) -> [u8; 32] {
     *blake3::hash(text.as_bytes()).as_bytes()

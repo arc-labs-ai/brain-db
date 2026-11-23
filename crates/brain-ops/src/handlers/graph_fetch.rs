@@ -18,10 +18,9 @@
 //! Once that spine is exhausted the export pages the scope's own
 //! `ENTITY_BY_TYPE` index, which is `(namespace, space)`-prefixed and so as
 //! cheap to range as the spine. That second phase is what reaches an entity
-//! no statement names. It used to be skipped on the grounds that an isolated
-//! entity "has nothing to render" — true of the canvas, but this same walk is
-//! what COUNTS a space's entities, so a space whose writes produced entities
-//! and no facts between them reported zero while holding dozens.
+//! no statement names, and it is what makes the export a correct COUNT of a
+//! space's entities: a space whose writes produced entities and no facts
+//! between them would otherwise report zero while holding dozens.
 //!
 //! ## Completeness, not disjointness
 //!
@@ -71,15 +70,8 @@ use brain_protocol::{
 use crate::context::OpsContext;
 use crate::error::OpError;
 
-/// Cursor wire-format version. A mismatch means the client echoed a cursor
-/// minted by an incompatible server build → treat as stale.
-/// Bumped to 2 when the entity phase was added: a v1 cursor names a position
-/// in the statement spine with no phase byte, so honouring one would resume
-/// the wrong walk. `decode_cursor` rejects it as stale and the client starts
-/// the export again, which is the same thing a layer-toggle change already
-/// did. The cursor is opaque bytes on the wire, so this is not a protocol
-/// change — no SDK reads it.
-const CURSOR_VERSION: u8 = 2;
+/// Cursor wire-format version. A mismatch means the cursor is stale.
+const CURSOR_VERSION: u8 = 1;
 
 /// Which walk a cursor resumes.
 ///

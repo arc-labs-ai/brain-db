@@ -21,12 +21,15 @@ pub enum LlmRole {
 ///
 /// Anthropic caches blocks tagged `cache_control: ephemeral` for 5
 /// minutes (rolling) and returns `cache_creation_input_tokens` +
-/// `cache_read_input_tokens` on the response. Steady-state target
-/// for repeated extractor / judge calls is a read ratio ≥ 0.7.
+/// `cache_read_input_tokens` on the response.
 ///
-/// Up to 4 cache breakpoints per request — typically used for a
-/// stable role block + a stable schema block, leaving the per-call
-/// user message uncached.
+/// Anthropic permits at most 4 cache breakpoints per request; the
+/// Anthropic client debug-asserts that bound when it builds the system
+/// array. The extractor marks two — a stable role block and a stable
+/// schema block — leaving the per-call user message uncached.
+///
+/// OpenAI ignores the flag: its client flattens every system block into
+/// one system message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemBlock {
     pub text: String,
@@ -169,9 +172,9 @@ pub struct LlmResponse {
     /// from token counts via the operator's pricing config; the
     /// LLM extractor writes this to the audit row.
     pub cost_micro_usd: u64,
-    /// Concrete model version string from the provider (e.g.,
-    /// `"claude-haiku-4-5-20240307"`). Used downstream for drift
-    /// detection.
+    /// Concrete model version string the provider reported, which is
+    /// usually the requested model id plus a dated snapshot suffix. Used
+    /// downstream for drift detection.
     pub model_version: String,
     /// The provider stopped because the output hit `max_tokens`, not
     /// because the model finished (OpenAI `finish_reason == "length"`,

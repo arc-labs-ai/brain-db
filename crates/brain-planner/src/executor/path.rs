@@ -28,6 +28,8 @@ use brain_protocol::envelope::request::PlanState;
 use crate::plan::path::PathPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid};
 
+use futures_lite::future::block_on;
+
 use super::context::ExecutorContext;
 use super::error::ExecError;
 use super::result::{
@@ -262,7 +264,7 @@ fn resolve_endpoint(
         PlanState::ByText(text) => {
             // Caller-supplied query text (PLAN endpoint resolution) —
             // BGE asymmetric retrieval prefix applies.
-            let vector = ctx.embedder.embed_query(text)?;
+            let vector = block_on(ctx.embedder.embed_query(text))?;
             let hits =
                 ctx.index
                     .search_active(&vector, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
@@ -829,7 +831,7 @@ fn build_endpoint_centroid(
     // this sub-µs on repeats. Query side of BGE asymmetric retrieval
     // — the prefix is applied automatically.
     if let PlanState::ByText(text) = state {
-        return match ctx.embedder.embed_query(text) {
+        return match block_on(ctx.embedder.embed_query(text)) {
             Ok(v) => Some(v),
             Err(e) => {
                 tracing::debug!(error = %e, "PLAN goal-centroid: embed of cue failed; skipping");
@@ -888,7 +890,7 @@ fn collect_endpoint_text_vectors(
             Ok(s) if !s.is_empty() => s,
             _ => continue,
         };
-        match ctx.embedder.embed(text) {
+        match block_on(ctx.embedder.embed(text)) {
             Ok(v) => out.push(v),
             Err(e) => {
                 tracing::debug!(?id, error = %e, "PLAN goal-centroid: embed of endpoint text failed; skipping endpoint");
@@ -979,7 +981,7 @@ fn neighbour_alignment_scores(
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
         let score = match row {
             Some(guard) => match std::str::from_utf8(guard.value()) {
-                Ok(s) if !s.is_empty() => match ctx.embedder.embed(s) {
+                Ok(s) if !s.is_empty() => match block_on(ctx.embedder.embed(s)) {
                     Ok(v) => cosine_to_centroid(&v, centroid),
                     Err(_) => 0.0,
                 },

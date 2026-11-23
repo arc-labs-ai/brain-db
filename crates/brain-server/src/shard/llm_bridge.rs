@@ -6,8 +6,10 @@
 //!
 //! Every provider call therefore runs on one process-wide Tokio runtime kept
 //! off the shard cores, and the result crosses back over a runtime-agnostic
-//! channel the Glommio side can await. LLM calls are I/O-bound, so a couple
-//! of worker threads serve many concurrent requests across all shards.
+//! channel the Glommio side can await. The tier's whole work per call is a
+//! spawn onto the provider runtime and a channel receive, so its width is
+//! resolved by `brain_core::bounds` alongside the shard executors and the
+//! other runtime tiers rather than fixed here.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,11 +17,14 @@ use brain_llm::client::LlmFuture;
 use brain_llm::{LlmClient, LlmError, LlmRequest};
 
 /// The shared runtime that backs every outbound provider call.
+///
+/// It is built on first use at the width the resolved sizing table carries for
+/// this tier, so that width is fixed for the life of the process.
 pub fn bridge_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(brain_core::bounds::active().bridge_worker_threads)
             .thread_name("brain-llm-extract")
             .enable_all()
             .build()
@@ -99,6 +104,18 @@ mod tests {
         fn model_id_hash(&self) -> u64 {
             0
         }
+    }
+
+    /// A runtime built at a width the resolved table does not carry runs a
+    /// thread count nobody reading `GET /v1/bounds` could account for, and the
+    /// cross-tier invariant that holds the process to its cores is then
+    /// counting a tier that does not exist.
+    #[test]
+    fn the_bridge_runs_at_the_width_the_resolved_table_carries() {
+        assert_eq!(
+            bridge_runtime().metrics().num_workers(),
+            brain_core::bounds::active().bridge_worker_threads
+        );
     }
 
     #[test]

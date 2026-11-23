@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::ExtractorKind;
 use brain_core::{EntityId, ExtractorId, Memory as CoreMemory, MemoryId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::resolver::{EmbeddingDeps, EntityDisambiguator, EMBED_RESOLVE_THRESHOLD};
 use brain_extractors::{
     EntityMention, ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
@@ -114,23 +114,34 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = surface_vector(text) {
-            return Ok(v);
-        }
-        let mut fallbacks = self.fallbacks.lock().expect("fallback table");
-        let next = fallbacks.len();
-        Ok(*fallbacks.entry(text.to_string()).or_insert_with(|| {
-            let mut v = [0.0_f32; VECTOR_DIM];
-            v[64 + next % (VECTOR_DIM - 64)] = 1.0;
-            v
-        }))
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = surface_vector(text) {
+                return Ok(v);
+            }
+            let mut fallbacks = self.fallbacks.lock().expect("fallback table");
+            let next = fallbacks.len();
+            Ok(*fallbacks.entry(text.to_string()).or_insert_with(|| {
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[64 + next % (VECTOR_DIM - 64)] = 1.0;
+                v
+            }))
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0x5A; 16]
     }
@@ -586,7 +597,10 @@ async fn real_embeddings_merge_the_paraphrase_and_keep_the_distinct_team() {
     // moves them shows up in the test output rather than as a silent
     // behaviour change.
     let cos = |a: &str, b: &str| {
-        let (va, vb) = (embedder.embed(a).unwrap(), embedder.embed(b).unwrap());
+        let (va, vb) = (
+            futures_lite::future::block_on(embedder.embed(a)).unwrap(),
+            futures_lite::future::block_on(embedder.embed(b)).unwrap(),
+        );
         va.iter().zip(vb.iter()).map(|(x, y)| x * y).sum::<f32>()
     };
     println!(

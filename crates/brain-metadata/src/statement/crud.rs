@@ -1000,69 +1000,6 @@ fn predicate_get_via(
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
 
-/// One-time construction of the immutable id-ordered pagination indexes
-/// ([`STATEMENTS_BY_SUBJECT_ID_TABLE`] and
-/// [`STATEMENTS_BY_PREDICATE_ID_TABLE`]) from the authoritative primary
-/// rows, for a DB written before these indexes existed. Idempotent: a
-/// no-op once the predicate-id index holds any row (every live statement
-/// writes it, so a non-empty index is never stale-missing).
-///
-/// These indexes are derived data — like the in-RAM HNSW rebuilt from the
-/// primary rows at boot — so reconstructing them is index construction,
-/// not a format migration. Runs inside the caller's open-time write txn.
-/// Uses redb-native errors to match [`crate::tables::materialize_all_tables`].
-/// Returns the number of primary rows scanned into the indexes.
-pub fn backfill_statement_id_indexes(wtxn: &WriteTransaction) -> Result<usize, redb::Error> {
-    // Already populated → the common (already-migrated) boot. The
-    // predicate-id index gets a row for every live statement, so it is the
-    // authoritative sentinel (the subject-id index skips memory subjects).
-    {
-        let idx = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-        if idx.iter()?.next().is_some() {
-            return Ok(0);
-        }
-    }
-    // Collect keys first so the primary read iterator is dropped before the
-    // indexes are opened for write (borrow discipline).
-    struct Row {
-        ns: u32,
-        ag: [u8; 16],
-        subject: [u8; 16],
-        predicate_id: u32,
-        id: [u8; 16],
-        subject_kind: u8,
-    }
-    let rows: Vec<Row> = {
-        let primary = wtxn.open_table(STATEMENTS_TABLE)?;
-        let mut rs = Vec::new();
-        for entry in primary.iter()? {
-            let (_, v) = entry?;
-            let m = v.value();
-            rs.push(Row {
-                ns: m.namespace_id,
-                ag: m.space_id_bytes,
-                subject: m.subject_entity_bytes,
-                predicate_id: m.predicate_id,
-                id: m.statement_id_bytes,
-                subject_kind: m.subject_kind,
-            });
-        }
-        rs
-    };
-    let n = rows.len();
-    let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
-    let mut bypi = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-    for r in rows {
-        // Mirror the insert gate: memory subjects are by-subject-indexed
-        // too, only `pending` (subject_kind == 1) is skipped.
-        if r.subject_kind != 1 {
-            bysi.insert(&(r.ns, r.ag, r.subject, r.id), &())?;
-        }
-        bypi.insert(&(r.ns, r.ag, r.predicate_id, r.id), &())?;
-    }
-    Ok(n)
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------

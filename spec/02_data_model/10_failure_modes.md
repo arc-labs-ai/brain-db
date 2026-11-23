@@ -55,27 +55,23 @@ That is what rules the check out, not an omission. Because writing to a session 
 
 **Failure mode.** A memory's stored vector has been corrupted (cosmic ray, disk error, software bug) and no longer represents the memory's text. The vector has two at-rest copies — the authoritative redb row and the arena image rebuilt from the log at startup — and either can be the corrupted one.
 
-**Detection.** Brain doesn't actively verify vectors against text on every read; that would be too expensive. Detection is passive:
+**Detection.** There is none. Brain does not verify a vector against its text, and it does not check a stored vector's norm on read: the embedding layer normalizes on the way in, and nothing re-asserts that afterwards. There is no integrity-check worker scanning for it either — the admin integrity-check opcode is allocated but refused on the wire and has no route on the admin listener, so no surface runs such a scan.
 
-- **Norm check on read** — `RECALL` candidates have their norm checked. A vector with norm far from 1.0 (epsilon = 1e-3) is suspicious. The candidate is excluded from results, and the memory is flagged for repair.
-- **Periodic background scrub** — the integrity-check worker scans memories periodically, recomputing norms and checking against a per-shard checksum.
+What *is* checked is redb's own page checksums (§6), which catch the corruption modes that reach a page rather than a single value. A corrupted vector that survives its page checksum is silently scored against the query.
 
-**Response.**
+**Response.** None is automatic. An operator who suspects it restores from a snapshot. A re-embed path would need the text and the running model's fingerprint to still match, and there is no operation that re-embeds a memory in place ([§10](#10-embedding-model-mismatch)).
 
-- If the text is intact and the embedding model is still available, re-embed and overwrite the corrupted vector.
-- If the text is also corrupted (or unavailable), the memory is unrecoverable from the live state. Restore from snapshot if available; otherwise, the memory is lost.
-
-**Implication for operators.** Run regular snapshots. Monitor the integrity-check worker's output.
+**Implication for operators.** Run regular snapshots. This is a failure mode Brain does not detect, so the snapshot is the whole of the recovery story — do not expect a worker to report it.
 
 ## 6. Text corruption
 
 **Failure mode.** A memory's text has been corrupted in the metadata store.
 
-**Detection.** The metadata store (redb) checksums its own pages. Page-level corruption is detected by redb. A specific memory's text being corrupted while the page checksum is intact requires both the data and the checksum to be corrupted in a consistent way — extremely rare.
+**Detection.** The metadata store (redb) checksums its own pages, and page-level corruption is detected there. A specific memory's text being corrupted while the page checksum stays intact would require both the data and the checksum to be corrupted consistently — extremely rare, and **undetected**: there is no per-memory text checksum and no `text_hash` field on the memory row.
 
-If Brain stores a separate per-memory text checksum (it does, via [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) on the text), it can detect corruption that bypasses the page checksum.
+Brain does hash text with [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), but for a different job: the `fingerprints` table keys opt-in content deduplication on `BLAKE3(canonical_utf8(text))` under `(space_id, session_id)`, so an `ENCODE` with `deduplicate = true` can return an existing memory instead of allocating a slot. A fingerprint row is evicted when its memory is forgotten. It is a dedup index, not an integrity check, and nothing compares it back against the stored text.
 
-**Response.** Restore from snapshot. If Brain also has a `text_hash` field on the memory and the hash mismatches the text, the memory is flagged corrupted; the text is treated as missing for all operations until repaired.
+**Response.** Restore from snapshot. There is no corrupted-text flag and no repair path.
 
 ## 7. Edge corruption
 
@@ -89,7 +85,7 @@ If Brain stores a separate per-memory text checksum (it does, via [BLAKE3](https
 
 ## 8. Salience saturation
 
-**Failure mode.** A memory is accessed so many times that its salience saturates at 1.0. After saturation, the access boost has no effect.
+**Failure mode.** A memory is read in enough boost cycles that its salience reaches the 1.0 cap. The boost worker then skips it, so further reads move nothing.
 
 **Detection.** This isn't really a failure — it's expected behavior. The salience formula's clamping at 1.0 means a memory's salience tops out.
 
@@ -99,11 +95,11 @@ If Brain stores a separate per-memory text checksum (it does, via [BLAKE3](https
 
 ## 9. Salience floor: a memory that won't decay enough
 
-**Failure mode.** A memory's salience is at the floor (default 0.05) and stays there. The agent wants the memory truly forgotten but it lingers.
+**Failure mode.** A memory's salience is at the floor (0.05) and stays there. The agent wants the memory truly forgotten but it lingers.
 
-**Detection.** This is again expected behavior. The floor exists to prevent automatic forgetting via decay alone; the agent must explicitly `FORGET` memories it wants gone.
+**Detection.** This is expected behavior, and it is the whole of Brain's removal policy: decay has no threshold at which anything is removed, and no worker reads salience to decide a memory should go. Removal is always a client's explicit act.
 
-**Response.** Use `FORGET`. If the agent observes lots of memories at the floor, they're candidates for explicit forgetting based on the agent's policy.
+**Response.** Use `FORGET`. An agent that wants low-salience memories gone enumerates and forgets them under its own policy; nothing will do it on the agent's behalf.
 
 ## 10. Embedding model mismatch
 
@@ -119,7 +115,7 @@ If Brain stores a separate per-memory text checksum (it does, via [BLAKE3](https
 
 **Failure mode.** Two `RECALL`s for the same memory race; both salience updates are applied. Or: a `RECALL` and a `FORGET` race; the read sees the memory but the write committed afterward.
 
-**Detection.** These are not bugs; they are expected concurrency. Brain provides per-shard linearizability ([01.06 Targets](../01_architecture/05_hardware_and_targets.md) §4.4): the order is well-defined, even if it's not the order the client might expect.
+**Detection.** These are not bugs; they are expected concurrency. Brain provides per-shard linearizability ([01.05 Hardware and Capacity Targets](../01_architecture/05_hardware_and_targets.md) §4.4): the order is well-defined, even if it's not the order the client might expect.
 
 **Response.** Brain operates as specified. Anomalies are timing artifacts, not correctness errors.
 

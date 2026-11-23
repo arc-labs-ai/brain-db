@@ -79,8 +79,11 @@ pub fn extraction_queue_drain(
     Ok(out)
 }
 
-/// Total queued memory count. Used by metrics + the worker's "is there
-/// work?" check.
+/// Total queued memory count.
+///
+/// No production call site: the shard's backlog gauge reads
+/// [`extraction_queue_backlog`] and the extractor worker drains with
+/// [`extraction_queue_drain`].
 pub fn extraction_queue_len(rtxn: &ReadTransaction) -> Result<u64, ExtractionQueueError> {
     let t = rtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     Ok(t.len()?)

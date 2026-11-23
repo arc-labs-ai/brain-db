@@ -5,11 +5,14 @@
 //!
 //! 1. Drop `memory_id` from the statement's evidence — inline buffer
 //!    on the row when small, the overflow row when the list spilled.
-//! 2. Recompute `confidence` from the remaining evidence via
-//!    confidence aggregation across evidence.
-//! 3. If evidence becomes empty AND confidence < threshold,
-//!    tombstone with reason `SourceMemoryForgotten` and reclaim
-//!    the orphaned overflow row.
+//! 2. Recompute `confidence` over the surviving evidence by noisy-OR,
+//!    `1 - prod(1 - c_i * decay(age_i, kind))`. Surviving evidence that
+//!    carries no per-entry confidence (`confidence_milli == 0`) leaves
+//!    the statement at the confidence its writer set.
+//! 3. If the evidence list becomes empty the statement's confidence is
+//!    forced to `0.0`, which is below every threshold above zero: with
+//!    the default threshold the row is tombstoned with reason
+//!    `SourceMemoryForgotten` and the orphaned overflow row reclaimed.
 //!
 //! ## Scope notes
 //!
@@ -25,10 +28,9 @@
 //!
 //! ## Audit
 //!
-//! The `audit_ops::audit_write` API currently targets extraction
-//! events. Cascade audit rows are a future enhancement; the cascade
-//! still updates the row, so an external observer can see the change
-//! via the change feed.
+//! The cascade writes no audit rows and emits no events. The only
+//! record of what it did is the mutated statement/relation rows
+//! themselves and, for a soft FORGET, the undo log.
 
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
@@ -55,9 +57,11 @@ use crate::tables::statement::{
     STATEMENT_EMBED_QUEUE_TABLE,
 };
 
-/// Default confidence threshold below which a statement that
-/// loses its only piece of evidence is tombstoned. Configurable
-/// at the caller doesn't pin a number.
+/// Confidence threshold below which a statement that loses its only
+/// piece of evidence is tombstoned. Any threshold above zero tombstones
+/// such a statement, because losing the last evidence entry forces its
+/// confidence to `0.0`. The `ForgetCascadeWorker` uses this value and
+/// production never overrides it.
 pub const DEFAULT_CASCADE_CONFIDENCE_THRESHOLD: f32 = 0.2;
 
 /// Instructs the forward cascade to journal an undo record per mutated
@@ -75,15 +79,17 @@ pub struct UndoWriteCtx {
     pub grace_expiry_unix_nanos: u64,
 }
 
-/// Outcome of cascading one FORGET against one statement.
+/// Per-statement outcome vocabulary for cascading one FORGET.
+///
+/// No production call site: nothing constructs or matches these
+/// variants. The cascade reports only the aggregate
+/// [`CascadeSummary`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CascadeOutcome {
     /// Evidence list shrank; statement kept.
     EvidenceDropped { new_confidence: f32 },
-    /// Evidence became empty AND confidence stayed above
-    /// threshold — the row is kept with `stale_evidence`
-    /// semantics (statement count unchanged, but the operator
-    /// can re-extract).
+    /// Evidence became empty and the caller's threshold is zero, so the
+    /// row is kept at confidence `0.0` with stale-evidence semantics.
     KeptStaleEvidence { confidence: f32 },
     /// Tombstoned with reason `SourceMemoryForgotten`.
     Tombstoned,
@@ -96,20 +102,28 @@ pub enum CascadeOutcome {
 pub struct CascadeSummary {
     pub scanned: u64,
     pub evidence_dropped: u64,
+    /// Statements whose evidence emptied but that were kept rather than
+    /// tombstoned. Only reachable with a zero `confidence_threshold`,
+    /// which production does not use.
     pub kept_stale: u64,
-    pub tombstoned: u64,
+    /// The statements this cascade tombstoned, in the order it tombstoned them.
+    /// A tombstoned statement stops being current, so a caller holding
+    /// per-statement index state — the question-bridge pool — retires exactly
+    /// these ids. A statement whose evidence only shrank stays current and is
+    /// absent from this list.
+    pub tombstoned_statement_ids: Vec<brain_core::StatementId>,
 }
 
 /// Apply the cascade for `memory_id` against every active
 /// statement. Returns counts.
 ///
-/// `batch_cap` bounds the scan in a single txn so heavily-
-/// referenced memories don't produce an unbounded wtxn. A future
-/// continuation-job mechanism will resume from a cursor when the batch
-/// cap is hit.
+/// `batch_cap` bounds the scan in a single txn so heavily-referenced
+/// memories don't produce an unbounded wtxn. Statements past the cap
+/// are left untouched: the scan stops and nothing resumes it.
 ///
-/// `confidence_threshold` follows the [`DEFAULT_CASCADE_CONFIDENCE_THRESHOLD`]
-/// when the caller doesn't override.
+/// A statement whose evidence list empties is kept only when
+/// `confidence_threshold` is zero; otherwise it is tombstoned with
+/// reason `SourceMemoryForgotten`.
 pub fn cascade_forget_to_statements(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
@@ -306,8 +320,15 @@ pub fn cascade_forget_to_statements(
 
             let entries: Vec<EvidenceEntry> =
                 remaining.iter().map(EvidenceEntryRow::to_entry).collect();
-            let new_conf = aggregate_confidence(&entries, now_unix_nanos, kind, &confidence_cfg);
             let old_conf = row.confidence;
+            // Surviving evidence that cites memory ids without per-entry
+            // confidence has no aggregate to derive, so the statement keeps
+            // the confidence its writer set.
+            let new_conf = if entries.iter().any(|e| e.confidence_milli > 0) {
+                aggregate_confidence(&entries, now_unix_nanos, kind, &confidence_cfg)
+            } else {
+                old_conf
+            };
             row.confidence = new_conf;
             rekey_moves.push((
                 row.scope(),
@@ -381,7 +402,7 @@ pub fn cascade_forget_to_statements(
             TombstoneReason::SourceMemoryForgotten,
             now_unix_nanos,
         )?;
-        summary.tombstoned += 1;
+        summary.tombstoned_statement_ids.push(id);
     }
 
     Ok(summary)
@@ -771,8 +792,10 @@ pub enum CascadeRevertError {
 ///    row already cites the memory).
 /// 2. Re-add the `STATEMENTS_BY_EVIDENCE` / `RELATION_BY_EVIDENCE`
 ///    reverse-index row.
-/// 3. Recompute statement confidence via noisy-OR over the restored
-///    evidence and re-key its predicate bucket.
+/// 3. Recompute statement confidence by noisy-OR over the restored
+///    evidence and re-key its predicate bucket. Restored evidence with
+///    no per-entry confidence (`confidence_milli == 0`) leaves the
+///    confidence where the forward cascade left it.
 /// 4. If the forward cascade tombstoned the row (`outcome == Tombstoned`)
 ///    **and** it is still tombstoned for `SourceMemoryForgotten`
 ///    (statements) / not superseded elsewhere (relations), clear the
@@ -895,12 +918,19 @@ fn revert_statement(
     // 3. Recompute confidence over the restored evidence.
     let core_entries: Vec<EvidenceEntry> = entries.iter().map(EvidenceEntryRow::to_entry).collect();
     let old_conf = row.confidence;
-    let new_conf = aggregate_confidence(
-        &core_entries,
-        now_unix_nanos,
-        kind,
-        &ConfidenceConfig::default_v1(),
-    );
+    // Restored evidence that cites memory ids without per-entry confidence
+    // has no aggregate to derive, so the statement keeps the confidence its
+    // writer set.
+    let new_conf = if core_entries.iter().any(|e| e.confidence_milli > 0) {
+        aggregate_confidence(
+            &core_entries,
+            now_unix_nanos,
+            kind,
+            &ConfidenceConfig::default_v1(),
+        )
+    } else {
+        old_conf
+    };
     row.confidence = new_conf;
 
     // Store the evidence back onto the row — inline when it fits, else an
@@ -1530,7 +1560,7 @@ mod statement_cascade_overflow_tests {
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped, 1);
-        assert_eq!(summary.tombstoned, 0);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
         let row = statement_row(&db, stmt);
         assert_eq!(row.evidence_inline.len(), 8);
@@ -1635,7 +1665,7 @@ mod statement_cascade_overflow_tests {
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped, 1);
-        assert_eq!(summary.tombstoned, 0);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
         // Forgotten memory's row is gone; the survivor's row stays.
         assert!(!evidence_row_present(&db, memory_ids[0], stmt));
@@ -1659,7 +1689,7 @@ mod statement_cascade_overflow_tests {
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(summary.tombstoned, 1);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 1);
 
         assert!(!evidence_row_present(&db, memory_ids[0], stmt));
     }
@@ -1836,7 +1866,7 @@ mod statement_cascade_overflow_tests {
         let fsummary =
             cascade_forget_to_statements(&wtxn, m, 0.2, 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(fsummary.tombstoned, 3);
+        assert_eq!(fsummary.tombstoned_statement_ids.len(), 3);
 
         // Revert only two per batch.
         let wtxn = db.write_txn().unwrap();

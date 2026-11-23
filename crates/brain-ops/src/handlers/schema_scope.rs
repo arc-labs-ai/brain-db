@@ -4,14 +4,12 @@
 //! things before they touch anything: the caller's namespace name, the
 //! namespace's active version, the set of type names a document may reference
 //! without re-declaring, and a mapping from the stores' error types to
-//! [`OpError`]. They lived in `schema.rs` as `pub(crate)` items that the other
-//! two reached across for, which both hid the sharing and made `schema.rs`
-//! look like the owner of behaviour all three define.
+//! [`OpError`].
 //!
-//! The module boundary is "what a schema mutation needs to know about its
-//! caller and the current state", not "whatever `schema.rs` happened to have
-//! first".
+//! The write handlers share one question from here too —
+//! [`has_active_schema`], the presence answer every ENCODE response carries.
 
+use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::schema::store::{declared_context, schema_active, SchemaStoreError};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::tables::scope::SPACE_BASE;
@@ -105,6 +103,83 @@ pub fn current_active(
     schema_active(&rtxn, DeclScope::space(namespace, space)).map_err(map_schema_store_error)
 }
 
+/// Whether a user schema is declared for the scope the caller writes into —
+/// the `has_active_schema` answer an ENCODE response carries.
+///
+/// `true` means a vocabulary is declared, so an extraction that yielded
+/// nothing found no sentence matching a declared predicate. `false` means
+/// nothing is declared, so there were no predicates to match and the empty
+/// yield is the deployment's configuration rather than the memory's content.
+///
+/// The system namespace declares built-ins, not a user schema, and answers
+/// `false`.
+///
+/// A read fault answers `false` — no declaration was established — and logs
+/// at WARN. The lookup never fails the write it describes.
+#[must_use]
+pub fn has_active_schema(ctx: &OpsContext) -> bool {
+    let namespace = ctx.executor.caller_namespace;
+    match ctx.executor.metadata.read_txn() {
+        Ok(rtxn) => has_active_schema_rtxn(&rtxn, namespace, ctx.executor.caller_space),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::schema",
+                namespace_id = namespace.raw(),
+                error = %e,
+                "schema presence unresolved; reporting no active schema",
+            );
+            false
+        }
+    }
+}
+
+/// [`has_active_schema`] against an already-open read transaction.
+///
+/// The vocabulary is resolved in the WRITE's own scope, narrowest first: a
+/// space that declares its own document is answered by that document, and
+/// one that declares none is answered by the tenant's. Reading the namespace
+/// base for both would report a space's own declarations as absent from the
+/// writes landing in it.
+#[must_use]
+pub fn has_active_schema_rtxn(
+    rtxn: &redb::ReadTransaction,
+    namespace: NamespaceId,
+    space: SpaceId,
+) -> bool {
+    let name = match brain_metadata::namespace::namespace_name(rtxn, namespace) {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            tracing::warn!(
+                target: "brain_ops::schema",
+                namespace_id = namespace.raw(),
+                "caller namespace has no registry row; reporting no active schema",
+            );
+            return false;
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::schema",
+                namespace_id = namespace.raw(),
+                error = %e,
+                "namespace name unresolved; reporting no active schema",
+            );
+            return false;
+        }
+    };
+    match brain_metadata::declared_vocabulary(rtxn, DeclScope::space(&name, space.into())) {
+        Ok(vocabulary) => vocabulary.is_some(),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::schema",
+                namespace = %name,
+                error = %e,
+                "declared vocabulary read failed; reporting no active schema",
+            );
+            false
+        }
+    }
+}
+
 /// Type names an **additive** upload to `namespace` may reference without
 /// re-declaring: the namespace's own active schema plus the system schema.
 ///
@@ -171,5 +246,111 @@ pub fn map_writer_err(err: WriterError) -> OpError {
         WriterError::InvalidRequest(msg) => OpError::InvalidRequest(msg),
         WriterError::Internal(msg) => OpError::Internal(msg),
         WriterError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_metadata::schema::store::schema_upload;
+    use brain_metadata::MetadataDb;
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    const ACME: &str = r#"
+namespace acme
+
+define entity_type Widget { attributes {} }
+
+define predicate blocked_by {
+    kind: Fact
+    object: Value<text>
+}
+"#;
+
+    fn open_db() -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
+        (dir, db)
+    }
+
+    fn intern(db: &MetadataDb, name: &str) -> NamespaceId {
+        let wtxn = db.write_txn().expect("write txn");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, NOW)
+            .expect("intern namespace");
+        wtxn.commit().expect("commit");
+        id
+    }
+
+    fn upload(db: &MetadataDb, source: &str, space: [u8; 16]) {
+        let parsed = brain_protocol::schema::parse_schema(source).expect("parse");
+        let validated = brain_protocol::schema::validate(&parsed).expect("validate");
+        let wtxn = db.write_txn().expect("write txn");
+        schema_upload(&wtxn, &validated, space, NOW).expect("schema upload");
+        wtxn.commit().expect("commit");
+    }
+
+    fn declared(db: &MetadataDb, namespace: NamespaceId, space: [u8; 16]) -> bool {
+        let rtxn = db.read_txn().expect("read txn");
+        has_active_schema_rtxn(&rtxn, namespace, SpaceId(uuid::Uuid::from_bytes(space)))
+    }
+
+    /// A deployment that declared nothing must say so. Answering `true` here
+    /// tells every client that an empty extractor yield was the memory's
+    /// content failing to match declared predicates, when in fact there were
+    /// no predicates to match.
+    #[test]
+    fn a_tenant_that_declared_nothing_has_no_active_schema() {
+        let (_dir, db) = open_db();
+        let acme = intern(&db, "acme");
+        assert!(!declared(&db, acme, SPACE_BASE));
+        assert!(!declared(&db, acme, [0x11; 16]));
+    }
+
+    #[test]
+    fn a_tenant_document_is_active_for_the_base_and_for_every_space_in_it() {
+        let (_dir, db) = open_db();
+        let acme = intern(&db, "acme");
+        upload(&db, ACME, SPACE_BASE);
+        assert!(declared(&db, acme, SPACE_BASE));
+        assert!(declared(&db, acme, [0x11; 16]));
+    }
+
+    /// A space's own declarations are visible to the writes landing in it,
+    /// and belong to no other space.
+    #[test]
+    fn a_space_document_is_active_for_that_space_alone() {
+        let (_dir, db) = open_db();
+        let acme = intern(&db, "acme");
+        let space = [0x11; 16];
+        upload(&db, ACME, space);
+        assert!(declared(&db, acme, space));
+        assert!(!declared(&db, acme, [0x22; 16]));
+        assert!(!declared(&db, acme, SPACE_BASE));
+    }
+
+    /// Another tenant's document is not this tenant's vocabulary.
+    #[test]
+    fn a_document_does_not_cross_namespaces() {
+        let (_dir, db) = open_db();
+        let globex = intern(&db, "globex");
+        intern(&db, "acme");
+        upload(&db, ACME, SPACE_BASE);
+        assert!(!declared(&db, globex, SPACE_BASE));
+    }
+
+    /// The built-ins are the deployment's, not a tenant's declaration.
+    #[test]
+    fn the_system_namespace_declares_no_user_schema() {
+        let (_dir, db) = open_db();
+        assert!(!declared(&db, NamespaceId::SYSTEM, SPACE_BASE));
+    }
+
+    /// An id with no registry row leaves the question unanswerable, and an
+    /// unanswered question is not an active schema.
+    #[test]
+    fn an_unregistered_namespace_has_no_active_schema() {
+        let (_dir, db) = open_db();
+        assert!(!declared(&db, NamespaceId::from(4242), SPACE_BASE));
     }
 }

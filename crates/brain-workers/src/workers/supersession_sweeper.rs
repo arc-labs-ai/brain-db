@@ -1,9 +1,12 @@
 //! Supersession sweeper.
 //!
 //! Periodic low-priority worker that hard-deletes superseded
-//! statements past the configured retention. **Off by default**
-//! (`retention_seconds == 0`) retains superseded
-//! statements forever and lets operators opt in to sweeping.
+//! statements past the configured retention.
+//!
+//! It is scheduled by default but inert by default: retention defaults
+//! to `0`, which means keep superseded statements forever, and a cycle
+//! with zero retention sweeps nothing. Supersession history is
+//! therefore permanent unless an operator sets a non-zero retention.
 
 use std::future::Future;
 use std::pin::Pin;

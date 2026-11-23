@@ -11,9 +11,20 @@
 //!
 //! ```text
 //!   <data_dir>/<shard_id>/
-//!     arena.bin       mmap'd by ArenaFile
-//!     shard.uuid      16 raw bytes; generated once on first open
+//!     shard.uuid            16 raw bytes; generated once on first open
+//!     arena.bin             mmap'd by ArenaFile
+//!     metadata.redb         the authoritative store
+//!     llm_cache.redb        LLM extractor response cache
+//!     wal/                  *.wal segments
+//!     memory_text.tantivy/  lexical index over memory text
+//!     statements.tantivy/   lexical index over statements
+//!     snapshots/            snapshot bundles, once one is taken
 //! ```
+//!
+//! `ensure_dirs` creates the root, `wal/` and the two tantivy
+//! directories; `spawn_shard` creates the three files. The entity and
+//! statement vector indexes live only in RAM and are rebuilt from redb
+//! at boot: nothing writes `entity.hnsw` or `statement.hnsw`.
 //!
 //! Lifecycle is a two-handle split:
 //!
@@ -57,6 +68,7 @@ pub mod rebuild;
 pub mod restore;
 pub mod snapshot_manifest;
 pub mod tantivy_recovery;
+pub mod tenant_embedder;
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -196,8 +208,8 @@ pub(crate) enum ShardRequest {
         id: u64,
         reply_tx: Sender<Result<(), String>>,
     },
-    /// Trigger an immediate memory-HNSW rebuild on this shard. Retained
-    /// as the `/v1/rebuild-ann` back-compat path; equivalent to
+    /// Trigger an immediate memory-HNSW rebuild on this shard. What
+    /// `POST /v1/rebuild-ann` dispatches; equivalent to
     /// `RebuildIndex { target: MemoryHnsw }`.
     RebuildHnsw {
         reply_tx: Sender<Result<RebuildReport, String>>,
@@ -482,35 +494,31 @@ pub struct ShardSpawnConfig {
     pub total_shards: usize,
     /// Root data directory. Per-shard subdir is `<data_dir>/<shard_id>/`.
     pub data_dir: PathBuf,
-    /// Initial arena capacity in slots. The arena is recovery-only (live
-    /// vectors live in redb), so it is populated during WAL replay, which
-    /// grows it on demand via `ArenaFile::grow_to` to fit the whole
-    /// recovered dataset regardless of this initial size.
+    /// Initial arena capacity in slots. The arena is populated only
+    /// during WAL replay, which grows it on demand via
+    /// `ArenaFile::grow_to` to fit the whole recovered dataset
+    /// regardless of this initial size. In a live run the only write
+    /// that reaches it is a hard FORGET zeroing a slot, and the only
+    /// read is the one boot-time scan that rebuilds the memory HNSW;
+    /// every live vector is served from redb `memory_vectors`.
     pub arena_initial_capacity_slots: u64,
     /// WAL configuration (group commit window, segment size limit, ...).
     pub wal_config: WalConfig,
-    /// HNSW geometry + search knobs for this shard's vector index.
-    ///
-    /// Ferried from `[hnsw]`. Before this field existed, `spawn_shard` built
-    /// `IndexParams::default_v1()` directly and the whole `[hnsw]` section
-    /// reached nothing but a metrics label — editing `ef_search` in config
-    /// changed no behaviour at all. The config defaults happen to equal
-    /// `default_v1()`, which is why the disconnect was invisible.
+    /// HNSW geometry + search knobs for this shard's vector index,
+    /// ferried from `[hnsw]`. The section's defaults equal
+    /// `IndexParams::default_v1()`.
     pub index_params: IndexParams,
     /// Maintenance-worker cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
     ///
     /// Applied before registration because that is the only moment that
     /// matters: the scheduler reads a worker's config once and sleeps on that
-    /// interval for the life of the process. Before this field existed the
-    /// whole set of `[workers] *_interval_sec` keys reached nothing at all —
-    /// parsed, validated non-zero, and then ignored, so an operator who
-    /// shortened a cadence saw no change.
+    /// interval for the life of the process.
     pub maintenance_worker_configs: [(WorkerKind, WorkerConfig); 11],
     /// Consolidation worker's Summarizer. Defaults to
-    /// [`DisabledSummarizer`] so existing tests + non-LLM deployments
-    /// keep working. `main.rs::linux_main::run` injects an LLM-backed
-    /// impl when `cfg.summarizer.backend != Disabled`.
+    /// [`DisabledSummarizer`], which makes consolidation a no-op.
+    /// `main.rs::linux_main::run` injects an LLM-backed impl when
+    /// `cfg.summarizer.backend != Disabled`.
     pub summarizer: Arc<dyn Summarizer>,
     /// Per-shard auto-edge worker knobs. Defaults registered
     /// every shard with a 100 ms tick, top_k=5, threshold=0.85,
@@ -559,6 +567,11 @@ pub struct ShardSpawnConfig {
     /// tier, ferried from `Config.llm`. Resolved env-first /
     /// config-fallback at shard spawn (`llm_setup::build_llm_deps`).
     pub llm: LlmSpawnConfig,
+    /// The vector space this deployment's embedder is bound to, measured
+    /// from its own rows. `None` on a deployment whose embedder serves no
+    /// measurable space, where no tenant embedding credential can be
+    /// registered and every tenant embeds on the operator's key.
+    pub embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
 }
 
 /// Knobs ferried from `Config.llm` into the spawn path: the single
@@ -655,7 +668,7 @@ impl Default for ExtractorSpawnConfig {
             drain_per_cycle: 32,
             channel_capacity: 1024,
             skip_already_extracted: true,
-            batch_size: brain_workers::DEFAULT_EXTRACTOR_BATCH_SIZE,
+            batch_size: brain_core::bounds::active().llm_fanout,
             retry_policy: brain_workers::workers::extractor::ExtractorRetryPolicy::default(),
             reextract_on_schema_change: false,
         }
@@ -775,9 +788,11 @@ impl Default for PredicateGcSpawnConfig {
 }
 
 /// Knobs ferried from `Config.workers.supersession_sweeper` into the
-/// spawn path. The superseded-statement GC worker is off by default
-/// (`retention_seconds == 0`): superseded rows are filtered from every
-/// read regardless, so this only controls physical disk reclamation.
+/// spawn path. `enabled` is the gate and defaults to `false`, so the
+/// worker is not registered unless an operator opts in;
+/// `retention_seconds` is tuning (how old a superseded row must be
+/// before physical delete). Superseded rows are filtered from every
+/// read regardless, so this only controls disk reclamation.
 #[derive(Clone, Copy, Debug)]
 pub struct SupersessionSweeperSpawnConfig {
     pub enabled: bool,
@@ -929,6 +944,7 @@ impl ShardSpawnConfig {
             dispatcher,
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
+            embedding_identity: None,
         }
     }
 }
@@ -961,6 +977,13 @@ pub enum ShardError {
 
     #[error("failed to open arena: {0}")]
     ArenaOpen(#[from] ArenaOpenError),
+
+    /// The model an empty arena was bound to could not be made durable.
+    /// Without it the shard cannot tell which model its vectors came
+    /// from, so it refuses to start rather than accept writes it could
+    /// never prove comparable.
+    #[error("failed to bind the shard's embedding model: {0}")]
+    EmbeddingModelBind(#[from] brain_storage::arena::ArenaBindError),
 
     #[error("failed to create shard directory at {path}: {source}")]
     DirCreate {
@@ -2067,7 +2090,7 @@ impl Shard {
             let stored = texts.get(memory_id.to_be_bytes()).ok().flatten()?;
             std::str::from_utf8(stored.value()).ok()?.to_owned()
         };
-        brain_ops::embedding::embed_off_reactor(&self.ops.executor.embedder, &text)
+        brain_ops::embedding::embed_reactor_safe(&self.ops.executor.embedder, &text)
             .await
             .ok()
     }
@@ -2684,10 +2707,18 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
     }
 }
 
-/// Register every background worker against `scheduler`, plugging in
-/// real adapters for `RebuildSource`, `WalRetentionSource`,
-/// and `SnapshotSource`. `Summarizer` is injected by `main.rs` (OpenAI
-/// / Ollama if configured, `DisabledSummarizer` otherwise).
+/// Register the twelve maintenance workers against `scheduler`,
+/// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
+/// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
+/// one. Eleven of the twelve take their cadence from `[workers]`;
+/// `access_boost` has no cadence key and keeps its built-in tick.
+///
+/// The shard's other workers — backfill, the extractor, statement
+/// embedding, the edge workers and the reclaim / sweep family — are
+/// registered at the spawn site, each on its own section's gate.
+/// `Summarizer` is injected by the caller: `ResolvedSummarizer` or
+/// `OllamaSummarizer` when `[summarizer] backend` names one,
+/// `DisabledSummarizer` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
@@ -2866,6 +2897,38 @@ pub fn spawn_shard(
         "arena opened"
     );
 
+    // ---- 3b. The shard's embedding model ----------------------------------
+    //
+    // A shard's vectors come from one embedding model; vectors from two
+    // models are not comparable. An empty arena is bound to the model
+    // this process loaded, a populated one keeps the model its vectors
+    // came from, and the writer and the retriever are both seeded with
+    // whichever that is.
+    //
+    // When the loaded model is not the one the arena holds, the shard
+    // still serves reads, lexical recall and the graph lanes; every
+    // vector-bearing write and every semantic query is refused, naming
+    // the mismatch. The operator restores the original model directory
+    // or re-ingests into a fresh data set.
+    let loaded_model_fp = cfg.dispatcher.fingerprint();
+    let embedding_model_fp_active = arena.bind_embedding_model(loaded_model_fp)?;
+    match embedding_model_fp_active {
+        Some(fp) if fp == loaded_model_fp => {
+            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
+        }
+        Some(fp) => {
+            error!(
+                shard_id,
+                arena_embedding_model_fp = ?fp,
+                loaded_embedding_model_fp = ?loaded_model_fp,
+                "loaded embedding model is not the one this shard's vectors came from; every \
+                 vector-bearing write and every semantic query will be refused until the \
+                 original model is restored or the data set is re-ingested"
+            );
+        }
+        None => {}
+    }
+
     // ---- 4. MetadataDb open + WAL recovery against the real sink ----------
     //
     // `recover()` is sync (mmap-based, reads only — io_uring
@@ -2950,8 +3013,8 @@ pub fn spawn_shard(
     // defaulted to none, that `spawn_shards` never set, and that no
     // configuration key fed, so no deployment could ask for a pinned shard.
     let placement = Placement::Unbound;
+    let max_in_flight = requests_in_flight_for(&cfg);
     let wal_config = cfg.wal_config;
-    let max_in_flight = max_in_flight_for_wal(&wal_config);
     let summarizer = cfg.summarizer;
     let total_shards_for_ops = cfg.total_shards;
     let auto_edge_spawn_cfg_for_closure = cfg.auto_edge.clone();
@@ -3112,6 +3175,7 @@ pub fn spawn_shard(
     // shared across every shard so the BERT weights live in memory
     // exactly once no matter how many shards spawn.
     let dispatcher_for_closure = cfg.dispatcher.clone();
+    let embedding_identity_for_closure = cfg.embedding_identity.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
     let index_params_for_closure = cfg.index_params;
     let wal_dir_for_executor = wal_dir.clone();
@@ -3144,23 +3208,13 @@ pub fn spawn_shard(
     // treated as a spawn failure.
     let (wal_ready_tx, wal_ready_rx) = flume::bounded::<Result<(), WalError>>(1);
     let join_handle = LocalExecutorBuilder::new(placement)
-        // Two blocking threads per shard, to keep a slow offload from sitting
-        // in front of a fast one. Everything this shard moves off its reactor
-        // shares this pool: every ENCODE's embed, both text indexers,
-        // statement embedding, and glommio's own rename and truncate. The
-        // default is one thread, which makes that pool a single queue with no
-        // priority, so one multi-second item — a classifier pass runs ~3.8 s
-        // on CPU — delays every ~20 ms embed queued behind it. A second lane
-        // means the slow item occupies one and the embeds keep flowing
-        // through the other.
-        //
-        // Two, not the core count: the pool is built per executor, so the
-        // figure is per shard and multiplies by the shard count. At nine
-        // shards a ten-wide pool would be ninety blocking threads on ten
-        // cores, which is the oversubscription that sizing the embed fan-out
-        // to cores-per-shard exists to remove. What is wanted here is one lane
-        // that a slow item cannot monopolise, not parallelism within a shard.
-        .blocking_thread_pool_placement(PoolPlacement::Unbound(2))
+        // Everything this shard moves off its reactor shares this pool, and
+        // how wide it is belongs to the machine's layout rather than to this
+        // call site: see `machine::SHARD_BLOCKING_THREADS`, which is also the
+        // figure the CPU embedder's pass bound is read from.
+        .blocking_thread_pool_placement(PoolPlacement::Unbound(
+            crate::machine::SHARD_BLOCKING_THREADS,
+        ))
         .name(&format!("brain-shard-{shard_id}"))
         .spawn(move || async move {
             // Build per-shard HNSW; tombstones rebuilt by HnswMaintenanceWorker.
@@ -3234,6 +3288,12 @@ pub fn spawn_shard(
                 )
                 .with_hype_index(hype_hnsw_for_shard.clone())
                 .with_statement_question_index(statement_question_hnsw_for_shard.clone());
+            // A cue embedded by any model other than the one the indexes
+            // hold is refused before any index is read.
+            let semantic_retriever_concrete = match embedding_model_fp_active {
+                Some(fp) => semantic_retriever_concrete.with_active_model_fp(fp),
+                None => semantic_retriever_concrete,
+            };
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
                 Arc::new(semantic_retriever_concrete);
             // Per-shard graph retriever. Reads from the entity /
@@ -3679,6 +3739,12 @@ pub fn spawn_shard(
                     })
             };
             real_writer.seed_next_slot(seeded_next_slot(high_water));
+            // Bind the writer to the model the arena holds, so a
+            // vector-bearing write carrying any other fingerprint is
+            // refused before the WAL append.
+            if let Some(fp) = embedding_model_fp_active {
+                real_writer.seed_embedding_model(fp);
+            }
             if let Some(tx) = auto_edge_sender {
                 real_writer.set_auto_edge_sender(tx);
             }
@@ -3700,6 +3766,11 @@ pub fn spawn_shard(
             if let Some(d) = memory_text_dispatcher_for_ops.clone() {
                 real_writer.set_memory_text_dispatcher(d);
             }
+            // The question-bridge pool is shared, not owned: the retriever,
+            // the StatementEmbedWorker and the rebuild path hold the same
+            // handle, so a committed statement tombstone retires the
+            // statement's probe slots everywhere at once.
+            real_writer.set_statement_question_index(statement_question_hnsw_for_shard.clone());
             // Always wired: the FORGET cascade is correctness, not an
             // optional feature. Both ends share one metrics Arc so the
             // writer's drop counter and the worker's per-cascade counts
@@ -3748,6 +3819,31 @@ pub fn spawn_shard(
             // `OpsContext.lexical_retriever`.
             let lexical_retriever_for_ops = lexical_retriever_for_closure;
 
+            // Per-tenant embedding. A namespace that registered its own
+            // embedding key embeds every write and every semantic read on it;
+            // one that registered none embeds on the operator's. The resolved
+            // dispatcher reports this shard's own embedding fingerprint,
+            // because the write path stamps that fingerprint on rows it
+            // embedded through the tenant's endpoint. A tenant credential
+            // needs both a store to read it from and a bound vector space to
+            // have been registered against; without either, every tenant
+            // embeds on the operator's key.
+            let tenant_embedder_for_ops: Option<
+                Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>,
+            > = llm_credentials_for_ops
+                .clone()
+                .zip(embedding_identity_for_closure.clone())
+                .map(|(credentials, bound_identity)| {
+                    Arc::new(self::tenant_embedder::StoreTenantEmbedderResolver::new(
+                        credentials,
+                        Arc::new(self::credential_resolver::PooledEmbedTransports::new()),
+                        bound_identity,
+                        dispatcher.fingerprint(),
+                    ))
+                        as Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>
+                });
+
+            let memory_text_dispatcher_for_hype = memory_text_dispatcher_for_ops.clone();
             let ops = Arc::new(
                 OpsContext::new(
                     executor_ctx,
@@ -3761,6 +3857,7 @@ pub fn spawn_shard(
                 .with_llm_cache(llm_cache_for_ops)
                 .with_llm_credential_resolver(llm_resolver_for_ops)
                 .with_llm_credentials(llm_credentials_for_ops)
+                .with_tenant_embedder_resolver(tenant_embedder_for_ops)
                 .with_tantivy(Some(tantivy_for_ops))
                 .with_entity_vector_index(std::sync::Arc::new(
                     self::adapters::ShardEntityVectorIndex::new(entity_hnsw_for_shard.clone()),
@@ -4396,7 +4493,8 @@ pub fn spawn_shard(
                 let worker = brain_workers::workers::forget_cascade::ForgetCascadeWorker::new(
                     forget_cascade_receiver,
                 )
-                .with_metrics(forget_cascade_metrics.clone());
+                .with_metrics(forget_cascade_metrics.clone())
+                .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 scheduler
                     .register(Arc::new(worker), ops.clone())
                     .expect("register ForgetCascadeWorker");
@@ -4466,8 +4564,11 @@ pub fn spawn_shard(
             }
 
             // AmbiguityResolverWorker — promotes / expires entries in the
-            // entity-merge review queue using the per-shard entity HNSW +
-            // embedder. Without it ambiguous resolutions accumulate and
+            // entity-merge review queue using the per-shard entity HNSW. Each
+            // recheck's embed runs on the credential the entity's owning
+            // namespace registered, so the handle is resolved per entity
+            // rather than wired here. Without the worker ambiguous
+            // resolutions accumulate and
             // entity-resolution quality decays over time. On by default
             // (low-cost maintenance); operator can opt out via
             // `[workers.ambiguity_resolver] enabled = false`.
@@ -4475,7 +4576,6 @@ pub fn spawn_shard(
                 let worker = brain_workers::AmbiguityResolverWorker::new(
                     metadata.clone(),
                     entity_hnsw_for_shard.clone(),
-                    dispatcher.clone(),
                 )
                 .with_interval_secs(ambiguity_resolver_spawn_cfg.interval_secs);
                 scheduler
@@ -4515,7 +4615,8 @@ pub fn spawn_shard(
                         hnsw: entity_hnsw_for_shard.clone(),
                         embedder: dispatcher.clone(),
                         embed_threshold: extractor_tuning_spawn_cfg.resolver_embed_threshold,
-                    });
+                    })
+                    .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
                 extractor_worker = extractor_worker
@@ -4561,14 +4662,19 @@ pub fn spawn_shard(
                 // directly without them, in which case HyPE is inoperative
                 // and we skip wiring it rather than panic the executor
                 // thread.
-                match (hype_resolver_for_worker.clone(), hype_cache_for_worker.clone()) {
-                    (Some(resolver), Some(cache)) => {
+                match (
+                    hype_resolver_for_worker.clone(),
+                    hype_cache_for_worker.clone(),
+                    memory_text_dispatcher_for_hype,
+                ) {
+                    (Some(resolver), Some(cache), Some(text_dispatcher)) => {
                         let num_questions = extractor_tuning_spawn_cfg.hype_num_questions.max(1);
                         let generator = brain_workers::HypeGenerator::new(
                             resolver,
                             dispatcher.clone(),
                             hype_hnsw_for_shard.clone(),
                             metadata.clone(),
+                            text_dispatcher,
                             cache,
                             num_questions,
                         );
@@ -4693,20 +4799,31 @@ pub fn spawn_shard(
 /// of a single batch; the point is to bound the wait, not to race it.
 const LEXICAL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The dominant write record is `EncodePayload`: a 384-element `Vec<f32>`
-/// contributes 1536 bytes, with memory text, the rkyv response payload,
-/// inline edges, a 32-byte record header, and a footer. Four KiB is one page,
-/// sits comfortably above that vector-plus-framing floor, and stays honest
-/// about the text.
-const WAL_RECORD_BUDGET_BYTES: usize = 4 * 1024;
+/// The WAL configuration a shard is spawned with.
+///
+/// The group-commit budget is the resolved one, so the lane this shard
+/// dispatches on is the `requests_per_shard` the process reports; the segment
+/// size is the operator's. A shard spawned without this ran the library
+/// defaults whatever the configuration said.
+#[must_use]
+pub fn wal_config_for(
+    bounds: &brain_core::bounds::MachineBounds,
+    segment_size_bytes: u64,
+) -> WalConfig {
+    let mut wal = WalConfig::default();
+    wal.group_commit.max_batch_bytes = bounds.wal_batch_bytes;
+    wal.max_segment_bytes = usize::try_from(segment_size_bytes).unwrap_or(usize::MAX);
+    wal
+}
 
-/// Derive the per-shard request bound from the WAL group-commit batch. The
-/// smallest bound that means anything is two: one would reproduce serial
-/// dispatch, while zero would wedge the shard. The value follows the
-/// operator-tunable per-shard WAL configuration, so widening the commit
-/// window and its batch budget gives the matching concurrency.
-fn max_in_flight_for_wal(cfg: &WalConfig) -> usize {
-    (cfg.group_commit.max_batch_bytes / WAL_RECORD_BUDGET_BYTES).max(2)
+/// Requests a shard spawned with `cfg` admits and dispatches at once.
+///
+/// Read from the shard's own group-commit budget, so a shard spawned with a
+/// budget of its own dispatches on the matching lane rather than on whatever
+/// the process resolved for the deployment.
+#[must_use]
+pub fn requests_in_flight_for(cfg: &ShardSpawnConfig) -> usize {
+    brain_core::bounds::requests_per_shard_for(cfg.wal_config.group_commit.max_batch_bytes)
 }
 
 /// Admit one request and detach it onto this shard's local executor. The
@@ -4733,7 +4850,7 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
     }
     info!(
         shard_id = shard.shard_id,
-        "shard executor entering main loop"
+        max_in_flight, "shard executor entering main loop"
     );
     while let Ok(req) = rx.recv_async().await {
         match req {
@@ -5693,7 +5810,6 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_embed::EmbedError;
     use tempfile::TempDir;
 
     /// File-local stub: substrate tests don't exercise embedding
@@ -5702,11 +5818,14 @@ mod tests {
     /// `CachingDispatcher<CpuDispatcher>` built in `main.rs`.
     struct TestStubDispatcher;
     impl Dispatcher for TestStubDispatcher {
-        fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
@@ -5803,18 +5922,105 @@ mod tests {
         assert!(matches!(out, Err(ShardError::Spawn(_))));
     }
 
+    /// The lane a shard dispatches on is read from the same rule the resolved
+    /// sizing table publishes as `requests_per_shard`, against the batch budget
+    /// the shard was actually spawned with. A shard reading a different rule
+    /// from the one the process reports is the defect this covers.
     #[test]
     fn wal_concurrency_bound_follows_group_commit_batch() {
+        use brain_core::bounds::requests_per_shard_for;
+
         let cfg = WalConfig::default();
-        assert_eq!(max_in_flight_for_wal(&cfg), 15);
+        assert_eq!(requests_per_shard_for(cfg.group_commit.max_batch_bytes), 15);
 
         let mut tiny = cfg;
         tiny.group_commit.max_batch_bytes = 1;
-        assert_eq!(max_in_flight_for_wal(&tiny), 2);
+        assert_eq!(requests_per_shard_for(tiny.group_commit.max_batch_bytes), 2);
 
         let mut doubled = cfg;
         doubled.group_commit.max_batch_bytes *= 2;
-        assert_eq!(max_in_flight_for_wal(&doubled), 30);
+        assert_eq!(
+            requests_per_shard_for(doubled.group_commit.max_batch_bytes),
+            30
+        );
+    }
+
+    /// A shard is spawned with the resolved group-commit budget, so the lane it
+    /// dispatches on is the `requests_per_shard` the process reports. Until
+    /// this was assigned, every shard ran the library default whatever the
+    /// configuration said, and the lane was fifteen on every box.
+    /// A shard is spawned with the resolved group-commit budget, so the lane it
+    /// dispatches on is the `requests_per_shard` the process reports. Until
+    /// this was assigned, every shard ran the library default whatever the
+    /// configuration said, and the lane was fifteen on every box.
+    #[test]
+    fn a_spawned_shard_dispatches_on_the_lane_the_process_reports() {
+        let resolved = brain_core::bounds::resolve(
+            &brain_core::bounds::Probe::unconfigured(),
+            &brain_core::bounds::Overrides {
+                wal_batch_bytes: Some(brain_core::bounds::DEFAULT_WAL_BATCH_BYTES * 4),
+                ..brain_core::bounds::Overrides::default()
+            },
+        );
+        assert_eq!(resolved.requests_per_shard, 60);
+
+        let wal = wal_config_for(&resolved, 1u64 << 20);
+        assert_eq!(wal.group_commit.max_batch_bytes, resolved.wal_batch_bytes);
+        assert_ne!(
+            wal.group_commit.max_batch_bytes,
+            WalConfig::default().group_commit.max_batch_bytes,
+            "the resolved budget must displace the library default"
+        );
+        assert_eq!(
+            brain_core::bounds::requests_per_shard_for(wal.group_commit.max_batch_bytes),
+            resolved.requests_per_shard,
+        );
+    }
+
+    /// The segment size an operator configured is the one the shard rolls over
+    /// at. `[shard].wal_segment_size_bytes` reached no shard before this.
+    #[test]
+    fn a_spawned_shard_rolls_over_at_the_configured_segment_size() {
+        let bounds = *brain_core::bounds::active();
+        assert_eq!(
+            wal_config_for(&bounds, 64 * 1024 * 1024).max_segment_bytes,
+            1 << 26
+        );
+        assert_ne!(
+            wal_config_for(&bounds, 64 * 1024 * 1024).max_segment_bytes,
+            WalConfig::default().max_segment_bytes,
+            "the configured size must displace the library default"
+        );
+    }
+
+    /// The extractor's spawn default is the resolved fan-out. A literal here
+    /// was the figure the non-Linux config shim forked 4× against.
+    #[test]
+    fn the_extractor_spawn_default_is_the_resolved_fanout() {
+        assert_eq!(
+            ExtractorSpawnConfig::default().batch_size,
+            brain_core::bounds::active().llm_fanout
+        );
+    }
+
+    /// The lane a shard dispatches on follows the budget that shard was
+    /// spawned with, not a figure restated at the spawn site.
+    #[test]
+    fn the_lane_follows_the_budget_the_shard_was_spawned_with() {
+        let mut cfg = ShardSpawnConfig::new("/tmp/brain-lane-test", stub_dispatcher());
+
+        cfg.wal_config.group_commit.max_batch_bytes = 60 * 1024;
+        assert_eq!(requests_in_flight_for(&cfg), 15);
+
+        cfg.wal_config.group_commit.max_batch_bytes = 256 * 1024;
+        assert_eq!(requests_in_flight_for(&cfg), 64);
+
+        cfg.wal_config.group_commit.max_batch_bytes = 1;
+        assert_eq!(
+            requests_in_flight_for(&cfg),
+            2,
+            "one request reproduces serial dispatch and zero wedges the shard"
+        );
     }
 
     struct Rendezvous {

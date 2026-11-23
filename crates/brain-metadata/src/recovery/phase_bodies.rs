@@ -14,26 +14,35 @@
 //!
 //! ## Body selection by kind
 //!
-//! | `WalRecordKind`      | body type             |
-//! |----------------------|-----------------------|
-//! | `EntityCreate`       | [`EntityMetadata`]    |
-//! | `EntityUpdate`       | [`EntityUpdateBody`]  |
-//! | `EntityMerge`        | [`EntityMergeBody`]   |
-//! | `EntityTombstone`    | [`EntityTombstoneBody`] |
-//! | `StatementCreate`    | [`StatementMetadata`] |
+//! | `WalRecordKind`      | body type                  |
+//! |----------------------|----------------------------|
+//! | `EntityCreate`       | [`EntityCreateBody`] (= [`EntityMetadata`]) |
+//! | `EntityUpdate`       | [`EntityUpdateBody`]       |
+//! | `EntityRename`       | [`EntityRenameBody`]       |
+//! | `EntityMerge`        | [`EntityMergeBody`]        |
+//! | `EntityUnmerge`      | [`EntityUnmergeBody`]      |
+//! | `EntityTombstone`    | [`EntityTombstoneBody`]    |
+//! | `StatementCreate`    | [`StatementCreateBody`]    |
 //! | `StatementSupersede` | [`StatementSupersedeBody`] |
 //! | `StatementTombstone` | [`StatementTombstoneBody`] |
-//! | `SchemaUpdate`       | [`SchemaUpdateBody`]  |
+//! | `SchemaUpdate`       | [`SchemaUpdateBody`]       |
+//! | `SpaceCreate`        | [`SpaceCreateBody`]        |
+//! | `SpaceDelete`        | [`SpaceDeleteBody`]        |
+//! | `SessionCreate`      | [`SessionCreateBody`]      |
+//! | `SessionDelete`      | [`SessionDeleteBody`]      |
 //!
-//! Create ops reuse the existing rkyv row types directly because those
-//! rows already carry every derived/allocated field and convert to/from
-//! the brain-core domain type via `From` / projection helpers. Mutation
-//! ops carry the arguments their corresponding helper call needs.
+//! `EntityCreate` aliases the rkyv row type directly because the row
+//! already carries every derived/allocated field and converts to and
+//! from the brain-core domain type via `From` / projection helpers.
+//! Mutation ops carry the arguments their corresponding helper call
+//! needs.
 //!
-//! Relations (`RelationCreate` / `RelationSupersede` / `RelationTombstone`,
-//! `0x30..=0x32`) are NOT defined here — they ride first-class typed
-//! `WalPayload` variants (`RelationLink` / `RelationSupersede` /
-//! `RelationTombstone`). `Audit` (`0x50`) is not defined yet.
+//! Relations (`RelationCreate` / `RelationSupersede` /
+//! `RelationTombstone`, `0x30..=0x32`) are NOT defined here — they ride
+//! first-class typed `WalPayload` variants (`RelationLink` /
+//! `RelationSupersede` / `RelationTombstone`). `Audit` (`0x50`) and
+//! `StageCompleted` (`0x51`) have no body here; recovery only advances
+//! `next_lsn` past them.
 
 use crate::tables::entity::EntityMetadata;
 use crate::tables::statement::StatementMetadata;

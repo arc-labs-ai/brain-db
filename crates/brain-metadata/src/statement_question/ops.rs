@@ -96,8 +96,16 @@ pub fn statement_question_has_vectors(
     Ok(false)
 }
 
-/// Delete every question vector owned by `statement_id` (FORGET /
-/// supersession / tombstone cascade). Returns the number of rows removed.
+/// Delete every question vector owned by `statement_id`. Returns the
+/// number of rows removed.
+///
+/// Called by the tombstone path (`statement::statement_tombstone`, which
+/// every FORGET-cascade, extractor-retraction, retention-expiry and retract
+/// tombstone funnels through) and by the supersession path
+/// (`statement::statement_supersede`, for the retired row); physical
+/// reclamation (`extractor::sweep`) repeats it as an idempotent backstop.
+/// The table therefore holds question vectors for live statements only, which
+/// is what lets the boot rebuild insert every row it finds without filtering.
 pub fn statement_question_delete(
     wtxn: &WriteTransaction,
     statement_id: StatementId,
@@ -169,6 +177,15 @@ mod tests {
         (dir, db)
     }
 
+    fn rows_for(db: &Database, id: StatementId) -> usize {
+        let rtxn = db.begin_read().unwrap();
+        statement_question_iter_all(&rtxn)
+            .unwrap()
+            .into_iter()
+            .filter(|(row_id, _, _)| *row_id == id)
+            .count()
+    }
+
     #[test]
     fn put_iter_has_delete_round_trip() {
         let (_d, db) = open();
@@ -213,5 +230,89 @@ mod tests {
         assert!((rows[1].2[0] - 0.22).abs() < 1e-6);
         assert_eq!(rows[2].1, Slot::Time);
         assert!((rows[2].2[0] - 0.33).abs() < 1e-6);
+    }
+
+    #[test]
+    fn delete_returns_zero_for_a_statement_with_no_vectors() {
+        let (_d, db) = open();
+        let wtxn = db.begin_write().unwrap();
+        for index in 0..3 {
+            statement_question_put(&wtxn, sid(2), index, Slot::Object, &vec_seed(index as f32))
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(statement_question_delete(&wtxn, sid(1)).unwrap(), 0);
+        wtxn.commit().unwrap();
+
+        assert_eq!(rows_for(&db, sid(2)), 3);
+    }
+
+    #[test]
+    fn delete_is_idempotent_and_returns_zero_on_the_second_run() {
+        let (_d, db) = open();
+        let wtxn = db.begin_write().unwrap();
+        for index in 0..3 {
+            statement_question_put(&wtxn, sid(1), index, Slot::Object, &vec_seed(index as f32))
+                .unwrap();
+        }
+        for index in 0..2 {
+            statement_question_put(&wtxn, sid(2), index, Slot::Subject, &vec_seed(index as f32))
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(statement_question_delete(&wtxn, sid(1)).unwrap(), 3);
+        wtxn.commit().unwrap();
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(statement_question_delete(&wtxn, sid(1)).unwrap(), 0);
+        wtxn.commit().unwrap();
+
+        assert_eq!(rows_for(&db, sid(2)), 2);
+    }
+
+    #[test]
+    fn delete_keeps_neighbouring_statement_ids() {
+        let (_d, db) = open();
+        let wtxn = db.begin_write().unwrap();
+        for index in 0..2 {
+            statement_question_put(&wtxn, sid(1), index, Slot::Object, &vec_seed(index as f32))
+                .unwrap();
+        }
+        for index in 0..4 {
+            statement_question_put(&wtxn, sid(2), index, Slot::Object, &vec_seed(index as f32))
+                .unwrap();
+        }
+        for index in 0..2 {
+            statement_question_put(&wtxn, sid(3), index, Slot::Object, &vec_seed(index as f32))
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(statement_question_delete(&wtxn, sid(2)).unwrap(), 4);
+        wtxn.commit().unwrap();
+
+        assert_eq!(rows_for(&db, sid(1)), 2);
+        assert_eq!(rows_for(&db, sid(3)), 2);
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(statement_question_iter_all(&rtxn).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn delete_includes_the_last_question_index() {
+        let (_d, db) = open();
+        let wtxn = db.begin_write().unwrap();
+        statement_question_put(&wtxn, sid(1), 0, Slot::Object, &vec_seed(0.1)).unwrap();
+        statement_question_put(&wtxn, sid(1), u8::MAX, Slot::Object, &vec_seed(0.2)).unwrap();
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(statement_question_delete(&wtxn, sid(1)).unwrap(), 2);
+        wtxn.commit().unwrap();
+
+        assert_eq!(rows_for(&db, sid(1)), 0);
     }
 }

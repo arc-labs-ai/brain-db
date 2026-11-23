@@ -67,7 +67,7 @@ BM25 scores to cosine similarities is wrong.
 Binding for §10/06 (tantivy schema) and the tokenizer impl.
 
 Steps, in order
-(`crates/brain-index/src/tantivy_shard/tokenizer.rs:1-66`):
+(`crates/brain-index/src/tantivy_shard/tokenizer.rs`):
 
 1. **Unicode normalization** — NFC. Non-NFC inputs normalize
    before any other step.
@@ -87,21 +87,43 @@ Steps, in order
      pattern that matched bare lowercase runs would protect the
      whole language from stemming.
 4. **Generic tokenization** — the residue between protected
-   matches is tokenized by a positive word pattern,
-   `[\p{L}\p{N}]+` (letter and number runs), rather than by
-   enumerating separators.
-5. **Stop-word removal** — **NO**. BM25's `idf` term
+   matches is matched by a positive run pattern,
+   `[\p{L}\p{M}\p{N}]+` (letter, combining-mark and number runs),
+   rather than by enumerating separators. Combining marks join the run
+   they attach to, so a Thai, Lao, Khmer or Myanmar word is not cut at
+   its vowel signs and tone marks.
+5. **Script split within a run** — each matched run is cut at every
+   boundary between an **unsegmented** script (Han including the
+   ideograph extensions and compatibility blocks, Hiragana, Katakana,
+   Hangul, Thai, Lao, Khmer, Myanmar) and a whitespace-delimited one.
+   Classification is **per character**, so `2024年5月` is one run and
+   yields the four tokens `2024`, `年`, `5`, `月` — Han ideographs are
+   word characters, so the digits abut them with no word boundary.
+6. **Unsegmented stretches → character bigrams** — each unsegmented
+   stretch is emitted as overlapping bigrams windowed over **code
+   points**, so `北京大学` yields `北京`, `京大`, `大学` and any
+   two-character stretch of an indexed run retrieves it. A stretch of
+   one character is emitted as that character. Positions are gapless
+   and ordered, so a query run matches as a phrase over consecutive
+   positions.
+7. **Stop-word removal** — **NO**. BM25's `idf` term
    demotes high-frequency words naturally; aggressive stop-word
    removal would break exact-ID queries on tokens like `to` or
    `of` that appear inside larger preserved identifiers.
-6. **Porter / English stemming** — applied only to the
-   generic-tokenization output, NOT to the sublanguage tokens
-   from step 3.
+8. **Stemming** — applied only to the whitespace-delimited stretches of
+   step 5, NOT to the sublanguage tokens from step 3 and NOT to the
+   bigrams from step 6. The language is the process-wide `[retrieval]
+   lexical_language` (any Snowball language name, or `"none"`);
+   `"none"` and any unsupported name index words in their lowercased
+   surface form. The resolved language name is stamped on each index
+   (§10/06 §2), so an index built under another language reports
+   `NeedsRebuild` rather than being queried.
 
 The analyzer registers on each per-shard `tantivy::Index` under the
 name `"default"`, overriding tantivy's built-in, so `TEXT` fields pick
-it up without a schema-version bump
-(`crates/brain-index/src/tantivy_shard/tokenizer.rs:26-29`).
+it up. Query parsing resolves its analyzer from the same registration
+(`QueryParser::for_index`), so a query is cut into the terms the index
+holds; index-side and query-side tokenization cannot diverge.
 
 The pipeline is the same for both `LexicalScope::MemoryText` and
 `LexicalScope::StatementText`; per-field overrides are explicitly
@@ -181,7 +203,7 @@ retriever does not interpret zero matches.
 
 ## 8. Performance
 
-Pinned in §19 (perf targets):
+**Targets, not measurements.** The figures below are pinned in §19 as acceptance criteria a release is held against. No percentile of this retriever has been measured, so none of these numbers may be quoted as something Brain has been observed to do.
 
 | Operation | p50 | p99 |
 |---|---|---|

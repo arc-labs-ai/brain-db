@@ -1,25 +1,31 @@
 //! Per-shard slot allocator.
 //!
-//! Owns the free list and the "next fresh slot" pointer. Together with
-//! `ArenaFile`, it decides which slot the next ENCODE writes into and
-//! which slots become reusable after FORGET + reclaim.
+//! Owns the free list and the "next fresh slot" pointer over an
+//! `ArenaFile`: which slot indices are in use, and which are reusable.
+//!
+//! [`SlotAllocator::rebuild_from_arena`] is the live entry point — boot and
+//! recovery call it to derive allocator state from the slots on disk.
+//! [`SlotAllocator::alloc`] and [`SlotAllocator::free`] have no production
+//! call site: a shard's writer reserves memory ids from its own in-process
+//! counter, so the allocator never advances during normal operation and
+//! reports zero slots used.
 //!
 //! ## Version bump location
 //!
 //! `slot_version_new = current_version + 1` — the version increment lives
 //! at *alloc* time, not at free time. Concretely:
 //!
-//! - `alloc(arena)` reads `arena.slot[idx].metadata.slot_version`, returns
-//!   `current + 1` as the new version. The encoder is responsible for
-//!   writing that new version into the slot's metadata along with the
-//!   vector and other fields.
+//! - `alloc(arena)` reads `arena.slot[idx].metadata.slot_version` and
+//!   returns `current + 1` as the new version. Writing that version into
+//!   the slot's metadata, along with the vector and the other fields, is
+//!   the caller's job.
 //! - `free(arena, idx)` clears the slot's flags and pushes onto the free
 //!   list; it does *not* touch the version.
 //!
-//! Consequence: if an encoder crashes between `alloc` and the WAL fsync,
-//! the on-disk version is still the pre-alloc value. The next `alloc`
-//! returns the same `(idx, version)` pair, producing the same MemoryId —
-//! no silent version skip.
+//! Consequence: a crash between `alloc` and the write that makes the slot
+//! durable leaves the on-disk version at its pre-alloc value. The next
+//! `alloc` returns the same `(idx, version)` pair, producing the same
+//! MemoryId — no silent version skip.
 //!
 //! ## PENDING_WRITE flag
 //!

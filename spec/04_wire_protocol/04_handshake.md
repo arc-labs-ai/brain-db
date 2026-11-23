@@ -47,7 +47,7 @@ struct HelloCapabilities {
 
 Frame layout:
 
-- `opcode = 0x01` (HELLO)
+- `opcode = 0x0001` (HELLO)
 - `stream_id = 0`
 - `flags = EOS`
 - `payload`: CBOR-encoded `HelloPayload`
@@ -70,9 +70,9 @@ A struct of feature flags the client supports. The server's `WELCOME` confirms w
 
 Currently the only required capability is `streaming = true`.
 
-### 2.4 client_session_token
+### 2.4 client_connection_token
 
-Reserved for future session-resumption (post-failover or after brief disconnects). Not currently used; clients send `None`.
+Reserved for future connection-resumption (post-failover or after brief disconnects). Nothing reads it; clients send `None`. The field is named `client_connection_token`; there is no `client_session_token`.
 
 ## 3. WELCOME
 
@@ -80,7 +80,7 @@ The server's response to `HELLO`. Contains:
 
 ```rust
 struct WelcomePayload {
-    server_id: String,              // human-readable; e.g., "brain-server/0.5.0"
+    server_id: String,              // human-readable; the server sends "brain-server/<build version>"
     chosen_version: u8,             // protocol version for this connection
     connection_id: [u8; 16],        // server-allocated, unique to this connection
     capabilities: HelloCapabilities, // mutually-supported
@@ -102,7 +102,7 @@ enum AuthMethod {
 
 Frame layout:
 
-- `opcode = 0x81` (WELCOME)
+- `opcode = 0x0081` (WELCOME)
 - `stream_id = 0`
 - `flags = EOS`
 - `payload`: CBOR-encoded `WelcomePayload`
@@ -116,15 +116,17 @@ The server picks the highest protocol version that:
 
 If no mutual version exists, the server sends `ERROR(VersionNotSupported)` and closes.
 
-### 3.2 session_id
+### 3.2 connection_id
 
-A server-allocated unique identifier for this connection session. Format: 16 random bytes (cryptographically random, but doesn't need to be UUID-formatted).
+A server-allocated unique identifier for this connection. The field is named `connection_id`; `WELCOME` carries no `session_id`, and this value is unrelated to the `session_id` that groups memories inside a space.
 
-The `session_id` is used in:
+Format: 16 bytes holding a freshly minted **UUIDv7**, allocated per accepted connection. It is time-ordered rather than uniformly random, so a client MUST NOT treat it as an unpredictable secret.
+
+`connection_id` is used in:
 
 - Logs (correlating client and server logs for the same connection).
 - Tracing (as a span attribute).
-- Future session resumption (not currently used).
+- Future connection resumption, which nothing implements.
 
 ### 3.3 server_id
 
@@ -134,10 +136,10 @@ Free-form string identifying the server. Format: `"<server_name>/<version>"`. Ma
 
 Server-declared parameters that affect client behavior:
 
-- `max_payload_size` — clients MUST NOT send frames with payload exceeding this size. Default 16 MiB.
-- `max_concurrent_streams` — clients SHOULD limit concurrent stream count to this. Default 1024.
-- `idle_timeout_seconds` — after this much idle time, server sends `SERVER_PING`. Default 300 (5 min).
-- `auth_methods` — which methods the server accepts in `AUTH`. Always non-empty (`Token`, `Mtls`, or both); there is no anonymous method.
+- `max_payload_size` — clients MUST NOT send frames with payload exceeding this size. The server advertises `16 MiB − 1` (16 777 215), the whole range of the 24-bit `payload_len` field; it is fixed in the build, not operator-tunable.
+- `max_concurrent_streams` — clients SHOULD limit concurrent stream count to this. 1024, and the server advertises the same number it enforces, so the advertised and enforced caps cannot drift.
+- `idle_timeout_seconds` — after this much idle time the server sends `SERVER_PING` (`0x0091`) and expects `CLIENT_PONG` (`0x0011`) within 30 s. 300 (5 min).
+- `auth_methods` — which methods the server accepts in `AUTH`. Always non-empty; there is no anonymous method. **The server advertises exactly `[Token]`.** `Mtls` exists in the `AuthMethod` vocabulary and is never advertised, so a client reading this list sees one usable method.
 
 ## 4. AUTH
 
@@ -160,9 +162,11 @@ struct MtlsClaim {
 }
 ```
 
+`AuthCredentials::Mtls` and `MtlsClaim` are part of the wire vocabulary so the shape is pinned, and the server accepts neither (§4.4). A conforming client sends `method = Token` with `AuthCredentials::Token`.
+
 Frame layout:
 
-- `opcode = 0x02` (AUTH)
+- `opcode = 0x0002` (AUTH)
 - `stream_id = 0`
 - `flags = EOS`
 - `payload`: CBOR-encoded `AuthPayload`
@@ -173,7 +177,7 @@ The auth method the client is using. Must be one of those declared in `WELCOME.a
 
 ### 4.2 No client-asserted identity
 
-The client carries no `space_id`, `namespace`, or other identity field in `AUTH`. Identity is resolved server-side from the credential — the API key (or mTLS-bound subject) names exactly one `(namespace, space, permissions)` scope, set when the key was minted (see [`../05_operations/06_admin.md`](../05_operations/06_admin.md)). A connection cannot claim a space; it proves possession of a key, and the key *is* the space.
+The client carries no `space_id`, `namespace`, or other identity field in `AUTH`. Identity is resolved server-side from the credential — the API key names exactly one `(namespace, space, permissions)` scope, set when the key was minted (see [`../05_operations/06_admin.md`](../05_operations/06_admin.md)). A connection cannot claim a space; it proves possession of a key, and the key *is* the space.
 
 ### 4.3 Token authentication
 
@@ -183,13 +187,14 @@ For `method = Token`:
 - The server looks the key up in its key store and reads off the bound `(namespace, space, permissions)`.
 - A token that resolves to no key, or to a revoked key, is rejected — see §6.2.
 
-### 4.4 mTLS authentication
+### 4.4 mTLS authentication is not implemented
 
-For `method = Mtls`:
+`method = Mtls` is refused. Two independent reasons, and neither is a configuration a deployment can change:
 
-- The server already received the client's certificate during the TLS handshake.
-- The `MtlsClaim` confirms the client's expected cert fingerprint and asserted subject.
-- The server matches the cert/subject against the minted key store and reads off the bound `(namespace, space, permissions)`. An unmatched or revoked subject is rejected — see §6.2.
+- **The server never asks for a client certificate.** Its TLS configuration is built with no client-auth verifier, so a certificate a client offers is not requested and not seen. There is no cert for an `MtlsClaim` to confirm.
+- **`AUTH` rejects the method twice over.** `WELCOME.auth_methods` advertises only `Token`, so an `AUTH` naming `Mtls` fails the advertised-method check with `NoSuchAuthMethod`; and the scope resolver refuses the method outright, with the same code, even if it were advertised.
+
+The minted-key store is keyed on `BLAKE3(secret)` and holds no certificate fingerprints or subjects, so there is nothing an mTLS identity could resolve against. `Token` is the only credential that resolves a scope.
 
 ## 5. AUTH_OK
 
@@ -217,7 +222,7 @@ struct SpacePermissions {
 
 Frame layout:
 
-- `opcode = 0x82` (AUTH_OK)
+- `opcode = 0x0082` (AUTH_OK)
 - `stream_id = 0`
 - `flags = EOS`
 - `payload`: CBOR-encoded `AuthOkPayload`
@@ -255,7 +260,7 @@ S: closes connection
 Authentication is mandatory, so every connection must clear this step. The server rejects with `Unauthenticated` and closes the connection on any of:
 
 - **Missing credential** — `AUTH` carried no usable credential (there is no anonymous fallback).
-- **Unknown key** — the token / mTLS subject resolves to no minted key.
+- **Unknown key** — the token resolves to no minted key.
 - **Revoked key** — the key once existed but has been revoked via the admin surface.
 
 ```
@@ -282,9 +287,9 @@ If the client tries to send operations before AUTH_OK (e.g., right after WELCOME
 
 ## 8. Resumption (deferred)
 
-The protocol reserves a `client_session_token` field in HELLO and a session_id mechanism. These are intended for future session resumption — re-establishing a connection without re-authenticating, useful for transient network failures.
+The protocol reserves a `client_connection_token` field in HELLO and the `connection_id` in WELCOME. Together they are the placeholder for future connection resumption — re-establishing a connection without re-authenticating, useful for transient network failures.
 
-Currently, resumption is not implemented. Disconnections require full re-handshake on reconnect. This is reserved for a future major version.
+Resumption is not implemented: nothing reads `client_connection_token`, and every disconnection requires a full re-handshake. Reserved for a future major version.
 
 ## 9. Multi-AUTH
 
@@ -343,11 +348,11 @@ Absent (`None`) is the normal case: the op runs as the connection principal's ow
 An `act_as` op MUST satisfy all six of the following. They are the normative contract; the read/write pipelines, metadata audit, and admin mint enforce and reference them.
 
 - **R1 — privilege gate before the switch.** `act_as` is honored **only** if the authenticated connection principal holds `can_act_as`. A principal lacking it that sends `act_as` is **hard-rejected** (`ErrorCategory::Authorization` — see [`07_error_handling.md`](07_error_handling.md) `ActAsDenied`); it is **never** silently run under the connection's own identity. Silent downgrade would be a reverse confused-deputy. Mirrors the K8s "403 on unprivileged impersonation" rule.
-- **R2 — namespace-bounded.** `act_as.namespace` MUST lie within the principal's granted `may_act` namespace allowlist (defined in §17). Anything outside it is rejected (`ActAsDenied`). A single `"*"` entry in `may_act` is the **wildcard grant** — the principal may act as any namespace (the trusted multi-tenant front-door case, where the tenant set grows at runtime and can't be enumerated at mint time). The wildcard widens *reach*, not *isolation*: each op still runs strictly under its own effective `(namespace, space_id)` (R3), and the dual-principal audit (R5) still records the acting service principal. Cross-namespace access without the grant remains absolutely forbidden (see [`../03_schema/04_namespaces.md`](../03_schema/04_namespaces.md)): `act_as` moves the *space*, and — only within the allowlist (or under `"*"`) — the *namespace*; it can never breach tenant isolation.
+- **R2 — namespace-bounded.** `act_as.namespace` MUST lie within the principal's granted `may_act` namespace allowlist (granted at key-mint; see [`../17_observability/04_admin_ops.md`](../17_observability/04_admin_ops.md)). Anything outside it is rejected (`ActAsDenied`). A single `"*"` entry in `may_act` is the **wildcard grant** — the principal may act as any namespace (the trusted multi-tenant front-door case, where the tenant set grows at runtime and can't be enumerated at mint time). The wildcard widens *reach*, not *isolation*: each op still runs strictly under its own effective `(namespace, space_id)` (R3), and the dual-principal audit (R5) still records the acting service principal. Cross-namespace access without the grant remains absolutely forbidden (see [`../03_schema/04_namespaces.md`](../03_schema/04_namespaces.md)): `act_as` moves the *space*, and — only within the allowlist (or under `"*"`) — the *namespace*; it can never breach tenant isolation.
 - **R3 — effective identity everywhere.** When honored, the op runs under `(act_as.namespace, derived space_id)` for **all** identity-derived behavior: write attribution (row `space_id`/`namespace_id` stamps), read space-scope isolation, permission checks (R4), the idempotency key and shard routing (see [`../05_operations/02_write_pipeline.md`](../05_operations/02_write_pipeline.md) §4), rate/quota, and audit (R5). No per-identity subsystem may key on the connection principal once `act_as` is honored.
 - **R4 — no escalation.** The op receives **exactly** the effective identity's permissions — never the service principal's, never the union of the two, never the principal's admin rights. `can_act_as` is itself not inheritable by the impersonated op: an op run under `act_as` cannot in turn impersonate a third identity. *Implementation note:* Brain has no per-space permission store, so the effective permissions are the fixed `STANDARD_SPACE` mask, optionally widened by an explicit per-request `act_as.grant` of the delegable bits (`SCHEMA_UPLOAD`, `ADMIN`) — and only by bits the service principal itself holds; `ACT_AS` is never delegable. A grant outside those bounds is `ActAsDenied`. See [`05_frame_layouts.md`](05_frame_layouts.md) "Shared request field: `act_as`".
 - **R5 — dual-principal audit.** Every `act_as` op records **both** the acting service principal and the effective identity — the acting party is never erased (RFC 8693 delegation-for-audit). Row shape is defined in [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md).
-- **R6 — trusted transport.** `act_as` is honored **only** over mTLS or a trusted private network between the edge and Brain. A spoofable `act_as` arriving over an untrusted network is a total compromise of tenant isolation, so this is a hard deployment precondition, not a per-request check.
+- **R6 — trusted transport.** `act_as` is honored **only** over a trusted private network between the edge and Brain, optionally under server-authenticated TLS. mTLS is not available to strengthen it (§4.4), and nothing in the server inspects the transport before honoring an `act_as`: a spoofable `act_as` arriving over an untrusted network is a total compromise of tenant isolation, so this is a hard deployment precondition the operator owns, not a per-request check the engine makes.
 
 The stance, stated once: **impersonation for authorization and isolation** (the op is evaluated as the effective identity; the edge's own broad rights are invisible to it) combined with **delegation for audit** (both principals are recorded). This is the RFC 8693 pairing.
 

@@ -2,12 +2,16 @@
 //! [`brain_metadata::tables::extractor::ExtractorDefinition`]
 //! rows into runtime `Arc<dyn Extractor>` instances.
 //!
-//! Called once at server / shard startup to populate the
-//! in-memory [`crate::ExtractorRegistry`] from
-//! `EXTRACTORS_TABLE` rows. Per-row decode failures are returned
-//! alongside the populated registry — callers log them and
-//! proceed; the substrate stays usable even with one or more
-//! broken extractor definitions.
+//! Called at server / shard startup to populate the in-memory
+//! [`crate::ExtractorRegistry`] from `EXTRACTORS_TABLE` rows, and again
+//! by the extractor worker whenever a `SCHEMA_UPLOAD` marks the registry
+//! dirty. Per-row decode failures are returned alongside the populated
+//! registry — callers log them and proceed; the substrate stays usable
+//! even with one or more broken extractor definitions.
+//!
+//! Only the three row-backed kinds are built here. The native
+//! temporal-expressions extractor has no row, so a caller that wants it
+//! registers it itself after this returns.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -288,24 +292,19 @@ fn materialize_llm_extractor_core(
     Ok(extractor)
 }
 
-/// Top-level registry loader. Walks the persisted definitions,
-/// materialises each via the kind-specific path, registers the
-/// runtime instance, and collects per-row errors for diagnostic
-/// logging. LLM-kind rows now go through
-/// [`materialize_llm_extractor`]; rows whose operator
-/// configuration is incomplete (missing keys, unknown models,
-/// bad schemas) register as `LlmExtractor::degraded` with an
-/// actionable reason instead of being dropped.
+/// Build the extractor registry from the persisted definitions. Walks the
+/// rows, materialises each via the kind-specific path, registers the
+/// runtime instance, and collects per-row errors for diagnostic logging.
 ///
-/// The returned registry MAY be partial — the caller decides what
-/// to do with errors. The recommended pattern is `tracing::warn`
-/// each error then proceed.
+/// Extraction is always-on: every materialisable definition is registered
+/// and there is no per-tier enable/disable gate. An operator-visible LLM
+/// misconfiguration (missing credential, unknown model, uncompilable
+/// schema) registers as `LlmExtractor::degraded` with an actionable
+/// reason rather than being dropped, so only a genuinely corrupt row
+/// — bad JSON blob, unknown kind byte — lands in the error list.
 ///
-/// Build the extractor registry from the persisted definitions. Extraction
-/// is always-on (C0): every materialisable definition is registered — there
-/// is no per-tier enable/disable gate. A definition that fails to
-/// materialise (e.g. an LLM extractor with no provider key) is returned in
-/// the error list, not silently skipped.
+/// The returned registry MAY be partial — the caller decides what to do
+/// with errors.
 #[must_use]
 pub fn build_registry_from_definitions(
     defs: &[ExtractorDefinition],

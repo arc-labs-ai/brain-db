@@ -136,7 +136,7 @@ fn emit_config_info(out: &mut String, cfg: &Config) {
         sc = cfg.storage.shards(),
         arena = cfg.shard.arena_capacity_bytes,
         m = cfg.hnsw.m,
-        em = cfg.embedder.model,
+        em = cfg.embedder.model(),
     );
     emit_info(out, "brain_config_info", &labels);
 }

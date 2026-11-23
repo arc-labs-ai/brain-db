@@ -6,7 +6,7 @@ Error handling spans two layers: error codes / frame layout / propagation (cover
 
 ### 1. The ERROR frame
 
-Every error is delivered as an `ERROR` frame (opcode `0xFF`). The error frame layout is in [`05_frame_layouts.md`](05_frame_layouts.md) §72.
+Every error is delivered as an `ERROR` frame (opcode `0x00FF`). The error frame layout is in [`05_frame_layouts.md`](05_frame_layouts.md) §72.
 
 An error frame has the same `stream_id` as the operation that errored — except for connection-level errors (during handshake, on stream_id 0), which use stream_id 0.
 
@@ -49,7 +49,9 @@ A more specific error code accompanies each category. The complete table:
 | `ReservedFieldNonZero` | A reserved field had a non-zero value |
 | `MalformedPayload` | CBOR payload didn't decode or failed schema validation |
 
-Frame flags carry no cross-flag consistency rule: a reserved flag bit set to 1 is `ReservedFieldNonZero`, and no combination of the defined flags is illegal. A malformed payload is reported by the layer that found it. The codec answers `MalformedPayload` for a body that does not decode; a vector whose declared dimension, finiteness or L2 norm is wrong decodes cleanly and is caught by the handler, which answers `InvalidArgument` naming the field — the same code and the same shape of answer as every other bad field value.
+**Which of these a client actually receives is narrower than the table.** The codes above are the taxonomy the codec computes internally, and the frame reader collapses every header- and payload-validation failure onto one wire code: `BadFrame`, with the specific reason in the error `message` (§14). So a client branches on `BadFrame` for bad magic, a bad header CRC, a bad payload CRC, an unsupported header `version`, a non-zero reserved field, and an oversize `payload_len` alike. `BadOpcode` and `MalformedPayload` are raised past the frame reader and do arrive under their own names, and `OversizePayload` arrives on a **response** the server could not fit in a frame (§18).
+
+Frame flags carry no cross-flag consistency rule: no combination of the three defined flags is illegal, and a reserved flag bit set to 1 is refused along with every other header-validation failure. A malformed payload is reported by the layer that found it. The codec answers `MalformedPayload` for a body that does not decode; a vector whose declared dimension, finiteness or L2 norm is wrong decodes cleanly and is caught by the handler, which answers `InvalidArgument` naming the field — the same code and the same shape of answer as every other bad field value.
 
 #### 3.2 Connection / handshake (Category: `Protocol` or `Authentication`)
 
@@ -83,7 +85,7 @@ The error `message` MAY distinguish these for the operator but the code is the s
 
 The namespace failures above are deliberately **not** separately coded. Each one is a denial of access to a namespace, and a caller's recovery is the same in every case: it is not allowed to write there. A distinct code per cause would also be an information leak — "that namespace exists but is not yours" and "that namespace does not exist" are exactly the pair a prober wants told apart. `ErrorDetails.field` names which input was at fault for an operator reading a log.
 
-`ActAsDenied` is the dedicated code for a per-request-identity denial (see [`04_handshake.md`](04_handshake.md) §10a). It is distinct from `PermissionDenied` so that "this principal may not impersonate / may not act for that namespace" is never confused with "the effective agent lacks permission for this op" — the latter is resolved against the effective identity and surfaces as ordinary `PermissionDenied` (invariant R4). Per R1, an `act_as` the principal cannot honor is **hard-rejected** with `ActAsDenied`; the server never silently downgrades the op to the connection's own identity. Like every `Authorization`-category error it is **not** retryable. The transport precondition (R6 — `act_as` honored only over mTLS / a trusted network) is a deployment guarantee, not a per-request error code.
+`ActAsDenied` is the dedicated code for a per-request-identity denial (see [`04_handshake.md`](04_handshake.md) §10a). It is distinct from `PermissionDenied` so that "this principal may not impersonate / may not act for that namespace" is never confused with "the effective agent lacks permission for this op" — the latter is resolved against the effective identity and surfaces as ordinary `PermissionDenied` (invariant R4). Per R1, an `act_as` the principal cannot honor is **hard-rejected** with `ActAsDenied`; the server never silently downgrades the op to the connection's own identity. Like every `Authorization`-category error it is **not** retryable. The transport precondition (R6 — `act_as` honored only over a trusted network; mTLS is not available, see [`04_handshake.md`](04_handshake.md) §4.4) is a deployment guarantee the operator owns, not a per-request error code.
 
 #### 3.4 Validation (Category: `Validation`)
 
@@ -382,36 +384,36 @@ For every incoming frame, the server checks:
 
 #### 14.1 Magic bytes
 
-The first four bytes MUST be `BRN0` (0x42, 0x52, 0x4E, 0x30). Any deviation closes the connection without sending an error — the peer is not speaking Brain.
+The first four bytes MUST be `BRN0` (0x42, 0x52, 0x4E, 0x30). Any deviation closes the connection, after one `BadFrame` error frame on `stream_id = 0` naming the mismatch, and the close is recorded as `brain_connections_closed_total{reason="protocol_error"}`.
 
-**Rationale.** Magic-byte mismatch usually means the connection got garbled (TLS misconfiguration, port confusion). Returning an error frame would imply that the server is willing to talk Brain; closing silently is the safer response to "this is not Brain traffic".
+**What a client sees.** A magic-byte mismatch usually means the connection got garbled — TLS misconfiguration, or a port serving something else. The one frame the server emits is what tells an operator which it was; a silent close would leave a misconfigured client with nothing but a reset.
 
 #### 14.2 Version field
 
 The version field MUST be a wire-protocol version the server supports (currently 1). Two separate checks reject a version, and they return different codes:
 
-- A header `version` byte the server does not support is rejected at header validation, before the opcode is even read: `BadVersion`, carrying both the received and the expected value, and the connection closes.
+- A header `version` byte the server does not support is rejected at header validation, before the opcode is even read. The codec's internal code for it is `BadVersion`; on the wire the frame reader reports `BadFrame` with the received and expected values in the message, and the connection closes.
 - A HELLO whose `supported_versions` list shares no version with the server's is `VersionNotSupported`, carrying both maxima, and the connection closes. This is the only version failure the handshake itself can raise — the frame carrying the HELLO has already passed the header check above.
 
 #### 14.3 Header CRC32C
 
-The header carries a CRC32C of bytes [0..28]. The server recomputes and compares. Mismatch closes the connection — header corruption typically means deeper transport corruption that further communication cannot recover from.
+The header carries a CRC32C over bytes 0–7 followed by bytes 12–31 — the whole header **except** the four CRC bytes themselves, which are treated as zero during computation. That is 28 bytes of input, but not the contiguous range `[0..28]`. The server recomputes and compares. Mismatch sends `BadFrame` and closes the connection: header corruption typically means deeper transport corruption that further communication cannot recover from.
 
 #### 14.4 Payload length bounds
 
-The 24-bit `payload_len` MUST be ≤ 16 MiB (2^24 - 1). Larger values close the connection.
+The 24-bit `payload_len` MUST be ≤ 16 MiB − 1 (2^24 − 1), which is also the whole range the field can express.
 
-The server's *effective* limit is configurable, defaulting to the same 16 MiB − 1 hard cap. A frame with `payload_len > effective_limit` returns `OversizePayload` and closes the stream (but not the connection, unless many such frames arrive).
+The server's effective limit is that same hard cap and is **not** operator-configurable. `payload_len` is read before the payload is, so an over-cap claim never drives an allocation; the frame is refused with `BadFrame` and the **connection** closes. Closing the stream alone is not an option here: the declared length is how the reader finds the next frame boundary, so a reader that distrusts it has lost framing for the rest of the connection.
 
 #### 14.5 Stream ID rules
 
 Stream IDs MUST follow the parity convention from [`06_streaming.md`](06_streaming.md):
 
-- Client-initiated streams: odd values.
-- Reserved for server-initiated: even values (not currently used).
-- Stream ID 0: reserved for connection-level frames (HELLO, WELCOME, PING, PONG, BYE).
+- Client-initiated op streams: odd, non-zero values.
+- Reserved for server-initiated streams: even values. There are none.
+- Stream ID 0: reserved for connection-level frames (HELLO, WELCOME, AUTH, AUTH_OK, PING, PONG, SERVER_PING, CLIENT_PONG, BYE).
 
-Violations return `BadFrame`.
+Violations return `BadFrame` on the offending `stream_id` and the connection stays open. Both directions are checked: an op frame on `0` or an even id, and a connection-level opcode on a non-zero id. The `ERROR` opcode is exempt, since the server may emit it on stream 0 or on the stream that failed.
 
 #### 14.6 Opcode validity
 
@@ -425,9 +427,9 @@ After the frame header is accepted, the payload is decoded.
 
 #### 15.1 Payload CRC32C
 
-The payload's CRC32C in the header is recomputed against the actual payload bytes. Mismatch returns `BadPayloadCrc`.
+The payload's CRC32C in the header is recomputed against the actual payload bytes. A mismatch is reported as `BadFrame` with the reason in the message, and the connection closes (§14); `BadPayloadCrc` is the codec's internal name for the condition, not the code on the wire.
 
-For zero-length payloads, the payload CRC field is 0; no CRC check.
+For zero-length payloads the payload CRC field is 0, which is also CRC32C of the empty input, so the check holds without a special case.
 
 #### 15.2 CBOR structural validation
 
@@ -441,14 +443,14 @@ For structured payloads encoded with CBOR:
 
 Failure returns `MalformedPayload`.
 
-#### 15.3 bytemuck raw payloads
+#### 15.3 The raw vector section
 
-For raw byte payloads (vectors via `ENCODE_VECTOR_DIRECT`):
+`ENCODE_VECTOR_DIRECT` is the one opcode whose payload has a raw section, and it sits after the CBOR item with no padding and no offset field (see [`02_wire_format.md`](02_wire_format.md) §12):
 
-- The payload length MUST exactly equal `dim * sizeof(f32)` (1536 bytes for the 384-dim vector).
-- Length mismatch returns `MalformedPayload`.
+- The trailing length MUST be a whole number of 4-byte floats. A length that is not a multiple of 4 returns `MalformedPayload`.
+- The resulting **dimension** is `trailing_len / 4`, and a dimension other than 384 decodes cleanly and is refused one layer up as `InvalidArgument` naming the `vector` field — the same code and shape of answer as any other bad field value.
 
-After length check, the bytes are interpreted as `[f32; 384]`. Element-level validation (NaN, Inf, normalization) is a separate operation-level check.
+The bytes are assembled into `f32`s 4 bytes at a time rather than cast in place: the section is not guaranteed to be 4-byte aligned within the payload buffer, so a cast would be unsound. Element-level validation (NaN, Inf, L2 norm) is a separate operation-level check (§16.2).
 
 ### 16. Operation-level validation
 
@@ -483,8 +485,8 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 
 #### 16.3 RECALL
 
-- `cue_text` validation matches `ENCODE`'s `text`.
-- `max_results` MUST be in `[1, max_k]` (`max_k` defaults to 1000). A larger value is **rejected** with `InvalidArgument`, not silently capped — a caller that asked for 5000 and received 1000 cannot tell a truncated answer from an exhausted corpus.
+- `cue_text` is UTF-8 and is validated like `ENCODE`'s `text`: non-empty after a Unicode-whitespace trim, at most 1 MiB.
+- `max_results` is **clamped, not refused** (as §3.4 states): `0` means "use the server default" and resolves to 50, and anything above the ceiling of 1000 resolves to 1000. It is a safety bound on the answer buffer, not a ranking knob — the answer's shape comes from the data and the membership band, so there is no value of it a caller can get wrong.
 - `confidence_threshold` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `salience_floor` MUST be in [0.0, 1.0]. NaN/Inf rejected.
 - `age_bound_unix_nanos`, if present, is a floor on record time; any value decodes.
@@ -719,7 +721,7 @@ Frames within a stream MUST follow the lifecycle rules from [`06_streaming.md`](
 - A stream is opened by the first request frame.
 - Subsequent frames on the stream MUST be either continuation or response frames belonging to that opcode's pattern.
 - A stream is closed by the end-of-stream frame.
-- A stream-opening frame reusing the `stream_id` of a still-active stream returns `StreamIdInUse`, and the new frame is ignored.
+- A `SUBSCRIBE_REQ` reusing the `stream_id` of a still-active subscription returns `StreamIdInUse`, and the new frame is ignored. A subscription is the only thing that holds a `stream_id` across frames; a request/response op holds none, so a repeated id there is simply the next operation (see [`06_streaming.md`](06_streaming.md) §12.3).
 - A `CANCEL_STREAM` naming a stream that is not active is **not** an error: cancel is best-effort and idempotent, and the server answers `CANCEL_STREAM_ACK` (see [`06_streaming.md`](06_streaming.md) §12.1).
 
 There is no `BadStream` code. A stream id is either in use or it is not, and both of those states already have an answer.
@@ -744,7 +746,7 @@ If the commit fails, the entire transaction is aborted — the buffered operatio
 
 ### 18. Rate and resource limits
 
-Validation also enforces resource limits (server-side configurable):
+Validation also enforces resource limits. Every number below is a **build constant**, not a config key — there is no `[limits]` section and no way for an operator to raise or lower one:
 
 | Limit | Default | Error code |
 |---|---|---|
@@ -752,19 +754,19 @@ Validation also enforces resource limits (server-side configurable):
 | Max open transactions per connection | 1024 | `TransactionLimitExceeded` (0x0076) |
 | Max operations per transaction | 1000 | `TransactionTooLarge` (0x0077) |
 | Transaction timeout | 30 s, clamped into [1 s, 300 s] | `TransactionTimeout` (0x0062) |
-| Max results per RECALL | 1000 | `InvalidArgument` (0x0040) |
+| Max results per RECALL | 1000 (and 50 when the request says `0`) | none — clamped, not refused (§16.3) |
 | Max predicate / kind filter entries per QUERY | 256 each | `InvalidArgument` (0x0040) |
 | Max schema document size | 1 MiB | `InvalidArgument` (0x0040) |
 | Max concurrent connections, process-wide / per peer IP | 4096 / 64 | connection dropped at accept |
-| Max payload bytes per frame | 16 MiB − 1 | `OversizePayload` (0x0007) |
+| Max payload bytes per frame | 16 MiB − 1 | `BadFrame` (0x0006) inbound, and the connection closes; `OversizePayload` (0x0007) on a response body the server could not fit |
 
 The stream budget is two independent counts against the same cap — in-flight op dispatches and active subscriptions — because each pins a request body up to `max_payload_bytes` in memory. The transaction budget is per **connection**, not per space: `TXN_BEGIN` releases its stream permit at ack while the transaction stays open, so a pooled connection can hold more open transactions than the stream cap. At the cap a fresh begin is rejected rather than evicting a live transaction's route, which would strand its later commit on the wrong shard.
 
-Each limit has exactly **one** code. There is no parallel `TooMany*` family: a stream-count overrun is `StreamLimitExceeded`, not `TooManyStreams`, and a transaction-count overrun is `TransactionLimitExceeded`. The two naming schemes described the same conditions, and a client that branched on the second one would never match a real error frame.
+Each limit that reports at all has exactly **one** code. There is no parallel `TooMany*` family: a stream-count overrun is `StreamLimitExceeded`, not `TooManyStreams`, and a transaction-count overrun is `TransactionLimitExceeded`. The two naming schemes described the same conditions, and a client that branched on the second one would never match a real error frame. Two limits report nothing at all, by design: the RECALL result cap clamps, and the connection caps shed at accept with no frame on the wire.
 
 Limits a reader may expect are deliberately absent. There is no edge cap on `ENCODE`, because `ENCODE` does not carry edges — explicit edges are written one at a time with `LINK`, and derived edges are the write pipeline's business. There is no per-space session cap: `session_id` is an opaque client-chosen `u64`, not a server-allocated handle out of a bounded table. And there is no frames-per-second limit: what bounds a connection's load is the stream budget plus the accept-time connection caps above, both of which bound concurrent work rather than frame arrival rate.
 
-These are not strict invariants of the protocol; servers MAY configure higher or lower values. Clients SHOULD treat the error codes as recoverable and back off.
+These are not invariants of the protocol — a future build may change any of them, and a conforming server MAY choose different values — but **this** server exposes none of them as configuration, so a deployment cannot be tuned past them. The values a client can actually read at runtime are the three in `WELCOME.server_features`. Clients SHOULD treat the error codes as recoverable and back off.
 
 ### 19. Validation determinism
 
@@ -791,14 +793,14 @@ The server SHOULD include enough detail to diagnose the issue without leaking in
 
 ### 22. The validation budget
 
-Validation is on the hot path. Each validation step adds latency. The budget for validation cost is:
+Validation is on the hot path. Each validation step adds latency. The figures below are **design targets, not measurements** — no validation percentile has been measured:
 
 - Frame-level: < 100 ns per frame (CRC plus a few comparisons).
 - Payload-level CBOR decode: single-digit µs typical, larger for bigger payloads.
-- Payload-level bytemuck cast: < 100 ns (no copying, just a length check and a pointer reinterpret).
+- Raw-vector section: one pass over the trailing bytes, assembling an `f32` per 4 bytes. It is a copy, not a cast — the section has no alignment guarantee (§15.3) — so the cost is linear in the vector, not constant.
 - Operation-level: < 5 µs typical.
 
-Validators MUST stay within these budgets. Heavyweight checks (e.g., re-embedding to verify a vector) belong in operation handlers, not validation.
+Validators SHOULD stay within these budgets. Heavyweight checks (e.g., re-embedding to verify a vector) belong in operation handlers, not validation.
 
 ---
 

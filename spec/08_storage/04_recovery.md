@@ -13,20 +13,25 @@ After recovery, the shard's state satisfies:
 ## 2. The high-level procedure
 
 ```
-1. Open the metadata store (redb).
-2. Read the most recent checkpoint marker.
-3. Open WAL segments from the checkpoint's durable_lsn forward.
-4. Replay records in LSN order:
-   a. For each record, validate CRC.
-   b. If CRC fails, this is the truncation point — stop here.
-   c. If CRC succeeds, apply the record's effect.
-5. Verify integrity (slot versions match metadata, arena norms reasonable).
-6. Restore the HNSW indexes (memory, entity, statement) per [09.06 §2 + §6](../09_indexing/06_persistence.md). The memory HNSW tries the most-recent snapshot first and replays only the WAL tail past `taken_at_lsn`; on any snapshot failure, falls through to a full rebuild from the arena. Entity / statement HNSW reseed from durable source-of-truth (entity vectors persisted at write time; statement embed queue).
-7. Open the WAL for new appends.
+1. Open the arena (header validated) and the metadata store (redb).
+2. Read the sink's durable_lsn — the most recent checkpoint's watermark.
+3. Open a WalReader over the whole wal/ directory; every segment's header is validated.
+4. Replay records in strict LSN order:
+   a. Skip any record whose lsn <= durable_lsn.
+   b. Skip any record flagged FLAG_SUBSCRIBE_EVENT.
+   c. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
+   d. For each applied record, write the slot into the arena and call sink.apply.
+5. Rebuild the SlotAllocator from the post-replay arena.
+6. Restore the vector indexes per [09.06 §2 + §6](../09_indexing/06_persistence.md). There are **five** HNSW corpora per shard and they do not recover alike (§8). The memory HNSW tries the most-recent snapshot first and replays only the WAL tail past `taken_at_lsn`; on any snapshot failure it falls through to a full rebuild from the arena.
+7. Open the WAL for new appends at next_lsn.
 8. Mark the shard ready.
 ```
 
-Steps 1–7 typically take seconds to tens of seconds for a fresh-checkpointed shard.
+**There is no integrity-verification step.** Replay does not cross-check a slot's version against the metadata row, does not check a vector's norm, and does not verify a slot CRC. §7 says what that leaves undetected.
+
+Step 5's allocator rebuild is bookkeeping with no consumer: nothing allocates from it afterwards ([`01_arena.md`](01_arena.md) §10 under Overview).
+
+Duration scales with the volume of un-checkpointed WAL plus the index restore, and no figure has been measured.
 
 ## 3. Identifying the start point
 
@@ -45,43 +50,16 @@ If no checkpoint exists (a fresh shard or one whose checkpoint is corrupted), re
 
 ## 4. Reading WAL segments
 
-Brain enumerates `wal/*.wal` segments. The segment containing `durable_lsn + 1` is identified by its starting LSN (in the segment header).
+`WalReader::open` enumerates `wal/*.wal`, sorts by sequence number, and validates every segment's header on the calling thread — magic, format version, shard UUID, and that each segment's `starting_lsn` is its predecessor's last plus one, so the LSN range across segments is contiguous and gap-free. The reader is **synchronous and `mmap`-based**; the io_uring path belongs to the writer, not to recovery.
 
-For each segment, recovery reads sequentially:
+The iteration then yields records in strict LSN order. Per record:
 
-```rust
-let mut segment = open_wal_segment(path);
-let header = read_segment_header(&mut segment)?;
-validate_segment_header(&header, expected_shard_uuid)?;
+- Read the 32-byte header. Running out of bytes mid-record is **truncation**, which is normal at the tail of a segment that crashed mid-write.
+- Read `payload_length` bytes, then the 8-byte footer.
+- Recompute CRC32C over the **header and payload as one contiguous run** and compare it to the footer's `payload_crc32c`. It is a single CRC over both, not a combination of two separate CRCs.
+- A mismatch on a fully-present record is **corruption**, which the reader reports separately from truncation so the driver can treat the two differently (§10.3).
 
-let mut current_lsn = header.starting_lsn;
-loop {
-    let record_header = match read_record_header(&mut segment) {
-        Ok(h) => h,
-        Err(EOF) => break,  // End of segment
-        Err(_) => return Err(...),
-    };
-
-    // Validate
-    if record_header.lsn != current_lsn {
-        // Out-of-order LSN: corruption
-        return Err(...);
-    }
-
-    let payload = read_record_payload(&mut segment, record_header.payload_length)?;
-    let footer = read_record_footer(&mut segment)?;
-
-    let computed_crc = crc32c(&record_header) ^ crc32c(&payload);
-    if computed_crc != footer.payload_crc32c {
-        // CRC mismatch: assume truncation
-        log::info!("WAL truncation detected at LSN {}", current_lsn);
-        return Ok(current_lsn - 1);  // Last valid LSN
-    }
-
-    apply_record(record_header, payload)?;
-    current_lsn += 1;
-}
-```
+Recovery skips a record whose `lsn <= durable_lsn` and applies the rest. It also skips any record carrying `FLAG_SUBSCRIBE_EVENT` (§5).
 
 ## 5. Applying records
 
@@ -89,16 +67,17 @@ For each valid record, recovery applies its effect:
 
 | Record type | Recovery action |
 |---|---|
-| ENCODE | Allocate slot if not already (look up MemoryId), write vector to arena, insert metadata |
-| FORGET | Mark slot tombstoned, update metadata, set forgot_at |
+| ENCODE | Grow the arena if the record's slot index is beyond capacity, write the vector and slot metadata at that index, insert the memory row, and restore the idempotency and (if opted in) dedup rows |
+| FORGET | Mark the slot tombstoned — re-zeroing its vector for a hard forget — update metadata, set forgot_at |
 | LINK | Insert edge into metadata's edge table |
 | UNLINK | Delete edge from metadata |
 | UPDATE_SALIENCE | Update memory's salience in metadata |
-| RECLAIM | Mark slot as free, increment version |
+| RECLAIM | Delete the memory row by id, and record the slot's next version so the index is retired rather than freed |
 | CONSOLIDATE | Allocate slot for new memory, write vector and metadata, add DERIVED_FROM edges |
 | UPDATE_KIND | Update kind field in metadata |
 | UPDATE_SESSION | Update session_id in metadata |
-| MIGRATE_EMBEDDING | Update slot's vector and fingerprint |
+| MIGRATE_EMBEDDING | Clear the memory row's `STALE` flag. No producer writes this record ([`02_wal.md`](02_wal.md) §16 under Record Formats) |
+| RESTORE_MEMORY | Re-activate a soft-tombstoned row, clear `tombstoned_at`, re-insert the timeline entry, restore the dedup fingerprint — idempotently. A hard-forgotten row is a defensive no-op |
 | TXN_BEGIN | Note the txn_id; queue subsequent records |
 | TXN_COMMIT | Apply queued records atomically |
 | TXN_ABORT | Discard queued records |
@@ -170,45 +149,46 @@ A partial transaction at the end of the WAL is treated as TXN_ABORT — the oper
 
 ## 7. Verifying integrity
 
-After replay completes, Brain optionally runs integrity checks:
+**Brain runs no post-replay integrity checks.** There is no verification pass, no configuration to enable one, and no "fast checks only" default. Specifically, none of these happens:
 
-- Each slot's metadata `slot_version` matches the metadata store's record.
-- Each occupied slot has a non-zero vector with norm in the expected range.
-- Each metadata-store memory entry references a valid arena slot.
-- Each edge references valid (or now-tombstoned) source and target slots.
+- No cross-check of a slot's `slot_version` against the metadata store's row.
+- No norm or finiteness check on any slot's vector.
+- No check that each memory row references an addressable arena slot.
+- No check that each edge's endpoints still exist — the `EdgeScrub` worker cleans dangling edges on its own cadence while the server runs, which is a different thing from a recovery-time check.
 
-These checks are configurable; default is "fast checks only" (slot version and metadata consistency). The full norm-and-vector check is opt-in for paranoid environments.
+What recovery *does* validate is structural, and refuses rather than logs:
 
-If a check fails, Brain logs the inconsistency. Depending on severity:
+- The **arena header**: magic, CRC, format version, dimension, slot size, shard UUID, file size ([`01_arena.md`](01_arena.md) §11 under Byte-Level Layout).
+- Every **segment header**: magic, format version, shard UUID, and a contiguous LSN range across segments.
+- Every **record's CRC**, with truncation and corruption distinguished (§4, §10.3).
+- Every ENCODE payload's **vector dimension**, which must be `VECTOR_DIM` or empty.
 
-- Minor: log and continue (e.g., a salience field that didn't get its update applied; recovery will re-apply on next checkpoint).
-- Major: refuse to start (e.g., a slot's metadata is internally inconsistent; the operator must investigate).
+A slot whose bytes are wrong but structurally plausible passes all of that and is inserted into the HNSW as-is. The reason this is survivable: the arena is derived state, and the next replay overwrites the slot from the same WAL record ([`01_arena.md`](01_arena.md) §11 under Overview).
 
 ## 8. Restoring the HNSW indexes
 
-The three HNSW indexes (memory, statement, entity) are derived state. See [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md) for the per-index recovery model. Summary:
+A shard carries **five** HNSW corpora, all derived state. See [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md) for the per-index model. They recover by three different routes, and the difference is operationally visible:
 
-- **Memory HNSW** — try snapshot-load first (`SharedHnsw::load_snapshot` against the most-recent checkpoint directory). On success, replay any arena entries whose `encoded_at_lsn > snapshot.taken_at_lsn` into the pending buffer (so writes between the snapshot and the crash are not lost). On any snapshot failure (missing, CRC / version / shard_uuid mismatch), fall through to a **full rebuild** from the arena: iterate occupied, non-tombstoned arena slots and insert each `(MemoryId, vector)`, which reconstructs the whole index without reading any snapshot file.
-  On the snapshot-load path, a final **FORGET reconciliation** pass re-applies every delete that landed after `snapshot.taken_at_lsn`: the arena-tail replay above carries only active memories, so a memory forgotten after the snapshot is invisible to it and would survive as a ghost node. Reconciliation re-tombstones those ids so the index's active set converges on the metadata store's. A reconciliation failure is logged as a warning and does not fail the restore.
-- **Entity HNSW** — rebuild from `ENTITIES_TABLE`. Each row's vector is read from `ENTITY_VECTORS_TABLE` (persisted at write time, [09.06 §6](../09_indexing/06_persistence.md)); rows without a stored vector re-embed `canonical_name` as the fallback.
-- **Statement HNSW** — seed the embed queue with every live statement; the per-shard `StatementEmbedWorker` repopulates the index in the background.
+- **Memory HNSW** — try snapshot-load first (`SharedHnsw::load_snapshot` against the most-recent checkpoint directory). On success, replay any arena entries whose `encoded_at_lsn > snapshot.taken_at_lsn` into the pending buffer, so writes between the snapshot and the crash are not lost. On any snapshot failure (missing, CRC / version / shard_uuid mismatch), fall through to a **full rebuild** from the arena: iterate occupied, non-tombstoned slots and insert each `(MemoryId, vector)`. This is the one and only production read of the arena.
+  On the snapshot-load path a final **FORGET reconciliation** pass re-applies every delete that landed after `snapshot.taken_at_lsn`: the arena-tail replay above carries only active memories, so a memory forgotten after the snapshot is invisible to it and would survive as a ghost node. Reconciliation re-tombstones those ids so the index's active set converges on the metadata store's. A reconciliation failure is logged as a warning and does not fail the restore.
+- **Entity HNSW** — rebuild from `ENTITIES_TABLE`, preferring each row's durable per-entity vector and re-embedding `canonical_name` only as a fallback.
+- **HyPE pool** — rebuild from the durable `hype_question_vectors` rows.
+- **Statement-question bridge** — rebuild from the durable `statement_question_vectors` rows.
+- **Statement HNSW** — **not rebuilt.** It has no rebuild target and no synchronous write path. It is populated only by the per-shard `StatementEmbed` worker draining the `STATEMENT_EMBED_QUEUE` redb table, so after a restart it fills in the background rather than being reconstructed. Until the worker catches up, statement retrieval degenerates to BM25 plus graph.
 
-Memory and entity restores complete before the shard is marked ready (step 8); the statement restore proceeds asynchronously after ready.
+The four rebuildable corpora are also the four HNSW variants of `RebuildTarget`, which is what `POST /v1/rebuild-ann` drives. The statement HNSW is absent from that enum, which is the same fact seen from the admin surface: there is nothing to ask for.
 
-For a 1M-memory shard with a fresh snapshot: load is dominated by the on-disk graph read (~1–5 seconds); WAL-tail replay is bounded by the snapshot cadence. The full-rebuild fallback takes ~30 seconds (single-threaded) or ~5 seconds (parallel). Each shard's indexes are owned by that shard's executor; multiple shards restore concurrently.
+Memory and entity restores complete before the shard is marked ready (step 8). The statement index fills asynchronously after ready, and nothing blocks on it.
+
+No restore time has been measured. A snapshot-load is dominated by the on-disk graph read and the WAL-tail replay is bounded by the checkpoint cadence — hourly ([`05_checkpointing.md`](05_checkpointing.md) §4). Each shard's indexes are owned by that shard's executor, so shards restore concurrently.
 
 **No silent corruption.** A snapshot whose header CRC, footer hash, file-level BLAKE3, or shard_uuid fails verification is refused with a warn-level log; the shard then runs the full-rebuild fallback rather than loading a possibly-wrong graph.
 
 ## 9. Recovery time
 
-For a fresh-checkpointed shard:
+**No recovery time has been measured.** The design targets are 100K WAL records/second and an HNSW rebuild in the tens of seconds for a million memories ([`00_purpose.md`](00_purpose.md) §5); treat both as what the design aims at.
 
-- WAL replay: 100K records/sec → 1M records in 10 sec.
-- HNSW rebuild: 1M memories in 5–30 sec depending on parallelization.
-
-Total: 15–40 sec for a 1M-memory shard.
-
-For a shard that hasn't checkpointed in a long time, recovery time scales with the volume of un-checkpointed records. Operators should ensure regular checkpoints (every 10–30 minutes by default) to bound recovery time.
+Recovery time scales with the volume of **un-checkpointed** WAL, so the checkpoint cadence is the lever. A checkpoint happens only as the opening of a snapshot, on `[workers] snapshot_interval_sec` — which the shipped configurations set to 3600 s, the same as the built-in default ([`05_checkpointing.md`](05_checkpointing.md) §4). So an hour of accumulated writes is the replay tail a crash exposes on a shipped deployment. Shortening it means lowering that key and restarting (the scheduler reads an interval once, when the worker's loop starts), or driving `POST /v1/snapshots` on a schedule of your own — and either way it means snapshotting more often, since the two are the same event.
 
 ## 10. Recovery failures
 
@@ -222,15 +202,20 @@ If a segment's header magic, format version, or shard UUID is wrong, recovery re
 
 ### 10.3 Mid-segment corruption
 
-If a record's CRC fails in the middle of a segment (not at the end), this is unusual — typically only the last record of the WAL is truncated. Mid-segment corruption suggests:
+A CRC failure on a fully-present record in the middle of a segment is reported separately from running out of bytes at the tail, and the two outcomes differ.
 
-- Disk corruption.
-- A bug.
-- Restoration from a partial backup.
+The rule follows from the durability guarantee of [`02_wal.md`](02_wal.md) §1: the committer owns the file, append offsets increase strictly, and `fdatasync` flushes the *whole* file's dirty data, so **a record beyond a non-durable hole cannot have been acknowledged.** Truncating to the last good record therefore keeps every promise made to a client.
 
-Brain logs the LSN of the corrupted record and refuses to proceed. Operators must investigate.
+So Brain **discards the hole and continues** when both of these hold:
 
-A future enhancement would be a recovery mode that skips the corrupted record and continues — but this risks silently dropping operations, so Brain does not enable it by default.
+- The hole is in the **active** (highest-sequence) segment. A hole in a segment that has already rolled over is different: later segments can hold acked records whose `fdatasync` says nothing about this file.
+- No surviving record past the hole sits at or below `durable_lsn`. One that does was already durably applied to metadata, so it was acknowledged.
+
+The discard logs a `WARN` naming the segment, the hole's offset, the bytes discarded, the first discarded LSN, the highest LSN still recognizable past the hole, and how many well-formed records were found there. Those survivors are reported, not replayed. The LSNs lost inside the hole itself are unknowable — the bytes are zeros — so the recognizable figure is a floor.
+
+If either condition fails, recovery returns `AcknowledgedDataBehindHole` and **the shard does not come up.** That is the case where truncating would drop an acknowledged write, and an operator has to investigate: disk corruption, a restore from a partial backup, or a bug.
+
+So "refuses to proceed" is right for the dangerous case and wrong for the common one. The common one — a crash mid-write in the active segment — truncates and continues, which is the normal crash path.
 
 ### 10.4 Metadata store corruption
 
@@ -238,19 +223,21 @@ redb has its own corruption detection. If redb fails to open the metadata store,
 
 ### 10.5 Arena corruption
 
-The arena's header CRC is verified at load time. Mismatch refuses startup.
+The arena's **header** CRC is verified at open, over bytes `[0..80]`, and a mismatch refuses shard spawn — along with a wrong magic, a format version other than 1, a dimension other than 384, a slot size other than 1600, a foreign shard UUID, and a file size inconsistent with the header's capacity.
 
-Slot-level corruption is detected lazily (on access or scrubbing) — Brain doesn't full-scan the arena at startup (too expensive).
+**Slot-level corruption is not detected at all.** Not at startup, not on access, and not in the background: there is no scrubber and the per-slot `metadata_crc32c` is written by every slot write and verified by nothing ([`01_arena.md`](01_arena.md) §11 under Overview). Replay overwrites a slot from its WAL record rather than checking the bytes already there, which is what makes this survivable: the damage is confined to one boot's HNSW, and the vector redb holds is untouched.
 
 ## 11. Recovery and snapshot restore
 
-Restoring from a snapshot is a separate path from crash recovery, but the two interact:
+Restoring from a snapshot is a separate path from crash recovery, and it works by *placing files and then letting recovery run* — it never hot-swaps a live shard's mapping or open redb file:
 
-1. Operator restores arena.bin, metadata.redb, and the relevant WAL segments from snapshot.
-2. Brain starts up, finds the restored files, and runs recovery.
-3. Recovery replays WAL records that were taken in the snapshot but possibly not yet reflected in arena/metadata.
+1. The bundle is verified: `shard_uuid` must match the target shard, and every file's BLAKE3 must match the manifest. Verification touches nothing in the data directory, so a corrupt bundle is rejected before anything is overwritten.
+2. `arena.bin`, `metadata.redb` and the bundled WAL segments are placed into the shard's data directory.
+3. The shard spawns, and normal recovery replays the bundled WAL up to the snapshot's LSN.
 
-The snapshot mechanism ensures the snapshot represents a consistent point-in-time view. Recovery is the same as a normal crash recovery in this case.
+The shard must be **offline** for step 2. `POST /v1/snapshots/{id}/restore` always performs step 1 and performs step 2 only when the shard is confirmed not serving; while it is live the route answers `409 Conflict` with the offline-restore instruction, so a bundle is never swapped out from under a running mapping. See [`06_snapshots.md`](06_snapshots.md) §5.
+
+Once the files are in place, recovery is exactly a normal crash recovery.
 
 ## 12. Recovery progress reporting
 
@@ -268,7 +255,9 @@ When recovery completes, Brain is in a state equivalent to one that:
 - Was up and running normally.
 - Had received exactly the operations whose WAL records were durably written.
 
-The shard is ready to accept new operations. The next LSN is `last_replayed_lsn + 1`. The arena, metadata, and HNSW are consistent with the WAL.
+The shard is ready to accept new operations. The next LSN is the last good record's plus one — and "last good" is the last record applied at a **clean boundary**, never inside an open transaction, so a dangling `TXN_BEGIN` and its members at the end of the WAL leave the resumption point *before* the begin. A flagged subscribe event advances the boundary only when no transaction is open.
+
+The arena, metadata and HNSW are consistent with the WAL. The arena has also just been read for the last time this process will read it: after the HNSW rebuild, nothing touches it again except a hard forget.
 
 ---
 

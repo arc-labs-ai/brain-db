@@ -17,8 +17,9 @@ use crate::MemoryId;
 /// A registered relation type.
 ///
 /// `from_type` / `to_type` constrain the endpoints to specific
-/// entity types (e.g., `reports_to` requires both to be `Person`).
-/// `None` means any entity type is allowed.
+/// entity types (the seeded `family_of` requires both to be `Person`).
+/// `None` means any entity type is allowed, which is what the other
+/// three seeded types declare.
 ///
 /// `is_symmetric` triggers canonical from/to ordering at write time
 /// and dual-index population so reads from either endpoint
@@ -67,8 +68,8 @@ pub struct Relation {
     pub from_entity: EntityId,
     pub to_entity: EntityId,
 
-    /// Opaque properties blob. The schema DSL will define the
-    /// typed shape; v1 stores an empty `Vec<u8>` by default.
+    /// Opaque properties blob, stored and replayed verbatim. The
+    /// substrate interprets none of it; relation creates leave it empty.
     pub properties_blob: Vec<u8>,
 
     pub confidence: f32,

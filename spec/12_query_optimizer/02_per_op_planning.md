@@ -144,61 +144,76 @@ out before the tenant wall is applied.
 
 ### 6. Filter pre/post
 
-Most filters are post-search (HNSW returns candidates, then filter). Some can be pre-applied:
-
-- Fingerprint filter: applied during HNSW post-processing via slot metadata (very fast; effectively pre).
-- Tombstone filter: always pre-applied (Brain skips tombstoned slots).
-
-The plan describes which filter rules to apply at which stage:
+There are exactly five filter rules, and they are the request's own gates:
 
 ```rust
+enum FilterRule {
+    KindIn(Vec<MemoryKind>),
+    SessionIn(Vec<SessionId>),
+    SalienceFloor(f32),
+    AgeBound { not_older_than_unix_nanos: u64 },
+    ConfidenceFloor(f32),
+}
+
 enum FilterStage {
-    PreFilter,    // Skip tombstoned slots; check inline metadata
-    PostFilter,   // After candidate gathering
+    PreFilter,    // during the walk / before candidate gathering
+    PostFilter,   // after candidate gathering
 }
 ```
+
+Tombstones are not a rule: the index skips a tombstoned slot itself, so no
+filter has to express it. There is no fingerprint filter — the `fingerprints`
+table is the write path's content-dedup probe, not a read filter. And there is
+**no pre-filter on the write path** at all.
+
+On the serving path the rules are applied during and after the walk by the
+retrievers and the recall handler; the `FilterStage` split is the shape EXPLAIN
+renders (§5).
 
 ### 7. Confidence threshold
 
-If `confidence_min` is set (e.g., 0.7), the planner adds a post-filter:
+The wire field is `confidence_threshold`, and it gates on a member's
+**confidence**, not on its similarity score. `salience_floor` is its sibling.
 
-```rust
-results.retain(|r| r.score >= req.confidence_min);
-```
+Neither is clamped. Every value in `[0, 1]` is meaningful for a probability
+gate, so a value outside it cannot express an intent — above 1 nothing passes
+and the caller gets an answer indistinguishable from "nothing matched", below 0
+it admits everything the floor existed to exclude. `validate_probability`
+therefore **refuses** both out-of-range
+(`crates/brain-ops/src/handlers/recall.rs:345`, applied at `:366-367`), which
+names the caller's mistake instead of answering a question they did not ask.
 
-This is applied after merging results from all shards.
+`max_results` is the opposite case and is clamped, not refused (§01 §3).
 
-### 8. Fan-out for cross-shard
+The `RecallPlan` step structs spell the same gate `MergeStep.confidence_min`;
+that is the EXPLAIN shape (§5), not the wire name.
 
-If multiple shards are involved:
+### 8. Fan-out for a namespace-scoped recall
 
-```rust
-struct CrossShardPlan {
-    shards: Vec<ShardSearchStep>,    // One per shard
-    merge: MergeStep {
-        gather_top: usize,            // K * over_factor per shard
-        final_top: usize,             // Final K
-        sort_by: SortKey::Score,
-    },
-}
-```
+A `Namespace`-scoped recall runs `recall_gather_namespace` on **every** shard
+in parallel, each widening its scope filter to the namespace alone, and the
+connection layer merges the partials.
 
-Brain fans out: each shard runs its sub-plan in parallel; results are merged.
+### 9. How the per-shard pools are sized and merged
 
-For a 2-shard agent: ~2× the per-shard latency (parallel) plus merge overhead. Typically negligible.
+Each shard is asked for the same candidate-pool budget it would use alone:
+`RECALL_CANDIDATE_POOL` (`crates/brain-ops/src/handlers/recall.rs:73`), which
+is `MAX_RECALL_RESULTS` = 1000. The budget is deliberately decoupled from
+`max_results`, so no shard pre-truncates its pool to the caller's answer cap.
 
-For 10+ shard agents (very large): the merge step matters more; Brain may stream results from shards as they arrive rather than waiting for all.
+The merge is **Reciprocal-Rank Fusion over within-shard ranks**
+(`merge_recall_pools`, `recall.rs:590`), and the merged pool is truncated back
+to `RECALL_CANDIDATE_POOL` (`:617`). A within-shard rank is the one signal that
+is comparable across shards: a cosine from one shard's index and a cosine from
+another's are not on a common scale, and fusing them by raw score would let the
+shard with the tighter score distribution win on arithmetic rather than on
+relevance. The cross-shard pass uses `CROSS_SHARD_RRF_K = 60.0` and is
+**unweighted** — a separate constant from the adaptive `k` the per-lane fusion
+picks.
 
-### 9. The "K from each shard" sizing
-
-When fanning out, each shard returns its top K (or top K * over_factor). The merge produces the global top K.
-
-But Brain does not know in advance which shard has the global top K. So each shard is asked for K * sqrt(N) where N is the shard count, to ensure the global top K is captured.
-
-For 2 shards: ask each for K * 1.4 ≈ 1.5K.
-For 10 shards: ask each for K * 3.2.
-
-This is conservative and adequate. More elaborate sampling-based approaches exist but aren't worth the complexity for typical N (1 shard per space in v1).
+There is no `K * sqrt(N)` sizing and no per-shard over-fetch factor. The pool
+budget is the same number on every shard, and the band that decides the answer
+runs once, over the merged pool.
 
 ### 10. Read-your-writes
 
@@ -219,71 +234,56 @@ read.
 
 ### 11. The text-include decision
 
-If `include_text = true`, the planner adds a text-fetch step:
+**`include_text` is not a decision.** `normalize_recall_request` sets it to
+`true` on every request (`crates/brain-ops/src/handlers/recall.rs:375`), so the
+text fetch always runs and a caller cannot opt out. A grounded answer is about
+what the memories say, and a caller holding ids alone cannot check the answer
+against them.
+
+The fetch reads the metadata store's `texts` table for the surviving members in
+one read transaction. The `RecallPlan` step it corresponds to is
+`TextFetchStep { memory_ids, parallel }` — again the EXPLAIN shape, where it is
+still `Option`al (§5).
+
+### 12. The plan shape EXPLAIN renders
+
+This is the full `RecallPlan` (`crates/brain-planner/src/plan/recall.rs:12-18`),
+exactly six fields — and `shards` is always length 1:
 
 ```rust
-struct TextFetchStep {
-    memory_ids: Vec<MemoryId>,    // From results
-    parallel: bool,               // Yes, batch in one read txn
+pub struct RecallPlan {
+    pub embedding: EmbeddingStep,          // { text, cache_lookup }
+    pub shards: Vec<ShardSearchStep>,      // { shard_id, ann_search, metadata_lookup, filter_apply }
+    pub merge: MergeStep,                  // { sort_by, final_top, confidence_min }
+    pub text_fetch: Option<TextFetchStep>, // { memory_ids, parallel }
+    pub response: ResponseStep,            // { include_text, include_metadata }
+    pub estimated_cost_ms: f32,
 }
 ```
 
-The text fetch is from the metadata store's `texts` table. With K=10, ~50 µs.
-
-If `include_text = false` (the default), the step is omitted.
-
-### 12. Full plan example
-
-```rust
-RecallPlan {
-    embedding: EmbeddingStep {
-        text: req.cue_text,
-        cache_lookup: true,
-    },
-    shards: vec![ShardSearchStep {
-        shard_id: the space's shard,
-        ann_search: AnnSearchStep {
-            ef: 64,
-            k: 80,         // K * over_factor
-            filter: PreFilter { fingerprint, tombstone },
-        },
-        metadata_lookup: MetadataLookupStep {},
-        filter_apply: FilterStep {
-            stage: PostFilter,
-            rules: req.filter.post_rules(),
-        },
-    }],
-    merge: MergeStep {
-        sort_by: Score,
-        final_top: 10,
-        confidence_min: req.confidence_min,
-    },
-    text_fetch: if req.include_text { Some(...) } else { None },
-    graph_fetch: if req.include_graph { Some(...) } else { None },
-    response: ResponseStep {
-        include_text: req.include_text,
-        include_edges: req.include_edges,
-        include_graph: req.include_graph,
-    },
-}
-```
+There is no `graph_fetch` step and no `include_edges` / `include_graph` field on
+the plan: the graph and edge enrichments are post-ranking fetches in the recall
+handler, not planned stages. `AnnSearchStep` carries `ef`,
+`candidates_to_request` and a `pre_filter: Vec<FilterRule>`, which is where the
+"picked by `pick_ef`" and "`k * over_factor`" comments live — neither function
+is called on the serving path (§4, §5).
 
 ### 13. Plan validity
 
-The planner ensures:
-
-- ef ≥ K.
-- ef ≤ max_ef_search.
-- candidates_to_request ≤ 1000.
-- filter rules are well-formed.
-
-If invalid, the planner returns an error (not the planner's fault; user-supplied K too high).
+The bounds `PlannerConfig` carries for a recall are `max_ef_search` = 500 and
+`max_candidates_per_search` = 1000, and the cost model clamps against both.
+They bound the plan struct EXPLAIN renders. What a live RECALL is actually
+validated against is `normalize_recall_request`: the two probability gates are
+refused out of range (§7) and `max_results` is clamped into
+`[DEFAULT_RECALL_RESULTS, MAX_RECALL_RESULTS]`.
 
 ### 14. Plan caching
 
-For very-hot RECALL patterns (e.g., a chatbot's "recent session" RECALL), plan caching could amortize the planning cost.
+For very-hot RECALL patterns (e.g., a chatbot's "recent session" RECALL), plan
+caching could amortize the planning cost.
 
-Not implemented. Plan time is < 50 µs; caching would save tens of microseconds. Not worth the complexity.
+Not implemented, and not planned. The planning budget is a target of under
+100 µs, so a cache would save tens of microseconds at best.
 
 ### 15. The "explain plan" facility
 
@@ -304,18 +304,31 @@ How the planner builds an execution plan for an ENCODE request.
 
 ### 1. The ENCODE request shape
 
+The wire request is deliberately small (`crates/brain-protocol/src/ops/memory.rs:63`):
+
 ```rust
-struct EncodeRequest {
-    text: String,                // The content to encode
-    space_id: SpaceId,
-    session: ContextRef,         // SessionId or session name
-    kind: MemoryKind,            // Episodic / Semantic
-    salience_initial: f32,       // [0, 1], default 1.0
-    metadata: ExtraMetadata,     // User-defined key-values; small
-    edges: Vec<EdgeSpec>,        // Edges to create alongside this memory
-    request_id: RequestId,       // Required for idempotency
+pub struct EncodeRequest {
+    pub text: String,
+    pub session_id: WireSessionId,
+    pub request_id: WireUuid,              // required; the idempotency key
+    pub txn_id: Option<WireUuid>,
+    pub occurred_at_unix_nanos: Option<u64>,  // event time, distinct from write time
+    pub act_as: Option<ActAs>,
+    pub wait: WaitMode,                    // Ack (default) | Derived
+    pub allow_duplicates: bool,            // opt out of content dedup
 }
 ```
+
+Four things a caller might expect are **not** on it. There is no `space_id` —
+the space comes from the authenticated connection's scope. There is no `kind`
+and no `salience_initial`: both are router policy, not client input, and the
+planner fills `DEFAULT_ENCODE_KIND` / `DEFAULT_ENCODE_SALIENCE`. There is no
+user-metadata map. And there are **no edges**: edges are a server concern,
+wired post-commit by the auto-edge and temporal-edge workers, so a text ENCODE
+never carries them.
+
+The admin/bulk-import vector-direct path is the one encode that still takes an
+explicit kind, salience and edge list; §15 covers the checks that go with it.
 
 ### 2. Routing
 
@@ -332,20 +345,28 @@ Multi-shard spaces are deferred past v1: a space's data lives on exactly one sha
 ### 3. The encode plan structure
 
 ```rust
-struct EncodePlan {
-    shard: ShardId,
-    idempotency_check: IdempotencyCheckStep,
-    embedding: EmbeddingStep,
-    context_resolution: ContextResolutionStep,
-    allocation: SlotAllocationStep,
-    wal_append: WalAppendStep,
-    apply: ApplyStep,
-    edges: Vec<EdgeStep>,
-    response: ResponseStep,
+pub struct EncodePlan {
+    pub shard: ShardId,
+    pub idempotency_check: IdempotencyCheckStep,
+    pub embedding: EmbeddingStep,
+    pub context_resolution: ContextResolutionStep,
+    pub allocation: SlotAllocationStep,
+    pub wal_append: WalAppendStep,          // { kind, salience_initial, fsync }
+    pub apply: ApplyStep,                   // { arena_write, metadata_write, hnsw_insert }
+    pub edges: Vec<EdgeStep>,
+    pub response: EncodeResponseStep,
+    pub estimated_cost_ms: f32,
+    pub deduplicate: bool,
 }
 ```
 
-The plan describes the full encode pipeline as a sequence of steps.
+`plan_encode_inner` always emits `edges: Vec::new()` — the write router decides
+edges and ENCODE never carries them — and `deduplicate: !req.allow_duplicates`,
+since content dedup is a database policy that is on unless the caller opts out.
+
+The plan describes the encode pipeline as a sequence of steps. The ENCODE
+handler does not execute it: it binds the plan to `_` and does the work itself
+(see [01. Planner](01_planner.md) §3).
 
 ### 4. Phase 1: Idempotency check
 
@@ -380,21 +401,19 @@ The embedder ([07. Embedding Layer](../07_embedding/00_purpose.md)) is called. M
 
 ### 6. Phase 3: Session resolution
 
-If the request specifies a session by name, resolve to a SessionId:
-
 ```rust
-fn resolve_context(req: &EncodeRequest) -> SessionId {
-    match req.session {
-        ContextRef::Id(id) => id,
-        ContextRef::Name(name) => {
-            metadata.get_context_by_name(req.space_id, name)
-                .or_else(|| create_new_session(req.space_id, name))
-        }
-    }
+pub enum ContextResolutionStep {
+    Explicit(SessionId),
+    GetOrCreate { space_id: SpaceId, name: String },
 }
 ```
 
-If the session doesn't exist, it's created (in the same write transaction as the encode).
+The wire carries a `session_id`, so `plan_encode_inner` always emits
+`Explicit`. The `GetOrCreate` arm exists for callers that resolve a session by
+name; no ENCODE plan takes it.
+
+A session the encode names but that does not exist yet is created in the same
+write transaction as the memory.
 
 ### 7. Phase 4: Slot allocation
 
@@ -451,18 +470,13 @@ Each sub-step happens after the durability barrier:
 
 ### 10. Phase 7: Edges
 
-For each edge in the request:
+`EncodePlan.edges` is always empty on this path. Edges arrive after the ack,
+from the auto-edge and temporal-edge derivation stages, each of which runs as a
+post-ack stage and is observable through `SUBSCRIBE` or the encode trace. A
+client that wants an explicit edge issues `LINK`.
 
-```rust
-struct EdgeStep {
-    edge: EdgeSpec,
-    insert_in_metadata: true,    // Insert in edges and edges_reverse tables
-}
-```
-
-Edge inserts are part of the same write transaction as the metadata write. Atomic.
-
-If the edge's target memory doesn't exist, the edge is rejected (logged as a warning; the encode proceeds without it).
+The `EdgeStep` shape the plan carries is therefore reached only by the
+vector-direct import path, which does accept an edge list.
 
 ### 11. Phase 8: Response
 
@@ -478,16 +492,13 @@ struct ResponseStep {
 
 The response confirms the encode and returns the new MemoryId.
 
-### 12. The "encode now, edges later" option
+### 12. The edge cap
 
-If the request has many edges (>64), the planner may split the encode:
-
-- Encode first (a fast initial response).
-- Process edges in subsequent transactions.
-
-The response indicates which edges were processed; the client may retry the rest.
-
-Brain caps at 64 edges per encode and rejects requests with more. The split-encode mode is a future enhancement.
+`PlannerConfig::max_edges_per_encode` is 64 and a request over it is **refused**,
+not split. The check lives in `validate_vector_direct`
+(`crates/brain-planner/src/planner/encode.rs:160`), so it bounds the
+vector-direct import path — the only encode that carries an edge list. A text
+ENCODE has no edges to cap.
 
 ### 13. Plan size
 
@@ -499,12 +510,10 @@ For very large texts (~1 MB), the plan size is dominated by the text itself (pas
 
 #### 14.1 Re-embedding
 
-If the agent re-embeds an existing memory (model migration):
-
-- This is a new ENCODE with a special `MIGRATE_OF: <existing_memory_id>` field.
-- The new memory is created; the old is marked stale.
-
-Detailed in [07. Migration](../07_embedding/06_migration.md).
+There is no `MIGRATE_OF` field and no migration-flavoured ENCODE: the symbol
+does not exist in the tree. A model migration is not expressed as a request on
+this path. See [07. Migration](../07_embedding/06_migration.md) for how a
+re-embed is actually driven.
 
 #### 14.2 Bulk encode
 
@@ -533,19 +542,33 @@ Default sessions are reserved for this purpose ([10. Substrate Tables](../10_met
 
 ### 15. Plan validation
 
-The planner ensures:
+For a text ENCODE the planner runs exactly one check, `validate_text`
+(`crates/brain-planner/src/planner/encode.rs:54`): the text must carry actual
+content and fit the size cap. "Non-empty" is a `trim()` test, not a byte test,
+because a single space otherwise travelled the whole write path — embedded,
+persisted, indexed and linked — producing a memory that can be recalled and
+cannot say anything. The trim is Unicode-aware, so non-breaking and ideographic
+spaces are rejected too.
 
-- The text is non-empty and within size limits.
-- The kind is valid (not Consolidated; that's worker-only).
-- The salience is in [0, 1].
-- Edges have valid kinds and weights.
-- The space's quotas allow another memory.
+The remaining checks belong to `validate_vector_direct` and apply only to the
+vector-direct import path, which carries the fields they are about
+(`encode.rs:138-178`):
 
-Invalid plans return errors immediately; no work is done.
+- the kind is not `Consolidated` — consolidated memories are produced by
+  background workers, not by a direct encode;
+- `salience_hint` is in `[0, 1]`;
+- the edge list is within `max_edges_per_encode` and every edge weight is
+  finite.
+
+**The planner does not check quotas.** It has no access to a space's registry
+row; that wiring is deferred (`crates/brain-planner/src/context.rs:7`).
+
+The cost model's budget check runs after validation: an estimate above
+`cost_budget_ms` returns `PlanError::QueryTooExpensive` and no work is done.
 
 ### 16. The encode latency
 
-For a typical encode (no batching):
+Design targets, not measurements. For a typical encode (no batching):
 
 | Phase | Latency |
 |---|---|
@@ -556,18 +579,17 @@ For a typical encode (no batching):
 | Slot allocation | 1 µs |
 | WAL append + fsync | 0.5 ms (group commit) |
 | Apply (arena, metadata, HNSW) | 1-2 ms |
-| Edges (10 edges) | 0.5 ms |
 | Response | 50 µs |
 | **Total (cache miss)** | **~7-13 ms** |
 | **Total (cache hit)** | **~2-3 ms** |
 
 Embedding dominates the no-cache case.
 
-### 17. The "lazy edges" option
+### 17. Edges are always later
 
-For agents that ENCODE first and LINK later (a common pattern), Brain doesn't add overhead — both paths are first-class.
-
-But for agents that always encode with edges, embedding+single-write is more efficient than two round trips. Brain makes the in-encode edges path fast.
+There is no in-encode edge path to compare against. A client that wants an
+explicit edge issues `LINK` after the ack; everything else is derived
+post-commit by the auto-edge and temporal-edge stages.
 
 ## PLAN and REASON Planning
 
@@ -585,35 +607,70 @@ These don't introduce new primitive types of work; they orchestrate RECALL and g
 ### 2. The PLAN request shape
 
 ```rust
-struct PlanRequest {
-    goal_text: String,           // What to plan toward
-    space_id: SpaceId,
-    starting_state: Option<String>,  // Current state
-    max_depth: usize,            // How many graph hops
-    max_results: usize,          // Total plan elements
-    edge_kinds: Vec<EdgeKind>,   // Which edges to follow (default: CAUSED, FOLLOWED_BY)
-    request_id: Option<RequestId>,
+pub struct PlanRequest {
+    pub start: PlanState,
+    pub goal: PlanState,
+    pub budget: PlanBudget,
+    pub strategy_hint: Option<PlanStrategy>,
+    pub session_filter: Option<Vec<WireSessionId>>,
+    pub request_id: Option<WireUuid>,
+    pub txn_id: Option<WireUuid>,
+    pub trace: bool,
+    pub act_as: Option<ActAs>,
 }
+
+pub enum PlanState {
+    ByMemoryId(WireMemoryId),
+    ByText(String),
+    ByVector { offset: u32, dim: u16 },
+}
+
+pub struct PlanBudget {
+    pub max_steps: u32,
+    pub max_wall_time_ms: u32,
+    pub max_branches_explored: u32,
+}
+
+pub enum PlanStrategy { Auto, AStar, Mcts, AttractorRollout }
 ```
 
-The semantics: "starting from memories similar to the current state, traverse the graph along edges of the specified kinds, returning paths to memories similar to the goal".
+Both endpoints are specified the same three ways — by memory id, by text, or by
+a vector carried in the frame's trailing bytes. An endpoint given `ByText` is
+embedded and recalled; one given `ByMemoryId` is not. The depth and width
+bounds ride in `budget`, not as top-level fields, and `edge_kinds` is not a
+request input at all — the traversal's edge set is decided by the planner.
+
+The semantics: "starting from memories near `start`, traverse the graph,
+returning paths to memories near `goal`".
 
 ### 3. The PLAN execution
 
 The planner builds a multi-step plan:
 
 ```rust
-struct PlanPlan {
-    embedding: EmbeddingStep,             // Embed both starting_state and goal
-    starting_recall: RecallStep,          // Find memories near starting_state
-    goal_recall: RecallStep,              // Find memories near goal
-    traversal: TraversalStep,             // BFS/DFS along edges
-    scoring: ScoringStep,                 // Rank found paths
-    response: ResponseStep,
+pub struct PathPlan {
+    pub start: PlanState,
+    pub goal: PlanState,
+    pub budget: PlanBudget,
+    pub strategy: PlanStrategy,
+    pub starting_recall: Option<RecallSubStep>,
+    pub goal_recall: Option<RecallSubStep>,
+    pub traversal: TraversalStep,   // { edge_kinds, max_depth, bidirectional, max_paths }
+    pub scoring: ScoringStep,
+    pub response: EvidenceResponseStep,
+    pub estimated_cost_ms: f32,
 }
 ```
 
-Each step is a sub-task; they run in sequence with some parallelism (the two RECALLs can be parallel).
+The type is `PathPlan`, not `PlanPlan` — `ExecutionPlan::Plan(PlanPlan)` would
+read as a plan of a plan.
+
+Both recall sub-steps are `Option`: an endpoint given `ByMemoryId` needs no
+recall, so its slot is `None`. Each is a `RecallSubStep`, the same step shape a
+standalone `RecallPlan` carries, reused inside a higher-level plan.
+
+The handler hands this plan to `execute_path_stream`
+(`crates/brain-ops/src/handlers/plan.rs:43`).
 
 ### 4. PLAN traversal
 
@@ -691,58 +748,93 @@ The planner orchestrates the alternation: vector similarity at the boundaries, g
 ### 8. The REASON request shape
 
 ```rust
-struct ReasonRequest {
-    query_text: String,
-    space_id: SpaceId,
-    max_supporting: usize,       // Default 5
-    max_contradicting: usize,    // Default 5
-    request_id: Option<RequestId>,
+pub struct ReasonRequest {
+    pub observation: ObservationInput,     // ByMemoryId | ByText
+    pub depth: u32,
+    pub confidence_threshold: f32,
+    pub session_filter: Option<Vec<WireSessionId>>,
+    pub max_inferences: u32,
+    pub budget_wall_time_ms: u32,
+    pub request_id: Option<WireUuid>,
+    pub txn_id: Option<WireUuid>,
+    pub trace: bool,
+    pub act_as: Option<ActAs>,
 }
 ```
 
+There is one evidence cap, `max_inferences`, not a separate supporting and
+contradicting cap. The plan's `AggregationStep` does carry
+`max_supporting` / `max_contradicting`, derived from it.
+
 REASON returns:
-- Memories supporting the query (similar in vector space, with positive supports/derived_from edges).
-- Memories contradicting the query (with CONTRADICTS edges, or significantly different in vector space with high salience).
+- Memories supporting the observation (traversed along SUPPORTS / DERIVED_FROM
+  edges from the base recall).
+- Memories contradicting it (traversed along CONTRADICTS edges).
+
+Every surviving item is then re-ranked by the VSA structural-fit nudge, bounded
+to ±20 % and never a filter ([06. VSA algebra](06_vsa_algebra.md) §6).
 
 ### 9. The REASON execution
 
 ```rust
-struct ReasonPlan {
-    embedding: EmbeddingStep,
-    base_recall: RecallStep,                  // Top similar memories
-    supports_traversal: TraversalStep,        // Follow SUPPORTS, DERIVED_FROM edges
-    contradicts_traversal: TraversalStep,     // Follow CONTRADICTS edges
-    aggregation: AggregationStep,             // Score and rank
-    response: ResponseStep,
+pub struct ReasonPlan {
+    pub observation: ObservationInput,
+    pub depth: u32,
+    pub confidence_threshold: f32,
+    pub max_inferences: u32,
+    pub budget_wall_time_ms: u32,
+    pub embedding: Option<EmbeddingStep>,
+    pub base_recall: Option<RecallSubStep>,
+    pub supports_traversal: TraversalStep,      // SUPPORTS / DERIVED_FROM
+    pub contradicts_traversal: TraversalStep,   // CONTRADICTS
+    pub aggregation: AggregationStep,           // { max_supporting, max_contradicting, include_aggregate_confidence }
+    pub response: EvidenceResponseStep,
+    pub estimated_cost_ms: f32,
 }
 ```
 
-The two traversals run in parallel after the base RECALL.
+The embedding and base-recall slots are `Option` for the same reason as PLAN's:
+an observation given `ByMemoryId` needs neither.
+
+The handler hands this plan to `execute_reason_stream`
+(`crates/brain-ops/src/handlers/reason.rs:55`). The two traversals run after
+the base recall.
 
 ### 10. The "explainable" response
 
-REASON's response includes evidence:
+REASON streams frames, and each frame carries inference steps rather than two
+flat evidence lists:
 
 ```rust
-struct ReasonResponse {
-    supporting: Vec<EvidenceItem>,
-    contradicting: Vec<EvidenceItem>,
-    confidence: f32,    // Aggregate; based on relative weights
+pub struct ReasonResponseFrame {
+    pub inferences: Vec<InferenceStep>,
+    pub is_final: bool,
+    pub reason_status: Option<ReasonStatus>,
+    pub trace: Option<ReasonTrace>,      // only when `trace = true`
 }
 
-struct EvidenceItem {
-    memory_id: MemoryId,
-    text: Option<String>,
-    score: f32,
-    edge_path: Vec<EdgeKind>,  // How this connects to the query
+pub struct InferenceStep {
+    pub step_index: u32,
+    pub claim: String,
+    pub supporting_memories: Vec<WireMemoryId>,
+    pub contradicting_memories: Vec<WireMemoryId>,
+    pub confidence: f32,
+    pub inference_kind: InferenceKind,
 }
 ```
+
+Support and contradiction are per-step id lists, so a step says what backs it
+and what argues against it rather than leaving the caller to pair two lists.
+`inference_kind` names how the step was reached; `AnalogicalInference` is
+emitted when the VSA structural-fit nudge materially reshaped that step's
+result.
 
 This shape makes the reasoning interpretable — agents can show their work.
 
 ### 11. Cost considerations
 
-PLAN and REASON do more work than RECALL:
+Design targets, not measurements, and the same figures the cost model's
+coefficients were chosen against. PLAN and REASON do more work than RECALL:
 
 | Operation | Typical latency |
 |---|---|
@@ -758,34 +850,49 @@ For PLAN and REASON, intermediate results (e.g., the starting RECALL's outputs) 
 
 If a workload makes many PLAN/REASON calls with the same starting state, an external caching layer can amortize.
 
-### 13. The "max_results" cap
+### 13. The response-size caps
 
-PLAN and REASON limit the response size:
+- PLAN: `budget.max_steps` bounds the traversal depth and
+  `budget.max_branches_explored` its width; `PlannerConfig::max_plan_results`
+  (100) bounds what comes back.
+- REASON: `max_inferences` bounds the evidence items.
 
-- PLAN: `max_results` total path nodes returned.
-- REASON: `max_supporting + max_contradicting` evidence items.
-
-These caps protect against pathological queries (a goal connected to thousands of paths). The defaults are conservative: 10-20 results.
+These caps protect against pathological queries — a goal connected to thousands
+of paths — and against a response that cannot be framed. A `trace = true` PLAN
+response carries one explored node per branch with that node's full untruncated
+memory text, so at a high branch ceiling a worst-case trace can exceed the
+16 MiB frame cap and be rejected on the egress path. The frame-size check is
+what enforces the byte bound; an operator who wants it guaranteed up front
+lowers `max_branches_explored`.
 
 ### 14. Plan validity
 
-The planner checks:
+The bounds live in `PlannerConfig` and are compile-time defaults — there is no
+TOML section that overrides them:
 
-- max_depth ≤ 10 (hard limit; deeper isn't useful and is expensive).
-- edge_kinds are valid.
-- max_results ≤ 100.
+- `max_traversal_depth` = 10.
+- `max_plan_results` = 100.
+- `max_branches_explored` = 32, which is the width the hosted surface runs:
+  `brain-edge`'s HTTP plan body defaults `max_branches` to 32 and `brain-mcp`
+  sets no default of its own, so every request arriving over those paths is at
+  or under the bound.
 
-Out-of-bounds → error response.
+An over-budget PLAN request is **rejected, not clamped**. The cost model only
+bounds the product `depth * branches`, which would otherwise leave tens of
+thousands of branches reachable at depth 1 — far past anything a caller needs,
+and cheap enough to be a resource-exhaustion lever.
 
-### 15. The "explain" facility
+### 15. The trace facility
 
-Both PLAN and REASON benefit from explainability. The response can include:
+The opt-in field is `trace: bool`, not `explain`. With it set, the response
+carries the intermediate recall results, the explored nodes in both traversal
+directions, and the per-item scoring breakdown — including
+`ReasonTraceScoreBreakdown.analogical_fit`, the VSA nudge's term, which is
+reported in trace mode only. It increases response size considerably (§13).
 
-- The intermediate RECALL results.
-- The traversal path.
-- The scoring breakdown.
-
-This is opt-in via `explain=true` in the request. It increases response size but helps debugging.
+Reads take `trace`; writes take `wait`. The two are never both on one op: on a
+read there is no async stage to wait for, so `trace` is a pure observability
+toggle with no timing effect.
 
 ### 16. The "no result" path
 
@@ -799,179 +906,112 @@ How the planner builds an execution plan for a FORGET request.
 
 ### 1. The FORGET request shape
 
+**FORGET takes exactly one memory id.**
+
 ```rust
-struct ForgetRequest {
-    target: ForgetTarget,         // What to forget
-    space_id: SpaceId,
-    mode: ForgetMode,             // Soft / Hard
-    request_id: RequestId,
+pub struct ForgetRequest {
+    pub memory_id: WireMemoryId,
+    pub mode: ForgetMode,                 // Soft | Hard
+    pub request_id: WireUuid,             // required
+    pub txn_id: Option<WireUuid>,
+    pub act_as: Option<ActAs>,
 }
 
-enum ForgetTarget {
-    Memory(MemoryId),
-    Memories(Vec<MemoryId>),
-    Filter(ForgetFilter),         // E.g., all memories in a session with salience < 0.1
-}
-
-enum ForgetMode {
-    Soft,    // Tombstone; reclaim after grace
-    Hard,    // Tombstone, zero vector and text immediately
+pub enum ForgetMode {
+    Soft = 0,    // tombstone; the slot is retired after the grace window
+    Hard = 1,    // tombstone, and zero the vector and text now
 }
 ```
 
-### 2. Two planning paths
+There is no target enum, no id list and no filter target. A batch or filter
+target needs a wire bump and does not exist
+(`crates/brain-planner/src/plan/forget.rs:3-5`). A caller that wants to forget
+many memories issues many FORGETs, or deletes the session, which cascades a
+whole session's memories and graph rows in one op.
 
-#### 2.1 Forget by ID (or list of IDs)
+### 2. The plan
+
+One memory, one shard, one plan:
 
 ```rust
-struct ForgetByIdPlan {
-    memory_ids: Vec<MemoryId>,
-    mode: ForgetMode,
-    shard_routes: Vec<(ShardId, Vec<MemoryId>)>,    // Group by shard
-    per_shard: Vec<ForgetShardStep>,
+pub struct ForgetPlan {
+    pub shard: ShardId,
+    pub memory_id: MemoryId,
+    pub mode: ForgetMode,
+    pub idempotency_check: IdempotencyCheckStep,
+    pub wal_append: ForgetWalStep,        // { fsync, mode }
+    pub apply: ForgetApplyStep,
+    pub response: ForgetResponseStep,
+    pub estimated_cost_ms: f32,
+}
+
+pub struct ForgetApplyStep {
+    pub arena_tombstone: bool,            // always true
+    pub metadata_commit: bool,            // always true
+    pub hnsw_mark_removed: bool,          // always true
+    pub arena_zero_vector: bool,          // mode == Hard
+    pub text_zero: bool,                  // mode == Hard
 }
 ```
 
-The planner groups memory IDs by shard and produces a sub-plan per shard. Each shard processes its memories independently.
+The mode is the only branch in the plan: a hard forget sets the two zeroing
+flags, a soft one does not.
 
-#### 2.2 Forget by filter
+Unlike ENCODE, FORGET's handler uses the plan it is given on one of its two
+call sites and discards it on the other
+([01. Planner](01_planner.md) §3).
 
-```rust
-struct ForgetByFilterPlan {
-    filter: ForgetFilter,
-    mode: ForgetMode,
-    discovery_step: DiscoveryStep,    // First, list matching memories
-    forget_step: ForgetByIdStep,      // Then, forget them
-}
-```
+### 3. Hard forget specifics
 
-The plan first discovers matching memories (a query-like step) then forgets them.
+A hard forget zeroes the slot's 384 floats in the arena and the memory's text,
+**in addition to** tombstoning. This is the one live write that reaches the
+arena: the plaintext-derived embedding must not be recoverable from the file by
+reading it, and waiting for a restart to overwrite it is not an answer.
 
-### 3. The per-shard forget step
+The WAL record carries the mode, so recovery applies the zeroing too.
 
-```rust
-struct ForgetShardStep {
-    shard_id: ShardId,
-    memory_ids: Vec<MemoryId>,
-    wal_records: Vec<ForgetRecord>,    // One per memory
-    metadata_updates: Vec<MetadataUpdate>,
-    arena_updates: Vec<ArenaUpdate>,   // Tombstone flags
-    hnsw_updates: Vec<HnswUpdate>,     // Mark removed
-}
-```
+### 4. The idempotency check
 
-The shard processes the IDs in a single batch:
-- Single WAL group commit.
-- Single metadata write transaction.
-- Batched arena tombstones.
-- Batched HNSW marks.
+Before doing work, check the idempotency table. If the `request_id` has been
+seen, the cached response is replayed; otherwise the forget proceeds. Same as
+for ENCODE.
 
-For a batch of 1000 IDs: ~5-10 ms total.
+`request_id` is the one field the planner validates: a nil id is refused with
+`PlanError::InvalidParameters { field: "request_id" }`
+(`crates/brain-planner/src/planner/forget.rs:54-62`). There is no other
+plan-time check.
 
-### 4. Hard forget specifics
+### 5. Shard routing
 
-Hard forget zeros the vector and text:
+The `MemoryId` encodes its shard in its low two bytes
+([02. Memory](../02_data_model/02_memory.md)), so routing is O(1) and there is
+nothing to group: one request names one memory, which belongs to one shard.
+There is no cross-shard fan-out on this path.
 
-```rust
-struct HardForgetStep {
-    arena_zero_vectors: Vec<u64>,    // Slot IDs to zero
-    text_zero: Vec<MemoryId>,        // Texts to zero out
-}
-```
+### 6. The per-memory error tolerance
 
-Zeroing happens in addition to tombstoning. Performed before the WAL fsync — the WAL record indicates "hard forget" so recovery knows to apply zeroing too.
+A memory id that is already tombstoned, or was never written, is a **no-op**:
+Brain logs it and answers success. The response says what happened.
 
-### 5. The "forget by filter" two-phase
+This is what makes FORGET idempotent beyond its `request_id`: re-forgetting a
+tombstoned memory changes nothing and is not an error.
 
-Phase 1: discovery.
-
-```rust
-struct DiscoveryStep {
-    filter: ForgetFilter,
-    list_max: usize,                 // Cap to avoid runaway
-    use_metadata_iteration: bool,    // Iterate metadata table; not HNSW
-}
-```
-
-Listing matching memories is a metadata-table operation. Brain iterates the relevant table (e.g., scan `memories` and apply the filter). For large shards, this is expensive.
-
-Phase 2: forget.
-
-After discovery, Brain has a list of memory IDs. It runs the "forget by ID" path on them.
-
-### 6. The bulk-forget cap
-
-`ForgetFilter` is bounded:
-
-- A single FORGET request can affect at most 100,000 memories.
-- Beyond this, the request fails with `TooManyMemories`.
-
-For larger bulk operations the caller uses `SESSION_DELETE`, which cascades a whole session's memories and graph rows in one op, or `DELETE /v1/spaces/{id}` for an entire space; otherwise it scripts a sequence of capped FORGETs.
-
-### 7. The idempotency check
-
-Before doing work, check the idempotency table:
-
-```rust
-fn idempotency_check(req: &ForgetRequest) -> Either<ForgetResponse, ()> {
-    if let Some(prior) = idempotency.get(&req.request_id) {
-        return Left(prior.cached_response);
-    }
-    Right(())
-}
-```
-
-Same as for ENCODE. If duplicate, replay; else proceed.
-
-### 8. The shard routing
-
-Each memory ID is routed to its shard:
-
-```rust
-fn route(memory_ids: Vec<MemoryId>) -> Vec<(ShardId, Vec<MemoryId>)> {
-    let mut grouped = HashMap::new();
-    for id in memory_ids {
-        let shard = router.shard_for_memory(id);
-        grouped.entry(shard).or_insert_with(Vec::new).push(id);
-    }
-    grouped.into_iter().collect()
-}
-```
-
-The MemoryId encodes the shard ([02. Memory](../02_data_model/02_memory.md)), so routing is O(1) per ID.
-
-### 9. The cross-shard fan-out
-
-For a forget across shards, the planner produces parallel sub-plans. The executor runs them in parallel.
-
-If one shard fails (write error), the other shards' forgets still proceed. The response indicates per-memory-ID success/failure.
-
-### 10. The per-memory error tolerance
-
-If a memory-ID isn't found (already forgotten or never existed), Brain logs and continues:
-
-```rust
-match metadata.get(&memory_id) {
-    Some(m) if m.is_active() => proceed_with_forget(m),
-    Some(m) => log_warning("Memory already tombstoned"),    // No-op
-    None => log_warning("Memory not found"),                // No-op
-}
-```
-
-The response indicates which IDs were processed.
-
-This makes FORGET idempotent at the per-ID level: re-forgetting a tombstoned memory is a no-op.
-
-### 11. Cascading edge handling
+### 7. Cascading edge handling
 
 When a memory is forgotten, what happens to its edges?
 
-- Outgoing edges from the forgotten memory: tombstoned (the source is gone).
-- Incoming edges to the forgotten memory: tombstoned.
+The forget cascade removes the memory's **adjacent** edges — `EDGES_OUT` where
+the memory is the source, `EDGES_IN` where it is the target — plus the
+statements it was the sole evidence for. Edges that point *at* it from the
+other direction survive the cascade; the edge-scrub worker is what collects
+those. Until it runs, a traversal that reaches one sees it leading to a
+tombstoned memory and skips it.
 
-The maintenance worker eventually cleans up tombstoned edges. Until then, queries that traverse these edges see them as "leading to a tombstoned memory" and skip.
+The memory's HNSW node is marked tombstoned when the FORGET commits, so the
+semantic lane already excludes it; the node itself is dropped from the graph at
+the next HNSW maintenance rebuild.
 
-### 12. Cascade options
+### 8. Cascade options
 
 A future option:
 
@@ -980,48 +1020,39 @@ A future option:
 
 Both are nuanced semantics that need careful design. Brain does not impose them currently; deletes are unconstrained from Brain's perspective.
 
-### 13. The arena tombstone vs metadata
+### 9. Step ordering
 
-The arena tombstone is set first (in-memory; before the WAL). This prevents new searches from returning the slot during the brief window before the metadata is updated.
-
-If the arena tombstone is set but the WAL fsync fails, recovery rolls back the in-memory state (the WAL record was never committed).
-
-### 14. The HNSW update timing
-
-HNSW node removal (the `mark_removed` flag) happens after the metadata commit. Ordering:
+The WAL fsync comes first; nothing is mutated before the record is durable.
 
 ```
-1. WAL fsync of FORGET record.
-2. Arena slot tombstoned.
-3. Metadata commit (memory's flags updated, forgot_at set).
+1. WAL fsync of the FORGET record.
+2. Arena slot tombstoned (and zeroed, on a hard forget).
+3. Metadata commit (the memory's flags updated, forgot_at set).
 4. HNSW node marked removed.
 5. Acknowledge.
 ```
 
-If a crash happens between 3 and 4, recovery re-applies step 4 by replaying from the WAL.
+The plan describes each step; the writer task enforces the order at execution
+time. If a crash happens after step 1 and before step 4, recovery replays the
+WAL record and re-applies the remaining steps.
 
-### 15. The grace period and reclaim
+### 10. The grace period and slot retirement
 
-Soft FORGET starts a grace period. After the grace (default 7 days), the maintenance worker reclaims the slot:
+A soft FORGET starts a grace period. Once
+`tombstoned_at_unix_nanos + grace_period` has passed — the default grace is
+**7 days** (`crates/brain-workers/src/workers/slot_reclaim.rs:62`) — the slot
+reclamation worker deletes the redb rows a soft forget deferred: the memory
+row, its text, its vector and its derived graph rows.
 
-```rust
-fn reclaim(memory_id: MemoryId) {
-    let mut wtxn = db.begin_write()?;
-    delete_from_memories(memory_id);
-    delete_from_texts(memory_id);
-    delete_associated_edges(memory_id);
-    increment_slot_version(memory_id.slot_id());
-    wtxn.commit()?;
+The **slot id is retired, not recycled.** Nothing is returned to a free list
+and no later memory is given that slot. An id that was once a memory never
+names a different one.
 
-    add_to_arena_free_list(memory_id.slot_id());
-}
-```
+Reclaim is a separate operation, not part of the original FORGET's plan.
 
-The reclaim is a separate operation, not part of the original FORGET's plan.
+### 11. The forget latency
 
-### 16. The forget latency
-
-For a single FORGET:
+Design targets, not measurements. For a single FORGET:
 
 | Phase | Latency |
 |---|---|
@@ -1033,24 +1064,20 @@ For a single FORGET:
 | Response | 50 µs |
 | **Total** | **~1 ms** |
 
-Hard forget adds ~0.001 ms (zeroing). Negligible.
+Hard forget adds the arena write for the zeroing. Negligible.
 
-For a batched forget of 100 IDs: ~3-5 ms total (single WAL commit; single metadata transaction).
+### 12. Plan size
 
-### 17. The plan size
+`ForgetPlan` is `Copy` and fixed-size — one memory id, one mode, a handful of
+booleans.
 
-A typical FORGET plan is ~200 bytes for a single ID; ~10 KB for 1000 IDs (mostly the ID list).
+### 13. Plan validation
 
-### 18. Plan validation
-
-The planner checks:
-
-- Memory IDs are well-formed.
-- The caller's space owns the memories (the `space_id` on the row must match the request's effective space).
-- The request's RequestId is set.
-- For filter mode: the filter is well-formed.
-
-Invalid → error response immediately.
+The planner checks one thing: that `request_id` is set (§4). Ownership is not a
+plan-time check — the handler resolves the memory inside the caller's scope, so
+a memory the caller's space does not own is not found rather than refused. A
+memory id that is already tombstoned or was never written is a no-op (§6), not
+an error.
 
 ---
 

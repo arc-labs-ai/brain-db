@@ -57,7 +57,7 @@ Only active (non-tombstoned) memories are inserted into the rebuilt HNSW. Tombst
 
 ### 4. Memory order
 
-The order of insertion during rebuild affects HNSW quality slightly. Metadata-store order is used, which is roughly insertion order (B-tree is keyed by MemoryId, and MemoryIds are roughly time-ordered via UUIDv7).
+The order of insertion during rebuild affects HNSW quality slightly. Metadata-store order is used, which is roughly insertion order — but not because of a timestamp. A `MemoryId` packs `shard_id` (u16), `slot_id` (u48) and `version` (u32), with no time component anywhere in it. Within one shard the leading `shard_id` is constant, so byte order is slot order, and slots come from a monotonic counter: later encodes get higher slots. That is what makes a keyed scan approximate creation order.
 
 For pathological inputs (e.g., memories that lie exactly on a 1D manifold), insertion order matters more. For typical workloads, the order is effectively random.
 
@@ -139,7 +139,7 @@ The only knob is how often the snapshot worker runs:
 
 ```
 [workers]
-snapshot_interval_sec = 3600   # code default; the shipped configs set 21600
+snapshot_interval_sec = 3600   # compiled default, and the value both shipped configs set
 ```
 
 Lengthening it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
@@ -187,9 +187,9 @@ So a restart on a binary whose snapshot format moved is a slower first start, ne
 
 For large shards where rebuild takes a meaningful fraction of a minute, a "warm" path could expose: respond to read queries against the partially-built index (with degraded recall) while rebuild completes.
 
-This is not currently implemented. The shard isn't marked ready until rebuild completes; queries return `ShardNotReady` until then.
+This is not implemented, and it is not planned. The shard is not registered as serving until its boot rebuild or snapshot load completes; a query routed to a shard that is not there answers `ShardUnavailable`.
 
-A future enhancement: partial-readiness, where the shard accepts queries during rebuild with a "best effort" recall caveat.
+Partial-readiness — accepting queries against a half-built index with a "best effort" recall caveat — is a design goal at most. Nothing in the engine can express a degraded-recall answer.
 
 ## Maintenance
 
@@ -215,52 +215,48 @@ A background task per shard:
 
 ```
 loop {
-    sleep(maintenance_interval);  // default 5 min
+    sleep(hnsw_maintenance_interval_sec);  // 300 s in both shipped configs
 
-    let stats = collect_index_stats(shard);
-    let action = decide_action(stats);
-
-    match action {
+    let stats = collect_index_stats(shard);   // IndexStats
+    match decide_action(stats, thresholds) {
         Action::None => continue,
-        Action::PartialRebuild => partial_rebuild(shard),
+        Action::ScheduleRebuildSoon => record_intent(shard),
         Action::FullRebuild => full_rebuild(shard),
-        Action::ScheduleRebuildSoon => schedule(shard),
     }
 }
 ```
 
-The worker is rate-limited; one maintenance action per shard at a time.
+`Action` has exactly those three variants. There is no `PartialRebuild` — see §19. The worker is also the only thing that flushes pending into the main graph on a cadence; nothing rate-limits it beyond its own interval.
 
 ### 14. Decision criteria
 
 ```rust
-fn decide_action(stats: IndexStats) -> Action {
-    if stats.tombstone_ratio > 0.30 {
+pub fn decide_action(stats: IndexStats, t: RebuildThresholds) -> Action {
+    if stats.tombstone_ratio > t.tombstone_full_rebuild {   // 0.30
         return Action::FullRebuild;
     }
-    if stats.recall_estimate < 0.90 {
+    if stats.recall_estimate < t.recall_full_rebuild {      // 0.90 — unreachable
         return Action::FullRebuild;
     }
-    if stats.tombstone_ratio > 0.15 || stats.recall_estimate < 0.93 {
+    if stats.tombstone_ratio > t.tombstone_schedule         // 0.15
+        || stats.recall_estimate < t.recall_schedule {      // 0.93 — unreachable
         return Action::ScheduleRebuildSoon;
     }
     Action::None
 }
 ```
 
-Thresholds are configurable. Defaults are conservative — most workloads never hit them.
+`RebuildThresholds::default()` supplies 0.30 / 0.90 / 0.15 / 0.93. **These are compiled defaults, not config keys** — no TOML section carries them, and the config structs use `deny_unknown_fields`, so inventing one is a boot failure.
 
-### 15. The recall estimate
+**The tombstone ratio is the only live signal.** `IndexStats.recall_estimate` is stamped `1.0` on every tick, so neither recall branch can ever be taken. They are unit-tested as pure functions and dead in a running shard.
 
-The maintenance worker estimates current recall by:
+### 15. There is no recall estimate
 
-1. Selecting a random sample of recent queries (logged with their results).
-2. Re-running them with a much higher ef_search (say, 500) to get a "near-truth" result set.
-3. Comparing the original result set's overlap with the higher-ef set.
+Nothing in the engine measures recall. The field exists on `IndexStats` and the worker fills it with `1.0` because query-sample logging is not wired: no query's results are retained, so there is nothing to re-run at a wider beam and nothing to compute an overlap against.
 
-The overlap fraction approximates recall@K. If it falls below the configured threshold, rebuild is triggered.
+The consequence is worth stating plainly: **topological drift (§12.2) is unmonitored.** A graph whose quality has degraded without its tombstone ratio rising triggers no rebuild and raises no metric. The only recourse is an operator-triggered rebuild (§22).
 
-This is an approximation — not exact ground-truth — but adequate for detecting drift. Exact ground truth is not computed (would require brute-force search over all vectors, expensive).
+A recall evaluation is a design goal, not shipped. It would need a retrieval-only ground-truth harness, which does not exist.
 
 ### 16. Full rebuild
 
@@ -306,32 +302,30 @@ This is faster than a full rebuild but more complex. Brain doesn't currently imp
 
 ### 20. The maintenance worker schedule
 
-The worker runs:
-- On a regular interval (default 5 minutes) to check stats.
-- After bulk operations (consolidation, migration, large FORGETs).
-- On-demand via `POST /v1/rebuild-ann`.
+The worker runs on its interval and nothing else: `[workers] hnsw_maintenance_interval_sec`, 300 in both shipped configs. **It is not event-driven.** No bulk operation — consolidation, schema migration, a large FORGET run — wakes it early; those raise the tombstone ratio and the next tick observes it. An operator who does not want to wait for a tick uses the route in §22, which rebuilds directly rather than nudging the worker.
 
-The interval is conservative; most shards won't need maintenance most of the time. The worker's check itself is cheap (just reading stats); only the rebuild action is expensive.
+The worker's check itself is cheap (reading entry and tombstone counts); only the rebuild action is expensive.
 
 ### 21. Maintenance and snapshots
 
-When a snapshot is taken (`POST /v1/snapshots`), the snapshot includes the HNSW snapshot file (if persistence is enabled) reflecting the current state.
+The snapshot worker writes the graph dump as part of its bundle (§5.1), so a snapshot's graph reflects the generation published when it ran.
 
-Maintenance shouldn't run concurrently with snapshot creation. The two are serialized: if a snapshot is being taken, maintenance defers; if maintenance is running, snapshot waits briefly.
+**Nothing serialises maintenance against snapshot creation.** There is no mutual-exclusion gate, no deferral and no wait: both run as tasks on the shard's own single-threaded executor, which is what keeps them from interleaving mid-operation. A rebuild that publishes a new generation while a snapshot is being laid out leaves the snapshot describing the older one — correct, because the dump's `taken_at_lsn` is what a restore reconciles against, not the generation id.
 
 ### 22. Manual rebuild
 
-`POST /v1/rebuild-ann[?shard=N]` triggers an immediate full rebuild. Use cases:
+`POST /v1/rebuild-ann?shard=N` triggers an immediate full rebuild of that shard's memory HNSW. `POST /v1/rebuild?index=<target>&shard=N` does the same for any derived index. `shard` is **required** on both — there is no all-shards form.
+
+Use cases:
 
 - After a known event that degraded the index (mass deletion, model migration).
-- Before a benchmark, to ensure fresh graph quality.
+- Before a benchmark, to get a fresh graph.
+- To reclaim a FORGET-heavy shard's index footprint without waiting for the 0.30 ratio.
 - For debugging.
 
-The operation:
-1. Rejects if a rebuild is already in progress.
-2. Triggers the rebuild.
-3. Returns immediately (rebuild is async).
-4. There is no status to poll: the route is synchronous and its response reports the entry count and elapsed time.
+The route is **synchronous**: it awaits the rebuild and answers `201` with the entry count and elapsed time, or `500` with a generic message (the detail goes to the log). There is no status to poll and no job id.
+
+It does **not** reject a concurrent rebuild — no in-progress guard exists. Two overlapping calls on one shard are serialised by the shard's executor rather than refused.
 
 ### 23. Failure handling
 
@@ -339,20 +333,23 @@ A rebuild can fail due to:
 
 - **OOM** during build. The build is aborted; the old HNSW remains active.
 - **Crash during build.** Same as OOM — the old HNSW is what remains at startup.
-- **Inconsistency detected** (e.g., a vector fails norm validation during insertion). The corrupted memory is logged; rebuild continues with valid ones; the corrupted memories are flagged for repair.
+- **A duplicate MemoryId** in the source set. `IdMap::insert` refuses it and the build fails rather than letting `hnsw_rs` overwrite a node.
 
-A failed rebuild doesn't degrade the running state; the old index continues to serve.
+A failed rebuild doesn't degrade the running state; the old index continues to serve, because the new generation is only published once the build completes.
+
+There is no per-memory "flagged for repair" state. A memory that cannot be inserted fails the build; nothing records it for a later pass.
 
 ### 24. Monitoring
 
-Metrics exposed by the maintenance worker:
+The maintenance worker exposes no metrics of its own. The three HNSW gauges on `GET /metrics` are sampled from the shard's live index, not from the worker:
 
-- `last_check_at`, `last_check_decision` — last decision and timestamp.
-- `last_rebuild_at`, `last_rebuild_duration_ms` — last successful rebuild.
-- `current_recall_estimate` — most recent recall estimate.
-- `pending_rebuild_eta` — if a rebuild is scheduled, when it will start.
+- `brain_hnsw_node_count{shard}`
+- `brain_hnsw_tombstone_count{shard}`
+- `brain_hnsw_tombstone_ratio{shard}`
 
-Operators monitor these to ensure the worker is functioning.
+The richer families an operator would want here — search visits, recall estimate, and rebuild timing including `last_rebuild_at` and `last_rebuild_duration_ms` — are **deferred and not emitted**. What the worker leaves behind is log lines: its decision each tick, and the entry count and elapsed time of any rebuild it ran.
+
+So "is the worker functioning" is a log question today, not a metrics question.
 
 ### 25. Maintenance and write throughput
 

@@ -31,6 +31,27 @@ The full `EventType` set the stream can deliver is defined once, on the wire —
 see [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §43 — and is
 not re-declared here.
 
+Every list dimension — `session_filter`, `kinds`, `spaces`, `memory_ids` — is
+capped at `MAX_SUBSCRIBE_FILTER_ENTRIES` = 1024 entries
+(`crates/brain-ops/src/handlers/subscribe.rs:79`), and an oversized list is
+refused at registration rather than truncated. `similar_to.threshold` must be a
+finite cosine in [-1.0, 1.0].
+
+**`session_filter` has one deliberate exception.** Typed-graph events are
+stamped with the unscoped default session, `SessionId(0)`, because per-event
+session tagging is not wired on that path. Those events are delivered to a
+session-filtered subscriber rather than dropped, so a session filter never
+silently swallows graph events. A subscriber that wants only its own session's
+*memory* events therefore still sees the space's graph events and switches on
+`event_type`.
+
+**`similar_to` is resolved at registration, not at emission.** The threshold is
+validated when the filter is parsed, but the reference *vector* is resolved
+shard-side, because the connection-layer registry has no vector access. A
+similarity filter whose reference cannot be resolved matches nothing rather than
+passing vacuously, and an event with no vector of its own — a forget, a
+graph event, an edge event, a `StageCompleted` — can never satisfy one.
+
 Two dimensions are not filters in the ordinary sense:
 
 - **`spaces` is an authorization boundary.** The server requires it to resolve
@@ -85,10 +106,9 @@ only this number.
 
 ### Per-event payload
 
-Events carry the memory's text and standard fields inline; there are no
-`include_text` option on a subscription. A change feed
-whose events omit what changed forces a read per event, which is the thing the
-feed exists to avoid.
+Events carry the memory's text and standard fields inline; there is no
+`include_text` option on a subscription. A change feed whose events omit what
+changed forces a read per event, which is the thing the feed exists to avoid.
 
 ## 3. The stream protocol
 
@@ -162,17 +182,17 @@ SUBSCRIBE is essentially "tail the WAL with a filter applied". Brain:
 
 The boundary between historical and live is invisible to the client; the stream feels continuous.
 
-## 7. The ack protocol
+## 7. Back-pressure is `max_inflight`, and it is not optional
 
-If `ack_required: true`:
+There is no `ack_required` toggle and no batch to ack. `SubscribeRequest` carries
+one flow-control number, `max_inflight`: the server stops sending once that many
+events are unacknowledged, and resumes as the client acks. A subscription that
+applies no back-pressure is not a mode the request can select.
 
-- The client must ack each batch.
-- Brain buffers up to N unacked batches (default 10).
-- When the buffer is full, Brain stops sending new batches until the client acks.
-
-This provides backpressure. The client can't be overwhelmed.
-
-If `ack_required: false`, Brain sends as fast as it can; the client must keep up. If it falls behind, the WAL may roll past (events lost).
+A client that stops acking therefore stops receiving rather than falling behind
+quietly. If it lags far enough to fall off the shard's broadcast buffer, the
+subscription ends with `ERROR(Overloaded)` and the client resubscribes from a
+known LSN — the same contract an out-of-order event gets (§4).
 
 ## 8. The disconnection / reconnection
 
@@ -186,30 +206,35 @@ This is by design — server-side subscription state is expensive. Clients track
 
 ## 9. Latency
 
-Event-to-delivery latency:
+Design targets, not measurements:
 
-- p50: ~10 ms after the WAL fsync.
-- p99: ~50 ms.
+- p50 target: ~10 ms after the WAL fsync.
+- p99 target: ~50 ms.
 
-The latency is mostly batching delay (events accumulate up to `batch_size` before sending).
-
-For low-latency requirements, use small `batch_size` (e.g., 1). Each event is sent immediately; throughput is lower.
+There is **no batching delay to tune**, because there is no batching: each event
+is one `SUBSCRIBE_EVENT` frame, pushed onto the connection as it comes off the
+bus (§3). There is no `batch_size` field. The latency is the bus hop plus the
+frame write, and the only thing that defers a send is `max_inflight` being
+full.
 
 ## 10. Throughput
 
-A SUBSCRIBE stream can deliver:
+Targets, not measurements: ~10K events/sec to a single client. Per-shard event
+generation is bounded by the shard's own encode / forget rate (target ~5K/sec
+sustained), so a subscriber that acks promptly keeps up with one shard's output.
 
-- ~10K events/sec to a single client (typical).
-- ~50K events/sec with large batches and large frames.
-
-Per-shard event generation is bounded by encode/forget rates (~5K/sec sustained per shard). So SUBSCRIBE keeps up easily.
+Note that one write produces several events, not one: the `Encoded` event plus a
+`StageCompleted` for each of the four derivation stages, plus any `EdgeAdded`
+and typed-graph events those stages produce. A subscriber's event rate is a
+multiple of the write rate, not equal to it.
 
 ## 11. Event size
 
 `Encoded` events carry the memory text inline, so a stream's bandwidth tracks
-the text being written: at 1 KB texts, roughly 1 MB per 1000 events. There is
-no toggle to suppress it — a change feed whose events omit what changed makes
-every consumer issue a read per event, which costs more than the bytes saved.
+the text being written: at 1 KB texts, roughly 1 MB per 1000 events, and a
+memory may be up to 1 MiB. There is no toggle to suppress it — a change feed
+whose events omit what changed makes every consumer issue a read per event,
+which costs more than the bytes saved.
 
 A consumer that genuinely wants ids only should filter harder (§12), not
 subscribe to everything and discard the payload.
@@ -221,16 +246,17 @@ discards most events. The filter is applied **at emission**, before broadcast,
 not at the subscriber's edge — so a selective filter costs the shard little and
 does not amplify high-volume events to uninterested subscribers.
 
-For a historical replay (`from_lsn`), Brain still scans the WAL and discards
-non-matching records; a very selective replay filter does wasted scan work and
-is logged as such.
+A historical replay (`from_lsn`) is different: Brain walks the WAL segment
+record by record and discards what does not match, so a very selective replay
+filter pays full scan cost for few deliveries. The cost is in the scan, not in
+the filter.
 
 ## 13. The "live + replay" pattern
 
 A common pattern for a downstream consumer:
 
-1. Take a snapshot of the current state with `POST /v1/snapshots`.
-2. Note the snapshot's LSN.
+1. Take a snapshot of the current state with `POST /v1/snapshots` on the admin listener. The snapshot records its LSN ([06_admin.md](06_admin.md) §4).
+2. Read the historical state out of the snapshot.
 3. SUBSCRIBE with `from_lsn = snapshot_lsn + 1`.
 
 The downstream consumer thus has the full state plus a live update stream.
@@ -262,48 +288,63 @@ The client should:
 
 ## 17. Failure modes
 
-### SubscriptionLsnTooOld
+### `SubscriptionLsnTooOld` (0x0064)
 
-The requested `from_lsn` is in a deleted WAL segment.
+The requested `from_lsn` is in a WAL segment that has been checkpointed out and
+deleted. §16.
 
-### Unauthorized
+### `PermissionDenied` (0x0030)
 
-The client doesn't have permission for the requested space's data.
+The credential doesn't allow a subscription, or `spaces` named something other
+than the caller's own effective space. A cross-namespace target is refused here
+too, under the same code — a distinct code per cause would tell a prober which
+namespaces exist.
 
 ### ActAsDenied
 
 The request carried `act_as` but the connection principal lacks `can_act_as`, or `act_as.namespace` falls outside its `may_act` allowlist. See [04. Wire Protocol](../04_wire_protocol/04_handshake.md) §10a.3 (R1/R2) and [`07_error_handling.md`](../04_wire_protocol/07_error_handling.md) §3.3.
 
-### TooManySubscribers
+### `StreamLimitExceeded` (0x0074)
 
-Brain has hit a max-subscriber limit (configurable, default 100 per shard).
+Too many concurrent streams on this connection. There is no configurable
+per-shard subscriber cap and no `TooManySubscribers` code — the bound is on
+streams per connection, and it is a compile-time constant.
 
-### FilterTooComplex
+### `InvalidArgument` (0x0040)
 
-The filter has too many conditions or too-complex expressions. (Reserved for future filter complexity; currently, all filters fit.)
+Any filter list over `MAX_SUBSCRIBE_FILTER_ENTRIES` = 1024, a
+`similar_to.threshold` that is not a finite cosine in [-1.0, 1.0], or a
+`spaces` dimension that is absent, empty, or names anything but the caller’s
+own effective space. There is no `FilterTooComplex` code: the filter has no expression
+language to be complex in, only capped lists.
 
 ## 18. The streaming connection lifecycle
 
-The connection is one-way (substrate to client) after the SUBSCRIBE request. The client:
+The stream is one-way after the request, but the connection is not: a
+subscription shares the connection with ordinary request-response traffic, and
+the client still sends on it. The sequence:
 
-- Sends SUBSCRIBE.
-- Receives batches.
-- (Optionally) sends acks.
-- Closes the connection when done.
+- Send `SUBSCRIBE_REQ` on a client-allocated `stream_id`.
+- Receive `SUBSCRIBE_EVENT` frames on that same `stream_id`, one event per frame.
+- Ack, to keep the `max_inflight` window open.
+- Send `UNSUBSCRIBE` (or cancel the stream) when done.
 
-On Brain side: the connection task pulls events from the WAL tail, applies the filter, frames batches, and sends.
+On Brain's side: `brain-server`'s `SubscriptionRegistry` bridges the shard's
+event bus into a per-connection stream, replays WAL-tail history, applies the
+filter, frames each event and sends it.
 
 ## 19. Resource cost on Brain
 
-Each subscriber:
+Each subscriber costs:
 
-- Holds a read transaction (or refreshes periodically).
-- Has buffered batches (~100 events × ~few KB each = ~MB).
-- Consumes some CPU for WAL scanning and filtering.
+- a slot in the shard's broadcast buffer, bounded by its own `max_inflight` window rather than by a batch count;
+- a WAL read transaction for as long as a history replay is in progress;
+- CPU for the per-event filter test, which is set lookups on a `ParsedFilter` built once at registration — not a per-event parse.
 
-For 100 subscribers per shard: ~100 MB of buffer state, ~10% CPU overhead. Acceptable.
-
-For many more subscribers: scale shards or limit the subscriber count.
+Because the filter is applied **at emission**, before broadcast (§12), a
+selective subscriber costs the shard little and a high-volume event is not
+amplified to subscribers that do not want it. Scaling subscribers means scaling
+shards.
 
 ## 20. SUBSCRIBE vs polling
 

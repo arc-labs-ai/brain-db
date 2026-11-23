@@ -1,8 +1,11 @@
 //! # brain-core
 //!
 //! Foundational types for the Brain cognitive substrate, shared across the
-//! workspace. Everything in here is a pure value type — no I/O, no async,
-//! no runtime dependency.
+//! workspace: pure value types with no I/O, no async and no runtime
+//! dependency. The exceptions are [`PrecisionTuning`], [`RetrievalTuning`] and
+//! [`bounds`], which each hold one process-global `OnceLock` installed at
+//! server boot. [`bounds`] additionally resolves that value with a pure
+//! function, so the whole sizing table is testable without installing it.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -11,6 +14,7 @@
 )]
 #![forbid(unsafe_code)]
 
+pub mod bounds;
 pub mod edges;
 pub mod error;
 pub mod ids;

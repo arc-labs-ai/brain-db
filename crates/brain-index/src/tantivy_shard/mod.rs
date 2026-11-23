@@ -2,7 +2,7 @@
 //!
 //! Owns the two tantivy indexes:
 //!
-//! - `memory_text.tantivy/` — BM25 over raw memory text.
+//! - `memory_text.tantivy/` — BM25 over memory text followed by HyPE questions.
 //! - `statements.tantivy/`  — BM25 over the statement text representation.
 
 use std::fs;
@@ -22,16 +22,16 @@ pub use retriever::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
     RankedItem, RankedItemId, TantivyLexicalRetriever,
 };
-pub use tokenizer::{build_analyzer, BrainTokenizer, BRAIN_TOKENIZER_NAME};
+pub use tokenizer::{
+    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
+    BRAIN_TOKENIZER_NAME,
+};
 
 /// Brain-side schema version stamped on the tantivy `IndexMeta::payload`.
 ///
-/// Bumped whenever any field in the schemas defined by [`memory_text_schema`]
-/// or [`statements_schema`] changes shape. Mismatch on open → `NeedsRebuild`.
-///
-/// v2: `statements.tantivy/` gained `space_id`, so the statement lane can
-/// rank inside the caller's space the way the memory lane does.
-pub const BRAIN_SCHEMA_VERSION: u32 = 2;
+/// Identifies the indexed form, including schema shape and analyzer term
+/// output. A mismatch on open means the index must be rebuilt.
+pub const BRAIN_SCHEMA_VERSION: u32 = 1;
 
 const STATEMENTS_DIR: &str = "statements.tantivy";
 const MEMORY_TEXT_DIR: &str = "memory_text.tantivy";
@@ -161,6 +161,12 @@ pub enum RebuildReason {
     OpenFailed(String),
     /// `meta.json` payload mismatched [`BRAIN_SCHEMA_VERSION`].
     SchemaVersionMismatch { found: u32, expected: u32 },
+    /// The index holds terms stemmed in a different language than this
+    /// process queries with.
+    LexicalLanguageMismatch {
+        found: String,
+        expected: &'static str,
+    },
     /// `meta.json` payload was non-empty but could not be parsed as
     /// the brain-side wrapper. Treated as corruption.
     PayloadCorrupt(String),
@@ -182,7 +188,8 @@ pub enum TantivyShardError {
     },
 }
 
-/// Schema for `memory_text.tantivy/`.
+/// Schema for `memory_text.tantivy/`, whose `text` field holds the memory text
+/// followed by its HyPE questions.
 #[must_use]
 pub fn memory_text_schema() -> Schema {
     let mut sb = Schema::builder();
@@ -191,6 +198,8 @@ pub fn memory_text_schema() -> Schema {
     // delete_term by id on FORGET / re-Upsert, STORED so the
     // retriever surfaces it in `RankedItem.id`.
     sb.add_bytes_field("memory_id", INDEXED | STORED);
+    // The field holds memory text followed by HyPE questions so BM25 uses one
+    // length-normalisation population; tantivy exposes no per-field K1/B.
     sb.add_text_field("text", TEXT);
     // 16-byte space UUID — bytes field, indexed for exact-match
     // filter and stored so retrieval round-trips it.
@@ -203,6 +212,24 @@ pub fn memory_text_schema() -> Schema {
     // for selectivity-driven set ops.
     sb.add_u64_field("session", INDEXED | FAST);
     sb.build()
+}
+
+/// The lexical body indexed for one memory: its text, followed by the
+/// HyPE questions the write generated for it. Both occupy the single
+/// `text` field of [`memory_text_schema`] so BM25 length normalisation
+/// treats them as one population; tantivy exposes no per-field `K1`/`B`.
+#[must_use]
+pub fn expanded_memory_body(text: &str, questions: &[String]) -> String {
+    let questions = questions
+        .iter()
+        .map(|question| question.trim())
+        .filter(|question| !question.is_empty());
+    let mut body = text.to_owned();
+    for question in questions {
+        body.push('\n');
+        body.push_str(question);
+    }
+    body
 }
 
 /// Schema for `statements.tantivy/`.
@@ -236,6 +263,11 @@ pub fn statements_schema() -> Schema {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BrainSchemaPayload {
     pub brain_schema_version: u32,
+    /// Stemming language whose terms this index holds, from
+    /// [`active_lexical_language`](crate::tantivy_shard::tokenizer::active_lexical_language).
+    /// An index built under one language answers queries stemmed by another
+    /// with terms it never stored, so a mismatch on open → `NeedsRebuild`.
+    pub lexical_language: String,
 }
 
 impl TantivyShard {
@@ -407,7 +439,7 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 }
 
 /// True iff `dir` is a fully-committed brain index: it opens as a tantivy
-/// index and its `meta.json` carries our stamped schema-version payload.
+/// index and its `meta.json` carries a payload this build can query.
 /// A freshly-created-but-never-committed index (no payload) reads as
 /// incomplete, which is exactly what keeps a half-built `.rebuild` from
 /// being promoted over live data.
@@ -426,14 +458,17 @@ fn is_completed_index(dir: &Path) -> bool {
     };
     matches!(
         serde_json::from_str::<BrainSchemaPayload>(raw),
-        Ok(payload) if payload.brain_schema_version == BRAIN_SCHEMA_VERSION
+        Ok(payload)
+            if payload.brain_schema_version == BRAIN_SCHEMA_VERSION
+                && payload.lexical_language == tokenizer::active_lexical_language()
     )
 }
 
-/// Inspect a freshly opened `Index`'s metadata payload for our schema
-/// version. Returns `Ready` if version matches OR if payload is empty
-/// (an index that's been created but never committed against — the open
-/// path sees this on fresh dirs, the indexer populates it on first commit).
+/// Inspect a freshly opened `Index`'s metadata payload for the indexed form
+/// this build queries: the schema version and the stemming language. Returns
+/// `Ready` if both match OR if the payload is empty (an index that's been
+/// created but never committed against — the open path sees this on fresh
+/// dirs, the indexer populates it on first commit).
 fn inspect_payload(index: &Index) -> IndexStatus {
     let meta = match index.load_metas() {
         Ok(m) => m,
@@ -452,13 +487,23 @@ fn inspect_payload(index: &Index) -> IndexStatus {
 
     let parsed: Result<BrainSchemaPayload, _> = serde_json::from_str(raw);
     match parsed {
-        Ok(payload) if payload.brain_schema_version == BRAIN_SCHEMA_VERSION => IndexStatus::Ready,
-        Ok(payload) => IndexStatus::NeedsRebuild {
-            reason: RebuildReason::SchemaVersionMismatch {
-                found: payload.brain_schema_version,
-                expected: BRAIN_SCHEMA_VERSION,
-            },
-        },
+        Ok(payload) if payload.brain_schema_version != BRAIN_SCHEMA_VERSION => {
+            IndexStatus::NeedsRebuild {
+                reason: RebuildReason::SchemaVersionMismatch {
+                    found: payload.brain_schema_version,
+                    expected: BRAIN_SCHEMA_VERSION,
+                },
+            }
+        }
+        Ok(payload) if payload.lexical_language != tokenizer::active_lexical_language() => {
+            IndexStatus::NeedsRebuild {
+                reason: RebuildReason::LexicalLanguageMismatch {
+                    found: payload.lexical_language,
+                    expected: tokenizer::active_lexical_language(),
+                },
+            }
+        }
+        Ok(_) => IndexStatus::Ready,
         Err(err) => IndexStatus::NeedsRebuild {
             reason: RebuildReason::PayloadCorrupt(err.to_string()),
         },
@@ -472,13 +517,14 @@ fn create_fresh(dir: &Path, schema: Schema) -> Result<Index, TantivyShardError> 
     })
 }
 
-/// Serialise the schema-version payload for writers to
-/// stamp on first commit. Exposed here so the writer side doesn't
-/// re-define the JSON shape.
+/// Serialise the payload for writers to stamp on first commit: the schema
+/// version and the stemming language the terms were produced under. Exposed
+/// here so the writer side doesn't re-define the JSON shape.
 #[must_use]
 pub fn schema_payload_json() -> String {
     serde_json::to_string(&BrainSchemaPayload {
         brain_schema_version: BRAIN_SCHEMA_VERSION,
+        lexical_language: tokenizer::active_lexical_language().to_string(),
     })
     .expect("invariant: BrainSchemaPayload always serialises")
 }

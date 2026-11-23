@@ -45,6 +45,7 @@ use super::result::{
     ReasonTraceTrim, ReasonTraceWalk,
 };
 use super::stance;
+use futures_lite::future::block_on;
 
 /// Absolute-confidence shift (post-nudge vs. evidence-only) above
 /// which a step is tagged `InferenceKind::AnalogicalInference` instead
@@ -124,7 +125,7 @@ pub async fn execute_reason(
     trace: bool,
 ) -> Result<ReasonResult, ExecError> {
     // 1. Base resolution.
-    let (base_scores, base_memories, base_trace) = resolve_base(&plan, ctx, trace)?;
+    let (base_scores, base_memories, mut base_trace) = resolve_base(&plan, ctx, trace)?;
     if base_scores.is_empty() {
         return Ok(ReasonResult {
             base_memories,
@@ -175,8 +176,15 @@ pub async fn execute_reason(
     // is as close to "X is blocked" as the record that says so. Each hit
     // is classified against the observation (`stance::stance_pass`):
     // supporting hits stay supporting, opposing hits become contradicting
-    // evidence, off-topic / state-silent hits are dropped, and whichever
-    // side is older than the newest opposing record is damped.
+    // evidence, and whichever side is older than the newest opposing
+    // record is damped. Off-topic hits and hits whose agreement could not
+    // be established — either text asserting no readable state, which is
+    // every observation the English cue lexicons cannot read — count
+    // towards neither sum, so such an observation aggregates to
+    // confidence `0.0` rather than to its ANN similarity. Both
+    // populations are reported separately on the trace: an empty
+    // aggregate means "the stance could not be read" or "nothing on this
+    // topic exists", and only the trace tells a caller which.
     let now = now_unix_nanos();
     let scope = RowScope::new(ctx.caller_namespace, ctx.caller_space);
     let observation_profile = observation_profile(&plan.observation, ctx);
@@ -205,8 +213,12 @@ pub async fn execute_reason(
                 .metadata
                 .read_txn()
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let (sup, con) = stance::stance_pass(&rtxn, scope, &observation_profile, &ranked, now);
-            for item in sup {
+            let pass = stance::stance_pass(&rtxn, scope, &observation_profile, &ranked, now);
+            if trace {
+                base_trace.undetermined = pass.undetermined;
+                base_trace.unrelated = pass.unrelated;
+            }
+            for item in pass.supporting {
                 let sim = base_scores
                     .get(&item.memory_id)
                     .copied()
@@ -221,7 +233,7 @@ pub async fn execute_reason(
                     trace,
                 );
             }
-            for item in con {
+            for item in pass.contradicting {
                 let sim = base_scores
                     .get(&item.memory_id)
                     .copied()
@@ -424,6 +436,11 @@ pub async fn execute_reason(
 /// balance is scaled by the best item score. `ByMemoryId` keeps the
 /// plain balance (the observation memory is itself a stored record at
 /// score 1.0).
+///
+/// Base hits the stance pass could not adjudicate reach neither list, so
+/// they move the balance in neither direction; a `ByText` observation
+/// with no readable state therefore scores `0.0` — undetermined — however
+/// close its ANN neighbourhood is.
 fn aggregate_confidence(
     observation: &ObservationInput,
     supporting: &[EvidenceItem],
@@ -544,7 +561,7 @@ fn derive_inferences(
         stanced.push(stance::StancedItem {
             memory_id: item.memory_id,
             score: item.score,
-            stance: stance::Stance::Unrelated,
+            stance: stance::Stance::Undetermined,
             time,
             polarity: profile.polarity,
             tokens: profile.tokens,
@@ -623,6 +640,8 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                         text: texts.get(&id).cloned(),
                         score: 1.0,
                     }],
+                    undetermined: Vec::new(),
+                    unrelated: Vec::new(),
                 }
             } else {
                 ReasonTraceBase::default()
@@ -632,7 +651,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
         ObservationInput::ByText(text) => {
             // Caller-supplied observation text — query side of BGE
             // asymmetric retrieval.
-            let vector = ctx.embedder.embed_query(text)?;
+            let vector = block_on(ctx.embedder.embed_query(text))?;
             let k = plan
                 .aggregation
                 .max_supporting
@@ -658,6 +677,8 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                             score: *score,
                         })
                         .collect(),
+                    undetermined: Vec::new(),
+                    unrelated: Vec::new(),
                 }
             } else {
                 ReasonTraceBase::default()
@@ -1088,7 +1109,7 @@ fn build_base_centroid(
             Ok(s) if !s.is_empty() => s,
             _ => continue,
         };
-        match ctx.embedder.embed(text) {
+        match block_on(ctx.embedder.embed(text)) {
             Ok(v) => vectors.push(v),
             Err(e) => {
                 tracing::debug!(?id, error = %e, "REASON base-centroid: embed failed; skipping member");
@@ -1143,7 +1164,7 @@ fn topic_alignment_factor(
         Ok(s) if !s.is_empty() => s,
         _ => return 1.0,
     };
-    let Ok(vector) = ctx.embedder.embed(text) else {
+    let Ok(vector) = block_on(ctx.embedder.embed(text)) else {
         return 1.0;
     };
     let cos = cosine_to_centroid(&vector, centroid);

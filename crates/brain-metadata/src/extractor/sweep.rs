@@ -11,6 +11,7 @@ use brain_core::{StatementId, StatementKind, StatementObject, TombstoneReason};
 use crate::statement::evidence::reclaim_evidence_overflow;
 use crate::statement::statement_tombstone;
 use crate::statement::StatementOpError;
+use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::audit::{
     ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
     EXTRACTOR_AUDIT_BY_MEMORY_TABLE, EXTRACTOR_AUDIT_BY_TIME_TABLE, EXTRACTOR_AUDIT_TABLE,
@@ -146,7 +147,8 @@ pub fn sweep_superseded_statements(
 /// keys, `STATEMENTS_BY_PREDICATE_TABLE`, `STATEMENTS_BY_OBJECT_ENTITY_TABLE`
 /// (object-Entity only), `STATEMENTS_BY_EVENT_TIME_TABLE` (Event only),
 /// `STATEMENTS_BY_EVIDENCE_TABLE` (every evidence memory), and the
-/// `EVIDENCE_OVERFLOW_TABLE` row when evidence overflowed inline.
+/// `EVIDENCE_OVERFLOW_TABLE` row when evidence overflowed inline, and the
+/// statement question-vector table.
 ///
 /// **Chain invariant.** `STATEMENT_CHAIN_TABLE` requires a dense
 /// `1..=N` version range with no gaps. Removing a *mid-chain* row
@@ -345,7 +347,8 @@ fn is_reclaimable(row: &StatementMetadata, cutoff_ns: u64) -> bool {
     }
 }
 
-/// Remove one retracted row from every table it touches, honouring the
+/// Remove one retracted row from `STATEMENTS_TABLE`, its secondary indexes,
+/// evidence tables, and the statement question-vector table, honouring the
 /// dense-chain invariant for mid-chain rows.
 fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), StatementOpError> {
     let id_bytes = row.statement_id_bytes;
@@ -452,6 +455,18 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
         let mut t = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
         t.remove(&(ns, ag, row.chain_root_bytes, row.version))?;
     }
+
+    // 9. Statement question vectors. Tombstoning already removed these rows;
+    // re-running the delete keeps physical reclamation from leaving an orphan
+    // question vector whose statement row is gone, which the boot rebuild
+    // would re-insert as a probe target. Removes 0 when the statement owns
+    // none.
+    statement_question_delete(wtxn, StatementId::from_bytes(id_bytes)).map_err(
+        |err| match err {
+            StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
+            StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
+        },
+    )?;
 
     Ok(())
 }
@@ -588,15 +603,12 @@ pub fn sweep_audit_log(
 // Stale extraction detector.
 // ---------------------------------------------------------------------------
 
-/// Stale-extraction flag bit on `StatementMetadata` is not yet
-/// in the row layout. v1 surfaces staleness via row inspection
-/// at query time (cheap: schema_version comparison). The
-/// dedicated flag bit lands as a post-v1 schema bump.
+/// Count statements whose `schema_version` is behind the current value.
 ///
-/// This sweeper enumerates statements whose `schema_version` is
-/// behind the current value and returns the count. The flag-write
-/// side is deferred; admin / query layer can consult the same
-/// predicate on-demand.
+/// Staleness is derived, not stored: there is no stale flag on
+/// `StatementMetadata`, so this sweeper only enumerates and counts.
+/// It writes nothing, and a reader that wants the same answer compares
+/// `schema_version` on the row itself.
 pub fn scan_stale_statements(
     rtxn: &redb::ReadTransaction,
     current_schema_version: u32,
@@ -635,9 +647,12 @@ mod reclaim_tests {
     use crate::schema::predicate::{predicate_intern, predicate_set_retention};
     use crate::statement::crud::{statement_create, statement_get};
     use crate::statement::tombstone::{statement_retract, statement_tombstone};
+    use crate::statement_question::ops::statement_question_put;
+    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-        PredicateId, Statement, StatementObject, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+        PredicateId, Slot, Statement, StatementObject, SubjectRef, TombstoneReason,
+        INLINE_EVIDENCE_CAP,
     };
     use smallvec::SmallVec;
 
@@ -717,6 +732,20 @@ mod reclaim_tests {
         s.id
     }
 
+    fn question_rows(db: &crate::MetadataDb, id: brain_core::StatementId) -> usize {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+        let prefix = id.to_bytes();
+        table
+            .iter()
+            .unwrap()
+            .filter(|entry| {
+                let (key, _) = entry.as_ref().unwrap();
+                key.value()[..16] == prefix
+            })
+            .count()
+    }
+
     #[test]
     fn grace_not_elapsed_is_skipped() {
         let (_d, mut db) = open_db();
@@ -742,6 +771,25 @@ mod reclaim_tests {
         assert_eq!(summary.deleted, 1);
         let rtxn = db.read_txn().unwrap();
         assert!(statement_get(&rtxn, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn reclaim_removes_question_vectors_as_a_backstop() {
+        let (_dir, mut db) = open_db();
+        let id = create_and_retract(&mut db, "p_question_backstop");
+        let wtxn = db.write_txn().unwrap();
+        statement_question_put(&wtxn, id, 0, Slot::Object, &[0.0; 384]).unwrap();
+        statement_question_put(&wtxn, id, 1, Slot::Subject, &[0.0; 384]).unwrap();
+        wtxn.commit().unwrap();
+
+        let wtxn = db.write_txn().unwrap();
+        let summary = reclaim_retracted_statements(&wtxn, GRACE, T0 + GRACE, 256, false).unwrap();
+        wtxn.commit().unwrap();
+        // Physical reclamation leaves no orphan question vector behind: the
+        // boot rebuild reads this table as truth and would re-insert a probe
+        // target for a statement row that is gone.
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(question_rows(&db, id), 0);
     }
 
     const TEN_DAYS_SECS: u64 = 10 * 24 * 60 * 60;

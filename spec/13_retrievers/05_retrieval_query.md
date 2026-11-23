@@ -139,7 +139,7 @@ the full candidate pool decides which memories belong to the answer, and
 `max_results` is only a safety cap on the returned member count — list handling
 changes *which* results the band admits, not a caller-chosen count.
 
-**Classification picks exactly one class, in priority order**, and the class picks one weight-and-pool profile (`crates/brain-planner/src/retrieval/router/logic.rs:243-268`):
+**Classification picks exactly one class, in priority order**, and the class picks one weight-and-pool profile (`crates/brain-planner/src/retrieval/router/logic.rs:262-280` for the classifier, `:180-241` for the profiles):
 
 ```
 entity anchor or Title-Case mention  → EntityAnchored
@@ -157,7 +157,7 @@ The full per-class weight and pool table is in [`./01_rrf_fusion.md`](./01_rrf_f
 
 The router enforces:
 - Max retrievers per query: 3 (all of semantic, lexical, graph if matched).
-- Per-retriever pool width: set by the query class — 50, 100, 200 or 400 (§"Classification"). 400, on a list/aggregation query, is the widest any class plans.
+- Per-retriever pool width: **200 on every client `RECALL`, or 400 when the cue carries list intent.** Each class declares a hint (50, 100, 200 or 400), but the planner takes `clamp(max(limit * 3, hint), 100, ceiling)` and `RECALL` passes a limit of 1000, so `limit * 3` always wins and the clamp pins the pool to the ceiling. The hints bind only for an operator debug op that supplies a small `limit`, and even then the floor is 100 — a pool of 50 is unreachable. See [`./01_rrf_fusion.md`](./01_rrf_fusion.md) §"The pool hint is a floor".
 - Per-retriever budget: 1 s, and **soft**. Exceeding it records the lane as `Timeout` and emits a warning; it does not cancel the lane, and a late result still reaches fusion (`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`). A stuck retriever is therefore visible but not cut off.
 - Cost estimate: computed per plan and surfaced on the plan (and through `EXPLAIN`) as `estimated_cost_ms` (`crates/brain-planner/src/retrieval/planner/logic.rs:207`). It is a **diagnostic, not an admission control**: nothing in the planner degrades a plan to fewer retrievers or a narrower pool on the strength of its own estimate. A query the planner expects to be slow is planned and run as asked, and the estimate is what lets an operator see that it was.
 
@@ -250,12 +250,14 @@ QUERY: "what does Priya prefer about meetings"
 PLAN:
   ROUTING: entity-anchored (Priya), text-bearing
   PRE_FILTERS: none
-  CLASS: EntityAnchored  (weights 1.0 / 0.7 / 2.0, pool 50)
+  CLASS: EntityAnchored  (weights 1.0 / 0.7 / 2.0, hint 50 → pool 200)
   RETRIEVERS:
-    SemanticRetriever(weight=1.0, top_n=50, corpus=statements)
-    LexicalRetriever(weight=0.7, top_n=50, query="meetings preferences")
-    GraphRetriever(weight=2.0, top_n=50, anchor=priya, depth=1)
-  FUSION: RRF(k=15)   # pool < 200 ⇒ k=15, not the canonical 60
+    SemanticRetriever(weight=1.0, top_n=200, corpus=statements)
+    LexicalRetriever(weight=0.7, top_n=200, query="meetings preferences")
+    GraphRetriever(weight=2.0, top_n=200, anchor=priya, depth=1)
+  FUSION: RRF(k=30)   # 594 candidates returned across the three lanes
+                      # ⇒ k=30, not the canonical 60. Derived from what
+                      # the lanes returned, not from the planned width.
   POST_FILTERS: kind in [Preference], confidence ≥ 0.5, !superseded
   LIMIT: 20
   ESTIMATED COST: 12ms   # diagnostic only; does not degrade the plan

@@ -35,20 +35,25 @@
 //!   `OpError::Overloaded` from the dispatcher path; the registry's
 //!   `final_lsn` for that stream stays frozen.
 //!
-//! ## v1 gaps
+//! ## What this path does not serve
 //!
-//! - No WAL-tail history replay; `from_lsn = Some(_)` is rejected as
-//!   `LsnTooOld`-equivalent (currently surfaced as `NotFound { what:
-//!   "wal_segment", ... }`).
-//! - No `EdgeAdded` / `EdgeRemoved` events — wire `EventType` enum
-//!   today is `{Encoded, Forgotten, Reclaimed, KindChanged}`. LINK
-//!   / UNLINK commits write to redb but do **not** emit events.
-//! - `Reclaimed` / `KindChanged` are background-worker concerns;
-//!   the writer never produces them.
-//! - `SimilarityFilter` is rejected with `NotYetImplemented`.
-//! - `ack_required` flow-control protocol is out of scope.
-//! - `min_salience` filter slot is reserved but not populated — the
-//!   wire `SubscriptionFilter` doesn't carry the field today.
+//! - No WAL-tail history replay: `from_lsn` or `include_history` is
+//!   refused as `NotFound { what: "wal_segment", ... }`. Replay lives
+//!   on the connection-layer path.
+//! - `Reclaimed` / `KindChanged` are background-worker concerns; the
+//!   writer never produces them.
+//! - `min_salience` is a [`ParsedFilter`] field the wire
+//!   `SubscriptionFilter` has no counterpart for, so it is always
+//!   `None` and gates nothing.
+//!
+//! The writer does publish edge events: a committed `Phase::Link`
+//! becomes `EdgeAdded` and a `Phase::Unlink` becomes `EdgeRemoved`,
+//! each carrying the `edge_payload` sidecar. `filter.similar_to` is
+//! honoured too — [`parse_filter`] validates the threshold, and the
+//! reference vector is injected shard-side through
+//! [`ParsedFilter::set_similarity_reference`], after which an event
+//! matches only when its envelope carries a vector within the
+//! threshold.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,7 +209,7 @@ impl EventEnvelope {
     ///
     /// Returns an empty `Vec` for records that don't surface as
     /// subscribe events (CheckpointBegin/End, TxnBegin/Commit/Abort,
-    /// MigrateEmbedding, UpdateSalience, Reclaim, Consolidate). The
+    /// MigrateEmbedding, Reclaim, Consolidate). The
     /// caller skips those LSNs silently.
     #[must_use]
     pub fn from_wal_record(record: &brain_storage::wal::record::WalRecord) -> Vec<Self> {
@@ -665,9 +670,9 @@ pub struct ParsedFilter {
     /// derivation stages complete) without seeing unrelated traffic
     /// on a busy shard.
     pub memory_ids: Option<HashSet<MemoryId>>,
-    /// Reserved slot. Wire `SubscriptionFilter` doesn't carry
-    /// `min_salience` today lists it as desirable. Always
-    /// `None` in v1.
+    /// Salience floor. The wire `SubscriptionFilter` carries no
+    /// counterpart, so [`parse_filter`] always leaves this `None` and
+    /// no event is gated on it.
     pub min_salience: Option<f32>,
     /// Similarity gate. `Some` only after the connection layer has
     /// resolved the reference memory's vector (once, at registration

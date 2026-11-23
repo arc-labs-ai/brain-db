@@ -39,11 +39,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::cascade::{
     cascade_forget_to_edges, cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx,
     DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
 use brain_ops::{ForgetCascadeJob, ForgetCascadeKind, ForgetCascadeMetrics, ForgetCascadeMode};
+use parking_lot::RwLock;
 
 use crate::workers::slot_reclaim::DEFAULT_FORGET_GRACE;
 
@@ -69,6 +71,11 @@ pub struct ForgetCascadeWorker {
     /// undo validity and slot reclamation coincide.
     grace_period: Duration,
     metrics: Arc<ForgetCascadeMetrics>,
+    /// Per-shard question-bridge pool. When wired, every statement a cascade
+    /// tombstones has its question points tombstoned so the pool stops spending
+    /// probe slots on it. `None` on a shard with no bridge, where there are no
+    /// probe slots to reclaim.
+    question_bridge: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
 }
 
 impl ForgetCascadeWorker {
@@ -85,6 +92,7 @@ impl ForgetCascadeWorker {
             confidence_threshold: DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
             grace_period: DEFAULT_FORGET_GRACE,
             metrics: Arc::new(ForgetCascadeMetrics::new()),
+            question_bridge: None,
         }
     }
 
@@ -114,6 +122,15 @@ impl ForgetCascadeWorker {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<ForgetCascadeMetrics>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Wire the per-shard question-bridge pool. Without this call a cascade
+    /// tombstones statements in redb but leaves their question points spending
+    /// probe slots until the shard restarts.
+    #[must_use]
+    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
+        self.question_bridge = Some(bridge);
         self
     }
 
@@ -230,7 +247,7 @@ impl ForgetCascadeWorker {
         self.metrics
             .add_statements_evidence_dropped(stmt_summary.evidence_dropped);
         self.metrics
-            .add_statements_tombstoned(stmt_summary.tombstoned);
+            .add_statements_tombstoned(stmt_summary.tombstoned_statement_ids.len() as u64);
         self.metrics
             .add_statements_kept_stale(stmt_summary.kept_stale);
         self.metrics
@@ -240,6 +257,18 @@ impl ForgetCascadeWorker {
         self.metrics
             .add_edges_unlinked(edge_summary.substrate_unlinked);
 
+        // Every statement this cascade tombstoned stops being a recall probe
+        // target. A statement whose evidence only shrank stays current and
+        // keeps its points. Post-commit only: a cascade that failed to commit
+        // must leave a live statement probeable.
+        let question_points_retired = match self.question_bridge.as_ref() {
+            Some(bridge) => crate::workers::question_bridge::retire_question_points(
+                bridge,
+                &stmt_summary.tombstoned_statement_ids,
+            ),
+            None => 0,
+        };
+
         tracing::debug!(
             target: "brain_workers::forget_cascade",
             memory_id = ?job.memory_id,
@@ -247,7 +276,8 @@ impl ForgetCascadeWorker {
             scanned = stmt_summary.scanned,
             evidence_dropped = stmt_summary.evidence_dropped,
             kept_stale = stmt_summary.kept_stale,
-            tombstoned = stmt_summary.tombstoned,
+            tombstoned = stmt_summary.tombstoned_statement_ids.len(),
+            question_points_retired,
             substrate_unlinked = edge_summary.substrate_unlinked,
             relations_tombstoned = edge_summary.relations_tombstoned,
             relations_evidence_dropped = edge_summary.relations_evidence_dropped,
@@ -554,7 +584,7 @@ mod tests {
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
-        assert_eq!(fsummary.tombstoned, 1);
+        assert_eq!(fsummary.tombstoned_statement_ids.len(), 1);
         assert!(statement_is_tombstoned(&db, s));
 
         let rsummary = drive_revert(&mut db, m, NOW + 2);
@@ -660,7 +690,7 @@ mod tests {
         );
         // The statement had a single piece of evidence; cascade
         // tombstones it (confidence collapses to 0 < threshold).
-        assert_eq!(summary.tombstoned, 1);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 1);
         assert!(statement_is_tombstoned(&db, s));
         assert_eq!(statement_evidence_len(&db, s), Some(0));
     }
@@ -689,7 +719,7 @@ mod tests {
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
         assert_eq!(summary.evidence_dropped, 1);
-        assert_eq!(summary.tombstoned, 0);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
         // m1 dropped, m2 remains. Noisy-OR over a single c=0.8 entry
         // with zero age = 0.8 exactly (Fact decay at age 0 = 1.0).
@@ -724,7 +754,7 @@ mod tests {
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
-        assert_eq!(summary.tombstoned, 1);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 1);
         assert_eq!(summary.evidence_dropped, 0);
 
         // The row stays present so audit can walk it; tombstoned + 0
@@ -764,7 +794,10 @@ mod tests {
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
-        assert!(first.tombstoned + first.evidence_dropped + first.kept_stale > 0);
+        assert!(
+            first.tombstoned_statement_ids.len() as u64 + first.evidence_dropped + first.kept_stale
+                > 0
+        );
 
         let second = drive_cascade(
             &mut db,
@@ -777,7 +810,236 @@ mod tests {
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
         );
         assert_eq!(second.evidence_dropped, 0);
-        assert_eq!(second.tombstoned, 0);
+        assert_eq!(second.tombstoned_statement_ids.len(), 0);
         assert_eq!(second.kept_stale, 0);
+    }
+
+    fn question_pool() -> RwLock<StatementQuestionHnswIndex> {
+        RwLock::new(
+            StatementQuestionHnswIndex::new(
+                brain_index::statement_question_hnsw::statement_question_default_params(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn one_hot(seed: usize) -> [f32; brain_embed::VECTOR_DIM] {
+        let mut v = [0.0; brain_embed::VECTOR_DIM];
+        v[seed % brain_embed::VECTOR_DIM] = 1.0;
+        v
+    }
+
+    /// Both slots of `id`, each with its own vector, so every point the
+    /// statement owns is independently probeable. Two points never share a
+    /// vector: identical vectors make a degenerate graph whose recall is not
+    /// reliable enough to assert on.
+    fn seed_question_points(
+        pool: &RwLock<StatementQuestionHnswIndex>,
+        id: StatementId,
+        object_vector: &[f32; brain_embed::VECTOR_DIM],
+        subject_vector: &[f32; brain_embed::VECTOR_DIM],
+    ) {
+        let mut idx = pool.write();
+        idx.insert(id, brain_core::Slot::Object, object_vector);
+        idx.insert(id, brain_core::Slot::Subject, subject_vector);
+    }
+
+    fn probeable(
+        pool: &RwLock<StatementQuestionHnswIndex>,
+        v: &[f32; brain_embed::VECTOR_DIM],
+    ) -> Vec<StatementId> {
+        pool.read()
+            .search(v, 32)
+            .expect("question-bridge search")
+            .into_iter()
+            .map(|(id, _slot, _sim)| id)
+            .collect()
+    }
+
+    #[test]
+    fn a_cascade_names_every_statement_it_tombstoned() {
+        let (_dir, mut db) = open_db();
+        let m = MemoryId::pack(0, 21, 1);
+        seed_memory(&mut db, m);
+        let pred = intern_pred(&mut db, "cascade-names");
+        let subj = make_entity(&mut db, "cascade-names-subject");
+        let stmt = seed_statement(&mut db, pred, subj, vec![(m, 0.9)]);
+
+        let summary = drive_cascade(
+            &mut db,
+            ForgetCascadeJob {
+                memory_id: m,
+                mode: ForgetCascadeMode::Hard,
+                kind: ForgetCascadeKind::Apply,
+                forgot_at_unix_nanos: NOW + 1,
+            },
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        assert_eq!(summary.tombstoned_statement_ids.len(), 1);
+        assert_eq!(
+            summary.tombstoned_statement_ids,
+            vec![stmt],
+            "a cascade names the statement it tombstoned"
+        );
+    }
+
+    #[test]
+    fn a_statement_whose_evidence_only_shrank_is_not_named() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 22, 1);
+        let surviving = MemoryId::pack(0, 23, 1);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, surviving);
+        let pred = intern_pred(&mut db, "cascade-shrinks");
+        let subj = make_entity(&mut db, "cascade-shrinks-subject");
+        let _stmt = seed_statement(
+            &mut db,
+            pred,
+            subj,
+            vec![(forgotten, 0.9), (surviving, 0.8)],
+        );
+
+        let summary = drive_cascade(
+            &mut db,
+            ForgetCascadeJob {
+                memory_id: forgotten,
+                mode: ForgetCascadeMode::Hard,
+                kind: ForgetCascadeKind::Apply,
+                forgot_at_unix_nanos: NOW + 1,
+            },
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.tombstoned_statement_ids.len(), 0);
+        assert!(
+            summary.tombstoned_statement_ids.is_empty(),
+            "a statement that stays current is not named, so it keeps its \
+             question points"
+        );
+    }
+
+    #[test]
+    fn retiring_a_cascades_named_statements_clears_their_question_points() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 24, 1);
+        let unrelated = MemoryId::pack(0, 25, 1);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, unrelated);
+        let pred = intern_pred(&mut db, "cascade-retires");
+        let doomed_subject = make_entity(&mut db, "cascade-doomed");
+        let survivor_subject = make_entity(&mut db, "cascade-survivor");
+        let doomed = seed_statement(&mut db, pred, doomed_subject, vec![(forgotten, 0.9)]);
+        let survivor = seed_statement(&mut db, pred, survivor_subject, vec![(unrelated, 0.9)]);
+
+        let pool = question_pool();
+        let doomed_object = one_hot(0);
+        let doomed_subject_vector = one_hot(1);
+        let survivor_object = one_hot(2);
+        let survivor_subject_vector = one_hot(3);
+        seed_question_points(&pool, doomed, &doomed_object, &doomed_subject_vector);
+        seed_question_points(&pool, survivor, &survivor_object, &survivor_subject_vector);
+
+        let summary = drive_cascade(
+            &mut db,
+            ForgetCascadeJob {
+                memory_id: forgotten,
+                mode: ForgetCascadeMode::Hard,
+                kind: ForgetCascadeKind::Apply,
+                forgot_at_unix_nanos: NOW + 1,
+            },
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+
+        let retired = crate::workers::question_bridge::retire_question_points(
+            &pool,
+            &summary.tombstoned_statement_ids,
+        );
+        assert_eq!(
+            retired, 1,
+            "one statement was tombstoned, so one is retired"
+        );
+        assert!(
+            !probeable(&pool, &doomed_object).contains(&doomed),
+            "a cascaded statement's object point stops being a probe target"
+        );
+        assert!(
+            !probeable(&pool, &doomed_subject_vector).contains(&doomed),
+            "a cascaded statement's subject point stops being a probe target"
+        );
+        assert!(
+            probeable(&pool, &survivor_object).contains(&survivor),
+            "a statement the cascade did not touch keeps its object point"
+        );
+        assert!(
+            probeable(&pool, &survivor_subject_vector).contains(&survivor),
+            "a statement the cascade did not touch keeps its subject point"
+        );
+    }
+
+    #[test]
+    fn a_cascade_over_several_statements_names_and_retires_all_of_them() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 26, 1);
+        let unrelated = MemoryId::pack(0, 27, 1);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, unrelated);
+        let pred = intern_pred(&mut db, "cascade-several");
+        let doomed_subjects = [
+            make_entity(&mut db, "cascade-three-a"),
+            make_entity(&mut db, "cascade-three-b"),
+            make_entity(&mut db, "cascade-three-c"),
+        ];
+        let doomed = [
+            seed_statement(&mut db, pred, doomed_subjects[0], vec![(forgotten, 0.9)]),
+            seed_statement(&mut db, pred, doomed_subjects[1], vec![(forgotten, 0.9)]),
+            seed_statement(&mut db, pred, doomed_subjects[2], vec![(forgotten, 0.9)]),
+        ];
+        let survivor_subject_id = make_entity(&mut db, "cascade-three-survivor");
+        let survivor = seed_statement(&mut db, pred, survivor_subject_id, vec![(unrelated, 0.9)]);
+
+        let pool = question_pool();
+        let vectors = [
+            one_hot(4),
+            one_hot(5),
+            one_hot(6),
+            one_hot(7),
+            one_hot(8),
+            one_hot(9),
+            one_hot(10),
+            one_hot(11),
+        ];
+        for (i, id) in doomed.iter().copied().enumerate() {
+            seed_question_points(&pool, id, &vectors[i * 2], &vectors[i * 2 + 1]);
+        }
+        let survivor_object = one_hot(12);
+        let survivor_subject = one_hot(13);
+        seed_question_points(&pool, survivor, &survivor_object, &survivor_subject);
+
+        let summary = drive_cascade(
+            &mut db,
+            ForgetCascadeJob {
+                memory_id: forgotten,
+                mode: ForgetCascadeMode::Hard,
+                kind: ForgetCascadeKind::Apply,
+                forgot_at_unix_nanos: NOW + 1,
+            },
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        assert_eq!(summary.tombstoned_statement_ids.len(), 3);
+        for id in doomed.iter() {
+            assert!(summary.tombstoned_statement_ids.contains(id));
+        }
+
+        let retired = crate::workers::question_bridge::retire_question_points(
+            &pool,
+            &summary.tombstoned_statement_ids,
+        );
+        assert_eq!(retired, 3, "all three cascaded statements are retired");
+        for (i, id) in doomed.iter().copied().enumerate() {
+            assert!(!probeable(&pool, &vectors[i * 2]).contains(&id));
+            assert!(!probeable(&pool, &vectors[i * 2 + 1]).contains(&id));
+        }
+        assert!(probeable(&pool, &survivor_object).contains(&survivor));
+        assert!(probeable(&pool, &survivor_subject).contains(&survivor));
     }
 }

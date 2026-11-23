@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{ExtractorId, MemoryId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::{
     resolver::EmbeddingDeps, ExtractorRegistry, LlmExtractor, PatternExtractor,
 };
@@ -185,24 +185,35 @@ fn hype_reply() -> String {
 
 struct ZeroDispatcher;
 impl Dispatcher for ZeroDispatcher {
-    fn embed(&self, t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        // A content-dependent vector rather than a constant one, so HNSW
-        // search does real distance work instead of collapsing every
-        // neighbour onto one point.
-        let mut v = [0.0f32; VECTOR_DIM];
-        let h = blake3::hash(t.as_bytes());
-        let b = h.as_bytes();
-        for (i, slot) in v.iter_mut().enumerate() {
-            *slot = (b[i % 32] as f32 - 128.0) / 128.0;
-        }
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-        for slot in &mut v {
-            *slot /= norm;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, t: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            // A content-dependent vector rather than a constant one, so HNSW
+            // search does real distance work instead of collapsing every
+            // neighbour onto one point.
+            let mut v = [0.0f32; VECTOR_DIM];
+            let h = blake3::hash(t.as_bytes());
+            let b = h.as_bytes();
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = (b[i % 32] as f32 - 128.0) / 128.0;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for slot in &mut v {
+                *slot /= norm;
+            }
+            Ok(v)
+        })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0x5A; 16]
@@ -405,6 +416,9 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
     let hype_calls = hype_client.calls.clone();
     let hype_peak_live = hype_client.peak_live.clone();
     let hype_admit_wait = hype_client.admitted_after.clone();
+    let (text_dispatcher, text_receiver) =
+        brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+    let _ = &text_receiver;
     let hype = HypeGenerator::new(
         Arc::new(brain_llm::FixedResolver::new(
             hype_client as Arc<dyn LlmClient>,
@@ -414,6 +428,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
         )),
         metadata.clone(),
+        Arc::new(text_dispatcher),
         Arc::new(PLMutex::new(
             LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
         )),
@@ -710,8 +725,23 @@ fn prep_reservation_bytes(batch_size: usize) -> u64 {
     })
 }
 
-/// The byte budget is process-global and first-call-wins, so each budget
-/// needs its own test — nextest gives every test its own process.
+/// Install a sizing table whose derivation budget is `bytes`.
+///
+/// The budget is settled once per process, so each budget this harness
+/// measures needs a test of its own.
+fn install_derivation_budget(bytes: u64) {
+    let bounds = brain_core::bounds::MachineBounds {
+        derivation_budget_bytes: bytes,
+        ..brain_core::bounds::MachineBounds::default()
+    };
+    assert!(
+        brain_core::bounds::install(bounds),
+        "this test owns the process-wide sizing table"
+    );
+}
+
+/// The sizing table is installed once per process, so each budget needs its
+/// own test — nextest gives every test its own process.
 ///
 /// A batch reserves its whole preparation working set and holds it until the
 /// batch finishes, while every provider call inside that batch draws on the
@@ -721,14 +751,14 @@ fn prep_reservation_bytes(batch_size: usize) -> u64 {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_the_machine_floor_budget() {
-    brain_llm::admission::configure(8 * 1024 * 1024);
+    install_derivation_budget(8 * 1024 * 1024);
     println!("{}", measure(32, Duration::ZERO).await);
 }
 
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_a_budget_one_batch_nearly_fills() {
-    brain_llm::admission::configure(2 * 1024 * 1024);
+    install_derivation_budget(2 * 1024 * 1024);
     println!("{}", measure(32, Duration::ZERO).await);
 }
 
@@ -740,7 +770,7 @@ async fn admission_at_a_budget_one_batch_nearly_fills() {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn admission_at_a_budget_one_batch_overruns() {
-    brain_llm::admission::configure(1024 * 1024);
+    install_derivation_budget(1024 * 1024);
     let budget = brain_llm::admission::global().budget_bytes();
     let prep = prep_reservation_bytes(32);
     println!(
@@ -833,7 +863,7 @@ async fn the_serial_floor_with_no_provider_latency() {
 #[ignore = "measurement harness; run explicitly"]
 #[tokio::test(flavor = "current_thread")]
 async fn a_prep_reservation_that_fills_the_budget_blocks_its_own_calls() {
-    brain_llm::admission::configure(4 * 1024 * 1024);
+    install_derivation_budget(4 * 1024 * 1024);
     let budget = brain_llm::admission::global().budget_bytes();
     let request = 19_215u64;
     println!("\nbudget={budget} B, one request weighs {request} B");

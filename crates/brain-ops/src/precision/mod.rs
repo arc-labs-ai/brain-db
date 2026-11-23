@@ -10,12 +10,13 @@
 //! the fan-out (strong-semantic + lexical + graph + grounded + strong-HyPE). This
 //! is the one signal shown to separate correct from wrong answers (research:
 //! AUROC ~0.66); the retrieval cosine / fused score does not (~0.57), so neither
-//! is an input here. See `spec/13_retrievers/07_precision_engine.md`.
+//! is an input here.
 //!
-//! The stage is always-on (C0), but its thresholds
-//! (`PrecisionTuning`) default to no-ops, so an
-//! uncalibrated deploy reproduces the pre-precision behaviour exactly. Everything
-//! here is pure (no `ctx`, no I/O) and unit-tested.
+//! The stage always runs, but its thresholds (`PrecisionTuning`) default
+//! to no-ops: at `commit_min_support = 0` it never abstains on consensus
+//! and at `many_min_support = 0` it never trims a `Many`, so an
+//! uncalibrated deploy changes no answer. Everything here is pure — no
+//! `ctx`, no I/O.
 
 use brain_core::{PrecisionTuning, MAX_SUPPORT};
 use brain_protocol::ops::memory::AnswerKindWire;

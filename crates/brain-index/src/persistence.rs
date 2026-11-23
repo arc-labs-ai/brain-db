@@ -19,7 +19,7 @@
 //! offset  size  field
 //! ------  ----  -----
 //!    0    4     magic = b"BHN0"
-//!    4    4     format_version: u32 LE  (= 3)
+//!    4    4     format_version: u32 LE  (= 1)
 //!    8    16    shard_uuid: [u8; 16]
 //!   24    8     taken_at_lsn: u64 LE
 //!   32    8     graph_node_count: u64 LE  (= IdMap.len at save time)
@@ -50,15 +50,9 @@ use crate::tombstones::TombstoneBitmap;
 /// Magic bytes at the start of every `.brain` file.
 pub const BRAIN_MAGIC: [u8; 4] = *b"BHN0";
 
-/// On-disk format version. Bump on any incompatible layout change.
-///
-/// v1 — non-PQ HnswIndex snapshot (`.brain` wrapper only).
-/// v2 — PQ snapshot with a `.codebook` sibling and a third cross-file
-///      hash in the body.
-/// v3 — full-precision HNSW. The codebook sibling and its hash are
-///      gone; the body carries BLAKE3 hashes of the two `.hnsw.*`
-///      siblings only.
-pub const FORMAT_VERSION: u32 = 3;
+/// On-disk format version. A matching value guarantees that the snapshot
+/// wrapper layout and integrity fields have the expected shape.
+pub const FORMAT_VERSION: u32 = 1;
 
 /// Size of the fixed-width header (bytes 0..=63).
 pub const HEADER_LEN: usize = 64;

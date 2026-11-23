@@ -292,11 +292,9 @@ pub fn apply_rename_entity(
 /// the proposal is missing, already-terminal, or the underlying
 /// merge's pre-conditions don't hold.
 ///
-/// Used by both the admin "approve by id" path (operator clicks
-/// approve) and the ambiguity-resolver worker's "auto-apply"
-/// path — the worker uses [`apply_approve_merge_with_status`] to
-/// stamp `AutoApplied` instead of `Approved` so audit can tell them
-/// apart.
+/// No production call site: nothing submits a `Phase::ApproveMerge`.
+/// The ambiguity-resolver worker, which does promote proposals, stamps
+/// `AutoApplied` through its own write path.
 pub fn apply_approve_merge(
     wtxn: &WriteTransaction,
     phase: &Phase,
@@ -322,9 +320,9 @@ pub fn apply_approve_merge(
     )
 }
 
-/// Lower-level approve that lets the worker stamp `AutoApplied` instead
-/// of `Approved`. Re-used by [`apply_approve_merge`] and by direct
-/// worker-side callers.
+/// Lower-level approve that takes the terminal status to stamp, so a
+/// caller can record `AutoApplied` rather than `Approved`. Its only
+/// caller is [`apply_approve_merge`]; no worker reaches it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_approve_merge_with_status(
     wtxn: &WriteTransaction,

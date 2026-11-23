@@ -193,11 +193,24 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "LinkRequest",
         &["source", "target", "kind", "weight", "request_id", "txn_id"],
     ),
+    ("EmbedCredentialDeleteRequest", &["request_id"]),
+    ("EmbedCredentialGetRequest", &[]),
+    (
+        "EmbedCredentialPutRequest",
+        &["provider", "api_key", "request_id"],
+    ),
     ("LlmCredentialDeleteRequest", &["request_id"]),
     ("LlmCredentialGetRequest", &[]),
     (
         "LlmCredentialPutRequest",
-        &["provider", "model", "api_key", "request_id"],
+        &[
+            "kind",
+            "provider",
+            "base_url",
+            "model",
+            "api_key",
+            "request_id",
+        ],
     ),
     ("LlmCredentialVerifyRequest", &["request_id"]),
     (

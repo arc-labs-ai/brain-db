@@ -17,7 +17,6 @@ use std::fmt::Write;
 
 use crate::retrieval::executor::{QueryMetadata, RetrieverStatus};
 use crate::retrieval::filters::{FilterChain, FilterChainStats};
-use crate::retrieval::fusion::FusionMethod;
 use crate::retrieval::planner::{PreFilter, QueryPlan, RetrieverConfig};
 use crate::retrieval::router::{OverrideKind, Retriever};
 
@@ -182,19 +181,11 @@ fn render_retrievers(s: &mut String, plan: &QueryPlan) {
 
 fn render_fusion(s: &mut String, plan: &QueryPlan, effective_k: Option<u32>) {
     let w = &plan.fusion.weights;
-    // Report the k execution actually fused at. When known (TRACE), that is
-    // the recorded effective k. When unknown (plan-only EXPLAIN): RRF picks
-    // k adaptively from the pool size at run time, so no static value is
-    // truthful — print `adaptive`; non-RRF methods do use `plan.fusion.k`.
+    // Report the k execution actually fused at. When unknown, RRF picks k
+    // adaptively from the pool size at run time.
     let k_display = match effective_k {
         Some(k) => k.to_string(),
-        None => {
-            if plan.fusion.method == FusionMethod::Rrf {
-                "adaptive".to_string()
-            } else {
-                plan.fusion.k.to_string()
-            }
-        }
+        None => "adaptive".to_string(),
     };
     let _ = writeln!(
         s,

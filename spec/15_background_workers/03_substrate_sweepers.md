@@ -11,8 +11,8 @@ The idempotency sweep worker prunes expired entries from the idempotency table. 
 From [10. Metadata + Graph Store — substrate tables](../10_metadata/03_substrate_tables.md):
 
 - Created at: when a state-mutating request is processed.
-- TTL: 24 hours (configurable).
-- Deleted: by this worker, after TTL expires.
+- TTL: 24 hours (`DEFAULT_IDEMPOTENCY_TTL`, a code constant).
+- Deleted: by this worker, after the TTL expires.
 
 ### 2. The cycle
 
@@ -64,13 +64,9 @@ The cleanup is incremental — at most 1000 deletes per transaction. Multiple it
 
 ### 4. The size implications
 
-For a shard processing 1000 mutations per second with 24-hour TTL:
+The table's steady-state size is the mutation rate times the TTL. For a shard sustaining 1 000 mutations per second against the 24-hour TTL that is on the order of 86 million entries. The cleanup keeps it from growing past that; it scales linearly with the rate.
 
-- Steady state: ~86M entries.
-- At ~50 bytes each: ~4 GB.
-- The cleanup keeps the size from growing past this.
-
-For lower mutation rates, the table is much smaller. For higher rates, it scales linearly.
+The figures here are arithmetic, not measurements — no steady-state table size has been measured.
 
 ### 5. The TTL choice
 
@@ -85,17 +81,18 @@ For typical clients (which retry within seconds to minutes), 24 hours is more th
 
 ### 6. The configuration
 
-```toml
-[idempotency]
-ttl = "24h"
+One key, and it sets the cadence only:
 
-[workers.idempotency_cleanup]
-enabled = true
-interval = "1h"
-batch_size = 1000
+```toml
+[workers]
+idempotency_cleanup_interval_sec = 3600
 ```
 
-Cleanup interval is 1 hour by default. With TTL of 24 hours, this means at any time the table has 0-1 hour worth of "to-be-deleted" entries — the lag is bounded.
+There is no `[idempotency]` section and no `[workers.idempotency_cleanup]` section. The config uses `deny_unknown_fields`, so writing either **fails boot**.
+
+The TTL (24 h) and the per-cycle bounds (`batch_size` 10 000, `max_runtime` 5 s) are code defaults. The worker exposes a `with_ttl` builder that the shard does not call, so 24 hours is the only TTL a deployment can have.
+
+With the hourly cadence against the 24-hour TTL, the table holds at most an hour's worth of already-expired entries — the lag is bounded by the cadence, not by the TTL.
 
 ### 7. The "lazy deletion" alternative
 
@@ -107,13 +104,9 @@ Proactive deletion via the worker is used because:
 
 ### 8. The cycle's cost
 
-For a typical 4 GB table:
+A cycle calls `prune_expired_bounded` in a loop bounded by `batch_size` and `max_runtime`, so its cost is capped at 5 s of wall-clock in the worker lane however large the expired set is. A backlog larger than one cycle clears over several.
 
-- One cycle (1000 deletes): ~5 ms.
-- Cycles to clean up a 1-hour batch (~3.6M entries): 3,600 cycles → ~18 seconds total.
-- Spread across the hour (between cleanup cycles): ~0.5% CPU.
-
-Negligible overhead.
+No figure has been measured; `max_runtime` is the only bound that is enforced.
 
 ### 9. The "no work" path
 
@@ -126,7 +119,7 @@ If no entries are expired:
 4. Sleep until next cycle.
 ```
 
-The empty cycle takes ~5 ms total.
+An empty cycle is one bounded scan that finds nothing and returns.
 
 ### 10. Concurrency with mutations
 
@@ -193,12 +186,14 @@ The arena GC worker reclaims arena slots from memories that have been forgotten 
 
 From [02. Data Model — Memory lifecycle](../02_data_model/02_memory.md):
 
-1. Memory is encoded → slot allocated.
-2. Memory is forgotten (FORGET) → slot tombstoned, but slot still allocated.
-3. Grace period elapses (default 7 days).
-4. Slot is reclaimed → slot's data wiped, slot returned to free list.
+1. Memory is encoded → a slot index is minted from a monotonic in-process counter.
+2. Memory is forgotten (FORGET) → tombstoned. The slot stays allocated. A **hard** forget additionally zeroes the slot's 384 floats at FORGET time, so the plaintext-derived embedding is not recoverable from the arena file.
+3. The grace window elapses (`DEFAULT_FORGET_GRACE`, 7 days).
+4. The slot is **retired**: the metadata row, the text, the adjacent edges and the write-artifact bundle are deleted, and `SLOT_VERSIONS` records the slot's next version.
 
 Step 4 is this worker's job.
+
+**Slot indexes are retired, not recycled.** Nothing reuses a reclaimed index while the process is up — the encode path mints from the monotonic counter and never pops a free list — and the `SLOT_VERSIONS` row exists so that if the index were ever minted again after a restart it would carry a version above the one just reclaimed. See §21.
 
 ### 19. The cycle
 
@@ -210,72 +205,36 @@ Every 10 minutes (configurable):
 
 ### 20. Reclamation procedure
 
-```rust
-async fn reclaim_one(state: &ShardState, memory_id: MemoryId) -> Result<()> {
-    let mut wtxn = state.metadata.begin_write()?;
-    
-    // 1. Verify the memory is still tombstoned
-    let memories = wtxn.open_table(MEMORIES)?;
-    let m = memories.get(&memory_id)?.unwrap();
-    assert!(m.is_tombstoned() && m.tombstoned_at.unwrap() < cutoff);
-    
-    // 2. Delete from memories table
-    let mut memories = wtxn.open_table(MEMORIES)?;
-    memories.remove(&memory_id)?;
-    
-    // 3. Delete text
-    let mut texts = wtxn.open_table(TEXTS)?;
-    texts.remove(&memory_id)?;
-    
-    // 4. Delete edges (in both edges and edges_reverse)
-    let mut edges = wtxn.open_table(EDGES_TABLE)?;
-    let mut edges_reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
-    delete_all_edges_for(memory_id, &mut edges, &mut edges_reverse)?;
-    
-    // 5. Increment slot version
-    let mut versions = wtxn.open_table(SLOT_VERSIONS)?;
-    let current = versions.get(&memory_id.slot_id())?.unwrap_or(0);
-    versions.insert(&memory_id.slot_id(), &(current + 1))?;
-    
-    wtxn.commit()?;
-    
-    // 6. After commit, add slot to free list (in-memory)
-    state.arena.free_list.push(memory_id.slot_id());
-    
-    Ok(())
-}
-```
+One write transaction per memory keeps the lock duration small:
 
-The transaction handles the metadata side; the free list update is post-commit (in-memory operation, doesn't need to be transactional with metadata).
+1. Re-check that the memory is still tombstoned and past the cutoff (§27).
+2. Remove the `MEMORIES_TABLE` row.
+3. Remove the plaintext (`TEXTS`).
+4. Remove the adjacent edges: `EDGES_OUT` where `source = id`, and `EDGES_IN` where `target = id`. Rows in the other direction survive and are the edge scrub worker's job (§23).
+5. Remove the write-artifact bundle — the embedding vector and derived graph that a soft FORGET deferred to grace expiry.
+6. Remove the memory's durable HyPE question-vector rows. FORGET already does this promptly; the reclaim repeats the idempotent delete as a backstop, and it is a no-op when the memory owns none. The tiny `(memory_id → neighborhood hash)` gate row is deliberately left behind, since only the HyPE refresh sweep reads it and that never runs on a gone memory.
+7. Record the slot's next version in `SLOT_VERSIONS`.
+
+Then commit. **There is no step after the commit.** Nothing is pushed to a free list — see §28.
 
 ### 21. The slot_version increment
 
-A reclaimed slot's version is incremented. This makes the old MemoryId (which encoded the previous version) no longer match the slot:
+Removing the memory row takes the slot out of the high-water scan that seeds the writer's slot counter at boot. **That is the reason the `SLOT_VERSIONS` row is written**: it holds a high-water mark above the freed slot, so that if the index is ever minted again it is forced to a version above the one just reclaimed.
 
 ```
-Before: slot 1234 has version 5; MemoryId M_5 = (slot=1234, version=5).
-After reclaim: slot 1234 has version 6; M_5 still references version 5.
+Before: slot 1234 at version 5; MemoryId M = (slot=1234, version=5).
+After reclaim: SLOT_VERSIONS[1234] = 6; M still names version 5.
 ```
 
-If anything (a stale reference, a buggy client) tries to use M_5 to access slot 1234, the mismatch is detected:
+Without the row, a restart would hand the next ENCODE the exact `MemoryId` of the reclaimed memory — and the references reclamation deliberately leaves behind would then resolve to a *different* memory: the dangling forward edges of §23, the tombstoned HNSW node of §24, and any id a client still holds.
 
-```rust
-fn validate_memory_id(id: MemoryId, slot: &Slot) -> bool {
-    slot.metadata.slot_version == id.slot_version()
-}
-```
-
-The mismatch causes the operation to return "not found" or similar.
+A version mismatch resolves as not-found, which is why those leftovers are safe rather than merely tolerated.
 
 ### 22. The hard-forget special case
 
-A hard-forgotten memory has had its vector and text zeroed at FORGET time. Reclamation just runs the normal procedure:
+A hard forget zeroes the slot's vector and removes the text at FORGET time — a live write that does reach the arena, precisely so the plaintext-derived embedding is not recoverable from the file without waiting for a restart.
 
-- Delete metadata, text, edges.
-- Increment slot version.
-- Free the slot.
-
-The data is already gone (zeroed at FORGET); reclamation just frees the slot for reuse.
+Reclamation then runs the normal procedure of §20 and records the slot's next version. The data is already gone; reclamation retires the slot's identity.
 
 ### 23. Edge cleanup
 
@@ -297,26 +256,19 @@ These dangling references are cleaned up by the edge scrub worker (see [`04_misc
 
 ### 24. The HNSW reference
 
-When a memory is reclaimed, there's an old HNSW node referencing the (now-version-bumped) slot. The HNSW node has the old MemoryId.
+**Reclamation does not touch the HNSW.** The memory's node was tombstoned when the FORGET committed — the writer's `Tombstone(Memory)` side effect — so the semantic lane already excludes it through the tombstone bitmap and pending overlay. Nothing a search returns depends on reclamation having run.
 
-This stale node is left in HNSW until the next maintenance rebuild. Searches that hit it will see the version mismatch (when reading the slot) and skip the result.
-
-The maintenance worker eventually rebuilds the HNSW, removing all stale nodes.
+The tombstoned node itself is dropped from the graph at the next HNSW maintenance rebuild, which simply omits the tombstoned memories from the new generation ([`02_memory_maintenance.md`](02_memory_maintenance.md) §39).
 
 ### 25. Batch reclamation
 
-Per cycle, the worker reclaims up to 1000 slots (configurable). Multiple cycles cover all eligible slots.
+Per cycle the worker reclaims up to `batch_size` (1 000) memories, bounded also by `max_runtime` (5 s). Both are code defaults; the only operator knob is `[workers] slot_reclamation_interval_sec`. Multiple cycles cover a larger eligible set.
 
-Each reclaim is its own transaction (single memory at a time). Could be batched into a single transaction for efficiency, but that increases lock duration. The single-memory approach is simpler.
+Each reclaim is its own transaction, one memory at a time. Batching them would cut per-transaction overhead at the cost of holding the write transaction longer, which is the trade this worker deliberately declines.
 
 ### 26. The cost
 
-Per slot:
-- Metadata transaction: ~1 ms.
-- Free list update: ~0.001 ms.
-- Total: ~1 ms.
-
-For 1000 slots/cycle: ~1 second of work, spread across the cycle's duration.
+Per memory the cost is one small write transaction covering the deletions of §20. The cycle is bounded by `batch_size` and `max_runtime`; neither the per-memory cost nor the per-cycle cost has been measured.
 
 ### 27. The "active" check
 
@@ -333,17 +285,19 @@ The check ensures the system does not reclaim something that was un-tombstoned. 
 
 ### 28. The free list
 
-The free list (in the arena layer, see [08. Storage — Arena](../08_storage/01_arena.md) §10) is a per-shard `Vec` of freed slot indexes owned outright by the slot allocator, popped from the tail so a reused index is the most recently freed one. Both `alloc` and `free` take the allocator by exclusive reference, so there is no concurrent free-list structure, no shared version for a reader to be holding, and nothing for a reclamation protocol to protect.
+The free list (in the arena layer, see [08. Storage — Arena](../08_storage/01_arena.md) §10) is a per-shard `Vec` of slot indexes owned outright by the slot allocator. Both `alloc` and `free` take the allocator by exclusive reference, so there is no concurrent structure, no shared version for a reader to be holding, and nothing for a reclamation protocol to protect.
 
-Push and pop are O(1) amortized, as a vector's own tail operations.
+**This worker does not push to it.** Reclamation retires a slot rather than freeing it; there is no free-list push in the reclaim path at all. The list is rebuilt by scanning the arena's slot flags at startup and serves the replay path (see [08. Storage — Write path](../08_storage/03_write_path.md) §2); the live encode path never pops from it either, reserving from a monotonic in-process counter instead.
 
-The free list is not on the live write path and the encode path does not pop from it. A live write reserves its slot index from a monotonic in-process counter instead, so a reclaimed index is not reissued while the process is up; the free list is rebuilt by scanning the arena's slot flags at startup and serves the replay path (see [08. Storage — Write path](../08_storage/03_write_path.md) §2).
+So a reclaimed index is not reissued — not because the free list is managed carefully, but because nothing adds to it and nothing reads from it on the write path.
+
+Returning reclaimed indexes to the allocator is a design goal, not shipped; §21's `SLOT_VERSIONS` row is what makes it safe to add later.
 
 ### 29. The free list overflow
 
-If the free list grows very large (many reclaimable slots all at once), it consumes memory. Each entry is a few bytes; a million entries are a few MB. Acceptable.
+The list is bounded by the number of slots, which is bounded by the arena size. Each entry is a few bytes, so even a list covering every slot is a few megabytes.
 
-The list is bounded by the number of slots, which is bounded by the arena size.
+Since reclamation adds nothing to it (§28), its size is set entirely by what the startup scan finds.
 
 ### 30. The "no eligible work" path
 
@@ -357,26 +311,19 @@ For shards with little churn, this is the common case. The worker is mostly idle
 
 ### 31. The grace period configuration
 
-```toml
-[memory]
-forget_grace_period = "7d"
-```
+The grace window is `DEFAULT_FORGET_GRACE`, a code constant of 7 days. There is no `[memory]` section and no key for it — writing one **fails boot** under `deny_unknown_fields`.
 
-Shorter grace: faster reclamation, less recovery window.
-Longer grace: more recovery window, slower reclamation.
+Shorter grace would mean faster reclamation and a smaller recovery window; longer grace the reverse. Neither is reachable from configuration today. A per-deployment grace window is a design goal, not shipped.
 
-For deployments wanting strict data retention (e.g., legal compliance), the grace period might be set to days or weeks.
+What an operator can do is pause the worker (`POST /v1/workers/slot_reclamation/stop`), which holds every tombstoned memory indefinitely and keeps `POST /v1/memories/{id}/restore` available for all of them.
 
-For deployments wanting fast space recovery (e.g., high churn), grace might be shorter (minutes to hours).
+### 32. There is no "bypass grace" flag
 
-### 32. The "bypass grace" flag
+No request field and no config key skips the grace window. `force_reclaim_now` does not exist on any surface.
 
-Hard FORGET still respects the grace period for arena GC. But a special flag (`force_reclaim_now=true`) bypasses it:
+A hard FORGET gets its immediacy a different way: it zeroes the slot's vector and removes the text at FORGET time (§22), and the text indexer commits and force-merges any segment carrying the delete so the stored text is physically gone from the on-disk segments. The row and the slot identity still wait out the grace window — but what a bypass would have been *for* has already happened.
 
-- Reclaim immediately after FORGET.
-- No recovery window.
-
-This is for sensitive data where the grace period is unacceptable. All uses of this flag are logged for audit.
+`POST /v1/workers/slot_reclamation/run-now` runs one ordinary cycle, which respects the cutoff like any other.
 
 ### 33. The cycle interactions
 
@@ -389,19 +336,9 @@ These are independent operations; each transaction is atomic. They don't conflic
 
 ### 34. Audit logging
 
-For deployments that need audit trails, the reclaim worker emits a log entry per reclamation:
+**The reclaim worker writes no audit row.** There is no `slot_reclaimed` audit record on any plane, and no structured log event carrying the memory id, the slot id and the two timestamps. What exists is the worker's trace output and `brain_worker_processed_total{worker="slot_reclamation"}`, which counts memories reclaimed without naming them.
 
-```
-{
-  event: "slot_reclaimed",
-  memory_id: ...,
-  slot_id: ...,
-  forgot_at: ...,
-  reclaimed_at: ...,
-}
-```
-
-This is in addition to the WAL records (which capture the FORGET event but not the reclamation event explicitly).
+The WAL records the FORGET; nothing records the reclamation. A per-reclamation audit row is a design goal, not shipped — and a deployment with an audit obligation over deletions cannot meet it from Brain's own records today.
 
 ## WAL Retention Worker
 
@@ -424,110 +361,90 @@ A covered segment is no longer needed for recovery.
 
 ### 36. The cycle
 
-Every 1 minute (configurable):
+Every 1 minute (`[workers] wal_retention_interval_sec`):
 
-1. Read the latest checkpoint.
-2. List segments older than the checkpoint's LSN coverage.
-3. Delete those segments (and add to deletion log).
+1. Read the checkpoint's `durable_lsn` — a single cached `u64` read from the metadata store, not a disk scan.
+2. List the shard's segments, each with its true `first_lsn` / `last_lsn`.
+3. Run `decide_deletions` and unlink the segments it returns.
 
 ### 37. Implementation
 
+The decision is a pure function, unit-testable without a runtime:
+
 ```rust
-async fn cycle(state: &ShardState) -> Result<usize> {
-    let checkpoint = state.metadata.read_latest_checkpoint().await?;
-    let cutoff_lsn = checkpoint.durable_lsn;
-    let retention_extra = state.config.wal_retention_extra;  // For safety
-    let safe_cutoff = cutoff_lsn.saturating_sub(retention_extra);
-
-    let mut deleted = 0;
-    let segments = state.wal.list_segments().await?;
-    
-    for segment in segments {
-        if segment.last_lsn < safe_cutoff {
-            state.wal.delete_segment(segment.id).await?;
-            deleted += 1;
-            audit_log("wal_segment_deleted", &segment);
-        }
-    }
-
-    Ok(deleted)
+pub fn decide_deletions(
+    segments: &[SegmentDesc],
+    checkpoint: CheckpointDesc,
+    retention_extra_lsns: u64,
+) -> Vec<u64> {
+    let safe_cutoff = checkpoint.durable_lsn.saturating_sub(retention_extra_lsns);
+    let active_segment_id = segments.iter().map(|s| s.segment_id).max();
+    segments
+        .iter()
+        .filter(|s| Some(s.segment_id) != active_segment_id)
+        .filter(|s| s.last_lsn < safe_cutoff)
+        .map(|s| s.segment_id)
+        .collect()
 }
 ```
 
-Segments below the safe cutoff are deleted. The `retention_extra` (default: 1 segment's worth of LSNs) provides a safety buffer.
+Two rails, and both are about not losing data silently:
+
+- **Straddlers stay.** The comparison uses the segment's *true* `last_lsn`. A segment straddling the cutoff (`first_lsn < cutoff <= last_lsn`) still holds records past the checkpoint that live only in the WAL, so it is kept. This is why a completed segment's `last_lsn` must never be under-reported: the source derives it as the next segment's `starting_lsn - 1`, which the reader guarantees is gap-free.
+- **The active segment stays**, unconditionally, whatever its reported `last_lsn`. It is the live append target, and records appended since the last checkpoint live only there. The source cannot know the active segment's true highest LSN — it has no live WAL state — so it reports `durable_lsn` as a floor; under-reporting is harmless precisely because the segment is never eligible.
+
+`retention_extra_lsns` **defaults to `0`**. The worker exposes `with_retention_extra_lsns`, which the shard does not call, so the cutoff is the checkpoint's `durable_lsn` itself and the two rails above are the whole of the safety. The cutoff saturates at 0 early in a shard's life, so nothing is deleted.
 
 ### 38. Why retain a buffer
 
-Without the buffer:
+The buffer exists as a parameter and is **not used**: it is zero in every deployment (§37).
 
-- Checkpoint at LSN 1,000,000.
-- Latest WAL segment ends at LSN 1,000,500.
-- The worker deletes segments ending below 1,000,000.
+It is unnecessary because the checkpoint's `durable_lsn` is already a *contiguous committed prefix*, not a maximum. A write that is WAL-durable but whose redb commit has not run sits strictly above the frontier, so the checkpoint never claims it and deleting below the frontier cannot delete a record the metadata has not absorbed. See [14.02 Writer Model](../14_concurrency/02_writer_model.md) §13a — the watermark is what makes the buffer redundant, and it is why snapshots do not pause writes either.
 
-But the checkpoint may not actually cover everything up to 1,000,000 — it's a snapshot of metadata at the time, and there may be in-flight writes still being applied to metadata when the checkpoint was taken.
-
-The retention buffer protects against this: keep an extra segment's worth, just in case.
-
-In practice, the buffer is rarely needed; checkpointing is conservative. But it's cheap and adds robustness.
+The parameter stays because it costs nothing and gives an operator a lever if a future checkpoint path is ever less conservative.
 
 ### 39. The recovery dependency
 
 WAL retention is critical for recovery: if a needed segment is deleted, recovery fails.
 
 The worker is conservative about deletion:
-- Only delete after a confirmed checkpoint covers the segment.
-- Apply the retention buffer.
-- Verify the segment's LSN range against the checkpoint.
+- Only delete a segment whose true `last_lsn` is strictly below the checkpoint's `durable_lsn`.
+- Never delete the active segment.
+- Never delete on an under-reported `last_lsn`: a completed segment's bound is derived from the next segment's `starting_lsn`, over a range the reader has already proved gap-free.
 
 ### 40. The disk usage tradeoff
 
-Retention period determines WAL disk usage:
+WAL disk usage is set by the checkpoint cadence, not by a retention period: a segment lives until a checkpoint covers it, and the snapshot worker checkpoints hourly by default.
 
-- Default checkpoint cadence: every ~1 hour or 256 MiB worth of WAL.
-- Retention: until checkpointed.
-- Steady state: ~512 MiB - 1 GiB of WAL on disk per shard.
-
-For deployments with longer checkpoint cadence, more WAL retained. For very short cadence, very little.
+With `[shard] wal_segment_size_bytes` at 256 MiB, steady state is on the order of the active segment plus whatever has accumulated since the last checkpoint. The figures are arithmetic from the segment size and cadence; no steady-state WAL footprint has been measured.
 
 ### 41. The configuration
 
-```toml
-[wal]
-retention_extra = "256MiB"        # The buffer
-segment_size = "256MiB"
+Two real keys touch WAL retention, and neither is in a `[wal]` or `[workers.wal_retention]` section — those do not exist and **fail boot**:
 
-[workers.wal_retention]
-enabled = true
-interval = "1m"
+```toml
+[shard]
+wal_segment_size_bytes = "256MiB"   # how big a segment gets before it is closed
+
+[workers]
+wal_retention_interval_sec = 60     # how often the worker looks
 ```
 
-Per-segment cleanup happens promptly (within the next cycle after coverage).
+`[shard] wal_retention_segments` is also accepted and validated (it must be ≥ 1), but **nothing reads it**: the retention decision is `decide_deletions` over the checkpoint frontier, which counts no segments. Setting it changes nothing.
+
+Per-segment cleanup happens within the next cycle after a checkpoint covers it.
 
 ### 42. The "audit"
 
-Each segment deletion is logged:
+Deletions appear in the worker's trace output and in `brain_worker_processed_total{worker="wal_retention"}`, which counts segments removed per cycle.
 
-```
-{
-  event: "wal_segment_deleted",
-  segment_id: 12345,
-  first_lsn: 800000,
-  last_lsn: 850000,
-  size_bytes: 268435456,
-}
-```
-
-For audit trails, these logs document data lifecycle. If a segment is deleted in error, the log is the first place to look.
+There is **no structured audit event** carrying the segment id and its LSN range, on any plane. A per-deletion audit record is a design goal, not shipped. The delete itself is idempotent: a `NotFound` on unlink is treated as success, so a retry or a concurrent removal is harmless.
 
 ### 43. The safety check
 
-Before deleting, the worker double-checks:
+The two rails of §37 are the check, and they are applied before any unlink: the segment is not the active one, and its true `last_lsn` is strictly below the checkpoint frontier.
 
-- The metadata's `next_lsn` is greater than the segment's last LSN (the metadata has progressed past this segment).
-- The shard isn't currently recovering.
-- The checkpoint is recent (not stale).
-
-If any check fails, the deletion is skipped. The worker tries again next cycle.
+The source may additionally deny a single delete, in which case that segment is skipped and retried next cycle rather than failing the pass. There is no separate "is the shard recovering" test and no checkpoint-staleness test: recovery completes before the shard's receive loop starts, so the worker cannot run during it, and a stale checkpoint makes the worker delete *less*, never more.
 
 ### 44. The "rare failure" case
 
@@ -550,9 +467,9 @@ WAL retention is independent of snapshots. A snapshot may exist that includes th
 
 ### 46. The cleanup cost
 
-Per segment deletion: ~10-50 ms (for Linux's unlink + filesystem metadata update).
+Per segment the work is one `unlink`. A cycle also opens the WAL reader to list segments and reads one cached `u64` for the frontier.
 
-For a 1-minute cycle deleting 1-2 segments: negligible.
+No figure has been measured; `max_runtime` (2 s) bounds the cycle.
 
 ### 47. The "no deletions" path
 
@@ -565,12 +482,9 @@ For low-write shards, most cycles have nothing to delete.
 
 ### 48. The disk full prevention
 
-If the disk is filling, the system doesn't aggressively delete WAL — that would risk recoverability. Instead:
+If the disk is filling, nothing here deletes more aggressively — that would risk recoverability. The worker's rails do not relax under pressure, because nothing measures the pressure.
 
-- The system sheds load (rejects new writes).
-- The operator must address disk space.
-
-WAL retention is conservative; it prefers data safety over disk reclamation.
+Nor does Brain shed write load to protect disk space: when a shard saturates it parks its receive and requests queue in arrival order ([14.02 Writer Model](../14_concurrency/02_writer_model.md) §4). A full disk surfaces as a WAL flush failure, which latches the WAL broken for the life of the committer. Addressing disk space is the operator's job, and there is no automatic response to lean on.
 
 ### 49. The audit log itself
 

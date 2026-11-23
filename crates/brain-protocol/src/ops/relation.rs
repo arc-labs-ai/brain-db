@@ -276,7 +276,7 @@ impl RelationView {
                 .map(|b| MemoryId::from_be_bytes(*b))
                 .collect::<Vec<_>>(),
             EvidenceRefWire::Overflow(_) => {
-                return Err(RelationWireError::OverflowEvidenceNotSupported)
+                return Err(RelationWireError::OverflowEvidenceNotSupported);
             }
         };
 

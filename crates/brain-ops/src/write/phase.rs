@@ -1,10 +1,11 @@
 //! `Phase` — the irreducible mutation Brain's database supports.
 //!
 //! A [`Phase`] is the verb. Combine several into a [`super::Write`] and
-//! the writer applies them all against one `WriteTransaction`. The
-//! same enum is the WAL record body (encoded via rkyv) so live
-//! writes and crash recovery share one apply path. (The typed-graph
-//! `PhaseBody` opaque body is the exception: it is CBOR-encoded.)
+//! the writer applies them all against one `WriteTransaction`. Each
+//! phase maps to a WAL payload (`writer::wal_map::phase_to_wal_payload`)
+//! so live writes and crash recovery share one apply path. The entity,
+//! statement, schema and registry phases ride `WalPayload::PhaseBody`,
+//! whose body is rkyv-encoded.
 //!
 //! Design rules:
 //! - **Pre-allocated ids**: every id field travels inside the phase.
@@ -254,23 +255,25 @@ pub enum Phase {
         at_unix_nanos: u64,
     },
 
-    /// Mutate a memory's salience. Used by AccessBoost and Decay
-    /// strategies; also by the wire `UpdateSalience` op.
-    UpdateSalience {
-        id: MemoryId,
-        new_salience: Salience,
-    },
-
-    /// Mutate a memory's kind classification.
+    /// Mutate a memory's kind classification. No production submitter:
+    /// reclassification is an admin concern and `ADMIN_RECLASSIFY` is
+    /// refused on the wire.
     UpdateKind { id: MemoryId, new_kind: MemoryKind },
 
-    /// Mutate a memory's context.
+    /// Move a memory to another session, re-keying its timeline index
+    /// entry. No production submitter: `ADMIN_MOVE_MEMORY` is refused
+    /// on the wire.
     UpdateSession {
         id: MemoryId,
         new_session_id: SessionId,
     },
 
-    /// Replace a memory's embedding (used by `MigrateEmbeddings`).
+    /// Replace a memory's embedding. Apply only clears the row's STALE
+    /// flag — the vector reaches the HNSW through the writer's
+    /// pre-commit side-effect step, not through redb.
+    ///
+    /// No production submitter: `ADMIN_MIGRATE_EMBEDDINGS` is refused
+    /// on the wire.
     UpdateEmbedding {
         id: MemoryId,
         new_vector: Box<[f32; VECTOR_DIM]>,
@@ -349,8 +352,12 @@ pub enum Phase {
         at_unix_nanos: u64,
     },
 
-    /// Free physical storage for the given memory slots. Triggered by
-    /// the reclamation worker after grace period.
+    /// Evict the dedup fingerprint and the write-artifact bundle of
+    /// every memory holding one of these slots.
+    ///
+    /// No production submitter: the slot-reclamation worker does its own
+    /// teardown keyed by memory id. Slots are never reused, so nothing
+    /// frees arena bytes here either.
     ReclaimSlots { slots: Vec<u64> },
 
     /// Explicitly provision a space registry row under the write's
@@ -401,10 +408,14 @@ pub enum TombstoneTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TombstoneMode {
-    /// Soft tombstone — row remains for the grace period, slot
-    /// reclamation later zeroes the bytes.
+    /// Soft tombstone — the row stays for the grace period and the
+    /// slot-reclamation worker deletes it once grace expires. Revertible
+    /// until then.
     Soft,
-    /// Hard tombstone — zero bytes immediately, no grace.
+    /// Hard tombstone — the privacy escape hatch, irreversible and
+    /// without grace. Apply purges the plaintext, the artifact bundle
+    /// and the by-id vector row in the tombstone's own transaction;
+    /// the arena slot is zeroed at the shard/storage boundary.
     Hard,
 }
 
@@ -502,7 +513,6 @@ pub enum PhaseAck {
         already_active: bool,
     },
     Superseded(SupersedeTarget, SupersedeReplacementId),
-    SalienceUpdated,
     KindUpdated,
     ContextUpdated,
     EmbeddingUpdated,
@@ -585,7 +595,6 @@ impl Phase {
             Self::Tombstone { .. } => "tombstone",
             Self::RestoreMemory { .. } => "restore_memory",
             Self::Supersede { .. } => "supersede",
-            Self::UpdateSalience { .. } => "update_salience",
             Self::UpdateKind { .. } => "update_kind",
             Self::UpdateSession { .. } => "update_session",
             Self::UpdateEmbedding { .. } => "update_embedding",

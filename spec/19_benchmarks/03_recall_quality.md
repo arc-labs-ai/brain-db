@@ -2,6 +2,10 @@
 
 The accuracy and quality criteria for RECALL — the core operation that makes Brain useful.
 
+> **Every recall figure in this file is a target, not a measured result.** Brain carries no recall measurement: the sampled recall estimator is not wired, so `brain_hnsw_recall_estimate` is never emitted and the worker stamps a constant (§8).
+>
+> **A recall measurement is also not reproducible across ingests.** LLM extraction is part of the write path, so two ingests of the same corpus produce different derived indexes — different statements, different entity resolutions, different HyPE questions. Reads over a fixed index are exact and repeatable (§16); the index itself is not. Any recall-quality figure must name the ingest it came from, and two figures from two ingests of the same corpus are not comparable.
+
 ## 1. The metric
 
 Recall@K: of the true top-K results (computed by exhaustive search), how many does Brain's HNSW return?
@@ -16,6 +20,8 @@ If HNSW returns the perfect set: recall = 1.0. If it misses 2 out of 10: recall 
 
 ## 2. The targets
 
+> **Targets awaiting measurement, not observed results.**
+
 | Metric | Target |
 |---|---|
 | Recall@10 (default settings) | ≥ 0.95 |
@@ -23,7 +29,7 @@ If HNSW returns the perfect set: recall = 1.0. If it misses 2 out of 10: recall 
 | Recall@100 | ≥ 0.90 |
 | Recall@1 | ≥ 0.97 (top-1 should almost always be correct) |
 
-These are MUST for v1.
+These are benchmark-time targets, verified by measuring against an exhaustive baseline during a benchmark run. They are **advisory for v1.0** — [`06_complete_acceptance.md`](06_complete_acceptance.md) locks on the functional and operational criteria, not on these.
 
 ## 3. The conditions
 
@@ -48,34 +54,38 @@ For pathological cases (e.g., near-orthogonal vectors), recall may be lower. Suc
 
 ## 5. The "ef_search" tuning
 
-ef_search trades recall for latency:
+ef_search trades recall for latency.
 
-| ef_search | Recall@10 | Latency |
+> **The table is the expected shape of that trade-off — every cell is an estimate, not a measurement.** No row has been measured on any Brain corpus.
+
+| ef_search | Expected recall@10 | Expected latency |
 |---|---|---|
 | 32 | ~0.92 | ~2 ms |
 | 64 (default) | ~0.95 | ~3-5 ms |
 | 128 | ~0.98 | ~6-10 ms |
 | 256 | ~0.99 | ~12-20 ms |
 
-Brain ships with ef_search = 64. Operators can tune for their needs.
+Brain ships with `[hnsw] ef_search = 64`, and a per-query override is clamped to `[k, ef_search_max]` with `ef_search_max = 500`. An operator tuning this measures on their own corpus; the shipped `[hnsw] ef_factor` note says as much, recording that a small-corpus A/B moved one hand-authored set and did nothing for a larger generated one.
 
 ## 6. The "M" trade-off
 
-M (max edges per node) trades index size for quality:
+M (max edges per node) trades index size for quality.
 
-| M | Recall@10 | Index Size |
+> **Estimates, not measurements.** The recall column is ordinary HNSW behaviour at these parameters, not a figure measured on a Brain corpus.
+
+| M | Expected recall@10 | Index size |
 |---|---|---|
 | 8 | ~0.93 | small |
 | 16 (default) | ~0.95 | medium |
 | 32 | ~0.97 | large |
 | 64 | ~0.98 | very large |
 
-M=16 is a balance. Larger M for higher recall, smaller for memory savings.
+`m` is validated into `4..=64`, so those are the ends of the range. M=16 is the shipped balance: larger M for higher recall, smaller for memory savings.
 
 ## 7. The "post-rebuild" recall
 
 Right after a fresh build:
-- Recall: ~0.95-0.97 at default settings.
+- Target recall: ~0.95-0.97 at default settings. Expected, not measured.
 - This is the "best case" Brain offers.
 
 After many tombstones accumulate:
@@ -91,7 +101,9 @@ The maintenance worker wakes every 5 minutes, collects index statistics, and dec
 | tombstone ratio > 0.15 **or** recall estimate < 0.93 | schedule a rebuild soon |
 | otherwise | nothing |
 
-A rebuild streams the surviving `(MemoryId, vector)` pairs from an arena-backed source, folds in the live pending buffer so no concurrent write is lost, and publishes the result as a new epoch in one atomic swap.
+A runtime rebuild streams the surviving `(MemoryId, vector)` pairs **from redb**, folds in the live pending buffer so no concurrent write is lost, and publishes the result as a new epoch in one atomic swap.
+
+The substrate matters: it joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable write-time vector. **It is not the arena.** The arena is written only by WAL recovery at startup, so a live encode never reaches it and a runtime rebuild from the arena would silently drop every same-run memory (`crates/brain-server/src/shard/adapters.rs:179-193`). The arena is the substrate for exactly one rebuild — the memory HNSW's at boot, where the arena *is* the freshly-replayed image of every durable memory (`crates/brain-server/src/shard/mod.rs:3924-3940`). Every other derived index rebuilds from redb at boot and on demand alike (`crates/brain-server/src/shard/rebuild.rs:1-21`).
 
 ## 8. The recall-degradation check
 
@@ -106,7 +118,7 @@ Two consequences, and both matter when reading the targets in §2:
 
 ## 9. The "above 1M" recall
 
-At larger scales:
+Expected at larger scales, as targets:
 - 10M memories: recall ~0.92-0.94 at default settings.
 - 100M memories: recall depends heavily on data structure; may need larger M.
 
@@ -130,7 +142,7 @@ For the original text used during ENCODE:
 
 This is the "smoke test" — can Brain find what it stored?
 
-Tested: encode 1000 memories; query each with its original text; verify each returns the correct top-1.
+The check to run: encode 1000 memories; query each with its original text; verify each returns the correct top-1. Allow for the lexical group commit — a query racing it can rank the fresh memory out of the returned set even though it is in the semantic index (see [`01_correctness_and_durability.md`](01_correctness_and_durability.md) §7 of Durability Criteria).
 
 ## 12. The "near-duplicate" detection
 
@@ -186,19 +198,19 @@ Tested: FORGET 100 memories; verify they don't appear in queries.
 
 ## 18. The "quality regression" guarding
 
-In CI, quality is checked against baselines:
-- Build the index with the test dataset.
-- Compute recall on a query set.
-- Compare to the previous release.
-- If recall drops > 1% absolute: investigate.
+**No recall-quality check runs in CI.** CI runs the workspace test sweep, doctests, clippy, the doc build, miri on the storage layer and `cargo audit`. There is no job that builds an index over a fixed dataset, computes recall over a query set and compares it to a baseline, so a recall regression in the HNSW or the embedder is not caught automatically.
 
-Catches regressions in HNSW or embedder.
+The intended check, as a design goal: build the index from a fixed dataset, compute recall on a held query set, compare to the previous release, and investigate a drop above 1% absolute. Two things have to land first — a fixed dataset that survives the reproducibility problem in the note at the head of this file, and the sampled estimator of §8.
+
+What does exist is narrower and worth not confusing with this: the high-selectivity recall probe (`crates/brain-ops/tests/recall_probe.rs`), whose job is to compare the shared-index arm against the exact per-space arm, not to track recall release over release. Its light smoke arm runs in the normal sweep.
 
 ## 19. Quality vs Performance
 
-The defaults (M=16, ef_search=64) balance:
-- Recall ≥ 0.95 (acceptable).
-- Latency p99 ≤ 25 ms (acceptable).
+The defaults (M=16, ef_search=64) are chosen to balance two targets:
+- Recall ≥ 0.95.
+- Latency p99 ≤ 25 ms.
+
+Neither has been measured; the balance is a design choice, not a measured optimum.
 
 Tuning goes one way or the other:
 - For higher recall: more memory and longer search.

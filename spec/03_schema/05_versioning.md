@@ -35,9 +35,9 @@ SCHEMA_UPLOAD(text or programmatic) →
         new_version = current + 1
         write SCHEMA_VERSIONS_TABLE row (namespace, new_version)
         write SCHEMA_ACTIVE_VERSIONS_TABLE (namespace -> new_version)
-        write / adopt entity_type / predicate / relation_type rows
-          for new + changed definitions (delegates to the existing
-          17.3 / 18.3 intern paths)
+        write / adopt entity_type / kind / predicate / relation_type /
+          extractor rows for new definitions, through the same intern
+          paths the system-schema seed uses
         commit
     emit SchemaUpdated event
     return new_version
@@ -83,10 +83,18 @@ rejects; never half-merges.
 
 ### Idempotent re-upload
 
-If every item classifies as **Match** and the namespace already
-has an active version, `SCHEMA_UPLOAD` returns the current version
-without bumping. Operators can safely re-apply the same DSL after
-a deployment without producing a new version row.
+An upload is a no-op only when **both** halves of the test pass: every item
+classifies as **Match**, *and* the scope's stored source already carries the
+document. Then `SCHEMA_UPLOAD` returns the current version without bumping, so
+operators can safely re-apply the same DSL after a deployment without
+producing a new version row.
+
+The second half is load-bearing. `all_idempotent` is judged against the
+interned definition rows alone, and `SCHEMA_DROP` (§9a) narrows the stored
+source without touching every row the dropped item shared a registry with.
+Without the source test, re-uploading the full schema over a narrowed source
+classified as idempotent and was skipped, so the source stayed narrowed
+forever.
 
 ### Adoption of implicit definitions
 
@@ -100,9 +108,10 @@ for the open-vocabulary writes that landed before the schema. See
 
 ## 1b. `SchemaConflict` error shape
 
-The wire-level conflict error carries enough detail for an
-operator to fix the offending declaration without inspecting
-storage:
+The conflict carries enough detail for an operator to fix the offending
+declaration without inspecting storage. It is a server-side error variant, not
+a wire code of its own: it reaches the client as `InvalidArgument` (0x0040)
+with these parts in the message.
 
 ```rust
 SchemaConflict {
@@ -117,7 +126,8 @@ SchemaConflict {
 ```
 
 A conflict aborts the upload before any writer txn opens; nothing
-commits.
+commits. The first conflicting declaration wins — classification stops there
+rather than accumulating every conflict in the document.
 
 ## 1c. Entity-type scope
 
@@ -149,16 +159,21 @@ pub struct SchemaVersionRow {
     pub namespace: String,
     pub version: u32,
     pub uploaded_at_unix_nanos: u64,
-    pub source: Vec<u8>,                  // rkyv-archived AST blob
+    pub source: Vec<u8>,                  // serde_json::to_vec(&Schema)
     pub source_text: Option<String>,      // original DSL text if uploaded as such
     pub validator_version: u32,           // bump when validator changes shape
 }
 ```
 
 The `source` field carries the **parsed** AST as JSON
-(`serde_json::to_vec(&Schema)`); only the row envelope is rkyv.
-`source_text` is verbatim DSL source for round-trips back through
-the validator (e.g., re-validate under a newer validator version).
+(`serde_json::to_vec(&Schema)`); only the row envelope is rkyv, and the field is
+opaque bytes to redb. `source_text` is verbatim DSL source for round-trips back
+through the validator (e.g., re-validate under a newer validator version).
+
+The row carries no `space` field: the scope the document was uploaded at lives
+in the key, which is what keeps two spaces from overwriting each other's
+active pointer while their registries stay correctly separate.
+`VALIDATOR_VERSION` is 1.
 
 ### 2.2 `SCHEMA_ACTIVE_VERSIONS_TABLE`
 
@@ -175,8 +190,8 @@ at 7. `schema_active(rtxn, ns, space)` reads this directly; no scan.
 ### 2.3 Existing rows carry `schema_version`
 
 `EntityMetadata`, `PredicateDefinition`, `RelationTypeDefinition`,
-`StatementMetadata`, `RelationMetadata` already carry a
-`schema_version: u32` field from prior phases. The
+`StatementMetadata` and `RelationMetadata` each carry a
+`schema_version: u32`. The
 `schema_upload` path stamps newly-interned definitions with the
 **new** version; pre-existing definitions retain their original
 version (the field reflects "the version that first registered
@@ -281,7 +296,23 @@ bump the version counter; doesn't write any rows.
 
 If validation succeeds, returns the would-be next version number
 (`current + 1`) so the caller can reason about what `SCHEMA_UPLOAD`
-would assign. If validation fails, returns the error list.
+would assign. If validation fails, returns the error list with
+`would_be_version = 0`.
+
+It predicts the real upload rather than validating in a vacuum. It binds to the
+caller's own namespace before touching persisted state; it resolves the
+declaration space the same way an upload would; it resolves type references
+against that scope's already-declared types (so an incremental document is not
+refused for a type the server has); and it applies the same merged-source cap,
+under the same "a covered document grows nothing" guard. A dry run therefore
+never reports a document the upload would reject.
+
+`SCHEMA_UPLOAD` carries its own `dry_run` flag with the same effect, and that
+path additionally runs the merge classification first — a dry run that returned
+before classifying would report a conflicting document as an accepted next
+version. The flag differs from this opcode in one respect: an all-idempotent
+document reports the *current* version through `dry_run`, where
+`SCHEMA_VALIDATE` reports `current + 1`.
 
 ## 6. Canonical form
 
@@ -295,17 +326,21 @@ A round-trip `validate(parse(source_text)) == validate(parse(source_text'))`
 holds when the two texts only differ in whitespace / comments /
 trailing-comma punctuation.
 
-The `schema_upload` path **doesn't** dedupe — two consecutive
-uploads of structurally-identical schemas bump the version
-counter twice. A "no-op upload" suppression flag may be added
-if this becomes load-bearing.
+Two consecutive uploads of an identical document do **not** bump the version
+twice: the second is classified a no-op and returns the current version
+unchanged, under the two-part test in §1a. What is not deduped is two
+*different* source texts that parse to the same AST — the source test compares
+what the stored source declares, not its bytes, so a reformatted re-upload of
+an already-covered document is still a no-op, while a document adding anything
+bumps.
 
 ## 7. Wire surface
 
 Per [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md):
 
-- `SCHEMA_UPLOAD` (`0x0120`): additive-merge upload; returns new
-  version or `SchemaConflict` / validation errors.
+- `SCHEMA_UPLOAD` (`0x0120`): additive-merge upload; returns the new version,
+  or validation errors in the response body, or `InvalidArgument` carrying a
+  merge conflict.
 - `SCHEMA_GET` (`0x0121`): `(namespace, version)` → full
   `SchemaView` (parsed + canonical text).
 - `SCHEMA_LIST` (`0x0122`): `namespace` → version history (newest
@@ -423,11 +458,9 @@ no drop path (§1c) and are never removed.
    That answers `dropped = false` with the validator's findings in
    `validation_errors` — the same shape the not-declared case uses — and
    mutates nothing. It is emphatically **not** an internal error: the caller's
-   request caused it, the response field exists to carry the reasons, and
-   returning a generic engine fault instead sends whoever debugs it hunting a
-   fault that is not there. (This was the observed behaviour until it was
-   fixed: all three SDKs reported an opaque `502`, and only the gateway's log
-   carried the real message.)
+   request caused it, and the response field exists to carry the reasons. A
+   generic engine fault here sends whoever debugs it hunting a fault that is
+   not there, with the real message reachable only in the server's log.
 
 ### Re-validating a narrowed document
 
@@ -464,7 +497,7 @@ SchemaDropResponse {
     target_name:      String,
     dropped:          bool,  // false = nothing to drop (idempotent no-op)
     live_rows:        u32,   // orphaned rows the drop left, when forced
-    validation_errors: Vec<SchemaValidationError>,  // populated when re-validation refused the drop
+    validation_errors: Vec<SchemaValidationErrorWire>,  // populated when re-validation refused the drop
 }
 ```
 

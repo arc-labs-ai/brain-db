@@ -86,8 +86,9 @@ pub struct SessionMetadata {
     pub last_active_unix_nanos: u64,
     /// Optional caller-supplied display title.
     pub title: Option<String>,
-    /// Denormalized live memory count; display-only, reconciled by the
-    /// counter-reconcile maintenance worker.
+    /// Denormalized count of memories written under this session;
+    /// display-only. Incremented on write and never decremented, so a
+    /// forgotten memory still counts. No worker reconciles it.
     pub memory_count: u32,
 }
 

@@ -1,15 +1,16 @@
 # 09.06 Index Persistence & Recovery
 
-The three per-shard HNSW indexes (memory, statement, entity) hold **derived**
-state: every vector in them is reconstructable from durable source-of-truth —
-redb for the live set, with the arena as the boot-time image of it (§2a) — and
-the shard is always able to rebuild one from scratch. What differs is whether
-it has to.
+The five per-shard HNSW indexes — memory, entity, statement, HyPE question and
+statement-question — hold **derived** state: every vector in them is
+reconstructable from durable source-of-truth — redb for the live set, with the
+arena as the boot-time image of it (§2a) — and the shard is always able to
+rebuild one from scratch. What differs is whether it has to.
 
 The memory index has a graph snapshot, so its restart is a load plus a tail
-(§7). The entity index loads stored vectors and rebuilds its graph. The
-statement index rebuilds from text, in the background. This file specifies each
-path and the durability contract that makes it lossless.
+(§7). The entity index and the two question pools load stored vectors and
+rebuild their graphs. The statement index rebuilds from text, in the background.
+This file specifies each path and the durability contract that makes it
+lossless.
 
 ## 1. Why the graph is never maintained on disk
 
@@ -25,13 +26,22 @@ Recovery is then a pure function of durable state — load the most recent dump
 if there is a valid one, and derive the rest. See
 [`08.04 §8`](../08_storage/04_recovery.md).
 
-## 2. The three indexes
+## 2. The five indexes
 
 | Index | Source of truth | Restore path | Trigger |
 |---|---|---|---|
 | Memory HNSW | snapshot (preferred) + arena (boot fallback) | `SharedHnsw::load_snapshot` from the latest snapshot bundle; replay arena entries past `taken_at_lsn` into pending; re-tombstone ids redb now marks inactive. On any snapshot failure, full rebuild from the arena. | startup, synchronous, before serving |
 | Entity HNSW | `ENTITY_VECTORS_TABLE` (preferred) + `ENTITIES_TABLE.canonical_name` (fallback) | read stored vector for each live entity; re-embed canonical name when the row is absent | startup, synchronous, before serving |
+| HyPE question pool | `hype_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no LLM call | startup, synchronous, before serving |
+| Statement-question pool | `statement_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no templating | startup, synchronous, before serving |
 | Statement HNSW | `STATEMENTS_TABLE` (text) | seed the embed queue; `StatementEmbedWorker` repopulates the index | startup seeds the queue; worker repopulates in background |
+
+Only the memory index persists a graph; the other four are in-memory only and
+their files are never written. Each of the four is also reachable on demand
+through `POST /v1/rebuild?index=<target>&shard=N`, which accepts
+`memory_hnsw`, `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`, `all`,
+`tantivy_memory` and `tantivy_statement`. **There is no statement-HNSW rebuild
+target** — the statement corpus is refilled only by re-seeding its embed queue.
 
 Entity vectors are persisted at write time by the resolver (see §6) so the
 common path is a pure redb read with zero embedder calls. The fallback fires
@@ -119,10 +129,10 @@ The snapshot binds a `taken_at_lsn` — the checkpoint's durable LSN — so reco
 knows the WAL position past which arena entries must be replayed into the
 pending buffer to bring the loaded main forward.
 
-**When the dump happens.** The snapshot worker takes one snapshot per cycle,
-on `workers.snapshot_interval_sec` — 3600 s in code, 21600 s in the shipped
-configs — and skips its first tick so a freshly spawned shard does not snapshot
-an empty index. Taking it brackets a checkpoint and then lays out a bundle
+**When the dump happens.** The snapshot worker takes one snapshot per cycle, on
+`[workers] snapshot_interval_sec` — 3600 s both as the compiled default and in
+both shipped configs — and skips an empty-HNSW shard so a freshly spawned shard
+does not snapshot nothing. Taking it brackets a checkpoint and then lays out a bundle
 directory, and the graph dump is part of the **bundle**: the checkpoint sequence
 itself — CHECKPOINT_BEGIN, msync the arena, CHECKPOINT_END — contains no index
 step. The triple is written after CHECKPOINT_END, beside the reflinked
@@ -147,3 +157,8 @@ Entity-vector persistence (§6) is the analogous mechanism for the entity HNSW,
 without the graph dump — the entity index rebuilds the graph from stored
 vectors. A statement-vector / graph snapshot is a possible future
 optimization; today's statement HNSW restores via the embed queue.
+
+---
+
+*Continue to [`07_hnsw_pq.md`](07_hnsw_pq.md) for product quantization, then
+[`08_failure_modes.md`](08_failure_modes.md) for failure modes.*

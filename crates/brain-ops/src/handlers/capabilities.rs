@@ -13,12 +13,11 @@
 //!   error, so by the time we get here `Enabled` means a working
 //!   encoder).
 //! * `pattern_extractor` / `classifier_extractor` / `llm_extractor` —
-//!   the registry's tier gate is `Enabled` for the matching tier
-//!   AND at least one wired extractor of that kind is registered.
-//!   Returning `false` for "gated enabled but no wired row" tells
-//!   the client the capability is mute, even though the operator
-//!   opted in — useful diagnostic surface for "API key missing"
-//!   style misconfigurations.
+//!   the registry holds at least one enabled extractor of that kind.
+//!   Extraction is always-on; there is no per-tier operator gate. The
+//!   LLM bit additionally requires the row to be *wired*: a degraded
+//!   row (no API key, unknown model) stays registered for diagnostics
+//!   but reports `false`, which tells the client the tier is mute.
 //! * `schema_namespaces` — the namespaces with an active schema version
 //!   on the shard, filtered to the caller's OWN (effective) namespace, so
 //!   the result is `[]` or `[caller_namespace]`. A shared shard hosts many
@@ -26,12 +25,10 @@
 //!   tenant roster to any authenticated caller. Under `act_as` the caller
 //!   is the effective (delegated) identity, so a gateway sees exactly the
 //!   tenant it is acting for. Excludes the always-on `brain` system
-//!   namespace (as the wire doc has always promised — it was previously
-//!   listed) and empty-string entries.
-//! * `vector_dim` — the embedder's output dimensionality (currently
-//!   384 for BGE-small). Hard-coded to the substrate constant so the
-//!   wire response stays accurate even when the dispatcher is a
-//!   per-shard stub (tests).
+//!   namespace and empty-string entries.
+//! * `vector_dim` — the embedder's output dimensionality, 384. Carried
+//!   as a constant here so the wire response stays accurate even when
+//!   the dispatcher is a per-shard stub (tests).
 
 use brain_core::ExtractorKind;
 use brain_metadata::schema::store::schema_namespaces;
@@ -43,10 +40,9 @@ use brain_protocol::envelope::response::{
 use crate::context::{CrossEncoderSlot, OpsContext};
 use crate::error::OpError;
 
-/// Embedder output dimensionality. Mirrors `brain_embed::VECTOR_DIM`
-/// (384 for BGE-small). Kept as a local constant so this crate doesn't
-/// have to depend on `brain-embed`; the value is part of Brain's
-/// substrate contract and shouldn't change underneath us.
+/// Embedder output dimensionality, mirroring `brain_embed::VECTOR_DIM`.
+/// Part of Brain's substrate contract: a client reads it to size the
+/// vectors it sends on the `ENCODE_VECTOR_DIRECT` path.
 const VECTOR_DIM_U16: u16 = 384;
 
 /// `caller_namespace` is the AUTH-bound (or, under `act_as`, effective)

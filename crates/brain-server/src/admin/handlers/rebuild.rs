@@ -2,8 +2,8 @@
 //!
 //! Routes:
 //! - `POST /v1/rebuild-ann[?shard=N]` → 201 +
-//!   `{"entries":N,"elapsed_ms":N,"shard":N}` — memory-HNSW alias,
-//!   kept for back-compat.
+//!   `{"entries":N,"elapsed_ms":N,"shard":N}` — rebuilds the memory
+//!   HNSW; the same work as `?index=memory_hnsw`.
 //! - `POST /v1/rebuild?index=<target>[&shard=N]` → 201 +
 //!   `{"index":"<target>","entries":N,"elapsed_ms":N,"shard":N}` —
 //!   rebuild any derived index from authoritative redb state. Unknown
@@ -26,7 +26,8 @@ use crate::admin::util::{json_response, text_response};
 use crate::admin::AdminState;
 use crate::shard::rebuild::RebuildTarget;
 
-/// `POST /v1/rebuild-ann` — memory-HNSW alias (back-compat).
+/// `POST /v1/rebuild-ann` — rebuild the memory HNSW. Same work as
+/// `POST /v1/rebuild?index=memory_hnsw`.
 pub async fn handle(
     req: Request<Incoming>,
     state: Arc<AdminState>,

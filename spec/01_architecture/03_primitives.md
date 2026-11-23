@@ -43,7 +43,7 @@ The vector's durable home on this path is redb, not the vector arena; see [`04_l
 
 The `request_id` is a client-supplied 16-byte identifier (UUIDv7 recommended) used for idempotency. Retrying an `ENCODE` with the same `request_id` is a no-op: the server returns the existing `memory_id` without re-encoding.
 
-The idempotency horizon is configurable, and the default is **24 hours** — one window for every operation, substrate and typed-graph alike. Retries delayed beyond the horizon may be treated as new operations. The record is durable: the idempotency row commits in the same transaction as the write it describes, so a restart between the two is unreachable and a replay after it still returns the original response. A small in-memory cache fronts the table to keep same-shard replays cheap; a miss there falls through to the durable row. Bulk eviction of expired rows is a background worker's job. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.4.2 for the deduplication mechanism.
+The idempotency horizon is **24 hours**, and it is a constant rather than a knob — one window for every operation, substrate and typed-graph alike. The write path stamps that TTL on every row; what an operator can tune is `workers.idempotency_cleanup_interval_sec`, how often expired rows are swept, not how long a row is honoured. Retries delayed beyond the horizon may be treated as new operations. The record is durable: the idempotency row commits in the same transaction as the write it describes, so a restart between the two is unreachable and a replay after it still returns the original response. A small in-memory cache fronts the table to keep same-shard replays cheap; a miss there falls through to the durable row. Bulk eviction of expired rows is a background worker's job. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) §4.4.2 for the deduplication mechanism.
 
 ### 1.3 Salience hint
 
@@ -107,15 +107,15 @@ For small `top_k` (≤ 10), Brain may emit all results in a single frame. Client
 
 ### 2.5 Latency
 
-Latency budget (CPU):
+Cost composition (CPU):
 
-- Embedding the cue: 5–10 ms (cache hit: <0.001 ms).
+- Embedding the cue — the dominant term, and the only one above a millisecond. A cue cache hit removes it outright (<0.001 ms).
 - Strategy selection: <0.001 ms.
 - HNSW search: 0.1–1 ms.
 - Filtering and ranking: 0.005–0.05 ms.
 - Response framing: 0.005–0.02 ms.
 
-Total p50: ~8 ms (CPU). p99: ~20 ms. Embedding remains the dominant cost; cue caches help significantly for repeated queries.
+No total is quoted here, because the dominant term does not carry across deployments: a single-text BGE-small pass is set by the host's CPU, by the cue's token count — attention is quadratic in it — and by the intra-op width the machine derives from `cores ÷ shards`, which is one thread per shard at the default shard count. The measured reference figures and the harness that produces them are in [`../07_embedding/02_inference_pipeline.md`](../07_embedding/02_inference_pipeline.md) §18–§19; every percentile named for this path elsewhere in the spec is a design target, not a measurement. The cue cache is the one lever that changes the composition rather than the constant.
 
 ### 2.6 Position in the architecture
 
@@ -266,7 +266,7 @@ When a memory is forgotten, its outgoing edges are gone (they're owned by the so
 
 ### 5.5 Decay vs FORGET
 
-`FORGET` is explicit, agent-initiated removal. There is also a *passive* form of forgetting — **decay** — handled by background workers without agent intervention. Decay lowers salience over time according to the Ebbinghaus forgetting curve; memories below a threshold are eligible for eviction during consolidation.
+`FORGET` is explicit, agent-initiated removal, and it is the **only** thing that removes a memory. There is also a *passive* form of forgetting — **decay** — handled by background workers without agent intervention. Decay lowers salience over time according to the Ebbinghaus forgetting curve, but it clamps at a floor and deletes nothing: a decayed memory stays queryable at the floor indefinitely. No threshold makes a memory eligible for removal, and consolidation never retires its sources.
 
 Decay is not a cognitive primitive — the agent doesn't trigger it — but it is part of Brain's behavior. Documented in [15. Background Workers](../15_background_workers/00_purpose.md).
 

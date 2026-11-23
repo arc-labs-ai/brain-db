@@ -41,11 +41,15 @@ The DSL is designed for:
 
 ## Format
 
-Schema is a single document, typically `schema.brain`, parsed by Brain at upload time:
+Schema is a single document, typically `schema.brain`, parsed by Brain at upload
+time. One uploaded document is capped at 1 MiB, and the merged source the scope
+would hold afterwards is capped at one frame payload less its response envelope
+— `SCHEMA_GET` returns the whole merged source in one body and takes no limit,
+so a source that cannot be framed is a schema that can never be read back. Only
+a document that grows the stored source is measured against the second cap.
 
 ```
 # Schema for a CRM-like memory database
-# Version 1, 2026-05-23
 
 namespace acme
 
@@ -125,8 +129,8 @@ define extractor preferences {
     """
     examples: [
         {
-            input: "Priya likes async meetings"
-            output: [{"subject": "Priya", "predicate": "prefers", "object": "async meetings", "confidence": 0.9}]
+            "input": "Priya likes async meetings",
+            "output": [{"subject": "Priya", "predicate": "prefers", "object": "async meetings", "confidence": 0.9}]
         }
     ]
     model: "claude-haiku-4-5"
@@ -146,10 +150,12 @@ define extractor reporting_lines {
 ## Grammar (simplified)
 
 ```
-schema       := (namespace_decl | definition)*
+schema       := (namespace_decl | use_decl | definition)*
 namespace_decl := "namespace" identifier
+use_decl     := "use" qualified_identifier
 
 definition   := entity_type_def
+              | kind_def
               | predicate_def
               | relation_type_def
               | extractor_def
@@ -160,19 +166,33 @@ attributes   := "attributes" "{" attribute_decl* "}"
 attribute_decl := identifier ":" attr_type attr_modifier*
 attr_type    := "text" | "number" | "bool" | "date" | "timestamp"
               | "enum" "[" identifier_list "]"
-              | "ref<" identifier ">"
+              | "ref" "<" identifier ">"
 attr_modifier := "required" | "optional" | "unique" | "indexed"
               | "default" literal
 
-predicate_def := "define" "predicate" identifier "{"
-                    "kind:" statement_kind
-                    "object:" object_type
-                 "}"
+predicate_def := "define" "predicate" identifier "{" predicate_field+ "}"
+predicate_field := "kind:" statement_kind
+              | "subject:" subject_type
+              | "object:" object_type
+              | "stateful:" bool
+              | "description:" string
+              | "retention:" duration
 statement_kind := "Fact" | "Preference" | "Event"
+              | "Attribute" | "Relation" | "Directive" | "Any"
+subject_type := "Entity<" identifier ">" | "Any"
 object_type  := "Value<" attr_type ">"
               | "Entity<" identifier ">"
               | "Memory"
               | "Statement"
+              | "Any"
+
+kind_def     := "define" "kind" identifier "{" kind_field+ "}"
+kind_field   := "cardinality:" ("single" | "set")
+              | "temporal:" ("state" | "event" | "none")
+              | "object:" "[" object_kind_list "]"
+              | "polarity:" bool
+              | "hint:" string
+object_kind  := "entity" | "value" | "time" | "quantity" | "list"
 
 relation_type_def := "define" "relation_type" identifier "{"
                        "from:" identifier
@@ -180,6 +200,7 @@ relation_type_def := "define" "relation_type" identifier "{"
                        ("cardinality:" cardinality)?
                        ("symmetric:" bool)?
                        ("properties" "{" attribute_decl* "}")?
+                       ("description:" string)?
                      "}"
 cardinality  := "one-to-one" | "one-to-many" | "many-to-one" | "many-to-many"
 
@@ -189,26 +210,53 @@ extractor_def := "define" "extractor" identifier "{"
                     (extractor_specific_fields)*
                  "}"
 extractor_kind := "pattern" | "classifier" | "llm"
+target_decl  := "entity" identifier
+              | "statement" statement_kind
+              | "relation" identifier
+              | "entity_or_statement"
 ```
 
 The full grammar (with whitespace, comments, escapes) lives in [`01_grammar.md`](01_grammar.md).
+The authoritative form is the pest grammar at
+`crates/brain-protocol/src/schema/grammar.pest`; the field lists above are the
+same tokens in EBNF shape.
+
+A statement kind appears in two places in the DSL and means two different
+things. On a predicate, `kind:` is one of the six built-in kinds (or `Any`) and
+constrains what object shapes the predicate accepts. `define kind` declares a
+**new** kind by its behaviour — cardinality, temporal model, accepted object
+shapes, polarity — and may not reuse a built-in name. Statement semantics and
+supersession come from the kind, never from a pre-seeded predicate list.
 
 ## Validation rules
 
 Brain validates a schema before accepting it:
 
-### Syntactic
-- Parses without error.
-- All referenced types resolve (e.g., `from: Person` requires `Person` to be defined).
-- Predicate object types are consistent with the predicate's kind.
-- Extractor targets reference defined entity types, predicates, or relation types.
+The validator is a pure function over the parsed AST: no I/O, no reads of the
+prior version. It accumulates every error before returning.
 
-### Semantic
-- No two entity types with the same name in the same namespace.
-- No duplicate predicates.
-- No circular `ref<>` chains in entity attributes (e.g., Person.boss: ref<Person>.boss... is OK; A.refs B and B.refs A in attributes is OK but should be relations, warning).
-- Extractor model references resolve (e.g., `model: "claude-haiku-4-5"` must be a registered model).
-- LLM extractor prompts under length cap (default 4096 chars).
+### Structural
+- Parses without error.
+- A `namespace` is declared, matches `[a-z][a-z0-9_]*`, is at most 32 bytes, and is not the reserved `brain`.
+- Every referenced entity type resolves — to a declaration in this document, to one the target scope already declares (the seeded `brain:` types included), or to the literal `Any`.
+- Predicate `kind:` and `object:` are compatible, and a `subject: Entity<T>` resolves.
+- Extractor `target:` resolves when it names an entity type or a relation type.
+- A `pattern` extractor declares at least one pattern; `classifier` and `llm` declare a `model:`; `llm` also declares a `prompt:`.
+- No extractor field appears twice.
+- `confidence` and `confidence_threshold` are in `[0, 1]`.
+
+### Naming and attributes
+- No two declarations of the same kind share a name within one document — entity types, kinds, predicates, relation types and extractors are each checked separately.
+- A declared type name is at most 128 bytes; an attribute name matches `[a-z][a-z0-9_]*` and is at most 64 bytes. Both bounds exist because the names become redb keys.
+- A `unique` modifier on a `ref<...>` attribute is refused — uniqueness across entity references is the relation cardinality's job.
+- A `default` literal must match the attribute's declared type.
+- `symmetric: true` is only valid with `one-to-one` or `many-to-many` cardinality.
+- A `define kind` name matches `[a-z][a-z0-9_]*` and may not collide with a built-in kind name.
+
+The validator checks declarations, not the world they will run in. It does not
+resolve an extractor's `model:` against any registry, does not bound a prompt's
+length, and does not trace `ref<>` chains — the seeded `brain:llm_predicate`
+prompt is itself far longer than any such bound would allow.
 
 ### Merge classification (when a declaration already exists)
 
@@ -222,8 +270,10 @@ opens:
   upload where every item is idempotent returns the current version without
   bumping it.
 - A declaration that exists with different constraints — a predicate's `kind`
-  or object range, for instance: **conflict**. `SCHEMA_CONFLICT` aborts the
-  whole upload and the previous active version stays live.
+  or object range, for instance: **conflict**. The whole upload aborts before
+  any write transaction opens and the previous active version stays live. The
+  refusal reaches the client as `InvalidArgument` (0x0040), carrying the
+  declaration kind, its name, the namespace, and the field-level diff.
 
 Removal is not expressible through `SCHEMA_UPLOAD` at all: a type absent from
 a document is simply not mentioned, not dropped. The destructive path is the
@@ -258,7 +308,7 @@ version it was extracted under, which is what makes the old row interpretable
 rather than merely tolerated.
 
 Re-aligning the memories behind those rows is a separate, opt-in act.
-`reextract_on_schema_change` is **off** by default — spending a tenant's model
+`[workers.extractor] reextract_on_schema_change` is **off** by default — spending a tenant's model
 budget is not a default — so the migration worker reports how many memories
 fall outside the new vocabulary and leaves the decision with the operator, who
 runs the admin `EXTRACT_BACKFILL` op. Turning the knob on has the worker

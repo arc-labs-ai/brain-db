@@ -16,11 +16,23 @@
 //! `0x002N → 0x00AN`; typed-graph follows the same convention: e.g.
 //! `0x0130 ENTITY_CREATE` (req) ↔ `0x01B0 ENTITY_CREATE_RESP`.
 //!
-//! ## Reserved ranges
+//! ## Unallocated ranges
 //!
-//! Reserved (low byte) inside the `0x00xx` namespace: `0x70–0x7F`
-//! (server-bound, open for future ops) and `0xF0–0xFE` (client-bound,
-//! reserved future).
+//! Inside the `0x00xx` namespace the low bytes still unallocated are
+//! `0x7A–0x7F` (server-bound) and `0xFA–0xFE` (client-bound). `0x00FF`
+//! is `Error` and is not part of that run.
+//!
+//! ## Opcodes with no operation behind them
+//!
+//! An opcode in this table decodes; it does not follow that the server
+//! implements it. Four embedding-layer admin pairs —
+//! [`Opcode::AdminTokenizeReq`], [`Opcode::AdminRegisterModelReq`],
+//! [`Opcode::AdminAbortMigrationReq`] and
+//! [`Opcode::AdminRetireFingerprintReq`], with their `*Resp`
+//! counterparts at `0x00EA–0x00ED` — exist only here. None has a
+//! `RequestBody` variant, a dispatch arm or a handler, so a client
+//! cannot construct a request for one and the server cannot serve one.
+//! A client must not treat their presence as a capability.
 
 use crate::error::ProtocolError;
 
@@ -110,8 +122,9 @@ pub enum Opcode {
     AdminReclassifyResp = 0x00E8,
     AdminListTombstonedReq = 0x0069,
     AdminListTombstonedResp = 0x00E9,
-    // Embedding-layer admin ops (handler implementations pending — wire
-    // surface allocated alongside the canonical admin range).
+    // Embedding-layer admin ops. These four pairs have no `RequestBody`
+    // variant and no handler anywhere: the discriminants are reserved
+    // and nothing serves them. See the module header.
     AdminTokenizeReq = 0x006A,
     AdminTokenizeResp = 0x00EA,
     AdminRegisterModelReq = 0x006B,
@@ -157,6 +170,18 @@ pub enum Opcode {
     LlmCredentialDeleteResp = 0x00F8,
     LlmCredentialVerifyReq = 0x0079,
     LlmCredentialVerifyResp = 0x00F9,
+
+    // Tenant embedding credentials (0x007A-0x007C). A tenant brings their
+    // own embedding key and every write and every semantic read bills to
+    // it. Separate from the LLM-credential ops above because the shapes
+    // differ in the one way that matters: these carry no model, since a
+    // shard's index holds vectors from exactly one embedding model.
+    EmbedCredentialPutReq = 0x007A,
+    EmbedCredentialPutResp = 0x00FA,
+    EmbedCredentialGetReq = 0x007B,
+    EmbedCredentialGetResp = 0x00FB,
+    EmbedCredentialDeleteReq = 0x007C,
+    EmbedCredentialDeleteResp = 0x00FC,
 
     // Errors
     Error = 0x00FF,
@@ -379,6 +404,12 @@ impl Opcode {
             0x00F8 => Self::LlmCredentialDeleteResp,
             0x0079 => Self::LlmCredentialVerifyReq,
             0x00F9 => Self::LlmCredentialVerifyResp,
+            0x007A => Self::EmbedCredentialPutReq,
+            0x00FA => Self::EmbedCredentialPutResp,
+            0x007B => Self::EmbedCredentialGetReq,
+            0x00FB => Self::EmbedCredentialGetResp,
+            0x007C => Self::EmbedCredentialDeleteReq,
+            0x00FC => Self::EmbedCredentialDeleteResp,
 
             0x00FF => Self::Error,
 
@@ -679,6 +710,12 @@ mod tests {
         (0x00F8, Opcode::LlmCredentialDeleteResp),
         (0x0079, Opcode::LlmCredentialVerifyReq),
         (0x00F9, Opcode::LlmCredentialVerifyResp),
+        (0x007A, Opcode::EmbedCredentialPutReq),
+        (0x00FA, Opcode::EmbedCredentialPutResp),
+        (0x007B, Opcode::EmbedCredentialGetReq),
+        (0x00FB, Opcode::EmbedCredentialGetResp),
+        (0x007C, Opcode::EmbedCredentialDeleteReq),
+        (0x00FC, Opcode::EmbedCredentialDeleteResp),
         // Errors
         (0x00FF, Opcode::Error),
         // Typed-graph — schema
@@ -784,12 +821,12 @@ mod tests {
             Opcode::from_u16(0x0000),
             Err(ProtocolError::UnknownOpcode(0x0000))
         ));
-        // 0x007A is still-unassigned in the server-bound range of the 0x00xx
+        // 0x007D is still-unassigned in the server-bound range of the 0x00xx
         // namespace (the registry ops occupy 0x70–0x75, the LLM-credential
-        // ops 0x76–0x79).
+        // ops 0x76–0x79, the embedding-credential ops 0x7A–0x7C).
         assert!(matches!(
-            Opcode::from_u16(0x007A),
-            Err(ProtocolError::UnknownOpcode(0x007A))
+            Opcode::from_u16(0x007D),
+            Err(ProtocolError::UnknownOpcode(0x007D))
         ));
         // 0x013A is a not-yet-assigned typed-graph entity opcode.
         assert!(matches!(

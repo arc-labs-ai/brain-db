@@ -1,9 +1,11 @@
 //! `predicates` table — interned predicate registry.
 //!
 //! The row carries `kind_constraint`, `object_type_constraint_byte`,
-//! `schema_version`, and `description`, plus a `predicates_by_qname`
-//! lookup index. The schema DSL populates user predicates at
-//! `SCHEMA_UPLOAD` time; built-ins are seeded by the substrate.
+//! `schema_version`, and `description`. A `predicates_by_scope` index
+//! resolves `(qname, space)` to a `PredicateId`. The schema DSL
+//! populates user predicates at `SCHEMA_UPLOAD` time; the system schema
+//! seeds the five `behavior_*` predicates, and every other predicate is
+//! interned on demand from an open-vocabulary write.
 
 use crate::impl_redb_rkyv_value;
 use brain_core::PredicateId;
@@ -96,9 +98,9 @@ pub const PREDICATE_EMBEDDINGS_TABLE: TableDefinition<'static, u32, &[u8]> =
 ///
 /// Encoded as a single byte (`origin_byte` below) plus a payload word:
 /// for `SchemaDeclared(v)` the word holds the schema version; for
-/// `ImplicitFromWrite { first_seen_lsn }` it holds the LSN. Implicit
-/// rows still carry `schema_version = 0` in the legacy field so query
-/// code that filters by version naturally skips them.
+/// `ImplicitFromWrite { first_seen_lsn }` it holds the LSN. An implicit
+/// row carries `schema_version = 0`, so query code that filters by
+/// version skips it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaOrigin {
     /// Predicate was registered through `SCHEMA_UPLOAD` for the
@@ -159,8 +161,10 @@ impl SchemaOrigin {
 /// [`PREDICATES_BY_SCOPE_TABLE`] writes inside `predicate_intern`.
 ///
 /// `kind_constraint`: `0` means "any kind allowed", else `1=Fact /
-/// 2=Preference / 3=Event` (matching [`StatementKind::as_u8`] offset by
-/// 1). `object_type_constraint_byte`: `0` means "any object type", else
+/// 2=Preference / 3=Event / 4=Attribute / 5=Relation / 6=Directive`
+/// (matching [`StatementKind::as_u8`] offset by 1). User-declared
+/// `Custom` kinds are never used as a predicate constraint.
+/// `object_type_constraint_byte`: `0` means "any object type", else
 /// `1=Entity / 2=Value / 3=Memory / 4=Statement` (matches
 /// `StatementObject::discriminant()` offset by 1).
 /// `object_entity_type_id` narrows the `Entity` case to one declared
@@ -207,10 +211,10 @@ impl PredicateDefinition {
         PredicateId::from(self.predicate_id)
     }
 
-    /// Build a redb row from the brain-core value type. The origin
-    /// defaults to `SchemaDeclared` at the predicate's `schema_version`
-    /// — the legacy entry point used by `predicate_intern` (schema-
-    /// driven). Open-vocabulary writes go through
+    /// Build a redb row from the brain-core value type, stamping the
+    /// origin as `SchemaDeclared` at the predicate's `schema_version`.
+    /// This is the schema-driven path `predicate_intern` takes;
+    /// open-vocabulary writes go through
     /// [`Self::from_predicate_with_origin`].
     #[must_use]
     pub fn from_predicate(p: &Predicate, created_at_unix_nanos: u64) -> Self {
@@ -271,8 +275,10 @@ impl PredicateDefinition {
     }
 }
 
-/// `0 → None` / `1 → Fact / 2 → Preference / 3 → Event`. Unknown
-/// bytes collapse to `None` (forwards-compatible).
+/// `0 → None` / `1 → Fact / 2 → Preference / 3 → Event /
+/// 4 → Attribute / 5 → Relation / 6 → Directive`. Every other byte
+/// collapses to `None`: a user-declared `Custom` kind is never a
+/// predicate constraint.
 #[must_use]
 pub fn decode_kind_constraint(b: u8) -> Option<StatementKind> {
     match b {

@@ -1,8 +1,8 @@
-//! — default consolidation prompt builder.
+//! The consolidation prompt builder.
 //!
-//! Both adapters share the same prompt today. Operators wanting
-//! a custom prompt set `cfg.summarizer.prompt_template` (a v2
-//! follow-up). v1 hard-codes the spec's example.
+//! Both summarizer adapters use this one prompt. It is hard-coded:
+//! `[summarizer]` carries no prompt knob, so there is nothing an
+//! operator can override.
 
 #![cfg(target_os = "linux")]
 

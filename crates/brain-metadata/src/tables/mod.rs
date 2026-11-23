@@ -1,7 +1,9 @@
-//! redb table definitions and value types, one module per table.
+//! redb table definitions and value types, one module per domain.
 //!
-//! The catalog is 13 domain tables plus one internal `__schema_meta`
-//! from [`crate::storage_version`].
+//! Most of the catalog shares the main metadata database, alongside the
+//! internal `__schema_meta` row from [`crate::storage_version`].
+//! `api_keys` / `api_keys_by_space`, `llm_credentials` and the LLM
+//! response cache each live in their own redb file.
 
 pub mod api_keys;
 pub mod audit;
@@ -25,7 +27,6 @@ pub mod memory_artifacts;
 pub mod memory_vector;
 pub mod merge;
 pub mod merge_review_queue;
-pub mod model_fingerprint;
 pub mod namespace;
 pub mod next_lsn;
 pub mod predicate;
@@ -91,14 +92,20 @@ macro_rules! impl_redb_rkyv_value {
     };
 }
 
-/// Open every main-metadata-DB table inside `wtxn` so redb materializes
-/// them. After this returns, every read path can call `open_table(T)`
-/// without a `TableDoesNotExist` fallback — the contract enforced by
+/// Open the main-metadata-DB tables listed below inside `wtxn` so redb
+/// materializes them. After this returns, a read path may call
+/// `open_table(T)` on any of them without a `TableDoesNotExist`
+/// fallback — the contract enforced by
 /// [`crate::storage_version::open_or_init_schema`].
 ///
-/// Tables that live in their own redb files (api_keys, llm_cache)
-/// self-init inside their own `open()` constructors and are NOT listed
-/// here.
+/// Not every table in the main database is listed. `entity_types_by_scope`,
+/// `memory_vectors`, `memory_artifacts`, `predicate_review_queue` and the
+/// two `hype_*` tables are created by their first write, so their readers
+/// keep a `TableDoesNotExist` arm.
+///
+/// Tables that live in their own redb files (api_keys, llm_credentials,
+/// llm_cache) self-init inside their own `open()` constructors and are
+/// NOT listed here.
 pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::redb::TableError> {
     use audit::{
         ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
@@ -109,7 +116,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use entity::{
         ENTITIES_TABLE, ENTITY_ALIASES_TABLE, ENTITY_BY_CANONICAL_NAME_TABLE, ENTITY_BY_TYPE_TABLE,
-        ENTITY_MENTIONS_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+        ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
     };
     use entity_type::ENTITY_TYPES_TABLE;
     use extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -123,7 +130,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use memory::{MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE};
     use merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
     use merge_review_queue::{MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE};
-    use model_fingerprint::MODEL_FINGERPRINTS_TABLE;
     use namespace::{NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
     use next_lsn::NEXT_LSN_TABLE;
     use predicate::{
@@ -167,7 +173,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
     let _ = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
-    let _ = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
@@ -187,7 +192,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW)?;
     let _ = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
     let _ = wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
-    let _ = wtxn.open_table(MODEL_FINGERPRINTS_TABLE)?;
     let _ = wtxn.open_table(NAMESPACES_TABLE)?;
     let _ = wtxn.open_table(NAMESPACE_BY_NAME_TABLE)?;
     let _ = wtxn.open_table(NEXT_LSN_TABLE)?;
@@ -224,7 +228,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
 #[cfg(all(test, not(miri)))]
 pub(crate) fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
     let db = redb::Database::create(dir.path().join("test.redb")).expect("create redb");
-    // Materialize every table once on creation so read-only tests
+    // Materialize the listed tables once on creation so read-only tests
     // (counting rows on empty tables, missing-key lookups, etc.)
     // don't trip TableDoesNotExist. Re-opening an existing table is a
     // no-op, so this stays idempotent across repeated calls.

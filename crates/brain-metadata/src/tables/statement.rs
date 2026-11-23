@@ -1,13 +1,16 @@
-//! Statement family — 8 tables.
+//! Statement family — 11 tables.
 //!
-//! - [`STATEMENTS_TABLE`]                  — primary `StatementId → StatementMetadata`.
-//! - [`STATEMENTS_BY_SUBJECT_TABLE`]       — subject-anchored secondary.
-//! - [`STATEMENTS_BY_PREDICATE_TABLE`]     — predicate-anchored secondary.
-//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`] — object-side reverse index.
-//! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]    — time-range Event queries.
-//! - [`STATEMENTS_BY_EVIDENCE_TABLE`]      — reverse: which statements derive from memory M.
-//! - [`STATEMENT_CHAIN_TABLE`]             — supersession-chain traversal.
-//! - [`EVIDENCE_OVERFLOW_TABLE`]           — long evidence lists that don't fit inline.
+//! - [`STATEMENTS_TABLE`]                   — primary `StatementId → StatementMetadata`.
+//! - [`STATEMENTS_BY_SUBJECT_TABLE`]        — subject-anchored secondary.
+//! - [`STATEMENTS_BY_PREDICATE_TABLE`]      — predicate-anchored secondary.
+//! - [`STATEMENTS_BY_SUBJECT_ID_TABLE`]     — subject-anchored keyset-pagination resume.
+//! - [`STATEMENTS_BY_PREDICATE_ID_TABLE`]   — predicate-anchored keyset-pagination resume.
+//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — object-side reverse index.
+//! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]     — time-range Event queries.
+//! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
+//! - [`STATEMENT_CHAIN_TABLE`]              — supersession-chain traversal.
+//! - [`EVIDENCE_OVERFLOW_TABLE`]            — long evidence lists that don't fit inline.
+//! - [`STATEMENT_EMBED_QUEUE_TABLE`]        — statements awaiting an embedding.
 //!
 //! `StatementMetadata.evidence_inline` is a parallel structure
 //! carrying confidence + timestamp + extractor, and the typed
@@ -409,20 +412,18 @@ pub struct StatementMetadata {
     /// explicit `STATEMENT_CREATE` request). A GROUPING/FILTER column,
     /// NOT part of the `(namespace, space)` isolation prefix: no
     /// secondary-index key includes it. `0` is the default session.
-    /// Appended after the scope so old rkyv rows still decode (positional).
     pub session_id: u64,
     pub chain_root_bytes: [u8; 16],
     pub version: u32,
-    /// Fact=0 / Preference=1 / Event=2 per `brain_core::StatementKind`.
+    /// `brain_core::StatementKind::as_u8`: the six built-ins are
+    /// Fact=0 / Preference=1 / Event=2 / Attribute=3 / Relation=4 /
+    /// Directive=5, and any byte from `FIRST_CUSTOM_BYTE` (6) up is a
+    /// user-declared `Custom` kind. The set is open.
     pub kind: u8,
     pub subject_entity_bytes: [u8; 16],
     /// Subject kind: `0` = `SubjectRef::Entity`, `1` = `SubjectRef::Pending`
     /// (in which case `subject_entity_bytes` holds the pending audit id),
     /// `2` = `SubjectRef::Memory` (the bytes hold the source memory id).
-    /// rkyv is positional, so this repurposes the former
-    /// `subject_is_pending` slot in place. Readers that asked
-    /// `subject_is_pending == 0` ("is an entity subject") stay correct as
-    /// `subject_kind == 0`.
     pub subject_kind: u8,
     pub predicate_id: u32,
     /// rkyv-encoded `StatementObject` (via [`encode_object`]).
@@ -438,8 +439,9 @@ pub struct StatementMetadata {
     pub event_at_unix_nanos: Option<u64>,
     pub superseded_by_bytes: Option<[u8; 16]>,
     pub supersedes_bytes: Option<[u8; 16]>,
-    /// Inline evidence list. Bounded length (`INLINE_EVIDENCE_CAP = 8`
-    /// ); overflow spills into `evidence_overflow`.
+    /// Inline evidence list, bounded at `INLINE_EVIDENCE_CAP = 8`
+    /// entries; beyond that the list spills into
+    /// [`EVIDENCE_OVERFLOW_TABLE`].
     pub evidence_inline: Vec<EvidenceEntryRow>,
     pub evidence_overflow_id_bytes: Option<[u8; 16]>,
     pub tombstoned: u8,
@@ -455,10 +457,9 @@ pub struct StatementMetadata {
     /// Bit flags. Bits in use:
     /// - bit 0: row was authored from an open-vocabulary write
     ///   (predicate origin is `ImplicitFromWrite`).
-    /// - bit 1: `OUTSIDE_ACTIVE_SCHEMA` — set lazily by SCHEMA_UPLOAD
-    ///   when the row's predicate is not in the new active schema
-    ///   version. Allows readers to surface "pre-schema" data while
-    ///   schema-strict queries can opt to filter it out.
+    /// - bit 1: `OUTSIDE_ACTIVE_SCHEMA` — the row's predicate is not in
+    ///   the namespace's active schema version. No production writer
+    ///   sets it.
     pub flags: u32,
     /// `1` if the row is stateful (per-statement signal), `0` otherwise.
     /// Copied from `PredicateDefinition.is_stateful` at write time.
@@ -474,13 +475,12 @@ pub mod statement_flags {
     /// cleared but `IMPLICIT_PREDICATE` remains as historical signal.
     pub const IMPLICIT_PREDICATE: u32 = 1 << 0;
     /// The statement's predicate is not present in the namespace's
-    /// active schema version. Set on SCHEMA_UPLOAD for pre-existing
-    /// rows whose predicate is missing from the new schema, and on
-    /// open-vocabulary STATEMENT_CREATE when the predicate gets
-    /// interned but a schema is already active in some other
-    /// namespace. Readers must keep returning these rows; queries
-    /// running in strict mode use the flag to decide whether to
-    /// drop them.
+    /// active schema version. Readers must keep returning these rows;
+    /// a strict-mode query uses the flag to decide whether to drop
+    /// them.
+    ///
+    /// No production writer sets or clears it: neither SCHEMA_UPLOAD nor
+    /// STATEMENT_CREATE runs the sweep that would.
     pub const OUTSIDE_ACTIVE_SCHEMA: u32 = 1 << 1;
 }
 
@@ -562,8 +562,8 @@ impl StatementMetadata {
 impl_redb_rkyv_value!(StatementMetadata, "brain_metadata::StatementMetadata");
 
 /// Overflow row for statements whose inline evidence list outgrew the
-/// `INLINE_EVIDENCE_CAP = 8` inline budget. Four parallel vectors per
-/// — one entry across all = one `EvidenceEntry`.
+/// `INLINE_EVIDENCE_CAP = 8` inline budget. Four parallel vectors —
+/// index `i` across all four is one `EvidenceEntry`.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EvidenceOverflow {
     pub overflow_id_bytes: [u8; 16],

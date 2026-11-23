@@ -2,13 +2,14 @@
 //!
 //! Three public builders:
 //!
-//! - [`build_public`] — `/healthz` + `/metrics`. Safe to expose to
-//!   load balancers and Prometheus scrapers. Bound to `metrics_addr`.
-//! - [`build_admin`] — every `/v1/*` route. Operationally sensitive
-//!   (audit log, snapshots, worker control, config). Bound to
-//!   `admin_addr` — default loopback.
-//! - [`build_unified`] — both of the above on one router. Test-only
-//!   path so the existing harness can bring up a single listener.
+//! - [`build_public`] — `/healthz`, `/readyz`, `/metrics`. Safe to
+//!   expose to load balancers and Prometheus scrapers. Bound to
+//!   `metrics_addr`.
+//! - [`build_admin`] — all 30 `/v1/*` route registrations.
+//!   Operationally sensitive (audit log, snapshots, worker control,
+//!   config). Bound to `admin_addr` — loopback in the shipped config.
+//! - [`build_unified`] — both of the above on one router (33
+//!   registrations). Test-only.
 //!
 //! `with_state` and `with_state_prefix` hide the `Arc::clone`
 //! boilerplate that state injection requires when the router has no
@@ -22,12 +23,13 @@ use http::{Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
-    api_keys, audit, backfill, config, diagnostics, extract, healthz, memory, metrics, readyz,
-    rebuild, schema, shard, snapshot, space, worker,
+    api_keys, audit, backfill, bounds, config, diagnostics, extract, healthz, memory, metrics,
+    readyz, rebuild, schema, shard, snapshot, space, worker,
 };
 use crate::admin::AdminState;
 
 /// `/healthz` + `/readyz` + `/metrics`. Operator-safe to expose.
+/// Three route registrations.
 pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
     let r = r.get("/healthz", healthz::handle);
@@ -35,7 +37,8 @@ pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
-/// Every `/v1/*` admin route. Bind to loopback or front with mTLS.
+/// All 30 `/v1/*` admin route registrations over 24 distinct path
+/// patterns. Bind to loopback or front with mTLS.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
     attach_v1_routes(r, state)
@@ -178,6 +181,9 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
     );
 
     // ──────── /v1/config ───────────────────────────────────────────────
+    // ──────── /v1/bounds — the resolved sizing table ──────────────────
+    let r = with_state(r, Method::GET, "/v1/bounds", state.clone(), bounds::get);
+
     let r = with_state(r, Method::GET, "/v1/config", state.clone(), config::get);
     let r = with_state(
         r,

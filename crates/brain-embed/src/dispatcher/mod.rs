@@ -1,11 +1,12 @@
 //! Caller-facing dispatcher surface.
 //!
 //! - [`cpu`] — the `Dispatcher` trait + `CpuDispatcher` (runs the
-//!   model on the calling thread / Glommio executor).
-//! - [`cache`] — `CachingDispatcher` decorator (LRU over text hash).
+//!   model on whichever thread polls its future).
+//! - [`cache`] — `CachingDispatcher` decorator (byte-bounded LRU over
+//!   text hash).
 
 pub mod cache;
 pub mod cpu;
 
-pub use cache::{CacheStats, CachingDispatcher, DEFAULT_CACHE_SIZE};
-pub use cpu::{CpuDispatcher, Dispatcher, BGE_QUERY_PREFIX};
+pub use cache::{entries_for_bytes, CacheStats, CachingDispatcher, ENTRY_BYTES};
+pub use cpu::{CpuDispatcher, Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX};

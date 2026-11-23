@@ -641,3 +641,51 @@ mod label_echo_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Forward-pass width
+// ---------------------------------------------------------------------------
+
+/// A sizing table with one field moved, so the width rule is exercised
+/// without installing anything process-wide.
+fn bounds_with_classifier_batch(batch: usize) -> brain_core::bounds::MachineBounds {
+    brain_core::bounds::MachineBounds {
+        classifier_batch: batch,
+        ..brain_core::bounds::MachineBounds::default()
+    }
+}
+
+/// The backbone has no amortisation left past the resolved width, so a wider
+/// micro-batch is split into passes of that width rather than run as one.
+#[test]
+fn a_micro_batch_is_split_into_passes_of_the_resolved_width() {
+    for (batch, memories, passes) in [(8usize, 32usize, 4usize), (2, 32, 16), (8, 8, 1), (8, 9, 2)]
+    {
+        let width = super::extractor::pass_width(&bounds_with_classifier_batch(batch));
+        assert_eq!(width, batch);
+        let mems: Vec<usize> = (0..memories).collect();
+        assert_eq!(mems.chunks(width).count(), passes);
+        assert!(
+            mems.chunks(width).all(|c| c.len() <= batch),
+            "no pass may carry more than the resolved width"
+        );
+    }
+}
+
+/// A pass over no memory classifies nothing, so the width never falls to zero
+/// however the table was resolved.
+#[test]
+fn a_forward_pass_always_carries_at_least_one_memory() {
+    assert_eq!(
+        super::extractor::pass_width(&bounds_with_classifier_batch(0)),
+        1
+    );
+}
+
+/// Whatever is in force in this process, the width is one a pass can run.
+#[test]
+fn the_width_in_force_is_one_a_pass_can_run() {
+    let width = super::extractor::pass_width(brain_core::bounds::active());
+    assert!(width >= 1);
+    assert!(width <= brain_core::bounds::CLASSIFIER_GEMM_SATURATION);
+}

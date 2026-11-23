@@ -6,9 +6,11 @@
 //! 1. Validates wire-layer input (1 MiB cap on `schema_document`).
 //! 2. Parses via `brain_protocol::schema::parse_schema`.
 //! 3. Validates via `brain_protocol::schema::validate`.
-//! 4. For UPLOAD: opens a redb wtxn, calls
-//!    `brain_metadata::schema::store::schema_upload`, commits,
-//!    emits the `SchemaUpdated` subscription event.
+//! 4. For UPLOAD: submits a `Phase::UpsertSchema` through the unified
+//!    writer — apply re-parses the document and calls
+//!    `brain_metadata::schema::store::schema_upload` inside the write's
+//!    own transaction — then emits the `SchemaUpdated` subscription
+//!    event.
 //! 5. For GET / LIST / VALIDATE: opens an rtxn and reads.
 //!
 //! Parse/validate failures don't become `OpError`s — they ride in
@@ -227,7 +229,7 @@ pub async fn handle_schema_upload(
         other => {
             return Err(OpError::Internal(format!(
                 "submit(UpsertSchema) returned unexpected PhaseAck: {other:?}"
-            )))
+            )));
         }
     };
 
@@ -916,7 +918,7 @@ mod tests {
     // -----------------------------------------------------------------
     mod tenant {
         use super::super::*;
-        use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+        use brain_embed::{Dispatcher, VECTOR_DIM};
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::schema::store::schema_upload;
         use brain_metadata::MetadataDb;
@@ -929,14 +931,20 @@ mod tests {
 
         struct MockDispatcher;
         impl Dispatcher for MockDispatcher {
-            fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
             }
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
             }
-            fn embed_query(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                Ok([0.0; VECTOR_DIM])
+            fn embed_query<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]

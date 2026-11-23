@@ -2,8 +2,8 @@
 //!
 //! Exercises a fully-wired [`LlmExtractor`] backed by a scripted
 //! mock client and a real on-disk [`LlmCacheDb`]. Covers the
-//! cross-call behaviours the 21.3 in-module unit tests can only
-//! show one call at a time:
+//! cross-call behaviours the in-module unit tests can only show one
+//! call at a time:
 //!
 //! - Cache populate → cache replay → re-arm after invalidation.
 //! - Retry-once sequencing (no third call after second failure).

@@ -1,10 +1,15 @@
 //! Schema-validation helper for the LLM extractor tier.
 //!
-//! On a schema-validation failure the extractor re-prompts the model
-//! once with the validator's first error embedded in the system
-//! block (per the extractor design); the second failure marks the
-//! extraction as a dropped result with the error preserved in the
-//! audit row.
+//! [`ResponseSchema::validate`] reports only the validator's FIRST error.
+//! That error drives the extractor's one retry: the failed reply and a
+//! correction instruction naming the error are appended as an assistant
+//! and a user message, not written into the system block, and the request
+//! is re-sent once. A second validation failure fails the extraction
+//! permanently with both errors in the audit row — no further retry.
+//!
+//! A reply the provider truncated at `max_tokens` skips the retry
+//! entirely: the prompt is unchanged, so the model would stop at the same
+//! ceiling and the operator would pay twice for the same bytes.
 
 use jsonschema::JSONSchema;
 use serde_json::Value;
@@ -120,9 +125,10 @@ fn schema_type_includes(schema_type: Option<&Value>, expected: &str) -> bool {
 
 /// Parse the JSON document a model reply carries.
 ///
-/// A chat model asked for JSON by prompt alone (which is every
-/// Anthropic call — the client sends no structured-output field) often
-/// replies with the document plus packaging: a prose preamble ("Here is
+/// A chat model asked for JSON by prompt alone — which is any extractor
+/// in free-form response mode, since a declared schema goes on the wire
+/// as structured output on both providers — often replies with the
+/// document plus packaging: a prose preamble ("Here is
 /// the extracted graph:"), a Markdown fence, a note after the closing
 /// fence, or an opening fence whose language tag shares the line with
 /// the body. Every one of those puts a non-JSON byte at offset 0, which

@@ -29,7 +29,6 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-use brain_metadata::tables::model_fingerprint::MODEL_FINGERPRINTS_TABLE;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
@@ -224,10 +223,6 @@ fn scenario_a_basic_write_then_recover() {
         .get(&<[u8; 16]>::from(p1.request_id))
         .unwrap()
         .is_some());
-    // model_fingerprints
-    let fps = rtxn.open_table(MODEL_FINGERPRINTS_TABLE).unwrap();
-    assert!(fps.get(&[1u8; 16]).unwrap().is_some());
-    assert!(fps.get(&[2u8; 16]).unwrap().is_some());
     // slot_versions
     let sv = rtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
     assert_eq!(sv.get(&1u64).unwrap().unwrap().value(), 1);

@@ -4,12 +4,12 @@
 //! later addition that needs new shared state (txn store, subscribe
 //! broadcast) adds a field non-breakingly.
 //!
-//! `OpsContext` is transitively `!Send` because `ExecutorContext`
-//! holds `Arc<dyn WriterHandle>` and `WriterHandle` is no longer
-//! `Send + Sync`. The interior `Arc<...>` fields are kept (rather than
-//! swapping to `Rc<...>`) to avoid gratuitous test churn —
-//! single-threaded usage is enforced by the per-shard Glommio
-//! executor, not by the field types.
+//! `OpsContext` is transitively `!Send`, because `ExecutorContext`
+//! holds an `Arc<dyn WriterHandle>` and `WriterHandle` is not
+//! `Send + Sync`. Single-threaded use is enforced by the per-shard
+//! Glommio executor, not by the field types: the interior handles are
+//! `Arc`, so nothing in the type system stops a caller from moving one
+//! across threads.
 
 use crate::clock::now_unix_nanos;
 use std::sync::atomic::AtomicBool;
@@ -26,6 +26,9 @@ use brain_planner::{ExecutorContext, PlannerContext};
 use brain_rerank::RerankService;
 use parking_lot::{Mutex, RwLock};
 
+use crate::embed_credential::{
+    EmbedKeyProbe, EmbedProviderRegistry, NoEmbedCredentialPolicy, TenantEmbedderResolver,
+};
 use crate::index::text_indexer::{MemoryTextDispatcher, StatementTextDispatcher};
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
@@ -50,10 +53,9 @@ pub const DEFAULT_SUBSCRIBE_POLL_WINDOW: Duration = Duration::from_secs(5);
 /// to observe the drained stages.
 pub const DEFAULT_ENCODE_TRACE_DRAIN_WINDOW: Duration = Duration::from_secs(35);
 
-/// Per-shard cross-encoder slot. Replaces an earlier
-/// `Option<Arc<CrossEncoder>>` whose `None` conflated "model failed to
-/// load" with "operator turned this off" — two different failure modes
-/// the shard spawn path must keep distinct.
+/// Per-shard cross-encoder slot. The two variants keep "model failed to
+/// load" and "operator turned this off" apart, which a bare
+/// `Option<Arc<CrossEncoder>>` could not.
 ///
 /// The shard spawn path resolves which variant applies: an
 /// enabled-but-unloadable model is a spawn failure (an operator
@@ -183,6 +185,21 @@ pub struct OpsContext {
     /// with no store wired, which refuses those ops rather than pretending
     /// to accept a key it cannot persist.
     pub llm_credentials: Option<Arc<brain_metadata::llm_credential::LlmCredentialAccess>>,
+    /// The operator's embedding-provider registry, as the credential tier
+    /// reads it. `None` on a deployment with no hosted embedding providers
+    /// configured, which refuses the EMBED_CREDENTIAL ops rather than
+    /// accepting a key against a provider it cannot describe.
+    pub embed_provider_registry: Option<Arc<dyn EmbedProviderRegistry>>,
+    /// Exercises a candidate embedding key at registration. `None` leaves a
+    /// registration unproven — it is still subject to the vector-space
+    /// check, which is the safety-critical one.
+    pub embed_key_probe: Option<Arc<dyn EmbedKeyProbe>>,
+    /// Resolves the embedder a tenant's writes and reads run through.
+    /// `None` means every tenant embeds on the operator's key.
+    pub tenant_embedder_resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    /// What to do with a write whose tenant has registered no embedding
+    /// credential. The operator's call, because it decides who pays.
+    pub no_embed_credential_policy: NoEmbedCredentialPolicy,
     /// Per-shard tantivy index handle. `None` until
     /// the server's shard-spawn path wires it via
     /// [`OpsContext::with_tantivy`]. The retriever and
@@ -292,6 +309,10 @@ impl OpsContext {
             classifier_config: Arc::new(ClassifierConfig::unloaded()),
             llm_cache: None,
             llm_credential_resolver: None,
+            embed_provider_registry: None,
+            embed_key_probe: None,
+            tenant_embedder_resolver: None,
+            no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             llm_credentials: None,
             tantivy: None,
             memory_text_dispatcher: None,
@@ -427,6 +448,42 @@ impl OpsContext {
         resolver: Option<Arc<dyn LlmCredentialResolver>>,
     ) -> Self {
         self.llm_credential_resolver = resolver;
+        self
+    }
+
+    /// Install (or clear) the operator's embedding-provider registry.
+    #[must_use]
+    pub fn with_embed_provider_registry(
+        mut self,
+        registry: Option<Arc<dyn EmbedProviderRegistry>>,
+    ) -> Self {
+        self.embed_provider_registry = registry;
+        self
+    }
+
+    /// Install (or clear) the probe that exercises a candidate embedding key
+    /// at registration.
+    #[must_use]
+    pub fn with_embed_key_probe(mut self, probe: Option<Arc<dyn EmbedKeyProbe>>) -> Self {
+        self.embed_key_probe = probe;
+        self
+    }
+
+    /// Install (or clear) the per-tenant embedder resolver.
+    #[must_use]
+    pub fn with_tenant_embedder_resolver(
+        mut self,
+        resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    ) -> Self {
+        self.tenant_embedder_resolver = resolver;
+        self
+    }
+
+    /// Set what happens to a write whose tenant has registered no embedding
+    /// credential.
+    #[must_use]
+    pub fn with_no_embed_credential_policy(mut self, policy: NoEmbedCredentialPolicy) -> Self {
+        self.no_embed_credential_policy = policy;
         self
     }
 

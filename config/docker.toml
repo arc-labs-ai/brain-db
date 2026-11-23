@@ -52,6 +52,13 @@ shard_count = 4
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
 wal_retention_segments = 16      # 1 GiB WAL retention per shard
+# wal_batch_bytes is the group-commit batch budget: bytes the WAL accumulates
+# before it flushes, and with it how many requests one shard admits and
+# dispatches at once (the budget divided by a 4 KiB record, never below two).
+# Left unset it is 60 KiB, which is fifteen requests. Raising it amortises an
+# fsync over more records and admits more concurrency; lowering it commits
+# sooner. The figure in force is reported at GET /v1/bounds.
+# wal_batch_bytes = "60KiB"
 
 [hnsw]
 # Defaults trade recall against latency and memory; change deliberately.
@@ -71,15 +78,54 @@ ef_search = 64
 # ef_factor = 1
 
 [embedder]
+kind = "openai"
+# `kind` explicitly selects the embedder. With `kind = "openai"`, this table
+# declares the host, which may be the vendor, a forwarding or
+# rate-limiting proxy, a gateway, or a local vLLM or Ollama. Whatever answers
+# there must answer the OpenAI embeddings shape.
+#
+# Declaring one on a deployment that already holds data refuses every write
+# and returns no semantic results, unless the endpoint's rows measure into the
+# vector space the arena already bound: an arena binds its embedding model on
+# first boot and every layer above enforces that binding. Otherwise it needs a
+# fresh data directory or a full re-embed.
+#
+# The table holds no key: `key_env` is the name of an environment variable and
+# `key_file` is a path, and exactly one of the two must be set. A provider key
+# is never a value in this file.
+#
+# `base_url` must be https, except against localhost, 127.0.0.1, [::1] or a
+# .localhost name, where a local engine is reached without a certificate. A
+# private address is still a network and is refused.
+#
+# The key is bound to the base_url it was first used with. Editing that URL in
+# place is refused at startup, naming both hosts: obtain a key from the new
+# host and set it in this table's key source.
+#
+# The vector space is measured from the endpoint's own rows, never declared,
+# and there is no `vector_space` key. The first boot embeds three frozen probe
+# inputs twice, records the rows and binds the arena to a name derived from
+# them; every later boot compares its endpoint's answer against those rows by
+# cosine. The same model on another kernel, at another batch shape or at
+# bfloat16 precision is the same space; another model's rows refuse the boot,
+# naming both spaces.
+#
+# A first boot needs one answered probe. A throttle or an upstream fault on a
+# first boot refuses to start, because an arena bound to a guess accepts
+# another model's vectors for the life of the data set; on a deployment that
+# has already bound a space the endpoint is accepted unverified and the first
+# write finds out.
+#
+base_url   = "https://api.openai.com/v1"
+model      = "text-embedding-3-small"
+dimensions = 384
+key_env    = "BRAIN_EMBED_OPENAI_KEY"
+
 # BGE-small-en-v1.5 (384-dim). Ships inside the image at
 # /opt/brain/models/bge-small-en-v1.5, which the image's
 # BRAIN_EMBED_MODEL_DIR already points at. There is no download path and
 # no egress at boot; to run a different BERT-shaped model, mount it and
 # override that variable.
-model = "bge-small-en-v1.5"
-cache_size = 10000
-batch_size = 32
-batch_window_ms = 5
 
 # There is no [llm] provider key, here or anywhere: each namespace registers
 # its own at run time through LLM_CREDENTIAL_PUT and Brain seals it in the
@@ -171,12 +217,11 @@ channel_capacity = 1024
 [workers.extractor]
 interval_ms = 1000
 drain_per_cycle = 32
-# Memories bundled into one classifier forward pass. The GLiNER backbone GEMM
-# dominates per-encode latency; 8 amortises it to roughly a fifth of the
-# per-memory cost on a CPU host. Bounded above by drain_per_cycle — a micro-batch
-# is min(batch_size, the cycle's remaining budget). Per shard, so the four shards
-# above each get their own batch rather than sharing this one.
-batch_size = 8
+# batch_size is the derivation fan-out: provider calls one micro-batch issues at
+# once. Left unset it is resolved from the shard's request lane, which is the
+# resource a wider fan-out was measured to saturate, and reported at
+# GET /v1/bounds. The classifier's forward-pass width is a separate resolved
+# bound (classifier_batch) and is not set here.
 channel_capacity = 1024
 skip_already_extracted = true
 # Re-extract a namespace's already-committed memories on a new schema upload.
@@ -286,15 +331,11 @@ channel_capacity = 1024
 # Deploy-time read-path tuning. Every field defaults to the value shown and
 # the section may be omitted; see dev.toml for full field documentation.
 [retrieval]
-# Rank-fusion strategy: "rrf" (score-scale-invariant), "relative", "zscore".
-fusion_method = "rrf"
-# HyPE joins the semantic lane as its own RRF rank list rather than a
-# non-displacing append.
-hype_rrf = false
 # Scale the memory probe's ef_search by index occupancy.
 ef_occupancy_scaling = false
-# Relative-drop autocut of the ranked result tail.
-autocut = false
+# Stemming language for the lexical lane's word tokens, or "none" for no
+# stemming. Unsegmented scripts are always character bigrams, never stemmed.
+lexical_language = "english"
 
 # Calibrated precision on the read path: how much cross-lane agreement a RECALL
 # answer must carry before it commits rather than abstains. Both floors sit at 0,

@@ -5,11 +5,13 @@
 //!
 //! ## Discriminant ranges
 //!
-//! - **1..=15**  — substrate kinds.
-//! - **16..=81** — opaque-body kinds ("WAL frame types"),
-//!   with reserved gaps inside the block for future grouping.
-//! - **82..=127** — reserved for v1 minor versions.
-//! - **128..**   — reserved for v2+ (incompatible format).
+//! - **1..=4 and 6..=15** — substrate kinds.
+//! - **0x10..=0x51** — typed-graph kinds ("WAL frame types") carried as
+//!   opaque bodies, with reserved gaps inside the block for grouping.
+//! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
+//! - **0x64** — memory-lifecycle kinds, which carry a first-class typed
+//!   payload rather than an opaque body.
+//! - **128..** — reserved for v2+ (incompatible format).
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
 //! the framing layer; the typed body schemas (entities, statements,
@@ -27,7 +29,6 @@ pub enum WalRecordKind {
     Forget = 2,
     Link = 3,
     Unlink = 4,
-    UpdateSalience = 5,
     Reclaim = 6,
     Consolidate = 7,
     UpdateKind = 8,
@@ -99,7 +100,7 @@ pub enum WalRecordKind {
 impl WalRecordKind {
     /// Inverse of the `#[repr(u8)]` cast. Returns `None` for `0`
     /// (reserved) and any value not in a defined slot of the
-    /// substrate (1..=15) or opaque-body tables.
+    /// substrate (1..=4 and 6..=15) or opaque-body tables.
     pub const fn from_u8(b: u8) -> Option<Self> {
         Some(match b {
             // Substrate.
@@ -107,7 +108,6 @@ impl WalRecordKind {
             2 => Self::Forget,
             3 => Self::Link,
             4 => Self::Unlink,
-            5 => Self::UpdateSalience,
             6 => Self::Reclaim,
             7 => Self::Consolidate,
             8 => Self::UpdateKind,
@@ -147,9 +147,11 @@ impl WalRecordKind {
         self as u8
     }
 
-    /// `true` for opaque-body kinds (discriminant `0x10..=0x51`).
-    /// The substrate WAL apply-paths ignore these; opaque-body
-    /// hydration is performed by later phases via their own sinks.
+    /// `true` for opaque-body kinds: the typed-graph block
+    /// (`0x10..=0x51`) and the registry block (`0x60..=0x63`). `false` for
+    /// `RestoreMemory`, which carries a first-class typed payload. The
+    /// substrate WAL apply-paths ignore opaque bodies; their hydration
+    /// goes through the typed-graph sinks.
     #[must_use]
     pub const fn has_opaque_body(self) -> bool {
         let d = self as u8;
@@ -164,7 +166,6 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::Forget,
     WalRecordKind::Link,
     WalRecordKind::Unlink,
-    WalRecordKind::UpdateSalience,
     WalRecordKind::Reclaim,
     WalRecordKind::Consolidate,
     WalRecordKind::UpdateKind,
@@ -209,18 +210,42 @@ mod tests {
         // Substrate.
         assert_eq!(WalRecordKind::Encode.as_u8(), 1);
         assert_eq!(WalRecordKind::Forget.as_u8(), 2);
+        assert_eq!(WalRecordKind::Link.as_u8(), 3);
+        assert_eq!(WalRecordKind::Unlink.as_u8(), 4);
         assert_eq!(WalRecordKind::Reclaim.as_u8(), 6);
+        assert_eq!(WalRecordKind::Consolidate.as_u8(), 7);
+        assert_eq!(WalRecordKind::UpdateKind.as_u8(), 8);
+        assert_eq!(WalRecordKind::UpdateSession.as_u8(), 9);
+        assert_eq!(WalRecordKind::CheckpointBegin.as_u8(), 10);
         assert_eq!(WalRecordKind::CheckpointEnd.as_u8(), 11);
+        assert_eq!(WalRecordKind::TxnBegin.as_u8(), 12);
+        assert_eq!(WalRecordKind::TxnCommit.as_u8(), 13);
+        assert_eq!(WalRecordKind::TxnAbort.as_u8(), 14);
         assert_eq!(WalRecordKind::MigrateEmbedding.as_u8(), 15);
 
         // opaque-body phases.
         assert_eq!(WalRecordKind::EntityCreate.as_u8(), 0x10);
+        assert_eq!(WalRecordKind::EntityUpdate.as_u8(), 0x11);
+        assert_eq!(WalRecordKind::EntityMerge.as_u8(), 0x12);
         assert_eq!(WalRecordKind::EntityTombstone.as_u8(), 0x13);
+        assert_eq!(WalRecordKind::EntityRename.as_u8(), 0x14);
+        assert_eq!(WalRecordKind::EntityUnmerge.as_u8(), 0x15);
         assert_eq!(WalRecordKind::StatementCreate.as_u8(), 0x20);
+        assert_eq!(WalRecordKind::StatementSupersede.as_u8(), 0x21);
+        assert_eq!(WalRecordKind::StatementTombstone.as_u8(), 0x22);
         assert_eq!(WalRecordKind::RelationCreate.as_u8(), 0x30);
+        assert_eq!(WalRecordKind::RelationSupersede.as_u8(), 0x31);
+        assert_eq!(WalRecordKind::RelationTombstone.as_u8(), 0x32);
         assert_eq!(WalRecordKind::SchemaUpdate.as_u8(), 0x40);
         assert_eq!(WalRecordKind::Audit.as_u8(), 0x50);
         assert_eq!(WalRecordKind::StageCompleted.as_u8(), 0x51);
+
+        // Registry and memory-lifecycle kinds.
+        assert_eq!(WalRecordKind::SpaceCreate.as_u8(), 0x60);
+        assert_eq!(WalRecordKind::SpaceDelete.as_u8(), 0x61);
+        assert_eq!(WalRecordKind::SessionCreate.as_u8(), 0x62);
+        assert_eq!(WalRecordKind::SessionDelete.as_u8(), 0x63);
+        assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
     }
 
     #[test]
@@ -233,7 +258,7 @@ mod tests {
     #[test]
     fn from_u8_rejects_reserved_and_unknown() {
         assert_eq!(WalRecordKind::from_u8(0), None); // reserved
-                                                     // Gaps inside the substrate block — none, 1..=15 are all populated.
+        assert_eq!(WalRecordKind::from_u8(5), None); // gap in the substrate block
                                                      // Gaps inside the opaque-body block (entity 0x16..=0x1F, etc.).
         assert_eq!(WalRecordKind::from_u8(0x16), None);
         assert_eq!(WalRecordKind::from_u8(0x23), None);
@@ -251,10 +276,10 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            35,
-            "15 substrate + 15 opaque-body + 4 registry + 1 memory-lifecycle = 35 kinds"
+            34,
+            "14 substrate + 15 opaque-body + 4 registry + 1 memory-lifecycle = 34 kinds"
         );
-        for v in 1..=15u8 {
+        for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
                 seen.contains(&v),
                 "substrate kind {v} missing from ALL_KINDS"

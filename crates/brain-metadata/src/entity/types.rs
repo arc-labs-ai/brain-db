@@ -7,14 +7,12 @@
 //! Entity types are scoped by [`TypeScope`] — `(namespace_id, space)` —
 //! and addressed by a bare name within it.
 //!
-//! They used to be keyed on bare `name` alone, globally, which made the
-//! registry a shared space every tenant wrote into: two namespaces
-//! declaring `Builder` either silently shared one definition (identical
-//! blobs) or the SECOND upload failed with `AlreadyExists` naming a type
-//! the operator never declared. Built-ins (`Person`, `Organization`, …)
-//! stay under `NamespaceId::SYSTEM` and remain visible to every tenant,
-//! so a namespace resolves its own name first and falls back to the
-//! shared one.
+//! Two namespaces may therefore both declare `Builder` without seeing
+//! or colliding with each other. The six built-ins (`Person`,
+//! `Organization`, `Project`, `Event`, `Place`, `Concept`) stay under
+//! `NamespaceId::SYSTEM` and remain visible to every tenant, so a
+//! namespace resolves its own name first and falls back to the shared
+//! one.
 //!
 //! The LABEL surface is deliberately unchanged: types are still offered
 //! to the classifier as `brain:<Name>` regardless of owner, because that
@@ -327,14 +325,16 @@ pub fn entity_type_label_qnames(rtxn: &ReadTransaction) -> Result<Vec<String>, E
 /// Render the active entity-type labels as an LLM-prompt block — one
 /// `- brain:<Name>` bullet per declared type, stable-sorted so the block
 /// (and any prompt cache keyed on it) is deterministic across cycles.
-/// Substituted into the LLM extractor prompt's `{DECLARED_ENTITY_TYPES}`
-/// placeholder so the extractor's entity-type vocabulary tracks the ACTIVE
-/// schema (system core + user `SCHEMA_UPLOAD`) at runtime instead of a
-/// list baked into the prompt text.
 ///
-/// Reuses [`entity_type_label_qnames`] for the label surface (`brain:<Name>`),
-/// then re-sorts lexicographically so the block order is independent of id
-/// allocation order.
+/// Reuses [`entity_type_label_qnames`] for the label surface
+/// (`brain:<Name>`), then re-sorts lexicographically so the block order
+/// is independent of id allocation order. It therefore spans every
+/// tenant on the shard.
+///
+/// No production call site: the extractor worker fills the prompt's
+/// `{DECLARED_ENTITY_TYPES}` placeholder from
+/// [`crate::render_entity_type_labels_block`] over the per-tenant
+/// visible label set.
 pub fn render_declared_entity_types_block(
     rtxn: &ReadTransaction,
 ) -> Result<String, EntityTypeOpError> {

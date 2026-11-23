@@ -17,9 +17,9 @@ Properties:
 | Tokenizer | BERT WordPiece, English vocab |
 | License | MIT |
 | Parameters | ~33 million |
-| Model size on disk | ~130 MiB (FP32 weights) or ~33 MiB (quantized) |
-| Inference latency on CPU | 5–10 ms per item on modern x86_64 |
-| Inference latency on GPU | ~0.5–1 ms per item, batched |
+| Model size on disk | ~130 MiB. FP32 `model.safetensors` is the only format the loader accepts; it does not quantize |
+| Inference device | CPU only. `Device::Cuda(_)` is refused at load ([`02_inference_pipeline.md`](02_inference_pipeline.md) §14.2) |
+| Inference latency | hardware-dependent and measured per deployment, not a contract ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19) |
 
 ## 2. The selection criteria
 
@@ -34,11 +34,13 @@ The model has to produce embeddings useful for retrieval. The measurement basis:
 
 ### 2.2 Latency
 
-Embeddings are on the hot path. Larger models are slower; Brain targets sub-15 ms p99 on commodity CPU. The 33M-parameter model fits.
+Embeddings are on the hot path, and the forward pass is the whole of the embedding layer's cost. A smaller model is the only lever that moves it on CPU: there is no GPU path and no quantization. The 33M-parameter model is the smallest in the family whose retrieval quality was acceptable.
+
+The latency a deployment gets is its own measurement. [`02_inference_pipeline.md`](02_inference_pipeline.md) §19 carries the reference figures and the reason they vary by an order of magnitude with text length.
 
 ### 2.3 Resource footprint
 
-A model that fits in CPU cache is dramatically faster than one that doesn't. 130 MiB FP32 weights fit comfortably in L3 cache on modern server CPUs. Larger models lose this advantage.
+130 MiB of FP32 weights are read into memory at startup and stay resident for the process lifetime; they are shared across every shard through one `Arc<ModelHandle>`. A larger model multiplies that resident set and the per-call activation working set with it. Neither fits in any CPU's last-level cache, so the saving is in memory bandwidth and in the arithmetic, not in cache residency.
 
 ### 2.4 License
 
@@ -64,7 +66,7 @@ The BAAI team maintains the model and ships periodic improvements within the ver
 - Higher inference latency.
 - Marginal quality improvement; retrieval quality is bottlenecked at the data side (what the agent encoded), not the model side.
 
-If a deployment really needs higher quality, swapping to `bge-base-en-v1.5` is supported via configuration. The default is small.
+**Neither can be configured in.** 384 is not a default, it is a constant: `VECTOR_DIM` (`crates/brain-embed/src/model/forward.rs:24`) is the output dimension the forward pass asserts, the arena's `VECTOR_DIM_V1` the header must carry, and the slot geometry's `1536` vector bytes. A model directory whose hidden size is 768 loads and then fails every embed with `EmbedError::OutputDimMismatch { expected: 384, got: 768 }`. Changing the family means changing the dimension everywhere, which is the "different-dim migration" of [`06_migration.md`](06_migration.md) §5 — and nothing implements it.
 
 ### 3.2 OpenAI's text-embedding-3-small
 
@@ -110,7 +112,7 @@ Brain does not ship a model trained or fine-tuned in-project.
 
 ## 4. Why 384 dimensions
 
-The dimensionality is set by the model. 384 dim × 4 bytes = 1.5 KiB per vector.
+The dimensionality is the model's, and the engine pins it: `VECTOR_DIM = 384` is asserted on every forward pass, written into the arena header as `VECTOR_DIM_V1`, and fixes the 1536 vector bytes of a 1600-byte slot. 384 dim × 4 bytes = 1.5 KiB per vector.
 
 For Brain's purposes:
 
@@ -120,18 +122,18 @@ For Brain's purposes:
 
 384 hits a sweet spot: rich enough to capture semantic distinctions, small enough to keep the working set hot in cache.
 
-Alternatives within the same model family:
+What the larger variants in the same family would cost, had the dimension not been pinned:
 
 - 768 dim (BGE-base): 2× storage, 2× compute, marginally better retrieval.
 - 1024 dim (BGE-large): 2.7× storage, 2.7× compute, slightly better retrieval.
 
-Brain uses the smallest variant.
+Brain uses the smallest variant, and the engine admits only its width (§3.1).
 
 ## 5. The model fingerprint
 
 Every memory carries the fingerprint of the model that produced its vector. The fingerprint is detailed in [`05_fingerprinting.md`](05_fingerprinting.md). Summary: it's a 16-byte BLAKE3-derived identifier that uniquely identifies a (model, version, configuration) tuple.
 
-Mismatch between the cue's fingerprint and a memory's fingerprint excludes the memory from query results. This is Brain's protection against cross-model embedding noise.
+The fingerprint is **enforced**. A shard's arena holds one of them; a vector-bearing write carrying any other is refused before the WAL append, and a cue embedded by any other model is refused before any index is read. A model swap on a populated shard therefore produces named refusals rather than cross-model similarity noise. [`05_fingerprinting.md`](05_fingerprinting.md) §6 is the full account.
 
 ## 6. The output is normalized
 
@@ -145,18 +147,24 @@ The model produces vectors that are roughly unit-norm. Brain re-normalizes them 
 
 ## 7. The model is configuration-replaceable
 
-While `bge-small-en-v1.5` is the default, the embedding layer's interface lets operators swap in a different model:
+While `bge-small-en-v1.5` is the default, the embedding layer's interface lets operators point the loader at a different model directory — within hard limits. A replacement must be:
 
-- A larger BGE variant for higher quality.
-- A multilingual model for non-English deployments.
-- A custom model for specialized domains.
+- **BERT-shaped**, parsed by `candle_transformers`' `Config` from its own `config.json`.
+- **384-dimensional** in its last hidden state. Any other width fails every embed with `OutputDimMismatch` (§3.1).
+- **safetensors-only.** `pytorch_model.bin` is refused outright.
+- **`[CLS]`-poolable.** Brain takes `last_hidden_state[:, 0]` and applies no pooler MLP; a model trained for mean-pooling will load and produce worse vectors silently.
+
+Within those limits a multilingual 384-dim BERT is a real option; a larger BGE variant is not.
 
 The configuration knob is `[embedder] model`, and it takes a **model name**, not a path:
 
 ```toml
 [embedder]
 model = "bge-small-en-v1.5"
+cache_size = 10000
 ```
+
+Both keys are **required**. `EmbedderConfig` carries no field defaults and the section is `deny_unknown_fields`, so an omitted key is a parse failure at boot and an invented key is too. `cache_size` is the LRU capacity ([`03_caching.md`](03_caching.md) §5), and it must be ≥ 1 — a zero is refused at boot with `embedder.cache_size must be >= 1`, so the cache cannot be turned off from configuration. Nothing about batching is configurable: the request-path batch window's width and its timer-free behaviour are compiled in ([`04_batching_gpu.md`](04_batching_gpu.md) §3).
 
 The on-disk directory — the one holding `config.json`, `tokenizer.json` and `model.safetensors` — is resolved through a four-step cascade, first match wins:
 
@@ -169,35 +177,41 @@ The env override exists so a developer can point at a local checkout without edi
 
 Resolution is path-only: whether the directory exists is the loader's business, which is why a missing model is a clear load failure rather than a config parse error.
 
-The model is loaded at startup. Different configurations produce different fingerprints; existing data must be re-embedded if the model changes. See [`06_migration.md`](06_migration.md).
+The model is loaded at startup. Different weights, a different `config.json` or a different `tokenizer.json` all produce a different fingerprint.
 
 ## 8. The cost of switching
 
-Once a deployment commits to a model, switching has costs:
+Once a deployment has written memories, switching the model has no supported path. There is no re-embedding operation on either plane ([`06_migration.md`](06_migration.md)), and nothing marks a stored vector as stale.
 
-- **Re-embedding** every stored memory takes proportional time. For 10M memories at 200/s/core CPU: ~14 hours per core, parallelizable.
-- **Storage** stays the same (vectors are the same dim if the new model is the same family, different if not).
-- **Quality** may improve or degrade; experiment carefully before committing.
-- **Operational** disruption: during migration, queries see partial results.
+What a swap actually produces:
 
-For these reasons, the model choice is a long-term commitment. The default is conservative — `bge-small-en-v1.5` works well across many deployments and migrations are deferred until a real reason to change appears.
+- **Old vectors stay.** Every memory keeps the vector the old model wrote and the fingerprint that names it.
+- **New cues are embedded by the new model.** Nothing filters the old vectors out, so similarity is computed across two different geometries and the scores are noise.
+- **Recall quality degrades silently.** No error, no metric, no log line distinguishes this from an ordinary poor result.
+
+So the model choice is a one-way commitment for the life of a corpus. The way to change it is to re-ingest into a fresh data set. The default is conservative for that reason: `bge-small-en-v1.5` works well across many deployments, and the cost of being wrong is a re-ingest.
 
 ## 9. The non-default path: external models via ENCODE_VECTOR_DIRECT
 
 For deployments that want a model Brain doesn't host (e.g., a multi-modal model, a fine-tuned domain model), the protocol exposes `ENCODE_VECTOR_DIRECT` ([04. Wire Protocol](../04_wire_protocol/00_purpose.md) §7.4). The client computes the vector externally and submits it with a fingerprint identifying the model.
 
-This bypasses the embedding layer entirely. Brain stores the vector, indexes it, and respects the fingerprint for cross-model exclusion. Brain doesn't run inference itself.
+This bypasses the embedding layer entirely. Brain validates the vector and stores it as-is; it runs no inference for such a write.
+
+The validation is three checks, in order (`crates/brain-ops/src/handlers/encode_vector_direct.rs:64-93`): the length must equal `VECTOR_DIM`, every element must be finite, and the L2 norm must sit inside the unit-norm tolerance. A vector failing any of them is refused rather than normalized — a non-normalized vector would silently mis-rank against the stored set, and fixing a caller's vector hides the caller's bug.
 
 Use cases:
 
-- Multi-modal: image + text embeddings via CLIP, run client-side.
-- Domain-specific: a fine-tuned legal-text model.
-- Multilingual: a translation-aware model Brain doesn't ship.
+- Multi-modal: image + text embeddings, run client-side and projected to 384 dimensions.
+- Domain-specific: a fine-tuned model the operator cannot host.
+- Multilingual: a model Brain doesn't ship.
 
-Brain doesn't restrict the model fingerprint, but two consequences:
+Each of those must still produce a **384-dimensional unit vector**, because that is what the store holds.
 
-- The client is responsible for embedding consistency. If they submit vectors from different models with the same fingerprint, Brain can't tell.
-- The client misses server-side features like cue caching (the server doesn't see the source text) and re-embedding on model upgrade (the server doesn't have the model).
+Consequences the caller owns:
+
+- **Embedding consistency.** The supplied fingerprint is recorded, not checked against a registry and not used to exclude anything, so vectors from two different models under one fingerprint are indistinguishable to Brain.
+- **No cue caching.** The server never sees the source text, so there is nothing to key a cache on.
+- **No server-side re-embedding**, for the same reason — though the server cannot do that for its own vectors either (§8).
 
 For most agent applications, the default path (server-owned embedding with `bge-small-en-v1.5`) is the right choice.
 

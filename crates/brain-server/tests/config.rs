@@ -28,6 +28,14 @@ fn dev_toml_path() -> PathBuf {
         .join("dev.toml")
 }
 
+fn docker_toml_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("config")
+        .join("docker.toml")
+}
+
 /// Write a TOML snippet to a temp file and return the path. The caller keeps
 /// the `tempfile::TempDir` alive for the lifetime of the test.
 fn write_tmp(dir: &tempfile::TempDir, contents: &str) -> PathBuf {
@@ -57,10 +65,8 @@ ef_construction = 200
 ef_search = 64
 
 [embedder]
+kind = "local"
 model = "bge-small-en-v1.5"
-cache_size = 10000
-batch_size = 32
-batch_window_ms = 5
 
 # No provider credential: a deployment holds none, and each namespace
 # registers its own at runtime. These tests exercise the parser.
@@ -87,10 +93,26 @@ fn dev_toml_round_trips_cleanly() {
     assert_eq!(cfg.hnsw.m, 16);
     assert_eq!(cfg.hnsw.ef_construction, 200);
     assert_eq!(cfg.hnsw.ef_search, 64);
-    assert_eq!(cfg.embedder.model, "bge-small-en-v1.5");
+    assert_eq!(cfg.embedder.model(), "text-embedding-3-small");
+    assert!(!cfg.embedder.is_local());
     assert_eq!(cfg.admin.token.as_deref(), Some("dev-admin-token"));
     assert!(!cfg.server.tls.enabled);
     assert_eq!(cfg.monitoring.logging.format, "json");
+}
+
+#[test]
+fn docker_toml_round_trips_cleanly() {
+    let docker = docker_toml_path();
+    assert!(
+        docker.exists(),
+        "expected docker.toml at {}",
+        docker.display()
+    );
+    let dev = dev_toml_path();
+    let docker_cfg =
+        Config::load_with_env(&docker, &HashMap::new()).expect("docker.toml must load");
+    let dev_cfg = Config::load_with_env(&dev, &HashMap::new()).expect("dev.toml must load");
+    assert_eq!(docker_cfg.embedder, dev_cfg.embedder);
 }
 
 #[test]
@@ -412,4 +434,125 @@ fn machine_sizing_always_yields_at_least_one_shard() {
     // shard — the subtraction that reserves a core for the network runtime
     // must not reach zero.
     assert!(config::shards_for_this_machine() >= 1);
+}
+
+// ---------------------------------------------------------------------------
+// Explicit embedder variants
+// ---------------------------------------------------------------------------
+
+/// The explicit hosted variant parses through the real loader, and the vector
+/// space is measured from the endpoint's rows, not configured.
+#[test]
+fn hosted_embedder_parses_with_every_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_toml = MINIMAL_CONFIG.replace(
+        "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n",
+        r#"[embedder]
+kind = "openai"
+base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
+model      = "text-embedding-3-small"
+dimensions = 384
+key_env    = "BRAIN_EMBED_OPENAI_KEY"
+"#,
+    );
+    let path = write_tmp(&dir, &cfg_toml);
+    let cfg = Config::load_with_env(&path, &HashMap::new()).expect("the entry must parse");
+
+    assert!(!cfg.embedder.is_local());
+    let config::EmbedderConfig::Openai(entry) = cfg.embedder else {
+        panic!("expected openai embedder")
+    };
+    assert_eq!(
+        entry.base_url,
+        "https://api.betterrate.staging.scalerailabs.com/v1"
+    );
+    assert_eq!(entry.model, "text-embedding-3-small");
+    assert_eq!(entry.dimensions, 384);
+    assert_eq!(entry.key_env.as_deref(), Some("BRAIN_EMBED_OPENAI_KEY"));
+    let endpoint = entry.endpoint().expect("a well-formed endpoint");
+    assert_eq!(endpoint.name(), "openai");
+    assert_eq!(
+        endpoint.embeddings_url(),
+        "https://api.betterrate.staging.scalerailabs.com/v1/embeddings"
+    );
+}
+
+/// A local deployment names its variant explicitly, which is what an image
+/// with no provider account runs.
+#[test]
+fn local_embedder_parses_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let cfg = Config::load_with_env(&path, &HashMap::new()).expect("must boot with no entry");
+    assert!(cfg.embedder.is_local());
+}
+
+#[test]
+fn local_embedder_rejects_hosted_fields() {
+    let err = toml::from_str::<config::EmbedderConfig>(
+        "kind = \"local\"\nmodel = \"bge-small-en-v1.5\"\nbase_url = \"https://api.openai.com/v1\"",
+    )
+    .expect_err("local must reject hosted fields");
+    assert!(err.to_string().contains("base_url"), "{err}");
+}
+
+#[test]
+fn openai_requires_base_url() {
+    let err = toml::from_str::<config::EmbedderConfig>(
+        "kind = \"openai\"\nmodel = \"text-embedding-3-small\"\nkey_env = \"K\"",
+    )
+    .expect_err("openai must require base_url");
+    assert!(err.to_string().contains("base_url"), "{err}");
+}
+
+#[test]
+fn unknown_embedder_kind_is_rejected() {
+    let err = toml::from_str::<config::EmbedderConfig>("kind = \"other\"\nmodel = \"m\"")
+        .expect_err("unknown kind must be rejected");
+    assert!(
+        err.to_string().contains("local") || err.to_string().contains("openai"),
+        "{err}"
+    );
+}
+
+/// The entry is a variable name and a path, never key material. `GET
+/// /v1/config` serialises this, so a key written here would be readable by
+/// every admin-token holder. A `provider` selector, an
+/// `[embedder.providers]` table and an entry's `vector_space` assertion are
+/// refused the same way: each is a parse error, not a key this loader
+/// quietly ignores.
+#[test]
+fn an_embedder_section_refuses_every_field_it_does_not_have() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, section) in [
+        (
+            "api_key",
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\napi_key = \"sk-leaky-value\"\n",
+        ),
+        (
+            "provider",
+            "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\nprovider = \"betterrate\"\n",
+        ),
+        (
+            "providers",
+            "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n\n[embedder.providers.openai]\n\
+                 base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n",
+        ),
+        (
+            "vector_space",
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nvector_space = \"openai:m:384\"\n",
+        ),
+    ] {
+        let cfg_toml =
+            MINIMAL_CONFIG.replace(
+                "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n",
+                section,
+            );
+        let path = write_tmp(&dir, &cfg_toml);
+        let err = Config::load_with_env(&path, &HashMap::new())
+            .expect_err(label)
+            .to_string();
+        assert!(err.contains(label), "{label}: {err}");
+        assert!(!err.contains("sk-leaky-value"), "{label}: {err}");
+    }
 }

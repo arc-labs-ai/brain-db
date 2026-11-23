@@ -25,6 +25,9 @@ parking_lot.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 criterion.workspace = true
+# Dispatch is async; tests and benches drive one future at a time and need
+# no reactor of their own.
+futures-lite.workspace = true
 
 [[bench]]
 name = "throughput"

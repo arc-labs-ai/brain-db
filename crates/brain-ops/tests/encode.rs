@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
@@ -30,21 +30,32 @@ struct MockDispatcher {
 }
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        self.embed_calls.fetch_add(1, Ordering::Relaxed);
-        let mut v = [0.0f32; VECTOR_DIM];
-        // Hash text bytes into a few slots so distinct texts yield
-        // distinct vectors. Norm doesn't matter for these tests.
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            self.embed_calls.fetch_add(1, Ordering::Relaxed);
+            let mut v = [0.0f32; VECTOR_DIM];
+            // Hash text bytes into a few slots so distinct texts yield
+            // distinct vectors. Norm doesn't matter for these tests.
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
@@ -56,6 +67,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: OpsContext,
+    metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
@@ -73,11 +85,16 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
 
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
+    let executor = ExecutorContext::new(
+        embedder,
+        shared,
+        metadata.clone(),
+        writer as Arc<dyn WriterHandle>,
+    );
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
+        metadata,
         _tempdir: tempdir,
     }
 }
@@ -140,17 +157,31 @@ fn same_shard_operation_progresses_during_offloaded_embed() {
         }
 
         impl Dispatcher for SlowDispatcher {
-            fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-                self.started.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(100));
-                self.finished.store(true, Ordering::SeqCst);
-                Ok([0.0; VECTOR_DIM])
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.started.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.finished.store(true, Ordering::SeqCst);
+                    Ok([0.0; VECTOR_DIM])
+                })
             }
 
-            fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-                texts.iter().map(|text| self.embed(text)).collect()
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(texts.len());
+                    for t in texts {
+                        out.push(self.embed(t).await?);
+                    }
+                    Ok(out)
+                })
             }
 
+            fn query_prefix(&self) -> &str {
+                ""
+            }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAD; 16]
             }
@@ -164,7 +195,7 @@ fn same_shard_operation_progresses_during_offloaded_embed() {
             finished: finished.clone(),
         });
 
-        let embed = brain_ops::embedding::embed_off_reactor(&embedder, "slow cue");
+        let embed = brain_ops::embedding::embed_reactor_safe(&embedder, "slow cue");
         let second = async {
             while !started.load(Ordering::SeqCst) {
                 glommio::timer::sleep(Duration::from_millis(1)).await;
@@ -1001,6 +1032,7 @@ fn encoded_vector_round_trips_to_inspect_and_to_the_by_id_resolver() {
             embed_calls: Arc::new(AtomicUsize::new(0)),
         }
         .embed(text)
+        .await
         .unwrap();
 
         let enc = unwrap_encode_resp(
@@ -1045,6 +1077,94 @@ fn encoded_vector_round_trips_to_inspect_and_to_the_by_id_resolver() {
             inspected.artifact.vector.as_slice(),
             expected.as_slice(),
             "MEMORY_INSPECT must report the embedding verbatim",
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Schema presence on the ack.
+// ---------------------------------------------------------------------------
+
+const ACME_SCHEMA: &str = r#"
+namespace acme
+
+define entity_type Widget { attributes {} }
+
+define predicate blocked_by {
+    kind: Fact
+    object: Value<text>
+}
+"#;
+
+/// The space every caller in this section acts in.
+const ACME_SPACE: [u8; 16] = [0xCD; 16];
+
+fn acme_caller() -> brain_ops::RequestCaller {
+    brain_ops::RequestCaller::from_scope(
+        brain_core::SpaceId(uuid::Uuid::from_bytes(ACME_SPACE)),
+        [0u8; 16],
+        [0u8; 16],
+        "acme".to_string(),
+        brain_metadata::api_keys::bits::FULL,
+    )
+}
+
+/// `has_active_schema` is what a client reads to tell a schemaless
+/// deployment from one whose declared predicates this text failed to match.
+/// A tenant that has declared nothing must therefore report `false`, and the
+/// same tenant must report `true` once it declares a vocabulary — the write
+/// path answers from the store, not from a constant.
+#[test]
+fn encode_reports_the_tenants_declared_vocabulary() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        {
+            let wtxn = fix.metadata.write_txn().expect("write txn");
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 0)
+                .expect("intern acme");
+            wtxn.commit().expect("commit");
+        }
+
+        let undeclared = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req([7; 16], "priya manages billing")),
+                acme_caller(),
+                &fix.ctx,
+            )
+            .await
+            .expect("encode dispatch"),
+        );
+        assert!(
+            !undeclared.has_active_schema,
+            "a tenant that declared no vocabulary has no active schema",
+        );
+
+        {
+            let parsed = brain_protocol::schema::parse_schema(ACME_SCHEMA).expect("parse");
+            let validated = brain_protocol::schema::validate(&parsed).expect("validate");
+            let wtxn = fix.metadata.write_txn().expect("write txn");
+            brain_metadata::schema::store::schema_upload(
+                &wtxn,
+                &validated,
+                brain_metadata::tables::scope::SPACE_BASE,
+                0,
+            )
+            .expect("schema upload");
+            wtxn.commit().expect("commit");
+        }
+
+        let declared = unwrap_encode_resp(
+            dispatch(
+                RequestBody::Encode(encode_req([8; 16], "priya manages payments")),
+                acme_caller(),
+                &fix.ctx,
+            )
+            .await
+            .expect("encode dispatch"),
+        );
+        assert!(
+            declared.has_active_schema,
+            "the tenant's declared vocabulary must reach the ack",
         );
     })
 }

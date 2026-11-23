@@ -72,10 +72,12 @@ const NEIGHBOR_TEXT_CHAR_CAP_IN_PROMPT: usize = 200;
 /// which is the whole question such a failure poses.
 const RESPONSE_PREVIEW_CHARS: usize = 200;
 
-/// Hard cap on the rolling summary's chars in the prompt — the
-/// summarizer worker (when wired) is expected to honour this, but
-/// we enforce it here too so a misbehaving summarizer can't blow the
-/// prompt budget.
+/// Hard cap on the rolling summary's chars in the prompt. The summary
+/// section truncates to this; separately, the per-call token budget drops
+/// the whole section before it peels off any neighbour.
+///
+/// Never binds in production: the ENCODE-path context fetch always hands
+/// the extractor `summary: None`, so no summary section is rendered.
 const SUMMARY_CHAR_CAP: usize = 500;
 
 /// LLM-tier extractor. Constructed by the materializer
@@ -123,15 +125,21 @@ pub struct LlmExtractorInner {
 }
 
 /// Output-token ceiling for one LLM extraction call when the operator
-/// sets none.
+/// sets no `[extractors.llm] max_tokens`.
 ///
-/// Was 1024. The tier asks for a memory's whole typed graph as one JSON
-/// document, so the ceiling scales with how much the memory SAYS, not how
-/// long it is — and a single dense paragraph (eight entities with their
-/// statements and relations) runs past 1024. The JSON was then cut
-/// mid-token and read downstream as malformed output, so the memory
-/// landed with entities but zero statements and zero relations, reported
-/// as "schema validation failed twice".
+/// The tier asks for a memory's whole typed graph as one JSON document,
+/// so the budget scales with how much the memory SAYS, not how long it
+/// is: a single dense paragraph — eight entities with their statements
+/// and relations — needs several thousand output tokens. A ceiling too
+/// low for the document cuts the JSON mid-token, and that reads
+/// downstream as malformed output, so the memory lands with entities and
+/// zero statements. The extractor names the budget in that failure
+/// rather than retrying, because the retry regenerates the same prefix
+/// and stops at the same ceiling.
+///
+/// On a reasoning model the budget also has to cover reasoning tokens:
+/// one too small for them returns an empty completion every time and
+/// bills for each attempt.
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 
 impl LlmExtractor {
@@ -512,11 +520,15 @@ impl LlmExtractor {
         }
     }
 
-    /// Run the supersession judge over a pair of statements. Tier 2 of
-    /// the `brain_metadata::statement::TieredSupersedeDecider` ladder
-    /// calls this when a candidate's cosine sits in the ambiguity band
-    /// (typically `[0.82, 0.92)`). Returns `Supersedes` /
-    /// `Contradicts` / `Coexists` per the prompt below.
+    /// Run the supersession judge over a pair of statements. Returns
+    /// `Supersedes` / `Contradicts` / `Coexists` per the prompt below, or
+    /// a transport error when the extractor is degraded.
+    ///
+    /// No production call site. This is the `brain-extractors` half of
+    /// `brain_metadata::statement::StatementJudge`, but nothing on the
+    /// write path holds a `dyn StatementJudge`: the live supersession
+    /// decision is made inside `statement_create`, which never asks a
+    /// model.
     ///
     /// The judge reuses the LLM extractor's wired resolver + cache so
     /// deployments don't need a second transport, and the role block ships
@@ -730,18 +742,18 @@ pub(super) fn collect_prior_entities<'a>(
         .collect()
 }
 
-/// Constant role block sent on every LLM extractor call. Stable text
-/// — Anthropic's ephemeral prompt cache will serve it as a cache hit
-/// after the first call within the 5-minute window, slashing the
-/// input-token cost of high-volume extraction.
+/// Constant role block sent on every LLM extractor call. Stable text, and
+/// marked for caching, so Anthropic's ephemeral prompt cache serves it as
+/// a cache hit after the first call within the 5-minute window.
 ///
-/// The JSON-only sentence is load-bearing, not decoration: the Anthropic
-/// client sends no structured-output field (see
-/// `brain_llm::providers::anthropic::build_request_body`, which drops
-/// `LlmRequest::response_schema`), so on that provider the prompt is the
-/// ONLY thing asking for a bare JSON document. A reply wrapped in prose
-/// or a code fence reaches the validator with a non-JSON byte at offset
-/// 0 and costs the memory its whole typed graph.
+/// The JSON-only sentence still earns its place even though both provider
+/// clients now put the declared schema on the wire — Anthropic as a
+/// forced tool call, OpenAI as `response_format: json_schema` — because
+/// an extractor in free-form response mode declares no schema at all. For
+/// that extractor the prompt is the only thing asking for a bare JSON
+/// document, and a reply wrapped in prose or a code fence reaches the
+/// parser with a non-JSON byte at offset 0 and costs the memory its whole
+/// typed graph.
 const ROLE_BLOCK: &str = "You are an entity, statement, and relation extractor for Brain. \
 Read the user's text and emit a JSON response that conforms to the response schema. \
 Be conservative: only emit items you are confident about, and include a confidence score in [0.0, 1.0] on each. \

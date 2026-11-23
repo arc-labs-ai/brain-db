@@ -37,8 +37,9 @@ pub mod output_kind {
     pub const ENTITY_MENTION: u8 = 4;
 }
 
-/// Per-row cap on `outputs.len` Q9 —
-/// overflow handling (follow-on rows) is post-v1.
+/// Per-row cap on `outputs.len`. A write carrying more outputs is
+/// rejected with `AuditOpError::OutputsOverCap`; there is no follow-on
+/// row.
 pub const OUTPUTS_CAP: usize = 64;
 
 // ---------------------------------------------------------------------------
@@ -231,9 +232,6 @@ pub mod resolution_outcome {
     pub const NOT_RESOLVED: u8 = 6;
     /// The entity was tombstoned by the entity-GC sweeper because it had
     /// no inbound references past the grace period (`EntityGcEligible`).
-    /// Additive byte value: the `outcome` field is a `u8`, so appending a
-    /// new discriminant does not renumber any existing value and old rows
-    /// still decode unchanged.
     pub const TOMBSTONED_ENTITY_GC: u8 = 7;
 }
 

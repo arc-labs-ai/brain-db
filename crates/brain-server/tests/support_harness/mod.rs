@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use tempfile::TempDir;
 
@@ -45,11 +45,14 @@ use brain_server::shard::{
 /// test binary.
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -187,9 +190,17 @@ pub async fn start_full_pipeline_in(
         access
             .put(
                 brain_metadata::tables::scope::DeclScope::base(&namespace),
-                &provider,
-                &model,
-                &api_key,
+                brain_metadata::llm_credential::CredentialWrite {
+                    purpose: brain_metadata::tables::llm_credential::CredentialPurpose::Chat,
+                    kind: brain_metadata::tables::llm_credential::ProviderKind::from_wire_name(
+                        &provider,
+                    )
+                    .expect("a dialect this build serves"),
+                    provider: &provider,
+                    base_url: "https://api.openai.com/v1",
+                    model: &model,
+                    api_key: &api_key,
+                },
                 0,
             )
             .expect("register credential");

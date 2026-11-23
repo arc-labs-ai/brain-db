@@ -27,6 +27,7 @@ pub enum SchemaItem {
     Predicate(PredicateDef),
     RelationType(RelationTypeDef),
     Extractor(ExtractorDef),
+    Kind(KindDef),                     // user-declared statement kind
 }
 ```
 
@@ -79,16 +80,27 @@ pub enum LiteralValue {
 ```rust
 pub struct PredicateDef {
     pub name: String,                  // local name ("prefers")
-    pub kind: StatementKindAst,        // Fact / Preference / Event
+    pub kind: StatementKindAst,
+    pub subject: Option<SubjectTypeDecl>,   // None = any subject
     pub object: ObjectTypeDecl,
+    pub stateful: Option<bool>,             // None = kind-derived default
     pub description: Option<String>,
+    pub retention: Option<DurationAst>,     // None = keep indefinitely
 }
 
 pub enum StatementKindAst {
     Fact,
     Preference,
     Event,
-    Any,                               // matches §01 grammar
+    Attribute,
+    Relation,
+    Directive,
+    Any,
+}
+
+pub enum SubjectTypeDecl {
+    Entity { entity_type: String },    // subject: Entity<Builder>
+    Any,                               // the explicit default
 }
 
 pub enum ObjectTypeDecl {
@@ -99,6 +111,36 @@ pub enum ObjectTypeDecl {
     Any,                               // Value<text> at storage level
 }
 ```
+
+`StatementKindAst` mirrors `brain_core::StatementKind` minus `Custom`, which is
+named through a `kind {}` declaration rather than this enum, plus the `Any`
+wildcard the DSL adds.
+
+`PredicateDef::resolved_stateful()` folds `stateful` against its kind. Only the
+single-valued kinds — `Attribute` and `Directive` — default to `true`. `Fact`,
+`Preference`, `Event`, `Relation` and `Any` default to cumulative, so a
+single-valued preference must declare `stateful: true` explicitly.
+
+### 3a. User-declared kinds
+
+```rust
+pub struct KindDef {
+    pub name: String,                  // local name; qname is {namespace}:{name}
+    pub cardinality: KindCardinalityAst,
+    pub temporal: TemporalModelAst,
+    pub object: Vec<ObjectKindAst>,    // empty = any
+    pub polarity: bool,
+    pub hint: Option<String>,          // classifier hint
+}
+
+pub enum KindCardinalityAst { Single, Set }
+pub enum TemporalModelAst { State, Event, None }
+pub enum ObjectKindAst { Entity, Value, Time, Quantity, List }
+```
+
+These mirror `brain_core::KindCardinality`, `TemporalModel` and the object
+shapes of `StatementObject`. The schema declares the *shape* of facts rather
+than a predicate list, because predicates are open-vocabulary and never gated.
 
 `name` is the local predicate name; the full qname is
 `{schema.namespace}:{name}`. The validator + storage layer never
@@ -168,7 +210,7 @@ pub enum ExtractorField {
     Trigger(TriggerExpr),
     CostBudget(CostExpr),                           // llm — declarative
     DependsOn(Vec<String>),                         // extractor names
-    Resolver(ResolverConfig),
+    Resolver(ResolverConfig),                       // placeholder; see below
 }
 
 pub enum CacheConfig { Enabled, Disabled }
@@ -206,8 +248,14 @@ pub enum ConditionValue {
     List(Vec<ConditionValue>),
 }
 
-pub struct ResolverConfig { ... }      // §22 — extractor specifics.
+pub struct ResolverConfig {}           // placeholder — carries no fields yet
 ```
+
+The `resolver { ... }` block parses: the grammar captures its body as opaque
+text up to the closing brace, and the parser produces an empty
+`ResolverConfig`. Nothing downstream reads it. A schema may therefore declare a
+resolver block without effect; the resolver's real knobs live in
+`[extractors.resolver]` configuration, not in the DSL.
 
 The `ExtractorField` flat-enum shape makes the AST easy to
 serialise and validate. The order in which fields appear in the
@@ -235,15 +283,21 @@ an operator can reconcile against those records.
 
 The `cost_budget_ms` in the query planner is an unrelated knob with the
 same first word: a latency estimate for one query, which *is* enforced
-— over it, the plan is refused with `QueryTooExpensive`
-([12.03](../12_query_optimizer/03_cost_estimation.md)). It budgets
-milliseconds of Brain's own CPU, not a tenant's money.
+— over it, the planner refuses the plan with `PlanError::QueryTooExpensive`
+([12.03](../12_query_optimizer/03_cost_estimation.md)), which reaches the
+client as `InvalidArgument` (0x0040). It budgets milliseconds of Brain's own
+CPU, not a tenant's money.
 
 ## 6. Stability + rkyv
 
 The AST is **value-typed** (no rkyv on brain-core / brain-protocol
 side); a separate rkyv shape lives in `brain-metadata` as the
-persisted `SchemaVersionRow` (see [§05](./05_versioning.md) §2).
+persisted `SchemaVersionRow` (see [§05](./05_versioning.md) §2). The row
+envelope is rkyv; the AST inside it is `serde_json::to_vec(&Schema)`.
+
+The AST carries no source spans, because it is persisted as JSON in that row
+and adding them would change the stored bytes. Validator errors are positioned
+afterwards against the DSL text (see [§03](./03_validator.md) §3).
 
 Storage and wire layers don't share the AST verbatim — they each
 project to their own representation:
@@ -257,9 +311,9 @@ project to their own representation:
   the full document.
 
 This indirection keeps the AST flexible (fields may be added without
-breaking on-disk format) and lets the persisted row carry
-constraint session the live rows don't (e.g., the source DSL
-text).
+breaking on-disk format) and lets the persisted row carry what the live
+definition rows do not — the verbatim source DSL text, and the validator
+version the document was accepted under.
 
 ## 7. Field-order semantics
 
@@ -273,11 +327,12 @@ defined in [§05](./05_versioning.md) §6).
 
 ## 8. Tests
 
-~10 unit tests cover:
+The AST module's own test is a serde round-trip over a full document — one
+namespace carrying an entity type with a `required unique indexed` attribute,
+two predicates, a relation type and a pattern extractor — asserting
+`Schema -> JSON -> Schema` is an identity and that the item count survives.
+That the AST is exactly what JSON round-trips is the property the persisted
+`SchemaVersionRow.source` depends on.
 
-- Constructor defaults (`AttributeDecl` with all-default modifiers).
-- Round-trip serde (Schema → JSON → Schema).
-- Discriminant byte stability for `StatementKindAst`,
-  `CardinalityAst`, `ExtractorKindAst`.
-- `ObjectTypeDecl::Entity { entity_type: "Person" }` resolves to
-  the same wire shape as `Entity<Person>`.
+Parse and render coverage lives with the parser and the renderer, not here:
+those are the modules that can disagree with the grammar.

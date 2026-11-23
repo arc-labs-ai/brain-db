@@ -38,18 +38,18 @@ pub const SEMANTIC_HALF_LIFE_DAYS: f64 = 365.0;
 pub const CONSOLIDATED_HALF_LIFE_DAYS: f64 = 90.0;
 
 /// Decay never lowers salience below this floor; a memory that has
-/// decayed to it stays there indefinitely and is never auto-erased by
-/// decay alone. Distinct from the eviction threshold (0.1) used by the
-/// consolidation worker.
+/// decayed to it stays there indefinitely. Low salience is never
+/// grounds for erasure: no worker tombstones, evicts or prunes a
+/// memory on a salience threshold, and there is no such threshold.
 pub const SALIENCE_FLOOR: f32 = 0.05;
 
-/// — writes below this delta are skipped (avoids many tiny
-/// no-op updates dirtying redb pages).
+/// Writes below this delta are skipped, so a cycle dirties no redb page
+/// for a memory whose salience has barely moved.
 pub const MIN_DELTA_FOR_WRITE: f32 = 0.001;
 
 const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
 
-/// — half-life by `MemoryKind`.
+/// Half-life in days by `MemoryKind`.
 #[must_use]
 pub fn half_life_days(kind: MemoryKind) -> f64 {
     match kind {
@@ -59,7 +59,7 @@ pub fn half_life_days(kind: MemoryKind) -> f64 {
     }
 }
 
-/// — closed-form decay. Reads only immutable post-ENCODE
+/// Closed-form decay. Reads only immutable post-ENCODE
 /// fields (`salience_initial`, `created_at_unix_nanos`, `kind`),
 /// so the result is deterministic regardless of prior decay/boost
 /// writes. Clamps at `>= salience_floor`: decay never lowers salience

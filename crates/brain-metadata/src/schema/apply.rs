@@ -279,11 +279,12 @@ fn map_temporal_model(t: brain_protocol::schema::TemporalModelAst) -> TemporalMo
 /// (and clear the flag from statements that *are* now in-vocabulary).
 ///
 /// Cost: O(N) over the predicates table (small) plus O(N) over the
-/// statements table for the namespace's predicate ids. SCHEMA_UPLOAD
-/// is a rare operator action — a full scan inside the upload txn is
-/// acceptable per the design note.
+/// statements table for the namespace's predicate ids.
 ///
-/// Returns the count of rows whose flag bit changed (for observability).
+/// Returns the count of rows whose flag bit changed.
+///
+/// No production call site: `schema_upload` does not run this sweep, so
+/// `OUTSIDE_ACTIVE_SCHEMA` is never set on a live shard.
 pub fn flag_statements_outside_schema(
     wtxn: &WriteTransaction,
     namespace: &str,

@@ -7,8 +7,11 @@
 //! write path — every phase commits in one redb wtxn. TXN_ABORT
 //! drops the buffer.
 //!
-//! Out of scope for v1: WAL records, cross-shard txns,
-//! substrate-level nested-txn detection.
+//! The committed `Write` is WAL-framed like any other: its phases are
+//! wrapped in a TxnBegin / TxnCommit envelope by the writer.
+//!
+//! Out of scope: cross-shard txns and substrate-level nested-txn
+//! detection.
 
 use crate::clock::now_unix_nanos;
 use std::collections::{HashMap, HashSet};
@@ -483,7 +486,7 @@ impl TxnStore {
             // answering Ok here would tell the client its writes were discarded
             // while every one of them lands.
             TxnState::Committing | TxnState::Committed | TxnState::Aborted | TxnState::Expired => {
-                return Err(OpError::TxnExpired)
+                return Err(OpError::TxnExpired);
             }
         }
 

@@ -16,9 +16,11 @@
 //!
 //! The key is `StatementId.to_bytes() ++ [question_index]` so a statement
 //! owns a contiguous run of rows: rebuild range-scans the whole table, and
-//! a FORGET / supersession cascade range-deletes a single statement's
-//! questions by its 16-byte prefix. A `u8` index caps a statement at 256
-//! questions, far above the ~3–5 generated.
+//! the tombstone, supersession and physical-reclamation paths
+//! (`statement::statement_tombstone`, `statement::statement_supersede` and
+//! `extractor::sweep`) range-delete a single statement's questions by its
+//! 16-byte prefix. A `u8` index caps a statement at 256 questions, far above
+//! the ~3–5 generated.
 
 use redb::TableDefinition;
 

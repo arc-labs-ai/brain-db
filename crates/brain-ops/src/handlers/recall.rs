@@ -206,16 +206,25 @@ struct RecallGathered {
 /// membership shaping happens here, so the pool is safe to merge with other
 /// shards' pools before a single global shaping pass.
 async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGathered, OpError> {
+    // The cue embeds on the credential the caller's namespace registered, at
+    // the narrowest scope holding one. A namespace with none embeds on the
+    // operator's key whatever the no-credential policy says about writes: a
+    // read refused for a missing credential would deny a tenant the memories
+    // it already stored.
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
     // Embed the cue once for the grounding overlay. A failed embed degrades to
     // the plain fan-out — grounding is an overlay, never a reason to fail the
     // read.
-    let cue_vec = crate::embedding::embed_off_reactor(&ctx.executor.embedder, &req.cue_text)
+    let cue_vec = crate::embedding::embed_reactor_safe(&embedder, &req.cue_text)
         .await
         .ok();
-    let query_vec =
-        crate::embedding::embed_query_off_reactor(&ctx.executor.embedder, &req.cue_text)
-            .await
-            .ok();
+    let query_vec = crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
+        .await
+        .ok();
     // The entity-graph traversal lane is anchored on the cue's resolved subject;
     // `retrieve_memories` cue-conditions the graph candidates so the structural
     // walk can't re-introduce the subject-dump flood.
@@ -408,9 +417,13 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
 // this path is only ever reached through the connection-layer fan-out.
 // ---------------------------------------------------------------------------
 
-/// RRF smoothing constant for the cross-shard merge. Matches the intra-shard
-/// fusion `k` so a rank-1 hit from one shard and a rank-1 hit from another are
-/// weighted identically.
+/// RRF smoothing constant for the cross-shard merge.
+///
+/// This is a second, UNWEIGHTED pass, distinct from the planner's
+/// per-retriever fusion: every hit scores `1 / (k + rank)` on its
+/// within-shard rank, so a rank-1 hit counts the same whichever shard
+/// produced it. The planner's own `k` is adaptive in the pool size, so
+/// this value coincides with it only on the largest pools.
 const CROSS_SHARD_RRF_K: f32 = 60.0;
 
 /// One shard's namespace-wide gather partial: its raw candidate pool plus the
@@ -541,7 +554,12 @@ pub async fn recall_shape_namespace(
     let client_requested_count = req.max_results != 0;
     normalize_recall_request(&mut req)?;
     req.scope = RecallScopeWire::Namespace;
-    let cue_vec = crate::embedding::embed_off_reactor(&ctx.executor.embedder, &req.cue_text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let cue_vec = crate::embedding::embed_reactor_safe(&embedder, &req.cue_text)
         .await
         .ok();
     let gathered = RecallGathered {
@@ -559,8 +577,13 @@ pub async fn recall_shape_namespace(
     shape_recall(gathered, &req, ctx, client_requested_count, recall_started)
 }
 
-/// Near-tie epsilon for picking the best grounded answer across shards. Mirrors
-/// the intra-shard `TIE_EPS` used by `best_grounded_for_cue`.
+/// Near-tie epsilon for picking the best grounded answer across shards.
+/// Float noise only: two shards that scored the same answer must not pick
+/// differently because of a last-bit difference. Within the band an
+/// anchor-scoped answer wins, since that is the one allowed to commit the
+/// lead. The intra-shard tie-break in `best_grounded_for_cue` is a much
+/// wider band (0.02) answering a different question — named subject over
+/// self — so the two values are not meant to agree.
 const GROUNDED_MERGE_TIE_EPS: f32 = 1e-4;
 
 /// The comparable score of a grounded answer — its top value's match cosine,
@@ -798,10 +821,10 @@ fn apply_kind_presence_abstention(
 ///
 /// Three things this must NOT do, each one a regression if violated:
 ///
-///   * **Fire without an anchor.** An unanchored cue ("when was the trip")
-///     has nothing to be mis-attributed *against*. The check lives in the
-///     gate, not only at the call site, so the no-op guarantee is a property
-///     of the gate itself and survives a refactor of its caller.
+///   * **Fire without proof of a named person.** A cue with no resolved person
+///     anchor is safe to skip only when every capitalized candidate resolved;
+///     an unresolved capitalized candidate remains possible person evidence.
+///     The check lives in the gate so this guarantee survives caller changes.
 ///   * **Drop an anchor-direct member.** Graph-anchored injection pulls the
 ///     anchor's OWN statements and the memories carrying a `Mentions` edge
 ///     to it — bound to the anchor by construction. A vocative-shaped
@@ -828,10 +851,11 @@ fn apply_kind_presence_abstention(
 fn apply_attribution_gate(
     out: Vec<MemoryResult>,
     placed: &mut HashSet<u128>,
-    anchors: &HashSet<EntityId>,
+    person_anchors: &HashSet<EntityId>,
+    all_capitalized_runs_resolved: bool,
     verdict_of: &impl Fn(u128) -> AttributionVerdict,
 ) -> Vec<MemoryResult> {
-    if anchors.is_empty() {
+    if person_anchors.is_empty() && all_capitalized_runs_resolved {
         return out;
     }
     let mut kept: Vec<MemoryResult> = Vec::with_capacity(out.len());
@@ -919,8 +943,9 @@ const STRONG_SEMANTIC_SUPPORT: f32 = 0.6;
 /// bar is loose; trust agreement across lanes" design for the COSINE lanes only:
 /// under BGE compression a loose cosine lane is not real evidence, whereas the
 /// discrete lanes (lexical / graph / grounded) still corroborate at their natural
-/// bar. Answer-relevance ORDERING is unaffected — it sorts by raw HyPE score with
-/// no floor. Same value as the semantic bar (one compressed-cosine problem);
+/// bar. This is a CORROBORATION bar only: answer-relevance ordering applies no
+/// floor, because it orders nothing a retrieval score already separates. Same
+/// value as the semantic bar (one compressed-cosine problem);
 /// calibrated against the read fixtures, full-eval sweep is the follow-up.
 const STRONG_HYPE_SUPPORT: f32 = 0.6;
 
@@ -930,14 +955,12 @@ const STRONG_HYPE_SUPPORT: f32 = 0.6;
 /// exact token scores within a hair on cosine (measured ~0.727–0.739 across a
 /// 50-way near-duplicate probe). Ordering such a set by that cosine alone is
 /// query-independent and strands the one document the cue's exact token
-/// matches. `order_by_answer_relevance` therefore quantises the two cosine-
-/// scale signals (HyPE answer-relevance, passage cosine) at this resolution:
-/// members within half a bucket of the best are treated as indistinguishable,
-/// and the RRF `fused_score` — which carries the lexical / graph evidence a
-/// cosine cannot — breaks the tie. A genuine cosine gap (larger than this)
-/// still decides, so a real topical / answer signal is never overridden by
-/// lexical coverage. Not per-corpus tuned: it is the model's discriminative
-/// floor, comfortably above the observed near-duplicate spread.
+/// matches. `order_by_retrieval_rank` uses it on the exact-token lead path:
+/// that path engages only while no member's answer-lead stands out by more than
+/// this resolution and while the unique lexical hit's own cosine is within it of
+/// the best member, so a real topical gap keeps a stray one-word coincidence off
+/// the lead. Not per-corpus tuned: it is the model's discriminative floor,
+/// comfortably above the observed near-duplicate spread.
 const TOPICAL_COSINE_RESOLUTION: f32 = 0.05;
 
 /// Count the INDEPENDENT lanes that confirm a memory belongs to the cue — the ONE
@@ -995,24 +1018,22 @@ fn support(
     n
 }
 
-/// Order the membership set by ANSWER RELEVANCE, unconditionally.
+/// Order the membership set by RETRIEVAL RANK, unconditionally.
 ///
-/// The two signals the read conflates are distinct: `cos` (passage↔cue cosine)
-/// measures TOPICAL adjacency ("is this memory about the topic"), while `hype`
-/// (the best cosine between the cue and any hypothetical question generated FROM
-/// the memory at write time) measures ANSWER RELEVANCE ("does this memory ANSWER
-/// the cue"). The dominant read failure was a topically-adjacent memory LEADING
-/// the list while the answering memory sat below it. So answer-relevance is the
-/// PRIMARY sort key and topical cosine only the SECONDARY tiebreak — always, not
-/// conditionally.
+/// The RRF `fused_score` is the PRIMARY key: it is the one signal carrying all
+/// three lanes' evidence, and a member's place in the answer is its retrieval
+/// rank. `hype` — the best cosine between the cue and any hypothetical question
+/// generated FROM the memory at write time — measures ANSWER RELEVANCE ("does
+/// this memory ANSWER the cue") and is the SECONDARY key: it separates the
+/// members the fused ranking scores identically, which is every member no lane
+/// produced (structured hydration, anchor-direct injection), where answer
+/// relevance is the only evidence available. `cos` (passage↔cue cosine) measures
+/// TOPICAL adjacency only and orders nothing here.
 ///
 /// Membership is never changed: this only reorders the members already admitted,
-/// so recall is untouched. When the HyPE signal is ABSENT or FLAT (no member's
-/// answer-lead discriminates it from any other — e.g. no HyPE index, or a purely
-/// lexical / paraphrase cue the question-bridge doesn't separate) there is no
-/// answer-relevance signal to order by, so the existing (cosine / assembly) order
-/// is kept verbatim — no regression on those cues. Pure: unit-testable.
-fn order_by_answer_relevance(
+/// so recall is untouched. An unscored member sorts below every scored one and,
+/// among the unscored, the answer-lead decides. Pure: unit-testable.
+fn order_by_retrieval_rank(
     mut out: Vec<MemoryResult>,
     hype: &HashMap<u128, f32>,
     cos: &HashMap<u128, f32>,
@@ -1050,7 +1071,7 @@ fn order_by_answer_relevance(
     //     even a random nonce cue scores ≥ the support floor against SOME
     //     generated question, so an absolute floor would never engage. A genuine
     //     answerable cue instead makes one member's answer-lead STAND OUT from
-    //     the pack; when it does, the standard answer-relevance ordering below
+    //     the pack; when it does, the standard retrieval-rank ordering below
     //     leads with that member instead.
     //   * TOPICALLY COMPETITIVE — the unique hit's own passage cosine is within
     //     BGE's discriminative resolution of the best member, so a real topical
@@ -1102,25 +1123,18 @@ fn order_by_answer_relevance(
         // No qualifying unique lexical hit — fall through to standard ordering.
     }
 
-    // ── STANDARD ANSWER-RELEVANCE ORDERING ──────────────────────────────────
-    // Answer-relevance (HyPE) is the PRIMARY key, topical cosine the SECONDARY
-    // tiebreak. Flat / absent HyPE carries no answer-relevance signal, so the
-    // incoming (cosine / assembly) order is preserved verbatim — the
-    // lexical/paraphrase no-regression guarantee.
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for m in &out {
-        let v = h(m);
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    if (hi - lo) <= f32::EPSILON {
-        return out;
-    }
-    // Stable sort: equal (hype, cos) members keep their incoming relative order.
+    // ── STANDARD RETRIEVAL ORDERING ─────────────────────────────────────────
+    // The assembly tiers fix MEMBERSHIP and never order: a member's position is
+    // its retrieval rank. A member no fan-out lane scored — structured hydration,
+    // anchor-direct injection — carries no fused score and follows every ranked
+    // member; among those the answer-lead orders them.
+    //
+    // Stable sort: equal (fused score, answer-lead) members keep their incoming
+    // relative order.
     out.sort_by(|a, b| {
-        h(b).partial_cmp(&h(a))
+        f(b).partial_cmp(&f(a))
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| c(b).partial_cmp(&c(a)).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| h(b).partial_cmp(&h(a)).unwrap_or(std::cmp::Ordering::Equal))
     });
     out
 }
@@ -1143,7 +1157,7 @@ struct CommitLead {
 
 /// Decide whether the grounded typed-graph answer should be COMMITTED as the
 /// lead, returning the ordered lead ids and the answer shape, or `None` to fall
-/// through to plain answer-relevance ordering.
+/// through to plain retrieval-rank ordering.
 ///
 /// The rule guards against the grounded-first regression (recall 0.75→0.10, a
 /// loose predicate-name match on the WRONG subject hijacking the answer with no
@@ -1155,6 +1169,10 @@ struct CommitLead {
 ///   2. EPISODIC RETENTION — the caller keeps the full membership list appended
 ///      BELOW the committed lead (see `apply_grounded_commit`). A wrong commit
 ///      can only MIS-ORDER; it can never drop the real answer from the set.
+///   3. FUSED RETRIEVAL LEAD — a typed-graph value leads only when the fused
+///      retrieval ranking does not put another member of the set above its source
+///      memory; `None` means no member carried fan-out evidence, so the retrieval
+///      lanes have no opinion and the commit stands on its own gates.
 ///
 /// Together with the ≥0.6 strong-match floor AND the corroboration gate below,
 /// this rule lets grounded commits often enough to raise crisp-answer coverage,
@@ -1167,7 +1185,7 @@ struct CommitLead {
 /// at least one independent lane). `support_of` is the unifying [`support`]
 /// lookup the caller passes; grounded itself already contributes one lane, so
 /// this demands a second. This demotes a lone topical-cosine neighbor (grounded-
-/// only, support 1) to the answer-relevance-ordered list while a genuinely-
+/// only, support 1) to the retrieval-rank-ordered list while a genuinely-
 /// answering fact multiple lanes agree on still commits — preserving the
 /// `other` / `single_hop` gains, which are corroborated by construction.
 ///
@@ -1182,6 +1200,7 @@ struct CommitLead {
 fn grounded_commit(
     grounded: &GroundedOutcome,
     support_of: &impl Fn(u128) -> u8,
+    retrieval_leader: Option<u128>,
 ) -> Option<CommitLead> {
     let GroundedOutcome::Answer(a, anchor_scoped) = grounded else {
         return None;
@@ -1204,6 +1223,9 @@ fn grounded_commit(
             }
             // The corroboration gate: the one source must be cross-lane corroborated to lead.
             if support_of(raw) < SUPPORT_CORROBORATED {
+                return None;
+            }
+            if !retrieval_leader.is_none_or(|top| top == raw) {
                 return None;
             }
             Some(CommitLead {
@@ -1237,6 +1259,9 @@ fn grounded_commit(
             if !ids.iter().any(|id| support_of(*id) >= SUPPORT_CORROBORATED) {
                 return None;
             }
+            if !retrieval_leader.is_none_or(|top| ids.contains(&top)) {
+                return None;
+            }
             Some(CommitLead {
                 ids,
                 shape: AnswerKindWire::Many,
@@ -1246,7 +1271,7 @@ fn grounded_commit(
 }
 
 /// Apply a grounded commit: the committed lead memories move to the FRONT (in
-/// grounded order), and the rest of the membership is answer-relevance ordered
+/// grounded order), and the rest of the membership is retrieval-rank ordered
 /// and RETAINED below — never cleared. This is the standing-guardrail contract:
 /// the grounded value leads, but a wrong commit can only mis-order because the
 /// real answer is still somewhere in the retained set. Pure: unit-testable.
@@ -1268,7 +1293,7 @@ fn apply_grounded_commit(
             .unwrap_or(usize::MAX)
     });
     let mut result = leads;
-    result.extend(order_by_answer_relevance(rest, hype, cos));
+    result.extend(order_by_retrieval_rank(rest, hype, cos));
     result
 }
 
@@ -1294,8 +1319,8 @@ fn apply_grounded_commit(
 ///      relevance ordering. The rest of the membership is RETAINED below, never
 ///      cleared (the standing guardrail: a wrong commit can only mis-order, never
 ///      drop the real answer).
-///   3. ANSWER-RELEVANCE ordering: the remaining / episodic members are ordered by
-///      the HyPE answer-lead (PRIMARY) with passage cosine (SECONDARY) — the
+///   3. RETRIEVAL-RANK ordering: the remaining / episodic members are ordered by
+///      the RRF fused score (PRIMARY) with the HyPE answer-lead separating the
 ///      answering memory leads over a topical neighbor. When no commit fires this
 ///      orders the whole set, then the lane-consensus collapse may crisp it.
 ///   4. Episodic is ALWAYS retained below the committed lead.
@@ -1323,7 +1348,7 @@ fn build_membership(
     // abstain (BGE cosines too compressed). A reliable belonging/abstention
     // signal must NOT depend on a per-read model (cross-encoder = latency) — it
     // has to come from structure already computed in the fan-out; tracked below.
-    let mut scored: Vec<(MemoryResult, f32)> = ranked
+    let scored: Vec<(MemoryResult, f32)> = ranked
         .into_iter()
         .map(|m| {
             // Belonging score = the STRONGER of the direct passage cosine and the
@@ -1349,13 +1374,32 @@ fn build_membership(
             (m, cos)
         })
         .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Per-member belonging cosine — the SECONDARY key for answer-relevance
-    // ordering. Captured before `scored` is consumed into `by_id`.
+    // Per-member belonging cosine — the membership band's key, and the
+    // exact-token lead path's topical guard. Captured before `scored` is
+    // consumed into `by_id`.
     let cos_by_id: HashMap<u128, f32> = scored.iter().map(|(m, c)| (m.memory_id, *c)).collect();
+    let ledger_on = tracing::enabled!(target: "brain_ops::recall_trace", tracing::Level::DEBUG);
+    // The head of the fused ranking as the planner handed it over, so a member
+    // the assembly ordered away from its retrieval rank can be identified.
+    let fused_head: Vec<(u128, f32)> = if ledger_on {
+        let mut h: Vec<(u128, f32)> = scored
+            .iter()
+            .map(|(m, _)| (m.memory_id, m.fused_score))
+            .collect();
+        h.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        h.truncate(20);
+        h
+    } else {
+        Vec::new()
+    };
 
-    let top = scored.first().map(|(_, c)| *c).unwrap_or(0.0);
+    // The band is measured against the best belonging cosine in the pool while
+    // the pool's ORDER stays the fused ranking.
+    let top = scored.iter().map(|(_, c)| *c).fold(0.0_f32, f32::max);
     let band = top * MEMBERSHIP_REL_BAND;
     let mut s_sem: Vec<MemoryResult> = Vec::new();
     let mut sem_ids: HashSet<u128> = HashSet::new();
@@ -1455,7 +1499,7 @@ fn build_membership(
             }
         }
     }
-    // 3. Verified-semantic-only, in cosine-descending order.
+    // 3. Verified-semantic-only members are appended in fused-rank order.
     for m in s_sem {
         if placed.insert(m.memory_id) {
             out.push(m);
@@ -1482,9 +1526,9 @@ fn build_membership(
     //
     // Strictly additive and bounded: only ids NOT already placed are appended,
     // and the pull is capped at the per-read result scale before the safety
-    // ceiling below trims the whole set. It can only ADD recall — it runs BEFORE
-    // ordering so an injected buried fact that genuinely answers the cue is
-    // answer-relevance ordered up rather than stranded at the tail. It never
+    // ceiling below trims the whole set. It can only ADD recall. An injected row
+    // carries no retrieval score, so it sorts below every ranked member and the
+    // grounded commit is where a typed-graph answer takes the lead. It never
     // reorders or drops an existing member.
     //
     // The injected ids are recorded: they are anchor-bound by construction,
@@ -1501,6 +1545,18 @@ fn build_membership(
             }
         }
     }
+
+    // Fused candidates no tier admitted: they cleared no cosine band, carried
+    // no confirming non-semantic lane, and the typed graph did not name them.
+    let dropped_by_band: Vec<u128> = if ledger_on {
+        by_id
+            .keys()
+            .copied()
+            .filter(|id| !placed.contains(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // ── ATTRIBUTION GATE (whose fact is this) ───────────────────────────────
     // Everything above decided TOPICAL membership. This decides ABOUTNESS,
@@ -1520,15 +1576,19 @@ fn build_membership(
     //     gate would only reorder the wrong answer away instead of
     //     withholding it.
     //
-    // `anchor.is_some()` is exactly the condition under which the anchor set
-    // is non-empty — both derive from the non-self candidates of
-    // `subject_candidates_from_cue`, one taking the first and one taking all
-    // — so this skips the resolver pass and every redb read on the (common)
-    // unanchored cue.
+    // The resolver pass is skipped on an unanchored cue, and the gate also
+    // requires a Person-typed anchor among the resolved anchors before it can
+    // compare recorded subjects.
+    let mut anchor_count = 0usize;
+    let mut person_anchor_count = 0usize;
+    let mut dropped_by_attribution: Vec<u128> = Vec::new();
     if anchor.is_some() {
         if let Ok(rtxn) = ctx.executor.metadata.read_txn() {
-            let anchors = resolve_anchor_set(&rtxn, req, ctx);
-            if !anchors.is_empty() {
+            let (anchors, all_capitalized_runs_resolved) = resolve_anchor_set(&rtxn, req, ctx);
+            anchor_count = anchors.len();
+            let persons = brain_metadata::attribution::person_anchors(&rtxn, &anchors);
+            person_anchor_count = persons.len();
+            if !persons.is_empty() || !all_capitalized_runs_resolved {
                 let scope = brain_metadata::RowScope::new(
                     ctx.executor.caller_namespace,
                     ctx.executor.caller_space,
@@ -1557,12 +1617,31 @@ fn build_membership(
                     )
                 };
                 let before = out.len();
-                out = apply_attribution_gate(out, &mut placed, &anchors, &verdict_of);
+                let seen_before: Vec<u128> = if ledger_on {
+                    out.iter().map(|m| m.memory_id).collect()
+                } else {
+                    Vec::new()
+                };
+                out = apply_attribution_gate(
+                    out,
+                    &mut placed,
+                    &persons,
+                    all_capitalized_runs_resolved,
+                    &verdict_of,
+                );
+                if ledger_on {
+                    let kept: HashSet<u128> = out.iter().map(|m| m.memory_id).collect();
+                    dropped_by_attribution = seen_before
+                        .into_iter()
+                        .filter(|id| !kept.contains(id))
+                        .collect();
+                }
                 if out.len() != before {
                     tracing::debug!(
                         target: "brain_ops::recall_trace",
                         cue = %req.cue_text,
                         anchors = anchors.len(),
+                        person_anchors = persons.len(),
                         dropped = before - out.len(),
                         remaining = out.len(),
                         "recall: attribution gate dropped mis-attributed members"
@@ -1597,14 +1676,28 @@ fn build_membership(
         support(id, lanes, strong_semantic, grounded_sources, hype_scores)
     };
 
-    // ── LEAD + ORDER (grounded commit, then answer-relevance) ───────────────
+    // The member the fused ranking puts first. A row fabricated by structured or
+    // anchor-direct hydration carries no fused score, so only a real fan-out hit
+    // can be the leader; with no such hit the retrieval lanes have no opinion.
+    let retrieval_leader: Option<u128> = out
+        .iter()
+        .filter(|m| m.fused_score > 0.0)
+        .max_by(|a, b| {
+            a.fused_score
+                .partial_cmp(&b.fused_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.memory_id.cmp(&b.memory_id))
+        })
+        .map(|m| m.memory_id);
+
+    // ── LEAD + ORDER (grounded commit, then retrieval-rank) ────────────────
     // Grounded commit decides the lead + shape when it fires; otherwise the whole
-    // set is answer-relevance ordered and the lane-consensus collapse may crisp
+    // set is retrieval-rank ordered and the lane-consensus collapse may crisp
     // it. In BOTH branches the episodic set is retained below the lead — recall is
     // never discarded (the standing grounded-first tripwire).
     let no_commit = |out: Vec<MemoryResult>| -> (Vec<MemoryResult>, Option<AnswerKindWire>) {
-        let out = order_by_answer_relevance(out, hype_scores, &cos_by_id);
-        // The lane-consensus collapse keys on the NEW answer-relevance leader
+        let out = order_by_retrieval_rank(out, hype_scores, &cos_by_id);
+        // The lane-consensus collapse keys on the NEW retrieval-rank leader
         // (out[0] after ordering), so it only crisps to a Single when the
         // best-answering member is also the unique multi-lane consensus.
         let top_member_id = out.first().map(|m| m.memory_id);
@@ -1614,11 +1707,11 @@ fn build_membership(
     // source must clear `SUPPORT_CORROBORATED`), so an uncorroborated grounded
     // value returns `None` here and falls through to `no_commit`.
     let (mut out, committed_shape, committed_lead_count) =
-        match grounded_commit(grounded, &support_of) {
+        match grounded_commit(grounded, &support_of, retrieval_leader) {
             // Honor the commit only when at least one lead memory is actually present
             // in the visible set: a grounded source filtered out by the visibility
             // pass (space/kind/context/tombstone) must not set a shape with no backing
-            // member. Otherwise fall through to plain answer-relevance ordering.
+            // member. Otherwise fall through to plain retrieval-rank ordering.
             Some(lead) if lead.ids.iter().any(|id| placed.contains(id)) => {
                 let shape = lead.shape;
                 let lead_n = lead.ids.iter().filter(|id| placed.contains(id)).count();
@@ -1654,6 +1747,14 @@ fn build_membership(
     // Safety ceiling only — never the answer size on the keyed path; on the
     // keyless path the verification band already bounds the set and this guards
     // a pathological flat distribution.
+    let dropped_by_ceiling: Vec<u128> = if ledger_on && out.len() > ceiling as usize {
+        out[ceiling as usize..]
+            .iter()
+            .map(|m| m.memory_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     out.truncate(ceiling as usize);
 
     tracing::debug!(
@@ -1667,6 +1768,44 @@ fn build_membership(
         committed_shape = ?committed_shape,
         "recall: membership set"
     );
+
+    // Which members the assembly removed, by the step that removed them: the
+    // cosine/lane band, the attribution gate, and the result ceiling. The gate
+    // and the ceiling are the only steps that may remove a member the fused
+    // ranking placed in the answer window.
+    // Each returned member with the two signals that ordered it: the HyPE
+    // answer-lead and the RRF fused score.
+    let out_head: Vec<(u128, f32, f32)> = if ledger_on {
+        out.iter()
+            .take(20)
+            .map(|m| {
+                (
+                    m.memory_id,
+                    hype_scores.get(&m.memory_id).copied().unwrap_or(0.0),
+                    m.fused_score,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if ledger_on {
+        tracing::debug!(
+            target: "brain_ops::recall_trace",
+            cue = %req.cue_text,
+            pool = by_id.len(),
+            anchor_direct = anchor_direct.len(),
+            anchors = anchor_count,
+            person_anchors = person_anchor_count,
+            dropped_by_band = ?dropped_by_band,
+            dropped_by_attribution = ?dropped_by_attribution,
+            dropped_by_ceiling = ?dropped_by_ceiling,
+            ceiling = ceiling,
+            fused_head = ?fused_head,
+            out_head = ?out_head,
+            "recall: membership drop ledger"
+        );
+    }
 
     // The abstention rule: the caller abstains only when NO returned member has any cross-lane
     // support. Compute the max support over the FINAL member set with the same
@@ -1696,7 +1835,7 @@ fn build_membership(
     };
     // Keyed on the LEAD, not on the pool.
     //
-    // `out` is already ordered by answer relevance above, so `out[0]` is the
+    // `out` is already ordered by retrieval rank above, so `out[0]` is the
     // member that would BE the answer. Asking whether *any* of the members
     // belongs asks a different and much weaker question: the pool is the
     // caller's `max_results`, in practice 100, and the chance that at least one
@@ -2407,9 +2546,11 @@ fn best_grounded_for_cue(
 /// projector, which answers from stored ids rather than a retrieval result.
 /// Applies the same post-filters as the fan-out projector (space scope, kind,
 /// context, salience, age, tombstone) so a structured answer never leaks a
-/// memory the caller could not otherwise see. A structured hit carries no
-/// retrieval score; its `similarity_score`/`confidence`/`fused_score` are
-/// `1.0` (an exact stored match) and its contributing lane is `Graph`.
+/// memory the caller could not otherwise see. A structured hit is an exact stored
+/// match, so its `similarity_score` and `confidence` are `1.0`; it has no RRF
+/// rank, so its `fused_score` is `0.0`, which is what keeps it out of the
+/// retrieval leader and below every ranked member. Its contributing lane is
+/// `Graph`.
 fn hydrate_memories_by_id(
     rtxn: &redb::ReadTransaction,
     ids: &[MemoryId],
@@ -2461,7 +2602,7 @@ fn hydrate_memories_by_id(
             Err(e) => {
                 return Err(OpError::Internal(format!(
                     "structured recall MEMORIES_TABLE get: {e}"
-                )))
+                )));
             }
         };
         if row.is_tombstoned() {
@@ -2517,7 +2658,7 @@ fn hydrate_memories_by_id(
                 Err(e) => {
                     return Err(OpError::Internal(format!(
                         "structured recall TEXTS_TABLE get: {e}"
-                    )))
+                    )));
                 }
             }
         } else {
@@ -2542,7 +2683,7 @@ fn hydrate_memories_by_id(
             },
             graph: None,
             contributing_retrievers: vec![RetrieverNameWire::Graph],
-            fused_score: 1.0,
+            fused_score: 0.0,
             rerank_score: None,
             salience_initial: row.salience_initial,
             access_count: row.access_count,
@@ -2618,16 +2759,45 @@ fn named_anchors(candidates: &[EntityId], ctx: &OpsContext) -> HashSet<EntityId>
 
 /// The anchor set for the attribution gate, resolved from the cue alone.
 ///
-/// Fails soft to the empty set: a read or resolver error must degrade to
-/// "no anchor", which makes the gate a no-op, never a refusal.
+/// Fails soft to the empty anchor set. The resolution proof remains false when
+/// a capitalized surface cannot be verified, so the attribution gate stays
+/// active until the cue is proven not to name a person.
 fn resolve_anchor_set(
     rtxn: &redb::ReadTransaction,
     req: &RecallRequest,
     ctx: &OpsContext,
-) -> HashSet<EntityId> {
-    subject_candidates_from_cue(rtxn, req, ctx)
-        .map(|c| named_anchors(&c, ctx))
-        .unwrap_or_default()
+) -> (HashSet<EntityId>, bool) {
+    let candidates = subject_candidates_from_cue(rtxn, req, ctx);
+    let anchors = candidates
+        .as_ref()
+        .map(|c| named_anchors(c, ctx))
+        .unwrap_or_default();
+
+    // The attribution gate may abstain from its no-op only when every
+    // capitalized surface offered by cue mining resolved to an entity. Bare
+    // token surfaces do not participate in this proof.
+    let all_capitalized_runs_resolved = if req.subject_name.trim().is_empty() {
+        let capitalized: HashSet<String> = capitalized_runs(&req.cue_text).into_iter().collect();
+        mine_cue_surfaces(&req.subject_name, &req.cue_text)
+            .into_iter()
+            .filter(|surface| capitalized.contains(surface))
+            .all(|surface| {
+                brain_metadata::entity_resolve_scored(
+                    rtxn,
+                    brain_metadata::RowScope::new(
+                        ctx.executor.caller_namespace,
+                        ctx.executor.caller_space,
+                    ),
+                    &surface,
+                    5,
+                )
+                .is_ok_and(|matches| matches.iter().any(|(_, score)| *score >= 0.9))
+            })
+    } else {
+        true
+    };
+
+    (anchors, all_capitalized_runs_resolved)
 }
 
 /// Demote graph-only hits that the cue does not actually reach, WITHOUT
@@ -2639,7 +2809,7 @@ fn resolve_anchor_set(
 /// Whether the member that would be the answer carries non-passage support.
 ///
 /// Split out so the decision is testable without a shard. `members` must
-/// already be in answer order — the caller orders by answer relevance before
+/// already be in answer order — the caller orders by retrieval rank before
 /// this runs.
 fn lead_belongs(members: &[MemoryResult], belongs_of: &impl Fn(u128) -> bool) -> bool {
     members.first().is_some_and(|m| belongs_of(m.memory_id))
@@ -2795,17 +2965,44 @@ fn capitalized_runs(cue: &str) -> Vec<String> {
     };
     // Bound the token walk (see `MAX_CUE_TOKENS_SCANNED`) so a pathological
     // multi-megabyte cue can't force an O(cue) scan on the shard core.
-    for raw in cue.split_whitespace().take(MAX_CUE_TOKENS_SCANNED) {
+    let interrogatives_or_auxiliaries = [
+        "what", "who", "whom", "whose", "where", "when", "why", "how", "which", "is", "are", "was",
+        "were", "am", "do", "does", "did", "has", "have", "had", "can", "could", "should", "would",
+        "will", "shall", "may", "might", "must", "the", "a", "an", "if",
+    ];
+    for (position, raw) in cue
+        .split_whitespace()
+        .take(MAX_CUE_TOKENS_SCANNED)
+        .enumerate()
+    {
         // Trim leading/trailing punctuation and a trailing possessive so
         // the surface matches the stored canonical name.
-        let trimmed = raw
-            .trim_matches(|c: char| !c.is_alphanumeric())
+        let punctuation_trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let had_possessive =
+            punctuation_trimmed.ends_with("'s") || punctuation_trimmed.ends_with("’s");
+        let trimmed = punctuation_trimmed
             .trim_end_matches("'s")
             .trim_end_matches("’s");
         let starts_upper = trimmed.chars().next().is_some_and(char::is_uppercase);
+        let leading_function_word = position == 0
+            && interrogatives_or_auxiliaries
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(trimmed));
+        if leading_function_word {
+            flush(&mut current, &mut runs);
+            continue;
+        }
+        if had_possessive {
+            // A possessive surface is its own candidate, not part of the
+            // preceding capitalized run.
+            flush(&mut current, &mut runs);
+        }
         if starts_upper {
             current.push(trimmed);
         } else {
+            flush(&mut current, &mut runs);
+        }
+        if had_possessive {
             flush(&mut current, &mut runs);
         }
     }
@@ -2965,17 +3162,6 @@ async fn retrieve_memories(
     // has buffered but not yet committed.
     let memory_results = if let Some(txn_id) = req.txn_id {
         overlay_txn_buffer(memory_results, txn_id, req, ctx).await?
-    } else {
-        memory_results
-    };
-
-    // Autocut: adapt the returned count to the score distribution rather
-    // than a constant. A tight score cluster keeps the whole window; a sharp
-    // cliff cuts at the cliff — so a tiny store returns its few real hits
-    // without phantom neighbours, and a huge store isn't truncated above the
-    // answer. Gated default-off (changes the returned count) until measured.
-    let memory_results = if autocut_enabled() {
-        apply_autocut(memory_results)
     } else {
         memory_results
     };
@@ -3465,51 +3651,6 @@ fn retriever_name_wire(r: Retriever) -> RetrieverNameWire {
     }
 }
 
-/// Deploy-time gate for autocut (`[retrieval] autocut`). Default OFF.
-/// Sourced from the parsed config installed at boot.
-fn autocut_enabled() -> bool {
-    brain_core::RetrievalTuning::active().autocut
-}
-
-/// Smallest count autocut will ever return when there is at least one hit —
-/// below this the "distribution" is too small to read a meaningful cliff, so
-/// we never cut into the very top.
-const AUTOCUT_MIN_KEEP: usize = 1;
-
-/// Relative-drop threshold: a consecutive `fused_score` ratio at or below
-/// this (the next hit scores ≤ 55% of the current one) is a cliff — autocut
-/// stops the result list there. Conservative so it only fires on a real gap.
-const AUTOCUT_CLIFF_RATIO: f32 = 0.55;
-
-/// Cut the ranked results at the first sharp relative drop in `fused_score`
-/// after `AUTOCUT_MIN_KEEP` hits. Results arrive ranked (descending); a cut
-/// keeps the head up to and including the hit before the cliff. No cut when
-/// the list is short, the scores are flat, or no cliff is found — autocut
-/// only ever trims a clearly-separated tail, never the answer.
-fn apply_autocut(mut results: Vec<MemoryResult>) -> Vec<MemoryResult> {
-    if results.len() <= AUTOCUT_MIN_KEEP {
-        return results;
-    }
-    let mut cut_at: Option<usize> = None;
-    for i in AUTOCUT_MIN_KEEP..results.len() {
-        let prev = results[i - 1].fused_score;
-        let cur = results[i].fused_score;
-        // Only reason about positive, ordered scores; a non-positive or
-        // out-of-order score is no signal, so leave the tail intact.
-        if prev <= 0.0 || cur <= 0.0 || cur > prev {
-            continue;
-        }
-        if cur / prev <= AUTOCUT_CLIFF_RATIO {
-            cut_at = Some(i);
-            break;
-        }
-    }
-    if let Some(i) = cut_at {
-        results.truncate(i);
-    }
-    results
-}
-
 /// Merge the txn's pending writes into the committed retrieval result.
 /// Drops tombstoned ids on the committed side, scores each pending
 /// encode against the cue, applies the post-filters (kind, context,
@@ -3544,7 +3685,12 @@ async fn overlay_txn_buffer(
         return Ok(merged);
     }
 
-    let cue_vec = crate::embedding::embed_query_off_reactor(&ctx.executor.embedder, &req.cue_text)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let cue_vec = crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
 
@@ -4407,6 +4553,15 @@ mod tests {
             capitalized_runs("what is NeuraCorp's mission?"),
             vec!["NeuraCorp"]
         );
+        assert_eq!(
+            capitalized_runs("Is Oscar Melanie's pet?"),
+            vec!["Oscar", "Melanie"]
+        );
+        assert!(capitalized_runs("What did the charity race raise awareness for?").is_empty());
+        assert_eq!(
+            capitalized_runs("Doctor Who is on tonight"),
+            vec!["Doctor Who"]
+        );
         // Two separate runs.
         assert_eq!(capitalized_runs("Alice met Bob"), vec!["Alice", "Bob"]);
         // No capitalized surface → empty (lowercase / CJK handled by the
@@ -4785,21 +4940,37 @@ mod tests {
     /// Verdict lookup standing in for the redb-backed binding read. An id the
     /// map does not mention reads as `UnknownBinding`, matching the fail-soft
     /// behaviour of `memory_binding`.
-    fn gate(
+    fn gate_with_resolution(
         members: Vec<MemoryResult>,
         placed: &mut HashSet<u128>,
-        anchors: &HashSet<brain_core::EntityId>,
+        person_anchors: &HashSet<brain_core::EntityId>,
+        all_capitalized_runs_resolved: bool,
         verdicts: &[(u128, AttributionVerdict)],
     ) -> Vec<MemoryResult> {
         let v: HashMap<u128, AttributionVerdict> = verdicts.iter().copied().collect();
-        apply_attribution_gate(members, placed, anchors, &|id| {
-            v.get(&id)
-                .copied()
-                .unwrap_or(AttributionVerdict::UnknownBinding)
-        })
+        apply_attribution_gate(
+            members,
+            placed,
+            person_anchors,
+            all_capitalized_runs_resolved,
+            &|id| {
+                v.get(&id)
+                    .copied()
+                    .unwrap_or(AttributionVerdict::UnknownBinding)
+            },
+        )
     }
 
-    fn one_anchor() -> HashSet<brain_core::EntityId> {
+    fn gate(
+        members: Vec<MemoryResult>,
+        placed: &mut HashSet<u128>,
+        person_anchors: &HashSet<brain_core::EntityId>,
+        verdicts: &[(u128, AttributionVerdict)],
+    ) -> Vec<MemoryResult> {
+        gate_with_resolution(members, placed, person_anchors, true, verdicts)
+    }
+
+    fn one_person_anchor() -> HashSet<brain_core::EntityId> {
         std::iter::once(brain_core::EntityId::new()).collect()
     }
 
@@ -4813,7 +4984,7 @@ mod tests {
         let kept = gate(
             vec![mr(1, &[Semantic]), mr(2, &[Semantic])],
             &mut placed,
-            &one_anchor(),
+            &one_person_anchor(),
             &[
                 (1, AttributionVerdict::MisAttributed),
                 (2, AttributionVerdict::BoundToAnchor),
@@ -4841,7 +5012,7 @@ mod tests {
         let survivors = gate(
             vec![mr(1, &[Graph, Semantic]), mr(2, &[Lexical])],
             &mut placed,
-            &one_anchor(),
+            &one_person_anchor(),
             &[
                 (1, AttributionVerdict::MisAttributed),
                 (2, AttributionVerdict::MisAttributed),
@@ -4864,6 +5035,70 @@ mod tests {
             kept.is_empty(),
             "a false premise abstains; it is never re-attributed"
         );
+    }
+
+    #[test]
+    fn the_gate_admits_every_member_when_no_anchor_is_a_person() {
+        let mut placed: HashSet<u128> = [1, 2, 3].into_iter().collect();
+        let kept = gate(
+            vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])],
+            &mut placed,
+            &HashSet::new(),
+            &[(2, AttributionVerdict::MisAttributed)],
+        );
+        // A thing-anchored cue ("what did the charity race raise awareness for")
+        // has no twin to confuse, so the gate withholds nothing.
+        assert_eq!(ids(&kept), vec![1, 2, 3]);
+        assert!(placed.contains(&1));
+        assert!(placed.contains(&2));
+        assert!(placed.contains(&3));
+    }
+
+    #[test]
+    fn the_gate_still_refuses_the_other_persons_fact_when_the_cue_names_a_person() {
+        let mut placed: HashSet<u128> = [1, 2, 3].into_iter().collect();
+        let kept = gate(
+            vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])],
+            &mut placed,
+            &one_person_anchor(),
+            &[(2, AttributionVerdict::MisAttributed)],
+        );
+        assert_eq!(ids(&kept), vec![1, 3]);
+        assert!(!placed.contains(&2));
+        assert!(placed.contains(&1));
+        assert!(placed.contains(&3));
+    }
+
+    #[test]
+    fn the_gate_requires_capitalized_resolution_proof_without_person_anchors() {
+        let mut placed: HashSet<u128> = [1].into_iter().collect();
+        let kept = gate_with_resolution(
+            vec![mr(1, &[Semantic])],
+            &mut placed,
+            &HashSet::new(),
+            false,
+            &[(1, AttributionVerdict::MisAttributed)],
+        );
+        assert!(
+            kept.is_empty(),
+            "an unresolved capitalized run keeps the gate active"
+        );
+        assert!(!placed.contains(&1));
+
+        let mut placed: HashSet<u128> = [1].into_iter().collect();
+        let kept = gate_with_resolution(
+            vec![mr(1, &[Semantic])],
+            &mut placed,
+            &HashSet::new(),
+            true,
+            &[(1, AttributionVerdict::MisAttributed)],
+        );
+        assert_eq!(
+            ids(&kept),
+            vec![1],
+            "resolved capitalized runs prove no person was named"
+        );
+        assert!(placed.contains(&1));
     }
 
     // ---- lead_belongs ------------------------------------------------------
@@ -5002,7 +5237,7 @@ mod tests {
         let kept = gate(
             vec![mr(7, &[Graph])],
             &mut placed,
-            &one_anchor(),
+            &one_person_anchor(),
             &[(7, AttributionVerdict::BoundToAnchor)],
         );
         assert_eq!(ids(&kept), vec![7], "a subject-bound member survives");
@@ -5024,7 +5259,7 @@ mod tests {
         let kept = gate(
             vec![mr(7, &[Graph])],
             &mut placed,
-            &one_anchor(),
+            &one_person_anchor(),
             &[(7, AttributionVerdict::MisAttributed)],
         );
         assert!(ids(&kept).is_empty(), "a vocative-only member is refused");
@@ -5059,7 +5294,7 @@ mod tests {
         let kept = gate(
             vec![mr(8, &[Semantic]), mr(9, &[Semantic])],
             &mut placed,
-            &one_anchor(),
+            &one_person_anchor(),
             &[(8, AttributionVerdict::UnknownBinding)],
         );
         assert_eq!(
@@ -5137,7 +5372,7 @@ mod tests {
         );
     }
 
-    // ── answer-relevance is the PRIMARY ordering key ────────────────────────
+    // ── retrieval rank is the PRIMARY ordering key ──────────────────────────
 
     #[test]
     fn answer_relevance_leads_over_higher_cosine_topical_neighbor() {
@@ -5152,7 +5387,7 @@ mod tests {
         let cos: HashMap<u128, f32> = [(1u128, 0.90), (2u128, 0.50), (3u128, 0.40)]
             .into_iter()
             .collect();
-        let got = order_by_answer_relevance(out, &hype, &cos);
+        let got = order_by_retrieval_rank(out, &hype, &cos);
         assert_eq!(got.len(), 3, "recall untouched — only order changes");
         assert_eq!(
             got[0].memory_id, 2,
@@ -5161,32 +5396,54 @@ mod tests {
     }
 
     #[test]
-    fn answer_relevance_flat_hype_falls_back_to_cosine_order() {
-        // No HyPE signal (empty map) → no answer-relevance discrimination, so the
-        // members order by topical cosine: distinct cosines (gaps well beyond one
-        // bucket) decide, so the highest-cosine member leads.
+    fn answer_relevance_flat_hype_keeps_order_when_fused_scores_tie() {
+        // An absent answer-lead leaves the fused scores tied, so the incoming
+        // order is kept by the stable sort.
         let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
         let cos: HashMap<u128, f32> = [(1u128, 0.90), (2u128, 0.70), (3u128, 0.40)]
             .into_iter()
             .collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
+        let got = order_by_retrieval_rank(out, &HashMap::new(), &cos);
         assert_eq!(
             got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
             vec![1, 2, 3],
-            "empty HyPE → order by topical cosine when the gaps are real"
+            "an absent answer-lead keeps order because fused scores tie"
         );
 
-        // A present-but-FLAT HyPE (all equal) is equally non-discriminating → the
-        // incoming (assembly) order is preserved verbatim (the lexical/paraphrase
-        // no-regression guarantee); this is NOT the exact-token regime (the cosine
-        // gap is real, so the flat-corpus path does not engage).
+        // A present-but-FLAT answer-lead leaves the fused scores tied, so the
+        // incoming order is kept by the stable sort; this is NOT the exact-token
+        // regime (the cosine gap is real, so the flat-corpus path does not engage).
         let out = vec![mr(3, &[Semantic]), mr(1, &[Semantic])];
         let flat: HashMap<u128, f32> = [(3u128, 0.5), (1u128, 0.5)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
+        let got = order_by_retrieval_rank(out, &flat, &cos);
         assert_eq!(
             got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
             vec![3, 1],
-            "flat HyPE + real cosine gap → incoming order preserved"
+            "flat HyPE + real cosine gap → order kept because fused scores tie"
+        );
+    }
+
+    #[test]
+    fn answer_relevance_flat_hype_promotes_the_fused_leader() {
+        // The assembly tiers hand the set over in tier order, not fused order: a
+        // hydrated structured source with no fused score can arrive ahead of the
+        // lane-ranked members. With no answer-lead to order by, the fused ranking
+        // decides and the unscored member falls below every scored one.
+        let mut hydrated = mr(7, &[]);
+        hydrated.fused_score = 0.0;
+        let mut weak = mr(1, &[Semantic]);
+        weak.fused_score = 0.011;
+        let mut leader = mr(2, &[Semantic, Lexical]);
+        leader.fused_score = 0.032;
+        let out = vec![hydrated, weak, leader];
+        let cos: HashMap<u128, f32> = [(7u128, 0.80), (1u128, 0.90), (2u128, 0.40)]
+            .into_iter()
+            .collect();
+        let got = order_by_retrieval_rank(out, &HashMap::new(), &cos);
+        assert_eq!(
+            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
+            vec![2, 1, 7],
+            "the fused leader leads and the unscored member sorts last"
         );
     }
 
@@ -5211,7 +5468,7 @@ mod tests {
         let cos: HashMap<u128, f32> = [(1u128, 0.739), (2u128, 0.727), (3u128, 0.733)]
             .into_iter()
             .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
+        let got = order_by_retrieval_rank(out, &flat, &cos);
         assert_eq!(
             got[0].memory_id, 2,
             "within a cosine bucket the exact lexical (fused) match must lead",
@@ -5244,7 +5501,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
+        let got = order_by_retrieval_rank(out, &flat, &cos);
         assert_eq!(
             got[0].memory_id, 3,
             "the unique exact-token lexical match leads within the flat cosine bucket",
@@ -5268,7 +5525,7 @@ mod tests {
         let cos: HashMap<u128, f32> = [(1u128, 0.738), (2u128, 0.735), (3u128, 0.733)]
             .into_iter()
             .collect();
-        let got = order_by_answer_relevance(out, &flat, &cos);
+        let got = order_by_retrieval_rank(out, &flat, &cos);
         assert_eq!(
             got[0].memory_id, 1,
             "non-unique lexical coverage must not hijack the lead over the top fused member",
@@ -5277,57 +5534,99 @@ mod tests {
 
     #[test]
     fn answer_relevance_unique_lexical_yields_to_real_cosine_gap() {
-        // The exact-match tiebreak sits BELOW the cosine bucket: a genuine topical
-        // gap (a better cosine bucket) still wins over a unique lexical hit in a
-        // worse bucket. id 1 (cos 0.80) leads over the unique-lexical id 2 (0.55).
+        // The exact-token lead is confined to the flat-cosine regime: a unique
+        // lexical hit whose own passage cosine sits a full bucket below the best
+        // member does not take the lead. id 2 is the sole lexical hit AND arrives
+        // first, so only the exact-token path could leave it on top; the topical
+        // guard refuses it and the fused ranking leads with id 1.
         let out = vec![
-            mr_fused(1, &[Semantic], 0.10),
-            mr_fused(2, &[Semantic, Lexical], 0.20),
+            mr_fused(2, &[Semantic, Lexical], 0.10),
+            mr_fused(1, &[Semantic], 0.20),
         ];
         let cos: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.55)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
+        let got = order_by_retrieval_rank(out, &HashMap::new(), &cos);
         assert_eq!(
             got[0].memory_id, 1,
-            "a real cosine gap outranks a unique lexical hit in a worse bucket",
+            "a unique lexical hit a bucket below the best cosine does not take the lead",
         );
     }
 
     #[test]
-    fn answer_relevance_real_cosine_gap_beats_fused_coverage() {
-        // Guard against coverage bias: a genuine topical-cosine gap (larger than
-        // one bucket) must NOT be overridden by a lexical coverage hit. id 1 is the
-        // clear topical answer (cos 0.80); id 2 is a distractor a common term
-        // surfaced lexically (higher fused) but with a much lower cosine (0.55).
-        // The cosine bucket separates them, so id 1 leads — the lexical signal only
-        // breaks ties, it never overrides a real topical gap.
+    fn answer_relevance_fused_breaks_hype_ties() {
+        // Under the answer-lead, fused retrieval ranking is the secondary ordering key
+        // because fused score carries lexical and graph evidence that passage cosine does not.
         let out = vec![
-            mr_fused(1, &[Semantic], 0.016),
-            mr_fused(2, &[Semantic, Lexical], 0.048),
+            mr_fused(1, &[Semantic], 0.12),
+            mr_fused(2, &[Semantic], 0.04),
+            mr_fused(3, &[Semantic], 0.01),
         ];
-        let cos: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.55)].into_iter().collect();
-        let got = order_by_answer_relevance(out, &HashMap::new(), &cos);
-        assert_eq!(
-            got[0].memory_id, 1,
-            "a real cosine gap wins over higher lexical-coverage fused_score",
-        );
-    }
-
-    #[test]
-    fn answer_relevance_cosine_breaks_hype_ties() {
-        // When HyPE varies overall (so ordering runs) but two members tie on the
-        // answer-lead, passage cosine is the SECONDARY tiebreak.
-        let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
         let hype: HashMap<u128, f32> = [(1u128, 0.80), (2u128, 0.80), (3u128, 0.40)]
             .into_iter()
             .collect();
         let cos: HashMap<u128, f32> = [(1u128, 0.30), (2u128, 0.60), (3u128, 0.90)]
             .into_iter()
             .collect();
-        let got = order_by_answer_relevance(out, &hype, &cos);
+        let got = order_by_retrieval_rank(out, &hype, &cos);
         assert_eq!(
             got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
-            vec![2, 1, 3],
-            "equal answer-lead → higher cosine first; the low-lead member stays last"
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn answer_relevance_never_overrides_a_retrieval_score() {
+        // The answer-lead orders only what the fused ranking scores identically. id
+        // 3 has by far the strongest answer-lead and the weakest retrieval score,
+        // so it does not lead; ids 4 and 5 carry no retrieval score at all, and
+        // among those two the answer-lead decides.
+        let out = vec![
+            mr_fused(3, &[Semantic], 0.004),
+            mr_fused(4, &[], 0.0),
+            mr_fused(5, &[], 0.0),
+            mr_fused(1, &[Semantic], 0.032),
+            mr_fused(2, &[Semantic], 0.011),
+        ];
+        let hype: HashMap<u128, f32> = [
+            (1u128, 0.61),
+            (2u128, 0.62),
+            (3u128, 0.91),
+            (4u128, 0.30),
+            (5u128, 0.80),
+        ]
+        .into_iter()
+        .collect();
+        let cos: HashMap<u128, f32> = [(1u128, 0.50), (2u128, 0.50), (3u128, 0.50)]
+            .into_iter()
+            .collect();
+        let got = order_by_retrieval_rank(out, &hype, &cos);
+        assert_eq!(
+            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 5, 4],
+            "retrieval rank orders the scored members; the answer-lead orders the unscored"
+        );
+    }
+
+    #[test]
+    fn hype_never_demotes_the_fused_leader() {
+        // `hype_scores` carries only the strongest question-vector matches, so a
+        // member with no entry scores 0.0 — the same as a member whose answer-lead
+        // is real but weak. Neither may displace the fused leader: id 1 has no
+        // entry at all and still leads on its retrieval score, and id 3's stronger
+        // answer-lead does not promote it.
+        let out = vec![
+            mr_fused(3, &[Semantic], 0.004),
+            mr_fused(2, &[Semantic], 0.011),
+            mr_fused(1, &[Semantic], 0.032),
+        ];
+        let hype: HashMap<u128, f32> = [(2u128, 0.41), (3u128, 0.59)].into_iter().collect();
+        let cos: HashMap<u128, f32> = [(1u128, 0.50), (2u128, 0.50), (3u128, 0.50)]
+            .into_iter()
+            .collect();
+        let got = order_by_retrieval_rank(out, &hype, &cos);
+        assert_eq!(
+            got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "a below-bar answer-lead leaves the fused ranking in charge"
         );
     }
 
@@ -5377,7 +5676,8 @@ mod tests {
         // The corroboration gate: anchor-scoped Single clearing the strong floor AND cross-lane
         // corroborated (support >= 2) → commit that one source memory, shape Single.
         let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
-        let lead = grounded_commit(&g, &sup(&[7])).expect("corroborated strong single commits");
+        let lead =
+            grounded_commit(&g, &sup(&[7]), None).expect("corroborated strong single commits");
         assert_eq!(lead.ids, vec![7]);
         assert_eq!(lead.shape, AnswerKindWire::Single);
     }
@@ -5387,10 +5687,10 @@ mod tests {
         // The corroboration gate: the SAME strong, anchor-scoped value but
         // grounded-only (support 1,
         // no independent lane) → NO commit. A lone topical-cosine neighbor may not
-        // lead; it falls to the answer-relevance-ordered list instead.
+        // lead; it falls to the retrieval-rank-ordered list instead.
         let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
         assert!(
-            grounded_commit(&g, &sup(&[])).is_none(),
+            grounded_commit(&g, &sup(&[]), None).is_none(),
             "an uncorroborated grounded value must not commit"
         );
     }
@@ -5402,7 +5702,7 @@ mod tests {
         // hijack the lead.
         let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], false);
         assert!(
-            grounded_commit(&g, &sup(&[7])).is_none(),
+            grounded_commit(&g, &sup(&[7]), None).is_none(),
             "an unscoped grounded value must not commit"
         );
     }
@@ -5413,14 +5713,14 @@ mod tests {
         // (0.6), even anchor-scoped + corroborated → no commit (floor is necessary).
         let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.55)], true);
         assert!(
-            grounded_commit(&g, &sup(&[7])).is_none(),
+            grounded_commit(&g, &sup(&[7]), None).is_none(),
             "a floor-grazing match must not commit"
         );
     }
 
     #[test]
     fn grounded_commit_declines_no_answer() {
-        assert!(grounded_commit(&GroundedOutcome::NoAnswer, &sup(&[])).is_none());
+        assert!(grounded_commit(&GroundedOutcome::NoAnswer, &sup(&[]), None).is_none());
     }
 
     #[test]
@@ -5434,7 +5734,7 @@ mod tests {
             vec![gv("topology", 4, 0.7), gv("category theory", 9, 0.7)],
             true,
         );
-        let lead = grounded_commit(&g, &sup(&[4])).expect("corroborated strong set commits");
+        let lead = grounded_commit(&g, &sup(&[4]), None).expect("corroborated strong set commits");
         assert_eq!(lead.ids, vec![4, 9], "both members lead, in grounded order");
         assert_eq!(lead.shape, AnswerKindWire::Many);
     }
@@ -5442,23 +5742,54 @@ mod tests {
     #[test]
     fn grounded_commit_declines_uncorroborated_set() {
         // The corroboration gate: a whole set of grounded-only neighbors (no member confirmed by an
-        // independent lane) must NOT lead — it falls to answer-relevance ordering.
+        // independent lane) must NOT lead — it falls to retrieval-rank ordering.
         let g = outcome(
             AnswerKind::Set,
             vec![gv("topology", 4, 0.7), gv("category theory", 9, 0.7)],
             true,
         );
         assert!(
-            grounded_commit(&g, &sup(&[])).is_none(),
+            grounded_commit(&g, &sup(&[]), None).is_none(),
             "an uncorroborated set must not commit"
         );
+    }
+
+    #[test]
+    fn grounded_commit_declines_when_the_fused_ranking_leads_elsewhere() {
+        // A typed-graph value may not displace the member the fused ranking leads with.
+        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
+        assert!(
+            grounded_commit(&g, &sup(&[7]), Some(9)).is_none(),
+            "a typed-graph value may not displace the member the fused ranking leads with"
+        );
+    }
+
+    #[test]
+    fn grounded_commit_fires_when_its_source_is_the_fused_leader() {
+        // A corroborated typed-graph value may lead when its source is the fused leader.
+        let g = outcome(AnswerKind::Single, vec![gv("OpenAI", 7, 0.7)], true);
+        let lead = grounded_commit(&g, &sup(&[7]), Some(7)).expect("fused leader commits");
+        assert_eq!(lead.ids, vec![7]);
+        assert_eq!(lead.shape, AnswerKindWire::Single);
+    }
+
+    #[test]
+    fn grounded_commit_set_declines_when_the_fused_ranking_leads_elsewhere() {
+        // A typed-graph set may lead only when the fused leader is inside the lead set.
+        let g = outcome(
+            AnswerKind::Set,
+            vec![gv("topology", 4, 0.7), gv("category theory", 5, 0.7)],
+            true,
+        );
+        assert!(grounded_commit(&g, &sup(&[4]), Some(9)).is_none());
+        assert!(grounded_commit(&g, &sup(&[4]), Some(5)).is_some());
     }
 
     #[test]
     fn apply_grounded_commit_leads_and_retains_episodic_below() {
         // The standing guardrail: the committed lead is FIRST, and the rest of the
         // membership is RETAINED below it — never cleared. Here the lead is id 2;
-        // the episodic remainder (ids 1, 3) is answer-relevance ordered beneath.
+        // the episodic remainder (ids 1, 3) is retrieval-rank ordered beneath.
         let out = vec![mr(1, &[Semantic]), mr(2, &[Semantic]), mr(3, &[Semantic])];
         let lead = CommitLead {
             ids: vec![2],
@@ -5471,7 +5802,7 @@ mod tests {
         assert_eq!(
             got.iter().map(|m| m.memory_id).collect::<Vec<_>>(),
             vec![2, 3, 1],
-            "committed lead first, then the answer-relevance-ordered episodic set"
+            "committed lead first, then the retrieval-rank-ordered episodic set"
         );
     }
 
@@ -6061,20 +6392,22 @@ mod tests {
 
         struct ZeroDispatcher;
         impl brain_embed::Dispatcher for ZeroDispatcher {
-            fn embed(
-                &self,
-                _text: &str,
-            ) -> Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError> {
-                Ok([0.0; brain_embed::VECTOR_DIM])
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
             }
-            fn embed_batch(
-                &self,
-                texts: &[&str],
-            ) -> Result<Vec<[f32; brain_embed::VECTOR_DIM]>, brain_embed::EmbedError> {
-                Ok(texts
-                    .iter()
-                    .map(|_| [0.0; brain_embed::VECTOR_DIM])
-                    .collect())
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    Ok(texts
+                        .iter()
+                        .map(|_| [0.0; brain_embed::VECTOR_DIM])
+                        .collect())
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
             }
             fn fingerprint(&self) -> [u8; 16] {
                 [0xAB; 16]

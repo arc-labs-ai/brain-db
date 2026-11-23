@@ -1,18 +1,20 @@
 //! Entity wire-op handlers — `ENTITY_CREATE` / `_GET` / `_UPDATE` /
-//! `_RENAME`.
+//! `_RENAME` / `_MERGE` / `_UNMERGE` / `_TOMBSTONE` / `_LIST` /
+//! `_RESOLVE` / `ENTITY_TYPE_LIST`.
 //!
-//! Each handler:
+//! A write handler validates the request, pre-allocates the ids its
+//! phase carries, builds a `Write` and submits it through the unified
+//! writer, then emits the matching typed-graph subscription event once
+//! the commit lands. `ENTITY_CREATE` and the resolver's create
+//! fallback additionally embed the canonical name into the per-shard
+//! entity vector index, best-effort, so tier-3 resolution reaches the
+//! new entity without waiting for a rebuild.
 //!
-//! 1. Validates the request.
-//! 2. Acquires the per-shard `MetadataDb` lock.
-//! 3. Opens a redb write (or read) transaction.
-//! 4. Calls into `brain_metadata::entity::ops::*`.
-//! 5. Commits the transaction.
-//! 6. Maps `EntityOpError` to `OpError`'s error codes
-//!    (see the `OpError` `From<EntityOpError>` impl).
+//! A read handler (GET / LIST / RESOLVE / ENTITY_TYPE_LIST) opens an
+//! rtxn and reads; it emits nothing.
 //!
-//! These handlers do **not** touch the entity HNSW or emit
-//! subscription events. Both wire in later.
+//! `EntityOpError` maps onto `OpError`'s error codes through the
+//! `From<EntityOpError>` impl.
 
 use crate::clock::now_unix_nanos;
 use std::sync::Arc;
@@ -1069,7 +1071,12 @@ async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical
     let Some(index) = ctx.entity_vector_index.as_ref() else {
         return;
     };
-    match crate::embedding::embed_off_reactor(&ctx.executor.embedder, canonical_name).await {
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    match crate::embedding::embed_reactor_safe(&embedder, canonical_name).await {
         Ok(vector) => index.insert(entity_id, &vector),
         Err(e) => tracing::warn!(
             target: "brain_ops::write_trace",
@@ -1096,7 +1103,12 @@ async fn resolve_via_embedding(
     } else {
         format!("{} {}", req.candidate_name, ctx_snippet)
     };
-    let vector = crate::embedding::embed_off_reactor(&ctx.executor.embedder, &to_embed)
+    let embedder = crate::handlers::embed_credential::embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+        ctx.executor.caller_space.into(),
+    );
+    let vector = crate::embedding::embed_reactor_safe(&embedder, &to_embed)
         .await
         .map_err(|e| OpError::Internal(format!("resolver embed: {e}")))?;
 

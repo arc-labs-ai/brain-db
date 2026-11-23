@@ -13,10 +13,10 @@
 //!
 //! ## Async on `&self`
 //!
-//! After 9.6a, `Wal::append` is `async fn(&self, ...)`. Single-writer-per-shard
-//! is enforced by living on a single Glommio executor: there's
-//! no cross-thread access, and the borrow checker over the internal
-//! `RefCell<WalInner>` catches any same-task `borrow_mut` reentrance at runtime.
+//! `Wal::append` is `async fn(&self, ...)`. Single-writer-per-shard is
+//! enforced by living on a single Glommio executor: there is no
+//! cross-thread access, and the internal `RefCell<WalInner>` catches any
+//! same-task `borrow_mut` reentrance at runtime.
 //!
 //! **Invariant:** never hold a `RefCell::borrow_mut()` across an `.await`.
 //! The append path borrows briefly to mutate counters + enqueue, drops the
@@ -781,9 +781,10 @@ fn segment_path(dir: &Path, seq: u64) -> PathBuf {
 }
 
 /// `fsync` the parent directory so a recently-created segment file's
-/// directory entry is durable (step 4). Stays sync because
-/// it's a brief metadata sync, and we don't have an io_uring directory-sync
-/// path in Glommio's typed API.
+/// directory entry is durable. Called during rollover, after the new
+/// segment is created and before its committer is installed. Stays sync
+/// because it is a brief metadata sync and Glommio's typed API exposes no
+/// io_uring directory-sync path.
 fn fsync_dir(dir: &Path) -> Result<(), WalError> {
     let cstr = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
         std::io::Error::new(

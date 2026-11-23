@@ -1,7 +1,9 @@
 //! `POST /v1/workers/{name}/{action}` — live control plane.
 //!
-//! Wired through to the Scheduler's `pause` / `resume` / `run_now`
-//! primitives.
+//! `stop` / `start` / `run-now` map onto the scheduler's `pause` /
+//! `resume` / `run_now`. Refusals: a non-POST method is `405`, an
+//! unknown action is `400`, a C0 always-on worker is `403`, and a name
+//! registered on no shard is `400`.
 
 use std::sync::Arc;
 

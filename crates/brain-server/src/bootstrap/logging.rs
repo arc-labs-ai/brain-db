@@ -2,10 +2,10 @@
 //!
 //! The global subscriber is installed **exactly once**, in
 //! [`init_pre_config`], and everything after that reconfigures the same
-//! subscriber through a [`tracing_subscriber::reload`] handle. This is the
-//! fix for the old two-phase design, where a second `try_init` after
-//! config load silently failed (a subscriber already existed), leaving the
-//! configured log level, JSON formatter, and OpenTelemetry exporter dead.
+//! subscriber through a [`tracing_subscriber::reload`] handle. A second
+//! `try_init` would silently fail against an already-installed
+//! subscriber, leaving the configured level, formatter and OTel
+//! exporter dead.
 //!
 //! The lifecycle is:
 //!
@@ -31,11 +31,9 @@
 //!
 //! There is exactly one log-level knob with one env override: the
 //! config `[monitoring.logging] level` is the source of truth, and
-//! `BRAIN_LOG` overrides it at runtime (the same env-first /
-//! config-fallback pattern Brain uses everywhere else). `RUST_LOG` is
-//! deliberately NOT consulted — a second env var that silently wins
-//! over the configured level is exactly the kind of surprise this
-//! consolidation removes.
+//! `BRAIN_LOG` overrides it at runtime. `RUST_LOG` is never read — a
+//! second env var silently winning over the configured level is the
+//! surprise this refuses.
 
 #![cfg(target_os = "linux")]
 

@@ -8,11 +8,8 @@
 //! the LLM/classifier decline to surface most pronouns as entities, and
 //! coreference resolves a pronoun subject to its antecedent before minting.
 //! A miss here only produces a low-harm junk node (the apply path counts it via
-//! `apply_dropped_total`), never lost signal. The genuinely language-agnostic
-//! fix — closed-class detection via the tokenizer, or having the LLM flag
-//! non-referential subjects — is tracked as follow-up; until then this single
-//! list is the one place the heuristic lives (previously duplicated, and
-//! drifted, across two crates).
+//! `apply_dropped_total`), never lost signal. The list below is the one place
+//! the heuristic lives, so both tiers refuse the same surfaces.
 
 /// Closed-class English function words that name no referent: personal /
 /// object / reflexive / possessive pronouns, bare determiners, relatives, and

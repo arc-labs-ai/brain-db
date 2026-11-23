@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use brain_core::SpaceId;
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::llm_credential::{LlmCredentialAccess, LlmCredentialDb};
@@ -36,11 +36,14 @@ use brain_protocol::{
 struct NopDispatcher;
 
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -95,8 +98,20 @@ fn caller(namespace: &str, permissions: u32) -> RequestCaller {
 }
 
 fn put_body(api_key: &str) -> RequestBody {
+    put_with(
+        "openai",
+        "acme-public",
+        "https://api.openai.com/v1",
+        api_key,
+    )
+}
+
+/// A registration naming its own dialect, label and endpoint.
+fn put_with(kind: &str, provider: &str, base_url: &str, api_key: &str) -> RequestBody {
     RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
-        provider: "openai".into(),
+        kind: kind.into(),
+        provider: provider.into(),
+        base_url: base_url.into(),
         model: "gpt-4.1-mini".into(),
         api_key: api_key.into(),
         request_id: [1u8; 16],
@@ -273,7 +288,9 @@ fn a_registered_credential_reads_back_without_its_key() {
         let ResponseBody::LlmCredentialPut(put) = put else {
             panic!("wrong response body");
         };
-        assert_eq!(put.provider, "openai");
+        assert_eq!(put.kind, "openai");
+        assert_eq!(put.provider, "acme-public");
+        assert_eq!(put.base_url, "https://api.openai.com/v1");
         assert_eq!(put.model, "gpt-4.1-mini");
         assert!(!put.replaced, "a first registration displaces nothing");
 
@@ -421,7 +438,11 @@ fn verifying_without_a_resolver_is_unreachable_not_unauthorized() {
             panic!("wrong response body");
         };
         assert_eq!(out.outcome, VerifyOutcome::Unreachable);
-        assert_eq!(out.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            out.provider.as_deref(),
+            Some("acme-public"),
+            "the verdict names the credential by the tenant's own label"
+        );
         assert!(
             out.detail.is_some(),
             "an operator needs to know why it could not be tried"
@@ -457,6 +478,196 @@ fn a_deployment_with_no_store_refuses_rather_than_pretending() {
         assert!(
             matches!(err, OpError::CapabilityNotEnabled { .. }),
             "{err:?}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The dialect and the endpoint are separate, and both are the tenant's
+// ---------------------------------------------------------------------------
+
+/// The defect this closes: a chat credential saying `openai` used to reach a
+/// hardcoded vendor host, so a tenant could not say "OpenAI dialect, my host".
+#[test]
+fn a_tenant_names_the_dialect_and_their_own_host_separately() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with(
+                "openai",
+                "acme-azure-west",
+                "https://acme-eu.openai.azure.example/openai/v1",
+                KEY,
+            ),
+        )
+        .await
+        .expect("an OpenAI-dialect endpoint on the tenant's own host");
+
+        let got = send(&ctx, caller(NS, bits::FULL), get_body())
+            .await
+            .expect("read");
+        let ResponseBody::LlmCredentialGet(got) = got else {
+            panic!("wrong response body");
+        };
+        let view = got.credential.expect("a credential is installed");
+        assert_eq!(view.kind, "openai", "the dialect frames the request");
+        assert_eq!(
+            view.base_url, "https://acme-eu.openai.azure.example/openai/v1",
+            "no vendor host may be substituted for the one the tenant named"
+        );
+        assert_eq!(
+            view.provider, "acme-azure-west",
+            "`provider` is the tenant's own label"
+        );
+        assert!(
+            !format!("{view:?}").contains(KEY),
+            "a read must not render the key"
+        );
+    });
+}
+
+/// Two namespaces on one dialect reach two hosts. Onboarding either needs no
+/// restart and nothing in a config file.
+#[test]
+fn two_tenants_on_one_dialect_reach_different_hosts() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+        intern(&metadata, OTHER_NS);
+
+        send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with(
+                "openai",
+                "mine",
+                "https://acme.openai.azure.example/v1",
+                KEY,
+            ),
+        )
+        .await
+        .expect("the first tenant's endpoint");
+        send(
+            &ctx,
+            caller(OTHER_NS, bits::FULL),
+            put_with("openai", "mine", "https://api.openai.com/v1", KEY),
+        )
+        .await
+        .expect("the second tenant's endpoint");
+
+        for (ns, expected) in [
+            (NS, "https://acme.openai.azure.example/v1"),
+            (OTHER_NS, "https://api.openai.com/v1"),
+        ] {
+            let got = send(&ctx, caller(ns, bits::FULL), get_body())
+                .await
+                .expect("read");
+            let ResponseBody::LlmCredentialGet(got) = got else {
+                panic!("wrong response body");
+            };
+            assert_eq!(
+                got.credential.expect("installed").base_url,
+                expected,
+                "{ns} must reach its own host"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_dialect_this_build_cannot_frame_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        for kind in ["azure", "gemini", "OpenAI", ""] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with(kind, "mine", "https://api.openai.com/v1", KEY),
+            )
+            .await
+            .expect_err("an unknown dialect must be refused");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref m) if m.contains("kind") && m.contains("anthropic")),
+                "`{kind}` must be refused naming the dialects served, got {err:?}"
+            );
+        }
+    });
+}
+
+/// A key is never sent over a connection anything on the path can read. The
+/// loopback is the exception, because that is a local engine.
+#[test]
+fn a_cleartext_endpoint_off_the_loopback_is_refused_naming_the_host() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        let err = send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with("openai", "mine", "http://llm.acme.example/v1", KEY),
+        )
+        .await
+        .expect_err("cleartext off the loopback must be refused");
+        assert!(
+            matches!(err, OpError::InvalidRequest(ref m) if m.contains("llm.acme.example")),
+            "the refusal must name the host, got {err:?}"
+        );
+
+        send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with("openai", "mine", "http://localhost:8000/v1", KEY),
+        )
+        .await
+        .expect("a local engine on the loopback must be accepted");
+    });
+}
+
+#[test]
+fn an_endpoint_that_is_not_an_absolute_url_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        for base_url in ["api.openai.com/v1", "", "ftp://api.openai.com/v1", "/v1"] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base_url, KEY),
+            )
+            .await
+            .expect_err("a base URL that carries no request must be refused");
+            assert!(
+                matches!(err, OpError::InvalidRequest(_)),
+                "`{base_url}` must be refused, got {err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_registration_with_no_label_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        let err = send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with("openai", "   ", "https://api.openai.com/v1", KEY),
+        )
+        .await
+        .expect_err("an empty label must be refused");
+        assert!(
+            matches!(err, OpError::InvalidRequest(ref m) if m.contains("provider")),
+            "expected a refusal naming `provider`, got {err:?}"
         );
     });
 }

@@ -763,6 +763,8 @@ fn sample_reason_trace() -> ReasonResponseFrame {
                 text: "the sky is blue".into(),
                 score: 0.9,
             }],
+            undetermined: vec![mid()],
+            unrelated: vec![mid(), mid()],
         },
         walk: ReasonTraceWalk {
             considered: vec![ReasonTraceEdgeCandidate {
@@ -2002,7 +2004,9 @@ fn corpus() -> Vec<Case> {
     // is the reason the op refuses a connection whose transport does not
     // protect its contents.
     let llm_credential_put_req = LlmCredentialPutRequest {
-        provider: "openai".into(),
+        kind: "openai".into(),
+        provider: "acme-public".into(),
+        base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4.1-mini".into(),
         api_key: "sk-test-not-a-real-key".into(),
         request_id: RID,
@@ -2014,7 +2018,9 @@ fn corpus() -> Vec<Case> {
         &llm_credential_put_req,
     ));
     let llm_credential_put_resp = LlmCredentialPutResponse {
-        provider: "openai".into(),
+        kind: "openai".into(),
+        provider: "acme-public".into(),
+        base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4.1-mini".into(),
         fingerprint: "\u{2026}-key".into(),
         created_at_unix_nanos: 1_700_000_000_000_000_000,
@@ -2036,7 +2042,9 @@ fn corpus() -> Vec<Case> {
     // fingerprint, and never with anything a key can be rebuilt from.
     let llm_credential_get_resp = LlmCredentialGetResponse {
         credential: Some(LlmCredentialView {
-            provider: "openai".into(),
+            kind: "openai".into(),
+            provider: "acme-public".into(),
+            base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4.1-mini".into(),
             fingerprint: "\u{2026}-key".into(),
             created_at_unix_nanos: 1_700_000_000_000_000_000,

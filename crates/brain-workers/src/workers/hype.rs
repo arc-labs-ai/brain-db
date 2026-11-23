@@ -66,6 +66,7 @@ pub struct HypeGenerator {
     embedder: Arc<dyn Dispatcher>,
     index: Arc<RwLock<HypeHnswIndex>>,
     metadata: Arc<MetadataDb>,
+    text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
     cache: Arc<Mutex<LlmCacheDb>>,
     /// How many questions to ask for per memory (clamped to
     /// [`MAX_QUESTIONS_PER_MEMORY`]).
@@ -122,6 +123,7 @@ impl HypeGenerator {
         embedder: Arc<dyn Dispatcher>,
         index: Arc<RwLock<HypeHnswIndex>>,
         metadata: Arc<MetadataDb>,
+        text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
         cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
     ) -> Self {
@@ -130,6 +132,7 @@ impl HypeGenerator {
             embedder,
             index,
             metadata,
+            text_dispatcher,
             cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
         }
@@ -219,7 +222,7 @@ impl HypeGenerator {
         // `MAX_QUESTIONS_PER_MEMORY`, so one offload per question is cheap and
         // yields to the reactor between questions.
         for q in &questions {
-            match brain_ops::embedding::embed_query_off_reactor(&self.embedder, q).await {
+            match brain_ops::embedding::embed_query_reactor_safe(&self.embedder, q).await {
                 Ok(v) => vectors.push(v),
                 Err(e) => {
                     tracing::warn!(
@@ -274,9 +277,11 @@ impl HypeGenerator {
         // retrieval artifact; the question strings are otherwise discarded
         // here, so the bundle is the only place they survive for inspection.
         // Best-effort — a failure never fails HyPE generation itself.
-        if let Err(e) =
-            brain_ops::memory_artifact::merge_hype_questions(&self.metadata, memory_id, questions)
-        {
+        if let Err(e) = brain_ops::memory_artifact::merge_hype_questions(
+            &self.metadata,
+            memory_id,
+            questions.clone(),
+        ) {
             tracing::warn!(
                 target: "brain_workers::hype",
                 memory_id = ?memory_id,
@@ -284,11 +289,52 @@ impl HypeGenerator {
                 "artifact hype-question merge failed (vectors persisted; bundle questions deferred)",
             );
         }
+        let mut failure = None;
+        match brain_ops::index::text_indexer::reindex_with_questions(
+            &self.metadata,
+            &self.text_dispatcher,
+            memory_id,
+            questions,
+        )
+        .await
+        {
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::Dispatched) => {}
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::MemoryAbsent) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE lexical reindex skipped; memory row absent",
+                );
+            }
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::MemoryInactive) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE lexical reindex skipped; memory row inactive",
+                );
+            }
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::TextMissing) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE lexical reindex skipped; text row missing",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    error = %error,
+                    "HyPE lexical reindex failed",
+                );
+                failure = Some(format!("hype lexical reindex failed: {error}"));
+            }
+        }
 
         HypeGenOutcome {
             questions_written: vectors.len(),
             cost_micro_usd: cost_micro,
-            failure: None,
+            failure,
         }
     }
 
@@ -368,7 +414,7 @@ impl HypeGenerator {
 
         let mut vectors: Vec<[f32; 384]> = Vec::with_capacity(questions.len());
         for q in &questions {
-            if let Ok(v) = brain_ops::embedding::embed_query_off_reactor(&self.embedder, q).await {
+            if let Ok(v) = brain_ops::embedding::embed_query_reactor_safe(&self.embedder, q).await {
                 vectors.push(v);
             }
         }
@@ -394,16 +440,70 @@ impl HypeGenerator {
                 return HypeGenOutcome {
                     questions_written: 0,
                     cost_micro_usd: cost_micro,
-                    failure: None,
+                    failure: Some(format!("hype refresh vector persist failed: {e}")),
                 };
             }
         }
         self.index.write().refresh_memory(memory_id, &vectors);
 
+        if let Err(error) = brain_ops::memory_artifact::merge_hype_questions(
+            &self.metadata,
+            memory_id,
+            questions.clone(),
+        ) {
+            tracing::warn!(
+                target: "brain_workers::hype",
+                memory_id = ?memory_id,
+                error = %error,
+                "HyPE refresh artifact merge failed",
+            );
+        }
+        let mut failure = None;
+        match brain_ops::index::text_indexer::reindex_with_questions(
+            &self.metadata,
+            &self.text_dispatcher,
+            memory_id,
+            questions,
+        )
+        .await
+        {
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::Dispatched) => {}
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::MemoryAbsent) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE refresh lexical reindex skipped; memory row absent",
+                );
+            }
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::MemoryInactive) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE refresh lexical reindex skipped; memory row inactive",
+                );
+            }
+            Ok(brain_ops::index::text_indexer::ReindexOutcome::TextMissing) => {
+                tracing::debug!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    "HyPE refresh lexical reindex skipped; text row missing",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    error = %error,
+                    "HyPE refresh lexical reindex failed",
+                );
+                failure = Some(format!("hype refresh lexical reindex failed: {error}"));
+            }
+        }
+
         HypeGenOutcome {
             questions_written: vectors.len(),
             cost_micro_usd: cost_micro,
-            failure: None,
+            failure,
         }
     }
 
@@ -722,12 +822,15 @@ mod tests {
     use super::{input_hash, parse_questions, HypeGenerator};
     use std::sync::Arc;
 
-    use brain_core::MemoryId;
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{EntityHnswParams, HypeHnswIndex};
     use brain_llm::client::LlmFuture;
     use brain_llm::types::{LlmRequest, LlmResponse};
     use brain_llm::{FixedResolver, LlmClient};
+    use brain_metadata::tables::hype::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_metadata::LlmCacheDb;
     use brain_metadata::{hype_neighborhood_hash_get, hype_neighborhood_hash_put, MetadataDb};
     use parking_lot::{Mutex, RwLock};
@@ -765,16 +868,74 @@ mod tests {
     struct UnreachableEmbedder;
 
     impl Dispatcher for UnreachableEmbedder {
-        fn embed(&self, _text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            unreachable!("the zero-question branch returns before any embed")
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(
+                async move { unreachable!("the zero-question branch returns before any embed") },
+            )
         }
 
-        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            unreachable!("the zero-question branch returns before any embed")
+        fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(
+                async move { unreachable!("the zero-question branch returns before any embed") },
+            )
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0u8; 16]
+        }
+    }
+
+    struct QuestionClient;
+
+    impl LlmClient for QuestionClient {
+        fn complete<'a>(&'a self, _request: LlmRequest) -> LlmFuture<'a> {
+            Box::pin(async {
+                Ok(LlmResponse {
+                    content: "What is this memory?".to_string(),
+                    tokens_in: 1,
+                    tokens_out: 1,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    cost_micro_usd: 0,
+                    model_version: "test-model-1".to_string(),
+                    truncated: false,
+                })
+            })
+        }
+
+        fn model(&self) -> &str {
+            "test/questions"
+        }
+
+        fn model_id_hash(&self) -> u64 {
+            0x7175_6573
+        }
+    }
+
+    struct QuestionEmbedder;
+
+    impl Dispatcher for QuestionEmbedder {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async { Ok([1.0; VECTOR_DIM]) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[1.0; VECTOR_DIM]; texts.len()]) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            false
         }
 
         fn fingerprint(&self) -> [u8; 16] {
-            [0u8; 16]
+            [1; 16]
         }
     }
 
@@ -787,15 +948,82 @@ mod tests {
         let index = Arc::new(RwLock::new(
             HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
+        let (text_dispatcher, text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        let _ = &text_receiver;
         let generator = HypeGenerator::new(
             Arc::new(FixedResolver::new(Arc::new(UnparseableClient))),
             Arc::new(UnreachableEmbedder),
             index,
             Arc::clone(&metadata),
+            Arc::new(text_dispatcher),
             cache,
             4,
         );
         (generator, metadata, dir)
+    }
+
+    fn generator_with_question_llm() -> (HypeGenerator, Arc<MetadataDb>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let metadata = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let cache = Arc::new(Mutex::new(
+            LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
+        ));
+        let index = Arc::new(RwLock::new(
+            HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        ));
+        let (text_dispatcher, text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        let _ = &text_receiver;
+        let generator = HypeGenerator::new(
+            Arc::new(FixedResolver::new(Arc::new(QuestionClient))),
+            Arc::new(QuestionEmbedder),
+            index,
+            Arc::clone(&metadata),
+            Arc::new(text_dispatcher),
+            cache,
+            1,
+        );
+        (generator, metadata, dir)
+    }
+
+    fn seed_invalid_memory_kind(metadata: &MetadataDb, memory_id: MemoryId) {
+        let mut row = MemoryMetadata::new_active(
+            memory_id,
+            NamespaceId(1),
+            SpaceId::NIL,
+            SessionId::DEFAULT,
+            0,
+            0,
+            MemoryKind::Episodic,
+            [0; 16],
+            1.0,
+            1,
+            0,
+        );
+        row.kind = u8::MAX;
+        let wtxn = metadata.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&memory_id.to_be_bytes(), &row).unwrap();
+            let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
+            texts
+                .insert(&memory_id.to_be_bytes(), &b"memory text"[..])
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    fn replace_hype_vector_table_with_incompatible_schema(metadata: &MetadataDb) {
+        let wtxn = metadata.write_txn().unwrap();
+        let _ = wtxn.open_table(HYPE_QUESTION_VECTORS_TABLE).unwrap();
+        assert!(wtxn.delete_table(HYPE_QUESTION_VECTORS_TABLE).unwrap());
+        let wrong_table = redb::TableDefinition::<[u8; 16], [u8; 1]>::new("hype_question_vectors");
+        {
+            let mut table = wtxn.open_table(wrong_table).unwrap();
+            table.insert(&[0; 16], &[0]).unwrap();
+        }
+        wtxn.commit().unwrap();
     }
 
     #[test]
@@ -914,5 +1142,68 @@ mod tests {
             hype_neighborhood_hash_get(&rtxn, memory_id).unwrap(),
             Some(input_hash(text, neighborhood)),
         );
+    }
+
+    #[tokio::test]
+    async fn generate_reports_lexical_reindex_failure_after_vectors_are_written() {
+        let (generator, metadata, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([21; 16]);
+        seed_invalid_memory_kind(&metadata, memory_id);
+
+        let outcome = generator
+            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
+            .await;
+
+        assert!(outcome.failed());
+        assert!(outcome
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("lexical reindex")));
+        assert_ne!(outcome.questions_written, 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_reports_lexical_reindex_failure_after_vectors_are_written() {
+        let (generator, metadata, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([22; 16]);
+        seed_invalid_memory_kind(&metadata, memory_id);
+
+        let outcome = generator
+            .refresh_for(
+                "ns-test",
+                memory_id,
+                "A memory with a question.",
+                "new facts",
+            )
+            .await;
+
+        assert!(outcome.failed());
+        assert!(outcome
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("refresh lexical reindex")));
+        assert_ne!(outcome.questions_written, 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_reports_vector_persist_failure() {
+        let (generator, metadata, _dir) = generator_with_question_llm();
+        replace_hype_vector_table_with_incompatible_schema(&metadata);
+
+        let outcome = generator
+            .refresh_for(
+                "ns-test",
+                MemoryId::from_be_bytes([23; 16]),
+                "A memory.",
+                "facts",
+            )
+            .await;
+
+        assert!(outcome.failed());
+        assert!(outcome
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.contains("refresh vector persist")));
+        assert_eq!(outcome.questions_written, 0);
     }
 }

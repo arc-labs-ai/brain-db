@@ -1,7 +1,5 @@
 //! `memories` table: per-memory metadata.
 //!
-//! Row layout is ~140 bytes/row.
-//!
 //! ## Storage representation
 //!
 //! `MemoryMetadata` derives `rkyv::Archive`/`Serialize`/`Deserialize`.
@@ -35,8 +33,9 @@ use crate::tables::scope::RowScope;
 pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
     TableDefinition::new("memories");
 
-/// Secondary timeline index keyed `(space_id_bytes, created_at_unix_nanos
-/// BE bytes, session_id BE bytes, memory_id BE bytes)` → `()`.
+/// Secondary timeline index keyed `(namespace_id BE bytes, space_id_bytes,
+/// created_at_unix_nanos BE bytes, session_id BE bytes, memory_id BE
+/// bytes)` → `()`.
 ///
 /// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
 /// to answer "most-recent memory by space A within context C and
@@ -44,7 +43,8 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
 /// either full-scan `MEMORIES_TABLE` per encode or maintain an
 /// in-memory shadow that can't survive recovery.
 ///
-/// Key layout (48 bytes total) is chosen so a backward range scan
+/// Key layout ([`SPACE_TIMELINE_KEY_LEN`] = 52 bytes) is chosen so a
+/// backward range scan
 /// from `(space, t_now, ctx, *)` yields rows in descending-time order;
 /// the worker stops at the first hit that satisfies its window. The
 /// trailing `memory_id` is purely a disambiguator so two memories
@@ -331,9 +331,12 @@ pub mod flags {
     pub const ACTIVE: u32 = 1 << 0;
     /// Bit 1: vector was zeroed by hard-forget.
     pub const HARD_FORGOTTEN: u32 = 1 << 1;
-    /// Bit 2: memory is pinned (won't be auto-evicted).
+    /// Bit 2: memory is pinned. No production writer sets it; nothing in
+    /// the engine reads it.
     pub const PINNED: u32 = 1 << 2;
-    /// Bit 3: vector is stale (model fingerprint changed; not re-embedded).
+    /// Bit 3: the vector no longer matches the embedding model
+    /// fingerprint. No production writer sets it; `UPDATE_EMBEDDING`
+    /// clears it.
     pub const STALE: u32 = 1 << 3;
     /// Bits 4..=31 are reserved.
     pub const RESERVED_MASK: u32 = !(ACTIVE | HARD_FORGOTTEN | PINNED | STALE);
@@ -426,23 +429,21 @@ pub struct MemoryMetadata {
 
     // -- Opt-in dedup index back-reference --
     /// `Some(BLAKE3(text)[..32])` iff this row was written by an
-    /// ENCODE with `deduplicate = true` — used by `do_forget` /
-    /// slot reclamation to evict the matching `FINGERPRINTS` row
-    /// in the same write txn as the tombstone. `None` for the
-    /// dedup-off path so we don't pay 32 B per row in
-    /// no-schema deployments.
+    /// ENCODE with `deduplicate = true` — the forget/tombstone and
+    /// slot-reclamation apply paths read it to evict the matching
+    /// `FINGERPRINTS` row in the same write txn as the tombstone.
+    /// `None` for the dedup-off path.
     pub content_hash: Option<[u8; 32]>,
 
     // -- Provenance: WAL position of the ENCODE that wrote this row --
     /// LSN of the `WalPayload::Encode` record that created this
-    /// memory. `0` means "unknown" — either the writer has no WAL
-    /// sink wired (test path) or the row predates the field
-    /// (rkyv-schema break would surface that case differently;
-    /// not a concern in the hard-cut shipping model).
+    /// memory. `0` means "unknown".
     ///
-    /// Surfaced on recall results as `MemoryResult.lsn`, letting a client chain
-    /// `recall → subscribe --start-lsn lsn+1` to "follow this
-    /// memory's downstream events from when it was written."
+    /// Only WAL recovery replay stamps a real LSN here. The live ENCODE
+    /// apply path does not, so a row written while the engine was up
+    /// carries `0` until a replay rewrites it.
+    ///
+    /// Surfaced on recall results as `MemoryResult.lsn`.
     pub encoded_at_lsn: u64,
 }
 
@@ -493,28 +494,24 @@ impl MemoryMetadata {
             edges_out_count: 0,
             edges_in_count: 0,
             content_hash: None,
-            // Default to 0 = "unknown LSN". Live writers stamp the
-            // real value via `with_encoded_at_lsn` after they get
-            // the LSN back from `wal_sink.append`. Test fixtures
-            // that bypass the WAL get 0, which is fine — they
-            // don't exercise the LSN-provenance flow on recall results.
+            // 0 = "unknown LSN". Only WAL recovery replay stamps a real
+            // value, via `with_encoded_at_lsn`.
             encoded_at_lsn: 0,
         }
     }
 
-    /// Stamp the content hash on this row. Called by `do_encode`
-    /// when the ENCODE opted in to fingerprint dedup; the value is
-    /// later read by `do_forget` (and the slot-reclamation worker)
-    /// to evict the matching `FINGERPRINTS` entry.
+    /// Stamp the content hash on this row. Set by the ENCODE apply path
+    /// when the request opted in to fingerprint dedup; the forget and
+    /// slot-reclamation apply paths read it to evict the matching
+    /// `FINGERPRINTS` entry.
     pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
         self.content_hash = Some(content_hash);
         self
     }
 
-    /// Stamp the WAL LSN this memory was encoded at. Called by
-    /// `do_encode` after `wal_sink.append` returns. Builder-style so
-    /// the field defaults to `0` (unknown) and callers without WAL
-    /// access don't need to thread a value through.
+    /// Stamp the WAL LSN this memory was encoded at. Called only from
+    /// WAL recovery replay, which knows the record's LSN; every other
+    /// writer leaves the field at `0` (unknown).
     pub fn with_encoded_at_lsn(mut self, lsn: u64) -> Self {
         self.encoded_at_lsn = lsn;
         self

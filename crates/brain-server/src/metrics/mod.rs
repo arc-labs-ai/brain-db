@@ -25,8 +25,10 @@
 //! - `brain_extraction_queue_depth` /
 //!   `brain_extraction_queue_oldest_age_seconds` (per-shard derivation
 //!   backlog gauges, read from the durable queue table).
-//! - request / connection-extended / HNSW / embedder / memory / process
-//!   families.
+//! - request (`brain_request_*`), extended connection / frame, HNSW,
+//!   query / retriever, writer, extractor, derivation-admission, LLM
+//!   in-flight, auto- / temporal- / causal-edge, statement-embed,
+//!   trace-pipeline and `process_*` families.
 //!
 //! ## Deferred metric families
 //!

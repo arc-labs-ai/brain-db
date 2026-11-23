@@ -1,10 +1,11 @@
 //! Space & session registry operations.
 //!
-//! Both registries are **derived, recomputable** view state: every row is
-//! reconstructable from the memory/graph data it summarizes, so a maintenance
-//! worker reconciles the denormalized counts and recovery replays the write
-//! records cleanly. These helpers are the single write/read surface both the
-//! apply layer (live + recovery) and the wire handlers call.
+//! Both registries are **derived** view state: every row is reconstructable
+//! from the memory/graph data it summarizes, and recovery replays the write
+//! records cleanly. No worker reconciles the denormalized counts, so they
+//! drift: `memory_count` is only ever incremented. These helpers are the
+//! single write/read surface both the apply layer (live + recovery) and the
+//! wire handlers call.
 //!
 //! - A space/session row is created two ways: **implicitly** on first write
 //!   ([`touch_on_write`], zero-ceremony) and **explicitly** via the CRUD

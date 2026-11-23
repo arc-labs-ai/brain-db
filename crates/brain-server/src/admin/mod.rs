@@ -1,20 +1,20 @@
 //! Admin / observability HTTP server.
 //!
-//! Built on `brain-http` (hyper 1.x). Replaces an earlier
-//! hand-rolled HTTP/1.1 parser + writeln-chain.
+//! Built on `brain-http` (hyper 1.x).
 //!
 //! ## Two listeners
 //!
 //! Production binds **two** [`AdminServer`] instances:
 //!
 //! - **Public** (constructed via [`AdminServer::public`], bound to
-//!   `cfg.server.metrics_addr`, default `127.0.0.1:9091`):
-//!   `GET /healthz` + `GET /metrics`. Safe to expose to load
-//!   balancers and Prometheus scrapers.
+//!   `cfg.server.metrics_addr`; `config/dev.toml` binds
+//!   `127.0.0.1:9091`): `GET /healthz`, `GET /readyz`, `GET /metrics`.
+//!   Safe to expose to load balancers and Prometheus scrapers.
 //! - **Admin** (constructed via [`AdminServer::admin`], bound to
-//!   `cfg.server.admin_addr`, default `127.0.0.1:9092` — loopback):
-//!   every `/v1/*` route (snapshots, rebuild-ann, workers, config,
-//!   audit, spaces, shards, diagnostics). Operationally sensitive and the
+//!   `cfg.server.admin_addr`; `config/dev.toml` binds `127.0.0.1:9092`,
+//!   loopback): every `/v1/*` route (snapshots, rebuild, backfill,
+//!   workers, config, audit, api-keys, spaces, memories, shards,
+//!   schema review, diagnostics). Operationally sensitive and the
 //!   bootstrap channel for minting data-plane API keys, so every `/v1/*`
 //!   request is gated on the operator admin secret (`[admin] token` /
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
@@ -25,8 +25,8 @@
 //! that exist on the "other" listener also 404 — `/v1/workers` on
 //! `metrics_addr` and `/metrics` on `admin_addr` both fail closed.
 //!
-//! The unified [`AdminServer::new`] constructor still exists for the
-//! test harness; production must not use it.
+//! [`AdminServer::new`] mounts both sets on one listener. Test-only;
+//! production must not use it.
 
 #![cfg(target_os = "linux")]
 
@@ -81,7 +81,7 @@ pub struct AdminState {
     /// Per-op request counters / histograms / in-flight gauges.
     /// Same instance shared with `Topology::request_metrics`.
     pub request_metrics: Arc<RequestMetrics>,
-    /// Scope-bound API key store (W2.5). Mint / revoke / list endpoints
+    /// Scope-bound API key store. Mint / revoke / list endpoints
     /// read and write through this handle.
     pub auth_store: Arc<AuthStore>,
     /// Path to the config file this server booted from. `Some` in
@@ -284,8 +284,9 @@ impl BoundAdminServer {
     }
 
     /// Run the accept loop until the brain-server shutdown signal
-    /// fires, then drain in-flight connections via brain-http's
-    /// graceful shutdown (30 s cap). Returns the bound local address.
+    /// fires, then drain in-flight connections through brain-http's
+    /// accept loop (30 s cap, then stragglers are aborted). Returns the
+    /// bound local address.
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
         let log_name = self.log_name;

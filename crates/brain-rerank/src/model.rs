@@ -74,10 +74,10 @@ fn truncation_params(max_len: usize) -> TruncationParams {
 ///
 /// Prefer the tokenizer's own padding config when present; otherwise
 /// fall back to the model's `pad_token_id` (id 1 = `<pad>` for
-/// XLM-RoBERTa) rather than 0 (`<s>`). A stock bge-reranker-base
-/// `tokenizer.json` configures no padding, so the old `0` fallback
-/// filled batches with the sentence-start token — benign only because
-/// the attention mask zeroes pad positions, but wrong on its face.
+/// XLM-RoBERTa), never 0 (`<s>`). A stock bge-reranker-base
+/// `tokenizer.json` configures no padding, so the fallback is the path
+/// taken in practice and must not fill batch rows with the
+/// sentence-start token.
 fn resolve_pad_params(
     tokenizer_padding: Option<(u32, String)>,
     config_pad_token_id: u32,
@@ -98,8 +98,8 @@ fn resolve_pad_params(
 /// special tokens plus a minimum passage, so `OnlySecond` always has
 /// something to trim.
 ///
-/// Normal-length queries are returned untouched (`Cow::Borrowed`), so
-/// their tokenisation is byte-identical to before this guard existed.
+/// A normal-length query is returned untouched (`Cow::Borrowed`) and
+/// never re-encoded.
 fn clamp_query_tokens<'q>(probe: &Tokenizer, query: &'q str, max_len: usize) -> Cow<'q, str> {
     let budget = max_len.saturating_sub(PAIR_SPECIAL_TOKENS + MIN_PASSAGE_BUDGET);
     if budget == 0 {
@@ -135,9 +135,9 @@ fn check_finite_scores(scores: &[f32]) -> Result<(), RerankError> {
     Ok(())
 }
 
-/// Errors raised by the cross-encoder loader / scorer. Hot-path
-/// callers (the retrieval executor) downgrade `Skipped` returns to
-/// "RRF-only result" with a single `info` log.
+/// Errors raised by the cross-encoder loader / scorer. A load error
+/// fails shard spawn; a scoring error on the read path is downgraded by
+/// the retrieval executor to the RRF-only ranking with one `warn` log.
 #[derive(Debug, Error)]
 pub enum RerankError {
     #[error("model path does not exist or is not a directory: {0}")]
@@ -194,8 +194,8 @@ pub struct CrossEncoder {
 }
 
 impl CrossEncoder {
-    /// Load the model directory. Mirrors the six-step sequence
-    /// used by `brain-embed` for BGE-small.
+    /// Load the model directory: config → tokenizer → safetensors
+    /// weights → classifier build. Refuses pickle (`.bin`) weights.
     pub fn load(dir: &Path) -> Result<Self, RerankError> {
         if !dir.is_dir() {
             return Err(RerankError::ModelPathInvalid(dir.to_path_buf()));
@@ -376,7 +376,7 @@ impl CrossEncoder {
         self.max_len
     }
 
-    /// Device the model runs on. Always `Cpu` in v1.
+    /// Device the model runs on. The loader hard-codes `Cpu`.
     #[must_use]
     pub fn device(&self) -> &Device {
         &self.device

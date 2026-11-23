@@ -1,16 +1,14 @@
 //! Unified edge storage — one forward table plus one reverse table,
 //! keyed by `(NodeRef from, EdgeKindRef kind, NodeRef to, disambiguator)`.
 //!
-//! ## Why one table instead of two
+//! ## One keyspace for every edge
 //!
-//! Previously, substrate edges (`Memory → Memory`) and typed
-//! typed-graph relations (`Entity → Entity`) lived in separate redb
-//! tables. Mention edges (`Memory → Entity`) had no home at all. The
-//! unified table keys both endpoints as [`NodeRef`] and the label as
-//! [`EdgeKindRef`], so every edge in Brain — substrate, mention, or
-//! typed — lives in the same redb pair. Graph traversal is one BFS;
-//! recovery, the change feed, and FORGET cascade work over one
-//! structure.
+//! Both endpoints are keyed as [`NodeRef`] and the label as
+//! [`EdgeKindRef`], so every edge in Brain — substrate
+//! (`Memory → Memory`), mention (`Memory → Entity`) and typed
+//! (`Entity → Entity`) — lives in the same redb pair. Graph traversal
+//! is one BFS; recovery, the change feed, and the FORGET cascade work
+//! over one structure.
 //!
 //! ## Two physical tables, one logical relation
 //!
@@ -21,9 +19,7 @@
 //!
 //! The reverse table duplicates [`EdgeData`] rather than storing `()`
 //! so an incoming-edge scan is a single contiguous range read — no
-//! per-hit point lookup back into the forward table. The redundancy
-//! is < 64 bytes per edge and trades trivial extra disk for ~2x
-//! latency improvement on `walk_incoming` against high-fan-in nodes.
+//! per-hit point lookup back into the forward table.
 //!
 //! ## Symmetric builtin edges
 //!
@@ -86,9 +82,12 @@ pub mod derived_by {
     /// `(space_id, session_id, created_at)` adjacency.
     pub const TEMPORAL_WORKER: u8 = 3;
     /// CausalEdgeWorker — writes `Caused` edges from extractor-
-    /// derived causal statements. Reserved for the v1 implementation.
+    /// derived causal statements.
     pub const CAUSAL_WORKER: u8 = 4;
-    // 5..=255 reserved for future workers.
+    /// ExtractorWorker — writes `Mentions` edges from a memory to each
+    /// entity its text resolved to.
+    pub const EXTRACTOR_WORKER: u8 = 5;
+    // 6..=255 reserved for future workers.
 }
 
 // ---------------------------------------------------------------------------

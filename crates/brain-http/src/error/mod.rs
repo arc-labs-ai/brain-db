@@ -1,17 +1,21 @@
 //! Brain-HTTP error taxonomy, built on `thiserror`.
 //!
-//! Variants are deliberately Brain-flavoured — they correspond to the
-//! shapes the admin / client surfaces care about. Hyper's own
-//! [`hyper::Error`] is collapsed under [`Error::Hyper`] for now; finer
-//! mapping can come later if it's worth the surface.
+//! Variants correspond to the shapes the admin / client surfaces care
+//! about. Hyper's own [`hyper::Error`] is collapsed under
+//! [`Error::Hyper`] with no further discrimination.
+//!
+//! [`status_for_error`] is the whole status table: `BodyTooLarge` →
+//! 413, `HeaderTooLarge` → 431, `Timeout` → 504, `Upgrade` → 400,
+//! `ConnectionClosed` → 503, `Server`/`Client` carry their own code,
+//! and `Io` / `Hyper` / `Http` → 500.
 
 use http::StatusCode;
 
 mod status;
 pub use status::status_for_error;
 
-/// All errors brain-http exposes. `#[non_exhaustive]` because we
-/// expect to grow the variant set over time.
+/// All errors brain-http exposes. `#[non_exhaustive]`: a caller must
+/// keep a wildcard arm.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -19,9 +23,8 @@ pub enum Error {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Hyper produced an error. Collapsed wrapper for now; a future
-    /// revision may pattern-match on `hyper::Error` to surface specific
-    /// Brain variants.
+    /// Hyper produced an error. A single collapsed wrapper: nothing
+    /// pattern-matches on `hyper::Error` to narrow it.
     #[error("hyper: {0}")]
     Hyper(#[from] hyper::Error),
 

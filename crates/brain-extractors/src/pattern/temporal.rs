@@ -1,6 +1,7 @@
 //! Temporal-expressions extractor — native pattern tier.
 //!
 //! Parses memory text for temporal expressions (ISO dates, bare years,
+//! numeral-and-marker dates (`2024年5月3日`, `2024년 5월 3일`),
 //! `yesterday`/`today`/`tomorrow`, `last/this/next` periods, `N units
 //! ago` / `in N units`, weekday names) and emits one
 //! [`StatementMention`] per distinct resolved absolute time. Each
@@ -52,11 +53,39 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 
 // --- Regexes (compiled once, case-insensitive where it matters) -------
 
-static RE_ISO: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\b\d{4}-\d{2}-\d{2}\b").expect("invariant: ISO regex"));
+/// `YYYY-MM-DD`. The digit runs are delimited by an ASCII word boundary, so
+/// a date abutting text in any script matches (`会議は2024-05-03`) while a
+/// digit run inside a longer number does not.
+static RE_ISO: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?-u:\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b)").expect("invariant: ISO regex")
+});
 
-static RE_YEAR: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\b(?:19|20)\d{2}\b").expect("invariant: year regex"));
+/// A bare 4-digit year in the 19xx / 20xx range, under the same ASCII-boundary
+/// rule as [`RE_ISO`]: `2024年` matches, `20245` does not.
+static RE_YEAR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?-u:\b(?:19|20)[0-9]{2}\b)").expect("invariant: year regex")
+});
+
+/// `YYYY年M月D日` / `YYYY년 M월 D일` — a 4-digit year carrying its date
+/// marker, optionally followed by a month and a day carrying theirs. Chinese
+/// and Japanese share the CJK markers; Korean uses the Hangul set. The markers
+/// are punctuation of the date format, not vocabulary: the pattern keys on the
+/// numerals and matches whatever language surrounds them. Groups: 1=year,
+/// 2=month (absent → the year alone, resolving to Jan 1), 3=day (absent → the
+/// 1st of that month).
+static RE_CJK_YMD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?-u:\b)([0-9]{4})\s*[年년]\s*(?:([0-9]{1,2})\s*[月월]\s*(?:([0-9]{1,2})\s*[日일])?)?",
+    )
+    .expect("invariant: CJK year-month-day regex")
+});
+
+/// `M月D日` / `M월 D일` — a month and a day carrying their date markers, with
+/// no year. Resolves against the anchor's year. Groups: 1=month, 2=day.
+static RE_CJK_MD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?-u:\b)([0-9]{1,2})\s*[月월]\s*([0-9]{1,2})\s*[日일]")
+        .expect("invariant: CJK month-day regex")
+});
 
 static RE_DEICTIC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::RegexBuilder::new(r"\b(yesterday|today|tomorrow)\b")
@@ -220,6 +249,54 @@ fn extract(mem: &Memory, now_unix_nanos: u64) -> Vec<ExtractedItem> {
         consumed_spans.push((m.start(), m.end()));
         if let Some(ts) = parse_iso(m.as_str()) {
             push_unique(&mut items, &mut seen, ts);
+        }
+    }
+
+    // 1b. `YYYY年M月D日` and its year-month / year-only shortenings. Runs
+    // before the bare-year pass so the year carried by a marked date is not
+    // re-emitted on its own.
+    for caps in RE_CJK_YMD.captures_iter(text) {
+        let span = caps.get(0).expect("invariant: whole match");
+        if overlaps(&consumed_spans, span.start(), span.end()) {
+            continue;
+        }
+        let month = caps
+            .get(2)
+            .and_then(|m| m.as_str().parse::<u8>().ok())
+            .and_then(|m| Month::try_from(m).ok());
+        let day = caps.get(3).and_then(|m| m.as_str().parse::<u8>().ok());
+        let resolved = match (month, day) {
+            (Some(month), Some(day)) => natural_date_nanos(&caps[1], month, day),
+            (Some(month), None) => natural_date_nanos(&caps[1], month, 1),
+            // Out-of-range month digits leave only the year resolvable.
+            _ => parse_year(&caps[1]),
+        };
+        if let Some(ts) = resolved {
+            consumed_spans.push((span.start(), span.end()));
+            push_unique(&mut items, &mut seen, ts);
+        }
+    }
+
+    // 1c. `M月D日` with no year → resolve against the anchor's year.
+    for caps in RE_CJK_MD.captures_iter(text) {
+        let span = caps.get(0).expect("invariant: whole match");
+        if overlaps(&consumed_spans, span.start(), span.end()) {
+            continue;
+        }
+        let (Some(month), Some(day)) = (
+            caps[1]
+                .parse::<u8>()
+                .ok()
+                .and_then(|m| Month::try_from(m).ok()),
+            caps[2].parse::<u8>().ok(),
+        ) else {
+            continue;
+        };
+        if let Ok(date) = Date::from_calendar_date(anchor.year(), month, day) {
+            if let Some(ts) = date_to_unix_nanos(date) {
+                consumed_spans.push((span.start(), span.end()));
+                push_unique(&mut items, &mut seen, ts);
+            }
         }
     }
 
@@ -464,21 +541,23 @@ fn natural_date_nanos(year_s: &str, month: Month, day: u8) -> Option<u64> {
     date_to_unix_nanos(date)
 }
 
-/// True when `surface`, in its entirety, is a calendar date that pins a
-/// specific year — an ISO date, `D Month YYYY`, `Month D, YYYY`,
-/// `Month YYYY`, or a bare 4-digit year. This is the single authority on
-/// "is this whole string a date", shared with the entity-resolution guard
-/// so both agree on what counts as one; it reuses the same recognizers the
-/// extraction pass above runs on free text.
+/// True when `surface`, in its entirety, is a calendar date — an ISO date,
+/// `D Month YYYY`, `Month D, YYYY`, `Month YYYY`, a bare 4-digit year, or a
+/// numeral-and-marker date (`2024年5月3日`, `2024년 5월`, `5月3日`). This is
+/// the single authority on "is this whole string a date", shared with the
+/// entity-resolution guard so both agree on what counts as one; it reuses the
+/// same recognizers the extraction pass above runs on free text.
 ///
 /// **Whole-surface anchored**: a recognizer's match must cover the trimmed
 /// input end to end. A year merely *embedded* in a name ("Room 2026",
 /// "Project Apollo 1969") therefore is not a date and stays eligible to be
 /// an entity.
 ///
-/// Deliberately excludes the year-less `Month D` form and bare month /
-/// weekday names: "May" and "May 8" can plausibly name a person or product,
-/// and the guard's contract is to reject only unambiguous dates.
+/// A marker-delimited month and day with no year (`5月3日`) is a date: the
+/// markers admit no other reading. The Latin year-less `Month D` form and
+/// bare month / weekday names are not — "May" and "May 8" can plausibly name
+/// a person or product, and the guard's contract is to reject only
+/// unambiguous dates.
 #[must_use]
 pub(crate) fn is_full_date_surface(surface: &str) -> bool {
     let s = surface.trim();
@@ -487,14 +566,22 @@ pub(crate) fn is_full_date_surface(surface: &str) -> bool {
     }
     // Most specific first; `any` short-circuits, so "2020-01-15" is claimed
     // by the ISO recognizer rather than tested against the bare-year one.
-    [&*RE_ISO, &*RE_DMY, &*RE_MDY, &*RE_MY, &*RE_YEAR]
-        .into_iter()
-        .any(|re| matches_whole(re, s))
+    [
+        &*RE_ISO,
+        &*RE_CJK_YMD,
+        &*RE_CJK_MD,
+        &*RE_DMY,
+        &*RE_MDY,
+        &*RE_MY,
+        &*RE_YEAR,
+    ]
+    .into_iter()
+    .any(|re| matches_whole(re, s))
 }
 
-/// True when `re`'s leftmost match spans all of `s`. The date regexes are
-/// `\b`-delimited, so a leftmost match that starts at 0 and ends at the
-/// input length means the entire surface parsed as that form.
+/// True when `re`'s leftmost match spans all of `s` — the whole surface
+/// parsed as that date form. A match that stops short of the input length
+/// leaves the surface eligible to be an entity.
 fn matches_whole(re: &regex::Regex, s: &str) -> bool {
     re.find(s)
         .is_some_and(|m| m.start() == 0 && m.end() == s.len())
@@ -988,6 +1075,143 @@ mod tests {
             // Three digits / five digits are not years.
             "202",
             "20260",
+        ] {
+            assert!(!is_full_date_surface(s), "{s} should not be a full date");
+        }
+    }
+
+    #[test]
+    fn iso_date_resolves_abutting_non_latin_text() {
+        // No separator between the date and the surrounding script.
+        let items = run("会議は2020-01-15でした", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2020, 1, 15));
+    }
+
+    #[test]
+    fn bare_year_resolves_abutting_non_latin_text() {
+        let items = run("去年は2022でした", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2022, 1, 1));
+    }
+
+    #[test]
+    fn digit_run_longer_than_a_year_yields_no_items() {
+        for text in [
+            "20245",
+            "202456",
+            "code 20245 applies",
+            // A longer digit run abutting a date marker is not a date
+            // either — neither the year nor the month may be a tail of it.
+            "12024年",
+            "20245月3日",
+            "112月3日",
+        ] {
+            let items = run(text, anchor_2024_06_01());
+            assert!(items.is_empty(), "{text} is not a date");
+        }
+    }
+
+    #[test]
+    fn marked_year_month_day_resolves() {
+        let items = run("2024年5月3日に会った", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 3));
+    }
+
+    #[test]
+    fn marked_year_month_resolves_to_first_of_month() {
+        let items = run("2024年5月の話", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 1));
+    }
+
+    #[test]
+    fn marked_year_alone_resolves_to_jan_first() {
+        let items = run("2022年に始まった", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2022, 1, 1));
+    }
+
+    #[test]
+    fn hangul_marked_date_resolves() {
+        let items = run("2024년 5월 3일에 만났다", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 3));
+
+        let items = run("2024년 5월", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 1));
+    }
+
+    #[test]
+    fn marked_month_day_without_year_uses_anchor_year() {
+        // Anchor is 2024 → "5月3日" resolves to 2024-05-03.
+        let items = run("5月3日に会った", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 3));
+
+        let items = run("5월 3일에 만났다", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 3));
+    }
+
+    #[test]
+    fn marked_date_year_not_double_emitted() {
+        // "2024年5月3日" carries "2024" and "5月3日"; only the full date emits.
+        let items = run("2024年5月3日", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 3));
+
+        let items = run("2024年5月", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 5, 1));
+    }
+
+    #[test]
+    fn marked_year_outside_the_bare_year_range_resolves() {
+        // A date marker makes any 4-digit numeral a year; a bare numeral is
+        // only a year in the 19xx / 20xx range.
+        let items = run("2101年に完成", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2101, 1, 1));
+
+        let items = run("2101に完成", anchor_2024_06_01());
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn marked_date_out_of_range_month_falls_back_to_the_year() {
+        let items = run("2024年15月", anchor_2024_06_01());
+        assert_eq!(items.len(), 1);
+        assert_eq!(object_nanos(&items[0]), utc_midnight(2024, 1, 1));
+    }
+
+    #[test]
+    fn full_date_surface_recognizes_marked_forms() {
+        for s in [
+            "2024年5月3日",
+            "2024年5月",
+            "2024年",
+            "2024년 5월 3일",
+            "2024년",
+            "5月3日",
+            "5월 3일",
+            "  2024年5月3日  ",
+        ] {
+            assert!(is_full_date_surface(s), "{s} should be a full date");
+        }
+    }
+
+    #[test]
+    fn full_date_surface_rejects_embedded_marked_forms() {
+        for s in [
+            // A marked date inside a longer surface is part of a name.
+            "2024年5月3日の会議",
+            "第2024年",
+            // Markers with no numerals name no date.
+            "年",
+            "5月号",
         ] {
             assert!(!is_full_date_surface(s), "{s} should not be a full date");
         }

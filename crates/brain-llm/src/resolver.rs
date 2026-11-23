@@ -1,13 +1,10 @@
 //! Per-namespace LLM credential resolution (BYOK).
 //!
-//! Brain's LLM credential used to be a single process-wide key bound at shard
-//! startup: one `ModelRouter`, one provider, chosen once from `[llm] api_key`.
-//! That is the right shape for a single-tenant deployment and the wrong shape
-//! for a tenant who brings their own OpenAI/Anthropic key.
-//!
-//! This module introduces the seam. A worker that needs an LLM asks a
-//! [`LlmCredentialResolver`] for the client belonging to a **namespace**,
-//! rather than reaching for the one global router.
+//! A deployment holds no provider credential of its own: each namespace
+//! registers one, and every model-backed stage bills to the namespace
+//! whose memory it is working on. So a worker that needs an LLM asks a
+//! [`LlmCredentialResolver`] for the client belonging to a **namespace**
+//! rather than for a process-wide client.
 //!
 //! ## Where the implementations live
 //!
@@ -38,11 +35,11 @@ use crate::router::ModelRouter;
 /// Identity of the credential a completion was billed to, as an opaque 64-bit
 /// value.
 ///
-/// This exists for one reason: the LLM response cache is keyed by
-/// `(input_hash, extractor_id, extractor_version, model)` and that tuple has no
-/// tenant component. Under BYOK, sharing a cache row across credentials means
-/// one tenant's key pays for a completion another tenant then gets free. The
-/// scope closes that hole by entering the cache key.
+/// This exists for one reason: it is the tenant component of the LLM
+/// response cache key, which is
+/// `(input_hash, extractor_id, extractor_version, model_id_hash,
+/// credential_scope)`. Without it, one tenant's key would pay for a
+/// completion another tenant then reads for free.
 ///
 /// **Derive it from the grant or tenant id, never from the provider key
 /// itself.** The scope is a cache-key component: it is hashed into persisted

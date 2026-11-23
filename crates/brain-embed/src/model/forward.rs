@@ -23,8 +23,8 @@ use crate::model::ModelHandle;
 /// Output dimensionality. Pinned at 384 for v1 (BGE-small).
 pub const VECTOR_DIM: usize = 384;
 
-/// Norm guard from: below this we treat the vector as
-/// pathological (zero-norm) and refuse to divide.
+/// Norm guard: below this a vector counts as pathological (zero-norm)
+/// and the normaliser refuses to divide.
 const ZERO_NORM_EPS: f32 = 1e-8;
 
 /// Return the number of pieces Candle will split a matmul into on the calling

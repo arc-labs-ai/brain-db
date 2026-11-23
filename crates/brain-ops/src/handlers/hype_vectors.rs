@@ -4,14 +4,11 @@
 //! something removes them: the durable redb rows are what the in-RAM HyPE
 //! HNSW is rebuilt from at boot, so a memory whose rows survive keeps
 //! coming back as a probe target after it is gone. Two paths retire a
-//! memory and so both have to do this — the non-transactional FORGET and
-//! the TXN_COMMIT replay of a buffered forget — and the second reached
-//! across into `forget.rs` for a `pub(crate)` helper. Retiring a memory
-//! from HyPE is not FORGET's private business; FORGET is just the path
-//! that needed it first.
-//!
-//! The module boundary is "what has to happen to a memory's HyPE rows
-//! when the memory goes away", not "which verb removes the memory".
+//! memory and both run this teardown: the non-transactional FORGET and
+//! the TXN_COMMIT replay of a buffered forget. The slot-reclaim worker
+//! runs the same metadata delete itself at grace expiry, as a backstop.
+//! The delete is idempotent, so a memory whose rows are already gone is
+//! a no-op.
 
 use brain_core::MemoryId;
 
@@ -68,7 +65,7 @@ pub(super) fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::tables::hype::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::{hype_vector_put, MetadataDb};
@@ -78,11 +75,14 @@ mod tests {
 
     struct MockDispatcher;
     impl Dispatcher for MockDispatcher {
-        fn embed(&self, _t: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            Ok([0.0; VECTOR_DIM])
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
         }
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect())
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(texts.iter().map(|_| [0.0; VECTOR_DIM]).collect()) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0xAB; 16]

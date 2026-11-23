@@ -3,7 +3,10 @@
 //! Round-trips `config/dev.toml`. Env overrides follow the
 //! `BRAIN__SECTION__FIELD=value` pattern (double underscore separates nesting).
 //!
-//! — config is restart-only for v1 (no hot reload).
+//! Exactly one key takes effect on a running server:
+//! `monitoring.logging.level`, through `POST /v1/config` or
+//! `POST /v1/config/reload`. Every other key is captured at boot, and
+//! `POST /v1/config` answers `501` for it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -52,7 +55,6 @@ mod worker_defaults {
 
     pub use brain_workers::{
         DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD as AUTO_EDGE_SIMILARITY_THRESHOLD,
-        DEFAULT_EXTRACTOR_BATCH_SIZE as EXTRACTOR_BATCH_SIZE,
         DEFAULT_MAX_CAUSE_MEMORIES as MAX_CAUSE_MEMORIES,
         DEFAULT_MAX_EFFECT_MEMORIES as MAX_EFFECT_MEMORIES,
         DEFAULT_MAX_RELATED_STATEMENTS as MAX_RELATED_STATEMENTS,
@@ -74,7 +76,6 @@ mod worker_defaults {
     pub const STATEMENT_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const SUPERSESSION_PERIOD_SECONDS: u64 = 86_400;
     pub const AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
-    pub const EXTRACTOR_BATCH_SIZE: usize = 8;
     pub const MAX_CAUSE_MEMORIES: usize = 3;
     pub const MAX_EFFECT_MEMORIES: usize = 3;
     pub const MAX_RELATED_STATEMENTS: usize = 5;
@@ -146,7 +147,7 @@ pub struct Config {
     pub retrieval: RetrievalConfig,
     /// Deploy-time precision-decision tuning (calibrated selective shaping of
     /// the RECALL answer). Every field defaults to a no-op, so the section may
-    /// be omitted and an uncalibrated deploy behaves as before.
+    /// be omitted and an uncalibrated deploy shapes nothing.
     #[serde(default)]
     pub precision: PrecisionConfig,
     #[serde(default)]
@@ -156,29 +157,29 @@ pub struct Config {
     /// to start (fail-closed).
     #[serde(default)]
     pub admin: AdminConfig,
-    /// Defaulted so existing `dev.toml` files keep
-    /// working (consolidation remains disabled until an LLM backend
-    /// is wired).
+    /// Section may be omitted; consolidation stays disabled until a
+    /// backend is configured.
     #[serde(default)]
     pub summarizer: SummarizerConfig,
-    /// Single provider credential + model id for every LLM consumer
-    /// (write-time HyPE, the extractor's LLM tier, the entity
-    /// disambiguator, the summarizer). Section may be omitted; the
-    /// generic env override `BRAIN__LLM__MODEL`
-    /// folds into these fields before validation, so a deployment's
-    /// env-provided secret wins over a committed config.
+    /// Default model id for every LLM consumer (write-time HyPE, the
+    /// extractor's LLM tier, the entity disambiguator, the summarizer),
+    /// plus how stored tenant credentials are sealed. It holds no
+    /// provider credential: each namespace registers its own. Section
+    /// may be omitted; `BRAIN__LLM__MODEL` overrides the model id.
     #[serde(default)]
     pub llm: LlmConfig,
+    /// Where a tenant's registered provider endpoint may be reached. Section
+    /// may be omitted; omitted, no private range is reachable and the
+    /// loopback is.
+    #[serde(default)]
+    pub egress: EgressConfig,
 }
 
-/// `[llm]` TOML section. The single credential + model for every LLM
-/// consumer in the server. Provider-agnostic by design: one key and one
-/// model id. The provider (OpenAI / Anthropic) is derived from the model
-/// id prefix, so adding a provider is a routing-table entry, not a new
-/// config key. Both fields are optional; the generic env override
-/// (`BRAIN__LLM__MODEL`) wins when present.
-/// Prefer the environment for production secrets — values committed to
-/// TOML leak into version control.
+/// `[llm]` TOML section. The default model id for every LLM consumer in
+/// the server, and the sealing key for stored tenant credentials. No
+/// provider key lives here. The provider is derived from the model id
+/// prefix, so adding one is a routing-table entry, not a new config key.
+/// Both fields are optional; `BRAIN__LLM__MODEL` wins when present.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmConfig {
@@ -223,6 +224,87 @@ impl std::fmt::Debug for LlmCredentialsConfig {
     }
 }
 
+/// `[egress]` — the addresses a tenant's registered provider endpoint may be
+/// reached at.
+///
+/// Every namespace registers its own LLM and embedding endpoint, so the host
+/// a credential is sent to is supplied by a tenant. Cloud metadata,
+/// link-local, private, carrier-shared and unspecified addresses are refused
+/// in every deployment; this section is the only thing that widens that, and
+/// it widens it one named range at a time.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressConfig {
+    /// Whether a tenant endpoint may be reached on the loopback.
+    ///
+    /// On by default: a vLLM or Ollama on the same machine is reached this
+    /// way. It answers to this field alone — a range named under
+    /// `[[egress.permit]]` never makes the loopback reachable.
+    #[serde(default = "default_egress_loopback")]
+    pub allow_loopback: bool,
+
+    /// `[[egress.permit]]` — one entry per range, each stating why.
+    ///
+    /// There is no blanket permission for private addresses. A deployment
+    /// whose tenant endpoints genuinely sit on `10.x` names that range here
+    /// and nothing else is widened with it.
+    #[serde(default)]
+    pub permit: Vec<EgressPermit>,
+}
+
+impl Default for EgressConfig {
+    fn default() -> Self {
+        Self {
+            allow_loopback: default_egress_loopback(),
+            permit: Vec::new(),
+        }
+    }
+}
+
+fn default_egress_loopback() -> bool {
+    true
+}
+
+/// `[[egress.permit]]` — one range a tenant endpoint may be reached at, and
+/// the reason it is permitted.
+///
+/// Both fields are required. A range carries the reason it exists because a
+/// range nobody can account for is one nobody will remove.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressPermit {
+    /// The block, in CIDR form, e.g. `10.4.0.0/16`. Refused at load unless it
+    /// is the block's own base address: `10.4.0.1/16` names a host, not a
+    /// range.
+    pub range: String,
+
+    /// Why this deployment reaches tenant endpoints there.
+    pub reason: String,
+}
+
+impl EgressConfig {
+    /// The policy this section describes.
+    ///
+    /// # Errors
+    /// [`ConfigError::Invariant`] for a range that is not a CIDR block, or an
+    /// entry with no reason.
+    pub fn policy(&self) -> Result<brain_llm::EgressPolicy, ConfigError> {
+        let mut permitted = Vec::with_capacity(self.permit.len());
+        for entry in &self.permit {
+            if entry.reason.trim().is_empty() {
+                return Err(ConfigError::Invariant(format!(
+                    "egress.permit range '{}' must state a reason",
+                    entry.range
+                )));
+            }
+            permitted.push(brain_llm::Cidr::parse(&entry.range).map_err(|source| {
+                ConfigError::Invariant(format!("egress.permit range '{}': {source}", entry.range))
+            })?);
+        }
+        Ok(brain_llm::EgressPolicy::new(permitted, self.allow_loopback))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -263,13 +345,12 @@ pub struct StorageConfig {
 
 /// How many shards to run when the operator has not pinned a count.
 ///
-/// One per available core, which is what the engine can actually use: a shard
-/// owns a glommio executor and that executor owns a core. `available_parallelism`
-/// reads the cgroup quota on Linux, so a container limited to two CPUs gets two
-/// shards rather than the host's core count.
-///
-/// One core is held back for the network and admin runtimes, which do not run
-/// on a shard executor and would otherwise contend with one.
+/// One per available core less one, floored at one: a shard owns a glommio
+/// executor and that executor owns a core, and the core held back is for the
+/// network and admin runtimes, which do not run on a shard executor and
+/// would otherwise contend with one. `available_parallelism` reads the
+/// cgroup quota on Linux, so a container limited to two CPUs gets one shard
+/// rather than a count sized to the host.
 #[must_use]
 pub fn shards_for_this_machine() -> usize {
     std::thread::available_parallelism()
@@ -298,6 +379,18 @@ pub struct ShardConfig {
     #[serde(deserialize_with = "deserialize_human_bytes")]
     pub wal_segment_size_bytes: u64,
     pub wal_retention_segments: u32,
+    /// Bytes the WAL group-commit batch accumulates before it flushes, and
+    /// with it how many requests one shard admits and dispatches at once
+    /// (`wal_batch_bytes / 4 KiB`, never below two).
+    ///
+    /// Unset takes the shipped budget of 60 KiB, which is fifteen requests.
+    /// Raising it amortises an fsync over more records and admits more
+    /// concurrency; lowering it commits sooner. A value admitting fewer than
+    /// two requests is clamped, because one reproduces serial dispatch and
+    /// zero wedges the shard — the resolved figure is reported at boot and at
+    /// `GET /v1/bounds`.
+    #[serde(default, deserialize_with = "deserialize_optional_human_bytes")]
+    pub wal_batch_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -311,16 +404,13 @@ pub struct HnswConfig {
     /// ef_factor)`. Range `1..=16`, validated in
     /// [`brain_index::IndexParams::validate`].
     ///
-    /// Defaults to `1`, which reproduces the behaviour of every release
-    /// before this field existed — `ef_search` alone decides the beam. It is
-    /// exposed so the recall/latency trade-off can be measured on real
-    /// corpora before anyone proposes moving the default; raising it costs
-    /// read work in proportion to `k`.
+    /// Defaults to `1`: `ef_search` alone decides the beam. Raising it
+    /// costs read work in proportion to `k`.
     #[serde(default = "default_ef_factor")]
     pub ef_factor: usize,
 }
 
-/// `1` — the pre-existing behaviour. See [`HnswConfig::ef_factor`].
+/// `1`. See [`HnswConfig::ef_factor`].
 fn default_ef_factor() -> usize {
     1
 }
@@ -350,16 +440,182 @@ impl HnswConfig {
     }
 }
 
+/// The hosted OpenAI-compatible embedder configuration.
+///
+/// Holds **no credential**: the key's source is named here and read at
+/// startup, so no provider key is ever written to a committed TOML and none
+/// appears in `GET /v1/config`, which serialises this struct.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct EmbedderConfig {
+pub struct OpenaiEmbedderConfig {
+    /// Everything a request path is appended to, e.g.
+    /// `https://api.openai.com/v1` or
+    /// `https://api.betterrate.staging.scalerailabs.com/v1`. Whatever answers
+    /// there must answer the OpenAI embeddings shape.
+    ///
+    /// `https` is required, except against `localhost`, `127.0.0.1`, `[::1]`
+    /// or a `.localhost` name, where a local vLLM or Ollama is reached without
+    /// a certificate. A credential is never sent over cleartext to anything
+    /// else, private address or not.
+    pub base_url: String,
+
+    /// Model id as this endpoint spells it, e.g. `text-embedding-3-small`. A
+    /// proxy may expose the same model under another name. The name does not
+    /// identify a vector space; the rows the endpoint returns do.
     pub model: String,
-    pub cache_size: usize,
-    pub batch_size: usize,
-    pub batch_window_ms: u32,
+
+    /// Lanes this endpoint is asked to answer in.
+    ///
+    /// Must be [`brain_embed::VECTOR_DIM`]. The arena slot, `memory_vectors`,
+    /// the HNSW graph and the `ENCODE_VECTOR_DIRECT` wire contract are all
+    /// built for that width, so another value is refused at load rather than
+    /// failing every write. Whether the endpoint honours it is not taken on
+    /// trust: it is measured by the startup probe.
+    #[serde(default = "default_embedder_dimensions")]
+    pub dimensions: u32,
+
+    /// Environment variable holding this endpoint's key.
+    ///
+    /// Exactly one of this and `key_file` must be set. Neither names a secret:
+    /// one is a variable name, the other a path, so a leaked config file
+    /// leaks neither.
+    #[serde(default)]
+    pub key_env: Option<String>,
+
+    /// File whose entire contents are this endpoint's key, trailing
+    /// whitespace trimmed. The shape a container secret arrives in.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+fn default_embedder_dimensions() -> u32 {
+    brain_embed::VECTOR_DIM as u32
+}
+
+/// Where an endpoint's key is read from, once the config has been validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedderKeySource<'a> {
+    Env(&'a str),
+    File(&'a std::path::Path),
+}
+
+impl OpenaiEmbedderConfig {
+    /// Which of the two sources this entry names.
+    ///
+    /// `None` when it names neither or both, which validation refuses before
+    /// a deployment reaches here.
+    #[must_use]
+    pub fn key_source(&self) -> Option<EmbedderKeySource<'_>> {
+        match (self.key_env.as_deref(), self.key_file.as_deref()) {
+            (Some(var), None) => Some(EmbedderKeySource::Env(var)),
+            (None, Some(path)) => Some(EmbedderKeySource::File(path)),
+            _ => None,
+        }
+    }
+
+    /// This entry as a checked endpoint: where to POST and what to ask for.
+    ///
+    /// The one step from a declared entry to something a credential may be
+    /// sent to, so the scheme and host rules cannot be bypassed.
+    pub fn endpoint(&self) -> Result<brain_llm::EmbedEndpoint, ConfigError> {
+        brain_llm::EmbedEndpoint::new("openai", &self.base_url, &self.model, self.dimensions)
+            .map_err(|e| ConfigError::Invariant(e.to_string()))
+    }
+
+    /// Read this entry's key from the source it names.
+    ///
+    /// The key is returned and never stored on the config, logged, or
+    /// rendered: every error below names the entry and the variable or the
+    /// path, and nothing that was read from either.
+    pub fn resolve_key(&self) -> Result<String, ConfigError> {
+        self.resolve_key_with(&|k| std::env::var(k).ok())
+    }
+
+    /// Same as [`Self::resolve_key`] but reads env through the supplied
+    /// closure, so a test drives the cascade without touching the global
+    /// process environment.
+    pub fn resolve_key_with<F>(&self, env: &F) -> Result<String, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let key = match self.key_source() {
+            Some(EmbedderKeySource::Env(var)) => env(var).unwrap_or_default(),
+            Some(EmbedderKeySource::File(path)) => std::fs::read_to_string(path).map_err(|e| {
+                ConfigError::Invariant(format!(
+                    "`[embedder] key_file` could not be read at {}: {e}",
+                    path.display()
+                ))
+            })?,
+            None => {
+                return Err(ConfigError::Invariant(
+                    "`[embedder]` names no key source; set exactly one of `key_env` \
+                     or `key_file`"
+                        .to_owned(),
+                ))
+            }
+        };
+        let key = key.trim().to_owned();
+        if key.is_empty() {
+            return Err(ConfigError::Invariant(match self.key_source() {
+                Some(EmbedderKeySource::Env(var)) => {
+                    format!("`[embedder] key_env` names {var}, which is unset or empty")
+                }
+                Some(EmbedderKeySource::File(path)) => {
+                    format!("`[embedder] key_file` at {} is empty", path.display())
+                }
+                None => unreachable!("a key was read, so a source was named"),
+            }));
+        }
+        Ok(key)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum EmbedderConfig {
+    /// Directory name or absolute path of the built-in model.
+    Local(LocalEmbedderConfig),
+
+    /// The one OpenAI-compatible endpoint this deployment embeds through.
+    ///
+    /// **Declaring one on a deployment that already holds data refuses every
+    /// write and fails every semantic query**, unless the endpoint is measured
+    /// into the vector space the arena already bound. An arena binds
+    /// its embedding model on first boot: a vector-bearing write whose
+    /// fingerprint differs is refused ahead of the WAL append, and a query
+    /// embedded by another model fails the semantic lane while the other lanes
+    /// still fuse. Switching otherwise needs a fresh data directory or a
+    /// re-embed.
+    Openai(OpenaiEmbedderConfig),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalEmbedderConfig {
+    pub model: String,
 }
 
 impl EmbedderConfig {
+    /// The model directory name for local embedding, or the endpoint model id
+    /// for hosted embedding.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Local(cfg) => &cfg.model,
+            Self::Openai(cfg) => &cfg.model,
+        }
+    }
+}
+
+impl EmbedderConfig {
+    /// Whether this deployment embeds on the shard's own CPU.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Openai(_) => false,
+        }
+    }
     /// Resolve the on-disk directory containing the embedding model
     /// files (`config.json`, `tokenizer.json`, `model.safetensors`).
     ///
@@ -367,7 +623,7 @@ impl EmbedderConfig {
     ///   1. `BRAIN_EMBED_MODEL_DIR` env var if set (must be absolute).
     ///   2. `self.model` if it starts with `/` (absolute path literal).
     ///   3. `$XDG_DATA_HOME/brain/models/<self.model>` (XDG default).
-    ///   4. `~/.local/share/brain/models/<self.model>` (fallback).
+    ///   4. `~/.local/share/brain/models/<self.model>` (last resort).
     ///
     /// Path resolution only; existence checks belong to the loader. The
     /// env-override slot lets devs point at any local checkout without
@@ -394,7 +650,7 @@ impl EmbedderConfig {
             }
             return Ok(p);
         }
-        let model = &self.model;
+        let model = self.model();
         if model.starts_with('/') {
             return Ok(PathBuf::from(model));
         }
@@ -479,10 +735,8 @@ pub struct LlmExtractorConfig {
     /// problem — the provider's `finish_reason` is what tells the two
     /// apart, and the extractor now reports truncation by name.
     ///
-    /// Was 1024, which a single dense paragraph could exceed: eight
-    /// entities with their statements and relations runs past it, and the
-    /// memory then landed with entities but zero statements and zero
-    /// relations. 4096 fits the dense case with headroom; raise it if
+    /// Defaults to 4096, which covers a dense paragraph — eight
+    /// entities with their statements and relations. Raise it if
     /// `response truncated at max_tokens` appears in the extractor log.
     #[serde(default = "default_llm_max_tokens")]
     pub max_tokens: u32,
@@ -969,43 +1223,39 @@ fn default_tantivy_commit_ms() -> u64 {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalConfig {
-    /// Rank-fusion strategy: `"rrf"` (default), `"relative"`, or `"zscore"`.
-    #[serde(default = "default_fusion_method")]
-    pub fusion_method: String,
-    /// HyPE joins the semantic lane as its own RRF rank list rather than a
-    /// non-displacing append. Default false.
-    #[serde(default)]
-    pub hype_rrf: bool,
     /// Scale the memory probe's `ef_search` by index occupancy. Default false.
     #[serde(default)]
     pub ef_occupancy_scaling: bool,
-    /// Relative-drop autocut of the ranked result tail. Default false.
-    #[serde(default)]
-    pub autocut: bool,
+    /// Stemming language for the lexical lane's word tokens, by Snowball
+    /// language name (`"english"`, `"french"`, `"russian"`, …), or `"none"` to
+    /// index words in their lowercased surface form. Applied identically on
+    /// the index and the query side. Unsegmented scripts (Han, Kana, Hangul,
+    /// Thai, Lao, Khmer, Myanmar) are tokenised as character bigrams and are
+    /// never stemmed, whatever this is set to. Changing it invalidates every
+    /// existing lexical index: the shard reports `NeedsRebuild` on open and
+    /// the text indexer rebuilds it. Default `"english"`.
+    #[serde(default = "default_lexical_language")]
+    pub lexical_language: String,
 }
 
 impl Default for RetrievalConfig {
     fn default() -> Self {
         Self {
-            fusion_method: default_fusion_method(),
-            hype_rrf: false,
             ef_occupancy_scaling: false,
-            autocut: false,
+            lexical_language: default_lexical_language(),
         }
     }
 }
 
-fn default_fusion_method() -> String {
-    "rrf".to_string()
+fn default_lexical_language() -> String {
+    "english".to_string()
 }
 
-/// `[precision]` TOML section. Deploy-time tuning for the read path's calibrated
-/// precision decision (RECALL membership → answer shape / abstention). Both
-/// fields default to `0`, a no-op that reproduces the pre-precision behaviour, so
-/// the section may be omitted. The generic `BRAIN__PRECISION__FIELD` override
-/// applies like any other section. See `spec/13_retrievers/07_precision_engine.md`.
-/// The derived `Default` is all-zero — the no-op that reproduces the
-/// pre-precision behaviour, so the whole section may be omitted.
+/// `[precision]` TOML section. Deploy-time tuning for the read path's
+/// calibrated precision decision (RECALL membership → answer shape /
+/// abstention). Both fields default to `0`, which shapes nothing, so
+/// the section may be omitted. The generic `BRAIN__PRECISION__FIELD`
+/// override applies like any other section.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PrecisionConfig {
@@ -1020,8 +1270,8 @@ pub struct PrecisionConfig {
 }
 
 /// `[workers.auto_edge]` TOML section. Controls the substrate
-/// SimilarTo derivation worker. Every field defaults so an
-/// existing `dev.toml` keeps working without edits.
+/// SimilarTo derivation worker. Every field defaults, so the section
+/// may be omitted.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AutoEdgeWorkerConfig {
@@ -1295,12 +1545,19 @@ pub struct ExtractorWorkerConfig {
     /// `false` only for re-extraction backfill scenarios.
     #[serde(default = "default_extractor_skip_audited")]
     pub skip_already_extracted: bool,
-    /// Memories the extractor worker bundles into one classifier
-    /// forward pass per cycle iteration. The GLiNER backbone GEMM
-    /// dominates per-encode latency; batching 8 memories pulls
-    /// per-memory cost down by ~4-5x on a CPU host.
-    #[serde(default = "default_extractor_batch_size")]
-    pub batch_size: usize,
+    /// Provider calls one derivation micro-batch issues at once, which is
+    /// also the micro-batch's width.
+    ///
+    /// Unset is resolved from the shard's request lane, which is the resource
+    /// a wider fan-out was measured to saturate. A set value is still held to
+    /// that lane and to the residency the write path tolerates, so the figure
+    /// in force is the one reported at `GET /v1/bounds`, not necessarily the
+    /// one written here.
+    ///
+    /// This is not the classifier's forward-pass width: that follows the
+    /// cores one shard may claim and is reported as `classifier_batch`.
+    #[serde(default)]
+    pub batch_size: Option<usize>,
     /// Apply/gate infra-failure attempts one memory gets before its extraction
     /// is abandoned. Policy: the shard keeps draining the rest of the queue
     /// while a memory that cannot be applied stops costing a pipeline pass, and
@@ -1353,7 +1610,7 @@ impl Default for ExtractorWorkerConfig {
             drain_per_cycle: default_extractor_drain_per_cycle(),
             channel_capacity: default_extractor_channel_capacity(),
             skip_already_extracted: default_extractor_skip_audited(),
-            batch_size: default_extractor_batch_size(),
+            batch_size: None,
             max_apply_attempts_per_memory: default_extractor_max_apply_attempts_per_memory(),
             provider_reachable_window_ms: default_extractor_provider_reachable_window_ms(),
             max_item_attributable_failures: default_extractor_max_item_attributable_failures(),
@@ -1374,9 +1631,6 @@ fn default_extractor_channel_capacity() -> usize {
 }
 fn default_extractor_skip_audited() -> bool {
     true
-}
-fn default_extractor_batch_size() -> usize {
-    worker_defaults::EXTRACTOR_BATCH_SIZE
 }
 fn default_extractor_max_apply_attempts_per_memory() -> u32 {
     worker_defaults::extractor_max_apply_attempts_per_memory()
@@ -1428,9 +1682,9 @@ impl Default for LoggingConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TracingConfig {
-    /// Master switch. When false, no spans are exported regardless of
-    /// other fields. Default `false` so "no-trace
-    /// fallback" is honoured out of the box.
+    /// Master switch. When false no tracer is installed at all, so no
+    /// spans are exported regardless of the other fields. Default
+    /// `false`.
     #[serde(default)]
     pub enabled: bool,
     /// Sampler name: `always_on`, `always_off`, `ratio`, `parent_based`.
@@ -1440,9 +1694,10 @@ pub struct TracingConfig {
     /// Used only when `sampler == "ratio"`. Clamped to `[0.0, 1.0]`.
     #[serde(default)]
     pub sample_ratio: f64,
-    /// OTLP/HTTP endpoint of the upstream collector. Empty means
-    /// "no endpoint configured" — tracing degrades to a stdout
-    /// exporter if `enabled = true` and this is empty.
+    /// OTLP/HTTP endpoint of the upstream collector. Empty falls back
+    /// to `http://localhost:4318/v1/traces`; it does not disable
+    /// tracing. Only `enabled = false` or an `always_off` sampler
+    /// does that.
     #[serde(default)]
     pub endpoint: String,
     /// Service-name attribute attached to every span (OTel
@@ -1642,6 +1897,20 @@ where
 {
     let s = String::deserialize(d)?;
     parse_human_bytes(&s).map_err(serde::de::Error::custom)
+}
+
+/// Byte size for a knob the operator may leave unset, in the same spelling the
+/// required ones take.
+fn deserialize_optional_human_bytes<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => parse_human_bytes(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Parse a byte size like "1GiB", "256MiB", "1024", "1MB".
@@ -1846,6 +2115,7 @@ impl Config {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
                 wal_retention_segments: 4,
+                wal_batch_bytes: None,
             },
             hnsw: HnswConfig {
                 m: 16,
@@ -1853,12 +2123,9 @@ impl Config {
                 ef_search: 64,
                 ef_factor: 1,
             },
-            embedder: EmbedderConfig {
+            embedder: EmbedderConfig::Local(LocalEmbedderConfig {
                 model: "test".into(),
-                cache_size: 1,
-                batch_size: 1,
-                batch_window_ms: 1,
-            },
+            }),
             rerank: RerankConfig::default(),
             extractors: ExtractorsConfig::default(),
             workers: WorkersConfig::default(),
@@ -1873,24 +2140,18 @@ impl Config {
             },
             summarizer: SummarizerConfig::default(),
             llm: LlmConfig::default(),
+            egress: EgressConfig::default(),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
+        // A range that is not a block, or one with no reason, stops the boot
+        // rather than silently widening nothing.
+        self.egress.policy()?;
         if self.storage.shard_count == Some(0) {
             return Err(ConfigError::Invariant(
                 "storage.shard_count must be >= 1".into(),
-            ));
-        }
-        if self.embedder.batch_size == 0 {
-            return Err(ConfigError::Invariant(
-                "embedder.batch_size must be >= 1".into(),
-            ));
-        }
-        if self.embedder.cache_size == 0 {
-            return Err(ConfigError::Invariant(
-                "embedder.cache_size must be >= 1".into(),
             ));
         }
         if self.hnsw.m < 2 {
@@ -1927,12 +2188,32 @@ impl Config {
             ));
         }
 
-        // A zero embedder batch window would flush every embed immediately —
-        // defeating batching without disabling it — so reject it explicitly.
-        require_nonzero(
-            "embedder.batch_window_ms",
-            u64::from(self.embedder.batch_window_ms),
-        )?;
+        // The one declared endpoint, checked at load: the day an operator
+        // first points a deployment at it is the wrong day to find out its
+        // URL sends a key in cleartext.
+        if let EmbedderConfig::Openai(openai) = &self.embedder {
+            // Every layer below the dispatcher is built for this width, so a
+            // deployment asking for another one is refused here rather than
+            // having its every write refused by the arena.
+            let stored = brain_embed::VECTOR_DIM as u32;
+            if openai.dimensions != stored {
+                return Err(ConfigError::Invariant(format!(
+                    "`[embedder] dimensions` must be {stored}: the arena slot, the \
+                     memory_vectors, the HNSW graph and the ENCODE_VECTOR_DIRECT contract are \
+                     all built for that width; got {}",
+                    openai.dimensions
+                )));
+            }
+            if openai.key_source().is_none() {
+                return Err(ConfigError::Invariant(
+                    "`[embedder]` must name exactly one of `key_env` or `key_file`; \
+                     a provider key is never a value in this file"
+                        .to_owned(),
+                ));
+            }
+            // The scheme and host rules a credential may be sent under.
+            openai.endpoint()?;
+        }
 
         // Worker cadences and queue depths. A zero interval busy-spins a shard
         // core (the scheduler sleeps for the interval each tick); a zero
@@ -2026,10 +2307,11 @@ impl Config {
             "workers.extractor.drain_per_cycle",
             w.extractor.drain_per_cycle as u64,
         )?;
-        require_nonzero(
-            "workers.extractor.batch_size",
-            w.extractor.batch_size as u64,
-        )?;
+        // An explicitly configured fan-out of zero issues no provider call and
+        // derives nothing. Unset is not zero: it means the machine decides.
+        if let Some(batch_size) = w.extractor.batch_size {
+            require_nonzero("workers.extractor.batch_size", batch_size as u64)?;
+        }
         require_nonzero(
             "workers.extractor.max_apply_attempts_per_memory",
             w.extractor.max_apply_attempts_per_memory as u64,
@@ -2130,8 +2412,7 @@ mod tests {
     /// The scheduler takes `worker.config()` once, before its loop, and sleeps
     /// on `cfg.interval` for the life of the process. A cadence not applied
     /// before registration is therefore a cadence that never runs at all —
-    /// parsed, validated for non-zero, and silently ignored — which is exactly
-    /// what shipped for all eleven of these keys.
+    /// parsed, validated for non-zero, and then ignored.
     ///
     /// Asserted with distinct, NON-default probes on purpose. A probe equal to
     /// the built-in cadence cannot tell a carried field from an ignored one,
@@ -2504,12 +2785,318 @@ mod tests {
     }
 
     fn embedder(model: &str) -> EmbedderConfig {
-        EmbedderConfig {
+        EmbedderConfig::Local(LocalEmbedderConfig {
             model: model.to_owned(),
-            cache_size: 1,
-            batch_size: 1,
-            batch_window_ms: 1,
+        })
+    }
+
+    fn entry(base_url: &str) -> OpenaiEmbedderConfig {
+        OpenaiEmbedderConfig {
+            base_url: base_url.to_owned(),
+            model: "text-embedding-3-small".to_owned(),
+            dimensions: brain_embed::VECTOR_DIM as u32,
+            key_env: Some("BRAIN_EMBED_OPENAI_KEY".to_owned()),
+            key_file: None,
         }
+    }
+
+    /// A config embedding through the explicit hosted variant.
+    fn hosted(api: OpenaiEmbedderConfig) -> Config {
+        let mut cfg = Config::for_tests();
+        cfg.embedder = EmbedderConfig::Openai(api);
+        cfg
+    }
+
+    /// A deployment using the local variant embeds locally: no egress, no
+    /// provider account, and the model on disk the image already ships.
+    #[test]
+    fn the_default_embedder_is_the_built_in_model() {
+        let parsed: EmbedderConfig =
+            toml::from_str("kind = \"local\"\nmodel = \"bge-small-en-v1.5\"")
+                .expect("a local section parses");
+        assert!(parsed.is_local());
+        assert_eq!(parsed.model(), "bge-small-en-v1.5");
+    }
+
+    /// A local deployment must parse and validate with no provider section
+    /// present at all, and must not be held to a width or a key source it
+    /// never asked for.
+    #[test]
+    fn a_local_deployment_is_not_held_to_any_endpoint() {
+        let cfg = Config::for_tests();
+        assert!(cfg.embedder.is_local());
+        assert!(cfg.validate_post().is_ok());
+    }
+
+    #[test]
+    fn a_provider_must_name_exactly_one_key_source() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        let mut cfg = hosted(api);
+        let err = cfg.validate_post().expect_err("neither source named");
+        assert!(err.to_string().contains("key_env"), "{err}");
+
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
+            panic!("the entry")
+        };
+        api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());
+        assert!(cfg.validate_post().is_ok(), "one source is enough");
+
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
+            panic!("the entry")
+        };
+        api.key_file = Some(PathBuf::from("/run/secrets/embed"));
+        let err = cfg.validate_post().expect_err("both sources named");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+    }
+
+    /// A width other than the stored one would have the arena refuse every
+    /// write. It is refused at load, where an operator can read why.
+    #[test]
+    fn a_provider_must_ask_for_the_stored_width() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.dimensions = 1536;
+        let mut cfg = hosted(api);
+        let err = cfg.validate_post().expect_err("a foreign width");
+        assert!(err.to_string().contains("384"), "{err}");
+        assert!(err.to_string().contains("1536"), "{err}");
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
+            panic!("the entry")
+        };
+        api.dimensions = brain_embed::VECTOR_DIM as u32;
+        assert!(cfg.validate_post().is_ok());
+    }
+
+    /// A key sent over plain http is readable by everything on the path, and
+    /// a private address is still a network. The refusal happens at load.
+    #[test]
+    fn http_to_a_host_that_is_not_the_loopback_is_refused_at_load() {
+        for base in [
+            "http://api.openai.com/v1",
+            "http://10.0.0.7:8000/v1",
+            "http://embed.internal/v1",
+        ] {
+            let cfg = hosted(entry(base));
+            let err = cfg.validate_post().unwrap_err().to_string();
+            assert!(err.contains("cleartext"), "{base}: {err}");
+        }
+    }
+
+    /// Local vLLM and Ollama development is why the exception exists.
+    #[test]
+    fn a_loopback_engine_may_be_reached_over_http() {
+        for base in [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(
+                hosted(entry(base)).validate_post().is_ok(),
+                "{base} is a local engine",
+            );
+        }
+    }
+
+    /// An entry holds a variable name and a path, never key material.
+    /// `GET /v1/config` serialises this struct, so a key placed here would be
+    /// readable by every admin-token holder.
+    #[test]
+    fn the_hosted_entry_has_no_field_a_key_could_be_written_into() {
+        let json = serde_json::to_value(entry("https://api.openai.com/v1")).expect("serialises");
+        let mut fields: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            vec!["base_url", "dimensions", "key_env", "key_file", "model"],
+            "a new field here must not be able to hold a credential",
+        );
+        // `deny_unknown_fields` is what stops a key being smuggled in under
+        // a name this struct does not have.
+        assert!(toml::from_str::<OpenaiEmbedderConfig>(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\napi_key = \"sk-live\""
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_key_is_read_from_the_variable_the_entry_names() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_TEST_EMBED_KEY".into());
+        let env = |k: &str| match k {
+            "BRAIN_TEST_EMBED_KEY" => Some("  sk-from-env\n".to_owned()),
+            _ => None,
+        };
+        assert_eq!(api.resolve_key_with(&env).expect("a key"), "sk-from-env");
+    }
+
+    #[test]
+    fn a_key_is_read_from_the_file_the_entry_names() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("embed.key");
+        std::fs::write(&path, "sk-from-file\n").expect("write the key");
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        api.key_file = Some(path);
+        assert_eq!(
+            api.resolve_key_with(&|_| None).expect("a key"),
+            "sk-from-file"
+        );
+    }
+
+    /// Every refusal names the entry and the variable or the path, and nothing
+    /// that was read from either: these messages reach a log and an operator's
+    /// terminal.
+    #[test]
+    fn a_key_failure_never_quotes_what_it_read() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_TEST_EMBED_KEY".into());
+        let rendered = api
+            .resolve_key_with(&|_| Some("   ".to_owned()))
+            .expect_err("whitespace is not a key")
+            .to_string();
+        assert!(rendered.contains("BRAIN_TEST_EMBED_KEY"), "{rendered}");
+        assert!(
+            rendered.contains("BRAIN_TEST_EMBED_KEY"),
+            "the refusal must name the source whose key is missing: {rendered}",
+        );
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("embed.key");
+        std::fs::write(&path, "sk-leaky-value").expect("write the key");
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        api.key_file = Some(path.clone());
+        let key = api.resolve_key_with(&|_| None).expect("a key");
+        assert_eq!(key, "sk-leaky-value");
+        std::fs::write(&path, "").expect("empty the key");
+        let rendered = api
+            .resolve_key_with(&|_| None)
+            .expect_err("an empty file is not a key")
+            .to_string();
+        assert!(!rendered.contains("sk-leaky-value"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
+
+        // A repeated read from the same file must still quote nothing.
+        std::fs::write(&path, "sk-leaky-value").expect("restore the key");
+        assert_eq!(
+            api.resolve_key_with(&|_| None).expect("a key"),
+            "sk-leaky-value"
+        );
+        std::fs::write(&path, "   ").expect("blank the key");
+        let rendered = api
+            .resolve_key_with(&|_| None)
+            .expect_err("blank is not a key")
+            .to_string();
+        assert!(!rendered.contains("sk-leaky-value"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
+    }
+
+    /// A hosted embedder's key is never in the config, so nothing about it
+    /// can reach `Debug` output either.
+    #[test]
+    fn debug_output_of_the_embedder_carries_no_key() {
+        let cfg = hosted(entry("https://api.openai.com/v1"));
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("BRAIN_EMBED_OPENAI_KEY"), "{rendered}");
+        assert!(!rendered.contains("sk-"), "{rendered}");
+    }
+
+    /// A declared endpoint is what makes a deployment hosted. There is no
+    /// selector: the entry's presence is the selection.
+    #[test]
+    fn a_declared_hosted_entry_makes_the_deployment_hosted() {
+        let cfg = hosted(entry("https://api.betterrate.staging.scalerailabs.com/v1"));
+        assert!(!cfg.embedder.is_local());
+        assert!(cfg.validate_post().is_ok());
+    }
+
+    /// The entry resolves to where to POST and what to ask for under the
+    /// OpenAI-compatible transport name used by the binding.
+    #[test]
+    fn the_hosted_entry_resolves_to_its_endpoint() {
+        let endpoint = entry("https://api.betterrate.staging.scalerailabs.com/v1")
+            .endpoint()
+            .expect("a well-formed endpoint");
+        assert_eq!(endpoint.name(), "openai");
+        assert_eq!(
+            endpoint.embeddings_url(),
+            "https://api.betterrate.staging.scalerailabs.com/v1/embeddings"
+        );
+        assert_eq!(endpoint.model(), "text-embedding-3-small");
+        assert_eq!(endpoint.dimensions(), brain_embed::VECTOR_DIM as u32);
+    }
+
+    /// There is no `provider` key. A deployment that still names one is a
+    /// parse error, not a deployment that quietly embeds somewhere else.
+    #[test]
+    fn the_embedder_section_has_no_provider_selector() {
+        assert!(toml::from_str::<EmbedderConfig>(
+            "model = \"bge-small-en-v1.5\"\nprovider = \"betterrate\""
+        )
+        .is_err());
+    }
+
+    /// There is no registry. A deployment that still declares one is a parse
+    /// error rather than a deployment with endpoints nothing reads.
+    #[test]
+    fn the_embedder_section_has_no_provider_registry() {
+        assert!(toml::from_str::<EmbedderConfig>(
+            "model = \"bge-small-en-v1.5\"\n\n[embedder.providers.openai]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\""
+        )
+        .is_err());
+    }
+
+    /// The vector space is measured from the endpoint's rows and is not
+    /// configurable. An operator asserting one is a parse error rather than
+    /// an assertion that silently corrupts the index.
+    #[test]
+    fn the_hosted_entry_cannot_declare_a_vector_space() {
+        let err = toml::from_str::<OpenaiEmbedderConfig>(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nvector_space = \"openai:m:384\"",
+        )
+        .expect_err("a declared space is not a field");
+        assert!(err.to_string().contains("vector_space"), "{err}");
+    }
+
+    /// The entry reads its own key from its own source, and the key is never
+    /// a value in the file.
+    #[test]
+    fn the_openai_entry_reads_its_key_from_its_own_source() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());
+        let env = |k: &str| match k {
+            "BRAIN_EMBED_OPENAI_KEY" => Some("sk-openai".to_owned()),
+            _ => None,
+        };
+        assert_eq!(api.resolve_key_with(&env).expect("a key"), "sk-openai");
+    }
+
+    /// The hosted variant is checked at load, because every declared variant
+    /// is the live one.
+    #[test]
+    fn a_hosted_entry_is_checked_at_load() {
+        let cfg = hosted(entry("http://embed.internal/v1"));
+        let err = cfg
+            .validate_post()
+            .expect_err("a cleartext host is refused at load");
+        assert!(err.to_string().contains("cleartext"), "{err}");
+    }
+
+    /// `dimensions` defaults to the stored width, so an entry that omits it
+    /// is the width every storage layer is built for.
+    #[test]
+    fn an_omitted_width_is_the_stored_width() {
+        let parsed: OpenaiEmbedderConfig = toml::from_str(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"",
+        )
+        .expect("an entry parses");
+        assert_eq!(parsed.dimensions, brain_embed::VECTOR_DIM as u32);
     }
 
     #[test]
@@ -2546,7 +3133,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_model_dir_home_fallback() {
+    fn resolve_model_dir_home_default() {
         let cfg = embedder("bge-small-en-v1.5");
         let env = |k: &str| match k {
             "HOME" => Some("/home/dev".to_owned()),
@@ -2592,5 +3179,82 @@ mod tests {
         );
         // "true" coerces to a Boolean (unknown path → numeric heuristic).
         assert!(value["c"]["d"]["e"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn egress_defaults_to_no_widened_range_and_a_reachable_loopback() {
+        let cfg = EgressConfig::default();
+        assert!(cfg.allow_loopback);
+        assert!(cfg.permit.is_empty());
+        let policy = cfg.policy().expect("the default section is valid");
+        assert!(policy.permitted().is_empty());
+        assert!(policy.loopback_permitted());
+    }
+
+    #[test]
+    fn an_egress_range_is_parsed_and_its_siblings_stay_refused() {
+        let cfg = EgressConfig {
+            allow_loopback: false,
+            permit: vec![EgressPermit {
+                range: "10.4.0.0/16".into(),
+                reason: "tenant inference endpoints on the service subnet".into(),
+            }],
+        };
+        let policy = cfg.policy().expect("a valid block");
+        assert_eq!(
+            policy.check("10.4.1.1".parse().expect("an address")),
+            Ok(())
+        );
+        assert_eq!(
+            policy.check("10.5.1.1".parse().expect("an address")),
+            Err("private")
+        );
+        assert!(!policy.loopback_permitted());
+    }
+
+    #[test]
+    fn an_egress_range_that_names_a_host_stops_the_boot() {
+        let cfg = EgressConfig {
+            allow_loopback: true,
+            permit: vec![EgressPermit {
+                range: "10.4.0.1/16".into(),
+                reason: "a host, not a range".into(),
+            }],
+        };
+        let failed = cfg.policy().expect_err("a host-bearing range is refused");
+        assert!(failed.to_string().contains("10.4.0.1/16"), "{failed}");
+    }
+
+    #[test]
+    fn an_egress_range_without_a_reason_stops_the_boot() {
+        let cfg = EgressConfig {
+            allow_loopback: true,
+            permit: vec![EgressPermit {
+                range: "10.4.0.0/16".into(),
+                reason: "   ".into(),
+            }],
+        };
+        let failed = cfg.policy().expect_err("a range with no reason is refused");
+        assert!(
+            failed.to_string().contains("must state a reason"),
+            "{failed}"
+        );
+    }
+
+    /// A range the boot cannot act on stops the boot, rather than loading a
+    /// deployment whose operator believes a range was widened.
+    #[test]
+    fn a_malformed_egress_range_fails_config_validation() {
+        assert!(
+            Config::for_tests().validate_post().is_ok(),
+            "the baseline must validate, or this proves nothing"
+        );
+        let mut cfg = Config::for_tests();
+        cfg.egress.permit = vec![EgressPermit {
+            range: "10.4.0.0/33".into(),
+            reason: "a prefix no IPv4 range has".into(),
+        }];
+        let failed = cfg.validate_post().expect_err("the range is refused");
+        assert!(failed.to_string().contains("10.4.0.0/33"), "{failed}");
     }
 }

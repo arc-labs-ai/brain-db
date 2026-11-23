@@ -138,8 +138,9 @@ fn strip_leading_determiner(s: &str) -> &str {
 /// Fetch an entity by id. Returns `None` if the row doesn't exist.
 ///
 /// This is the RAW lookup: a merged entity is returned as-is (with
-/// `merged_into = Some(survivor)`). Callers that want reads to transparently
-/// follow the merge redirect use [`entity_get_resolved`].
+/// `merged_into = Some(survivor)`). Callers that want reads to
+/// transparently follow the merge redirect use
+/// [`entity_get_resolved_with_chain`].
 pub fn entity_get(rtxn: &ReadTransaction, id: EntityId) -> Result<Option<Entity>, EntityOpError> {
     let t = rtxn.open_table(ENTITIES_TABLE)?;
     let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
@@ -163,6 +164,9 @@ pub const MERGE_REDIRECT_MAX_HOPS: usize = 16;
 /// [`EntityOpError::MergeRedirectCycle`] if the chain exceeds
 /// [`MERGE_REDIRECT_MAX_HOPS`] (a corrupted cycle) — fail-stop rather than
 /// loop forever or silently return a mid-chain node.
+///
+/// No production call site: the entity read handler calls
+/// [`entity_get_resolved_with_chain`], which keeps the walked chain.
 pub fn entity_get_resolved(
     rtxn: &ReadTransaction,
     id: EntityId,
@@ -325,10 +329,14 @@ pub const READ_RESOLVE_TRIGRAM_FLOOR: f32 = 0.5;
 /// [`entity_resolve_canonical_all_types`] it returns a graded list so the
 /// caller can tell a decisive match from an ambiguous one.
 ///
-/// Tiers, highest confidence first (a given entity keeps only its best score):
-///   1. exact canonical-name match  → `1.0`
-///   2. alias match                 → `0.95`
-///   3. trigram-Jaccard ≥ floor     → the Jaccard score itself
+/// Tiers (a given entity keeps only its best score):
+///   1. exact canonical-name match → `1.0`
+///   2. alias match                → `0.95`
+///   3. trigram-Jaccard ≥ [`READ_RESOLVE_TRIGRAM_FLOOR`] → the Jaccard
+///      score itself
+///   4. partial-name coref — the surface's tokens are a strict subset of
+///      exactly one candidate's token set → `0.9`. An ambiguous partial
+///      (matching more than one candidate) yields nothing.
 ///
 /// Embedding-based resolution (entity HNSW) is intentionally NOT here: the
 /// in-RAM index lives outside the metadata layer, so the recall path layers
@@ -696,58 +704,14 @@ pub fn entity_list_by_type_page(
     })
 }
 
-/// One-time construction of the [`ENTITY_BY_TYPE_TABLE`] listing index
-/// from the authoritative primary rows, for a DB written before the index
-/// existed. Idempotent: a no-op once the index holds any row (entities are
-/// never physically deleted, so a non-empty index is never stale-missing).
-/// Returns the number of rows indexed.
-///
-/// The index is derived data — like the in-RAM HNSW rebuilt from the
-/// primary rows at boot — so reconstructing it is index construction, not
-/// a format migration. Runs inside the caller's open-time write txn.
-/// Uses redb-native errors to match [`crate::tables::materialize_all_tables`].
-pub fn backfill_entity_by_type_index(wtxn: &WriteTransaction) -> Result<usize, redb::Error> {
-    // Already populated → the common (already-migrated) boot. Skip.
-    {
-        let idx = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
-        if idx.iter()?.next().is_some() {
-            return Ok(0);
-        }
-    }
-    // Collect the keys first so the primary read iterator is dropped
-    // before the index is opened for write (borrow discipline).
-    let keys: Vec<ByTypeKey> = {
-        let primary = wtxn.open_table(ENTITIES_TABLE)?;
-        let mut ks = Vec::new();
-        for entry in primary.iter()? {
-            let (_, v) = entry?;
-            let m = v.value();
-            ks.push((
-                m.namespace_id,
-                m.space_id_bytes,
-                m.entity_type_id,
-                m.entity_id_bytes,
-            ));
-        }
-        ks
-    };
-    let n = keys.len();
-    let mut idx = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
-    for k in keys {
-        idx.insert(&k, &())?;
-    }
-    Ok(n)
-}
-
 /// Scan every live (non-tombstoned) entity, returning
 /// `(EntityId, canonical_name)`.
 ///
-/// The entity HNSW (resolver tier-3 embedding tie-break) is in-RAM only
-/// and not persisted, so on restart it must be rebuilt from the metadata
-/// store. This is that rebuild source: the resolver inserts
-/// `embed(canonical_name)` at entity-create, so re-embedding each
-/// returned name reproduces the stored vectors exactly. O(N) over the
-/// primary table, paid once per boot.
+/// O(N) over the primary table.
+///
+/// No production call site: the shard rebuilds the entity HNSW from
+/// [`entity_iter_all_live_with_vectors`], which carries the persisted
+/// vectors and needs no re-embedding.
 pub fn entity_iter_all_live(
     rtxn: &ReadTransaction,
 ) -> Result<Vec<(EntityId, String)>, EntityOpError> {
@@ -797,14 +761,13 @@ pub fn entity_iter_live_for_gc(
 /// Count inbound references to `entity_id` within `scope`, returning as
 /// soon as the running sum exceeds zero.
 ///
-/// Inbound references are summed across four sources, in cheapest-first
+/// Inbound references are summed across three sources, in cheapest-first
 /// order so the common case (a referenced entity) exits on the first
 /// hit:
 /// 1. active statements whose **subject** is the entity
 ///    (`STATEMENTS_BY_SUBJECT_TABLE` range for the scope + entity);
 /// 2. relations **from** the entity (`relation_list_from`);
 /// 3. relations **to** the entity (`relation_list_to`);
-/// 4. entity **mentions** (`ENTITY_MENTIONS_TABLE` range).
 ///
 /// Anti-flap: this counts ANY present inbound row — active OR
 /// tombstoned-but-not-yet-reclaimed. A reclaimed row is already
@@ -823,7 +786,6 @@ pub fn entity_inbound_reference_count(
     entity_id: EntityId,
 ) -> Result<u64, crate::relation::ops::RelationOpError> {
     use crate::relation::ops::{relation_list_from, relation_list_to, RelationListFilter};
-    use crate::tables::entity::ENTITY_MENTIONS_TABLE;
     use crate::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
 
     let ns = scope.namespace_id;
@@ -853,16 +815,6 @@ pub fn entity_inbound_reference_count(
     }
     if !relation_list_to(rtxn, scope, entity_id, &filter)?.is_empty() {
         return Ok(1);
-    }
-
-    // 4. Entity mentions. Key: `(ns, space, entity, memory)`.
-    {
-        let t = rtxn.open_table(ENTITY_MENTIONS_TABLE)?;
-        let lo = (ns, sp, eid, [0u8; 16]);
-        let hi = (ns, sp, eid, [0xffu8; 16]);
-        if t.range(lo..=hi)?.next().is_some() {
-            return Ok(1);
-        }
     }
 
     Ok(0)
@@ -912,9 +864,10 @@ pub fn entity_vector_put(
     Ok(())
 }
 
-/// Read a persisted entity vector. Returns `Ok(None)` when the row is
-/// absent (entity predates the feature, or its vector hasn't been
-/// written yet) — callers fall back to re-embedding.
+/// Read a persisted entity vector. Returns `Ok(None)` when no vector
+/// has been written for the entity.
+///
+/// No production call site.
 pub fn entity_vector_get(
     rtxn: &ReadTransaction,
     id: EntityId,
@@ -1089,7 +1042,8 @@ pub fn entity_put(
 ///    - Removes the old `entity_by_canonical_name` entry.
 ///    - Adds a new one (errors if collision).
 ///    - Moves the old canonical_name into `aliases` (dedup).
-///    - Bumps `embedding_version` (the re-embed worker picks this up).
+///    - Bumps `embedding_version`. No worker reads it; it is surfaced
+///      to clients on the entity row.
 /// 3. Computes the alias delta between `current.aliases` and
 ///    `new_state.aliases`; removes / adds rows in the alias index.
 /// 4. Sets `updated_at_unix_nanos = now_unix_nanos`.
@@ -2268,71 +2222,6 @@ mod tests {
         assert_eq!(in_b[0].canonical_name, "Bob");
     }
 
-    /// A DB written before the by-type index existed has primary rows but
-    /// an empty index. Range-scanning that empty index returns nothing —
-    /// the exact stale-index failure this fix must close. `backfill_*`
-    /// reconstructs the index from the authoritative primary rows, and is
-    /// idempotent once populated.
-    #[test]
-    fn backfill_reconstructs_index_for_pre_index_rows() {
-        use redb::ReadableDatabase;
-        let dir = TempDir::new().unwrap();
-        // Bare redb DB with tables materialized but nothing seeded, so the
-        // index is genuinely empty.
-        let db = crate::tables::fresh_db(&dir);
-        let scope = test_scope();
-
-        // Simulate a pre-index write: insert straight into the primary
-        // table WITHOUT touching the index (the old entity_put shape).
-        let alice = person_entity("Alice");
-        let bob = person_entity("Bob");
-        {
-            let wtxn = db.begin_write().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITIES_TABLE).unwrap();
-                for e in [&alice, &bob] {
-                    let m = EntityMetadata::from_entity(e, scope);
-                    t.insert(&m.entity_id_bytes, &m).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        // Stale index → wrong (empty) result.
-        {
-            let rtxn = db.begin_read().unwrap();
-            let stale = entity_list_by_type(&rtxn, scope, EntityType::PERSON_ID).unwrap();
-            assert!(
-                stale.is_empty(),
-                "pre-backfill index is empty, so the list is (wrongly) empty"
-            );
-        }
-
-        // Backfill from the primary rows.
-        let indexed = {
-            let wtxn = db.begin_write().unwrap();
-            let n = backfill_entity_by_type_index(&wtxn).unwrap();
-            wtxn.commit().unwrap();
-            n
-        };
-        assert_eq!(indexed, 2);
-
-        // Now the list is correct.
-        {
-            let rtxn = db.begin_read().unwrap();
-            let healed = entity_list_by_type(&rtxn, scope, EntityType::PERSON_ID).unwrap();
-            assert_eq!(healed.len(), 2);
-        }
-
-        // Idempotent: a second backfill is a no-op (index already populated).
-        {
-            let wtxn = db.begin_write().unwrap();
-            let n = backfill_entity_by_type_index(&wtxn).unwrap();
-            wtxn.commit().unwrap();
-            assert_eq!(n, 0);
-        }
-    }
-
     /// Changing an entity's type must move its index row between type
     /// buckets: it disappears from the old type's list and appears under
     /// the new one. A missed migration here would leave a stale row that
@@ -2995,56 +2884,29 @@ mod tests {
     }
 
     #[test]
-    fn inbound_count_positive_for_mention() {
-        use crate::tables::entity::{mention_context, MentionMetadata, ENTITY_MENTIONS_TABLE};
-        use brain_core::MemoryId;
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let id = put_person(&db, "Mentioned Mia");
-        let mem = MemoryId::pack(1, 100, 1);
-        let s = test_scope();
-        {
-            let wtxn = db.write_txn().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
-                let key = (
-                    s.namespace_id,
-                    s.space_id_bytes,
-                    id.to_bytes(),
-                    mem.to_be_bytes(),
-                );
-                let m = MentionMetadata::new(NOW, mention_context::IN_TEXT, 0.9);
-                t.insert(&key, &m).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        assert!(entity_inbound_reference_count(&rtxn, test_scope(), id).unwrap() > 0);
-    }
-
-    #[test]
     fn inbound_count_isolates_by_scope() {
-        // A mention in a DIFFERENT scope must not count toward the
+        // A statement in a DIFFERENT scope must not count toward the
         // entity's inbound references in the caller's scope.
-        use crate::tables::entity::{mention_context, MentionMetadata, ENTITY_MENTIONS_TABLE};
-        use brain_core::MemoryId;
+        use crate::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
         let id = put_person(&db, "Scoped Sue");
         let other = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16]);
-        let mem = MemoryId::pack(2, 200, 1);
+        let stmt = brain_core::StatementId::new();
         {
             let wtxn = db.write_txn().unwrap();
             {
-                let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE).unwrap();
+                let mut t = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE).unwrap();
                 let key = (
                     other.namespace_id,
                     other.space_id_bytes,
                     id.to_bytes(),
-                    mem.to_be_bytes(),
+                    0u8,
+                    0u32,
+                    1u8,
+                    stmt.to_bytes(),
                 );
-                let m = MentionMetadata::new(NOW, mention_context::IN_TEXT, 0.9);
-                t.insert(&key, &m).unwrap();
+                t.insert(&key, &stmt.to_bytes()).unwrap();
             }
             wtxn.commit().unwrap();
         }

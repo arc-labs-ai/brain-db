@@ -44,7 +44,7 @@
 //! for an extraction tier run, so every stage that writes no audit row is
 //! absent from a total assembled from them alone.
 //!
-//! Sources, both fetched 2026-11-15:
+//! Published rates, from:
 //! - Anthropic: <https://platform.claude.com/docs/en/about-claude/pricing>
 //! - OpenAI: <https://developers.openai.com/api/docs/pricing> and the per-model
 //!   pages under <https://developers.openai.com/api/docs/models/>
@@ -75,8 +75,9 @@ pub struct ModelPricing {
 /// larger sibling's rate, which is the exact failure this table replaces.
 ///
 /// Matching is on a prefix because providers append a dated snapshot to the
-/// model string they report back (`claude-haiku-4-5-20240307`,
-/// `gpt-4o-mini-2024-07-18`) and the rate is the same across snapshots.
+/// model string they report back (`gpt-4o-mini-2024-07-18`, and the
+/// equivalent suffix on a Claude id) and the rate is the same across
+/// snapshots.
 const RATES: &[(&str, ModelPricing)] = &[
     (
         "claude-haiku-4-5",

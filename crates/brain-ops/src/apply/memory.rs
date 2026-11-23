@@ -1,6 +1,6 @@
 //! Apply functions for memory-shaped phases.
 //!
-//! Covers: UpsertMemory, UpdateSalience, UpdateKind, UpdateSession,
+//! Covers: UpsertMemory, UpdateKind, UpdateSession,
 //! UpdateEmbedding, and Tombstone(Memory).
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
@@ -453,21 +453,6 @@ pub fn apply_restore_memory(
     })
 }
 
-/// Apply [`Phase::UpdateSalience`].
-pub fn apply_update_salience(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    _write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::UpdateSalience { id, new_salience } = phase else {
-        return Err(ApplyError::PhaseMisShape("expected UpdateSalience"));
-    };
-    let mut row = load_memory(wtxn, *id)?;
-    row.salience = new_salience.raw();
-    write_memory(wtxn, *id, row)?;
-    Ok(PhaseAck::SalienceUpdated)
-}
-
 /// Apply [`Phase::UpdateKind`].
 pub fn apply_update_kind(
     wtxn: &WriteTransaction,
@@ -529,10 +514,15 @@ pub fn apply_update_session(
     Ok(PhaseAck::ContextUpdated)
 }
 
-/// Apply [`Phase::UpdateEmbedding`]. The actual vector lives in the
-/// arena (mmap-managed by the storage layer); here we only stamp the
-/// model fingerprint on the row so downstream readers know the
-/// embedding's provenance.
+/// Apply [`Phase::UpdateEmbedding`] — clear the memory row's STALE flag.
+///
+/// The phase's `new_vector` is not written here. The embedding's durable
+/// home is the by-id `MEMORY_VECTORS_TABLE` row, and the writer hands the
+/// vector to the HNSW before the wtxn opens; the metadata row carries
+/// only the model fingerprint, which a caller changes by re-submitting
+/// `UpsertMemory`.
+///
+/// No production call site: nothing submits a `Phase::UpdateEmbedding`.
 pub fn apply_update_embedding(
     wtxn: &WriteTransaction,
     phase: &Phase,
@@ -950,32 +940,6 @@ mod tests {
             crate::memory_artifact::get_artifact_vector(&rtxn, hard_id.to_be_bytes()).is_none(),
             "hard forget must purge the artifact embedding at rest"
         );
-    }
-
-    #[test]
-    fn update_salience_persists() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(&wtxn, &fixture_phase(id), &write).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let phase = Phase::UpdateSalience {
-            id,
-            new_salience: brain_core::Salience::new(0.75),
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_update_salience(&wtxn, &phase, &write).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
-        assert!((row.salience - 0.75).abs() < 1e-6);
     }
 
     #[test]

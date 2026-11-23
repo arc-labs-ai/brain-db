@@ -1,17 +1,17 @@
 //! Base lifecycle trait shared by every plugin kind.
 //!
 //! The `RecallPlugin` name reflects that the Brain primitives are
-//! cognitive ops (encode / recall / plan / reason / forget) — every
-//! plugin participates in the recall pathway, even when its concrete
-//! hook is on the encode side. Concrete plugin kinds extend this trait
-//! with their own per-hook entry points.
+//! cognitive ops (encode / recall / plan / reason / forget): a plugin
+//! participates in the recall pathway even when its concrete hook is on
+//! the encode side. Concrete plugin kinds extend this trait with their
+//! own per-hook entry points.
 
 use crate::errors::PluginResult;
 
 /// Lifecycle hooks every plugin must implement.
 ///
-/// Plugins run on the writer's executor only. They MUST NOT spawn
-/// threads, hold blocking IO, or block on tokio tasks — doing so will
+/// A plugin would run on the writer's executor only. It MUST NOT spawn
+/// threads, hold blocking IO, or block on tokio tasks — doing so would
 /// stall the shard's Glommio executor. Use plugin-side caching and
 /// pre-built indexes for any non-trivial work.
 pub trait RecallPlugin: Send + Sync {
@@ -31,9 +31,9 @@ pub trait RecallPlugin: Send + Sync {
     /// block registration so a misconfigured plugin never runs.
     fn initialize(&self, config: &serde_json::Value) -> PluginResult<()>;
 
-    /// Optional lifecycle hook called on shard shutdown. Use for
-    /// flushing plugin-side buffers. Errors are logged at warn but do
-    /// not block shutdown.
+    /// Lifecycle hook for flushing plugin-side buffers, called by
+    /// [`crate::PluginRegistry::shutdown_all`]. Errors are logged at
+    /// warn and do not propagate.
     fn shutdown(&self) -> PluginResult<()> {
         Ok(())
     }

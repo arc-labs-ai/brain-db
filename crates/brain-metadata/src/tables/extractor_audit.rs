@@ -170,10 +170,8 @@ pub struct ExtractorItemCounts {
     /// Candidates the apply pass discarded.
     ///
     /// Every count above is a survivor, so this is the other half of a yield
-    /// rate's denominator. A total, not a taxonomy — the worker's fourteen
-    /// discard reasons stay in the shard-level metrics.
-    ///
-    /// Appended last so the field order stays append-only.
+    /// rate's denominator. A total, not a taxonomy — the per-reason
+    /// breakdown stays in the shard-level metrics.
     pub dropped: u32,
     /// Statements this apply committed that landed in a Fact-vs-Fact
     /// contradiction: a new Fact disagreeing with an already-active one on
@@ -183,8 +181,6 @@ pub struct ExtractorItemCounts {
     /// proceeds — coexisting Facts are allowed — and
     /// `contradiction_audit_record` files the conflict, so only the audit row
     /// carries the answer.
-    ///
-    /// Appended last so the field order stays append-only.
     pub contradictions: u32,
     /// Entities whose type no schema declares — neither the system's nor the
     /// writing namespace's.
@@ -193,16 +189,12 @@ pub struct ExtractorItemCounts {
     /// namespace, so the entity commits and `dropped` never sees it. Counting
     /// these is what lets a junk rate account for entity noise as well as
     /// discarded triples.
-    ///
-    /// Appended last so the field order stays append-only.
     pub entities_undeclared: u32,
     /// Whether the writing namespace had an active schema.
     ///
     /// The denominator for `entities_undeclared`. A schema is optional, so
     /// with none declared there is no vocabulary to be outside of and a
     /// coined type is ordinary discovery rather than noise.
-    ///
-    /// Appended last so the field order stays append-only.
     pub had_active_schema: bool,
 }
 
@@ -260,8 +252,6 @@ pub struct ExtractorPipelineAuditEntry {
     /// evidence is charged to the provider and counts only toward `attempts`, so
     /// an outage cannot spend this budget on memories that are perfectly fine.
     /// Read by [`transient_budget_spent`].
-    ///
-    /// Appended last so the field order stays append-only.
     pub item_attributable_failures: u8,
 }
 
@@ -435,8 +425,9 @@ pub fn record_extracted(
     Ok(())
 }
 
-/// Total number of pipeline audit rows present in the shard. Used by
-/// observability + tests.
+/// Total number of pipeline audit rows present in the shard.
+///
+/// No production call site: nothing reports this count.
 pub fn audit_count(rtxn: &ReadTransaction) -> Result<u64, ExtractorPipelineAuditError> {
     let table = rtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?;
     Ok(table.len()?)

@@ -4,12 +4,8 @@
 //! document the same way — a success frame whose `validation_errors` carry
 //! the reasons — so the mapping from an internal error to
 //! [`SchemaValidationErrorWire`] belongs to all three rather than to any one
-//! of them.
-//!
-//! It lived in `schema.rs` and was hand-copied into `schema_replace.rs`, which
-//! is how the two drifted: the copy spells `severity` the same by luck, not by
-//! construction. `schema_drop.rs` then needed it too, and reaching into a
-//! sibling handler for it would have made a third way to say one thing.
+//! of them. One mapping means all three spell `severity` and the error
+//! detail the same way by construction.
 
 use brain_protocol::schema::{ParseError, ValidationError};
 use brain_protocol::SchemaValidationErrorWire;

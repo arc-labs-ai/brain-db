@@ -201,8 +201,7 @@ pub fn mark_failed(
 /// Scan up to `limit` rows for `worker_id` whose status is `Pending`,
 /// `Started` (stale), or `Failed` (retryable).
 ///
-/// Useful for the worker's restart path: drain the table on shard
-/// startup and re-attach to the first non-`Completed` item.
+/// No production call site: no worker drains the table on startup.
 pub fn list_non_terminal(
     rtxn: &redb::ReadTransaction,
     worker_id: &'static str,

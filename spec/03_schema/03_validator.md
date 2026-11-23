@@ -21,12 +21,41 @@ Cross-references:
 
 ```rust
 pub fn validate(schema: &Schema) -> Result<ValidatedSchema, ValidationErrors>;
+pub fn validate_with(schema: &Schema, ctx: &DeclaredContext)
+    -> Result<ValidatedSchema, ValidationErrors>;
+pub fn validate_system_schema(schema: &Schema)
+    -> Result<ValidatedSchema, ValidationErrors>;
+pub fn validate_namespace(schema: &Schema) -> Result<(), ValidationErrors>;
+
+pub struct DeclaredContext {
+    pub entity_types: Vec<String>,     // already declared for the target scope
+    pub relation_types: Vec<String>,
+}
 ```
 
 `ValidatedSchema` is a thin newtype proving the validator passed —
 storage code that accepts only validated schemas takes
-`&ValidatedSchema`, not `&Schema`. The `validate()` function is the
-only constructor.
+`&ValidatedSchema`, not `&Schema`. These three entry points are its only
+constructors.
+
+- **`validate`** is `validate_with` against an empty context: the document must
+  be self-contained. Callers validating a standalone document use it.
+- **`validate_with`** resolves type references against the names the target
+  scope already declares, in addition to the document's own. `SCHEMA_UPLOAD` is
+  additive, so an incremental document legitimately names a type an earlier
+  upload — or the seeded `brain` schema — declared. Validating such a document
+  in isolation refuses it for a type the server demonstrably has, `Person`
+  included. Every other check stays document-local, so errors still point at
+  the uploaded text.
+- **`validate_system_schema`** is the same rule set with one exception:
+  `namespace brain` is permitted. It is restricted to the substrate's own seed
+  path. User uploads of `namespace brain` go through `validate` and are
+  refused.
+- **`validate_namespace`** runs only the `namespace` declaration's own checks,
+  for a caller that must bind a request to its tenant before consulting
+  persisted state. A reserved or malformed namespace is a mistake in the
+  document, so it has to surface as a validation error rather than as an
+  authorization failure.
 
 `ValidationErrors` is a `Vec<ValidationError>` — validation
 returns **all** errors, not the first one. Useful for surfacing
@@ -77,23 +106,33 @@ pub enum ValidationErrorCode {
 
 ### 2.2 Duplicate definitions
 
-- No two `EntityTypeDef` with the same name in one document.
+Each declaration kind is checked in its own name space within one document:
+
+- No two `EntityTypeDef` with the same name.
 - No two `PredicateDef` with the same name.
 - No two `RelationTypeDef` with the same name.
 - No two `ExtractorDef` with the same name.
+- No two `KindDef` with the same name.
 
-Duplicate → `DuplicateDefinition` with both source spans recorded.
+A predicate and a relation type may share a name; two predicates may not.
+Duplicate → `DuplicateDefinition`, positioned at the second declaration.
 
 ### 2.3 Type-reference resolution
 
 Every entity-type name referenced in a `RelationTypeDef.from_type /
-to_type`, `ObjectTypeDecl::Entity { entity_type }`, or
-`ExtractorTarget::Entity / Relation { ... }` MUST resolve to either:
+to_type`, `PredicateDef.subject`, `ObjectTypeDecl::Entity { entity_type }`, or
+`ExtractorTarget::Entity { ... }` MUST resolve to either:
 
 - An `EntityTypeDef` in the same document.
+- A name the target scope already declares, passed in `DeclaredContext` — an
+  earlier upload's type, or one of the seeded `brain:` types.
 - The special `Any` literal (case-sensitive).
 
-Cross-namespace references are NOT supported in v1. References
+An `ExtractorTarget::Relation { ... }` resolves the same way against relation
+type names. An `ExtractorTarget::Statement` or `EntityOrStatement` names no
+type and is never refused here.
+
+Cross-namespace references are NOT supported. References
 without explicit qualification resolve only within the current
 schema's namespace. → `UnresolvedTypeRef`.
 
@@ -101,16 +140,21 @@ schema's namespace. → `UnresolvedTypeRef`.
 
 | `kind` | Allowed `object` |
 |---|---|
-| `Fact` | Any of `Value<T>` / `Entity<T>` / `Memory` / `Statement` / `Any` |
+| `Fact` | any of `Value<T>` / `Entity<T>` / `Memory` / `Statement` / `Any` |
+| `Attribute` | any shape |
+| `Any` | any shape |
 | `Preference` | `Value<T>` / `Any` |
+| `Directive` | `Value<T>` / `Any` |
+| `Relation` | `Entity<T>` / `Any` |
 | `Event` | `Value<T>` / `Entity<T>` / `Any` |
 
 Mismatched combinations → `PredicateKindObjectMismatch`.
 
-Rationale: Preferences with `Entity<T>` objects model edges, which
-should be a relation_type instead; Statements / Memory references
-as Preference objects don't have meaningful semantics for the
-auto-supersession path.
+A Preference or Directive carries a value: the first is a stance, the second a
+behavioral instruction, and neither has meaningful semantics pointing at a
+Memory or a Statement. A Relation links two entities, so its object is an
+entity — a Preference that wanted an `Entity<T>` object is modelling an edge
+and belongs in a `relation_type`.
 
 ### 2.5 Cardinality + symmetric combinations
 
@@ -122,13 +166,27 @@ auto-supersession path.
 
 ### 2.6 Attribute / property rules
 
-- An attribute marked `unique` MUST NOT be `Ref<...>` — uniqueness
+- An attribute marked `unique` MUST NOT be `ref<...>` — uniqueness
   on entity references is the relation cardinality's job, not the
   attribute's. → `AttributeUniqueOnRefType`.
-- A `default` literal MUST match the declared `AttrType`. → 
+- A `default` literal MUST match the declared `AttrType`. →
   `DefaultIncompatibleWithType`.
-- Attribute names MUST match `[a-z][a-z0-9_]*`, max 64 chars. →
+- Attribute names MUST match `[a-z][a-z0-9_]*`, max 64 bytes. →
   `NameInvalidIdentifier` / `NameTooLong`.
+- A declared type name — entity type, predicate, relation type or extractor —
+  is at most 128 bytes. → `NameTooLong`. These names are interned as redb keys,
+  so an unbounded name would let a caller write a multi-megabyte key. The
+  bound sits above the attribute cap to leave room for descriptive compound
+  names.
+- A relation type's `properties` block is checked by the same attribute rules.
+
+### 2.6a Kind rules
+
+- A `define kind` name MUST match `[a-z][a-z0-9_]*`. →
+  `NamespaceInvalidIdentifier`.
+- A kind name MUST NOT collide, case-insensitively, with a built-in kind —
+  `fact`, `preference`, `event`, `attribute`, `relation`, `directive`. Those
+  shapes are fixed. → `DuplicateDefinition`.
 
 ### 2.7 Extractor rules
 
@@ -152,23 +210,33 @@ what they will do at runtime. Where that leaves each one:
   that a declared budget is not a ceiling; spend is recorded rather
   than capped ([`./02_ast.md`](./02_ast.md) §5a).
 
-### 2.8 Reserved names
+### 2.8 The reserved namespace
 
-The `brain:` namespace reserves the following type names; user
-schemas MUST NOT redeclare them under the `brain:` namespace:
+The reservation is on the namespace, not on a list of names. `validate`
+refuses any document declaring `namespace brain`, whatever it contains, and
+that single check is the whole rule — there is no per-name reserved list, and
+the validator never consults what the system schema declared.
 
-- `Person` (entity)
-- `related_to`, `reports_to`, `co_authored` (relation types)
-- `is_a`, `has_name`, `mentions`, `related_to`, `prefers`,
-  `scheduled` (predicates)
-
-Other namespaces may freely use any names (the qname is unique).
+The consequence is that a user namespace may freely declare `Person`,
+`related_to` or `behavior_tone` of its own: the qname carries the namespace, so
+`acme:Person` and `brain:Person` are different types. The seeded `brain:`
+vocabulary is referenceable from every namespace and redeclarable by none
+(§06).
 
 ## 3. Error reporting
 
-Errors carry source spans when available. The parser supplies
-spans during AST construction; programmatic SchemaBuilder uploads
-omit them.
+The validator itself emits every error with no span: the AST carries none,
+because it is persisted as JSON and adding them would change the stored bytes.
+Spans are filled in afterwards. When the DSL text is at hand — which it is for
+every `SCHEMA_UPLOAD`, `SCHEMA_VALIDATE` and `SCHEMA_REPLACE` —
+`validate_located` resolves each span-less error against that text, locating
+the offending declaration and, where the message names one, the offending
+field. Programmatic `SchemaBuilder` uploads carry no source text, so their
+errors keep zeroed positions.
+
+That positioning reads the messages the validator produces. It is an internal,
+tested contract rather than user text: every error code has a test, so a
+reworded message fails loudly instead of silently losing its span.
 
 ```text
 ValidationError {
@@ -193,19 +261,29 @@ of it").
 
 ## 5. Tests
 
-The validator test cases:
+This section verifies:
 
 - Empty schema (no `namespace`) → `NamespaceMissing`.
-- Reserved `brain:` namespace → `NamespaceInvalidIdentifier`.
-- Two `Person` entities → `DuplicateDefinition` with both spans.
+- Reserved `brain` namespace under `validate` → `NamespaceInvalidIdentifier`;
+  the same document under `validate_system_schema` → passes.
+- Two `Person` entity types in one document → `DuplicateDefinition`.
+- A predicate and a relation type sharing a name → passes.
 - `from_type: "Persoon"` (typo) → `UnresolvedTypeRef`.
-- `Preference` predicate with `Entity<Person>` object →
-  `PredicateKindObjectMismatch`.
-- `OneToMany + symmetric: true` → invalid combination.
-- `unique` modifier on `ref<Person>` → invalid.
-- `default 42` for `attr: text` → incompatible.
-- `pattern` extractor with no `patterns:` → missing required.
-- Duplicate `model:` in one extractor → duplicate field.
-- `confidence_threshold: 1.5` → invalid config.
-- Valid schema with 10 types + 5 predicates + 3 relation types →
-  passes; produces `ValidatedSchema`.
+- The same `from_type: "Person"` with `Person` absent from the document but
+  present in `DeclaredContext` → passes.
+- A `Preference` predicate with an `Entity<Person>` object →
+  `PredicateKindObjectMismatch`; a `Relation` predicate with a `Value<text>`
+  object → the same.
+- `subject: Entity<Undeclared>` → `UnresolvedTypeRef`.
+- `one-to-many` with `symmetric: true` →
+  `RelationCardinalitySymmetricInvalid`; `one-to-one` and `many-to-many`
+  with it → pass.
+- `unique` on `ref<Person>` → `AttributeUniqueOnRefType`.
+- `default 42` on a `text` attribute → `DefaultIncompatibleWithType`.
+- A type name over 128 bytes, and an attribute name over 64 → `NameTooLong`.
+- `define kind fact { ... }` → `DuplicateDefinition`.
+- A `pattern` extractor with no `patterns:` → `ExtractorMissingRequired`; an
+  `llm` extractor missing `model:` or `prompt:` → the same.
+- Two `model:` fields in one extractor → `ExtractorDuplicateField`.
+- `confidence_threshold: 1.5` → `ExtractorInvalidConfig`.
+- Every error code resolves to a span when the DSL source is supplied.

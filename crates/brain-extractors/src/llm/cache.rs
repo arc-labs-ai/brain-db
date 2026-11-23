@@ -8,8 +8,9 @@
 //! `credential_scope` is which credential paid for the row. Under BYOK a
 //! completion bought with one tenant's provider key must not be served to
 //! another tenant, so it is part of the key rather than a filter applied
-//! afterwards. A single-key deployment passes `CredentialScope::HOUSE` for
-//! every namespace and shares rows exactly as it did before.
+//! afterwards. The production resolver derives one scope per namespace;
+//! `CredentialScope::HOUSE`, which every namespace would share, is
+//! produced only by this crate's test resolvers.
 
 use std::sync::Arc;
 use std::time::Duration;

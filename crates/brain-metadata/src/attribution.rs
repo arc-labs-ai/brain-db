@@ -38,8 +38,9 @@
 
 use std::collections::HashSet;
 
+use brain_core::nodes::entity::EntityType;
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
-use brain_core::{EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId};
+use brain_core::{EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, StatementId};
 
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
@@ -133,9 +134,10 @@ pub fn attribution_admits(
 }
 
 /// Whether a statement's own subject or object lies in `anchors`.
+/// An empty anchor set admits everything.
 ///
-/// Widens the subject-only check the grounded path uses, so that
-/// "what did Melanie tell Caroline" is not refused under Caroline.
+/// No production call site: the grounded path still applies its own
+/// subject-only check.
 #[must_use]
 pub fn statement_admits(stmt: &Statement, anchors: &HashSet<EntityId>) -> bool {
     if anchors.is_empty() {
@@ -151,10 +153,50 @@ pub fn statement_admits(stmt: &Statement, anchors: &HashSet<EntityId>) -> bool {
     matches!(stmt.object, StatementObject::Entity(id) if anchors.contains(&id))
 }
 
-/// `SubjectRef` helper kept beside the predicate it serves.
+/// Whether `subject` names an entity rather than a pending resolution
+/// or a memory.
+///
+/// No production call site.
 #[must_use]
 pub fn subject_is_entity(subject: SubjectRef) -> bool {
     subject.as_entity().is_some()
+}
+
+/// Whether an entity type can carry the person-aboutness comparison.
+///
+/// The attribution gate refuses a memory whose recorded subject is a
+/// *different person* from the one the cue named. Only a Person-typed anchor
+/// can carry that comparison; anchors that are things such as events, places,
+/// or concepts provide no second person to be confused with. Callers must
+/// classify resolved anchors before applying the gate.
+#[must_use]
+pub const fn type_is_person(entity_type: EntityTypeId) -> bool {
+    entity_type.raw() == EntityType::PERSON_ID.raw()
+}
+
+/// Keep only anchors whose stored entities can carry person-aboutness.
+///
+/// The attribution gate refuses a memory whose recorded subject is a
+/// *different person* from the one the cue named. Only a Person-typed anchor
+/// can carry that comparison; a cue whose anchors are all things such as an
+/// event, place, or concept has no second person to be confused with. A
+/// caller must treat every read or decode failure as an excluded anchor:
+/// returning no people leaves the gate inactive and admits the recall.
+#[must_use]
+pub fn person_anchors(
+    rtxn: &redb::ReadTransaction,
+    anchors: &HashSet<EntityId>,
+) -> HashSet<EntityId> {
+    anchors
+        .iter()
+        .copied()
+        .filter(|id| {
+            crate::entity::ops::entity_get(rtxn, *id)
+                .ok()
+                .flatten()
+                .is_some_and(|entity| type_is_person(entity.entity_type))
+        })
+        .collect()
 }
 
 /// Read what the store records about whom `memory` is about.
@@ -352,5 +394,20 @@ mod tests {
         assert!(AttributionVerdict::BoundToAnchor.admits());
         assert!(AttributionVerdict::UnknownBinding.admits());
         assert!(!AttributionVerdict::MisAttributed.admits());
+    }
+
+    #[test]
+    fn only_the_person_type_anchors_attribution() {
+        assert!(type_is_person(EntityType::PERSON_ID));
+        for entity_type in [
+            EntityTypeId(2),
+            EntityTypeId(3),
+            EntityTypeId(4),
+            EntityTypeId(5),
+            EntityTypeId(6),
+            EntityTypeId(7),
+        ] {
+            assert!(!type_is_person(entity_type));
+        }
     }
 }

@@ -310,10 +310,29 @@ pub struct ReasonTrace {
     pub centroid: ReasonTraceCentroid,
 }
 
-/// The full `resolve_base` candidate set.
+/// The full `resolve_base` candidate set, and how the base-set stance
+/// pass classified the hits that count towards neither side of the
+/// aggregate.
 #[derive(Debug, Clone, Default)]
 pub struct ReasonTraceBase {
     pub candidates: Vec<ReasonTraceCandidate>,
+    /// Base hits on the observation's topic whose agreement with it could
+    /// not be established, in ANN-rank order. Evidence about the topic
+    /// exists and a caller may conclude only that; an aggregate
+    /// confidence of `0.0` alongside a non-empty list means the stance
+    /// could not be read, not that the topic is unknown here.
+    ///
+    /// Every id is one of `candidates`, which carries its text and score.
+    /// Empty for a `ByMemoryId` observation: a resolved seed is the
+    /// observation, so no stance is classified against it.
+    pub undetermined: Vec<MemoryId>,
+    /// Base hits that are not about the observation's topic, in ANN-rank
+    /// order. They bear on nothing the observation claims, so a base set
+    /// that is entirely off-topic means the space holds no evidence on
+    /// the topic either way.
+    ///
+    /// Shares `undetermined`'s id and `ByMemoryId` rules.
+    pub unrelated: Vec<MemoryId>,
 }
 
 /// One `resolve_base` candidate: the memory id, its stored text (when

@@ -536,17 +536,18 @@ pub fn predicate_list(
     Ok(out)
 }
 
-/// Render the active predicates as a prompt block for the LLM extractor's
-/// `{DECLARED_PREDICATES}` placeholder. Each predicate becomes one bullet
-/// line of the form `qname (Kind, single|set): description`. This makes the
-/// extractor's closed vocabulary track the **active schema** at runtime —
-/// the seeded system core together with any predicates a user declared via
-/// `SCHEMA_UPLOAD` — so a user's declared predicate appears here
-/// automatically with no system-schema edits.
+/// Render the active predicates as a prompt block — one bullet line per
+/// predicate, of the form `qname (Kind, single|set): description`,
+/// ordered by namespace then name so the block is deterministic.
 ///
 /// Predicates whose name starts with `behavior_` are excluded; they are
 /// procedural-memory sinks materialized by `MATERIALIZE_PROCEDURAL`, not
-/// extraction targets, and listing them only invites mis-mapping.
+/// extraction targets.
+///
+/// No production call site. The LLM extractor prompt has no
+/// `{DECLARED_PREDICATES}` placeholder: its predicate vocabulary comes
+/// from `{CANDIDATE_PREDICATES}`, which the extractor worker fills from
+/// `predicate_consolidation_candidates_rtxn`.
 pub fn render_declared_predicates_block(
     rtxn: &ReadTransaction,
 ) -> Result<String, PredicateOpError> {

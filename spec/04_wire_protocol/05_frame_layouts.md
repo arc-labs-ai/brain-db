@@ -63,7 +63,7 @@ enum WaitMode {
 
 Fields:
 
-- `text` — the content to encode. UTF-8. Maximum length is server-configurable (default: 1 MiB). Text that is empty, or longer than that maximum, is rejected with `InvalidArgument` naming the `text` field.
+- `text` — the content to encode. UTF-8. Maximum length is 1 MiB (`MAX_TEXT_BYTES`), fixed in the build: there is no config key for it. Text that is longer than that, or empty **after a Unicode-whitespace trim** — so `" "` is empty — is rejected with `InvalidArgument` naming the `text` field.
 - `session_id` — the session to encode into, an opaque client-chosen `u64`. `0` is the default session. A session is a **soft grouping within a space**, never an isolation boundary; see [`../02_data_model/03_sessions.md`](../02_data_model/03_sessions.md).
 - `request_id` — UUIDv7 recommended; required for idempotent retry.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
@@ -503,7 +503,7 @@ struct AdminListTombstonedRequest {
 }
 ```
 
-Returns a streaming response with one tombstoned memory's details per frame. Used for debugging and emergency recovery scenarios.
+Specified as a multi-frame response with one tombstoned memory per frame. Refused on the wire (§03 §1.6); nothing dispatches it.
 
 ### 26. LINK_REQ (0x25) / UNLINK_REQ (0x26)
 
@@ -843,7 +843,7 @@ Fields:
 - `edges_out_count` — outgoing edges that actually landed. Edges whose targets are missing are dropped silently, so this counts the survivors.
 - `embedding_model_fp` — the embedding-model fingerprint stamped on the row. Lets the client detect when a model migration would change the vector.
 - `pending_stages` — the background stages this write queued. Each entry will emit a `SUBSCRIBE_EVENT` with `event_type = StageCompleted` once the owning worker commits (§43.2). Empty when the write triggered no background work — a dedup hit, or a deployment with those workers disabled.
-- `has_active_schema` — whether a user schema is declared on the shard the write landed on. This is what separates two structurally identical "0 statements, 0 relations" outcomes: *no schema declares matching predicates* (a deployment-configuration story the client can report up front) from *a schema is declared and the extractor found no matching sentence* (a per-memory content story).
+- `has_active_schema` — whether a user schema is declared for the scope the write landed in: the caller's own space when that space declares a document, otherwise its tenant namespace. This is what separates two structurally identical "0 statements, 0 relations" outcomes: *no schema declares matching predicates* (a deployment-configuration story the client can report up front) from *a schema is declared and the extractor found no matching sentence* (a per-memory content story). `true` is the positive claim — a vocabulary is declared and this write is extracted against it. A deployment that declared nothing reports `false`, as does one whose declarations the engine could not read; the reserved `brain` namespace declares built-ins rather than a user schema and reports `false`.
 - `trace` — the full synchronous write-analysis trace, populated only when the request set `wait: Derived`, and omitted from the wire map otherwise so the default path pays nothing. The same per-stage data is available live over `SUBSCRIBE` keyed by `lsn` + `pending_stages`; `trace` is the alternative for a caller that wants the whole timeline back in one response without opening a stream.
 - `lsn` — the WAL log-sequence-number at which this ENCODE was committed, suitable for chaining `encode → subscribe --start-lsn lsn+1`. **A value of `0` is a sentinel meaning "no LSN"** — returned when the request hit the fingerprint dedup index (no fresh WAL record was appended), when an idempotency replay returned a cached response that originated from a dedup hit, or on a deployment with no WAL sink. Clients chaining onto a subscription MUST treat `0` as "subscribe from tail" rather than "subscribe from position 0." Clients SHOULD expose this as an optional, treating `0` as absent.
 
@@ -914,7 +914,7 @@ Same structure as `ENCODE_RESP`. The server doesn't distinguish: a successful di
 
 ### 39. RECALL_RESP (0xA1)
 
-Streaming. Multiple frames per query.
+**One frame per query, carrying EOS.** `RECALL` does not stream: the membership band that sets `answer_kind` has to see the whole filtered candidate pool before it can decide between `Single`, `Many` and `None`, so there is no partial answer to emit early. `is_final` is therefore always `true` on the one frame a client receives.
 
 ```rust
 struct RecallResponseFrame {
@@ -1016,7 +1016,7 @@ The filter chain reports both survivor counts **and** the ids dropped at each st
 
 ### 40. PLAN_RESP (0xA2)
 
-Streaming. Each frame carries one or more plan steps.
+Streaming — one of only two ops with a multi-frame response. Each frame carries one or more plan steps; only the last carries EOS.
 
 ```rust
 struct PlanResponseFrame {
@@ -1055,7 +1055,7 @@ The plan status is set only on the final frame; intermediate frames have `plan_s
 
 ### 41. REASON_RESP (0xA3)
 
-Streaming. Each frame carries one inference step.
+Streaming — the other of the two multi-frame response ops. Each frame carries one inference step; only the last carries EOS.
 
 ```rust
 struct ReasonResponseFrame {
@@ -1428,7 +1428,7 @@ enum IntegrityIssueType {
 
 ### 55. ADMIN_MIGRATE_EMBEDDINGS_RESP (0xE4)
 
-Streaming. Multiple frames per migration.
+The multi-frame shape this body was specified in is not implemented, and the opcode is refused on the wire (§03 §1.6). The layout is recorded so the number is not reused for something else.
 
 ```rust
 struct AdminMigrateEmbeddingsResponseFrame {
@@ -1496,7 +1496,7 @@ struct AdminReclassifyResponse {
 
 ### 60. ADMIN_LIST_TOMBSTONED_RESP (0xE9)
 
-Streaming. Each frame carries one tombstoned memory.
+The multi-frame shape this body was specified in is not implemented, and the opcode is refused on the wire (§03 §1.6). The layout is recorded so the number is not reused for something else.
 
 ```rust
 struct AdminListTombstonedResponseFrame {
@@ -1536,7 +1536,7 @@ struct UnlinkResponse {
 
 ### 62. MEMORY_LIST_RESP (0xA7)
 
-Streaming, keyset-paginated.
+One frame per request, keyset-paginated: the frame carries one page plus `next_cursor`, and the next page is a fresh request. Not a stream.
 
 ```rust
 struct MemoryListResponseFrame {
@@ -1620,7 +1620,7 @@ struct Capabilities {
 
 ### 65. GRAPH_FETCH_RESP (0x1E3)
 
-Streaming, keyset-paginated.
+One frame per request, keyset-paginated: the frame carries one page plus `next_cursor`, and the next page is a fresh request. Not a stream.
 
 ```rust
 struct GraphFetchResponseFrame {
@@ -1715,7 +1715,7 @@ struct SessionDeleteResponse {
 
 ### 69. EXTRACTOR_LIST_RESP (0x1A4)
 
-Streaming.
+One frame, carrying the whole registry listing with EOS. Not a stream.
 
 ```rust
 struct ExtractorListResponseFrame {

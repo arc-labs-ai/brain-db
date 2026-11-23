@@ -1,7 +1,7 @@
 //! LLM-backed Summarizer adapters.
 //!
-//! — the consolidation worker needs an LLM to turn
-//! a cluster of episodic memories into a single consolidated summary.
+//! The consolidation worker needs an LLM to turn a cluster of episodic
+//! memories into a single consolidated summary.
 //! Brain doesn't bundle an LLM; this module hosts two feature-gated
 //! HTTP adapters:
 //!
@@ -9,7 +9,7 @@
 //!   namespace whose memories it consolidates
 //! - `ollama::OllamaSummarizer` (feature `summarizer-ollama`)
 //!
-//! Both call out to an external HTTPS endpoint. To avoid running
+//! Both call out to an external HTTP endpoint. To avoid running
 //! reqwest's async futures inside the per-shard Glommio executor
 //! (where Tokio's reactor isn't registered), the adapters share a
 //! dedicated bridge Tokio runtime (`bridge::SummarizerBridge`).

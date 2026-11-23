@@ -1,6 +1,6 @@
 # 11.03 Resolver Integration
 
-How pattern and classifier extractor outputs become persisted
+How pattern, classifier and LLM extractor outputs become persisted
 entities / statements / relations. The resolver is the bridge
 between **mentions** (per-text spans) and **canonical knowledge
 records**.
@@ -8,10 +8,10 @@ records**.
 Cross-references:
 - [`./01_extractor_tiers.md`](./01_extractor_tiers.md) — emits
   `EntityMention` / `StatementMention` / `RelationMention`.
-- [`./01_extractor_tiers.md`](./01_extractor_tiers.md) —
-  same output shape.
 - [`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
-  — entity-resolution tiers.
+  — entity merge, alias and tombstone lifecycle.
+- [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)
+  — the worker that drives the resolver, and the ambiguity-resolver sweep.
 
 ## 1. The resolver pipeline
 
@@ -21,338 +21,373 @@ ExtractorRun → Vec<ExtractedItem>
                   ▼
   for each item:
     match item {
-      EntityMention { entity_type, text, .. } →
-        resolve_entity (four-tier gauntlet) → EntityId (existing or new)
+      EntityMention { entity_type_qname, text, .. } →
+        resolve_or_create (ten-step gauntlet) → EntityId (existing or new)
       StatementMention { kind, subject_text, ... } →
-        resolve_subject → resolve_predicate → statement_create
+        resolve_subject → intern predicate → statement_create
       RelationMention { relation_type, subject_text, object_text, ... } →
-        resolve_subject → resolve_object → relation_create
+        resolve_subject → resolve_object → intern relation type → relation_create
     }
                   │
                   ▼
-  Persisted Entity / Statement / Relation rows + audit log
+  Persisted Entity / Statement / Relation rows
+  + one mention edge per surface + audit rows
 ```
 
-The pipeline runs **synchronously after each extractor returns, inside the
-extractor worker** (see [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)).
-Resolver work shares the worker's background budget, not ENCODE's, so it
-never widens ENCODE's p99.
+The pipeline runs **inside the per-shard extractor worker**, after each
+extractor returns (see
+[`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md)).
+Resolver work shares the worker's background budget, not ENCODE's, so it is
+never part of a write's acknowledged latency.
 
-## 2. Entity resolution — four-tier gauntlet
+Every read and write the resolver performs happens inside the write
+transaction the caller opened, so a resolution is atomic with the statement,
+relation and mention-edge writes that depend on it.
 
-| Tier | Path | Cost | Notes |
+## 2. Entity resolution — ten steps
+
+The authoritative gauntlet is the module doc,
+`crates/brain-extractors/src/resolver.rs:1-85`: **nine lookup steps, then a
+create step.** The first step that produces a unique hit returns; nothing below
+it runs. Each step names the `ResolutionTier` it reports, and the two are not
+one to one — four steps report `Alias` and two report `Exact`.
+
+| Step | Path | Reports | Threshold |
 |---|---|---|---|
-| 1 | Exact match on `normalized_name` OR registered alias | trivial | scoped by entity-type when `type_constraint = Strict` |
-| 2 | Trigram + Jaccard ≥ threshold (default 0.85) | cheap | catches typos and minor surface variation |
-| 3 | Embedding HNSW similarity ≥ threshold (default 0.78) | medium | catches semantically equivalent surface forms ("Acme Inc" ≈ "Acme, Inc.") |
-| 4 | LLM resolution (opt-in per extractor; default off) | expensive | last-resort tie-break with surrounding text |
+| 1 | **Exact** — normalized form in the `(entity_type_id, normalized_name)` canonical-name index | `Exact` | — |
+| 2 | **Alias** — the same normalized form in the alias index | `Alias` | — |
+| 3 | **Cross-type exact** — the same normalized name under a **different** entity type, taken only when **exactly one** such entity exists | `Exact` | — |
+| 4 | **Trigram fuzzy** — trigram-overlap candidates from `entity_trigrams`, scored by Jaccard; at or above the floor the surface form is added as an alias | `Alias` | `DEFAULT_FUZZY_THRESHOLD = 0.75` (`resolver.rs:130`) |
+| 5 | **Token-containment coref** — the surface's normalized tokens are a strict subset of **exactly one** candidate's canonical name ("Niraj" → "Niraj Georgian") | `Alias` | — |
+| 6 | **Diminutive coref** (Person only) — a single-token surface of at least `MIN_DIMINUTIVE_LEN` characters that is a strict prefix of **exactly one** candidate's first name ("Mel" → "Melanie") | `Alias` | — |
+| 7 | **Retroactive nickname absorption** (Person only) — the mirror of step 6: a fuller name aliases onto the pre-existing single-token nickname it extends | `Alias` | — |
+| 8 | **Embedding HNSW** — embed the surface form, ask the entity HNSW for the `type_id`-filtered top-K | `Embedding` | `EMBED_RESOLVE_THRESHOLD = 0.78` cosine (`resolver.rs:140`), from `[extractors.resolver] embed_threshold` |
+| 9 | **Disambiguation** — a second opinion on the embedding step's candidate | `Disambiguated` | band is `[PARTIAL_MATCH_FLOOR = 0.7, 0.78)` (`resolver.rs:153`) |
+| 10 | **Create** — mint the entity | `Created` | — |
 
-When all four tiers miss with no ambiguity, the resolver falls back to **creating a new entity** (see §4 below). Detailed algorithm with thresholds and configuration is in §9.
+**Steps 4 through 7 only ever consider the trigram candidate set**, so a
+surface form that produces no trigram candidates skips all four. Step 8 asks
+the HNSW for `EMBED_RESOLVE_TOP_K = 8` neighbours and then type-filters them,
+which is enough to break a near-tie without an `entity_get` per neighbour
+becoming the dominant cost.
 
-Extractor outputs feed the gauntlet with the `EntityMention.text` field plus the surrounding text. Resolver returns one of:
+Every step that merges on a *string* signal — 3 through 7 — and the step-8
+auto-alias **refuse to merge across differing digit runs**. `eval-0916` and
+`eval-0917`, `run 41` and `run 42` stay distinct however close they look, and
+the guard is what keeps a fuzzy or prefix rule from collapsing a numbered
+series into one entity (`digit_runs_compatible`, `resolver.rs:1811`).
+
+Step 2's index is multi-valued. When more than one entity shares an alias the
+**smallest `EntityId` wins** — a deterministic byte order, so the answer is
+stable across re-runs rather than dependent on iteration order.
+
+Step 3 exists because the pattern and LLM tiers routinely assign **different**
+type ids to the same referent — "Atlas" under one type and "The Atlas", which
+normalizes to the same key, under another. Without a cross-type check the
+referent fragments into two nodes and its relations split across them, which
+breaks multi-hop reads even though every individual fact was extracted. The
+exactly-one guard is what keeps a genuine homograph ("Apple" the company versus
+the fruit) from being conflated.
+
+Steps 5, 6 and 7 all demand **exactly one** candidate and abstain otherwise:
+"John" against both "John Smith" and "John Doe" is genuinely ambiguous, and
+"Sam" against both "Samuel" and "Samantha" likewise, so the resolver mints
+rather than guesses. Step 7 adds one more guard — a nickname already bound to a
+fuller form does not absorb a second one, so once "Mel" has taken "Melanie", a
+later "Melissa" stays separate. That is the residual over-merge boundary: the
+first fuller name to arrive claims the bare nickname even if a later one would
+have been equally plausible.
+
+**Step 9 is live, not planned**, and it is consulted in **both** directions —
+not only on an ambiguous-band candidate:
+
+- On an **at-or-above-threshold** hit, because a high cosine alone does not
+  prove identity: "Japan" and "Tokyo" are both Places and score close.
+- On a candidate in the ambiguous band `[0.7, 0.78)`.
+
+`Confirmed` aliases the surface form and returns `Disambiguated`. `Rejected`
+mints a distinct entity and enqueues **no** merge proposal, because the two are
+confirmed distinct. `Uncertain` or `Skipped` leaves the cosine as the sole
+arbiter: above the threshold it still aliases and reports `Embedding`; in the
+ambiguous band it falls through to create. The backend is a
+`brain_llm::LlmClient`, and the LLM is **never** called inside the write
+transaction (§10).
+
+**Step 10 — create.** Mint a fresh UUIDv7 `EntityId`, intern the entity type if
+it is not already known, embed the canonical name when an HNSW is wired, write
+the entity row and the durable vector row, and **stage** the HNSW insert in a
+`StagedEntityVectors` the caller flushes once its write transaction has
+committed. The HNSW cannot un-insert, so a rolled-back pass drops its staging
+area instead of flushing it. Staged vectors stay visible to step 8 for the rest
+of the pass, so two paraphrases inside one memory still collapse onto one
+entity; a worker-driven HNSW backfill is not needed because entity creation is
+rare relative to statement creation. A candidate left in the ambiguous band
+also enqueues a `Pending` merge proposal here (§4).
+
+### 2.1 When steps 8 and 9 do not run
+
+Both depend on wiring the caller supplies: an entity HNSW and an embedder for
+step 8, a disambiguator for step 9. A caller that passes `None` for either
+**skips those steps entirely** — the gauntlet still flows through 1-7 and 10
+unchanged, and a failure inside the embedding path (embedder error, HNSW lock
+contention) logs at `warn` and falls through rather than aborting the
+transaction.
+
+`resolve_or_create` is exactly `resolve_or_create_with_deps` with both
+dependency slots `None`.
+
+### 2.2 The outcome
 
 ```rust
-pub enum ResolutionOutcome {
-    Resolved { entity_id, confidence },
-    Created { entity_id },
-    Ambiguous { candidates: Vec<EntityId> },
+pub enum ResolutionTier {
+    Exact,
+    Alias,
+    Fuzzy,          // never produced
+    Embedding,
+    Disambiguated,
+    Created,
+}
+
+pub struct Resolution {
+    pub entity_id: EntityId,
+    pub tier: ResolutionTier,
+    /// The resolver's confidence in this match, in `[0.0, 1.0]`.
+    pub confidence: f32,
 }
 ```
 
-- `Resolved` → mention linked to the existing entity; an
-  `entity_mentions` row is written.
-- `Created` → entity-create called automatically; mention linked
-  to the new entity.
-- `Ambiguous` → no link written; `ExtractionAudit.status =
-  Skipped(reason: "ambiguous resolution")`. v1 doesn't surface
-  ambiguity events; post-v1 adds an admin queue.
+Six variants (`resolver.rs:187-208`), **five of them reachable**.
+`ResolutionTier::Fuzzy` is never constructed: the trigram step adds an alias
+and reports `Alias`, exactly as steps 5-7 do (`resolver.rs:70-71`). So the
+`fuzzy` label on the resolver metric and the `TIER_2_FUZZY` audit byte (§9) are
+both dead counters.
+
+The resolver **always** resolves or mints: there is no ambiguous or unresolved
+outcome it can return to the extractor worker.
+
+`confidence` is the match's real strength, not a constant. The identity steps —
+exact, cross-type exact, alias, the three coref steps and create — carry `1.0`.
+The scored steps carry what they scored: cosine for embedding, and the
+disambiguator's own confidence for a confirmed match. The per-mention
+resolution audit records it, so a logged derivation says how strong the match
+was and not only which step fired.
+
+### 2.3 Surface-form cleanup before step 1
+
+A Person surface has any leading greeting or vocative stripped before anything
+else runs. "Hey Mel", "Thanks Mel" and "Yeah Mel" arrive as standalone Person
+surfaces, and each would otherwise mint a distinct entity that fragments one
+person's facts. The leading token is matched against a small closed set of
+English discourse markers, and the **cleaned** form is what flows through the
+whole gauntlet — so a freshly-minted entity also carries the clean canonical
+name ("Mel", not "Hey Mel").
+
+It is Person-gated because stripping a leading word from a non-person name is
+unsafe: the company "Hello Fresh" must stay intact. The token list also
+excludes words that could plausibly begin a real name ("well", "so", "man").
+
+Steps 6 and 7 impose one further floor: a single-token Person surface shorter
+than `MIN_DIMINUTIVE_LEN = 3` characters ("Al", "Jo", "Ed") is not treated as a
+nickname at all, because many distinct names share a two-character stem.
 
 ## 3. Predicate / relation-type resolution
 
-For `StatementMention` / `RelationMention`, the resolver looks up
-the canonical qname:
+For `StatementMention` / `RelationMention` the worker interns the qname rather
+than looking it up:
 
 ```rust
-fn resolve_predicate(name: &str, ns: &str) -> Option<PredicateId>;
-fn resolve_relation_type(name: &str, ns: &str) -> Option<RelationTypeId>;
+predicate_intern_or_get(wtxn, scope, name, 0, now) -> PredicateId
+relation_type_intern_or_get(wtxn, scope, name, 0, now) -> RelationTypeId
 ```
 
-Both consult the schema-applied registries from
-[`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md).
-Unknown qnames produce `ExtractionAudit.status = Failure { error:
-"unknown predicate" }`.
+An unknown predicate or relation type is **coined**, not refused. Predicates
+are an open vocabulary by design (see
+[`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md)); only
+five `behavior_*` predicates are seeded, and domain predicates are deliberately
+not.
 
-## 4. Auto-creation policy
+## 4. Auto-creation policy, and the merge-review queue
 
-Brain ships **auto-create for entities only**. Predicates +
-relation types are NOT auto-created — they must exist in the
-applied schema. Rationale: predicates encode meaning; auto-coining
-them creates schema drift.
+Entities, predicates and relation types are **all** coined at write time. An
+entity type that no active schema declares does not block the write either: the
+entity lands, and the worker counts it on the memory's
+`undeclared_entity_count` so an operator can see the gap between what was
+extracted and what the schema declares.
 
-The schema author can pre-declare `brain:mentions` (see
-[`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md))
-for catch-all surfacing of pattern-only mentions before
-they're typed.
+What the resolver refuses to do silently is **merge** on a weak signal. A
+surface form whose best embedding neighbour lands in the ambiguous band — close
+enough to be suspicious, not close enough to alias — gets a fresh entity *and*
+a `Pending` `MergeReviewProposal` tagged `proposal_tier::EMBEDDING`. The
+ambiguity-resolver worker re-checks the pair as the HNSW absorbs more aliases
+and paraphrases, merging the new entity into the candidate if the recomputed
+cosine clears the auto-apply threshold. The alternative — aliasing on a 0.72
+cosine — merges two real-world things into one entity, which is the one error in
+this path that cannot be undone by waiting.
+
+A `Rejected` disambiguator verdict writes no proposal at all: the two have been
+confirmed distinct, so re-checking them later would only burn another model
+call.
 
 ## 5. Confidence chaining
 
-The audit row records both the extractor's confidence and the
-resolver's:
+Two confidences exist per mention and are recorded separately, not multiplied:
 
-```rust
-ExtractionAudit {
-    extractor_confidence: f32,        // from ExtractedItem
-    resolver_confidence: f32,         // from ResolutionOutcome::Resolved
-    final_confidence: f32,            // extractor * resolver
-    ...
-}
-```
+- The **extractor's** confidence, carried on the `ExtractedItem` and written to
+  the mention edge and to the statement's evidence.
+- The **resolver's** confidence (§2.2), written to the per-mention resolution
+  audit row.
 
-Downstream consumers (statement_create, relation_create) use
-`final_confidence` as the per-evidence confidence input (see
-[`../02_data_model/07_statement.md`](../02_data_model/07_statement.md)
-— noisy-OR aggregation).
+There is no `final_confidence` field. Statement confidence is computed from
+evidence by the noisy-OR aggregation in
+[`../02_data_model/07_statement.md`](../02_data_model/07_statement.md), and that
+aggregation runs only when inline evidence carries a non-zero
+`confidence_milli`.
 
 ## 6. Idempotency
 
-A re-run of the same extractor over the same memory:
-- Skips the resolve step entirely if the audit row already exists
-  for `(memory_id, extractor_id, extractor_version)` AND no
-  `replay = true` flag is set. The cached audit row's
-  `outputs: Vec<OutputRef>` is returned unchanged.
-- With `replay = true`, the resolver runs again; new outputs are
-  diffed against the cached ones; supersession applies per
-  [`../02_data_model/07_statement.md`](../02_data_model/07_statement.md).
+The resolver has no probe of its own and no replay flag. Re-running an
+extraction over an unchanged memory re-runs the gauntlet, and the determinism
+comes from the lookup contract: given the same database state and the same
+surface form, the resolver returns the same `EntityId`. The second pass
+therefore hits step 1 or step 2 on everything the first pass minted.
+
+Step 10 uses UUIDv7, so two resolves of the same brand-new surface form produce
+different ids only if **both** miss every earlier step — the intended
+split-brain semantics for two simultaneous extractions of the same new name.
+
+What stops duplicate rows downstream is the apply layer's content idempotency,
+not the id allocator; [`./05_idempotency.md`](./05_idempotency.md) §4 has the
+mechanism.
 
 ## 7. Errors
 
 ```rust
 pub enum ResolverError {
-    UnknownPredicate { qname: String },
-    UnknownRelationType { qname: String },
-    SubjectResolutionFailed { reason: String },
-    ObjectResolutionFailed { reason: String },
-    AmbiguousEntity { candidates: Vec<EntityId> },
+    EmptyNormalizedName,
+    EntityOp(EntityOpError),
+    EntityTypeOp(EntityTypeOpError),
+    TrigramOp(TrigramOpError),
+    MergeReview(MergeReviewError),
+    Storage(redb::StorageError),
+    Table(redb::TableError),
 }
 ```
 
-All map to `ExtractionAudit.status = Failure | Skipped` with the
-appropriate reason. No resolver error fails the surrounding
-ENCODE.
+`EmptyNormalizedName` is the only logical error — a surface form that
+normalises to the empty string. Extractors that emit pure whitespace are
+dropped at the worker layer before they reach here. The rest are storage-level
+and propagate to the worker, which fails the memory's extraction rather than
+the ENCODE that produced it. No resolver error fails a write.
 
-## 8. Open questions
+## 8. Configuration
 
-- An admin surface for `Ambiguous` outcomes.
-- Should pattern extractors targeting unknown predicates auto-create
-  them under the extractor's namespace? (post-v1).
-- Entity-mention text resolves on its own shard only in v1;
-  cross-shard resolution post-v1.
+The resolver has **one** configuration key:
 
-## 9. Resolver algorithm — four tiers plus create fallback
+```toml
+[extractors.resolver]
+embed_threshold = 0.78    # cosine floor for auto-aliasing at the embedding rung
+```
 
-The resolver runs a four-tier gauntlet (Exact, Fuzzy, Embedding, LLM), each more expensive than the previous, with early termination on a unique hit above threshold. When all four miss without raising an `Ambiguous` outcome, the resolver creates a new entity as a fallback action — represented in the `ResolverTier` enum as `Created` for audit purposes, but not a resolution tier itself.
+Nothing else about the gauntlet is configurable. There are no per-step enable
+flags, no fuzzy-threshold key, no top-K key and no type-constraint mode: every
+other threshold and the top-K are constants in `resolver.rs`. The type filter
+is not a mode either — it is always on, scoping every step to the mention's own
+`entity_type_id`, with step 3 the one deliberate exception. The config structs
+use `deny_unknown_fields`, so a key that is not in the table above is a **boot
+failure**, not a no-op.
 
-### 9.1 Inputs and outputs
+The brainschema grammar does accept a per-extractor `resolver { ... }` block,
+and it configures nothing. The parser **discards the body** and pushes an empty
+`ResolverConfig {}` — a struct with no fields
+(`crates/brain-protocol/src/schema/ast.rs:438`,
+`crates/brain-protocol/src/schema/parser.rs:898-902`). A declaration carrying
+one is accepted and changes no behaviour.
+
+## 9. Audit and observability
+
+Every resolution appends one row to `entity_resolution_audit`, inside the
+extraction write transaction, so it rides the existing commit with no extra
+fsync (`crates/brain-metadata/src/tables/audit.rs:239-250`):
 
 ```rust
-fn resolve_entity(
-    candidate: &str,                  // raw string from extraction
-    resolution_context: &str,         // surrounding text, ≤ 200 chars
-    entity_type_hint: Option<EntityTypeId>,
-    config: &ResolverConfig,
-) -> ResolutionOutcome
-
-enum ResolutionOutcome {
-    Resolved { entity: EntityId, confidence: f32, tier: ResolverTier },
-    Ambiguous { audit_id: AuditId, candidates: Vec<(EntityId, f32)> },
-    Created { entity: EntityId },
-}
-
-enum ResolverTier { Exact, Fuzzy, Embedding, LLM, Created }
-```
-
-### 9.2 Configuration
-
-```rust
-struct ResolverConfig {
-    enable_exact: bool,              // default true
-    enable_fuzzy: bool,              // default true
-    fuzzy_threshold: f32,            // default 0.85
-    enable_embedding: bool,          // default true
-    embedding_threshold: f32,        // default 0.78
-    embedding_top_k: usize,          // default 5
-    enable_llm: bool,                // default false
-    llm_model: Option<ModelId>,      // required if enable_llm
-    llm_threshold: f32,              // default 0.85
-    create_confidence: f32,          // default 0.6
-    type_constraint: TypeConstraint, // Strict | Hint | None
+pub struct ResolutionAudit {
+    pub audit_id_bytes: [u8; 16],      // UUIDv7 — time-ordered without an index
+    pub candidate_name: String,
+    pub entity_type_id: u32,
+    pub resolved_entity_bytes: Option<[u8; 16]>,
+    pub outcome: u8,                   // resolution_outcome::*
+    pub confidence: f32,
+    pub created_at_unix_nanos: u64,
+    pub candidates_blob: Vec<u8>,      // empty on a tier-1 exact win
 }
 ```
 
-`TypeConstraint`:
-- `Strict`: candidates must match `entity_type_hint`. Cross-type matches not considered.
-- `Hint`: prefer matching type; fall back across types if no in-type match.
-- `None`: ignore type hint.
+The write is best-effort: a failure is logged and swallowed rather than failing
+the extraction. Rows are append-only — a re-extraction adds rows instead of
+overwriting — which is what preserves the resolution history.
 
-### 9.3 Algorithm
+`outcome` is a stable byte from `resolution_outcome`
+(`crates/brain-metadata/src/tables/audit.rs:225-236`), and **that module has its
+own tier numbering, which is not the gauntlet's.** It has four tier bytes for
+ten steps, so an audit row is far coarser than the step that produced it:
 
-```rust
-fn resolve_entity(candidate, resolution_context, hint, config) -> ResolutionOutcome {
-    let normalized = normalize(candidate);  // trim, lowercase, collapse whitespace
+| `resolution_outcome` constant | Byte | Written for gauntlet tier |
+|---|---|---|
+| `TIER_1_EXACT` | 0 | steps 1, 2, 3 **and** 4, 5, 6, 7 — everything reporting `Exact` or `Alias` |
+| `TIER_2_FUZZY` | 1 | never written — `ResolutionTier::Fuzzy` is never produced (§2.2) |
+| `TIER_3_EMBEDDING` | 2 | step 8 |
+| `TIER_4_LLM` | 3 | step 9 |
+| `CREATED` | 4 | step 10 |
+| `AMBIGUOUS` | 5 | never written here |
+| `NOT_RESOLVED` | 6 | never written here |
+| `TOMBSTONED_ENTITY_GC` | 7 | written by the entity-GC sweeper, not by a resolve |
 
-    // Tier 1: Exact match
-    if config.enable_exact {
-        let exact_hits = entity_index.lookup_exact(&normalized, hint, &config.type_constraint);
-        match exact_hits.len() {
-            1 => return Resolved {
-                entity: exact_hits[0],
-                confidence: 1.0,
-                tier: Exact
-            },
-            0 => { /* proceed */ },
-            _ => { /* multiple hits; fall through to tier 2 with this candidate set */ }
-        }
-    }
+An alias hit is recorded as `TIER_1_EXACT` because it *is* an exact match, just
+against the alias index rather than the canonical-name index — but that also
+means an audit row cannot tell a canonical-name hit from a nickname merge.
+`AMBIGUOUS` and `NOT_RESOLVED` exist for callers that can abstain and are never
+written on this path, since the resolver always resolves or mints.
 
-    // Tier 2: Fuzzy (trigram)
-    if config.enable_fuzzy {
-        let fuzzy_hits = entity_index.lookup_fuzzy(
-            &normalized,
-            hint,
-            &config.type_constraint,
-            config.fuzzy_threshold,
-        );
-        match fuzzy_hits.len() {
-            1 if fuzzy_hits[0].similarity >= config.fuzzy_threshold => {
-                return Resolved {
-                    entity: fuzzy_hits[0].entity,
-                    confidence: fuzzy_hits[0].similarity,
-                    tier: Fuzzy,
-                }
-            },
-            _ => { /* keep top-K for tier 3 */ }
-        }
-    }
+So an operator reconciling an audit row against §2 needs this mapping, and
+should not read `TIER_3_EMBEDDING` as "the third step": it is step 8.
 
-    // Tier 3: Embedding similarity
-    let emb_candidates = if config.enable_embedding {
-        let candidate_emb = embed(&format!("{} {}", candidate, &resolution_context[..min(100, resolution_context.len())]));
-        let hits = entity_hnsw.search(
-            &candidate_emb,
-            config.embedding_top_k,
-            &type_filter(hint, &config.type_constraint),
-        );
-        let above_threshold: Vec<_> = hits.iter()
-            .filter(|h| h.score >= config.embedding_threshold)
-            .collect();
-        match above_threshold.len() {
-            1 => return Resolved {
-                entity: above_threshold[0].entity,
-                confidence: above_threshold[0].score,
-                tier: Embedding,
-            },
-            _ => hits,  // pass top-K to tier 4
-        }
-    } else { vec![] };
-
-    // Tier 4: LLM resolution
-    if config.enable_llm {
-        let llm_result = llm_resolve(
-            candidate,
-            resolution_context,
-            &emb_candidates,
-            config.llm_model.unwrap(),
-        );
-        if let Some(resolved) = llm_result {
-            if resolved.confidence >= config.llm_threshold {
-                return Resolved {
-                    entity: resolved.entity,
-                    confidence: resolved.confidence,
-                    tier: LLM,
-                };
-            }
-        }
-    }
-
-    // Check for ambiguity: multiple high-confidence candidates from any tier?
-    let all_candidates = collect_candidates(...);  // top-K with score >= threshold/2
-    if all_candidates.len() >= 2 && top_two_close(&all_candidates) {
-        let audit_id = write_audit(candidate, resolution_context, &all_candidates);
-        return Ambiguous { audit_id, candidates: all_candidates };
-    }
-
-    // Fallback: Create new entity (no resolution tier matched and no ambiguity)
-    let new_entity = create_entity(
-        candidate,
-        hint.unwrap_or_else(|| infer_type_from_context(resolution_context)),
-        embed_for_storage(candidate, resolution_context),
-    );
-    Created { entity: new_entity }
-}
-```
-
-### 9.4 Index requirements
-
-The resolver depends on three indexes:
-
-1. **Exact / alias index**: a trigram-or-btree index on lowercase entity names and aliases, scoped by entity type.
-2. **Fuzzy index**: pg_trgm-style trigram similarity index. For Rust/redb, this is a separate `entity_trigrams` table storing (trigram, entity_id) pairs and computing Jaccard or Dice similarity at query time.
-3. **Embedding HNSW**: a per-shard HNSW index of entity embeddings. Smaller than the memory HNSW (entity count is typically 10-100x smaller than memory count). Tier 3 — the embedding HNSW tie-break — is **live in v1.0**: the resolver embeds `candidate + context_snippet`, searches the entity HNSW with `embedding_top_k = 5`, and resolves to the unique candidate above `embedding_threshold` (default 0.78). Multiple in-band hits fall through to Tier 4 (LLM, opt-in) or to ambiguity-queue + new-entity creation; this is what stops the entity graph fragmenting on near-duplicate surface forms ("Acme Inc" vs "Acme, Inc.").
-
-All three are maintained by a worker on every entity create/update.
-
-### 9.5 Per-extractor resolver configuration
-
-The resolver is invoked by extractors. Each extractor declares its resolver configuration:
+One metric, with a per-tier label:
 
 ```
-define extractor person_extractor {
-    target: entity_type Person
-    resolver {
-        type_constraint: Strict
-        enable_llm: false           // cost control
-        fuzzy_threshold: 0.80       // looser for people (typos common)
-        embedding_threshold: 0.82
-    }
-}
+brain_extractor_resolver_outcome_total{shard, tier}
 ```
 
-This lets cost-sensitive extractors disable LLM resolution while accuracy-critical ones enable it.
+`tier` is one of `exact`, `alias`, `fuzzy`, `embedding`, `disambiguated`,
+`create` — six labels, of which `fuzzy` is always zero (§2.2), and `alias`
+counts steps 2 and 4-7 together. There is no per-tier latency histogram and no
+per-tier cost counter;
+the disambiguator's model spend lands in the `llm_spend` ledger under
+`ENTITY_DISAMBIGUATION` (see
+[`./01_extractor_tiers.md`](./01_extractor_tiers.md) §22).
 
-### 9.6 Audit and observability
+Operators read the rows through `GET /v1/audit?by=resolution` on the admin
+plane.
 
-Every resolution writes an audit record:
+## 10. The LLM call is not made inline
 
-```rust
-struct ResolutionAudit {
-    id: AuditId,
-    timestamp: u64,
-    candidate: String,
-    context_snippet: String,
-    type_hint: Option<EntityTypeId>,
-    outcome: ResolutionOutcome,
-    tier_results: BTreeMap<ResolverTier, Vec<(EntityId, f32)>>,
-    config_snapshot: ResolverConfig,
-}
-```
+The disambiguator's model call does **not** happen inside the write
+transaction, and it does not happen on the shard's reactor. The resolver takes
+a `Disambiguation` mode:
 
-Metrics:
-- `entity_resolution_total{tier}` — count of resolutions by terminal tier.
-- `entity_resolution_ambiguous_total` — count of ambiguous outcomes.
-- `entity_resolution_created_total` — count of new entities created.
-- `entity_resolution_latency_seconds{tier}` — latency histogram per tier.
-- `entity_resolution_llm_cost_usd_total` — cost tracking when LLM tier is enabled.
+- `Off` — take the cosine-only path; no verdict is sought.
+- `Collect` — record the candidate step 8 flagged, in either direction, for the
+  worker to resolve off-reactor, then take the cosine-only path for this pass.
+- `Replay(PrecomputedVerdicts)` — consult verdicts the worker already obtained.
 
-Operators inspect these audits with `GET /v1/audit`, which reads the extraction- and resolution-audit tables (`GET /v1/audit/export` for the bulk form).
+So a pass that needs a verdict runs twice: once to collect the candidates, and
+once to apply the verdicts the worker fetched in between, awaited in its plan
+step before any write transaction opens. The provider call is bounded at 30
+seconds, which therefore bounds one memory's extraction latency rather than
+freezing the shard; a hung provider degrades to the create-and-propose
+fallback.
 
-### 9.7 Handling ambiguity proactively
+## 11. Open questions
 
-When a resolution is `Ambiguous`, the system writes the statement with a `Pending(audit_id)` subject. A background `ambiguity_resolver` worker periodically:
-
-1. Lists pending audits.
-2. For each, checks if more evidence has accumulated (the same audit might have been written multiple times for the same candidate).
-3. Re-runs resolution with the accumulated evidence (more signal).
-4. If still ambiguous: queues for human review (admin interface lists pending audits).
-5. If resolved: updates all pending statements with the resolved EntityId.
-
-Human review is the escape hatch: operators see a list of "Priya — 3 possible matches" and pick one (or merge two if they realize the candidates are actually duplicates).
+- An operator surface for the merge-review queue beyond the audit read.
+- Cross-shard resolution: a mention resolves against its own shard's entity
+  registry only.

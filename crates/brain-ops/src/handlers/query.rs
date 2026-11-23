@@ -131,11 +131,23 @@ pub async fn handle_query_trace(
         .iter()
         .any(|r| matches!(r.retriever, Retriever::Semantic));
     let semantic_query = match planner_req.text.as_deref() {
-        Some(text) if plan_has_semantic_lane => Some(SemanticQuery::Vector(Box::new(
-            crate::embedding::embed_query_off_reactor(&ctx.executor.embedder, text)
-                .await
-                .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?,
-        ))),
+        Some(text) if plan_has_semantic_lane => {
+            // The query vector embeds on the credential the caller's namespace
+            // registered, at the narrowest scope holding one; a namespace with
+            // none embeds on the operator's key. A plan with no semantic lane
+            // resolves nothing, so a trace that will not embed takes no
+            // credential read.
+            let embedder = crate::handlers::embed_credential::embedder_for(
+                ctx,
+                &crate::handlers::embed_credential::caller_namespace_name(ctx),
+                ctx.executor.caller_space.into(),
+            );
+            Some(SemanticQuery::Vector(Box::new(
+                crate::embedding::embed_query_reactor_safe(&embedder, text)
+                    .await
+                    .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?,
+            )))
+        }
         _ => None,
     };
     let exec_ctx = build_executor_context(ctx, semantic_query)?;

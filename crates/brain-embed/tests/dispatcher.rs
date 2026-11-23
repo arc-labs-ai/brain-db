@@ -1,7 +1,7 @@
 //! Integration test for `CpuDispatcher` under concurrent load.
 //!
-//! Multiple Glommio executors can call inference
-//! concurrently. Each call runs on the current core. The model's
+//! Many callers can have an embed in flight at once; each one runs on
+//! the thread that polls its future. The model's
 //! weights are shared across all callers via `Arc<Model>`. This test
 //! is the empirical proof that `Arc<ModelHandle>` + candle's `Tensor`
 //! are actually thread-safe at runtime, not just at the type level.
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::thread;
 
 use brain_embed::{CpuDispatcher, Dispatcher, EmbedderConfig, ModelHandle, VECTOR_DIM};
+use futures_lite::future::block_on;
 
 const ENV_VAR: &str = "BRAIN_EMBED_MODEL_DIR";
 
@@ -45,7 +46,7 @@ fn cpu_dispatcher_concurrent_calls_match_serial() {
     let text = "the quick brown fox jumps over the lazy dog";
 
     // Baseline: serial result.
-    let baseline = dispatcher.embed(text).expect("serial embed");
+    let baseline = block_on(dispatcher.embed(text)).expect("serial embed");
 
     // 8 threads each compute the same embedding. All must match the
     // baseline to cosine ≥ 1 - 1e-6 (CPU determinism).
@@ -53,7 +54,7 @@ fn cpu_dispatcher_concurrent_calls_match_serial() {
     for _ in 0..8 {
         let d = Arc::clone(&dispatcher);
         handles.push(thread::spawn(move || {
-            d.embed(text).expect("concurrent embed")
+            block_on(d.embed(text)).expect("concurrent embed")
         }));
     }
 
@@ -73,10 +74,10 @@ fn cpu_dispatcher_batch_matches_single() {
         return;
     };
     let texts = ["hello", "world", "embedding"];
-    let batched = dispatcher.embed_batch(&texts).expect("batch");
+    let batched = block_on(dispatcher.embed_batch(&texts)).expect("batch");
     assert_eq!(batched.len(), 3);
     for (i, text) in texts.iter().enumerate() {
-        let single = dispatcher.embed(text).expect("single");
+        let single = block_on(dispatcher.embed(text)).expect("single");
         let cos = dot(&batched[i], &single);
         assert!(
             (cos - 1.0).abs() < 1e-4,
@@ -98,8 +99,8 @@ fn cpu_dispatcher_clone_shares_model() {
         "clones must agree on fingerprint"
     );
     // And produce the same vector.
-    let v1 = d1.embed("ping").unwrap();
-    let v2 = d2.embed("ping").unwrap();
+    let v1 = block_on(d1.embed("ping")).unwrap();
+    let v2 = block_on(d2.embed("ping")).unwrap();
     let cos = dot(&v1, &v2);
     assert!(
         (cos - 1.0).abs() < 1e-6,

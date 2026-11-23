@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use brain_core::Entity;
 use brain_core::{EntityId, EntityType, EntityTypeId};
-use brain_embed::{Dispatcher, EmbedError};
+use brain_embed::Dispatcher;
 use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, Resolution, ResolutionTier,
     ResolverError, StagedEntityVectors, EMBED_RESOLVE_THRESHOLD,
@@ -51,30 +51,41 @@ impl ScriptedEmbedder {
 }
 
 impl Dispatcher for ScriptedEmbedder {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-            return Ok(v);
-        }
-        // Fallback: hash-derived far-axis vector so unknown inputs
-        // never spuriously match the seed corpus.
-        let h = blake3::hash(text.as_bytes());
-        let axis = (u32::from_le_bytes([
-            h.as_bytes()[0],
-            h.as_bytes()[1],
-            h.as_bytes()[2],
-            h.as_bytes()[3],
-        ]) as usize
-            % (VECTOR_DIM - 64))
-            + 64;
-        let mut v = [0.0_f32; VECTOR_DIM];
-        v[axis] = 1.0;
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                return Ok(v);
+            }
+            // Fallback: hash-derived far-axis vector so unknown inputs
+            // never spuriously match the seed corpus.
+            let h = blake3::hash(text.as_bytes());
+            let axis = (u32::from_le_bytes([
+                h.as_bytes()[0],
+                h.as_bytes()[1],
+                h.as_bytes()[2],
+                h.as_bytes()[3],
+            ]) as usize
+                % (VECTOR_DIM - 64))
+                + 64;
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[axis] = 1.0;
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0x88; 16]
     }

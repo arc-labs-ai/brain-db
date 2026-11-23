@@ -40,6 +40,11 @@ pub struct ServerFeatures {
     /// Server's max accepted payload (spec default 16 MiB).
     pub max_payload_size: u32,
     /// Per-connection concurrent stream limit (spec default 1024).
+    ///
+    /// A budget a client may rely on for any stream it opens, whether a
+    /// request or a subscription. A server enforcing a different cap per kind
+    /// advertises the smaller of them here, so a stream the handshake promised
+    /// is never refused.
     pub max_concurrent_streams: u32,
     /// Idle window before the server emits `SERVER_PING` (spec default 300 s).
     pub idle_timeout_seconds: u32,

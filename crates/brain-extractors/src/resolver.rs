@@ -3,58 +3,86 @@
 //! The extractor framework emits `EntityMention { entity_type_qname,
 //! text, ... }` records before any persistence happens. The resolver
 //! turns each surface form into a stable `EntityId` by walking a
-//! gauntlet of lookup tiers:
+//! gauntlet of lookups.
 //!
-//! 1. **Exact** — normalize the surface form and look it up in the
+//! A Person surface first has any leading greeting or vocative stripped
+//! ("Hey Mel" → "Mel"); the cleaned form is what flows through the whole
+//! gauntlet, so a freshly minted entity also gets the clean canonical
+//! name. The steps below run in order; each names the
+//! [`ResolutionTier`] it reports.
+//!
+//! 1. **Exact** (`Exact`) — the normalized form in the
 //!    `(entity_type_id, normalized_name)` canonical-name index.
-//! 2. **Alias** — look it up in the alias index keyed by the same
-//!    normalized form.
-//! 3. **Fuzzy (trigram + Jaccard)** — fetch trigram-overlap candidates
-//!    from `entity_trigrams`, score them by Jaccard similarity over
-//!    trigrams. If the best candidate's score exceeds
-//!    [`DEFAULT_FUZZY_THRESHOLD`], add the surface form as an alias
-//!    and return that EntityId.
-//! 4. **Embedding (HNSW + cosine)** — when the caller wires an entity
-//!    HNSW and an embedder, embed the surface form and ask the HNSW
-//!    for the top-K nearest entities (`type_id`-filtered). If the top
-//!    score is at or above [`EMBED_RESOLVE_THRESHOLD`], add the
-//!    surface form as an alias and return that EntityId. This catches
-//!    paraphrases trigrams miss (e.g. "Stripe Inc." vs
-//!    "Stripe Payments"). A candidate that lands in the lower,
-//!    ambiguous partial-match band is not aliased outright — it goes
-//!    to the disambiguator (tier 5) for a second opinion.
-//! 5. **Disambiguate (second opinion)** — when the embedding probe
-//!    lands a candidate in the ambiguous partial-match band, ask the
-//!    pluggable disambiguator whether it is the same entity. The
-//!    backend is LLM-driven today (via [`brain_llm::LlmClient`];
-//!    heuristics or a classifier could slot in later). A confirmed
-//!    match aliases the surface form and returns
-//!    ([`ResolutionTier::Disambiguated`]); an explicit rejection, or an
-//!    uncertain / absent disambiguator, falls through to create. This
-//!    tier is live today, not planned.
-//! 6. **Create** — mint a fresh UUIDv7 EntityId, intern the type if
-//!    needed, embed the canonical name (when an HNSW is wired), write
-//!    the entity row + the durable vector row, and STAGE the HNSW
-//!    insert in a [`StagedEntityVectors`] the caller flushes after its
-//!    write txn commits. Staged vectors are visible to the embedding
-//!    tier for the rest of the pass, so subsequent resolves still
-//!    short-circuit immediately; a worker-driven HNSW backfill isn't
-//!    required because entity creation is rare relative to statement
-//!    creation.
+//! 2. **Alias** (`Alias`) — the same normalized form in the alias
+//!    index. That index is multi-valued; the smallest `EntityId` wins so
+//!    the answer is stable across re-runs.
+//! 3. **Cross-type exact** (`Exact`) — the same normalized name under a
+//!    DIFFERENT entity type, taken only when EXACTLY ONE such entity
+//!    exists. Two differently-typed entities sharing a normalized name
+//!    are a genuine homograph and fall through.
+//! 4. **Trigram fuzzy** (`Alias`) — trigram-overlap candidates from
+//!    `entity_trigrams`, scored by Jaccard. A best score at or above
+//!    [`DEFAULT_FUZZY_THRESHOLD`] adds the surface form as an alias and
+//!    returns that entity.
+//! 5. **Token-containment coref** (`Alias`) — a surface whose normalized
+//!    tokens are a strict subset of EXACTLY ONE candidate's canonical
+//!    name ("Niraj" → "Niraj Georgian").
+//! 6. **Diminutive coref** (`Alias`, Person only) — a single-token
+//!    surface of at least `MIN_DIMINUTIVE_LEN` chars that is a strict
+//!    prefix of EXACTLY ONE candidate's first name ("Mel" → "Melanie").
+//! 7. **Retroactive nickname absorption** (`Alias`, Person only) — the
+//!    mirror of step 6, for when the nickname was stored first: a fuller
+//!    name aliases onto the pre-existing single-token nickname it
+//!    extends, unless that nickname is already bound to a different
+//!    fuller form.
+//! 8. **Embedding HNSW** (`Embedding`) — only when the caller wires an
+//!    entity HNSW and an embedder. The surface form is embedded and the
+//!    HNSW asked for the top-K nearest entities, `type_id`-filtered. A
+//!    top score at or above [`EmbeddingDeps::embed_threshold`] aliases
+//!    the surface form onto that entity, which catches paraphrases
+//!    trigrams miss ("Stripe Inc." vs "Stripe Payments").
+//! 9. **Disambiguation** (`Disambiguated`) — a second opinion on the
+//!    embedding tier's candidate, consulted in BOTH directions: on an
+//!    at-or-above-threshold hit, because a high cosine alone does not
+//!    prove identity ("Japan" vs "Tokyo", both Places), and on a
+//!    candidate in the ambiguous band
+//!    `[PARTIAL_MATCH_FLOOR, embed_threshold)`. `Confirmed` aliases and
+//!    returns; `Rejected` mints a distinct entity and enqueues no merge
+//!    proposal. `Uncertain` or `Skipped` keeps the cosine as the sole
+//!    arbiter: above threshold it still aliases (reported as
+//!    `Embedding`), in the ambiguous band it falls through to create.
+//!    The backend is a [`brain_llm::LlmClient`], and the LLM is never
+//!    called inside the write txn — see [`Disambiguation`].
+//! 10. **Create** (`Created`) — mint a fresh UUIDv7 EntityId, intern the
+//!     type if needed, embed the canonical name (when an HNSW is wired),
+//!     write the entity row + the durable vector row, and STAGE the HNSW
+//!     insert in a [`StagedEntityVectors`] the caller flushes after its
+//!     write txn commits. Staged vectors stay visible to the embedding
+//!     tier for the rest of the pass, so two paraphrases inside one
+//!     memory still collapse onto one entity. A candidate left in the
+//!     ambiguous band also enqueues a `Pending` merge proposal here.
 //!
-//! Determinism comes from the lookup contract: given the same DB
-//! state + same surface form, the resolver always returns the same
-//! EntityId. Tier-6 creates use UUIDv7 (time + random), so two
-//! independent resolves of the same brand-new surface form against
-//! the same DB produce different IDs only if both observe a
-//! tier-1/2/3/4/5 miss — which is the intended split-brain semantics
-//! for two simultaneous extractions.
+//! Steps 4 through 7 only ever consider the trigram candidate set, and
+//! every string-matching step plus the embedding auto-alias refuses to
+//! merge across differing digit runs: `eval-0916` and `eval-0917`,
+//! `run 41` and `run 42` are distinct however close they look.
 //!
-//! The embedding threshold defaults to 0.78 cosine, carried on
-//! [`EmbeddingDeps::embed_threshold`]; the shard ferries
-//! `[extractors.resolver] embed_threshold` there. Callers that have no
-//! HNSW or no embedder pass `None` for either and tiers 4–5 silently
-//! skip — the gauntlet still flows through tier-1/2/3/6 unchanged.
+//! [`ResolutionTier::Fuzzy`] is never produced — the trigram tier adds
+//! an alias and reports `Alias`.
+//!
+//! Determinism comes from the lookup contract: given the same DB state
+//! and the same surface form, the resolver always returns the same
+//! EntityId. Creates use UUIDv7 (time + random), so two independent
+//! resolves of the same brand-new surface form against the same DB
+//! produce different ids only if both miss every earlier step — which
+//! is the intended split-brain semantics for two simultaneous
+//! extractions.
+//!
+//! The embedding threshold defaults to [`EMBED_RESOLVE_THRESHOLD`]
+//! (0.78 cosine), carried on [`EmbeddingDeps::embed_threshold`]; the
+//! shard ferries `[extractors.resolver] embed_threshold` there. Callers
+//! with no HNSW or no embedder pass `None` for either, and steps 8 and 9
+//! are skipped entirely.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -78,6 +106,7 @@ use brain_metadata::tables::entity::{
 };
 use brain_metadata::tables::merge_review_queue::proposal_tier;
 use brain_metadata::RowScope;
+use futures_lite::future::block_on;
 use parking_lot::RwLock;
 use redb::{ReadableTable, WriteTransaction};
 
@@ -92,36 +121,40 @@ pub struct LlmCandidateView {
     pub entity_type_name: String,
 }
 
-/// Jaccard floor for tier-3 fuzzy matching. Below this, the resolver
-/// treats the candidate as a near-miss and skips it. Tuned conservatively
-/// per the plan's "0.92" sketch — we use a lower 0.75 because trigram
-/// Jaccard is a stricter signal than HNSW cosine for short names
-/// (3-byte windows on a 5-character name yield only 3 trigrams; one
-/// transposition halves Jaccard).
+/// Jaccard floor for the trigram fuzzy tier. A best candidate scoring
+/// below this is a near-miss and is skipped; at or above it, the surface
+/// form is added as an alias of that entity.
+///
+/// Trigram Jaccard is a stricter signal than HNSW cosine on short names:
+/// 3-byte windows on a 5-character name yield only 3 trigrams, and one
+/// transposition halves the score.
 pub const DEFAULT_FUZZY_THRESHOLD: f32 = 0.75;
 
-/// Default cosine floor for tier-3 embedding lookups. A surface form
-/// whose top embedding-HNSW neighbour scores at or above this is
-/// accepted as an alias of that entity. The 0.78 default tracks the
-/// spec's "Tier 3 — embedding HNSW" guidance.
+/// Default cosine floor for the embedding tier. A surface form whose top
+/// embedding-HNSW neighbour scores at or above this is accepted as an
+/// alias of that entity, subject to the digit-run guard and to the
+/// disambiguator's verdict when one is wired.
+///
+/// This is only the default: the live value is
+/// [`EmbeddingDeps::embed_threshold`], which the shard fills from
+/// `[extractors.resolver] embed_threshold`.
 pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
 
-/// Floor for the confidence-banded merge-review queue. A surface form
-/// whose top embedding-HNSW neighbour scores in
-/// `[PARTIAL_MATCH_FLOOR, EMBED_RESOLVE_THRESHOLD)` is treated as a
-/// "close but not confident" near-miss — the resolver creates a fresh
-/// entity for the new surface form and enqueues a `Pending`
-/// `MergeReviewProposal` so the ambiguity-resolver worker can re-check
-/// the pair as the entity HNSW grows.
+/// Floor of the ambiguous partial-match band. A surface form whose top
+/// embedding-HNSW neighbour scores in
+/// `[PARTIAL_MATCH_FLOOR, embed_threshold)` is "close but not
+/// confident": it is never auto-aliased. A wired disambiguator decides
+/// it; without one, or on an uncertain verdict, the resolver mints a
+/// fresh entity and enqueues a `Pending` `MergeReviewProposal` so the
+/// ambiguity-resolver worker can re-check the pair as the entity HNSW
+/// grows.
 ///
-/// Lower than the auto-alias threshold (0.78) and higher than the
-/// floor below which the candidate is not even considered (0.7).
-/// — "0.7 to 0.95 goes to review".
+/// A top score below this floor is not a candidate at all — no alias,
+/// no proposal. With the default threshold the band is `[0.7, 0.78)`.
 pub const PARTIAL_MATCH_FLOOR: f32 = 0.7;
 
-/// Top-K asked of the entity HNSW during a tier-3 embedding probe.
-/// 8 balances "enough candidates to break a near-tie" against the
-/// cost of `entity_get`-ing each one for the type-filter pass.
+/// Top-K asked of the entity HNSW during an embedding probe. Each hit
+/// costs an `entity_get` for the type-filter pass.
 const EMBED_RESOLVE_TOP_K: usize = 8;
 
 /// Minimum length (in characters) of a single-token Person surface for
@@ -142,28 +175,36 @@ const GREETING_TOKENS: &[&str] = &[
     "please", "dear",
 ];
 
-/// Timeout for the LLM disambiguation confirm call. The call is now
-/// `.await`-ed off the shard reactor (in the worker's plan step, before
-/// any write txn opens), so this bounds only one memory's own extraction
-/// latency, not a shard-wide freeze — a natural value is fine. A hung
-/// provider degrades to the merge/create fallback. See `ask_if_same_entity`.
+/// Timeout for the LLM disambiguation confirm call. The call is
+/// `.await`-ed off the shard reactor — in the worker's plan step, before
+/// any write txn opens — so it bounds one memory's own extraction
+/// latency and never freezes the shard. A hung provider degrades to the
+/// merge/create fallback. See `ask_if_same_entity`.
 const DISAMBIGUATOR_LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Outcome of one resolve attempt. The worker uses the tier to bump
 /// per-tier counters on the pipeline audit row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionTier {
+    /// A canonical-name hit, under the hinted type or — when exactly one
+    /// match exists — under another.
     Exact,
+    /// An alias-index hit, or any tier that resolved by ADDING an alias:
+    /// trigram fuzzy, token containment, and both nickname tiers all
+    /// report this.
     Alias,
+    /// Never produced. The trigram fuzzy tier aliases the surface form
+    /// and reports [`Self::Alias`]; nothing constructs this variant.
     Fuzzy,
+    /// The embedding probe cleared the auto-alias threshold and no
+    /// disambiguator contradicted it.
     Embedding,
-    /// A second-opinion check confirmed an ambiguous-band candidate as
-    /// the same entity — the surface form was aliased onto the existing
-    /// entity instead of minting a new one. The check happens after the
-    /// embedding probe lands in the partial-match band; the backend is
-    /// pluggable (LLM today; heuristics or classifier later) but the
-    /// outcome shape is the same.
+    /// A second-opinion check confirmed the embedding tier's candidate as
+    /// the same entity, so the surface form was aliased onto the existing
+    /// entity instead of minting a new one. Reported for a confirmation
+    /// of an above-threshold hit as well as of an ambiguous-band one.
     Disambiguated,
+    /// Every lookup missed; a fresh entity was minted.
     Created,
 }
 
@@ -173,13 +214,13 @@ pub struct Resolution {
     pub entity_id: EntityId,
     pub tier: ResolutionTier,
     /// The resolver's confidence in this match, in `[0.0, 1.0]`. The
-    /// deterministic identity tiers (exact / alias / coref / created)
-    /// carry `1.0`; the score-based tiers surface their real match
-    /// score — trigram Jaccard for fuzzy, cosine for embedding, and the
-    /// disambiguator's own confidence for a confirmed ambiguous-band
-    /// match. Consumed by the per-mention resolution audit so a logged
-    /// derivation records how strong the match was, not just which tier
-    /// fired.
+    /// deterministic identity tiers — exact, alias, the coref tiers, and
+    /// created — carry `1.0`; the score-based tiers surface their real
+    /// match score: trigram Jaccard for the fuzzy tier, cosine for the
+    /// embedding tier, and the disambiguator's own confidence for a
+    /// confirmed match. Consumed by the per-mention resolution audit so a
+    /// logged derivation records how strong the match was, not just which
+    /// tier fired.
     pub confidence: f32,
 }
 
@@ -319,8 +360,9 @@ pub fn strip_leading_vocative(surface: &str) -> Option<String> {
 
 /// True when `surface` is, in its entirety, a date or relative-time phrase
 /// — "Last Friday", "Last Fri", "yesterday", "next week", "3 days ago",
-/// "in 2 weeks", "January 2026", "January 5, 2026", "2026", an ISO date —
-/// and therefore names no entity. The extractor tiers call this to drop
+/// "in 2 weeks", "January 2026", "January 5, 2026", "2026", an ISO date, a
+/// numeral-and-marker date ("2024年5月3日", "2024년 5월") — and therefore
+/// names no entity. The extractor tiers call this to drop
 /// temporal spans the LLM / classifier occasionally tag as Person / entity
 /// surfaces; such a span belongs in the graph as an Event statement, never
 /// as a node of its own.
@@ -330,13 +372,16 @@ pub fn strip_leading_vocative(surface: &str) -> Option<String> {
 /// a person name. It rejects only forms that are unambiguously temporal — a
 /// deictic, a relative lead ("last / this / next / …") before a weekday or
 /// period, an explicit offset ("N units ago", "in N units"), or a calendar
-/// date that pins a year.
+/// date — one that pins a year, or one whose numerals carry their own date
+/// markers.
 ///
 /// ```
 /// use brain_extractors::resolver::is_temporal_expression_surface;
 /// assert!(is_temporal_expression_surface("Last Friday"));
 /// assert!(is_temporal_expression_surface("yesterday"));
 /// assert!(is_temporal_expression_surface("January 2026"));
+/// assert!(is_temporal_expression_surface("2024年5月3日"));
+/// assert!(is_temporal_expression_surface("2024년 5월"));
 /// assert!(!is_temporal_expression_surface("Melanie"));
 /// assert!(!is_temporal_expression_surface("Friday")); // could be a name
 /// assert!(!is_temporal_expression_surface("January")); // could be a name
@@ -373,11 +418,13 @@ pub fn is_temporal_expression_surface(surface: &str) -> bool {
         "last", "this", "next", "past", "coming", "previous", "upcoming",
     ];
     // Full calendar dates — "January 2026", "January 5, 2026", "8 May 2023",
-    // "2020-01-15", a bare "2026". Delegated to the pattern tier's date
-    // recognizers, the one authority on what parses as a date here, rather
-    // than re-deriving the forms token-wise (the comma in "January 5, 2026"
-    // alone defeats whitespace splitting). Whole-surface anchored there, so a
-    // year embedded in a name ("Room 2026") still passes.
+    // "2020-01-15", a bare "2026", and the numeral-and-marker forms
+    // ("2024年5月3日", "2024년 5월", "5月3日"). Delegated to the pattern tier's
+    // date recognizers, the one authority on what parses as a date here,
+    // rather than re-deriving the forms token-wise (the comma in
+    // "January 5, 2026" alone defeats whitespace splitting, and a marked date
+    // carries no spaces at all). Whole-surface anchored there, so a year
+    // embedded in a name ("Room 2026") still passes.
     if crate::pattern::temporal::is_full_date_surface(&lowered) {
         return true;
     }
@@ -604,18 +651,19 @@ fn trigram_candidates_wtxn(
 
 /// Embedding-tier handles bundled together. Callers wire both or
 /// neither: an HNSW without an embedder can't be queried, and an
-/// embedder without an HNSW has nowhere to send the vector. `None`
-/// (the caller's choice) makes the resolver skip tier-3b cleanly
-/// and the gauntlet runs as the 1/2/3a/4 flow.
+/// embedder without an HNSW has nowhere to send the vector. `None` makes
+/// the resolver skip the embedding and disambiguation steps cleanly; the
+/// string-matching tiers and create still run.
 #[derive(Clone)]
 pub struct EmbeddingDeps {
     pub hnsw: Arc<RwLock<EntityHnswIndex>>,
     pub embedder: Arc<dyn Dispatcher>,
-    /// Cosine floor for tier-3 auto-aliasing. Surface forms whose top
-    /// neighbour scores at or above this are aliased onto that entity;
-    /// scores in `[PARTIAL_MATCH_FLOOR, embed_threshold)` enter the
-    /// merge-review queue. Defaults to [`EMBED_RESOLVE_THRESHOLD`] —
-    /// the shard ferries `[extractors.resolver] embed_threshold` here.
+    /// Cosine floor for embedding-tier auto-aliasing. Surface forms whose
+    /// top neighbour scores at or above this are aliased onto that
+    /// entity; scores in `[PARTIAL_MATCH_FLOOR, embed_threshold)` go to
+    /// the disambiguator, and otherwise to the merge-review queue.
+    /// Defaults to [`EMBED_RESOLVE_THRESHOLD`] — the shard ferries
+    /// `[extractors.resolver] embed_threshold` here.
     pub embed_threshold: f32,
 }
 
@@ -634,7 +682,7 @@ impl std::fmt::Debug for EmbeddingDeps {
 /// entity id redb never kept. Rollback is a live path, not a theoretical
 /// one: the extractor's two-phase disambiguation discards its plan pass
 /// whenever an ambiguous candidate needs an LLM verdict, and any error
-/// out of an apply body drops the txn too. So tier-4 stages here and the
+/// out of an apply body drops the txn too. So create stages here and the
 /// caller flushes with [`flush_into_hnsw`](Self::flush_into_hnsw) after
 /// `commit()` returns; a rolled-back pass just drops the staging area.
 ///
@@ -643,7 +691,7 @@ impl std::fmt::Debug for EmbeddingDeps {
 ///
 /// Within a pass the staged vectors stay visible to the embedding tier
 /// (see `tier_embedding`), so two paraphrases inside one memory still
-/// collapse onto a single entity, as they did when the insert was inline.
+/// collapse onto a single entity.
 ///
 /// ```no_run
 /// # use brain_extractors::resolver::{
@@ -761,21 +809,18 @@ fn cosine(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> f32 {
 /// Per-shard handle to a disambiguator capable of distinguishing
 /// near-duplicate entities at resolution time.
 ///
-/// When the embedding tier returns a candidate in the ambiguous band
-/// (`[PARTIAL_MATCH_FLOOR, EMBED_RESOLVE_THRESHOLD)`), the resolver
-/// asks the disambiguator whether the surface form is the same entity,
-/// a different one, or genuinely unclear. The verdict decides whether
-/// to alias onto the candidate, mint a fresh entity, or fall back to
-/// the existing merge-proposal flow.
+/// The resolver asks it whether a surface form is the same entity as the
+/// embedding tier's candidate, a different one, or genuinely unclear. It
+/// is consulted on an at-or-above-threshold hit as well as on a candidate
+/// in the ambiguous band `[PARTIAL_MATCH_FLOOR, embed_threshold)`, and
+/// the verdict decides whether to alias onto the candidate, mint a fresh
+/// entity, or fall back to the merge-proposal flow.
 ///
-/// The current backend is LLM-driven: the disambiguator owns a credential
-/// resolver + model identifier and issues a single yes/no/uncertain prompt
-/// per ambiguous partial match, billed to the namespace whose memory raised
-/// the ambiguity. The prompt grammar is narrower
-/// than the multi-candidate LLM disambiguation path uses because
-/// the resolver's question is binary. Swapping in a heuristic or
-/// classifier backend later is a localised change to
-/// `confirm_partial_match`.
+/// The backend is LLM-driven: the disambiguator owns a credential
+/// resolver and issues one yes/no/uncertain prompt per candidate, billed
+/// to the namespace whose memory raised the ambiguity. The prompt is a
+/// single-candidate question answered in a one-line grammar
+/// (`YES <conf>` / `NO` / `UNCERTAIN`) — see [`Self::confirm`].
 pub struct EntityDisambiguator {
     resolver: Arc<dyn brain_llm::LlmCredentialResolver>,
     /// Confidence floor for accepting a [`MatchVerdict::Confirmed`].
@@ -784,9 +829,9 @@ pub struct EntityDisambiguator {
     pub min_confidence: f32,
 }
 
-/// Default floor for accepting a confirmed match. Mirrors the
-/// brain-core resolver-config `llm_threshold` default so an operator
-/// who tightens one expects the other to follow.
+/// Floor for accepting a confirmed match. The only value production uses:
+/// the shard constructs the disambiguator with [`EntityDisambiguator::new`]
+/// and no config knob overrides it.
 pub const DEFAULT_DISAMBIGUATOR_MIN_CONFIDENCE: f32 = 0.85;
 
 impl EntityDisambiguator {
@@ -810,6 +855,9 @@ impl EntityDisambiguator {
 
     /// Override the confidence floor. Returns `self` for builder-style
     /// configuration at construction time.
+    ///
+    /// No production call site: every shard-built disambiguator keeps
+    /// [`DEFAULT_DISAMBIGUATOR_MIN_CONFIDENCE`].
     #[must_use]
     pub fn with_min_confidence(mut self, min_confidence: f32) -> Self {
         self.min_confidence = min_confidence;
@@ -819,8 +867,8 @@ impl EntityDisambiguator {
     /// Ask the LLM whether `surface_form` refers to the same real-world
     /// entity as `view`. This is `.await`-ed OFF the shard reactor by the
     /// extractor worker — in the disambiguation *plan* step, before any
-    /// write transaction is open — so, unlike the old in-txn `block_on`,
-    /// it never parks the shard core. The [`MatchVerdict`] on the returned
+    /// write transaction is open — so it never parks the shard core.
+    /// The [`MatchVerdict`] on the returned
     /// [`DisambiguationOutcome`] is stashed in a [`PrecomputedVerdicts`] map
     /// the apply step consults synchronously; its `cost_micro_usd` goes to the
     /// worker's spend accounting. Any soft failure (transport error,
@@ -880,10 +928,11 @@ pub enum MatchVerdict {
     /// entity and skips the merge-proposal enqueue — the two are
     /// confirmed distinct, no review needed.
     Rejected,
-    /// The disambiguator declined to commit either way. The resolver
-    /// proceeds with its existing fallback: mint a fresh entity and
-    /// enqueue a Pending merge proposal so the ambiguity-resolver
-    /// worker can re-check the pair later.
+    /// The disambiguator declined to commit either way. The cosine stays
+    /// the sole arbiter: an at-or-above-threshold candidate is still
+    /// aliased (reported as [`ResolutionTier::Embedding`]), while an
+    /// ambiguous-band one mints a fresh entity and enqueues a Pending
+    /// merge proposal for the ambiguity-resolver worker.
     Uncertain,
     /// The disambiguator was not invoked — either no backend was wired
     /// or a soft failure occurred while preparing the candidate view.
@@ -968,8 +1017,7 @@ impl PrecomputedVerdicts {
 /// tier lands an ambiguous-band candidate. The LLM is never called from
 /// inside the write txn; it is called off-reactor between the two passes.
 pub enum Disambiguation<'a> {
-    /// No disambiguator wired — behave as the pre-disambiguator resolver
-    /// (the cosine threshold is the sole arbiter).
+    /// No disambiguator wired — the cosine threshold is the sole arbiter.
     Off,
     /// Plan pass: record each ambiguous candidate for later async
     /// resolution and take the no-disambiguator path for now.
@@ -1030,7 +1078,7 @@ pub fn resolve_or_create(
     confidence: f32,
     now_unix_nanos: u64,
 ) -> Result<Resolution, ResolverError> {
-    // No embedding deps means tier-4 has nothing to embed, so this
+    // No embedding deps means create has nothing to embed, so this
     // staging area always comes back empty and there is nothing to flush.
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
@@ -1640,7 +1688,7 @@ pub fn resolve_or_create_with_deps(
     })
 }
 
-/// Outcome of one tier-3b embedding probe.
+/// Outcome of one embedding probe.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EmbeddingProbe {
     /// Top neighbour cleared [`EMBED_RESOLVE_THRESHOLD`]; the resolver
@@ -1654,7 +1702,7 @@ enum EmbeddingProbe {
     None,
 }
 
-/// Tier-3b worker: embed the surface form, ask the HNSW (plus the
+/// The embedding tier: embed the surface form, ask the HNSW (plus the
 /// pass-local staging area) for the top-K nearest entities, type-filter,
 /// classify the top score against the auto-alias / partial-match / drop
 /// thresholds.
@@ -1673,10 +1721,8 @@ fn tier_embedding(
     wtxn: &WriteTransaction,
 ) -> Result<EmbeddingProbe, String> {
     let threshold = deps.embed_threshold;
-    let vector = deps
-        .embedder
-        .embed(surface_form)
-        .map_err(|e| format!("embedder failed: {e}"))?;
+    let vector =
+        block_on(deps.embedder.embed(surface_form)).map_err(|e| format!("embedder failed: {e}"))?;
     // Over-fetch: the per-shard entity HNSW mixes tenants + types, and the
     // scope+type filter below runs AFTER the search. Fetching only
     // EMBED_RESOLVE_TOP_K would let a same-tenant alias ranked just past the
@@ -1744,8 +1790,8 @@ fn tier_embedding(
 
 /// Read the `entity_type_id` + `(namespace, space)` scope for `id`
 /// inside an existing write txn. Lighter than `entity_get_inside_wtxn`
-/// (no aliases, no blob decoding) — tier-3b only needs the type +
-/// scope filter to drop foreign-type and foreign-tenant HNSW hits.
+/// (no aliases, no blob decoding) — the embedding tier only needs the
+/// type + scope filter to drop foreign-type and foreign-tenant HNSW hits.
 fn read_entity_type_and_scope(
     wtxn: &WriteTransaction,
     id: EntityId,
@@ -1789,7 +1835,7 @@ fn read_entity_canonical(
 /// to the fuller first name `new_first` — i.e. it does not already carry a
 /// DIFFERENT fuller form (in its canonical name or aliases).
 ///
-/// Used by the retroactive nickname tier (3a''') to stop a nickname that has
+/// Used by the retroactive nickname tier to stop a nickname that has
 /// already absorbed one fuller name from absorbing a second, distinct one:
 /// once "Mel" holds the alias "Melanie", a later "Melissa" must not fold in,
 /// or two different people end up behind one nickname. A stored form equal to
@@ -1831,8 +1877,8 @@ fn nickname_entity_free_for_fuller(
 /// stage the HNSW insert for post-commit publication. Best-effort:
 /// returns `Err(reason)` so the caller can decide whether to log or
 /// proceed. The resolver logs at `warn` and proceeds (the entity row
-/// still lands; tier-3b is merely unreachable for paraphrases of this
-/// entity until a future HNSW rebuild).
+/// still lands; the embedding tier is merely unreachable for paraphrases
+/// of this entity until a future HNSW rebuild).
 fn stage_entity_vector(
     wtxn: &redb::WriteTransaction,
     deps: &EmbeddingDeps,
@@ -1840,9 +1886,7 @@ fn stage_entity_vector(
     entity_id: EntityId,
     canonical_name: &str,
 ) -> Result<(), String> {
-    let vector: [f32; VECTOR_DIM] = deps
-        .embedder
-        .embed(canonical_name)
+    let vector: [f32; VECTOR_DIM] = block_on(deps.embedder.embed(canonical_name))
         .map_err(|e| format!("embedder failed: {e}"))?;
     // The stored vector is the durability hook for restart: on next boot
     // the entity HNSW rebuilds from these rows without re-embedding. It
@@ -2956,7 +3000,6 @@ mod tests {
 
     // ----- Tier 3 embedding -----------------------------------------------
 
-    use brain_embed::EmbedError;
     use brain_index::entity_hnsw::EntityHnswParams;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -2982,29 +3025,41 @@ mod tests {
     }
 
     impl Dispatcher for ScriptedEmbedder {
-        fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-            if let Some(v) = self.table.lock().unwrap().get(text).copied() {
-                return Ok(v);
-            }
-            // Fallback: deterministic far vector keyed off the text
-            // hash. Distinct keys land on distinct axes so they're
-            // orthogonal (cosine = 0) to the fixture vectors.
-            let h = blake3::hash(text.as_bytes());
-            let axis = (u32::from_le_bytes([
-                h.as_bytes()[0],
-                h.as_bytes()[1],
-                h.as_bytes()[2],
-                h.as_bytes()[3],
-            ]) as usize
-                % (VECTOR_DIM - 32))
-                + 32;
-            let mut v = [0.0_f32; VECTOR_DIM];
-            v[axis] = 1.0;
-            Ok(v)
+        fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                if let Some(v) = self.table.lock().unwrap().get(text).copied() {
+                    return Ok(v);
+                }
+                // Fallback: deterministic far vector keyed off the text
+                // hash. Distinct keys land on distinct axes so they're
+                // orthogonal (cosine = 0) to the fixture vectors.
+                let h = blake3::hash(text.as_bytes());
+                let axis = (u32::from_le_bytes([
+                    h.as_bytes()[0],
+                    h.as_bytes()[1],
+                    h.as_bytes()[2],
+                    h.as_bytes()[3],
+                ]) as usize
+                    % (VECTOR_DIM - 32))
+                    + 32;
+                let mut v = [0.0_f32; VECTOR_DIM];
+                v[axis] = 1.0;
+                Ok(v)
+            })
         }
 
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-            texts.iter().map(|t| self.embed(t)).collect()
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(texts.len());
+                for t in texts {
+                    out.push(self.embed(t).await?);
+                }
+                Ok(out)
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
         }
 
         fn fingerprint(&self) -> [u8; 16] {

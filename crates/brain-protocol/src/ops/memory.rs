@@ -675,14 +675,22 @@ pub struct EncodeResponse {
     /// when the write triggered no background work (e.g. schemaless
     /// deployment with workers disabled, or a dedup hit).
     pub pending_stages: Vec<StageKind>,
-    /// Whether a user schema is currently declared on the shard the
-    /// write landed on. Lets the client distinguish two structurally
-    /// identical "0 statements, 0 relations" extractor outcomes:
-    /// (a) no schema declares matching predicates — the renderer can
-    /// say so up front, and (b) schema IS declared but the extractor
-    /// couldn't find a sentence with a matching predicate. The
-    /// distinction matters because (a) is a deployment-time
-    /// configuration story and (b) is a per-memory content story.
+    /// Whether a user schema is currently declared for the scope the write
+    /// landed in — the caller's own space when that space declares a
+    /// document, otherwise its tenant namespace. Lets the client
+    /// distinguish two structurally identical "0 statements, 0 relations"
+    /// extractor outcomes: (a) no schema declares matching predicates — the
+    /// renderer can say so up front, and (b) schema IS declared but the
+    /// extractor couldn't find a sentence with a matching predicate. The
+    /// distinction matters because (a) is a deployment-time configuration
+    /// story and (b) is a per-memory content story.
+    ///
+    /// `true` is the positive claim: a vocabulary is declared, and this
+    /// write is extracted against it. A deployment that declared nothing
+    /// reports `false`, as does one whose declarations the engine could not
+    /// read — neither establishes a vocabulary. The reserved `brain`
+    /// namespace declares built-ins rather than a user schema and reports
+    /// `false`.
     pub has_active_schema: bool,
     /// Full synchronous write-analysis trace. Populated only when the
     /// request set `trace = true`; `None` otherwise (and omitted from the
@@ -1287,9 +1295,15 @@ pub struct MemoryResult {
     /// never wired a WAL sink. Lets the client say "subscribe from
     /// the moment this memory was written."
     pub lsn: u64,
-    /// Status flags. ACTIVE = 0x1, HARD_FORGOTTEN = 0x2,
-    /// CONSOLIDATED = 0x4, DEDUP_BACKREF = 0x8 (matches
-    /// `brain_metadata::tables::memory::flags`).
+    /// Status flags, copied verbatim from the memory row's stored flags
+    /// (`brain_metadata::tables::memory::flags`): `ACTIVE = 0x1`,
+    /// `HARD_FORGOTTEN = 0x2`, `PINNED = 0x4`, `STALE = 0x8`. Bits
+    /// `4..=31` are reserved and always clear.
+    ///
+    /// Only `ACTIVE` and `HARD_FORGOTTEN` are set by any writer, so a
+    /// client sees `PINNED` and `STALE` clear on every row. Whether a
+    /// row is a consolidation summary is carried by
+    /// `consolidated_at_unix_nanos`, not by a flag bit.
     pub flags: u32,
     /// `Some(t)` when this row was produced by a consolidation
     /// worker (and is therefore a summary, not a raw memory).
@@ -1477,10 +1491,34 @@ pub struct ReasonTrace {
     pub centroid: ReasonTraceCentroid,
 }
 
-/// The base observation's resolved candidate set, before any evidence walk.
+/// The base observation's resolved candidate set, before any evidence walk,
+/// together with the hits the stance pass found could not count towards
+/// either side of the aggregate.
+///
+/// `undetermined` and `unrelated` are what distinguish the two ways a
+/// REASON reaches confidence `0.0` with no evidence listed: the topic is
+/// covered but no agreement could be read, or the space holds nothing on
+/// the topic at all.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReasonTraceBase {
     pub candidates: Vec<ReasonTraceCandidate>,
+    /// Base hits on the observation's topic whose agreement with it could
+    /// not be established, because one of the two texts asserts no state
+    /// the other can agree or disagree with. A caller may conclude that
+    /// the topic is covered here and nothing more — never agreement, and
+    /// never that the topic is unknown.
+    ///
+    /// Ids only: every one appears in `candidates`, which carries its text
+    /// and score. Empty for a `ByMemoryId` observation, whose resolved
+    /// seed IS the observation and so is never classified against it.
+    pub undetermined: Vec<WireMemoryId>,
+    /// Base hits that are not about the observation's topic. They bear on
+    /// nothing the observation claims, so a base set that is entirely
+    /// unrelated means the space holds no evidence on the topic either
+    /// way.
+    ///
+    /// Shares `undetermined`'s id and `ByMemoryId` rules.
+    pub unrelated: Vec<WireMemoryId>,
 }
 
 /// One base-candidate hit surfaced in a REASON trace.

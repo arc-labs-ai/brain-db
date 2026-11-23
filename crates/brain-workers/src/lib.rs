@@ -1,8 +1,14 @@
 //! # brain-workers
 //!
-//! Background-worker infrastructure plus the 12 concrete workers.
-//! v1 runs on the default tokio runtime; the Glommio shard executor
-//! later swaps in without changing the trait surface.
+//! Background-worker infrastructure plus the concrete workers.
+//!
+//! Every worker runs inside a Glommio executor — one scheduler per
+//! shard, one `spawn_local` task per worker. A worker body is therefore
+//! single-threaded and must not block the shard's reactor.
+//!
+//! [`WorkerKind`] is the authoritative list of workers;
+//! [`WorkerConfig::defaults_for`] decides which of them run without
+//! operator configuration.
 //!
 //! The infrastructure consists of:
 //! - [`Worker`] trait + [`WorkerKind`].
@@ -39,8 +45,8 @@ pub use scheduler::{WorkerHandle, WorkerScheduler};
 pub use summarizer::{DisabledSummarizer, Summarizer, SummarizerError};
 pub use worker::{drive_batch, Worker};
 
-// Module-level re-exports preserve the pre-refactor public paths
-// (`brain_workers::<worker>::<Type>`) so external callers don't churn.
+// Each worker module is re-exported at the crate root, so a worker type
+// is reachable as `brain_workers::<worker>::<Type>`.
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
     consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
@@ -78,9 +84,8 @@ pub use workers::decay::{
 };
 pub use workers::edge_scrub::EdgeScrubWorker;
 pub use workers::extractor::{
-    ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_BATCH_SIZE,
-    DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE, DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
-    DEFAULT_EXTRACTOR_SKIP_AUDITED,
+    ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
+    DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE, DEFAULT_EXTRACTOR_SKIP_AUDITED,
 };
 pub use workers::hnsw_maint::{
     decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildSource,

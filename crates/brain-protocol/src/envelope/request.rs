@@ -48,6 +48,7 @@ pub use crate::connection::stream::{
 };
 pub use crate::ops::admin::*;
 pub use crate::ops::capabilities::*;
+pub use crate::ops::embed_credential::*;
 pub use crate::ops::entity::*;
 pub use crate::ops::extractor::*;
 pub use crate::ops::graph::*;
@@ -174,6 +175,12 @@ pub enum RequestBody {
     LlmCredentialGet(LlmCredentialGetRequest),
     LlmCredentialDelete(LlmCredentialDeleteRequest),
     LlmCredentialVerify(LlmCredentialVerifyRequest),
+
+    // A tenant's own embedding key, which every write and every semantic
+    // read bills to.
+    EmbedCredentialPut(EmbedCredentialPutRequest),
+    EmbedCredentialGet(EmbedCredentialGetRequest),
+    EmbedCredentialDelete(EmbedCredentialDeleteRequest),
 }
 
 impl RequestBody {
@@ -261,6 +268,9 @@ impl RequestBody {
             Self::LlmCredentialGet(_) => Opcode::LlmCredentialGetReq,
             Self::LlmCredentialDelete(_) => Opcode::LlmCredentialDeleteReq,
             Self::LlmCredentialVerify(_) => Opcode::LlmCredentialVerifyReq,
+            Self::EmbedCredentialPut(_) => Opcode::EmbedCredentialPutReq,
+            Self::EmbedCredentialGet(_) => Opcode::EmbedCredentialGetReq,
+            Self::EmbedCredentialDelete(_) => Opcode::EmbedCredentialDeleteReq,
         }
     }
 
@@ -354,6 +364,9 @@ impl RequestBody {
             Self::LlmCredentialGet(r) => to_cbor_bytes(r),
             Self::LlmCredentialDelete(r) => to_cbor_bytes(r),
             Self::LlmCredentialVerify(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialPut(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialGet(r) => to_cbor_bytes(r),
+            Self::EmbedCredentialDelete(r) => to_cbor_bytes(r),
         }
     }
 
@@ -454,6 +467,11 @@ impl RequestBody {
             Opcode::LlmCredentialGetReq => Self::LlmCredentialGet(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialDeleteReq => Self::LlmCredentialDelete(from_cbor_bytes(bytes)?),
             Opcode::LlmCredentialVerifyReq => Self::LlmCredentialVerify(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialPutReq => Self::EmbedCredentialPut(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialGetReq => Self::EmbedCredentialGet(from_cbor_bytes(bytes)?),
+            Opcode::EmbedCredentialDeleteReq => {
+                Self::EmbedCredentialDelete(from_cbor_bytes(bytes)?)
+            }
             other => return Err(ProtocolError::UnknownOpcode(other.as_u16())),
         })
     }
@@ -536,6 +554,9 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::LlmCredentialGet(r) => r.act_as.as_ref(),
         RequestBody::LlmCredentialDelete(r) => r.act_as.as_ref(),
         RequestBody::LlmCredentialVerify(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialPut(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialGet(r) => r.act_as.as_ref(),
+        RequestBody::EmbedCredentialDelete(r) => r.act_as.as_ref(),
         // Delegation is established once, at begin, and is fixed for the
         // life of the txn: TXN_BEGIN carries the `act_as` and every write
         // buffered under this txn commits as that identity. TXN_COMMIT /
@@ -1103,8 +1124,7 @@ mod tests {
             round_trip(body);
         }
 
-        // Back-compat: the historical fieldless GET_CAPABILITIES body is the
-        // empty CBOR map, and still is when `act_as` is None.
+        // An absent `act_as` encodes as the empty CBOR map.
         let empty = RequestBody::GetCapabilities(GetCapabilitiesRequest::default());
         assert_eq!(empty.encode(), vec![0xA0]);
         assert_eq!(
@@ -1399,7 +1419,7 @@ mod tests {
         assert_eq!(act_as_of(&txn_begin), Some(&selector));
     }
 
-    /// The sixteen ops that gained an `act_as` selector: the typed-graph
+    /// Sixteen ops that carry an `act_as` selector: the typed-graph
     /// mutation verbs, the query-introspection pair, direct vector encode,
     /// procedural materialization and the extractor list.
     ///

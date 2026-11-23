@@ -50,6 +50,9 @@ pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 
 /// Walk a supersession chain in version ascending order. Anchor may
 /// be the chain root id or any member of the chain.
+///
+/// No production call site: the wire handler pages the chain with
+/// [`statement_history_page`].
 pub fn statement_history(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -682,19 +685,20 @@ pub fn statement_list_page(
 // ---------------------------------------------------------------------------
 
 /// Find every active statement that cites `memory_id` in its
-/// `evidence_inline` list. Used by the FORGET cascade worker to count
-/// or audit dependents before re-derivation; the cascade engine itself
-/// scans + mutates in a single pass via `cascade_forget_to_statements`.
+/// `evidence_inline` list.
 ///
 /// Statements whose `evidence_inline` is empty (or which never carried
 /// inline evidence) are skipped — they have nothing to cascade off.
-/// Overflow-only evidence is also skipped in v1; widening that requires
-/// the planned `STATEMENT_EVIDENCE_INDEX` table.
+/// Overflow-only evidence is skipped too, so the result is not the full
+/// set of dependents.
 ///
-/// Performance: full table scan. For ≤100K rows this completes in ~ms.
-/// Above `STATEMENTS_CITING_MEMORY_SLOW_SCAN_THRESHOLD` the call
-/// emits a `tracing::warn` so the operator sees the cost growing and
-/// can plan the secondary-index migration.
+/// Full table scan. Above
+/// `STATEMENTS_CITING_MEMORY_SLOW_SCAN_THRESHOLD` rows the call emits a
+/// `tracing::warn`.
+///
+/// No production call site: the FORGET cascade scans and mutates in one
+/// pass via `cascade_forget_to_statements`, driven off
+/// `STATEMENTS_BY_EVIDENCE_TABLE`.
 pub fn statements_citing_memory(
     rtxn: &ReadTransaction,
     memory_id: MemoryId,

@@ -503,8 +503,12 @@ Per [`./00_purpose.md`](./00_purpose.md) §"Retention":
 | `EXTRACTOR_AUDIT_TABLE` + indexes | 90 days |
 | `ENTITY_RESOLUTION_AUDIT_TABLE` | 90 days |
 | `MERGE_LOG_TABLE` | Forever |
+| `ENTITY_MERGE_AUDIT_OVERFLOW` | Forever (follows its merge row) |
+| `STATEMENT_CONTRADICTION_AUDIT_TABLE` | Forever |
 | `EXTRACTOR_PIPELINE_AUDIT_TABLE` | Forever |
 | `LLM_SPEND_TABLE` | Forever |
+
+The contradiction audit has no sweeper at all — it is not in the sweep path, so its rows accumulate for the life of the shard.
 
 The last two are not retention candidates, for different reasons.
 A pipeline audit row (§3) is load-bearing state, not a log: it is the
@@ -525,14 +529,14 @@ on a separate table and are never swept.
 Per the performance budgets in
 [`../19_benchmarks/02_performance_targets.md`](../19_benchmarks/02_performance_targets.md):
 
-| Operation | p50 | p99 |
+| Operation | p50 target | p99 target |
 |---|---|---|
 | Audit-row write (primary + 3 indexes, single wtxn) | 200 µs | 1 ms |
 | `audit_by_memory(mem_id, limit=100)` | 500 µs | 2 ms |
 | `audit_by_extractor(ext_id, limit=100)` | 500 µs | 2 ms |
 | `audit_recent_failures(since, limit=100)` | 1 ms | 5 ms |
 
-Verified by the audit-table criterion bench.
+**Both columns are targets.** `crates/brain-metadata/benches/audit_ops.rs` exercises these operations under criterion, which reports a distribution for a microbenchmark in isolation — it is not a served-traffic percentile. No p99 for any of these has been measured on a running deployment.
 
 ## 8. Sample query
 

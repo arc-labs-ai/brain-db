@@ -2,17 +2,15 @@
 //!
 //! Returns a `Layer` that `bootstrap::logging` composes into the
 //! global subscriber. The layer is wired to an OTLP/HTTP exporter
-//! sending to the collector at `tracing.endpoint`. If `enabled =
-//! false` (or the endpoint is empty), this module installs *no
-//! tracer* "no-trace fallback" guarantees the
-//! substrate runs unchanged.
+//! sending to the collector at `tracing.endpoint`, or to
+//! [`DEFAULT_OTLP_ENDPOINT`] when that is empty. No tracer is
+//! installed at all when `enabled = false` or the resolved sampler is
+//! `always_off`; the substrate then runs with spans unrecorded.
 //!
 //! ## Trace context propagation
 //!
-//! The wire protocol does not currently carry a `traceparent`
-//! header (amendment required). v1 emits
-//! server-side spans only; client-supplied trace context is not
-//! consumed.
+//! The wire protocol carries no `traceparent` header. Spans are
+//! server-side only; client-supplied trace context is not consumed.
 //!
 //! ## Glommio note
 //!

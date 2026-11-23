@@ -1,21 +1,45 @@
 # 02.05 Edges
 
-An **edge** is a typed, directed link between two memories. Brain ships with eight edge types in v1, fixed at Brain level. This file specifies what edges are, how they're stored, the eight types and their semantics, and how edges are created.
+An **edge** is a typed, directed link between two memories. Brain ships eight built-in edge kinds, and the set is fixed. This file specifies what edges are, how they're stored, the eight kinds and their semantics, and how edges are created.
+
+Memory-to-memory edges are one label family in a **unified edge store** that also holds mention edges (`Memory → Entity`) and typed entity relations (`Entity → Entity`). The label is an `EdgeKindRef`:
+
+```rust
+enum EdgeKindRef {
+    Builtin(EdgeKind),        // the eight below — Memory → Memory
+    Mentions,                 // Memory → Entity
+    Typed(RelationTypeId),    // Entity → Entity; see 08_relation.md
+}
+```
+
+Tags 3 through 255 are reserved. Everything in this file concerns the `Builtin` family; the storage it shares with the other two is §6.
 
 ## 1. The edge record
 
 ```rust
 struct Edge {
-    source: MemoryId,        // 16 bytes
-    target: MemoryId,        // 16 bytes
-    kind: EdgeKind,          // 1 byte
-    weight: f32,             // 4 bytes; in [0.0, 1.0]
-    origin: EdgeOrigin,      // 1 byte; Explicit | AutoDerived
-    created_at: u64,         // 8 bytes; unix_nanoseconds
+    source: MemoryId,              // 16 bytes
+    target: MemoryId,              // 16 bytes
+    kind: EdgeKind,                // 1 byte
+    weight: f32,                   // 4 bytes; in [0.0, 1.0]
+    origin: EdgeOrigin,            // 1 byte; Explicit | AutoDerived
+    created_at_unix_nanos: u64,    // 8 bytes
 }
 ```
 
-A single edge is ~50 bytes after alignment.
+That is the logical record. On disk the triple `(source, kind, target)` is the **key** and only the remaining fields are the value:
+
+```rust
+struct EdgeData {
+    weight: f32,
+    origin: u8,                    // Explicit | AutoDerived
+    derived_by: u8,                // which deriver wrote it, when auto-derived
+    created_at_unix_nanos: u64,
+    annotation: Option<String>,
+}
+```
+
+`derived_by` names the worker — the temporal deriver, the causal deriver, and so on — so a consumer of the change feed can tell an auto-derived edge's provenance apart. `annotation` is optional free text carried on the row.
 
 ### 1.1 Direction
 
@@ -36,24 +60,28 @@ For other kinds, weight typically defaults to 1.0 (the edge either exists or doe
 The `origin` field marks whether an edge was:
 
 - **Explicit** — created by the agent via an explicit `LINK` operation or as part of `ENCODE`.
-- **AutoDerived** — added by background workers (e.g., `SIMILAR_TO` edges from the consolidation worker).
+- **AutoDerived** — written by one of the derivers in §9 (`SIMILAR_TO` from the auto-edge deriver, `FOLLOWED_BY` from the temporal one, and so on). The `derived_by` byte beside it records which.
 
-This matters for operations like `FORGET`-cascading and edge cleanup. Explicit edges are typically preserved across consolidation; auto-derived edges may be regenerated.
+The distinction is informational: an auto-derived edge can be reproduced from the write it came from, an explicit one cannot. Nothing in the engine treats the two differently on the FORGET or cleanup paths.
 
 ## 2. The eight edge kinds
 
 The fixed set of edge types in v1:
 
-| Kind | Numeric | Semantics |
-|---|---|---|
-| `CAUSED` | 1 | Source caused target (causal precedence) |
-| `FOLLOWED_BY` | 2 | Source temporally precedes target (no causal claim) |
-| `DERIVED_FROM` | 3 | Target is the source of derivation; e.g., a consolidated memory derives from episodic memories |
-| `SIMILAR_TO` | 4 | Source and target are semantically similar |
-| `CONTRADICTS` | 5 | Source contradicts target's claim |
-| `SUPPORTS` | 6 | Source supports/evidences target's claim |
-| `REFERENCES` | 7 | Source mentions or references target |
-| `PART_OF` | 8 | Source is a part of (sub-component of) target |
+| Kind | Numeric | Symmetric | Semantics |
+|---|---|---|---|
+| `CAUSED` | 0 | no | Source caused target (causal precedence) |
+| `FOLLOWED_BY` | 1 | no | Source temporally precedes target (no causal claim) |
+| `DERIVED_FROM` | 2 | no | Source was derived from target; a consolidated memory derives from episodic ones |
+| `SIMILAR_TO` | 3 | **yes** | Source and target are semantically similar |
+| `CONTRADICTS` | 4 | **yes** | Source and target contradict |
+| `SUPPORTS` | 5 | no | Source supports/evidences target's claim |
+| `REFERENCES` | 6 | no | Source references target (citation, link) |
+| `PART_OF` | 7 | no | Source is a part of (sub-component of) target |
+
+The numeric values start at **0**, and they are the on-disk and on-wire encoding.
+
+A symmetric kind is stored **both ways**: a logical `A ↔ B` writes `(A, K, B)` and `(B, K, A)`, each mirrored into the reverse table, for four physical rows. A self-edge skips the mirror, since the row is its own reverse. Auto-mirroring applies to these `Builtin` kinds only — a symmetric *typed relation* is canonicalised at the relation layer instead ([`08_relation.md`](08_relation.md)).
 
 Each is detailed below.
 
@@ -67,7 +95,11 @@ Each is detailed below.
 
 **Direction.** The cause is the source; the effect is the target.
 
-**Weight.** The agent's confidence in the causal claim; default 0.7 if not specified. Auto-derivation is conservative — workers don't add `CAUSED` edges automatically; only the agent's explicit assertions count.
+**Weight.** The confidence in the causal claim.
+
+**Auto-derivation.** Auto-derived by the **causal-edge deriver**, which projects extractor-produced causal statements down onto memories. When the extractor commits a statement whose predicate is in the configured whitelist — `brain:led_to`, `brain:caused_by`, `brain:triggered`, `brain:because_of`, `brain:resulted_in` by default — and whose confidence clears `min_confidence` (default 0.6), it hands the statement id to the deriver. The deriver walks the statement's evidence for the effect side, walks the by-subject index at the object entity to find cause-side statements, intersects *their* evidence for the cause side, caps the fan-out, and writes `Caused` edges from cause memory to effect memory.
+
+The whitelist is resolved by qname on the first cycle and cached. A deployment that declares no causal vocabulary resolves an empty set, and the deriver drains its queue and skips every entry — so on a substrate-only deployment this kind is explicit-only in practice, not by rule.
 
 **Used by.** `REASON` (causal explanation), `PLAN` (forward chaining from current state).
 
@@ -81,11 +113,19 @@ Each is detailed below.
 
 **Direction.** The earlier event is the source; the later is the target.
 
-**Weight.** Typically 1.0 (binary "yes, this happened first").
+**Weight.** A linear decay over the gap between the two memories, floored at `weight_min` (default 0.1) — adjacent turns weigh more than ones at the far edge of the window.
 
-**Auto-derivation.** Auto-derived during episodic-memory chunking — when the consolidation worker decides two episodic memories belong to the same temporal sequence, it adds `FOLLOWED_BY` between them.
+**Auto-derivation.** Auto-derived by the **temporal-edge deriver** after every ENCODE. The writer hands it `(memory_id, space_id, session_id, created_at)`; the deriver walks the per-space timeline index backwards from the new memory's timestamp to find the predecessor in the same space and session, and writes a `FollowedBy` edge from predecessor to new memory.
 
-**Used by.** Timeline queries, episode-based reasoning.
+Three gates shape it:
+
+- **The window.** A predecessor older than `window_seconds` (default 1800 — thirty minutes, which covers the natural pauses inside one conversational session) earns no edge.
+- **The session.** Cross-session is off by default (`cross_session = false`), because "what happened next" is a within-conversation question; chaining the last message of one conversation to the first of the next manufactures a sequence that did not exist. Cross-space never links at all.
+- **A topical floor.** A candidate predecessor whose cosine to the new memory is under `topical_threshold` (default 0.4) is dropped, so adjacency alone cannot chain "I had lunch" to "deployed to prod". The floor is deliberately permissive: it exists to cut unrelated pairs, not to re-rank related ones, and a tighter value severs genuine threads whose consecutive turns shift topic.
+
+It builds a chain, not a fan: three memories arriving in rapid succession are linked in sequence. It does not backfill existing memories.
+
+**Used by.** Timeline queries, narrative reconstruction.
 
 ### 2.3 DERIVED_FROM
 
@@ -98,7 +138,7 @@ Each is detailed below.
 
 **Direction.** The new derivation is the source; the originals are targets. A consolidated memory has multiple `DERIVED_FROM` edges, one per source episodic memory.
 
-**Auto-derivation.** Created automatically by the consolidation worker. Required: every consolidated memory has at least one `DERIVED_FROM` edge.
+**Auto-derivation.** The only edge kind the consolidation worker writes, and the only one it writes at all. Every consolidated memory carries at least one `DERIVED_FROM` edge. A default deployment produces no consolidated memories ([`02_memory.md`](02_memory.md) §11.3), so this kind is explicit-only until an operator builds with a summarizer backend.
 
 **Used by.** Provenance queries, "what evidence supports this?", `REASON`.
 
@@ -110,11 +150,15 @@ Each is detailed below.
 - Pre-computed similarity for fast graph traversal.
 - Cluster identification.
 
-**Direction.** Symmetric in semantics, but the edge is stored directed. Conventionally, similarity is bidirectional, so Brain stores both directions when adding such edges automatically.
+**Direction.** Symmetric, and stored both ways — the store mirrors the row rather than leaving symmetry to the reader.
 
 **Weight.** The cosine similarity at edge creation time, in [0, 1]. (Negative similarity is treated as 0; Brain does not represent it as a weight.)
 
-**Auto-derivation.** Auto-derived. The consolidation worker adds `SIMILAR_TO` edges between high-similarity memory pairs to accelerate future traversals. Threshold: similarity ≥ 0.85 by default.
+**Auto-derivation.** Auto-derived by the **auto-edge deriver** after every ENCODE, not by a periodic scan. The writer pushes `(memory_id, vector)` into a per-shard channel once the write has committed and the HNSW insert has landed; the deriver drains it in bounded batches on its cycle (default 100 ms), runs an HNSW k-nearest-neighbour search per drained memory, and writes an edge for each neighbour clearing the cosine floor.
+
+Defaults: `similarity_threshold = 0.85`, `top_k = 5` neighbours per memory, `ef_search = 64`. Re-draining the same memory is safe — the link overwrites the existing row — and a memory forgotten between the enqueue and the drain produces no edges, because the deriver re-checks the tombstone.
+
+This deriver is why the graph retriever is not a no-op on a deployment that never calls `LINK`.
 
 **Used by.** `RECALL` (graph-aware re-ranking), `REASON` (analogy).
 
@@ -126,9 +170,9 @@ Each is detailed below.
 - "User says X" / Earlier "User said not-X".
 - Conflicting evidence.
 
-**Direction.** Symmetric in semantics, but stored as the agent's declaration. If A contradicts B, both directions could be added; v1 just adds one direction (the one the agent specified) and lets graph traversal handle the symmetry.
+**Direction.** Symmetric, and stored both ways. `A CONTRADICTS B` and `B CONTRADICTS A` are the same logical edge; the store writes both physical directions so a traversal from either end finds it without the reader knowing about symmetry.
 
-**Weight.** Strength of contradiction; typically 1.0.
+**Weight.** Strength of contradiction.
 
 **Auto-derivation.** Not auto-derived. Detecting contradiction requires natural-language understanding beyond what Brain does.
 
@@ -164,23 +208,23 @@ Each is detailed below.
 
 **Auto-derivation.** Not auto-derived. The agent provides reference edges when it observes one memory pointing at another.
 
-**Used by.** Various.
+**Used by.** Graph traversal and provenance walks.
 
 ### 2.8 PART_OF
 
 `source` is part of (a sub-component of) `target`.
 
 **Use cases.**
-- A specific observation is part of a larger episode.
-- A fact is part of a knowledge cluster.
+- A specific observation is part of a larger grouping the client maintains.
+- A fact is part of a knowledge cluster the client assembled.
 
 **Direction.** The part is the source; the whole is the target.
 
 **Weight.** Typically 1.0.
 
-**Auto-derivation.** Auto-derived during episodic chunking — when the consolidation worker identifies an episode, it adds `PART_OF` edges from each member episodic memory to the episode (which is itself a memory of kind `Consolidated`).
+**Auto-derivation.** None. `PART_OF` is **explicit-only**: no worker writes it. Brain has no notion of an "episode" — nothing identifies one, and no row groups memories under a parent. A client that wants hierarchy builds it with `LINK`.
 
-**Used by.** Hierarchical retrieval, episode reconstruction.
+**Used by.** Hierarchical retrieval a client has constructed for itself.
 
 ## 3. Why this set, this size
 
@@ -197,7 +241,7 @@ The chosen eight cover:
 - Logical: `CONTRADICTS`, `SUPPORTS`.
 - Structural: `REFERENCES`, `PART_OF`.
 
-The edge-kind set is fixed. User-defined edge types are deferred to a future version.
+The set of memory-to-memory kinds is fixed, and the expansion lever is elsewhere: a user declares a `relation_type` and gets a `Typed` edge between **entities** ([`08_relation.md`](08_relation.md)), sharing the same store. User-defined *memory-to-memory* kinds are not expressible.
 
 ## 4. Edge cardinality
 
@@ -208,31 +252,34 @@ A memory has:
 
 Practical limits:
 
-- A single memory can have up to 1000 outgoing edges (configurable). Memories with very many edges are unusual; the limit prevents abuse.
-- No limit on incoming edges (depends on what other memories choose to point at this one).
+- There is **no cap** on a memory's outgoing or incoming edge count. The auto-derivers bound what they write per memory (`top_k = 5` similarity neighbours, one temporal predecessor, a capped causal fan-out), so the degree a deployment reaches is bounded by its derivers and its clients' `LINK` calls, not by a refusal.
 
-Edges are **multi-edges** — multiple edges of the same kind between the same pair are allowed (with different weights, origins, or timestamps). In practice, Brain deduplicates same-kind edges added at the same time; multi-edges arise when the same connection is re-confirmed at different times.
+A memory-to-memory edge is **not** a multi-edge. `(source, kind, target)` is the storage key for the `Builtin` family, so writing the same triple twice overwrites the first row rather than adding a second; the re-confirmation keeps the newer weight and timestamp. Only a `Typed` relation can repeat between the same pair, because its key carries a `RelationId` to tell the instances apart.
 
-## 5. Edge identifiers
+## 5. Edge identity
 
-An `EdgeId` uniquely identifies an edge:
+A memory-to-memory edge has no separate id. It **is** its key:
 
 ```
-EdgeId = (source: MemoryId, target: MemoryId, kind: EdgeKind, edge_seq: u32)
+(source: NodeRef, kind: EdgeKindRef, target: NodeRef, disambiguator: [u8; 16])
 ```
 
-`edge_seq` distinguishes multi-edges. When an edge is added between (source, target, kind) and one already exists, the new edge gets the next `edge_seq`.
+The disambiguator is all-zero for `Builtin` and `Mentions` labels, and carries the `RelationId` for `Typed`. That is what lets several typed relations of one type share a `(from, to)` pair while keeping the builtin key a single row per triple.
 
-Edge ids aren't typically exposed to clients; clients see edges as part of memory records or graph-traversal results, not as standalone entities.
+Clients never name an edge directly; they see edges as part of memory records or graph-traversal results, with `(source, kind, target)` identifying each.
 
 ## 6. Edge persistence
 
-Edges live in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §4). Two indexes:
+Edges live in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §4), in **one table pair shared by every edge in Brain** — substrate memory edges, mention edges and typed relations alike. Both endpoints are a `NodeRef` (17 bytes: a tag plus the id), so the same structure holds `Memory → Memory`, `Memory → Entity` and `Entity → Entity`.
 
-- **By source.** Given a memory id, list all outgoing edges. This is the dominant access pattern.
-- **By target.** Given a memory id, list all incoming edges. Used during cleanup and bidirectional traversal.
+- **Forward**, keyed `(from, kind, to, disambiguator)`.
+- **Reverse**, keyed `(to, kind, from, disambiguator)`.
 
-The by-source index is the primary; the by-target index is maintained as a secondary.
+Neither is a pointer index into the other: both store the full `EdgeData`. The duplication costs under 64 bytes per edge and makes an incoming-edge scan one contiguous range read instead of a range read plus a point lookup per hit — worth roughly a halving of latency on a high-fan-in node.
+
+The key layout is 51 to 55 bytes, the variation being the label's own 1-to-5-byte encoding. Because `from` leads the forward key, both `all edges out of X` and `all edges out of X with label L` are prefix scans.
+
+One store for all three families is what makes graph traversal a single BFS, and gives recovery, the change feed and the FORGET cascade one structure to work over instead of three.
 
 ## 7. Edge lifecycle
 
@@ -246,10 +293,7 @@ Edges are created in three ways:
 
 ### 7.2 Mutation
 
-Edges are mostly immutable. The exceptions:
-
-- **Weight updates.** The weight of a `SIMILAR_TO` edge may be re-computed during index maintenance; same-kind edges may merge.
-- **Origin upgrades.** An auto-derived edge may be "upgraded" to explicit if the agent later asserts the same connection. The auto-derived edge is replaced by an explicit one.
+An edge row is replaced rather than patched. Because `(source, kind, target)` is the key, re-linking the same triple overwrites the row: the new weight, origin, `derived_by` and timestamp win. That is what makes the derivers idempotent — re-draining a memory rewrites the same edges rather than multiplying them — and it is also how an agent's explicit `LINK` takes over a connection a deriver had written, and the reverse.
 
 ### 7.3 Removal
 
@@ -257,7 +301,6 @@ Edges are removed:
 
 - When the source or target memory is forgotten and reclaimed (the edge no longer makes sense).
 - When the agent explicitly issues an `UNLINK` operation.
-- When the consolidation worker re-organizes the graph (removing stale `SIMILAR_TO` edges, etc.).
 
 Edges with a forgotten source are removed eagerly; edges with a forgotten target are detected lazily during traversal and filtered out.
 
@@ -272,23 +315,34 @@ Why the asymmetry: the forgotten memory's own edge rows are colocated and cheap 
 
 ## 9. Edge auto-derivation rules
 
+Four of the eight kinds have a deriver, and each is a **separate worker fed from the write path**, not a periodic scan. Each drains a per-shard channel the writer pushed into after commit, batches what it finds into a single `Write` of `Link` phases, and submits it through the unified write path — so every derived edge is WAL-durable, replayed on recovery, and published on the subscribe bus beside explicit ones. A full channel drops the enqueue with a warning; the encode itself never fails for a deriver's backpressure.
+
+| Kind | Deriver | Fed by | Config section |
+|---|---|---|---|
+| `SIMILAR_TO` | auto-edge | ENCODE, after the HNSW insert | `[workers.auto_edge]` |
+| `FOLLOWED_BY` | temporal-edge | ENCODE, after commit | `[workers.temporal_edge]` |
+| `CAUSED` | causal-edge | the extractor, after a causal statement commits | `[workers.causal_edge]` |
+| `DERIVED_FROM` | consolidation | its own clustering pass | `[workers] consolidation_interval_sec` |
+
+The first three each have an `enabled` switch defaulting true; setting it false removes the worker and its channel entirely.
+
+`CONTRADICTS`, `SUPPORTS`, `REFERENCES` and `PART_OF` have **no deriver** and are explicit-only. Detecting contradiction or support would need semantic judgement Brain does not make on the write path, and there is no episode concept for `PART_OF` to hang off.
+
 ### 9.1 SIMILAR_TO derivation
 
-The consolidation worker periodically scans memories and adds `SIMILAR_TO` edges between pairs whose similarity exceeds a threshold (default: 0.85). The number of edges added per memory is capped (default: 16).
-
-The trade-off: more `SIMILAR_TO` edges accelerate graph-aware traversal but increase storage. The default targets the "useful for navigation" middle.
+Per drained memory, one HNSW k-nearest-neighbour search; an edge per neighbour clearing `similarity_threshold` (default 0.85), up to `top_k` of them (default 5, the worker over-fetching by one to skip the memory itself). The search uses `ef_search` (default 64), and the cycle drains at most `batch_size` memories (default 256) to cap search bursts. More edges accelerate graph-aware traversal and cost storage; the defaults target the "useful for navigation" middle.
 
 ### 9.2 FOLLOWED_BY derivation
 
-Episodic memories within a small temporal window (default: 30 minutes) and the same session are linked by `FOLLOWED_BY` edges. Done by the consolidation worker as part of episode identification.
+One backward walk of the per-space timeline index per drained memory, finding the predecessor in the same space and session within `window_seconds` (default 1800) that also clears `topical_threshold` (default 0.4). The weight decays linearly over the gap, floored at `weight_min`. See §2.2 for the gates and what they are for.
 
-### 9.3 DERIVED_FROM derivation
+### 9.3 CAUSED derivation
 
-Required for every consolidated memory: the worker creates `DERIVED_FROM` edges from the new consolidated memory to each source episodic memory. Without these, provenance is lost.
+Fed by the extractor rather than by ENCODE: a committed statement whose predicate is in `whitelist_qnames` and whose confidence clears `min_confidence` (default 0.6) is handed over, and the deriver projects it onto cause-memory → effect-memory edges. See §2.1.
 
-### 9.4 PART_OF derivation
+### 9.4 DERIVED_FROM derivation
 
-When the consolidation worker identifies an episode and creates a `Consolidated` memory representing the episode, each member episodic memory gets a `PART_OF` edge to the consolidated one.
+Every consolidated memory gets one `DERIVED_FROM` edge per source memory, written by the consolidation worker in the same pass that creates it. Without them provenance is lost. A default deployment creates no consolidated memories, so it creates none of these either.
 
 ## 10. Edge queries
 
@@ -297,7 +351,7 @@ Common edge query patterns, exposed via the planner / executor:
 - "What memories did M cause?" → traverse outgoing `CAUSED`.
 - "What memories caused M?" → traverse incoming `CAUSED`.
 - "What's similar to M?" → traverse `SIMILAR_TO` (cheap; pre-computed).
-- "What's the episode containing M?" → traverse outgoing `PART_OF` to the unique consolidated parent.
+- "What is M part of?" → traverse outgoing `PART_OF`, for whatever hierarchy the client linked.
 - "What evidence supports M?" → traverse incoming `SUPPORTS`.
 - "What contradicts M?" → traverse incoming `CONTRADICTS`.
 

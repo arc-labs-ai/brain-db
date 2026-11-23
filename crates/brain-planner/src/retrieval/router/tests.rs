@@ -310,6 +310,57 @@ fn last_n_days_triggers_temporal_expression() {
     assert!(d.features.contains_temporal_expression);
 }
 
+#[test]
+fn iso_date_abutting_non_latin_text_triggers_temporal_expression() {
+    // No separator between the date and the surrounding script.
+    let d = route(&req_with_text("会議は2024-03-15でした"));
+    assert!(d.features.contains_temporal_expression);
+    assert!(d.temporal_pushdown);
+}
+
+#[test]
+fn numeral_and_marker_dates_trigger_temporal_expression() {
+    for text in [
+        "2024年5月3日の会議",
+        "2024年5月",
+        "2024년 5월 3일 회의",
+        "5月3日の会議",
+    ] {
+        let d = route(&req_with_text(text));
+        assert!(
+            d.features.contains_temporal_expression,
+            "{text} is a temporal cue"
+        );
+        assert!(d.temporal_pushdown, "{text} must push the time predicate");
+    }
+}
+
+#[test]
+fn bare_numerals_are_not_temporal_cues() {
+    // The last two carry a date marker, but the numeral abutting it is a
+    // longer run than a year or a month.
+    for text in [
+        "budget 20245",
+        "room 12345",
+        "no dates here",
+        "ticket 12024年",
+        "lot 112月3日",
+    ] {
+        let d = route(&req_with_text(text));
+        assert!(
+            !d.features.contains_temporal_expression,
+            "{text} is not a temporal cue"
+        );
+    }
+}
+
+#[test]
+fn exact_id_abutting_non_latin_text_is_detected() {
+    let d = route(&req_with_text("課題ABC-123です"));
+    assert!(d.features.contains_exact_id);
+    assert_eq!(d.query_class, QueryClass::ExactTerm);
+}
+
 // ---------------------------------------------------------------------------
 // E1 — Empty cue text + entity anchor only.
 //

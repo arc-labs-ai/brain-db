@@ -1,46 +1,37 @@
 //! Process-global retrieval tuning, sourced from deploy config.
 //!
-//! A handful of deploy-time retrieval toggles (rank-fusion strategy, the HyPE
-//! RRF join, occupancy-scaled `ef_search`, result autocut) are read deep in
-//! the read path — inside the planner's fusion step, the semantic retriever,
-//! and the RECALL handler — none of which carries the server's parsed config.
-//! They used to be read there via bespoke `BRAIN_*` environment variables,
-//! which violated the single-source config rule (structured TOML, with the
-//! generic `BRAIN__SECTION__FIELD` parser as the only env override).
+//! A handful of deploy-time retrieval toggles (occupancy-scaled `ef_search`
+//! and the lexical stemming language) are read deep in the read path — inside
+//! the semantic retriever and lexical analyzer — neither of which carries the
+//! server's parsed config.
 //!
-//! These are genuinely process-global deploy knobs — they never vary per
-//! request or per shard — so they live here as a read-only [`RetrievalTuning`]
-//! installed once at server boot from the `[retrieval]` TOML section and read
-//! at the call sites. Callers that never install it (unit tests, non-server
-//! tools) transparently get [`RetrievalTuning::default`], which reproduces the
-//! previous env-unset behaviour exactly (RRF fusion; every gate off).
+//! These are process-global deploy knobs — they never vary per request or per
+//! shard — so they live here as a read-only [`RetrievalTuning`] installed once
+//! at server boot from the `[retrieval]` TOML section and read at the call
+//! sites. Callers that never install it (unit tests, non-server tools) get
+//! [`RetrievalTuning::default`]: every gate off, English stemming.
 
 use std::sync::OnceLock;
 
 /// Deploy-time retrieval tuning. Read-only after [`install`](RetrievalTuning::install).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetrievalTuning {
-    /// Rank-fusion strategy: `"rrf"` (default, score-scale-invariant), or the
-    /// score-aware `"relative"` / `"zscore"` strategies. Parsed by the planner
-    /// (the [`FusionMethod`](../../brain_planner) enum lives there); an
-    /// unrecognized value falls back to RRF, matching the prior env behaviour.
-    pub fusion_method: String,
-    /// HyPE joins the semantic lane as its own RRF rank list rather than a
-    /// non-displacing append. Default `false`.
-    pub hype_rrf: bool,
     /// Scale `ef_search` by index occupancy on the memory probe. Default `false`.
     pub ef_occupancy_scaling: bool,
-    /// Relative-drop autocut of the ranked result tail. Default `false`.
-    pub autocut: bool,
+    /// Stemming language for the lexical lane's word tokens, by Snowball
+    /// language name, or `"none"` to index words in their lowercased surface
+    /// form. Read by the tantivy analyzer, which applies it on both the index
+    /// and the query side; any name that is not a supported language stems
+    /// nothing. Unsegmented scripts are tokenised as character bigrams and are
+    /// never stemmed, whatever this is set to. Default `"english"`.
+    pub lexical_language: String,
 }
 
 impl Default for RetrievalTuning {
     fn default() -> Self {
         Self {
-            fusion_method: "rrf".to_string(),
-            hype_rrf: false,
             ef_occupancy_scaling: false,
-            autocut: false,
+            lexical_language: "english".to_string(),
         }
     }
 }
@@ -57,7 +48,7 @@ impl RetrievalTuning {
     }
 
     /// The active tuning, or defaults if none was installed (tests / non-server
-    /// callers). The default reproduces the historical env-unset behaviour.
+    /// callers).
     #[must_use]
     pub fn active() -> &'static RetrievalTuning {
         RETRIEVAL_TUNING.get_or_init(RetrievalTuning::default)

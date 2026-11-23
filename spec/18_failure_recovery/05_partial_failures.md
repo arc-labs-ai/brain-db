@@ -6,13 +6,11 @@ When some shards or components fail but others continue.
 
 Brain's design assumes failures are local. A failure in one shard shouldn't take down others.
 
-In single-node deployments:
+Brain is a single node, so "local" means per shard:
 - One shard may have issues; others continue.
-- The connection layer continues serving requests for healthy shards.
+- The connection layer keeps serving requests bound to live shards.
 
-In future clustered deployments:
-- One node may fail; others continue.
-- Replicas (with replication enabled) take over.
+**There is no node tier.** Clustering, replication and failover are not shipped and not planned, so the process is the outermost failure boundary and a lost process is a lost node.
 
 ## 2. Single-shard failure
 
@@ -23,58 +21,52 @@ A shard becomes unhealthy:
 - Hung worker.
 
 Behavior:
-- Operations targeting that shard fail with `ShardUnavailable`.
-- Operations on other shards continue normally.
-- Brain may attempt to recover the shard (restart its tasks).
+- Operations bound to that shard fail with `ShardUnavailable`.
+- Operations on other shards continue normally, **except** a namespace-wide recall, which is fail-closed and fails whole (§8).
+- **Brain does not attempt to recover the shard.** There is no in-process restart of a shard's executor and no watchdog; a dead shard thread stays dead until the process restarts (§6).
 
 ## 3. The "shard health" detection
 
-Each shard has a health state:
+**Shard health is binary, and it is reported for the node, not per shard.** There is no five-state health enum: `ShardHandle::is_alive` is the only health signal, and `GET /readyz` aggregates it — ready iff there is at least one shard and **every** shard's executor is still draining requests (`crates/brain-server/src/admin/handlers/readyz.rs:1-17`):
 
 ```
-Healthy: all systems normal.
-Degraded: minor issues but operational.
-Unhealthy: significant issues; some operations fail.
-Failed: all operations fail.
-Recovering: restarting / replaying WAL.
+GET /readyz  -> 200 {"ready":true,"shards":4,"alive":4}
+             -> 503 {"ready":false,"shards":4,"alive":3}
 ```
 
-Brain's health endpoint returns per-shard state.
+`GET /healthz` is narrower still: it answers for the admin accept loop, not for any shard.
+
+`GET /v1/shards` enumerates the configured shards and their ids and **carries no health field at all** (`crates/brain-server/src/admin/handlers/shard/list.rs`). So a reader cannot learn *which* shard died from the admin surface — only that one did, from `/readyz` flipping to `503`, and which one from the shard-scoped log line. A load balancer or orchestrator is the intended consumer: `/readyz` going red drains the node rather than routing requests that cannot be served.
 
 ## 4. Per-shard recovery
 
-For a failed shard:
+**Brain performs none of this.** There is no automatic shard recovery: a shard whose executor thread has died is not restarted, not quarantined, and not re-enabled by anything inside the process.
+
+What actually happens:
 
 ```
-1. Detect via health check failure.
-2. Stop operations on that shard.
-3. Capture diagnostics (logs, profile).
-4. Attempt recovery:
-   a. Restart shard's executor.
-   b. Replay WAL.
-   c. Verify health.
-5. If successful: re-enable.
-6. If unsuccessful: keep disabled, alert.
+1. The shard's executor stops draining its channel.
+2. /readyz flips to 503 for the whole node.
+3. Requests bound to that shard fail with ShardUnavailable; a
+   namespace-wide recall fails whole (fail-closed).
+4. An operator or orchestrator restarts the PROCESS.
+5. Startup replays every shard's WAL independently and rebuilds
+   each shard's derived indexes.
 ```
 
-Brain can recover automatically; operator review confirms.
+Diagnostics are available before the restart through `POST /v1/diagnostics/profile` and `POST /v1/diagnostics/debug-snapshot`, and the recovery unit is the process, not the shard (§6).
 
 ## 5. The "shard quarantine"
 
-If a shard is repeatedly failing:
+**Not shipped.** There is no quarantine state, no repeated-failure counter and no escalation: no `quarantine` mechanism exists anywhere in the engine.
 
-```
-1. Mark as quarantined.
-2. New operations to it fail fast.
-3. Brain doesn't keep retrying restart.
-4. Alert escalates.
-```
-
-Quarantine prevents repeated failures from cascading.
+The behaviour a quarantine would provide is partly there by accident of the design: Brain never retries a shard restart, because it never restarts one, so a repeatedly-failing shard cannot produce a restart loop. Requests to a dead shard fail fast with `ShardUnavailable` because its channel is closed, not because anything marked it.
 
 ## 6. Operator-triggered shard restart
 
-Restarting a single shard's executor in place (WAL replay brings it back up, without touching the other shards) is **not exposed as a dedicated admin route today** (planned, post-v1). Today the operator-level recovery unit is a full process restart, which replays every shard's WAL independently; a single shard whose executor task has died is surfaced by `GET /v1/shards` (and `/readyz`) so it can be acted on. A per-shard in-place restart route is a future convenience, not a correctness requirement.
+Restarting a single shard's executor in place — WAL replay bringing it back without touching the other shards — is **not exposed, and not implemented**. The operator-level recovery unit is a full process restart, which replays every shard's WAL independently.
+
+A dead executor is surfaced by `GET /readyz` flipping to `503`, and nowhere else on the admin surface: `GET /v1/shards` reports ids, not health (§3). A per-shard in-place restart would be a convenience, not a correctness requirement — the process restart is already correct.
 
 If the issue is transient (e.g., a stuck task), restart resolves it.
 
@@ -90,31 +82,34 @@ Clients can:
 - Fall back to other shards (if data spans).
 - Surface to user.
 
-## 8. Cross-shard fan-out partial failure
+## 8. Cross-shard fan-out: fail-closed, never partial
 
-For multi-shard operations (rare):
+A namespace-wide RECALL fans the candidate gather out to **every** shard in parallel, merges the pools, and shapes once on the coordinator shard.
+
+If any shard's gather errors, **the whole read fails**:
 
 ```
-shards 0, 1, 2 → operations
-shard 1 fails
+shards 0, 1, 2 -> gather
+shard 1 errors
 
-Result: partial response with shards 0 and 2's data, error indicating shard 1 unavailable.
+Result: one error frame. ShardUnavailable if the shard is no longer
+        accepting requests; otherwise the shard's own error.
 ```
 
-The response includes a `partial: true` flag. The client decides:
-- Use the partial data.
-- Wait for shard 1 recovery.
-- Surface as failure.
+There is **no `partial: true` flag** on any response, and no partial answer. This is deliberate: a partial result would silently drop a shard's spaces, and the caller would have no way to know which of a tenant's memories were not considered. The tenant wall is enforced per shard on the way in, so the fan-out can never gather another tenant's rows either (`crates/brain-server/src/network/dispatch.rs:1000-1056`).
+
+The client's options are therefore retry or surface the failure. There is nothing to salvage from the response.
 
 ## 9. The "graceful degradation" pattern
 
 Some features can degrade gracefully:
 
-- index maintenance worker stuck → recall quality slowly drops; alerts.
-- Consolidation worker stuck → no new Consolidated memories; episodic still works.
-- Decay worker stuck → salience doesn't decay; functional, but slowly accumulating.
+- Index maintenance worker stuck → tombstones accumulate in the HNSW and recall quality drifts down. Nothing alerts on it: the detection is the tombstone ratio the stuck worker was supposed to be reading, and `brain_hnsw_recall_estimate` is never emitted.
+- Decay worker stuck → salience stops decaying. Functional; decay clamps at `SALIENCE_FLOOR = 0.05` and erases nothing either way, so a stuck decay worker loses no data.
+- Extractor / derivation workers stuck → memories are stored and recallable, but the typed graph stops growing. This is the one with user-visible consequence, because statements and relations stop appearing for new writes.
+- Consolidation worker stuck → no effect in a default deployment. `[summarizer] backend = "disabled"` in the shipped image and a backend needs a feature-gated build, so no `Consolidated` memory is ever produced regardless.
 
-These don't break operations; they just stop progress on background work.
+None of these breaks a request; they stop progress on background work.
 
 ## 10. Overload is queueing, not shedding
 
@@ -132,11 +127,11 @@ That is a deliberate trade. Shedding converts a capacity problem into a correctn
 
 If the embedder fails (model unavailable, OOM, etc.):
 
-- ENCODE operations fail (need to embed).
-- RECALL operations may succeed (with cached cue) or fail (cache miss).
-- Other operations continue (they don't need embedding).
+- A text ENCODE fails; `ENCODE_VECTOR_DIRECT` does not, because the caller supplied the vector.
+- A RECALL succeeds on a cached cue and fails on a cache miss.
+- Reads by id, graph traversals and the registry verbs are unaffected.
 
-The embedder's failure doesn't take down Brain.
+The model is loaded once per process and shared by every shard, so an embedder failure is node-wide rather than per shard — but it does not take the node down: everything that does not need an embedding keeps serving.
 
 ## 12. Storage failure isolation
 
@@ -172,32 +167,31 @@ Workers are independent; one failure doesn't cascade.
 
 For each failure type, the blast radius:
 
-| Failure | Blast Radius |
+| Failure | Blast radius |
 |---|---|
-| One shard's worker | One shard's worker |
-| One shard's executor | One shard |
-| One shard's storage | One shard |
-| Embedder | All shards' encodes |
-| Connection layer | All clients |
-| Process | All shards |
-| Machine | All shards on this machine |
-| Region (future versions) | All shards in this region |
+| One shard's worker | that worker's background job, on that shard |
+| One shard's executor | that shard — plus every namespace-wide recall, which is fail-closed (§8) |
+| One shard's storage | that shard, same caveat |
+| Embedder | every shard's text ENCODE and every cache-missing RECALL |
+| Connection layer | all clients |
+| Process | everything |
+| Machine | everything |
 
-Smaller blast radius = better resilience.
+The process is the outermost row because Brain is a single node: there is no region tier, and nothing survives the machine except the snapshots already shipped off it.
 
 ## 16. The "recovery timeline"
 
 For each failure type, expected recovery:
 
-| Failure | Recovery Time |
+| Failure | Recovery |
 |---|---|
-| Worker crash | Auto-restart in seconds |
-| Shard executor crash | Restart in 10s of seconds |
-| Brain process crash | Auto-restart by supervisor + WAL replay |
-| Hardware failure | Hours (replacement + restore) |
-| Disaster | Hours to days (DR procedures) |
+| Worker crash | the scheduler's next cycle for that worker |
+| Shard executor crash | **a process restart.** Brain does not restart a shard (§4) |
+| Brain process crash | a supervisor restart, plus WAL replay and the index rebuilds of [`02_crash_recovery.md`](02_crash_recovery.md) §11 |
+| Hardware failure | replacement, then an offline restore on the new machine |
+| Disaster | the procedures in [`06_disaster_recovery.md`](06_disaster_recovery.md) |
 
-Knowing these helps set SLAs.
+The times are not in this table on purpose: the only one Brain determines is the startup replay-and-rebuild, and its targets are in [`02_crash_recovery.md`](02_crash_recovery.md) §11, unmeasured. The rest are the operator's provisioning and transfer times.
 
 ## 17. The "reduce coupling" principle
 
@@ -209,25 +203,19 @@ Brain reduces coupling across components:
 
 When something fails, only its dependents fail. Most of Brain keeps working.
 
-## 18. The "circuit breakers" use
+## 18. Dependency failure, without circuit breakers
 
-For dependencies (embedder, possibly external services):
+**There is no circuit breaker anywhere in the engine** — no such mechanism exists for the embedder, for a provider API, or for anything else. A failing dependency fails each call that reaches it; nothing opens a circuit to stop calls from being made.
 
-- Wrap calls in circuit breakers.
-- Fail fast when the dependency is down.
-- Don't pile up backpressure.
+What bounds the damage instead is admission, not tripping: the per-shard in-flight bound caps how many requests can be waiting on a dependency at once, and the derivation and LLM byte budgets cap what the background stages hold. So a slow dependency shows up as latency against a fixed ceiling rather than as unbounded pile-up.
 
-This prevents one dependency from cascading into node-wide issues.
+The one dependency-shaped refusal that does exist is a precondition, not a breaker: a namespace with no registered LLM credential is refused at ENCODE with `LlmCredentialMissing`, before the write lands.
 
 ## 19. The "isolated test" pattern
 
-In testing:
+The pattern: inject a failure into one component, verify the others keep serving, verify recovery once it clears.
 
-- Inject failures into one component.
-- Verify others continue.
-- Verify recovery once the injected failure clears.
-
-These tests catch coupling that wasn't intended.
+What exists of it: `crates/brain-storage/tests/io_fault.rs` faults the metadata sink during recovery and checks the error propagates with nothing half-applied, and `crates/brain-server/tests/recall_chaos.rs` tears a shard down with a recall in flight and checks the client sees a clean failure inside a bounded window rather than a hang. Component-level injection against a *running* node is not covered; see [`07_chaos_testing.md`](07_chaos_testing.md).
 
 ## 20. The user-facing partial-failure semantics
 

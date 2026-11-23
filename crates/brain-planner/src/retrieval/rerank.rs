@@ -1,17 +1,18 @@
 //! Cross-encoder rerank pass over RRF-fused candidates.
 //!
-//! Sits between the RRF fusion stage and the post-fusion filter
-//! chain. Rerank is first-class and always-on: whenever the
-//! cross-encoder is loaded on the shard, the executor pulls the top
-//! fused candidates' text from the per-shard `texts` table, calls
-//! `CrossEncoder::score_pairs`, and re-sorts by relevance. The
-//! filter chain then runs over the reranked list as usual. There is
-//! no per-request toggle — the only control is the deploy-time
-//! `config.rerank.enabled` load gate.
+//! Sits between the RRF fusion stage and the post-fusion filter chain.
+//! Whenever the cross-encoder is loaded on the shard, the executor
+//! pulls the top fused candidates' text from the per-shard `texts`
+//! table, calls `CrossEncoder::score_pairs`, and re-sorts by relevance.
+//! The filter chain then runs over the reranked list as usual.
 //!
-//! When no cross-encoder is available (operator opted out, or the
-//! model isn't bootstrapped on disk), the executor never reaches
-//! this module and the RRF-only ordering is preserved.
+//! There is no per-request toggle. Rerank runs only when the shard
+//! loaded a cross-encoder, which needs **both** `config.rerank.enabled`
+//! — off by default — **and** the bge-reranker-base weights present on
+//! disk, discovered from `BRAIN_RERANK_MODEL_DIR` or the XDG model
+//! path. Either one missing means no cross-encoder, the executor never
+//! reaches this module, and the RRF-only ordering is what the caller
+//! gets.
 
 use brain_index::RankedItemId;
 
