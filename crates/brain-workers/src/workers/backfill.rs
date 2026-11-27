@@ -280,23 +280,27 @@ impl BackfillWorker {
             return Ok(None);
         }
 
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Internal(format!("backfill read_txn: {e}")))?;
-        let table = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Internal(format!("backfill open MEMORIES_TABLE: {e}")))?;
-        let mut iter = table
-            .range(memory_key_from(lo)..=memory_key_from(hi))
-            .map_err(|e| WorkerError::Internal(format!("backfill range: {e}")))?;
-        if let Some(entry) = iter.next() {
-            let (k, _) = entry.map_err(|e| WorkerError::Internal(format!("backfill iter: {e}")))?;
-            let key_bytes = k.value();
-            let raw = u128::from_be_bytes(key_bytes);
-            return Ok(Some(MemoryId::from_raw(raw)));
+        let mut next = None;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Internal(format!("backfill read_txn: {e}")))?;
+            let table = rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Internal(format!("backfill open MEMORIES_TABLE: {e}")))?;
+            let mut iter = table
+                .range(memory_key_from(lo)..=memory_key_from(hi))
+                .map_err(|e| WorkerError::Internal(format!("backfill range: {e}")))?;
+            if let Some(entry) = iter.next() {
+                let (k, _) =
+                    entry.map_err(|e| WorkerError::Internal(format!("backfill iter: {e}")))?;
+                let candidate = MemoryId::from_raw(u128::from_be_bytes(k.value()));
+                if next.map_or(true, |current| candidate < current) {
+                    next = Some(candidate);
+                }
+            }
         }
-        Ok(None)
+        Ok(next)
     }
 
     fn advance_cursor(&self, just_processed: MemoryId) {
@@ -354,7 +358,9 @@ impl BackfillWorker {
         dry_run: bool,
         now_ns: u64,
     ) -> Result<ItemOutcome, WorkerError> {
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        // Checkpoints are shard-level state and deliberately stay in the
+        // shared store; the memory rows above are the per-namespace sweep.
+        let metadata = ctx.ops.executor.stores.shared();
 
         // Resume / skip-check via rtxn.
         let rtxn = metadata
@@ -519,7 +525,97 @@ fn now_unix_nanos() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::ExtractorId;
+    use brain_core::{ExtractorId, MemoryKind, NamespaceId, SessionId, SpaceId};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
+
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_planner::SharedMetadataDb;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    struct NoopDispatcher;
+    impl Dispatcher for NoopDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    /// This worker reads two stores and the split is load-bearing: the memory
+    /// rows it sweeps are per-namespace, while its per-pair checkpoints are
+    /// shard-level state and stay in the shared store. A fixture that conflates
+    /// them seeds rows the sweep never visits, or asserts checkpoints in a file
+    /// the worker never writes.
+    struct Fixture {
+        _dir: TempDir,
+        /// Where a memory row goes, per namespace.
+        stores: NamespaceStores,
+        /// Where the worker's checkpoints go.
+        shard: SharedMetadataDb,
+        ctx: WorkerContext,
+    }
+
+    impl Fixture {
+        fn store(&self, namespace: NamespaceId) -> SharedMetadataDb {
+            self.stores.get(namespace).unwrap()
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = crate::test_support::shard_fixture(
+            dir.path(),
+            Arc::new(NoopDispatcher) as Arc<dyn Dispatcher>,
+        );
+        let stores = fx.executor.stores.clone();
+        let shard = fx.shard.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        Fixture {
+            _dir: dir,
+            stores,
+            shard,
+            ctx: WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+        }
+    }
+
+    fn seed_memory(metadata: &SharedMetadataDb, id: MemoryId, namespace: NamespaceId) {
+        let row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            SpaceId::default(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            1_700_000_000_000_000_000,
+        );
+        let wtxn = metadata.write_txn().unwrap();
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), row)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
 
     #[test]
     fn submit_enqueues_request_idempotently() {
@@ -668,5 +764,39 @@ mod tests {
         let p = w.progress();
         assert!(!p.running);
         assert_eq!(p.completed, 0);
+    }
+
+    #[test]
+    fn dry_run_processes_memories_in_two_namespaces() {
+        let fx = fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.shard);
+        let memory_a = MemoryId::pack(100, SessionId::DEFAULT.into(), 0);
+        let memory_b = MemoryId::pack(101, SessionId::DEFAULT.into(), 0);
+        seed_memory(&fx.store(namespace_a), memory_a, namespace_a);
+        seed_memory(&fx.store(namespace_b), memory_b, namespace_b);
+
+        let worker = BackfillWorker::new();
+        let request = BackfillRequest::new(BackfillRange::All, vec![ExtractorId(1)]).dry_run();
+        worker.submit(request);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(worker.drive_one_batch(&fx.ctx)).unwrap(), 2);
+
+        let progress = worker.progress();
+        assert_eq!(progress.completed, 2);
+        assert_eq!(progress.last_processed_memory_id, Some(memory_b));
+        // Checkpoints are shard-level, so this reads the shared store.
+        let rtxn = fx.shard.read_txn().unwrap();
+        for memory_id in [memory_a, memory_b] {
+            let checkpoint = worker_checkpoints::get(
+                &rtxn,
+                WORKER_ID,
+                &item_key_for(memory_id, ExtractorId(1).raw()),
+            )
+            .unwrap();
+            assert!(checkpoint.is_some_and(|row| row.is_completed()));
+        }
     }
 }

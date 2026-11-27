@@ -22,7 +22,7 @@ use brain_core::{
 use brain_metadata::attribution::{
     attribution_admits, memory_binding, person_anchors, AttributionVerdict, MemoryBinding,
 };
-use brain_metadata::entity::ops::entity_put;
+use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{
@@ -57,11 +57,15 @@ fn put_entity(db: &redb::Database, name: &str) -> EntityId {
 fn put_typed_entity(db: &redb::Database, name: &str, entity_type: EntityTypeId) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.begin_write().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(id, entity_type, name.into(), name.into(), T0),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -122,10 +126,14 @@ fn write_statement(
         brain_core::SubjectRef::Entity(subject),
         pid,
         object,
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         1.0,
         // confidence_milli = 0 suppresses the noisy-OR aggregation path.
         EvidenceRef::inline_from_slice(&[EvidenceEntry {
             memory_id: memory,
+            writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: T0,
             extractor_id: ExtractorId::default(),
@@ -348,3 +356,11 @@ fn a_statement_in_another_space_does_not_bind() {
         "another space's statement is invisible here"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

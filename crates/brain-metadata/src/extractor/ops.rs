@@ -50,7 +50,7 @@ fn scope_get_rtxn(
 ) -> Result<Option<u32>, ExtractorOpError> {
     let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -69,7 +69,7 @@ fn scope_get_exact_wtxn(
     space: [u8; 16],
 ) -> Result<Option<u32>, ExtractorOpError> {
     let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-    let got = idx.get(&(qname, space))?.map(|g| g.value());
+    let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
 
@@ -78,7 +78,7 @@ fn scope_get_exact_wtxn(
 ///
 /// The row is gone, so the entry naming it must go — and ONLY that entry.
 /// One qname can have SEVERAL rows, one per scope that declared it, so
-/// clearing every `(qname, *)` entry would orphan a sibling scope's row: the
+/// clearing every entry for the qname would orphan a sibling scope's row: the
 /// row would survive with nothing resolving to it, and that scope's
 /// declaration would silently disappear.
 fn scope_remove_entry(
@@ -89,17 +89,17 @@ fn scope_remove_entry(
     let owned: Vec<[u8; 16]> = {
         let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
         let mut out = Vec::new();
-        for entry in idx.range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))? {
+        for entry in idx.iter()? {
             let (k, v) = entry?;
-            if v.value() == id {
-                out.push(k.value().1);
+            if k.value().1 == qname && v.value() == id {
+                out.push(k.value().0);
             }
         }
         out
     };
     let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
     for sp in owned {
-        idx.remove(&(qname, sp))?;
+        idx.remove(&(sp, qname))?;
     }
     Ok(())
 }
@@ -176,7 +176,7 @@ pub fn extractor_intern(
     }
     {
         let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &next_id_raw)?;
+        idx.insert(&(space, q.as_str()), &next_id_raw)?;
     }
     Ok(ExtractorId::from(next_id_raw))
 }
@@ -356,7 +356,7 @@ pub fn extractor_list_resolved(
         let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
         for entry in idx.iter()? {
             let (k, _) = entry?;
-            let (qname, _) = k.value();
+            let (_, qname) = k.value();
             // A qname is `<namespace>:<name>`, so the part before the first
             // colon is the declaring tenant.
             let Some((declaring, _)) = qname.split_once(':') else {
@@ -408,11 +408,11 @@ pub fn extractor_drop_declared(
         let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
         let t = wtxn.open_table(EXTRACTORS_TABLE)?;
         let mut out = Vec::new();
-        for entry in idx.iter()? {
+        for entry in idx.range((space, "")..)? {
             let (k, v) = entry?;
-            let (q, sp) = k.value();
-            if sp != space {
-                continue;
+            let (ksp, q) = k.value();
+            if ksp != space {
+                break;
             }
             let id = v.value();
             let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -786,6 +786,57 @@ mod tests {
 
     /// A retired extractor id is never reissued, so audit rows cannot be
     /// recredited to a different extractor.
+    /// A replace narrows to the scope it names. Dropping one space's
+    /// extractors leaves the namespace base's and every sibling space's
+    /// standing, whichever side of the named space their ids fall on.
+    #[test]
+    fn dropping_one_spaces_extractors_leaves_every_other_scope_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        for scope in [
+            DeclScope::base("acme"),
+            DeclScope::space("acme", [1u8; 16]),
+            DeclScope::space("acme", TEAM),
+            DeclScope::space("acme", OTHER_TEAM),
+        ] {
+            extractor_intern(
+                &wtxn,
+                scope,
+                "shared",
+                ExtractorKind::Pattern,
+                1,
+                b"blob".to_vec(),
+                0,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            extractor_drop_declared(&wtxn, DeclScope::space("acme", TEAM)).unwrap(),
+            1,
+            "a space replace removed more than the space's own declaration"
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
+        assert!(
+            idx.get(&(TEAM, "acme:shared")).unwrap().is_none(),
+            "the named space's extractor declaration survived its replace"
+        );
+        for (space, label) in [
+            (SPACE_BASE, "the namespace base"),
+            ([1u8; 16], "a space below the named one"),
+            (OTHER_TEAM, "a space above the named one"),
+        ] {
+            assert!(
+                idx.get(&(space, "acme:shared")).unwrap().is_some(),
+                "{label}'s extractor declaration was removed by another space's replace"
+            );
+        }
+    }
+
     #[test]
     fn dropping_an_extractor_retires_its_identifier() {
         let dir = tempfile::tempdir().unwrap();
@@ -890,7 +941,7 @@ mod tests {
                 {
                     let q = qname("acme", name);
                     let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
+                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
                 }
             }
             wtxn.commit().unwrap();

@@ -14,7 +14,8 @@
 //!   `cfg.server.admin_addr`; `config/dev.toml` binds `127.0.0.1:9092`,
 //!   loopback): every `/v1/*` route (snapshots, rebuild, backfill,
 //!   workers, config, audit, api-keys, spaces, memories, shards,
-//!   schema review, diagnostics). Operationally sensitive and the
+//!   schema review, diagnostics, subject erasure and legal holds).
+//!   Operationally sensitive and the
 //!   bootstrap channel for minting data-plane API keys, so every `/v1/*`
 //!   request is gated on the operator admin secret (`[admin] token` /
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
@@ -30,9 +31,10 @@
 
 #![cfg(target_os = "linux")]
 
-mod handlers;
+pub mod handlers;
 mod query;
 mod router;
+mod subject_eraser;
 mod util;
 
 use std::io;
@@ -96,6 +98,14 @@ pub struct AdminState {
     /// that mount only `admin` need not mount `logging`). `Some` in
     /// production; `None` in the test harness.
     pub apply_log_level: Option<ApplyLogLevel>,
+    /// Drives §9a's subject erasure and §8's legal holds against the shard
+    /// that owns the row store and the keystore.
+    ///
+    /// `None` is a deployment that cannot record a destruction, and every
+    /// erasure and hold route then answers `503` naming that. A deletion
+    /// guarantee that cannot be honoured must not be offered, so nothing
+    /// here degrades to a soft answer.
+    pub subject_eraser: Option<Arc<dyn handlers::erasure::SubjectEraser>>,
 }
 
 /// Callback that applies a log level to the running subscriber. `Send +
@@ -110,11 +120,16 @@ impl AdminState {
         config: Arc<Config>,
         request_metrics: Arc<RequestMetrics>,
         auth_store: Arc<AuthStore>,
+        keys: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
     ) -> Self {
         let started_at_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let eraser = Arc::new(subject_eraser::StoreSubjectEraser::new(
+            shards.clone(),
+            keys,
+        ));
         Self {
             started_at: Instant::now(),
             started_at_unix_secs,
@@ -126,7 +141,9 @@ impl AdminState {
             auth_store,
             config_path: None,
             apply_log_level: None,
+            subject_eraser: None,
         }
+        .with_subject_eraser(eraser)
     }
 
     /// Wire the live-config-reload dependencies: the path the config was
@@ -139,6 +156,20 @@ impl AdminState {
     pub fn with_reload(mut self, config_path: PathBuf, apply_log_level: ApplyLogLevel) -> Self {
         self.config_path = Some(config_path);
         self.apply_log_level = Some(apply_log_level);
+        self
+    }
+
+    /// Wire the driver §9a's erasure and §8's holds run against.
+    ///
+    /// Supplied by whoever opened the shard's row store and keystore, since
+    /// those are the only handles that can record a destruction. Without it
+    /// the erasure and hold routes refuse rather than report success.
+    #[must_use]
+    pub fn with_subject_eraser(
+        mut self,
+        eraser: Arc<dyn handlers::erasure::SubjectEraser>,
+    ) -> Self {
+        self.subject_eraser = Some(eraser);
         self
     }
 

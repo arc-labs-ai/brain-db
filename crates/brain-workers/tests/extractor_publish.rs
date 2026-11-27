@@ -20,7 +20,6 @@ use brain_extractors::{
     ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     ExtractorRegistry,
 };
-use brain_index::{IndexParams, SharedHnsw};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::llm_cache::LlmCacheDb;
@@ -28,9 +27,8 @@ use brain_metadata::tables::extractor_audit::{
     pipeline_status, record_extracted, tier_status, ExtractorItemCounts,
     ExtractorPipelineAuditEntry,
 };
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_protocol::shared::enums::{
     EventType, StageAuditStatus, StageHypePayload, StageKind, StageOutcome, StagePayload,
 };
@@ -70,24 +68,50 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Make a memory eligible for the durable extractor cycle: write
-    /// its text into `TEXTS_TABLE` and durably enqueue it, both in one
-    /// commit (mirrors `apply_upsert_memory`), then nudge the worker's
-    /// wakeup channel. The worker reads its work from the durable
-    /// queue + TEXTS_TABLE, not from the channel payload.
+    /// Make a memory eligible for the durable extractor cycle: write its
+    /// `MEMORIES_TABLE` row and its text into `TEXTS_TABLE` and durably
+    /// enqueue it, all in one commit (mirrors `apply_upsert_memory`), then
+    /// nudge the worker's wakeup channel. The worker reads its work from the
+    /// durable queue + TEXTS_TABLE, not from the channel payload.
+    ///
+    /// The memory row is not optional. The apply pass resolves a memory's
+    /// owning scope and its mention subject from that row, so a queued memory
+    /// with no row is abandoned with nothing extracted — which a test then
+    /// reads as the pipeline dropping candidates. Real ENCODE always writes
+    /// the row before it enqueues; a synthetic id has to be planted the same
+    /// way, and [`seed_memory_row`] says so.
     fn enqueue(&self, memory_id: MemoryId, text: &str) {
-        use brain_metadata::tables::text::TEXTS_TABLE;
-        let wtxn = self.metadata.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&memory_id.to_be_bytes(), text.as_bytes()).unwrap();
+        use brain_metadata::tables::memory::MEMORIES_TABLE;
+        // A test that planted the row itself owns the space it chose, so this
+        // fills a gap and never overwrites a choice.
+        let already = {
+            let rtxn = self.metadata.read_txn().unwrap();
+            let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            t.get(&memory_id.to_be_bytes()).unwrap().is_some()
+        };
+        if !already {
+            seed_memory_row(&self.metadata, memory_id, SpaceId::default());
         }
+        let wtxn = self.metadata.write_txn().unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            self.metadata.subject_keys(),
+            memory_id,
+            text.as_bytes(),
+        )
+        .unwrap();
         brain_metadata::extraction_queue_enqueue(&wtxn, memory_id, now_unix_nanos()).unwrap();
         wtxn.commit().unwrap();
         // Wakeup hint only — contents ignored by the worker.
         let _ = self.extractor_tx.send((memory_id, Arc::from(text)));
     }
 }
+
+/// Builds a [`HypeGenerator`] over a store and a shard root the fixture owns.
+type HypeFactory<'a> = &'a dyn Fn(
+    brain_planner::executor::context::NamespaceStores,
+    &tempfile::TempDir,
+) -> HypeGenerator;
 
 fn build_fixture_with_registry(registry: ExtractorRegistry) -> Fixture {
     build_fixture_with_registry_and_hype(registry, None)
@@ -97,29 +121,31 @@ fn build_fixture_with_registry(registry: ExtractorRegistry) -> Fixture {
 /// [`HypeGenerator`] onto the worker so `run_cycle`'s trailing
 /// `run_hype_pass` actually generates (rather than silently no-op'ing
 /// with `worker.hype = None`).
+///
+/// The generator is built from a closure rather than handed in ready-made: it
+/// has to be rooted in **this** fixture's resolver, the one the worker's own
+/// lookups reach. A generator over a resolver of its own writes its questions
+/// where nothing reads them, and resolves a memory's owning space from a
+/// table that has no row for it.
 fn build_fixture_with_registry_and_hype(
     registry: ExtractorRegistry,
-    hype: Option<HypeGenerator>,
+    hype: Option<HypeFactory<'_>>,
 ) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ops = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+    // The store the worker reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let ops = brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor)
         .with_extractor_registry(registry);
     let ops = Arc::new(ops);
 
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(64);
     let mut worker = ExtractorWorker::new(rx);
-    if let Some(hype) = hype {
-        worker = worker.with_hype(hype);
+    if let Some(build_hype) = hype {
+        worker = worker.with_hype(build_hype(ops.executor.stores.clone(), &tempdir));
     }
 
     let ctx = WorkerContext {
@@ -165,6 +191,13 @@ fn seed_memory_row(metadata: &SharedMetadataDb, memory_id: MemoryId, space_id: S
         SessionId(0),
         0,
         0,
+        Some(
+            brain_metadata::tables::memory::MemorySubject::new(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            )
+            .expect("fixture subject is not the knowledge base"),
+        ),
+        brain_core::TrustTier::Observed,
         MemoryKind::Episodic,
         [0u8; 16],
         1.0,
@@ -795,25 +828,25 @@ impl LlmClient for FakeHypeLlmClient {
 }
 
 fn build_hype_generator(
-    metadata: SharedMetadataDb,
+    stores: brain_planner::executor::context::NamespaceStores,
     tempdir: &tempfile::TempDir,
     reply: &str,
     cost_micro_usd: u64,
 ) -> HypeGenerator {
-    build_hype_generator_inner(metadata, tempdir, reply, cost_micro_usd, None)
+    build_hype_generator_inner(stores, tempdir, reply, cost_micro_usd, None)
 }
 
 /// As [`build_hype_generator`], but the LLM client fails with `reason`.
 fn build_failing_hype_generator(
-    metadata: SharedMetadataDb,
+    stores: brain_planner::executor::context::NamespaceStores,
     tempdir: &tempfile::TempDir,
     reason: &str,
 ) -> HypeGenerator {
-    build_hype_generator_inner(metadata, tempdir, "", 0, Some(reason))
+    build_hype_generator_inner(stores, tempdir, "", 0, Some(reason))
 }
 
 fn build_hype_generator_inner(
-    metadata: SharedMetadataDb,
+    stores: brain_planner::executor::context::NamespaceStores,
     tempdir: &tempfile::TempDir,
     reply: &str,
     cost_micro_usd: u64,
@@ -837,7 +870,7 @@ fn build_hype_generator_inner(
         Arc::new(brain_llm::FixedResolver::new(client)),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         index,
-        metadata,
+        stores,
         Arc::new(text_dispatcher),
         Arc::new(PLMutex::new(cache)),
         6,
@@ -854,17 +887,17 @@ fn build_hype_generator_inner(
 #[tokio::test(flavor = "current_thread")]
 async fn hype_pass_publishes_one_ok_event_with_questions_and_cost() {
     let registry = ExtractorRegistry::new();
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let hype = build_hype_generator(
-        metadata.clone(),
-        &tempdir,
-        "Where does Priya work?\nWhat city is Priya based in?\nWhat is Priya's title?",
-        777,
+    let fixture = build_fixture_with_registry_and_hype(
+        registry,
+        Some(&|stores, tempdir| {
+            build_hype_generator(
+                stores,
+                tempdir,
+                "Where does Priya work?\nWhat city is Priya based in?\nWhat is Priya's title?",
+                777,
+            )
+        }),
     );
-
-    let fixture = build_fixture_with_registry_and_hype(registry, Some(hype));
     let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(200);
@@ -918,12 +951,10 @@ async fn hype_pass_publishes_one_ok_event_with_questions_and_cost() {
 #[tokio::test(flavor = "current_thread")]
 async fn hype_pass_with_empty_reply_publishes_one_empty_event() {
     let registry = ExtractorRegistry::new();
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let hype = build_hype_generator(metadata.clone(), &tempdir, "", 0);
-
-    let fixture = build_fixture_with_registry_and_hype(registry, Some(hype));
+    let fixture = build_fixture_with_registry_and_hype(
+        registry,
+        Some(&|stores, tempdir| build_hype_generator(stores, tempdir, "", 0)),
+    );
     let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(201);
@@ -966,19 +997,19 @@ async fn hype_pass_with_empty_reply_publishes_one_empty_event() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_hype_pass_publishes_the_reason_it_failed() {
     let registry = ExtractorRegistry::new();
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    // The real text of the budget fault, so this test also pins that the
-    // provider's explanation survives the whole way to the stage record.
-    let hype = build_failing_hype_generator(
-        metadata.clone(),
-        &tempdir,
-        "openai returned no content: the completion budget was spent before any \
-         output (finish_reason=length)",
+    let fixture = build_fixture_with_registry_and_hype(
+        registry,
+        // The real text of the budget fault, so this test also pins that the
+        // provider's explanation survives the whole way to the stage record.
+        Some(&|stores, tempdir| {
+            build_failing_hype_generator(
+                stores,
+                tempdir,
+                "openai returned no content: the completion budget was spent before any \
+                 output (finish_reason=length)",
+            )
+        }),
     );
-
-    let fixture = build_fixture_with_registry_and_hype(registry, Some(hype));
     let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(202);
@@ -1027,12 +1058,12 @@ async fn a_failed_hype_pass_publishes_the_reason_it_failed() {
 #[tokio::test(flavor = "current_thread")]
 async fn hype_pass_publishes_real_owning_space_id() {
     let registry = ExtractorRegistry::new();
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let hype = build_hype_generator(metadata.clone(), &tempdir, "Where does Priya work?", 42);
-
-    let fixture = build_fixture_with_registry_and_hype(registry, Some(hype));
+    let fixture = build_fixture_with_registry_and_hype(
+        registry,
+        Some(&|stores, tempdir| {
+            build_hype_generator(stores, tempdir, "Where does Priya work?", 42)
+        }),
+    );
     let mut rx = fixture.ops.events.receiver();
 
     let owner = SpaceId::new();

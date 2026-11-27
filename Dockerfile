@@ -9,8 +9,9 @@
 #   2. `runtime` is debian:bookworm-slim (glibc — candle's tensor
 #      kernels and io_uring's helper libs both expect it). Adds
 #      ca-certificates, tini (PID 1 → clean SIGTERM propagation to
-#      brain-server), and curl (used by HEALTHCHECK). The models ship
-#      in the image, so nothing is downloaded at runtime.
+#      brain-server), and curl (used by HEALTHCHECK). The classifier
+#      model ships in the image, so nothing is downloaded at runtime;
+#      embedding is a network call to the configured endpoint.
 #
 # Build:
 #   docker build -t brain:latest .
@@ -65,26 +66,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
  && cp target/release/brain-server /out/
 
 # ----------------------------------------------------------------------------
-# Embedding model
+# In-process models
 # ----------------------------------------------------------------------------
-# brain-server cannot start without a BERT-shaped embedding model on disk —
-# there is no download path in the server and no way to run without one. An
-# image that does not carry it is not runnable, which is what v0.1.0 shipped:
-# `docker run` died with "missing required model file" even when the documented
-# brain-models volume was mounted, because that volume is not the path the
-# server resolves.
-#
-# BAAI/bge-small-en-v1.5 is MIT-licensed and redistributable. Pinned by commit
-# rather than `main` so a rebuild of this tag cannot silently pick up different
-# weights. The three files are exactly what `build_dispatcher` requires.
+# Embedding is a network call to the endpoint `[embedder]` names, so no
+# embedding weights are in this image. The classifier runs in process and the
+# server cannot start without it, so its weights are downloaded here.
 FROM debian:bookworm-slim AS model
 
-ARG EMBED_MODEL_REPO=BAAI/bge-small-en-v1.5
-ARG EMBED_MODEL_REV=main
-ARG EMBED_MODEL_DIR=/models/bge-small-en-v1.5
-
-# GLiNER is the classifier tier of the extractor pipeline and is mandatory,
-# exactly like the embedder. A shard with a missing classifier model fails at
+# GLiNER is the classifier tier of the extractor pipeline and is mandatory.
+# A shard with a missing classifier model fails at
 # boot rather than extracting with a weaker pipeline, because a server that
 # reports itself healthy while silently degrading every write is the worse
 # outcome. Bundling the weights therefore makes the stock image bootable at all.
@@ -99,22 +89,8 @@ ARG NER_TOKENIZER_REPO=onnx-community/deberta-v3-small
 ARG NER_MODEL_REV=main
 ARG NER_MODEL_DIR=/models/gliner-small-v2.1
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN set -eux; \
-    mkdir -p "$EMBED_MODEL_DIR"; \
-    base="https://huggingface.co/${EMBED_MODEL_REPO}/resolve/${EMBED_MODEL_REV}"; \
-    for f in config.json tokenizer.json model.safetensors; do \
-        curl -fsSL --retry 5 --retry-delay 2 -o "${EMBED_MODEL_DIR}/${f}" "${base}/${f}"; \
-    done; \
-    # Fail the build rather than ship a truncated or HTML-error weights file.
-    # bootstrap-model.sh uses the same 10MB floor for this model.
-    size="$(stat -c%s "${EMBED_MODEL_DIR}/model.safetensors")"; \
-    test "$size" -gt 10000000 || { echo "weights too small: ${size} bytes" >&2; exit 1; }; \
-    head -c4 "${EMBED_MODEL_DIR}/config.json" | grep -q '{' || { echo "config.json is not JSON" >&2; exit 1; }
-
-RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl python3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
@@ -186,13 +162,6 @@ COPY --from=builder /out/brain-server /usr/local/bin/brain-server
 COPY config/docker.toml               /etc/brain/config.toml
 COPY --from=model --chown=brain:brain /models /opt/brain/models
 
-# Resolved by the first branch of `Config::resolve_model_dir`, so the model
-# location is explicit rather than inferred from HOME/XDG. That inference is
-# what broke v0.1.0: the image declared a /var/lib/brain/models volume while
-# the server looked in $HOME/.local/share/brain/models. An operator who wants
-# a different model overrides this one variable.
-ENV BRAIN_EMBED_MODEL_DIR=/opt/brain/models/bge-small-en-v1.5
-
 USER brain
 WORKDIR /var/lib/brain
 
@@ -201,7 +170,7 @@ WORKDIR /var/lib/brain
 # config and is not EXPOSEd: reach it via `docker exec brain ...`.
 EXPOSE 8080 9091
 
-# Only data is a volume. The embedding model ships in the image at
+# Only data is a volume. The classifier model ships in the image at
 # /opt/brain/models and is not written at runtime, so it needs no volume —
 # declaring one for it implied a cache that was never populated.
 VOLUME ["/var/lib/brain/data"]

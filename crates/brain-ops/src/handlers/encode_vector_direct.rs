@@ -10,7 +10,7 @@
 //!
 //! Up-front validation that's specific to this path:
 //!
-//! 1. `vector.len()` matches `brain_embed::VECTOR_DIM` (384 in v1).
+//! 1. `vector.len()` matches `brain_embed::VECTOR_DIM`.
 //! 2. The vector is finite (no NaN / Inf) and L2-normalised within
 //!    `+/- 1e-3` of unit norm. RECALL's cosine math assumes unit norm;
 //!    a non-normalised vector would silently mis-rank.
@@ -142,9 +142,10 @@ pub async fn handle_encode_vector_direct(
         crate::writer::submit::CacheLookup::Miss => {}
     }
 
-    // 5. Dedup against the fingerprint table (same as text-encode).
+    // 5. Dedup against the index, scoped to (space, subject) exactly as
+    // text-encode scopes it (§4c r1).
     if req.deduplicate {
-        if let Some(existing) = lookup_fingerprint(ctx, content_hash, session_id)? {
+        if let Some(existing) = lookup_fingerprint(ctx, content_hash, ctx.memory_subject()?)? {
             return Ok(EncodeResponse {
                 memory_id: existing.raw(),
                 was_deduplicated: true,
@@ -168,7 +169,7 @@ pub async fn handle_encode_vector_direct(
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id()
+        .reserve_memory_id(ctx.executor.caller_namespace)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     let created_at = now_unix_nanos();
@@ -185,6 +186,11 @@ pub async fn handle_encode_vector_direct(
     let mut vector_arr = [0.0f32; VECTOR_DIM];
     vector_arr.copy_from_slice(&req.vector);
 
+    // §3c / §12a: the subject and the tier come from the credential and the
+    // path. A bulk-import path does not get to name either — the vector is
+    // the caller's, the provenance is the engine's.
+    let subject = ctx.memory_subject()?;
+    let tier = ctx.caller_trust_tier;
     let mut phases: Vec<Phase> = Vec::with_capacity(1 + req.edges.len());
     phases.push(Phase::UpsertMemory {
         id: memory_id,
@@ -193,6 +199,8 @@ pub async fn handle_encode_vector_direct(
         kind,
         salience: Salience::new(salience),
         session_id,
+        subject,
+        tier,
         created_at_unix_nanos: created_at,
         // EncodeVectorDirect carries no event-time field on the wire;
         // power-user vector writes default the timeline to write time.
@@ -295,25 +303,57 @@ fn validate_common(req: &EncodeVectorDirectRequest, ctx: &OpsContext) -> Result<
     Ok(req.salience_hint)
 }
 
+/// The dedup index lookup, keyed and scoped exactly as text-encode's is: the
+/// caller's `(space, subject)` partition and that partition's own digest.
+///
+/// A partition with no MAC key holds no entries, so `None` is the truth. A
+/// key present that will not open, and a storage failure, are refusals: an
+/// entry whose digest cannot be computed is not evidence that the text is
+/// new, and a silent miss there would admit a duplicate write.
 fn lookup_fingerprint(
     ctx: &OpsContext,
     content_hash: [u8; 32],
-    session_id: SessionId,
+    subject: Option<brain_metadata::tables::memory::MemorySubject>,
 ) -> Result<Option<MemoryId>, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let t = rtxn
-        .open_table(brain_metadata::tables::fingerprint::FINGERPRINTS_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let key = brain_metadata::tables::fingerprint::fingerprint_key(
+    use brain_metadata::tables::fingerprint as fp;
+
+    let read_failed = |detail: &str| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+            detail.to_string(),
+        ))
+    };
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store.read_txn().map_err(|e| read_failed(&e.to_string()))?;
+    let subject_id = subject.map(brain_metadata::tables::memory::MemorySubject::subject);
+    let mac = match fp::dedup_mac(
+        &rtxn,
+        store.subject_keys(),
+        ctx.executor.caller_namespace.raw(),
         ctx.executor.caller_space,
-        session_id,
-        &content_hash,
+        subject_id,
+    ) {
+        Ok(Some(mac)) => mac,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::encode_vector_direct",
+                refusal = %e,
+                "dedup index key unreachable; refusing the write rather than admitting \
+                 a write that may be a duplicate",
+            );
+            return Err(read_failed("dedup index unavailable"));
+        }
+    };
+    let t = rtxn
+        .open_table(fp::FINGERPRINTS_TABLE)
+        .map_err(|e| read_failed(&e.to_string()))?;
+    let key = fp::fingerprint_key(
+        ctx.executor.caller_space,
+        subject_id,
+        &mac.digest(&content_hash),
     );
-    Ok(t.get(&key).ok().flatten().map(|g| g.value().memory_id()))
+    let found = t.get(&key).map_err(|e| read_failed(&e.to_string()))?;
+    Ok(found.map(|g| g.value().memory_id()))
 }
 
 fn compute_edge_outcomes(
@@ -323,7 +363,7 @@ fn compute_edge_outcomes(
     if req.edges.is_empty() {
         return Ok(Vec::new());
     }
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let mems_table = rtxn
@@ -422,7 +462,7 @@ fn reconstruct_response(
         .count() as u32;
 
     let created_at = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let t = rtxn

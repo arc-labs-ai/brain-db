@@ -61,6 +61,15 @@ pub enum WorkerKind {
     /// flow. **Off by default** — enabled via
     /// `[workers.entity_gc] enabled`.
     EntityGc,
+    /// Drives §9's entity lifecycle on a schedule: expires a `FORGET`'s
+    /// grace window — range-deleting the archived mentions and relation
+    /// rows and collecting the entity rows that then qualify — and runs
+    /// erasure phase 2's collection pass against the deadline the receipt
+    /// named. **On by default**, unlike the other reclaimers: one pass is
+    /// the only thing that ever removes an archived mention, and the other
+    /// is the second half of an erasure guarantee, so a disabled default
+    /// would mean the deadline is never met anywhere.
+    EntityCollect,
     /// Derives `SimilarTo` edges from HNSW knn after each successful
     /// ENCODE. Turns the substrate's static vector store into a graph
     /// the planner can traverse without forcing clients to LINK manually.
@@ -85,7 +94,7 @@ pub enum WorkerKind {
     /// Drains the per-shard `STATEMENT_EMBED_QUEUE` redb table,
     /// embeds each pending statement's `subject + predicate + object`
     /// text via the shared BGE dispatcher, and inserts the resulting
-    /// 384-d vector into the per-shard `StatementHnswIndex`. Without
+    /// 1024-d vector into the per-shard `StatementHnswIndex`. Without
     /// this worker the statement HNSW stays empty forever and the
     /// retrieval query path's statement-corpus semantic retriever returns
     /// zero hits — retrieval recall over statements degenerates to
@@ -108,6 +117,19 @@ pub enum WorkerKind {
     /// the partial-match floor (default 0.7), and expires proposals
     /// older than `expire_after_secs` (default 30 days).
     AmbiguityResolver,
+    /// Builds the per-space HNSW graphs the read path asked for. A read
+    /// scoped to one tenant too large for an exact scan walks that tenant's
+    /// own graph, and no query builds one — a query marks the space and takes
+    /// the shared path — so without this worker the per-space lane never
+    /// becomes available and every large tenant stays on the shared graph.
+    /// Its own cadence, not the rebuild decision's: construction is bursty
+    /// and finite, a rebuild decision periodic forever.
+    SpaceGraphWarm,
+    /// Runs §8c's eviction pass: reconciles each namespace's resident budget
+    /// against its `spaces` rows, then evicts coldest-first in any namespace
+    /// over a ceiling. **Off by default** — inert without a residency source,
+    /// and a namespace with no provisioned budget refuses every pass.
+    Residency,
 }
 
 impl WorkerKind {
@@ -137,6 +159,7 @@ impl WorkerKind {
             Self::LlmCacheSweeper => "llm_cache_sweeper",
             Self::StaleExtractionDetector => "stale_extraction_detector",
             Self::EntityGc => "entity_gc",
+            Self::EntityCollect => "entity_collect",
             Self::AutoEdge => "auto_edge",
             Self::Extractor => "extractor",
             Self::TemporalEdge => "temporal_edge",
@@ -144,6 +167,8 @@ impl WorkerKind {
             Self::StatementEmbed => "statement_embed",
             Self::ConfidenceSweep => "confidence_sweep",
             Self::AmbiguityResolver => "ambiguity_resolver",
+            Self::SpaceGraphWarm => "space_graph_warm",
+            Self::Residency => "residency",
         }
     }
 }
@@ -202,6 +227,13 @@ impl WorkerConfig {
             WorkerKind::LlmCacheSweeper => (true, Duration::from_secs(3600), 1024, 10_000),
             WorkerKind::StaleExtractionDetector => (true, Duration::from_secs(3600), 512, 10_000),
             WorkerKind::EntityGc => (false, Duration::from_secs(86400), 256, 30_000),
+            // Paired with slot reclamation's 600s cadence, because the
+            // two expire the same grace window: the memory row and the
+            // entity rows it named must stop being restorable together.
+            // batch_size caps distinct memories per grace pass and
+            // scopes per phase-2 pass; max_runtime caps a pathological
+            // orphan scan.
+            WorkerKind::EntityCollect => (true, Duration::from_secs(600), 256, 10_000),
             // 100ms tick keeps encode→edge latency tight; batch=256 caps
             // how much HNSW + redb work one cycle can do.
             WorkerKind::AutoEdge => (true, Duration::from_millis(100), 256, 5_000),
@@ -243,6 +275,20 @@ impl WorkerConfig {
             // ~ low seconds; max_runtime=10s defends against a stuck
             // embedder.
             WorkerKind::AmbiguityResolver => (true, Duration::from_secs(3600), 64, 10_000),
+            // A marked space waits at most one interval for its graph, so
+            // the interval is the degraded window a cold large tenant sees.
+            // 30s keeps that window short; a cycle with nothing marked is one
+            // read txn and one lock, so a shard with no large spaces pays
+            // almost nothing for it. max_runtime=120s lets a space of ~100k
+            // vectors finish in a single cycle at the measured fold rate
+            // rather than spanning several. batch_size is unread: the fold
+            // chunk is SPACE_GRAPH_WARM_BUDGET, sized to bound how long one
+            // chunk holds the executor between yields.
+            WorkerKind::SpaceGraphWarm => (true, Duration::from_secs(30), 1, 120_000),
+            // Disabled deliberately: the only residency source that exists is
+            // the inert one, and a live source would evict against budgets
+            // nobody has provisioned yet.
+            WorkerKind::Residency => (false, Duration::from_secs(60), 16, 30_000),
         };
         Self {
             enabled,

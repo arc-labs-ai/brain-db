@@ -14,6 +14,28 @@ use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use tempfile::TempDir;
 
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        session: brain_core::SessionId::DEFAULT,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
+
 /// Fixed (namespace, space) scope for resolver tests.
 fn test_scope() -> brain_metadata::RowScope {
     brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
@@ -23,17 +45,21 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 fn open_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let db = MetadataDb::open(dir.path().join("metadata.redb"))
+        .unwrap()
+        .with_entity_keys(std::sync::Arc::new(keys()));
     (dir, db)
 }
 
 fn create_and_fetch(sf: &str, qname: &str) -> (EntityId, String) {
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let res = resolve_or_create(&wtxn, test_scope(), sf, qname, 0.9, NOW).unwrap();
+    let res = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), sf, qname, 0.9, NOW).unwrap();
     wtxn.commit().unwrap();
     let rtxn = db.read_txn().unwrap();
-    let row = entity_get(&rtxn, res.entity_id).unwrap().expect("row");
+    let row = entity_get(&rtxn, &keys(), res.entity_id)
+        .unwrap()
+        .expect("row");
     (res.entity_id, row.canonical_name)
 }
 
@@ -63,9 +89,26 @@ fn mixed_script_round_trips() {
 fn unicode_case_folding_still_dedupes() {
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let r1 = resolve_or_create(&wtxn, test_scope(), "Straße", "brain:Person", 0.9, NOW).unwrap();
-    let r2 =
-        resolve_or_create(&wtxn, test_scope(), "STRASSE", "brain:Person", 0.9, NOW + 1).unwrap();
+    let r1 = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "Straße",
+        "brain:Person",
+        0.9,
+        NOW,
+    )
+    .unwrap();
+    let r2 = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "STRASSE",
+        "brain:Person",
+        0.9,
+        NOW + 1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     // The Rust stdlib's to_lowercase maps ß → "ss"; STRASSE lowercases
     // to "strasse", which differs from "straße". They should NOT collide
@@ -85,10 +128,19 @@ fn very_long_surface_form_does_not_panic_or_truncate() {
     let long: String = "a".repeat(10_000);
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let res = resolve_or_create(&wtxn, test_scope(), &long, "brain:Person", 0.9, NOW).unwrap();
+    let res = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        &long,
+        "brain:Person",
+        0.9,
+        NOW,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     let rtxn = db.read_txn().unwrap();
-    let row = entity_get(&rtxn, res.entity_id).unwrap().unwrap();
+    let row = entity_get(&rtxn, &keys(), res.entity_id).unwrap().unwrap();
     assert_eq!(row.canonical_name.len(), 10_000, "no silent truncation");
     assert_eq!(row.normalized_name, normalize_name(&long));
 }
@@ -103,10 +155,36 @@ fn one_character_surface_forms_create_independently() {
     // candidate, so each distinct char gets its own entity.
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let a = resolve_or_create(&wtxn, test_scope(), "a", "brain:Person", 0.9, NOW).unwrap();
-    let b = resolve_or_create(&wtxn, test_scope(), "b", "brain:Person", 0.9, NOW + 1).unwrap();
-    let a_again =
-        resolve_or_create(&wtxn, test_scope(), "A", "brain:Person", 0.9, NOW + 2).unwrap();
+    let a = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "a",
+        "brain:Person",
+        0.9,
+        NOW,
+    )
+    .unwrap();
+    let b = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "b",
+        "brain:Person",
+        0.9,
+        NOW + 1,
+    )
+    .unwrap();
+    let a_again = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "A",
+        "brain:Person",
+        0.9,
+        NOW + 2,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     assert_ne!(a.entity_id, b.entity_id);
     // 'A' normalises to 'a' → tier-1 hit.
@@ -118,8 +196,26 @@ fn one_character_surface_forms_create_independently() {
 fn unrelated_names_do_not_dedup_via_fuzzy() {
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let a = resolve_or_create(&wtxn, test_scope(), "Alice", "brain:Person", 0.9, NOW).unwrap();
-    let b = resolve_or_create(&wtxn, test_scope(), "Zelda", "brain:Person", 0.9, NOW + 1).unwrap();
+    let a = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "Alice",
+        "brain:Person",
+        0.9,
+        NOW,
+    )
+    .unwrap();
+    let b = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "Zelda",
+        "brain:Person",
+        0.9,
+        NOW + 1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     assert_ne!(a.entity_id, b.entity_id);
     assert_eq!(a.tier, ResolutionTier::Created);
@@ -136,9 +232,19 @@ fn cross_type_exact_name_reuses_entity_on_first_collision() {
     // two same-name entities already exist, so the first collision reuses.
     let (_dir, db) = open_db();
     let wtxn = db.write_txn().unwrap();
-    let p = resolve_or_create(&wtxn, test_scope(), "Acme", "brain:Person", 0.9, NOW).unwrap();
+    let p = resolve_or_create(
+        &wtxn,
+        &mctx(&keys()),
+        test_scope(),
+        "Acme",
+        "brain:Person",
+        0.9,
+        NOW,
+    )
+    .unwrap();
     let o = resolve_or_create(
         &wtxn,
+        &mctx(&keys()),
         test_scope(),
         "Acme",
         "brain:Organization",

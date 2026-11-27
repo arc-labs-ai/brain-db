@@ -77,44 +77,59 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
 
-    // Insert memory rows directly so we can pin specific MemoryIds.
-    let wtxn = metadata.write_txn().unwrap();
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let metadata: SharedMetadataDb = Arc::new(metadata);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
+    // Seed the memory rows the caller actually owns, into the store its
+    // writes land in. A row stamped with another namespace is walled out of
+    // its own caller's reads (`memory_in_caller_scope`), and a row in the
+    // shard store is in a file the read path never opens.
+    let (caller_ns, tenant) = brain_ops::test_support::default_tenant(&ctx);
+    let wtxn = tenant.write_txn().unwrap();
     {
-        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
-        let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
         for i in 0..n_memories {
             let id = make_id((i as u64) + 1);
             ids.push(id);
             let meta = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
+                caller_ns,
                 space,
                 SessionId(42),
                 (i + 1) as u64,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0x11; 16],
                 0.5,
                 16,
                 1_000_000 + i as u64,
             );
-            table.insert(id.to_be_bytes(), meta).unwrap();
+            {
+                let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                table.insert(id.to_be_bytes(), meta).unwrap();
+            }
+            // Sealed against the row just written: these fixture memories
+            // name no subject, so the text goes under the space-level
+            // payload key (§3c) rather than in the clear.
             let text = format!("plan fixture memory {i}");
-            texts.insert(id.to_be_bytes(), text.as_bytes()).unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                tenant.subject_keys(),
+                id,
+                text.as_bytes(),
+            )
+            .unwrap();
         }
     }
     wtxn.commit().unwrap();
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
 
     // Create edges via the wire LINK path so we exercise the real
     // code (idempotency + count maintenance + redb writes).
@@ -482,12 +497,12 @@ fn plan_by_text_overlapping_endpoints_returns_start_to_goal_path() {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(CityDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata,
-            writer as Arc<dyn WriterHandle>,
+            hnsw_writer,
+            metadata.clone(),
+            tempdir.path(),
         );
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
 

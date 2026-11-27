@@ -2,7 +2,7 @@
 //!
 //! `ArenaFile` owns one `arena.bin` and the mmap'd view of it. The file
 //! has a 4096-byte header followed by a contiguous array of fixed-size
-//! `Slot` (1600 bytes each).
+//! `Slot` (4160 bytes each).
 //!
 //! ## Why hand-rolled libc instead of `memmap2`
 //!
@@ -33,7 +33,7 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use crate::arena::slot::{Slot, SLOT_SIZE};
+use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_BYTES, VECTOR_DIM};
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -47,12 +47,6 @@ pub const HEADER_MAGIC: [u8; 4] = *b"BARN";
 
 /// Format version written into new arenas.
 pub const FORMAT_VERSION_V1: u32 = 1;
-
-/// v1 vector dimension. Must match the value in the header.
-pub const VECTOR_DIM_V1: u32 = 384;
-
-/// v1 slot size. Must match the value in the header.
-pub const SLOT_SIZE_V1: u32 = 1600;
 
 /// End of the CRC-covered region within the header.
 ///
@@ -107,6 +101,8 @@ const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<HeaderRaw>() == HEADER_LEN);
     assert!(align_of::<HeaderRaw>() == 8);
+    assert!(VECTOR_DIM <= u32::MAX as usize);
+    assert!(SLOT_SIZE <= u32::MAX as usize);
     assert!(offset_of!(HeaderRaw, magic) == 0);
     assert!(offset_of!(HeaderRaw, format_version) == 4);
     assert!(offset_of!(HeaderRaw, shard_uuid) == 8);
@@ -149,7 +145,11 @@ pub enum ArenaOpenError {
     #[error("unsupported format_version {0}")]
     UnsupportedFormatVersion(u32),
 
-    #[error("vector_dim mismatch: expected {expected}, header says {found}")]
+    #[error(
+        "arena declares {found}-element vectors; this build addresses {expected}, \
+         and a slot's vector occupies a width-derived stride that cannot be \
+         reinterpreted"
+    )]
     BadVectorDim { expected: u32, found: u32 },
 
     #[error("slot_size mismatch: expected {expected}, header says {found}")]
@@ -163,7 +163,8 @@ pub enum ArenaOpenError {
 
     #[error(
         "header.slot_count_capacity ({capacity_slots}) is inconsistent with file size \
-         ({file_size}); expected file_size = 4096 + capacity_slots * 1600"
+         ({file_size}); the file must hold the header followed by exactly \
+         capacity_slots fixed-size slots"
     )]
     FileSizeInconsistent { capacity_slots: u64, file_size: u64 },
 
@@ -229,7 +230,7 @@ impl ArenaFile {
     /// stored one; mismatch → `ShardUuidMismatch`.
     ///
     /// On create: the file is `fallocate`'d to `4096 + initial_capacity_slots
-    /// * 1600` bytes, the header is initialized, the header page is
+    /// * 4160` bytes, the header is initialized, the header page is
     /// `msync`'d, and madvise hints are applied.
     pub fn open(
         path: impl AsRef<Path>,
@@ -282,8 +283,8 @@ impl ArenaFile {
             magic: HEADER_MAGIC,
             format_version: FORMAT_VERSION_V1,
             shard_uuid,
-            vector_dim: VECTOR_DIM_V1,
-            slot_size: SLOT_SIZE_V1,
+            vector_dim: VECTOR_DIM as u32,
+            slot_size: SLOT_SIZE as u32,
             slot_count_capacity: initial_capacity_slots,
             slot_count_in_use: 0,
             embedding_model_fp_active: [0; 16],
@@ -392,15 +393,15 @@ impl ArenaFile {
                 format_version,
             )));
         }
-        if vector_dim != VECTOR_DIM_V1 {
+        if vector_dim != VECTOR_DIM as u32 {
             return Err(unmap_then(ArenaOpenError::BadVectorDim {
-                expected: VECTOR_DIM_V1,
+                expected: VECTOR_DIM as u32,
                 found: vector_dim,
             }));
         }
-        if slot_size != SLOT_SIZE_V1 {
+        if slot_size != SLOT_SIZE as u32 {
             return Err(unmap_then(ArenaOpenError::BadSlotSize {
-                expected: SLOT_SIZE_V1,
+                expected: SLOT_SIZE as u32,
                 found: slot_size,
             }));
         }
@@ -411,7 +412,7 @@ impl ArenaFile {
             }));
         }
 
-        let expected_file_size = HEADER_LEN as u64 + capacity_slots * SLOT_SIZE_V1 as u64;
+        let expected_file_size = HEADER_LEN as u64 + capacity_slots * SLOT_SIZE as u64;
         if file_size_u64 != expected_file_size {
             return Err(unmap_then(ArenaOpenError::FileSizeInconsistent {
                 capacity_slots,
@@ -440,6 +441,19 @@ impl ArenaFile {
     #[must_use]
     pub fn shard_uuid(&self) -> [u8; 16] {
         self.shard_uuid
+    }
+
+    /// The vector width every slot in this arena was written at, as the
+    /// file's header declares it. Validated against the width this build
+    /// addresses at open, so an arena that reaches a caller is one whose
+    /// slots can be read at this build's stride.
+    #[must_use]
+    pub fn vector_dim(&self) -> u32 {
+        // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
+        // length file_size >= HEADER_LEN, validated at open. The cast
+        // matches the byte layout and alignment (8) is satisfied by the
+        // mmap's page alignment.
+        unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).vector_dim }
     }
 
     /// The embedding model this arena's vectors were produced by, or
@@ -542,9 +556,9 @@ impl ArenaFile {
         );
         let off = HEADER_LEN + (idx as usize) * SLOT_SIZE;
         // SAFETY: idx is bounds-checked, so off + SLOT_SIZE ≤ file_size.
-        // SLOT_SIZE (1600) and SLOT_ALIGN (64) are the layout values
+        // SLOT_SIZE (4160) and SLOT_ALIGN (64) are the layout values
         // matching the file format. The pointer at this offset is 64-byte
-        // aligned because HEADER_LEN (4096) and SLOT_SIZE (1600) are both
+        // aligned because HEADER_LEN (4096) and SLOT_SIZE (4160) are both
         // multiples of 64.
         unsafe {
             let ptr = self.base.as_ptr().add(off) as *const Slot;
@@ -577,7 +591,7 @@ impl ArenaFile {
     /// recoverable from the file". Because the arena is populated only by
     /// WAL recovery — the live encode path never writes it — a memory that
     /// was encoded in a *prior* run and re-materialized into the arena on
-    /// this run's startup keeps its 384-float embedding in the mmap'd file
+    /// this run's startup keeps its embedding in the mmap'd file
     /// until the next restart, which may never come. Zeroing it here closes
     /// that gap immediately rather than deferring to the recovery replay
     /// (which mirrors this in `recovery::mark_slot_tombstoned`).
@@ -605,7 +619,7 @@ impl ArenaFile {
         if !slot.is_occupied() || slot.metadata.slot_version != expected_version {
             return false;
         }
-        slot.vector.fill(0.0);
+        bytemuck::bytes_of_mut(slot)[..VECTOR_BYTES].fill(0);
         slot.set_flag(
             crate::arena::slot::flags::TOMBSTONED | crate::arena::slot::flags::HARD_FORGOTTEN,
             true,
@@ -865,10 +879,62 @@ mod tests {
         patch_field_and_refresh_crc(&path, 24, &(512u32).to_le_bytes());
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::BadVectorDim { found: 512, .. }),
-            "got {err:?}"
-        );
+        match err {
+            ArenaOpenError::BadVectorDim { expected, found } => {
+                assert_eq!(found, 512);
+                assert_eq!(expected, VECTOR_DIM as u32);
+            }
+            other => panic!("expected BadVectorDim, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fresh_arena_declares_the_build_vector_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let arena = open_fresh(&dir, 8);
+            assert_eq!(arena.vector_dim() as usize, VECTOR_DIM);
+        }
+        let arena = ArenaFile::open(&path, uuid(1), 8).unwrap();
+        assert_eq!(arena.vector_dim() as usize, VECTOR_DIM);
+    }
+
+    #[test]
+    fn a_header_width_that_does_not_match_the_build_is_refused_not_reinterpreted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let mut arena = open_fresh(&dir, 8);
+            let slot = arena.slot_mut(0);
+            slot.metadata.slot_version = 1;
+            slot.metadata.flags = flags::OCCUPIED;
+            for (idx, value) in slot.vector.iter_mut().enumerate() {
+                *value = idx as f32;
+            }
+            slot.refresh_crc();
+        }
+        // A width that divides the build's width is the case a stride
+        // reinterpretation would survive: every offset would still land
+        // inside the file, and every vector would be read misaligned.
+        patch_field_and_refresh_crc(&path, 24, &(192u32).to_le_bytes());
+
+        let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
+        match err {
+            ArenaOpenError::BadVectorDim { expected, found } => {
+                assert_eq!(found, 192);
+                assert_eq!(expected, VECTOR_DIM as u32);
+            }
+            other => panic!("expected BadVectorDim, got {other:?}"),
+        }
+
+        // The refusal leaves the vectors where the build's stride put them.
+        let raw = std::fs::read(&path).unwrap();
+        let first_vector: &[f32] =
+            bytemuck::cast_slice(&raw[HEADER_LEN..HEADER_LEN + VECTOR_BYTES]);
+        for (idx, value) in first_vector.iter().enumerate() {
+            assert_eq!(*value, idx as f32, "vector element {idx} moved");
+        }
     }
 
     #[test]
@@ -935,10 +1001,13 @@ mod tests {
         patch_field_and_refresh_crc(&path, 28, &(1664u32).to_le_bytes());
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::BadSlotSize { found: 1664, .. }),
-            "got {err:?}"
-        );
+        match err {
+            ArenaOpenError::BadSlotSize { expected, found } => {
+                assert_eq!(found, 1664);
+                assert_eq!(expected, SLOT_SIZE as u32);
+            }
+            other => panic!("expected BadSlotSize, got {other:?}"),
+        }
     }
 
     #[test]

@@ -102,7 +102,6 @@ shard_count = 4
 [shard]
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
-wal_retention_segments = 16
 
 [hnsw]
 m = 16

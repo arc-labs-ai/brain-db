@@ -1,6 +1,6 @@
 //! Live full-pipeline corpus write→read — the end-to-end accuracy gate.
 //!
-//! Boots a REAL single-shard server (real BGE embedder + pattern + GLiNER
+//! Boots a REAL single-shard server (a real hosted embedder + pattern + GLiNER
 //! classifier + gpt-4o-mini LLM extractor tiers, **rerank OFF** on purpose:
 //! grounded memory must be accurate without a cross-encoder), ENCODEs 10
 //! deliberately-hard memories over the wire, waits for the async extraction
@@ -45,13 +45,13 @@
 //!   - temporal forms: ISO date, month+year, bare year, relative phrase,
 //!   - length: one-clause directives through a multi-clause biography.
 //!
-//! Gated: runs only when `BRAIN_LIVE_LLM_API_KEY` + `BRAIN_EMBED_MODEL_DIR` are set
-//! (CI skips). The GLiNER model is auto-discovered from the XDG model dir.
-//! Run inside the devcontainer:
+//! Gated: runs only when `BRAIN_LIVE_LLM_API_KEY` + `BRAIN_EMBED_OPENAI_KEY` are
+//! set (CI skips). `BRAIN_EMBED_BASE_URL` selects the embedding host and
+//! defaults to OpenAI's. The GLiNER model is auto-discovered from the XDG
+//! model dir. Run inside the devcontainer:
 //!
 //! ```text
 //! set -a; . /root/.brain-secrets.env; set +a
-//! BRAIN_EMBED_MODEL_DIR=/root/.local/share/brain/models/bge-small-en-v1.5 \
 //! BRAIN_CORPUS_DATA_DIR=/tmp/brain-corpus-read \
 //! cargo test -p brain-server --test corpus_write_read_accuracy -- --ignored --nocapture
 //! ```
@@ -68,7 +68,8 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
-use brain_protocol::envelope::response::{AnswerKindWire, RecallResponseFrame, ResponseBody};
+use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
+use brain_protocol::ops::memory::AnswerShapeWire;
 use brain_protocol::Frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -259,6 +260,12 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
         // Empty + include_other_spaces=false ⇒ server scopes to the
         // calling connection's space (the [7;16] write space).
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send_frame(
         client,
@@ -286,12 +293,33 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
 // Real embedder + admin-metrics polling.
 // ---------------------------------------------------------------------------
 
-fn build_real_dispatcher(model_dir: PathBuf) -> Arc<dyn Dispatcher> {
-    let cfg = brain_embed::EmbedderConfig::new(model_dir);
-    let handle = brain_embed::ModelHandle::load(&cfg).expect("load BGE embed model");
-    let cpu = brain_embed::CpuDispatcher::new(handle);
+/// The embedder a real deployment runs: one OpenAI-compatible endpoint,
+/// measured before a vector is stored, behind the cue cache.
+///
+/// The vector space is the endpoint's own answer, so the probe runs here
+/// exactly as it does at boot: nothing is assumed on an endpoint's behalf,
+/// because a stored vector carries the fingerprint of the space it came from.
+async fn build_real_dispatcher(base_url: &str, api_key: String) -> Arc<dyn Dispatcher> {
+    let endpoint = brain_llm::EmbedEndpoint::new(
+        "openai",
+        base_url,
+        "text-embedding-3-small",
+        brain_embed::VECTOR_DIM as u32,
+    )
+    .expect("a well-formed embedding endpoint");
+    let provider =
+        brain_llm::OpenAiEmbeddings::new(endpoint, api_key).expect("a non-empty embedding key");
+    let transport: Arc<dyn brain_llm::EmbedTransport> = Arc::new(brain_llm::ReqwestTransport::new(
+        brain_llm::Provider::OpenAi.name(),
+        brain_llm::OpenAiEmbeddings::AUTH,
+    ));
+    let identity = match brain_llm::probe_endpoint(&provider, transport.as_ref()).await {
+        brain_llm::KeyCheck::Ok(caps) => caps.vector_space.identity(),
+        other => panic!("the embedding endpoint did not answer the startup probe: {other:?}"),
+    };
+    let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
     Arc::new(brain_embed::CachingDispatcher::new(
-        cpu,
+        api,
         4096 * brain_embed::ENTRY_BYTES as u64,
     ))
 }
@@ -335,16 +363,18 @@ async fn scrape_lines(admin_addr: std::net::SocketAddr, prefix: &str) -> Vec<Str
 }
 
 #[tokio::test]
-#[ignore = "live: requires BRAIN_LIVE_LLM_API_KEY + BRAIN_EMBED_MODEL_DIR; writes a real corpus to BRAIN_CORPUS_DATA_DIR then reads it back"]
+#[ignore = "live: requires BRAIN_LIVE_LLM_API_KEY + BRAIN_EMBED_OPENAI_KEY; writes a real corpus to BRAIN_CORPUS_DATA_DIR then reads it back"]
 async fn corpus_write_then_read_is_accurate() {
     let Ok(openai_key) = std::env::var("BRAIN_LIVE_LLM_API_KEY") else {
         eprintln!("skip: BRAIN_LIVE_LLM_API_KEY unset");
         return;
     };
-    let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-        eprintln!("skip: BRAIN_EMBED_MODEL_DIR unset");
+    let Ok(embed_key) = std::env::var("BRAIN_EMBED_OPENAI_KEY") else {
+        eprintln!("skip: BRAIN_EMBED_OPENAI_KEY unset");
         return;
     };
+    let embed_base_url = std::env::var("BRAIN_EMBED_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
     let data_dir = PathBuf::from(
         std::env::var("BRAIN_CORPUS_DATA_DIR").unwrap_or_else(|_| "/tmp/brain-corpus-data".into()),
     );
@@ -352,8 +382,8 @@ async fn corpus_write_then_read_is_accurate() {
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-    println!("== booting real-tier server (BGE + GLiNER + gpt-4o-mini) ==");
-    let dispatcher = build_real_dispatcher(PathBuf::from(model_dir));
+    println!("== booting real-tier server (hosted embeddings + GLiNER + gpt-4o-mini) ==");
+    let dispatcher = build_real_dispatcher(&embed_base_url, embed_key).await;
     // Registered the way a tenant would, for the namespace this test mints
     // its key under.
     let server = start_full_pipeline_in(
@@ -572,13 +602,13 @@ async fn read_phase(client: &mut TcpStream) {
         let frame = recall(client, recall_sid, case.cue).await;
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        // The router returns ONLY memories. `Single` means it committed to
-        // one memory as THE answer; `Many` is a candidate set; `None` is an
+        // The router returns ONLY memories. `Singular` means it committed to
+        // one claim as THE answer; `Passages` is a candidate set; `Empty` is an
         // empty result.
-        let committed_single = matches!(frame.answer_kind, AnswerKindWire::Single);
+        let committed_single = matches!(frame.shape, AnswerShapeWire::Singular);
         let memory_texts: Vec<String> = frame.memories.iter().map(|m| m.text.clone()).collect();
 
-        let answer = format!("{:?}", frame.answer_kind);
+        let answer = format!("{:?}", frame.shape);
         let top: String = memory_texts.first().cloned().unwrap_or_default();
         let top_disp: String = top.chars().take(26).collect();
 

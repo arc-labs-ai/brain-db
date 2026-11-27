@@ -1,14 +1,17 @@
 //! Teardown of the HyPE question-vectors a memory owns.
 //!
 //! A memory's hypothetical-question vectors outlive the memory unless
-//! something removes them: the durable redb rows are what the in-RAM HyPE
-//! HNSW is rebuilt from at boot, so a memory whose rows survive keeps
+//! something removes them: the rows in §2's `aids.cache` are what the in-RAM
+//! HyPE HNSW is rebuilt from at boot, so a memory whose rows survive keeps
 //! coming back as a probe target after it is gone. Two paths retire a
 //! memory and both run this teardown: the non-transactional FORGET and
 //! the TXN_COMMIT replay of a buffered forget. The slot-reclaim worker
-//! runs the same metadata delete itself at grace expiry, as a backstop.
-//! The delete is idempotent, so a memory whose rows are already gone is
-//! a no-op.
+//! runs the same delete itself at grace expiry, as a backstop. The delete
+//! is idempotent, so a memory whose rows are already gone is a no-op.
+//!
+//! The teardown runs in the AID CACHE's own transaction, not the row store's,
+//! because the aids are a different file now. A store with no cache attached
+//! has nothing to tear down.
 
 use brain_core::MemoryId;
 
@@ -21,7 +24,24 @@ use crate::context::OpsContext;
 /// is logged, not propagated — FORGET is lenient and the reclaim worker
 /// re-runs this at grace.
 pub(super) fn delete_hype_vectors(ctx: &OpsContext, memory_id: MemoryId) {
-    let wtxn = match ctx.executor.metadata.write_txn() {
+    let store = match ctx.executor.tenant_store() {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::forget",
+                memory_id = ?memory_id,
+                error = %e,
+                "forget: HyPE vector delete could not resolve the store; leaving rows for reclaim",
+            );
+            return;
+        }
+    };
+    // A cold cache holds no aid for this memory, so there is nothing to
+    // retire and nothing to report.
+    let Some(aids) = store.aids() else {
+        return;
+    };
+    let wtxn = match aids.write_txn() {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(
@@ -67,7 +87,7 @@ mod tests {
     use super::*;
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::tables::hype::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::{hype_vector_put, MetadataDb};
     use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
     use redb::ReadableTable;
@@ -94,17 +114,21 @@ mod tests {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata"));
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-        let writer = Arc::new(crate::writer::RealWriterHandle::new(
-            metadata.clone(),
-            hnsw_writer,
-        ));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         );
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The store the delete resolves. Seeding the shard store instead
+        // would leave the rows in a file the helper never opens, and every
+        // assertion would read zero whatever the delete did.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
 
@@ -115,9 +139,12 @@ mod tests {
     /// Seed `count` question vectors at slots `0..count`, each filled with a
     /// value derived from the memory so a cross-memory leak would be visible.
     fn seed(metadata: &SharedMetadataDb, memory_id: MemoryId, count: u8) {
-        let wtxn = metadata.write_txn().expect("write txn");
+        let aids = metadata
+            .aids()
+            .expect("the namespace store opens its aid cache");
+        let wtxn = aids.write_txn().expect("write txn");
         for i in 0..count {
-            let v = [f32::from(i) + 1.0; 384];
+            let v = [f32::from(i) + 1.0; brain_core::VECTOR_DIM];
             hype_vector_put(&wtxn, memory_id, i, &v).expect("put");
         }
         wtxn.commit().expect("commit");
@@ -126,8 +153,12 @@ mod tests {
     /// Row count for one memory, read straight off the table rather than
     /// through `hype_has_vectors` — the tests need "how many", not "any".
     fn rows_for(metadata: &SharedMetadataDb, memory_id: MemoryId) -> usize {
-        let rtxn = metadata.read_txn().expect("read txn");
+        let aids = metadata
+            .aids()
+            .expect("the namespace store opens its aid cache");
+        let rtxn = aids.read_txn().expect("read txn");
         let t = rtxn
+            .inner()
             .open_table(HYPE_QUESTION_VECTORS_TABLE)
             .expect("table is materialized at open");
         let prefix = memory_id.to_be_bytes();
@@ -141,8 +172,12 @@ mod tests {
     }
 
     fn total_rows(metadata: &SharedMetadataDb) -> usize {
-        let rtxn = metadata.read_txn().expect("read txn");
+        let aids = metadata
+            .aids()
+            .expect("the namespace store opens its aid cache");
+        let rtxn = aids.read_txn().expect("read txn");
         let t = rtxn
+            .inner()
             .open_table(HYPE_QUESTION_VECTORS_TABLE)
             .expect("table is materialized at open");
         t.iter().expect("iter").count()
@@ -238,9 +273,12 @@ mod tests {
     fn the_last_slot_is_inside_the_range() {
         let (_dir, ctx, metadata) = build_ctx();
         {
-            let wtxn = metadata.write_txn().expect("write txn");
-            hype_vector_put(&wtxn, mem(1), 0, &[1.0; 384]).expect("put");
-            hype_vector_put(&wtxn, mem(1), u8::MAX, &[2.0; 384]).expect("put");
+            let aids = metadata
+                .aids()
+                .expect("the namespace store opens its aid cache");
+            let wtxn = aids.write_txn().expect("write txn");
+            hype_vector_put(&wtxn, mem(1), 0, &[1.0; brain_core::VECTOR_DIM]).expect("put");
+            hype_vector_put(&wtxn, mem(1), u8::MAX, &[2.0; brain_core::VECTOR_DIM]).expect("put");
             wtxn.commit().expect("commit");
         }
         assert_eq!(rows_for(&metadata, mem(1)), 2);

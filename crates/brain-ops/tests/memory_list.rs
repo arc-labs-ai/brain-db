@@ -89,14 +89,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
 
     Fixture {
@@ -117,7 +116,7 @@ fn caller_for(namespace: &str, space: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::FULL,
     )

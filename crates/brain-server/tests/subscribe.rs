@@ -129,6 +129,7 @@ impl Server {
             )
             .expect("mint test key")
             .secret_bytes
+            .to_vec()
     }
 
     async fn stop(mut self) {
@@ -160,7 +161,8 @@ async fn start_with_shards_limits_dispatcher(
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), dispatcher.clone());
+        let cfg =
+            ShardSpawnConfig::new(data_dir.path(), dispatcher.clone()).with_fixture_key_sources();
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));

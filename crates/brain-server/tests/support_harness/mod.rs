@@ -40,9 +40,20 @@ use brain_server::shard::{
     spawn_shard, LlmSpawnConfig, RerankSpawnConfig, ShardHandle, ShardJoiner, ShardSpawnConfig,
 };
 
+/// The `user_id` every harness key carries, and why it is not zero.
+///
+/// A first-party key's own credential identity **is** the contributing
+/// subject an entity mention is filed under, and an all-zero `user_id` is the
+/// reserved knowledge-base subject — which has no contributing end user and
+/// which no erasure reaches. `RequestCaller::mention_subject` therefore
+/// answers `None` for it, and every entity write refuses rather than putting
+/// a spelling beyond the reach of every erasure. A harness that minted zero
+/// would be testing a key no tenant can have.
+const HARNESS_USER: [u8; 16] = [0x11; 16];
+
 /// Integration-test stub dispatcher. The harness never exercises
-/// embedding quality and we don't want to load a real BGE model per
-/// test binary.
+/// embedding quality and must not reach a billed endpoint per test
+/// binary.
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
     fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
@@ -74,9 +85,9 @@ pub struct Server {
     /// Mandatory-auth handle for tests: the API-key store the data plane
     /// resolves credentials against. Tests mint keys via [`Server::mint`].
     pub auth_store: Arc<brain_server::network::auth::AuthStore>,
-    /// A pre-minted FULL-permission token (raw secret bytes) for a default
-    /// `(namespace="test", space=default_space)`. Most tests just present
-    /// this; multi-space tests call [`Server::mint`] for more.
+    /// A pre-minted token (raw secret bytes) carrying `FULL | RESOLVE` for a
+    /// default `(namespace="test", space=default_space)`. Most tests just
+    /// present this; multi-space tests call [`Server::mint`] for more.
     pub token: Vec<u8>,
     /// The space_id bound to [`Server::token`].
     pub default_space: [u8; 16],
@@ -111,7 +122,7 @@ impl Server {
         self.auth_store
             .mint(
                 [0u8; 16],
-                [0u8; 16],
+                HARNESS_USER,
                 namespace.to_string(),
                 space,
                 permissions,
@@ -120,6 +131,7 @@ impl Server {
             )
             .expect("mint test key")
             .secret_bytes
+            .to_vec()
     }
 }
 
@@ -155,6 +167,30 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
     // not extraction quality, so the model-free pattern tier is enough.
     start_in_with(data_dir, n_shards, |dd| {
         ShardSpawnConfig::new(dd, stub_dispatcher())
+    })
+    .await
+}
+
+/// Boot one shard on this deployment's **real** key material: a keystore and a
+/// destruction-log replica under `data_dir`, opened the way `[keystore]` opens
+/// them in production.
+///
+/// The other harness entry points attach the in-process fixture sources, which
+/// prove nothing about key handling. This one proves the whole chain a write
+/// depends on: config → `shard::keys::open` → the `NamespaceKeySources`
+/// factory → the namespace store's attached key sources → a sealed mention.
+pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
+    let keystore_cfg = brain_server::config::KeystoreConfig {
+        dir: Some(data_dir.join("keystore")),
+        replica_dir: Some(data_dir.join("destruction-log")),
+        signing_seed: None,
+    };
+    let sources = Arc::new(
+        brain_server::shard::keys::open(&keystore_cfg, data_dir, None)
+            .expect("the deployment's key material opens"),
+    );
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        ShardSpawnConfig::new(dd, stub_dispatcher()).with_key_sources(sources.clone())
     })
     .await
 }
@@ -223,10 +259,39 @@ async fn start_in_with<F>(data_dir: &Path, n_shards: usize, mk_cfg: F) -> Server
 where
     F: Fn(&Path) -> ShardSpawnConfig,
 {
+    start_in_with_keys(data_dir, n_shards, None, mk_cfg).await
+}
+
+async fn start_in_with_keys<F>(
+    data_dir: &Path,
+    n_shards: usize,
+    keys: Option<Arc<brain_server::shard::keys::KeystoreKeySources>>,
+    mk_cfg: F,
+) -> Server
+where
+    F: Fn(&Path) -> ShardSpawnConfig,
+{
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = mk_cfg(data_dir);
+        let mut cfg = mk_cfg(data_dir);
+        // A shard with no key material provisions no space and admits no
+        // write, which is what a deployment with no `[keystore]` is. These
+        // tests exercise the wire, dispatch, storage and recall paths, so they
+        // need writes to land — and a test that needs one has to supply
+        // something rather than have the engine invent a key.
+        //
+        // The fixture sources hold their material in process, so nothing here
+        // proves anything about key handling: a destruction is not a
+        // destruction record, and every namespace shares one tag key, so this
+        // harness proves nothing about cross-namespace tag isolation either.
+        // A test that wants to prove the keyless refusal builds its own
+        // `ShardSpawnConfig` and leaves `key_sources` unset.
+        if cfg.key_sources.is_none() {
+            cfg = cfg.with_key_sources(std::sync::Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+        }
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -247,6 +312,11 @@ where
     // dispatch (no SYSTEM fallback for user data), so the harness key must
     // carry one. Namespace-scoped tests mint their own keys via
     // `Server::mint` for other tenants.
+    //
+    // `RESOLVE` is granted on top of `FULL`, which deliberately excludes it:
+    // the four operations that move a claim's currency — resolve_conflict,
+    // retract, retroactive invalidation and re-tier — are in no bundle, so a
+    // key carrying only `FULL` is refused them.
     let default_space = *uuid::Uuid::now_v7().as_bytes();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -255,15 +325,16 @@ where
     let token = auth_store
         .mint(
             [0u8; 16],
-            [0u8; 16],
+            HARNESS_USER,
             "test".to_string(),
             default_space,
-            brain_metadata::api_keys::bits::FULL,
+            brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::RESOLVE,
             Vec::new(),
             now,
         )
         .expect("mint default test key")
-        .secret_bytes;
+        .secret_bytes
+        .to_vec();
     let topology = Topology {
         shards: shards.clone(),
         routing,
@@ -296,6 +367,7 @@ where
         Arc::new(config::Config::for_tests()),
         request_metrics,
         auth_store.clone(),
+        keys,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), admin_state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");

@@ -80,7 +80,7 @@ impl Fixture {
     fn reindex_lexical(&mut self) {
         self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
             self.tempdir.path(),
-            &self.metadata,
+            &self.ctx,
         );
     }
 }
@@ -95,17 +95,21 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
 
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
+    // The store the writes land in. Rebuilding the lexical lane from the
+    // shard store would index an empty file and every lexical lane would
+    // stay dark.
+    let metadata = brain_ops::test_support::default_tenant_store(&ctx);
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
+        ctx,
         tempdir,
         metadata,
     }
@@ -146,6 +150,9 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         request_id: None,
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
@@ -219,19 +226,32 @@ fn recall_cue_hit_returns_member_with_fields_plumbed() {
             .unwrap(),
         );
         assert!(frame.is_final);
-        // Recall returns the membership set, not a top-k pile. The cue
-        // "alpha" is the one memory both the semantic and lexical lanes
-        // agree on, so the cross-lane consensus collapses to that crisp
-        // Single — "beta"/"gamma" are at most single-lane noise.
+        // CHANGED ASSERTION. This used to require exactly ONE memory back —
+        // "the cross-lane consensus collapses to a crisp Single". That
+        // collapse was the old shaping path, and it is gone: a cue that
+        // declares no cell resolves to `PASSAGES`, which is the one shape
+        // with a bound, so what the read owes a caller here is the bound,
+        // the order and the shape — not a membership verdict. Asserting a
+        // count of one again would mean reviving the machinery.
         assert_eq!(
-            frame.memories.len(),
-            1,
-            "unique cross-lane consensus → Single"
+            frame.shape,
+            brain_protocol::envelope::response::AnswerShapeWire::Passages,
+            "a cue declaring no cell has no claim shape to take"
+        );
+        assert_eq!(
+            frame.shape_disposition,
+            brain_protocol::envelope::response::ShapeDispositionWire::NotDeclared,
+            "the shape is the omission rule's, never something inferred from the cue"
+        );
+        assert!(
+            frame.memories.len() <= 2,
+            "PASSAGES is bounded by max_results, got {}",
+            frame.memories.len()
         );
         assert_eq!(frame.cumulative_count as usize, frame.memories.len());
         assert_eq!(
             frame.memories[0].memory_id, alpha,
-            "the confirmed member is the alpha memory"
+            "the cue's own memory must rank first"
         );
         // Fields plumbed through.
         let top = &frame.memories[0];
@@ -685,63 +705,6 @@ fn recall_include_text_true_returns_stored_text() {
                 "include_text=true must return the exact UTF-8 we encoded",
             );
         }
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 8. Real-embedder gated test. Skips when env var is unset.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn recall_with_real_embedder_end_to_end() {
-    run_in_glommio(|| async {
-        let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-            eprintln!("BRAIN_EMBED_MODEL_DIR unset; skipping BGE end-to-end test");
-            return;
-        };
-
-        let model_dir = std::path::PathBuf::from(model_dir);
-        let handle = brain_embed::ModelHandle::load(&brain_embed::EmbedderConfig::new(model_dir))
-            .expect("BGE model loads");
-        let dispatcher = brain_embed::CpuDispatcher::new(handle);
-        let mut fix = build_fixture_with_embedder(Arc::new(dispatcher) as Arc<dyn Dispatcher>);
-
-        let cats_id = encode(
-            &fix,
-            [0x70; 16],
-            "the cat sat on the mat",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        let _physics_id = encode(
-            &fix,
-            [0x71; 16],
-            "quantum entanglement collapses on observation",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        fix.reindex_lexical();
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("a cat resting on a rug", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        // The physics memory shares no words and is semantically distant,
-        // so it does not belong to a cat cue. The cat memory is the one
-        // member — and it leads the answer.
-        assert!(
-            !frame.memories.is_empty(),
-            "the cat cue must recall the cat memory"
-        );
-        assert_eq!(
-            frame.memories[0].memory_id, cats_id,
-            "the cat memory must lead the membership set"
-        );
     })
 }
 

@@ -124,11 +124,18 @@ checklist:
   model above). Restrict OS-level access to the data dir and the
   process accordingly.
 - **Size the per-shard storage caps to your host.** `[shard]`
-  `arena_capacity_bytes`, `wal_segment_size_bytes` and
-  `wal_retention_segments` are the per-shard ceilings on resident
-  vectors and on-disk WAL, and they are multiplied by
-  `[storage] shard_count`. Set them so the whole shard tier fits the
-  box with headroom.
+  `arena_capacity_bytes` caps resident vector capacity, and
+  `wal_segment_size_bytes` controls WAL segment rollover size. The total
+  WAL checkpoint threshold is compiled in at 1 GiB per shard
+  (`WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with a hardcoded
+  256 MiB constant); it is not configurable or a strict disk ceiling.
+  Rollover above the threshold forces a checkpoint; a failed checkpoint
+  leaves the WAL over the threshold and the next rollover retries it.
+  Retention deletes non-active segments whose last LSN is below
+  `durable_lsn`, with zero extra LSN margin. The highest-sequence active
+  segment is never deleted and remains indefinitely without a rollover.
+  Multiply per-shard storage budgets by `[storage] shard_count` and
+  provision the whole shard tier with headroom.
 - **Know which limits you cannot set.** The connection-layer bounds —
   process-wide and per-IP connection caps (4096 / 64), the 16 MiB − 1
   payload ceiling, per-connection stream cap (1024), and the

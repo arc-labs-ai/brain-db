@@ -119,69 +119,72 @@ impl StatementReclaimWorker {
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("statement reclaim wtxn: {e}")))?;
-        // First, soft-tombstone statements past their predicate's declared
-        // retention TTL (reason RetentionExpired). They then flow through the
-        // same grace → hard-reclaim path below on a later cycle. No-op until a
-        // schema declares `retention:`. A per-row failure warns and retries next
-        // tick rather than poisoning the scheduler.
-        let expired: SweepSummary =
-            match sweep_expired_by_retention(&wtxn, now_ns, self.config.batch_size, false) {
+        let mut reclaimed = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Internal(format!("statement reclaim wtxn: {e}")))?;
+            // First, soft-tombstone statements past their predicate's declared
+            // retention TTL (reason RetentionExpired). They then flow through the
+            // same grace → hard-reclaim path below on a later cycle. No-op until a
+            // schema declares `retention:`. A per-row failure warns and retries next
+            // tick rather than poisoning the scheduler.
+            let expired: SweepSummary =
+                match sweep_expired_by_retention(&wtxn, now_ns, self.config.batch_size, false) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "brain_workers::statement_reclaim",
+                            error = %e,
+                            "retention TTL sweep failed; retrying next tick",
+                        );
+                        continue;
+                    }
+                };
+
+            // One bounded reclaim per cycle. A per-row failure inside the
+            // sweeper surfaces as an Err here; we warn and continue (return
+            // 0 for this tick) rather than poison the scheduler — the next
+            // tick re-scans the same rows.
+            let summary: SweepSummary = match reclaim_retracted_statements(
+                &wtxn,
+                self.grace_nanos,
+                now_ns,
+                self.config.batch_size,
+                false,
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(
                         target: "brain_workers::statement_reclaim",
                         error = %e,
-                        "retention TTL sweep failed; retrying next tick",
+                        "statement reclaim failed; retrying next tick",
                     );
-                    return Ok(0);
+                    continue;
                 }
             };
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("statement reclaim commit: {e}")))?;
 
-        // One bounded reclaim per cycle. A per-row failure inside the
-        // sweeper surfaces as an Err here; we warn and continue (return
-        // 0 for this tick) rather than poison the scheduler — the next
-        // tick re-scans the same rows.
-        let summary: SweepSummary = match reclaim_retracted_statements(
-            &wtxn,
-            self.grace_nanos,
-            now_ns,
-            self.config.batch_size,
-            false,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
+            reclaimed = reclaimed.saturating_add((summary.deleted + expired.deleted) as usize);
+            if summary.deleted > 0 || expired.deleted > 0 {
+                tracing::info!(
                     target: "brain_workers::statement_reclaim",
-                    error = %e,
-                    "statement reclaim failed; retrying next tick",
+                    scanned = summary.scanned,
+                    reclaimed = summary.deleted,
+                    retention_expired = expired.deleted,
+                    skipped = summary.skipped,
+                    "statement reclaim: expired past TTL + hard-reclaimed past grace",
                 );
-                return Ok(0);
+            } else {
+                tracing::debug!(
+                    target: "brain_workers::statement_reclaim",
+                    scanned = summary.scanned,
+                    "statement reclaim tick (nothing past TTL or grace)",
+                );
             }
-        };
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("statement reclaim commit: {e}")))?;
-
-        if summary.deleted > 0 || expired.deleted > 0 {
-            tracing::info!(
-                target: "brain_workers::statement_reclaim",
-                scanned = summary.scanned,
-                reclaimed = summary.deleted,
-                retention_expired = expired.deleted,
-                skipped = summary.skipped,
-                "statement reclaim: expired past TTL + hard-reclaimed past grace",
-            );
-        } else {
-            tracing::debug!(
-                target: "brain_workers::statement_reclaim",
-                scanned = summary.scanned,
-                "statement reclaim tick (nothing past TTL or grace)",
-            );
         }
-        Ok((summary.deleted + expired.deleted) as usize)
+        Ok(reclaimed)
     }
 }
 

@@ -130,13 +130,15 @@ mod tag {
     pub const ENTITIES_UNMERGED: u8 = 16;
     pub const ENTITY_MERGED: u8 = 17;
     pub const MEMORY_RESTORED: u8 = 18;
-    pub const SLOTS_RECLAIMED: u8 = 19;
     pub const MERGE_PROPOSAL_APPROVED: u8 = 20;
     pub const MERGE_PROPOSAL_REJECTED: u8 = 21;
     pub const SPACE_CREATED: u8 = 22;
     pub const SPACE_DELETED: u8 = 23;
     pub const SESSION_CREATED: u8 = 24;
     pub const SESSION_DELETED: u8 = 25;
+    pub const CONFLICT_RESOLVED: u8 = 26;
+    pub const STATEMENT_VOIDED: u8 = 27;
+    pub const STATEMENT_RETIERED: u8 = 28;
 }
 
 mod tomb_tag {
@@ -243,10 +245,6 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             write_u32(out, *statements_rerouted);
             write_u32(out, *relations_rerouted);
         }
-        PhaseAck::SlotsReclaimed { count } => {
-            out.push(tag::SLOTS_RECLAIMED);
-            write_u64(out, *count as u64);
-        }
         PhaseAck::MergeProposalApproved {
             proposal_id,
             audit_id,
@@ -263,9 +261,13 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             out.push(tag::SPACE_CREATED);
             out.push(u8::from(*created));
         }
-        PhaseAck::SpaceDeleted { existed } => {
+        PhaseAck::SpaceDeleted {
+            existed,
+            memories_purged,
+        } => {
             out.push(tag::SPACE_DELETED);
             out.push(u8::from(*existed));
+            out.extend_from_slice(&memories_purged.to_be_bytes());
         }
         PhaseAck::SessionCreated { created } => {
             out.push(tag::SESSION_CREATED);
@@ -274,6 +276,38 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
         PhaseAck::SessionDeleted { existed } => {
             out.push(tag::SESSION_DELETED);
             out.push(u8::from(*existed));
+        }
+        PhaseAck::ConflictResolved {
+            survivor,
+            superseded_count,
+            resolved_at_unix_nanos,
+        } => {
+            out.push(tag::CONFLICT_RESOLVED);
+            out.extend_from_slice(&survivor.to_bytes());
+            write_u32(out, *superseded_count);
+            write_u64(out, *resolved_at_unix_nanos);
+        }
+        PhaseAck::StatementVoided {
+            id,
+            voided_at_unix_nanos,
+            reverted_valid_to_count,
+        } => {
+            out.push(tag::STATEMENT_VOIDED);
+            out.extend_from_slice(&id.to_bytes());
+            write_u64(out, *voided_at_unix_nanos);
+            write_u32(out, *reverted_valid_to_count);
+        }
+        PhaseAck::StatementRetiered {
+            id,
+            previous_tier,
+            retiered_at_unix_nanos,
+        } => {
+            out.push(tag::STATEMENT_RETIERED);
+            out.extend_from_slice(&id.to_bytes());
+            out.push(brain_metadata::statement::resolve::tier_to_byte(
+                *previous_tier,
+            ));
+            write_u64(out, *retiered_at_unix_nanos);
         }
     }
 }
@@ -363,10 +397,6 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
                 relations_rerouted,
             }
         }
-        tag::SLOTS_RECLAIMED => {
-            let count = c.u64()? as usize;
-            PhaseAck::SlotsReclaimed { count }
-        }
         tag::MERGE_PROPOSAL_APPROVED => {
             let proposal_id = MergeId::from_bytes(c.bytes16()?);
             let audit_id = MergeId::from_bytes(c.bytes16()?);
@@ -384,6 +414,7 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
         },
         tag::SPACE_DELETED => PhaseAck::SpaceDeleted {
             existed: c.u8()? != 0,
+            memories_purged: c.u64()?,
         },
         tag::SESSION_CREATED => PhaseAck::SessionCreated {
             created: c.u8()? != 0,
@@ -391,6 +422,27 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
         tag::SESSION_DELETED => PhaseAck::SessionDeleted {
             existed: c.u8()? != 0,
         },
+        tag::CONFLICT_RESOLVED => PhaseAck::ConflictResolved {
+            survivor: StatementId::from_bytes(c.bytes16()?),
+            superseded_count: c.u32()?,
+            resolved_at_unix_nanos: c.u64()?,
+        },
+        tag::STATEMENT_VOIDED => PhaseAck::StatementVoided {
+            id: StatementId::from_bytes(c.bytes16()?),
+            voided_at_unix_nanos: c.u64()?,
+            reverted_valid_to_count: c.u32()?,
+        },
+        tag::STATEMENT_RETIERED => {
+            let id = StatementId::from_bytes(c.bytes16()?);
+            let tier_byte = c.u8()?;
+            let previous_tier = brain_metadata::statement::resolve::tier_from_byte(tier_byte)
+                .ok_or(CodecError::UnknownPhaseAckTag(tier_byte))?;
+            PhaseAck::StatementRetiered {
+                id,
+                previous_tier,
+                retiered_at_unix_nanos: c.u64()?,
+            }
+        }
         other => return Err(CodecError::UnknownPhaseAckTag(other)),
     })
 }

@@ -15,7 +15,6 @@ use brain_core::{Statement, SubjectRef};
 use brain_core::{StatementId, StatementKind};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
-use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 
@@ -31,9 +30,14 @@ use super::StatementOpError;
 
 /// Supersede `old_id` with `new_statement`. Atomic two-step inside
 /// `wtxn`: insert new (and chain row), update old in place + flip
-/// `is_current` bit, set `valid_to` if not already pinned, stamp
-/// `record_invalidated_at` to mark when the substrate stopped believing
-/// the prior row.
+/// `is_current` bit, move it to `Superseded` with the instant it entered
+/// that state, set `valid_to` from the new row's `valid_from` if not already
+/// pinned, and stamp `record_invalidated_at` to mark when the substrate
+/// stopped believing the prior row.
+///
+/// The ladder decides which claim in a cell survives a *write*
+/// ([`crate::statement::resolve`]); this is the primitive an explicit
+/// supersede operation names a row with.
 pub fn statement_supersede(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -118,6 +122,8 @@ pub fn statement_supersede(
     new_to_insert.supersedes = Some(old_id);
     new_to_insert.superseded_by = None;
     new_to_insert.chain_root = StatementId::from(chain_root_bytes);
+    new_to_insert.currency = brain_core::Currency::Current;
+    new_to_insert.state_since_unix_nanos = now_unix_nanos;
 
     // Aggregate confidence over per-entry evidence metadata when
     // present (shared with statement_create — wire-vs-in-process split).
@@ -133,8 +139,16 @@ pub fn statement_supersede(
     let old_was_current = old.is_current != 0;
 
     old.superseded_by_bytes = Some(new_to_insert.id.to_bytes());
+    // The displaced claim's world-time end comes from the winner's
+    // `valid_from`, never from its record time, or "when did X stop being
+    // true" always answers "when we were told otherwise". A claim with no
+    // declared start became true no later than it was recorded.
     if old.kind != StatementKind::Event.as_u8() && old.valid_to_unix_nanos.is_none() {
-        old.valid_to_unix_nanos = Some(new_to_insert.extracted_at_unix_nanos);
+        old.valid_to_unix_nanos = Some(
+            new_to_insert
+                .valid_from_unix_nanos
+                .unwrap_or(new_to_insert.extracted_at_unix_nanos),
+        );
     }
     // Record-time invalidation: the substrate stops believing the prior
     // row at supersession wall-clock. Callers that pass `0` ("did not
@@ -147,6 +161,8 @@ pub fn statement_supersede(
         now_unix_nanos
     };
     old.record_invalidated_at_unix_nanos = Some(invalidated_at);
+    old.currency = super::resolve::currency_to_byte(brain_core::Currency::Superseded);
+    old.state_since_unix_nanos = invalidated_at;
     old.is_current = 0;
 
     {
@@ -178,13 +194,11 @@ pub fn statement_supersede(
     }
 
     // A superseded statement is retained as chain history but is no longer
-    // answerable — the read path refuses to project it — so it stops being a
-    // probe target in the question bridge. The replacement generates its own
-    // questions through the embed queue.
-    statement_question_delete(wtxn, old_id).map_err(|err| match err {
-        StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
-        StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
-    })?;
+    // answerable, so it stops being a probe target in the question bridge —
+    // retired alongside the in-RAM points in the writer's post-commit side
+    // effects, because the aid vectors are rows in a separate file
+    // (`crate::aids`) that this transaction cannot reach. The replacement
+    // generates its own questions through the embed queue.
 
     // Insert new statement + all indexes. The new row carries the new
     // utterance's session (auto-supersede within `statement_create` passes
@@ -294,12 +308,12 @@ mod question_vector_tests {
     use redb::ReadableTable;
 
     use super::statement_supersede;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::aids::question::statement_question_put;
+    use crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE;
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
-    use crate::statement_question::ops::statement_question_put;
     use crate::tables::scope::{DeclScope, RowScope};
-    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceRef, ExtractorId, PredicateId, SessionId, Slot,
         Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
@@ -325,7 +339,17 @@ mod question_vector_tests {
             1_700_000_000_000_000_000,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), SessionId::DEFAULT, &entity).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &entity,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -355,6 +379,9 @@ mod question_vector_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -363,9 +390,12 @@ mod question_vector_tests {
         )
     }
 
-    fn question_rows(db: &crate::MetadataDb, id: StatementId) -> usize {
-        let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+    fn question_rows(aids: &crate::AidsCache, id: StatementId) -> usize {
+        let rtxn = aids.read_txn().unwrap();
+        let table = rtxn
+            .inner()
+            .open_table(STATEMENT_QUESTION_VECTORS_TABLE)
+            .unwrap();
         let prefix = id.to_bytes();
         table
             .iter()
@@ -383,68 +413,57 @@ mod question_vector_tests {
         wtxn.commit().unwrap();
     }
 
+    /// Supersession does NOT remove the retired row's question vectors, and
+    /// it cannot: they are rows in `aids.cache` (`crate::aids`) and this
+    /// transaction is the row store's. The retirement happens beside the
+    /// in-RAM retirement of the same points, in the writer's post-commit side
+    /// effects, which is the one site that enumerates every superseded id and
+    /// holds the store the aid cache hangs off.
+    ///
+    /// Pinned as an intended absence: a surviving aid for a retired statement
+    /// is a cache miss rather than a wrong answer only because the read path
+    /// validates every bridge hit against the statement row and the boot
+    /// rebuild drops a row whose statement is no longer current. Those two are
+    /// the cover for this absence, and removing either makes it a defect.
     #[test]
-    fn supersede_removes_the_old_rows_question_vectors() {
-        let (_dir, mut db) = open_db();
+    fn supersession_leaves_the_aid_cache_alone_because_it_is_another_file() {
+        let (dir, mut db) = open_db();
+        let aids = crate::AidsCache::open(dir.path().join(crate::AIDS_CACHE_FILE)).unwrap();
         let subject = make_entity(&mut db, "supersede-subject");
         let predicate = intern_fact(&mut db, "supersede-predicate");
         let old = fresh_fact(subject, predicate, "old");
-        let unrelated = fresh_fact(
-            make_entity(&mut db, "supersede-unrelated"),
-            intern_fact(&mut db, "supersede-unrelated-p"),
-            "unrelated",
-        );
         create(&mut db, &old);
-        create(&mut db, &unrelated);
-        let wtxn = db.write_txn().unwrap();
-        for index in 0..3 {
-            statement_question_put(&wtxn, old.id, index, Slot::Object, &[0.0; 384]).unwrap();
+        {
+            let wtxn = aids.write_txn().unwrap();
+            for index in 0..3u8 {
+                statement_question_put(
+                    &wtxn,
+                    old.id,
+                    index,
+                    Slot::Object,
+                    &[0.0; brain_core::VECTOR_DIM],
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
         }
-        for index in 0..2 {
-            statement_question_put(&wtxn, unrelated.id, index, Slot::Object, &[0.0; 384]).unwrap();
-        }
-        wtxn.commit().unwrap();
         let new = fresh_fact(subject, predicate, "new");
         let wtxn = db.write_txn().unwrap();
         let returned =
             statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
         wtxn.commit().unwrap();
 
-        // A superseded statement is retained as chain history but is no longer
-        // answerable: the read path refuses to project it, so its question
-        // vector could only consume a probe slot and never answer.
         assert_eq!(returned, new.id);
-        assert_eq!(question_rows(&db, old.id), 0);
-        assert_eq!(question_rows(&db, unrelated.id), 2);
-    }
-
-    #[test]
-    fn supersede_leaves_the_new_rows_question_vectors_alone() {
-        let (_dir, mut db) = open_db();
-        let subject = make_entity(&mut db, "supersede-chain-subject");
-        let predicate = intern_fact(&mut db, "supersede-chain-predicate");
-        let old = fresh_fact(subject, predicate, "old");
-        create(&mut db, &old);
-        let new = fresh_fact(subject, predicate, "new");
-        let wtxn = db.write_txn().unwrap();
-        for index in 0..3 {
-            statement_question_put(&wtxn, old.id, index, Slot::Object, &[0.0; 384]).unwrap();
-        }
-        for index in 0..2 {
-            statement_question_put(&wtxn, new.id, index, Slot::Object, &[0.0; 384]).unwrap();
-        }
-        wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
-        statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
-        wtxn.commit().unwrap();
-
-        assert_eq!(question_rows(&db, old.id), 0);
-        assert_eq!(question_rows(&db, new.id), 2);
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
             statement_get(&rtxn, old.id).unwrap().unwrap().superseded_by,
             Some(new.id),
             "the retired row must point at its replacement",
+        );
+        assert_eq!(
+            question_rows(&aids, old.id),
+            3,
+            "the row store cannot reach the aid cache, and does not pretend to",
         );
     }
 }

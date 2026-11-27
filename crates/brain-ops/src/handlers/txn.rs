@@ -138,6 +138,16 @@ pub struct BufferedEncode {
     /// non-transactional encode would.
     pub occurred_at_unix_nanos: Option<u64>,
     pub space_id: brain_core::SpaceId,
+    /// The subject this buffered memory is filed under (§3c), resolved from
+    /// the credential at buffer time. Carried explicitly rather than decoded
+    /// back out of `metadata`, because the commit path must not be able to
+    /// default it: a buffered write whose subject failed to decode would
+    /// commit a memory filed under nobody's key.
+    pub subject: Option<brain_metadata::tables::memory::MemorySubject>,
+    /// Provenance tier of this buffered memory (§12a), from the credential
+    /// that opened the transaction. Carried for the same reason as
+    /// `subject` — a defaulted tier at commit is the raise the rule forbids.
+    pub tier: brain_core::TrustTier,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -766,6 +776,8 @@ pub(crate) fn build_phases(buffer: &TxnBuffer) -> Vec<crate::write::Phase> {
             kind: e.kind,
             salience: Salience::new(e.salience_initial),
             session_id: e.session_id,
+            subject: e.subject,
+            tier: e.tier,
             created_at_unix_nanos: e.created_at_unix_nanos,
             occurred_at_unix_nanos: e.occurred_at_unix_nanos,
             arena_slot: e.memory_id.slot(),

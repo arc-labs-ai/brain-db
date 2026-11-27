@@ -41,6 +41,21 @@
 //!    .    8     footer: BLAKE3(file[..footer]) truncated to u64 LE
 //! ```
 
+//! ### Derived-index body layout
+//!
+//! ```text
+//! offset  size  field
+//! ------  ----  -----
+//!    0    32    source_digest: BLAKE3 digest of authoritative rows
+//!   32     4    forward_key_count: u32 LE
+//!   36   N×K    forward keys, each K bytes
+//!    .     8    tombstone_word_count: u64 LE
+//!    .   M×8    tombstone bitmap words: u64 LE
+//!    .     4    tombstone_set_count: u32 LE
+//!    .    32    graph_hash: BLAKE3 of <basename>.hnsw.graph
+//!    .    32    data_hash: BLAKE3 of <basename>.hnsw.data
+//! ```
+
 use std::io::Read;
 
 use crate::idmap::IdMap;
@@ -59,6 +74,211 @@ pub const HEADER_LEN: usize = 64;
 
 /// Size of the BLAKE3-truncated footer.
 pub const FOOTER_LEN: usize = 8;
+
+/// Incrementally computes the identity of authoritative rows for a derived index.
+///
+/// Fields are length-delimited and the completed row count is absorbed into the
+/// digest, so ordering, content, field boundaries, and row cardinality all affect
+/// the result.
+pub struct SourceDigest {
+    hasher: blake3::Hasher,
+    row_count: u64,
+}
+
+impl SourceDigest {
+    /// Starts a digest in a domain namespace such as `"entity"` or `"statement"`.
+    pub fn new(domain: &str) -> Self {
+        let mut digest = Self {
+            hasher: blake3::Hasher::new(),
+            row_count: 0,
+        };
+        digest.absorb_field(domain.as_bytes());
+        digest
+    }
+
+    /// Adds one length-delimited field to the digest.
+    pub fn absorb_field(&mut self, field: &[u8]) {
+        let len = u64::try_from(field.len()).expect("invariant: field length fits in u64");
+        self.hasher.update(&len.to_le_bytes());
+        self.hasher.update(field);
+    }
+
+    /// Adds one authoritative row, preserving its key/payload boundary and count.
+    pub fn absorb_row(&mut self, key: &[u8], payload: &[u8]) {
+        self.absorb_field(key);
+        self.absorb_field(payload);
+        self.row_count = self
+            .row_count
+            .checked_add(1)
+            .expect("invariant: row count fits in u64");
+    }
+
+    /// Finalizes the digest after absorbing all authoritative rows.
+    #[must_use]
+    pub fn finish(mut self) -> [u8; 32] {
+        self.hasher.update(&self.row_count.to_le_bytes());
+        *self.hasher.finalize().as_bytes()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    /// The snapshot or one of its sibling files could not be read.
+    #[error("snapshot I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// The snapshot bytes, identity, parameters, or sibling files are invalid.
+    #[error("snapshot corrupt or incompatible: {0}")]
+    Corrupt(String),
+    /// The snapshot cache does not describe the current authoritative rows.
+    #[error("snapshot is stale: authoritative rows no longer digest to the recorded value")]
+    Stale,
+}
+
+/// Serialized metadata for a derived HNSW snapshot, excluding its fixed header and footer.
+pub struct DerivedBody {
+    /// The encoded body bytes in the layout documented in the module header.
+    pub bytes: Vec<u8>,
+}
+
+impl DerivedBody {
+    /// Encodes source identity, forward keys, tombstones, and sibling-file hashes.
+    ///
+    /// The byte layout is: `source_digest[32]`, `forward_key_count u32 LE`,
+    /// `forward_keys`, `tombstone_word_count u64 LE`, tombstone words as `u64 LE`,
+    /// `tombstone_set_count u32 LE`, `graph_hash[32]`, and `data_hash[32]`.
+    #[must_use]
+    pub fn encode(
+        source_digest: &[u8; 32],
+        forward_keys: &[&[u8]],
+        tombstones: &TombstoneBitmap,
+        graph_hash: [u8; 32],
+        data_hash: [u8; 32],
+    ) -> Self {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(source_digest);
+        bytes.extend_from_slice(
+            &u32::try_from(forward_keys.len())
+                .expect("invariant: forward count fits in u32")
+                .to_le_bytes(),
+        );
+        for key in forward_keys {
+            bytes.extend_from_slice(key);
+        }
+        let words = tombstones.raw_words();
+        bytes.extend_from_slice(
+            &u64::try_from(words.len())
+                .expect("invariant: word count fits in u64")
+                .to_le_bytes(),
+        );
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(
+            &u32::try_from(tombstones.count())
+                .expect("invariant: tombstone count fits in u32")
+                .to_le_bytes(),
+        );
+        bytes.extend_from_slice(&graph_hash);
+        bytes.extend_from_slice(&data_hash);
+        Self { bytes }
+    }
+}
+
+/// Validated fields decoded from a derived-index body.
+pub struct ParsedDerivedBody {
+    /// Digest of the authoritative rows used to build the cache.
+    pub source_digest: [u8; 32],
+    /// Forward keys in the graph's internal-node order.
+    pub forward_keys: Vec<Vec<u8>>,
+    /// Raw tombstone bitmap words.
+    pub tombstone_words: Vec<u64>,
+    /// Number of set bits represented by the bitmap.
+    pub tombstone_set_count: u32,
+    /// Digest recorded for the sibling graph file.
+    pub graph_hash: [u8; 32],
+    /// Digest recorded for the sibling data file.
+    pub data_hash: [u8; 32],
+}
+
+impl ParsedDerivedBody {
+    /// Parses a body with fixed-width forward keys and rejects truncation or trailing bytes.
+    pub fn parse(mut bytes: &[u8], key_len: usize) -> Result<Self, BodyError> {
+        let source_digest = read_array_32(&mut bytes)?;
+        let count = usize::try_from(read_u32(&mut bytes)?).expect("u32 fits usize");
+        let mut forward_keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            if bytes.len() < key_len {
+                return Err(BodyError::Truncated);
+            }
+            forward_keys.push(bytes[..key_len].to_vec());
+            bytes = &bytes[key_len..];
+        }
+        let word_count = usize::try_from(read_u64(&mut bytes)?).expect("u64 word count fits usize");
+        let mut tombstone_words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            tombstone_words.push(read_u64(&mut bytes)?);
+        }
+        let tombstone_set_count = read_u32(&mut bytes)?;
+        let graph_hash = read_array_32(&mut bytes)?;
+        let data_hash = read_array_32(&mut bytes)?;
+        if !bytes.is_empty() {
+            return Err(BodyError::TrailingBytes(bytes.len()));
+        }
+        Ok(Self {
+            source_digest,
+            forward_keys,
+            tombstone_words,
+            tombstone_set_count,
+            graph_hash,
+            data_hash,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// HNSW parameters that determine the graph represented by a snapshot.
+///
+/// `capacity_hint` is intentionally excluded because `hnsw_rs` uses it only to
+/// pre-size internal tables; it cannot change the graph a snapshot describes.
+pub struct ParamsFingerprint {
+    /// HNSW graph connectivity parameter.
+    pub m: u32,
+    /// Construction-time graph search breadth.
+    pub ef_construction: u32,
+    /// Query-time graph search breadth.
+    pub ef_search: u32,
+    /// Maximum query-time search breadth.
+    pub ef_search_max: u32,
+    /// Embedding dimension represented by the graph.
+    pub vector_dim: u32,
+}
+
+impl ParamsFingerprint {
+    /// Builds the persisted header fields for these graph-defining parameters.
+    #[must_use]
+    pub fn header(&self, shard_uuid: [u8; 16], taken_at_lsn: u64, graph_node_count: u64) -> Header {
+        Header {
+            format_version: FORMAT_VERSION,
+            shard_uuid,
+            taken_at_lsn,
+            graph_node_count,
+            m: self.m,
+            ef_construction: self.ef_construction,
+            ef_search: self.ef_search,
+            ef_search_max: self.ef_search_max,
+            vector_dim: self.vector_dim,
+        }
+    }
+    /// Reports whether a persisted header describes the same graph parameters.
+    #[must_use]
+    pub fn matches(&self, header: &Header) -> bool {
+        self.m == header.m
+            && self.ef_construction == header.ef_construction
+            && self.ef_search == header.ef_search
+            && self.ef_search_max == header.ef_search_max
+            && self.vector_dim == header.vector_dim
+    }
+}
 
 /// Parsed `.brain` header. Validated by [`Header::parse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,13 +608,143 @@ pub fn read_brain_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Computes the BLAKE3 digest of a snapshot sibling file.
+fn blake3_file(path: &std::path::Path) -> Result<[u8; 32], SnapshotError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Saves a derived index and writes its wrapper last as the completion marker.
+///
+/// The snapshot is a cache over authoritative redb rows. Callers must retain the
+/// source digest for those rows. The function writes no wrapper for an empty
+/// index; for a non-empty index, `<basename>.brain` is written last so a crash
+/// during the save leaves a snapshot that cannot load.
+pub fn save_derived_snapshot(
+    inner: &hnsw_rs::prelude::Hnsw<'static, f32, hnsw_rs::prelude::DistCosine>,
+    dir: &std::path::Path,
+    basename: &str,
+    header: Header,
+    forward_keys: &[&[u8]],
+    tombstones: &TombstoneBitmap,
+    source_digest: &[u8; 32],
+) -> Result<(), SnapshotError> {
+    use hnsw_rs::api::AnnT;
+    inner
+        .file_dump(dir, basename)
+        .map_err(|e| SnapshotError::Corrupt(format!("hnsw_rs dump: {e}")))?;
+    let graph_hash = blake3_file(&dir.join(format!("{basename}.hnsw.graph")))?;
+    let data_hash = blake3_file(&dir.join(format!("{basename}.hnsw.data")))?;
+    let body = DerivedBody::encode(
+        source_digest,
+        forward_keys,
+        tombstones,
+        graph_hash,
+        data_hash,
+    );
+    let mut wrapper = Vec::with_capacity(HEADER_LEN + body.bytes.len() + FOOTER_LEN);
+    wrapper.extend_from_slice(&header.encode());
+    wrapper.extend_from_slice(&body.bytes);
+    wrapper.extend_from_slice(&compute_footer(&wrapper));
+    std::fs::write(dir.join(format!("{basename}.brain")), wrapper)?;
+    Ok(())
+}
+
+pub struct LoadedDerived {
+    /// The loaded HNSW graph and data.
+    pub inner: hnsw_rs::prelude::Hnsw<'static, f32, hnsw_rs::prelude::DistCosine>,
+    /// Forward keys in internal-node order.
+    pub forward_keys: Vec<Vec<u8>>,
+    /// Tombstoned internal-node identifiers.
+    pub tombstones: TombstoneBitmap,
+    /// Authoritative log sequence number recorded at save time.
+    pub taken_at_lsn: u64,
+}
+
+/// Loads a derived snapshot only when its identity, parameters, and sibling hashes validate.
+///
+/// A snapshot is a cache over authoritative redb rows. It is served only when
+/// the recorded source digest still matches those rows; every other outcome is
+/// an error that the caller answers with a rebuild.
+pub fn load_derived_snapshot(
+    dir: &std::path::Path,
+    basename: &str,
+    key_len: usize,
+    expected_shard_uuid: [u8; 16],
+    expected_source_digest: &[u8; 32],
+    expected_params: ParamsFingerprint,
+) -> Result<LoadedDerived, SnapshotError> {
+    let wrapper = read_brain_file(&dir.join(format!("{basename}.brain")))?;
+    if !verify_footer(&wrapper) {
+        return Err(SnapshotError::Corrupt(
+            "wrapper footer BLAKE3 mismatch".into(),
+        ));
+    }
+    if wrapper.len() < HEADER_LEN + FOOTER_LEN {
+        return Err(SnapshotError::Corrupt(
+            "wrapper smaller than header+footer".into(),
+        ));
+    }
+    let header = Header::parse(&wrapper[..HEADER_LEN])
+        .map_err(|e| SnapshotError::Corrupt(format!("wrapper header: {e:?}")))?;
+    if header.shard_uuid != expected_shard_uuid {
+        return Err(SnapshotError::Corrupt(format!(
+            "shard_uuid mismatch: expected {:?}, got {:?}",
+            expected_shard_uuid, header.shard_uuid
+        )));
+    }
+    if !expected_params.matches(&header) {
+        return Err(SnapshotError::Corrupt(format!("params mismatch: expected {:?}, got m={} ef_construction={} ef_search={} ef_search_max={} vector_dim={}", expected_params, header.m, header.ef_construction, header.ef_search, header.ef_search_max, header.vector_dim)));
+    }
+    let body = ParsedDerivedBody::parse(&wrapper[HEADER_LEN..wrapper.len() - FOOTER_LEN], key_len)
+        .map_err(|e| SnapshotError::Corrupt(format!("wrapper body: {e:?}")))?;
+    if body.source_digest != *expected_source_digest {
+        return Err(SnapshotError::Stale);
+    }
+    if blake3_file(&dir.join(format!("{basename}.hnsw.graph")))? != body.graph_hash {
+        return Err(SnapshotError::Corrupt("graph BLAKE3 mismatch".into()));
+    }
+    if blake3_file(&dir.join(format!("{basename}.hnsw.data")))? != body.data_hash {
+        return Err(SnapshotError::Corrupt("data BLAKE3 mismatch".into()));
+    }
+    let io_ref: &'static mut hnsw_rs::hnswio::HnswIo =
+        Box::leak(Box::new(hnsw_rs::hnswio::HnswIo::new(dir, basename)));
+    let inner = io_ref
+        .load_hnsw::<f32, hnsw_rs::prelude::DistCosine>()
+        .map_err(|e| SnapshotError::Corrupt(format!("hnsw_rs load: {e}")))?;
+    let tombstones = TombstoneBitmap::from_snapshot(
+        body.tombstone_words,
+        usize::try_from(body.tombstone_set_count).expect("u32 fits usize"),
+    );
+    Ok(LoadedDerived {
+        inner,
+        forward_keys: body.forward_keys,
+        tombstones,
+        taken_at_lsn: header.taken_at_lsn,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::params::IndexParams;
 
     fn sample_header() -> Header {
-        Header::new::<384>([0xAB; 16], 12345, 100, IndexParams::default_v1())
+        Header::new::<{ crate::params::VECTOR_DIM }>(
+            [0xAB; 16],
+            12345,
+            100,
+            IndexParams::default_v1(),
+        )
     }
 
     #[test]
@@ -408,7 +758,7 @@ mod tests {
         assert_eq!(parsed.taken_at_lsn, 12345);
         assert_eq!(parsed.graph_node_count, 100);
         assert_eq!(parsed.m, 16);
-        assert_eq!(parsed.vector_dim, 384);
+        assert_eq!(parsed.vector_dim, brain_core::VECTOR_DIM as u32);
     }
 
     #[test]
@@ -466,5 +816,100 @@ mod tests {
         // Flip a byte in the body — footer no longer matches.
         file[3] ^= 0xFF;
         assert!(!verify_footer(&file));
+    }
+
+    #[test]
+    fn source_digest_is_order_and_content_sensitive() {
+        let make = |rows: &[(&[u8], &[u8])], domain: &str| {
+            let mut d = SourceDigest::new(domain);
+            for (k, p) in rows {
+                d.absorb_row(k, p);
+            }
+            d.finish()
+        };
+        let a = make(&[(b"a", b"1"), (b"b", b"2")], "entity");
+        assert_ne!(a, make(&[(b"b", b"2"), (b"a", b"1")], "entity"));
+        assert_ne!(a, make(&[(b"a", b"1"), (b"b", b"3")], "entity"));
+        assert_ne!(a, make(&[(b"a", b"1")], "entity"));
+        assert_ne!(a, make(&[(b"a", b"1"), (b"b", b"2")], "statement"));
+
+        let mut row_digest = SourceDigest::new("entity");
+        row_digest.absorb_row(b"a", b"1");
+        let mut field_digest = SourceDigest::new("entity");
+        field_digest.absorb_field(b"a");
+        field_digest.absorb_field(b"1");
+        assert_ne!(row_digest.finish(), field_digest.finish());
+
+        let mut whole = SourceDigest::new("entity");
+        whole.absorb_field(b"ab");
+        let mut split = SourceDigest::new("entity");
+        split.absorb_field(b"a");
+        split.absorb_field(b"b");
+        assert_ne!(whole.finish(), split.finish());
+    }
+
+    #[test]
+    fn derived_body_round_trips() {
+        let mut tombstones = TombstoneBitmap::new();
+        tombstones.set(3);
+        let digest = [1; 32];
+        let graph = [2; 32];
+        let data = [3; 32];
+        let body = DerivedBody::encode(&digest, &[b"abcd", b"efgh"], &tombstones, graph, data);
+        let parsed = ParsedDerivedBody::parse(&body.bytes, 4).unwrap();
+        assert_eq!(parsed.source_digest, digest);
+        assert_eq!(
+            parsed.forward_keys,
+            vec![b"abcd".to_vec(), b"efgh".to_vec()]
+        );
+        assert_eq!(parsed.tombstone_words, tombstones.raw_words());
+        assert_eq!(parsed.tombstone_set_count, 1);
+        assert_eq!(parsed.graph_hash, graph);
+        assert_eq!(parsed.data_hash, data);
+    }
+
+    #[test]
+    fn derived_body_rejects_truncation_and_trailing_bytes() {
+        let body = DerivedBody::encode(
+            &[1; 32],
+            &[b"abcd"],
+            &TombstoneBitmap::new(),
+            [2; 32],
+            [3; 32],
+        );
+        assert!(matches!(
+            ParsedDerivedBody::parse(&body.bytes[..body.bytes.len() - 1], 4),
+            Err(BodyError::Truncated)
+        ));
+        let mut trailing = body.bytes.clone();
+        trailing.push(0);
+        assert!(matches!(
+            ParsedDerivedBody::parse(&trailing, 4),
+            Err(BodyError::TrailingBytes(1))
+        ));
+    }
+
+    #[test]
+    fn params_fingerprint_matches_only_its_own_header() {
+        let fp = ParamsFingerprint {
+            m: 1,
+            ef_construction: 2,
+            ef_search: 3,
+            ef_search_max: 4,
+            vector_dim: 5,
+        };
+        let header = fp.header([0; 16], 0, 0);
+        assert!(fp.matches(&header));
+        for field in 0..5 {
+            let mut h = header;
+            match field {
+                0 => h.m += 1,
+                1 => h.ef_construction += 1,
+                2 => h.ef_search += 1,
+                3 => h.ef_search_max += 1,
+                _ => h.vector_dim += 1,
+            };
+            assert!(!fp.matches(&h));
+        }
     }
 }

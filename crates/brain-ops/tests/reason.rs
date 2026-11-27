@@ -70,43 +70,59 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
 
-    let wtxn = metadata.write_txn().unwrap();
+    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+    let metadata: SharedMetadataDb = Arc::new(metadata);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
+    // Seed the memory rows the caller actually owns, into the store its
+    // writes land in. A row stamped with another namespace is walled out of
+    // its own caller's reads (`memory_in_caller_scope`), and a row in the
+    // shard store is in a file the read path never opens.
+    let (caller_ns, tenant) = brain_ops::test_support::default_tenant(&ctx);
+    let wtxn = tenant.write_txn().unwrap();
     {
-        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
-        let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
         for i in 0..n_memories {
             let id = make_id((i as u64) + 1);
             ids.push(id);
             let meta = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
+                caller_ns,
                 space,
                 SessionId(42),
                 (i + 1) as u64,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0x11; 16],
                 0.5,
                 16,
                 1_000_000 + i as u64,
             );
-            table.insert(id.to_be_bytes(), meta).unwrap();
+            {
+                let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                table.insert(id.to_be_bytes(), meta).unwrap();
+            }
+            // Sealed against the row just written: these fixture memories
+            // name no subject, so the text goes under the space-level
+            // payload key (§3c) rather than in the clear.
             let text = format!("reason fixture memory {i}");
-            texts.insert(id.to_be_bytes(), text.as_bytes()).unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                tenant.subject_keys(),
+                id,
+                text.as_bytes(),
+            )
+            .unwrap();
         }
     }
     wtxn.commit().unwrap();
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
 
     for (i, (src, kind, tgt)) in edges.iter().enumerate() {
         let mut request_id = [0u8; 16];
@@ -477,8 +493,17 @@ fn seed_entity(wtxn: &redb::WriteTransaction, scope: RowScope, name: &str) -> En
         normalized,
         1_700_000_000_000_000_000,
     );
-    brain_metadata::entity::ops::entity_put(wtxn, scope, brain_core::SessionId::DEFAULT, &e)
-        .expect("seed entity");
+    brain_metadata::entity::ops::entity_put_named(
+        wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        scope,
+        &e,
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .expect("seed entity");
     id
 }
 
@@ -492,7 +517,13 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         .await;
 
         let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId(Uuid::nil()));
-        let wtxn = fix.ctx.executor.metadata.write_txn().expect("write txn");
+        let wtxn = fix
+            .ctx
+            .executor
+            .tenant_store()
+            .unwrap()
+            .write_txn()
+            .expect("write txn");
         let alice = seed_entity(&wtxn, scope, "Alice");
         let bob = seed_entity(&wtxn, scope, "Bob");
         let predicate_id = brain_metadata::schema::predicate::predicate_intern(
@@ -511,6 +542,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         let evidence = |mid: MemoryId| {
             EvidenceRef::inline_from_slice(&[EvidenceEntry {
                 memory_id: mid,
+                writer: brain_core::WriterIdentity::from_key_id(1),
                 confidence_milli: 0,
                 timestamp_unix_nanos: 1_700_000_000_000_000_000,
                 extractor_id: ExtractorId::from(0),
@@ -524,6 +556,9 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
             SubjectRef::Entity(alice),
             predicate_id,
             StatementObject::Value(StatementValue::Text("Acme".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence(fix.ids[0]),
             ExtractorId::from(0),
@@ -547,6 +582,9 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
             SubjectRef::Entity(bob),
             predicate_id,
             StatementObject::Value(StatementValue::Text("Stripe".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence(fix.ids[1]),
             ExtractorId::from(0),

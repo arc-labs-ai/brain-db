@@ -66,12 +66,12 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
     );
 
     Fixture {
@@ -127,7 +127,8 @@ fn unwrap_forget_resp(outcome: DispatchOutcome) -> ForgetResponse {
 
 fn seed_hype_vectors(fix: &Fixture, memory_id: u128, n: u8) {
     let id = brain_core::MemoryId::from(memory_id);
-    let wtxn = fix.ctx.executor.metadata.write_txn().unwrap();
+    let store = fix.ctx.executor.tenant_store().unwrap();
+    let wtxn = store.aids().expect("aid cache").write_txn().unwrap();
     for i in 0..n {
         let mut v = [0.0f32; VECTOR_DIM];
         v[usize::from(i) % VECTOR_DIM] = 1.0;
@@ -138,7 +139,8 @@ fn seed_hype_vectors(fix: &Fixture, memory_id: u128, n: u8) {
 
 fn has_hype_vectors(fix: &Fixture, memory_id: u128) -> bool {
     let id = brain_core::MemoryId::from(memory_id);
-    let rtxn = fix.ctx.executor.metadata.read_txn().unwrap();
+    let store = fix.ctx.executor.tenant_store().unwrap();
+    let rtxn = store.aids().expect("aid cache").read_txn().unwrap();
     brain_metadata::hype_has_vectors(&rtxn, id).unwrap()
 }
 

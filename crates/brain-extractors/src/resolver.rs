@@ -89,21 +89,23 @@ use std::sync::Arc;
 
 use brain_core::resolution::trigrams;
 use brain_core::MergeId;
-use brain_core::{Entity, EntityId, EntityTypeId};
+use brain_core::{EntityId, EntityTypeId, MemoryId, SessionId};
 use brain_embed::Dispatcher;
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{
-    entity_add_alias, entity_put, entity_resolve_canonical_all_types_wtxn, entity_vector_put,
-    normalize_name, EntityOpError,
+    entity_get_inside_wtxn, entity_mention_record, entity_put,
+    entity_resolve_canonical_all_types_wtxn, entity_vector_put, name_tag_of, normalize_name,
+    EntityOpError, MentionWrite,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
 use brain_metadata::entity::trigram::TrigramOpError;
 use brain_metadata::entity::types::{entity_type_intern, entity_type_lookup, EntityTypeOpError};
 use brain_metadata::tables::entity::{
-    EntityMetadata, ENTITIES_TABLE, ENTITY_ALIASES_TABLE, ENTITY_BY_CANONICAL_NAME_TABLE,
+    EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
     ENTITY_TRIGRAMS_TABLE,
 };
+use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
 use brain_metadata::tables::merge_review_queue::proposal_tier;
 use brain_metadata::RowScope;
 use futures_lite::future::block_on;
@@ -249,6 +251,55 @@ pub enum ResolverError {
 
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+}
+
+/// The subject whose memory the resolver is reading, and the keys that
+/// open what that subject wrote.
+///
+/// An entity row carries no name. Every spelling lives on a per-subject
+/// mention sealed under that subject's data key, so a resolver pass can
+/// neither read a candidate's name nor attach a surface form to one
+/// without both halves of this. The subject is the one whose memory
+/// supplied the surface form: a spelling the resolver files is that
+/// subject's statement about the entity, and erasing that subject takes
+/// it with them.
+pub struct MentionContext<'a> {
+    /// Name-tag MAC key for the space, plus the subject data keys that
+    /// open and seal a mention.
+    pub keys: &'a dyn EntityKeys,
+    /// The subject whose memory supplied every surface form in this pass.
+    pub subject: SubjectId,
+    /// The session the memory was written in.
+    pub session: SessionId,
+    /// The memory that cited the entity. A `FORGET` of it archives every
+    /// mention this pass records.
+    pub memory_id: MemoryId,
+}
+
+impl std::fmt::Debug for MentionContext<'_> {
+    /// Prints shape only: a `Debug` that rendered `keys` would put key
+    /// material in any log line that formats the context.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MentionContext")
+            .field("subject", &self.subject)
+            .field("session", &self.session)
+            .field("memory_id", &self.memory_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MentionContext<'_> {
+    /// The mention this subject's use of `spelling` amounts to.
+    #[must_use]
+    pub fn mention(&self, spelling: &str, recorded_at_unix_nanos: u64) -> MentionWrite {
+        MentionWrite::named(
+            self.subject,
+            self.session,
+            self.memory_id,
+            recorded_at_unix_nanos,
+            spelling,
+        )
+    }
 }
 
 /// Map `"brain:Person"` style qnames to a bare type name. Returns the
@@ -529,76 +580,86 @@ fn resolve_entity_type(
     )?)
 }
 
-/// Fetch the trigram set for `entity_id`'s canonical_name + aliases.
-/// Returns an empty set when the entity has no primary row (caller
-/// can then skip the candidate without aborting).
+/// Fetch the trigram set for every spelling `entity_id`'s surviving
+/// mentions carry. Returns an empty set when the entity has no row, and
+/// when it has no readable mention: an unnamed entity has no spelling to
+/// score, so it is not fuzzy-matchable.
 fn trigram_set_for_entity(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     entity_id: EntityId,
 ) -> Result<HashSet<[u8; 3]>, ResolverError> {
-    let t = wtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&entity_id.to_bytes())?.map(|g| g.value());
-    let Some(row) = row else {
+    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, entity_id)? else {
         return Ok(HashSet::new());
     };
-    let mut out = trigrams::extract_trigrams(&normalize_name(&row.canonical_name));
-    for alias in &row.aliases {
+    if e.canonical_name.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut out = trigrams::extract_trigrams(&normalize_name(&e.canonical_name));
+    for alias in &e.aliases {
         out.extend(trigrams::extract_trigrams(&normalize_name(alias)));
     }
     Ok(out)
 }
 
-/// Wtxn-friendly mirror of `entity_lookup_by_canonical_name`. The
-/// public op takes a `ReadTransaction`; we resolve inside the caller's
-/// write txn so the resolve + downstream writes commit atomically.
-fn lookup_canonical_wtxn(
+/// Wtxn-friendly mirror of `entity_lookup_by_name_tag`. The public op
+/// takes a `ReadTransaction`; we resolve inside the caller's write txn so
+/// the resolve + downstream writes commit atomically.
+///
+/// The lookup is over the name **tag** — a keyed digest of `(type,
+/// normalised name)` under the space key — because an entity row holds no
+/// name. The tag is what makes a canonical name unique within
+/// `(space, entity type)` across every subject in the space.
+fn lookup_name_tag_wtxn(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     scope: RowScope,
     type_id: EntityTypeId,
-    normalized: &str,
+    candidate: &str,
 ) -> Result<Option<EntityId>, ResolverError> {
-    let t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
+    let tag = name_tag_of(ctx.keys, type_id, candidate)?;
+    let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let bytes: Option<[u8; 16]> = t
-        .get(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            type_id.raw(),
-            normalized,
-        ))?
+        .get(&(scope.namespace_id, scope.space_id_bytes, type_id.raw(), tag))?
         .map(|g| g.value());
     Ok(bytes.map(EntityId::from))
 }
 
-/// Wtxn-friendly mirror of `entity_lookup_by_alias`.
-fn lookup_alias_wtxn(
+/// Wtxn-friendly mirror of `entity_lookup_by_alias`, over the alias
+/// **tag** index: a spelling that normalises away from an entity's
+/// identity tag is filed under its own keyed digest, so an alias is
+/// matched the same exact way a canonical name is.
+fn lookup_alias_tag_wtxn(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     scope: RowScope,
     type_id: EntityTypeId,
-    normalized: &str,
+    candidate: &str,
 ) -> Result<Vec<EntityId>, ResolverError> {
-    let t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
+    let tag = name_tag_of(ctx.keys, type_id, candidate)?;
+    let t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let lo = (
         scope.namespace_id,
         scope.space_id_bytes,
         type_id.raw(),
-        normalized,
+        tag,
         [0u8; 16],
     );
     let hi = (
         scope.namespace_id,
         scope.space_id_bytes,
         type_id.raw(),
-        normalized,
+        tag,
         [0xFFu8; 16],
     );
     let mut out = Vec::new();
     for entry in t.range(lo..=hi)? {
         let (k, _) = entry?;
-        let (k_ns, k_space, k_type, k_alias, k_id) = k.value();
+        let (k_ns, k_space, k_type, k_tag, k_id) = k.value();
         if k_ns == scope.namespace_id
             && k_space == scope.space_id_bytes
             && k_type == type_id.raw()
-            && k_alias == normalized
+            && k_tag == tag
         {
             out.push(EntityId::from(k_id));
         }
@@ -695,13 +756,21 @@ impl std::fmt::Debug for EmbeddingDeps {
 ///
 /// ```no_run
 /// # use brain_extractors::resolver::{
-/// #     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, StagedEntityVectors,
+/// #     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, MentionContext,
+/// #     StagedEntityVectors,
 /// # };
 /// # use brain_metadata::RowScope;
-/// # fn demo(wtxn: redb::WriteTransaction, scope: RowScope, deps: &EmbeddingDeps, now: u64) {
+/// # fn demo(
+/// #     wtxn: redb::WriteTransaction,
+/// #     mention: &MentionContext<'_>,
+/// #     scope: RowScope,
+/// #     deps: &EmbeddingDeps,
+/// #     now: u64,
+/// # ) {
 /// let mut staged = StagedEntityVectors::new();
 /// let res = resolve_or_create_with_deps(
 ///     &wtxn,
+///     mention,
 ///     scope,
 ///     "Stripe Payments",
 ///     "brain:Organization",
@@ -1036,6 +1105,7 @@ fn resolve_verdict(
     candidate: EntityId,
     surface_form: &str,
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     entity_type_qname: &str,
 ) -> MatchVerdict {
     match mode {
@@ -1044,7 +1114,7 @@ fn resolve_verdict(
         },
         Disambiguation::Replay(verdicts) => verdicts.get(&normalize_name(surface_form), candidate),
         Disambiguation::Collect(out) => {
-            match read_candidate_view(wtxn, candidate, entity_type_qname) {
+            match read_candidate_view(wtxn, ctx, candidate, entity_type_qname) {
                 Ok(Some(view)) => {
                     out.push(PendingVerdict {
                         norm_surface: normalize_name(surface_form),
@@ -1072,6 +1142,7 @@ fn resolve_verdict(
 /// [`resolve_or_create_with_deps`] called with both dep slots `None`.
 pub fn resolve_or_create(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     scope: RowScope,
     surface_form: &str,
     entity_type_qname: &str,
@@ -1083,6 +1154,7 @@ pub fn resolve_or_create(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         wtxn,
+        ctx,
         scope,
         surface_form,
         entity_type_qname,
@@ -1129,6 +1201,7 @@ pub fn resolve_or_create(
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_or_create_with_deps(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     scope: RowScope,
     surface_form: &str,
     entity_type_qname: &str,
@@ -1165,8 +1238,8 @@ pub fn resolve_or_create_with_deps(
         now_unix_nanos,
     )?;
 
-    // Tier 1 — exact canonical-name lookup.
-    if let Some(id) = lookup_canonical_wtxn(wtxn, scope, type_id, &normalized)? {
+    // Tier 1 — exact identity-tag lookup.
+    if let Some(id) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
         return Ok(Resolution {
             entity_id: id,
             tier: ResolutionTier::Exact,
@@ -1180,7 +1253,7 @@ pub fn resolve_or_create_with_deps(
     // stays stable across re-runs. A future ambiguity-aware resolver
     // could surface the conflict; the worker drops mentions with
     // ambiguous aliases at the cost of one extra resolve.
-    let alias_hits = lookup_alias_wtxn(wtxn, scope, type_id, &normalized)?;
+    let alias_hits = lookup_alias_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)?;
     if let Some(id) = alias_hits.into_iter().min() {
         return Ok(Resolution {
             entity_id: id,
@@ -1201,10 +1274,15 @@ pub fn resolve_or_create_with_deps(
     // shared by two different-typed entities is a genuine homograph ("Apple" the
     // company vs the fruit), so fall through to mint rather than conflate them.
     {
-        let cross = entity_resolve_canonical_all_types_wtxn(wtxn, scope, surface_form)?;
+        let cross = entity_resolve_canonical_all_types_wtxn(wtxn, ctx.keys, scope, surface_form)?;
         if cross.len() == 1 {
             let id = cross[0];
-            entity_add_alias(wtxn, id, surface_form.to_string(), now_unix_nanos)?;
+            entity_mention_record(
+                wtxn,
+                ctx.keys,
+                id,
+                &ctx.mention(surface_form, now_unix_nanos),
+            )?;
             return Ok(Resolution {
                 entity_id: id,
                 tier: ResolutionTier::Exact,
@@ -1222,8 +1300,8 @@ pub fn resolve_or_create_with_deps(
     // string tier below may merge across differing digit runs.
     let mut kept = HashSet::with_capacity(candidate_ids.len());
     for cid in candidate_ids {
-        let canonical = read_entity_canonical(wtxn, cid)?.unwrap_or_default();
-        if digit_runs_compatible(&normalized, &normalize_name(&canonical)) {
+        let rendered = read_entity_rendered_name(wtxn, ctx, cid)?.unwrap_or_default();
+        if digit_runs_compatible(&normalized, &normalize_name(&rendered)) {
             kept.insert(cid);
         }
     }
@@ -1233,7 +1311,7 @@ pub fn resolve_or_create_with_deps(
         if !query_tgs.is_empty() {
             let mut best: Option<(EntityId, f32)> = None;
             for &cid in &candidate_ids {
-                let cid_tgs = trigram_set_for_entity(wtxn, cid)?;
+                let cid_tgs = trigram_set_for_entity(wtxn, ctx, cid)?;
                 if cid_tgs.is_empty() {
                     continue;
                 }
@@ -1249,7 +1327,12 @@ pub fn resolve_or_create_with_deps(
             if let Some((cid, score)) = best {
                 // The surface form is now associated with this entity;
                 // re-runs of the same string hit tier 2 directly.
-                entity_add_alias(wtxn, cid, surface_form.to_string(), now_unix_nanos)?;
+                entity_mention_record(
+                    wtxn,
+                    ctx.keys,
+                    cid,
+                    &ctx.mention(surface_form, now_unix_nanos),
+                )?;
                 return Ok(Resolution {
                     entity_id: cid,
                     tier: ResolutionTier::Alias,
@@ -1277,7 +1360,7 @@ pub fn resolve_or_create_with_deps(
             let mut containment: Option<EntityId> = None;
             let mut ambiguous = false;
             for &cid in &candidate_ids {
-                let Some(cn) = read_entity_canonical(wtxn, cid)? else {
+                let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
                     continue;
                 };
                 let c_norm = normalize_name(&cn);
@@ -1297,7 +1380,12 @@ pub fn resolve_or_create_with_deps(
             }
             if !ambiguous {
                 if let Some(cid) = containment {
-                    entity_add_alias(wtxn, cid, surface_form.to_string(), now_unix_nanos)?;
+                    entity_mention_record(
+                        wtxn,
+                        ctx.keys,
+                        cid,
+                        &ctx.mention(surface_form, now_unix_nanos),
+                    )?;
                     return Ok(Resolution {
                         entity_id: cid,
                         tier: ResolutionTier::Alias,
@@ -1339,7 +1427,7 @@ pub fn resolve_or_create_with_deps(
             let mut prefix_of: Option<EntityId> = None;
             let mut ambiguous = false;
             for &cid in &candidate_ids {
-                let Some(cn) = read_entity_canonical(wtxn, cid)? else {
+                let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
                     continue;
                 };
                 let c_norm = normalize_name(&cn);
@@ -1359,7 +1447,12 @@ pub fn resolve_or_create_with_deps(
             }
             if !ambiguous {
                 if let Some(cid) = prefix_of {
-                    entity_add_alias(wtxn, cid, surface_form.to_string(), now_unix_nanos)?;
+                    entity_mention_record(
+                        wtxn,
+                        ctx.keys,
+                        cid,
+                        &ctx.mention(surface_form, now_unix_nanos),
+                    )?;
                     return Ok(Resolution {
                         entity_id: cid,
                         tier: ResolutionTier::Alias,
@@ -1401,7 +1494,7 @@ pub fn resolve_or_create_with_deps(
                 let mut nickname: Option<(EntityId, String)> = None;
                 let mut ambiguous = false;
                 for &cid in &candidate_ids {
-                    let Some(cn) = read_entity_canonical(wtxn, cid)? else {
+                    let Some(cn) = read_entity_rendered_name(wtxn, ctx, cid)? else {
                         continue;
                     };
                     let c_norm = normalize_name(&cn);
@@ -1425,8 +1518,13 @@ pub fn resolve_or_create_with_deps(
                 }
                 if !ambiguous {
                     if let Some((cid, nick_tok)) = nickname {
-                        if nickname_entity_free_for_fuller(wtxn, cid, &nick_tok, q_first)? {
-                            entity_add_alias(wtxn, cid, surface_form.to_string(), now_unix_nanos)?;
+                        if nickname_entity_free_for_fuller(wtxn, ctx, cid, &nick_tok, q_first)? {
+                            entity_mention_record(
+                                wtxn,
+                                ctx.keys,
+                                cid,
+                                &ctx.mention(surface_form, now_unix_nanos),
+                            )?;
                             return Ok(Resolution {
                                 entity_id: cid,
                                 tier: ResolutionTier::Alias,
@@ -1454,7 +1552,9 @@ pub fn resolve_or_create_with_deps(
             Ok(EmbeddingProbe::AutoAlias { entity_id, .. })
                 if !digit_runs_compatible(
                     &normalized,
-                    &normalize_name(&read_entity_canonical(wtxn, entity_id)?.unwrap_or_default()),
+                    &normalize_name(
+                        &read_entity_rendered_name(wtxn, ctx, entity_id)?.unwrap_or_default(),
+                    ),
                 ) =>
             {
                 // A close vector across differing identifiers ("run 41" vs
@@ -1482,6 +1582,7 @@ pub fn resolve_or_create_with_deps(
                     entity_id,
                     surface_form,
                     wtxn,
+                    ctx,
                     entity_type_qname,
                 ) {
                     MatchVerdict::Rejected => {
@@ -1496,7 +1597,12 @@ pub fn resolve_or_create_with_deps(
                         );
                     }
                     MatchVerdict::Confirmed { entity, confidence } => {
-                        entity_add_alias(wtxn, entity, surface_form.to_string(), now_unix_nanos)?;
+                        entity_mention_record(
+                            wtxn,
+                            ctx.keys,
+                            entity,
+                            &ctx.mention(surface_form, now_unix_nanos),
+                        )?;
                         tracing::info!(
                             target: "brain_extractors::resolver",
                             ?entity,
@@ -1514,11 +1620,11 @@ pub fn resolve_or_create_with_deps(
                     // cleared the auto-alias threshold, so preserve the
                     // pre-disambiguator behaviour and merge.
                     MatchVerdict::Uncertain | MatchVerdict::Skipped { .. } => {
-                        entity_add_alias(
+                        entity_mention_record(
                             wtxn,
+                            ctx.keys,
                             entity_id,
-                            surface_form.to_string(),
-                            now_unix_nanos,
+                            &ctx.mention(surface_form, now_unix_nanos),
                         )?;
                         return Ok(Resolution {
                             entity_id,
@@ -1556,10 +1662,16 @@ pub fn resolve_or_create_with_deps(
             candidate,
             surface_form,
             wtxn,
+            ctx,
             entity_type_qname,
         ) {
             MatchVerdict::Confirmed { entity, confidence } => {
-                entity_add_alias(wtxn, entity, surface_form.to_string(), now_unix_nanos)?;
+                entity_mention_record(
+                    wtxn,
+                    ctx.keys,
+                    entity,
+                    &ctx.mention(surface_form, now_unix_nanos),
+                )?;
                 tracing::info!(
                     target: "brain_extractors::resolver",
                     ?entity,
@@ -1612,20 +1724,19 @@ pub fn resolve_or_create_with_deps(
         );
     }
     let new_id = EntityId::new();
-    let mut entity = Entity::new_active(
+    // An entity is created BY a mention: the identity row carries the
+    // name tag, and the spelling itself is sealed onto the mention under
+    // the subject's data key. There is no nameless create and no create
+    // without a contributing subject, so the mention this pass carries is
+    // the entity's first and — until another subject names it — only name.
+    entity_put(
+        wtxn,
+        ctx.keys,
+        scope,
         new_id,
         type_id,
-        surface_form.to_string(),
-        normalized,
-        now_unix_nanos,
-    );
-    entity.mention_count = 1;
-    // Entity identity is session-agnostic; the resolver runs the same
-    // gauntlet across every session, so a resolver-minted entity carries
-    // the default session as its (non-load-bearing) first-mention
-    // provenance sentinel. The per-utterance session lives on the
-    // statements/relations that cite this entity, not on the entity.
-    entity_put(wtxn, scope, brain_core::SessionId::DEFAULT, &entity)?;
+        &ctx.mention(surface_form, now_unix_nanos),
+    )?;
 
     // Minting a new node is normal much of the time, but it is also the
     // exact event that grows entity cardinality. Record it at debug so a
@@ -1672,6 +1783,7 @@ pub fn resolve_or_create_with_deps(
         let proposal_id = MergeId::new();
         enqueue_merge_proposal(
             wtxn,
+            scope,
             proposal_id,
             new_id,
             candidate,
@@ -1822,13 +1934,16 @@ fn digit_runs_compatible(a: &str, b: &str) -> bool {
     runs(a) == runs(b)
 }
 
-fn read_entity_canonical(
+/// The name a read would render `id` as: its earliest surviving mention.
+/// `Ok(None)` means there is no row; `Ok(Some(""))` means the row is
+/// **unnamed** — every mention is archived or sealed under a destroyed
+/// key — which every string tier treats as no name at all.
+fn read_entity_rendered_name(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     id: EntityId,
 ) -> Result<Option<String>, ResolverError> {
-    let t = wtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    Ok(row.map(|m| m.canonical_name))
+    Ok(entity_get_inside_wtxn(wtxn, ctx.keys, id)?.map(|e| e.canonical_name))
 }
 
 /// True when the single-token nickname entity `cid` is still FREE to bind
@@ -1843,18 +1958,17 @@ fn read_entity_canonical(
 /// conflicting bind, so re-resolving "Melanie" onto "Mel" stays a no-op merge.
 fn nickname_entity_free_for_fuller(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     cid: EntityId,
     nick_tok: &str,
     new_first: &str,
 ) -> Result<bool, ResolverError> {
-    let t = wtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&cid.to_bytes())?.map(|g| g.value());
-    let Some(row) = row else {
+    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, cid)? else {
         return Ok(true);
     };
-    let mut names = Vec::with_capacity(1 + row.aliases.len());
-    names.push(row.canonical_name);
-    names.extend(row.aliases);
+    let mut names = Vec::with_capacity(1 + e.aliases.len());
+    names.push(e.canonical_name);
+    names.extend(e.aliases);
     for name in names {
         let norm = normalize_name(&name);
         let Some(first) = norm.split_whitespace().next() else {
@@ -2034,20 +2148,27 @@ fn parse_confirm_reply(content: &str) -> Option<SameEntityReply> {
     }
 }
 
-/// Snapshot the canonical name + aliases for `id` from the live write
-/// transaction. Returns `Ok(None)` when the row doesn't exist — the
-/// caller turns that into [`MatchVerdict::Skipped`].
+/// Snapshot the spellings `id`'s surviving mentions carry, from the live
+/// write transaction. Returns `Ok(None)` when the row doesn't exist, and
+/// when the entity is unnamed — there is nothing to put in a prompt, so
+/// the caller turns both into [`MatchVerdict::Skipped`] rather than
+/// asking an LLM about a nameless candidate.
 fn read_candidate_view(
     wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
     id: EntityId,
     entity_type_qname: &str,
 ) -> Result<Option<LlmCandidateView>, ResolverError> {
-    let t = wtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    Ok(row.map(|m| LlmCandidateView {
+    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, id)? else {
+        return Ok(None);
+    };
+    if e.canonical_name.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LlmCandidateView {
         entity_id: id,
-        canonical_name: m.canonical_name,
-        aliases: m.aliases,
+        canonical_name: e.canonical_name,
+        aliases: e.aliases,
         entity_type_name: qname_to_type_name(entity_type_qname).to_string(),
     }))
 }
@@ -2059,6 +2180,26 @@ fn read_candidate_view(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    /// The key source these tests name entities under: a fixed name-tag key,
+    /// so a tag computed in one transaction matches one computed in the next,
+    /// plus the fixture subject's data key.
+    fn tkeys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
+
+    /// The subject every surface form in these tests is attributed to. An
+    /// entity row holds no name: every spelling is a mention sealed under one
+    /// subject's data key, so a pass names a subject or records nothing.
+    fn mctx(k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys) -> MentionContext<'_> {
+        MentionContext {
+            keys: k,
+            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            session: brain_core::SessionId::DEFAULT,
+            memory_id: brain_core::MemoryId::from_raw(1),
+        }
+    }
+
     use brain_core::EntityType;
     use brain_metadata::entity::ops::entity_get;
     use brain_metadata::MetadataDb;
@@ -2101,6 +2242,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let first = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "linear-sandbox-8003",
             "brain:Concept",
@@ -2110,6 +2252,7 @@ mod tests {
         .unwrap();
         let second = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "linear-sandbox-8004",
             "brain:Concept",
@@ -2125,6 +2268,7 @@ mod tests {
         // A real near-duplicate (no digits involved) still merges.
         let a = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Northwind Labs",
             "brain:Organization",
@@ -2134,6 +2278,7 @@ mod tests {
         .unwrap();
         let b = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Northwind Labs.",
             "brain:Organization",
@@ -2148,7 +2293,7 @@ mod tests {
     fn tier_exact_returns_existing_entity_by_canonical_name() {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let existing = Entity::new_active(
+        let existing = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Priya Patel".into(),
@@ -2158,18 +2303,30 @@ mod tests {
         let existing_id = existing.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &tkeys(),
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
                 &existing,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), "Priya Patel", "brain:Person", 0.9, NOW)
-            .unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Priya Patel",
+            "brain:Person",
+            0.9,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(res.entity_id, existing_id);
         assert_eq!(res.tier, ResolutionTier::Exact);
         wtxn.commit().unwrap();
@@ -2179,7 +2336,7 @@ mod tests {
     fn tier_alias_returns_existing_entity_via_alias() {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let mut existing = Entity::new_active(
+        let mut existing = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Priya Patel".into(),
@@ -2190,18 +2347,30 @@ mod tests {
         let id = existing.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &tkeys(),
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
                 &existing,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "priya", "brain:Person", 0.7, NOW).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "priya",
+            "brain:Person",
+            0.7,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(res.entity_id, id);
         assert_eq!(res.tier, ResolutionTier::Alias);
         wtxn.commit().unwrap();
@@ -2211,7 +2380,7 @@ mod tests {
     fn tier_partial_name_subset_resolves_to_full_entity() {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let full = Entity::new_active(
+        let full = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Niraj Georgian".into(),
@@ -2221,14 +2390,32 @@ mod tests {
         let full_id = full.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &full).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &full,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         // A bare first-name reference must coref onto the full-name entity
         // (token subset) instead of minting a duplicate person node.
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Niraj", "brain:Person", 0.8, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Niraj",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             res.entity_id, full_id,
             "Niraj should coref to Niraj Georgian"
@@ -2242,7 +2429,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         for name in ["Niraj Georgian", "Niraj Patel"] {
-            let e = Entity::new_active(
+            let e = brain_core::Entity::new_active(
                 EntityId::new(),
                 EntityType::PERSON_ID,
                 name.into(),
@@ -2250,14 +2437,32 @@ mod tests {
                 NOW,
             );
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         // "Niraj" is a subset of TWO distinct people → ambiguous → must not
         // guess; mint a fresh entity instead of mis-merging.
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Niraj", "brain:Person", 0.8, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Niraj",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             res.tier,
             ResolutionTier::Created,
@@ -2273,7 +2478,7 @@ mod tests {
         // mint a duplicate that would hide Mel's facts from a Melanie query.
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let full = Entity::new_active(
+        let full = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Melanie".into(),
@@ -2283,12 +2488,30 @@ mod tests {
         let full_id = full.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &full).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &full,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Mel", "brain:Person", 0.8, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Mel",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(res.entity_id, full_id, "Mel should coref to Melanie");
         assert_eq!(res.tier, ResolutionTier::Alias);
         wtxn.commit().unwrap();
@@ -2302,7 +2525,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         for name in ["Melanie", "Melissa"] {
-            let e = Entity::new_active(
+            let e = brain_core::Entity::new_active(
                 EntityId::new(),
                 EntityType::PERSON_ID,
                 name.into(),
@@ -2310,12 +2533,30 @@ mod tests {
                 NOW,
             );
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Mel", "brain:Person", 0.8, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Mel",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             res.tier,
             ResolutionTier::Created,
@@ -2331,7 +2572,7 @@ mod tests {
         // against the nickname tier reaching beyond a genuine prefix.
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let caroline = Entity::new_active(
+        let caroline = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Caroline".into(),
@@ -2341,18 +2582,30 @@ mod tests {
         let caroline_id = caroline.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &tkeys(),
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
                 &caroline,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Mel", "brain:Person", 0.8, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Mel",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_ne!(
             res.entity_id, caroline_id,
             "Mel must not merge onto Caroline"
@@ -2372,15 +2625,31 @@ mod tests {
         let d = db(&dir);
         let mel_id = {
             let wtxn = d.write_txn().unwrap();
-            let res =
-                resolve_or_create(&wtxn, test_scope(), "Mel", "brain:Person", 0.8, NOW).unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Mel",
+                "brain:Person",
+                0.8,
+                NOW,
+            )
+            .unwrap();
             assert_eq!(res.tier, ResolutionTier::Created);
             wtxn.commit().unwrap();
             res.entity_id
         };
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), "Melanie", "brain:Person", 0.8, NOW + 1)
-            .unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Melanie",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             res.entity_id, mel_id,
             "Melanie should retroactively absorb the earlier Mel node"
@@ -2389,7 +2658,7 @@ mod tests {
         wtxn.commit().unwrap();
         // "Melanie" is now an alias of the unified node → re-resolve hits tier 2.
         let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, mel_id).unwrap().unwrap();
+        let got = entity_get(&rtxn, &tkeys(), mel_id).unwrap().unwrap();
         assert!(
             got.aliases.iter().any(|a| a == "Melanie"),
             "retroactive merge should alias the fuller surface; got {:?}",
@@ -2408,24 +2677,46 @@ mod tests {
         let d = db(&dir);
         let mel_id = {
             let wtxn = d.write_txn().unwrap();
-            let res =
-                resolve_or_create(&wtxn, test_scope(), "Mel", "brain:Person", 0.8, NOW).unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Mel",
+                "brain:Person",
+                0.8,
+                NOW,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             res.entity_id
         };
         let melanie_id = {
             let wtxn = d.write_txn().unwrap();
-            let res =
-                resolve_or_create(&wtxn, test_scope(), "Melanie", "brain:Person", 0.8, NOW + 1)
-                    .unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Melanie",
+                "brain:Person",
+                0.8,
+                NOW + 1,
+            )
+            .unwrap();
             assert_eq!(res.entity_id, mel_id, "Melanie claims the Mel nickname");
             wtxn.commit().unwrap();
             res.entity_id
         };
         let wtxn = d.write_txn().unwrap();
-        let melissa =
-            resolve_or_create(&wtxn, test_scope(), "Melissa", "brain:Person", 0.8, NOW + 2)
-                .unwrap();
+        let melissa = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Melissa",
+            "brain:Person",
+            0.8,
+            NOW + 2,
+        )
+        .unwrap();
         assert_eq!(
             melissa.tier,
             ResolutionTier::Created,
@@ -2449,7 +2740,7 @@ mod tests {
         // itself fold them together, so plant them as distinct nodes to set up
         // the two-candidate ambiguity the tier must decline.
         for nick in ["Mel", "Mela"] {
-            let e = Entity::new_active(
+            let e = brain_core::Entity::new_active(
                 EntityId::new(),
                 EntityType::PERSON_ID,
                 nick.into(),
@@ -2457,12 +2748,30 @@ mod tests {
                 NOW,
             );
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), "Melanie", "brain:Person", 0.8, NOW + 1)
-            .unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Melanie",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             res.tier,
             ResolutionTier::Created,
@@ -2481,15 +2790,30 @@ mod tests {
         let d = db(&dir);
         let gibson_id = {
             let wtxn = d.write_txn().unwrap();
-            let res =
-                resolve_or_create(&wtxn, test_scope(), "Mel Gibson", "brain:Person", 0.8, NOW)
-                    .unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Mel Gibson",
+                "brain:Person",
+                0.8,
+                NOW,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             res.entity_id
         };
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), "Melanie", "brain:Person", 0.8, NOW + 1)
-            .unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Melanie",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_ne!(
             res.entity_id, gibson_id,
             "Melanie must not absorb the multi-token full name Mel Gibson"
@@ -2507,14 +2831,30 @@ mod tests {
         let d = db(&dir);
         let melanie_id = {
             let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(&wtxn, test_scope(), "Melanie", "brain:Person", 0.8, NOW)
-                .unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Melanie",
+                "brain:Person",
+                0.8,
+                NOW,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             res.entity_id
         };
         let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(&wtxn, test_scope(), "Melissa", "brain:Person", 0.8, NOW + 1)
-            .unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Melissa",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
         assert_ne!(
             res.entity_id, melanie_id,
             "Melissa and Melanie share a stem but neither is a prefix of the other"
@@ -2529,7 +2869,7 @@ mod tests {
         // entity (tier-1 exact after the strip), not mint a "Hey Mel" node.
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
-        let mel = Entity::new_active(
+        let mel = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Mel".into(),
@@ -2539,13 +2879,31 @@ mod tests {
         let mel_id = mel.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &mel).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &mel,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         for surface in ["Hey Mel", "Thanks Mel", "Yeah Mel", "Wow Mel"] {
             let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(&wtxn, test_scope(), surface, "brain:Person", 0.8, NOW + 1)
-                .unwrap();
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                surface,
+                "brain:Person",
+                0.8,
+                NOW + 1,
+            )
+            .unwrap();
             assert_eq!(res.entity_id, mel_id, "{surface} should resolve to Mel");
             assert_eq!(res.tier, ResolutionTier::Exact);
             wtxn.commit().unwrap();
@@ -2562,6 +2920,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         let res = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Hello Fresh",
             "brain:Organization",
@@ -2572,7 +2931,7 @@ mod tests {
         assert_eq!(res.tier, ResolutionTier::Created);
         wtxn.commit().unwrap();
         let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, res.entity_id).unwrap().unwrap();
+        let got = entity_get(&rtxn, &tkeys(), res.entity_id).unwrap().unwrap();
         assert_eq!(got.canonical_name, "Hello Fresh");
     }
 
@@ -2694,14 +3053,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         // Two entities to make the candidate set non-trivial.
-        let target = Entity::new_active(
+        let target = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Priya Patel".into(),
             normalize_name("Priya Patel"),
             NOW,
         );
-        let other = Entity::new_active(
+        let other = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Aleksandar Kovacevic".into(),
@@ -2711,14 +3070,35 @@ mod tests {
         let target_id = target.id;
         {
             let wtxn = d.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &target).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &other).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &target,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &tkeys(),
+                test_scope(),
+                &other,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         // Tier-3 fuzzy: typo'd surface form should resolve to target.
         let wtxn = d.write_txn().unwrap();
         let res = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Priya  Patel",
             "brain:Person",
@@ -2735,6 +3115,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         let res = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Priya Patell",
             "brain:Person",
@@ -2750,7 +3131,7 @@ mod tests {
 
         // Verify the alias was actually written.
         let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, target_id).unwrap().unwrap();
+        let got = entity_get(&rtxn, &tkeys(), target_id).unwrap().unwrap();
         assert!(
             got.aliases.iter().any(|a| a == "Priya Patell"),
             "tier-3 should add the surface form as an alias; got {:?}",
@@ -2765,6 +3146,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         let res = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Brand New Name",
             "brain:Person",
@@ -2775,7 +3157,7 @@ mod tests {
         assert_eq!(res.tier, ResolutionTier::Created);
         wtxn.commit().unwrap();
         let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, res.entity_id).unwrap().unwrap();
+        let got = entity_get(&rtxn, &tkeys(), res.entity_id).unwrap().unwrap();
         assert_eq!(got.canonical_name, "Brand New Name");
         assert_eq!(got.entity_type, EntityType::PERSON_ID);
         // A second resolve on the same surface form should hit tier 1
@@ -2783,6 +3165,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         let res2 = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Brand New Name",
             "brain:Person",
@@ -2806,14 +3189,30 @@ mod tests {
         let d = db(&dir);
         // First mention mints under Concept; determiner-strip → key "atlas".
         let wtxn = d.write_txn().unwrap();
-        let first =
-            resolve_or_create(&wtxn, test_scope(), "The Atlas", "brain:Concept", 0.9, NOW).unwrap();
+        let first = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "The Atlas",
+            "brain:Concept",
+            0.9,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(first.tier, ResolutionTier::Created);
         wtxn.commit().unwrap();
         // Second mention, DIFFERENT type hint, bare form → must reuse, not mint.
         let wtxn = d.write_txn().unwrap();
-        let second =
-            resolve_or_create(&wtxn, test_scope(), "Atlas", "brain:Person", 0.9, NOW + 1).unwrap();
+        let second = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Atlas",
+            "brain:Person",
+            0.9,
+            NOW + 1,
+        )
+        .unwrap();
         assert_eq!(
             second.entity_id, first.entity_id,
             "cross-type exact name match must reuse the existing node, not fragment"
@@ -2875,10 +3274,11 @@ mod tests {
             ("hyphenated", "acme:api-gateway"),
         ] {
             let wtxn = d.write_txn().unwrap();
-            let r = resolve_or_create(&wtxn, test_scope(), case, qname, 0.9, NOW).unwrap();
+            let r = resolve_or_create(&wtxn, &mctx(&tkeys()), test_scope(), case, qname, 0.9, NOW)
+                .unwrap();
             // The entity survives — losing the mention would be the worse
             // trade, and the caller propagates with `?`.
-            let got = brain_metadata::entity_get_inside_wtxn(&wtxn, r.entity_id)
+            let got = brain_metadata::entity_get_inside_wtxn(&wtxn, &tkeys(), r.entity_id)
                 .unwrap()
                 .expect("the mention is still stored");
             let name = brain_metadata::entity_type_name_by_id(&wtxn, got.entity_type)
@@ -2903,9 +3303,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         let wtxn = d.write_txn().unwrap();
-        let r = resolve_or_create(&wtxn, test_scope(), "api-gateway", "acme:Service", 0.9, NOW)
-            .unwrap();
-        let got = brain_metadata::entity_get_inside_wtxn(&wtxn, r.entity_id)
+        let r = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "api-gateway",
+            "acme:Service",
+            0.9,
+            NOW,
+        )
+        .unwrap();
+        let got = brain_metadata::entity_get_inside_wtxn(&wtxn, &tkeys(), r.entity_id)
             .unwrap()
             .unwrap();
         let name = brain_metadata::entity_type_name_by_id(&wtxn, got.entity_type)
@@ -2925,11 +3333,19 @@ mod tests {
         let d = db(&dir);
         // Mint "Apple" as an Organization (registers the Organization type).
         let wtxn = d.write_txn().unwrap();
-        let org = resolve_or_create(&wtxn, test_scope(), "Apple", "brain:Organization", 0.9, NOW)
-            .unwrap();
+        let org = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Apple",
+            "brain:Organization",
+            0.9,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         // Seed a second "apple" under the (already-registered) Person type.
-        let person_apple = Entity::new_active(
+        let person_apple = brain_core::Entity::new_active(
             EntityId::new(),
             EntityType::PERSON_ID,
             "Apple".into(),
@@ -2938,19 +3354,31 @@ mod tests {
         );
         let person_id = person_apple.id;
         let wtxn = d.write_txn().unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &tkeys(),
             test_scope(),
-            brain_core::SessionId::DEFAULT,
             &person_apple,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
         wtxn.commit().unwrap();
         // Now resolve "Apple" under a THIRD type: two cross-type matches exist
         // → ambiguous → mint a fresh entity rather than conflate them.
         let wtxn = d.write_txn().unwrap();
-        let res =
-            resolve_or_create(&wtxn, test_scope(), "Apple", "brain:Event", 0.9, NOW + 1).unwrap();
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Apple",
+            "brain:Event",
+            0.9,
+            NOW + 1,
+        )
+        .unwrap();
         assert!(
             res.entity_id != org.entity_id && res.entity_id != person_id,
             "ambiguous cross-type homograph must not be reused"
@@ -2964,8 +3392,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let d = db(&dir);
         let wtxn = d.write_txn().unwrap();
-        let err = resolve_or_create(&wtxn, test_scope(), "   ", "brain:Person", 0.5, NOW)
-            .expect_err("empty");
+        let err = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "   ",
+            "brain:Person",
+            0.5,
+            NOW,
+        )
+        .expect_err("empty");
         assert!(matches!(err, ResolverError::EmptyNormalizedName));
     }
 
@@ -2976,6 +3412,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         let res = resolve_or_create(
             &wtxn,
+            &mctx(&tkeys()),
             test_scope(),
             "Acme Corp",
             "brain:Organization",
@@ -3113,6 +3550,7 @@ mod tests {
         let mut staged = StagedEntityVectors::new();
         let res = resolve_or_create_with_deps(
             wtxn,
+            &mctx(&tkeys()),
             scope,
             surface_form,
             entity_type_qname,
@@ -3137,7 +3575,7 @@ mod tests {
         vector: [f32; VECTOR_DIM],
     ) -> EntityId {
         let id = EntityId::new();
-        let ent = Entity::new_active(
+        let ent = brain_core::Entity::new_active(
             id,
             type_id,
             canonical.into(),
@@ -3145,7 +3583,17 @@ mod tests {
             NOW,
         );
         let wtxn = d.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &tkeys(),
+            test_scope(),
+            &ent,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         hnsw.write().insert(id, &vector).unwrap();
         id
@@ -3192,7 +3640,7 @@ mod tests {
 
         // Alias was added — next resolve hits tier-2 directly.
         let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, target_id).unwrap().unwrap();
+        let got = entity_get(&rtxn, &tkeys(), target_id).unwrap().unwrap();
         assert!(
             got.aliases.iter().any(|a| a == "Stripe Payments"),
             "tier-3 should add the surface form as an alias; got {:?}",

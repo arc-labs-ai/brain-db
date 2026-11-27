@@ -10,12 +10,13 @@
 //! references resolve.
 
 use brain_core::{
-    Entity, EvidenceEntry, EvidenceRef, Statement, StatementObject, StatementValue, SubjectRef,
+    Entity, EvidenceEntry, EvidenceRef, Polarity, Statement, StatementObject, StatementValue,
+    SubjectRef, TrustTier, WriterChannel,
 };
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, SessionId, StatementId, StatementKind,
 };
-use brain_metadata::entity::ops::entity_put;
+use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::DeclScope;
@@ -35,11 +36,15 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 fn put_subject(db: &redb::Database) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.begin_write().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
-        brain_core::SessionId::DEFAULT,
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -128,6 +133,7 @@ proptest! {
         // statement's explicit `confidence` survives the write.
         let evidence_entry = EvidenceEntry {
             memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::default(),
@@ -138,6 +144,9 @@ proptest! {
             SubjectRef::Entity(subject),
             pid,
             StatementObject::Value(value),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
             confidence,
             EvidenceRef::inline_from_slice(&[evidence_entry]),
             ExtractorId::default(),
@@ -215,6 +224,7 @@ fn known_text_value_roundtrips() {
     let sid = StatementId::new();
     let evidence_entry = EvidenceEntry::from_parts(
         MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        brain_core::WriterIdentity::from_key_id(1),
         1.0,
         0,
         ExtractorId::default(),
@@ -225,6 +235,9 @@ fn known_text_value_roundtrips() {
         SubjectRef::Entity(subject),
         pid,
         StatementObject::Value(StatementValue::Text("hello world".into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
         0.875,
         EvidenceRef::inline_from_slice(&[evidence_entry]),
         ExtractorId::default(),
@@ -248,3 +261,11 @@ fn known_text_value_roundtrips() {
     assert_eq!(got.object, stmt.object);
     assert_eq!(got.id, stmt.id);
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

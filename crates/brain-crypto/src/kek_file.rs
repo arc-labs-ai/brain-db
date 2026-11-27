@@ -207,11 +207,7 @@ mod tests {
     use super::*;
     use crate::sealed::Binding;
 
-    const B: Binding<'static> = Binding {
-        namespace: "acme",
-        provider: "openai",
-        purpose: "chat",
-    };
+    const B: Binding<'static> = Binding::credential("acme", "openai", "chat");
 
     #[test]
     fn a_fresh_deployment_generates_a_key_and_reuses_it_next_boot() {

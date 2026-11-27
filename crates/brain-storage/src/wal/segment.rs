@@ -55,7 +55,44 @@ pub const WAL_SEGMENT_HEADER_LEN: usize = 4096;
 pub const WAL_SEGMENT_MAGIC: [u8; 4] = *b"BWAL";
 
 /// Format version written into new segments.
-pub const WAL_SEGMENT_FORMAT_VERSION_V1: u32 = 1;
+///
+/// **V5** names the subject and the tier of every encoded memory. The
+/// `Encode` body carries the subject whose content the memory is (§3c) and
+/// the provenance tier its content was written at (§12a). Both are pinned
+/// context the post-append rules read (**I3**): the extractor seals every
+/// derived mention under the subject it reads off the memory, and takes the
+/// `MIN` over the tier, so a record without them is one replay cannot
+/// re-decide from. Defaulting either is worse than refusing: a default
+/// subject files every tenant's mentions under one identity, and a default
+/// tier performs the raise through extraction §12a exists to stop.
+///
+/// A V4 segment is refused outright rather than decoded with the fields
+/// absent, for the reason V4 refused a V3 one: which end user contributed a
+/// stored memory exists nowhere but the record.
+///
+/// (**V4** named the writer of every evidence entry. Evidence is keyed on
+/// `(writer, source)`, so an entry carries the identity of the source that
+/// cited it — in a statement row's inline buffer, and in the overflow entries
+/// the `StatementCreate` and `StatementSupersede` bodies (`0x20` / `0x21`)
+/// carry. Both are rkyv-encoded inside those bodies, so their encoding
+/// changes. A record without it is a record the post-append rules cannot
+/// reproduce: the by-evidence index and the confidence fold both read the key,
+/// and a replay that defaulted the writer would file every citation under one
+/// identity — fifty writers collapsing to one piece of evidence, which is the
+/// defect the field closes.
+///
+/// A V3 segment was refused outright rather than decoded with the field
+/// absent, for the reason V3 refused a V2 one: the writer of a past citation
+/// exists nowhere but the record, so reading a V3 body would reproduce the
+/// collapse rather than avoid it.
+///
+/// V3 put a statement's overflow evidence in the record at all — until then
+/// the record carried the overflow id and not the entries, so a replayed
+/// create could not write the row and the claim came back citing nothing. V2
+/// added the three currency-moving statement kinds, `0x23..=0x25`. Each is the
+/// same class of reason: a record that cannot be replayed is state silently
+/// reverted at boot.)
+pub const WAL_SEGMENT_FORMAT_VERSION_V8: u32 = 8;
 
 /// End of the CRC-covered region within the segment header.
 pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 48;
@@ -188,7 +225,7 @@ impl WalSegment {
         // Build the header, compute CRC, write the 4 KB block.
         let mut header = WalSegmentHeaderRaw {
             magic: WAL_SEGMENT_MAGIC,
-            format_version: WAL_SEGMENT_FORMAT_VERSION_V1,
+            format_version: WAL_SEGMENT_FORMAT_VERSION_V8,
             shard_uuid,
             segment_seq,
             starting_lsn,
@@ -455,7 +492,10 @@ mod tests {
 
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[0..4], &WAL_SEGMENT_MAGIC);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            WAL_SEGMENT_FORMAT_VERSION_V8
+        );
         assert_eq!(&bytes[8..24], &uuid(7));
         assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 0);
         assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 1);

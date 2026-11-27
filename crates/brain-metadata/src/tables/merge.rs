@@ -1,9 +1,8 @@
 //! `merge_log` table — entity merge history.
 //!
-//! Unmerge replays this record in reverse. Key is
-//! `(timestamp_unix_nanos, MergeId.to_bytes())` for time-ordered
-//! traversal. Grace-period unmerge consults this table to reconstruct
-//! the pre-merge state.
+//! Unmerge replays this record in reverse. The key names the owning scope,
+//! timestamp, and merge id for scoped time-ordered traversal. Grace-period
+//! unmerge consults this table to reconstruct the pre-merge state.
 //!
 //! The row carries everything unmerge needs to replay the diff:
 //! aliases contributed, attribute conflicts, mention_count delta, and
@@ -13,14 +12,14 @@ use crate::impl_redb_rkyv_value;
 use brain_core::{EntityId, MergeId};
 use redb::TableDefinition;
 
-pub const MERGE_LOG_TABLE: TableDefinition<'static, (u64, [u8; 16]), MergeRecord> =
+pub const MERGE_LOG_TABLE: TableDefinition<'static, (u32, [u8; 16], u64, [u8; 16]), MergeRecord> =
     TableDefinition::new("merge_log");
 
 /// Overflow rows for merges that re-routed many statements / relations
 /// — the re-routed-id lists live here when they don't fit inline.
 pub const ENTITY_MERGE_AUDIT_OVERFLOW: TableDefinition<
     'static,
-    ([u8; 16], u32),
+    (u32, [u8; 16], [u8; 16], u32),
     MergeAuditOverflow,
 > = TableDefinition::new("entity_merge_audit_overflow");
 
@@ -34,44 +33,6 @@ pub const ENTITY_MERGE_AUDIT_OVERFLOW: TableDefinition<
 pub mod actor_kind {
     pub const SYSTEM: u8 = 0;
     pub const SPACE: u8 = 1;
-}
-
-/// Conflict-resolution policy byte values for [`AttributeConflictRecord::policy`].
-pub mod conflict_policy {
-    pub const SURVIVOR_WINS: u8 = 1;
-    pub const MERGED_WINS: u8 = 2;
-    pub const NEWEST_WINS: u8 = 3;
-    pub const CONCAT_TEXT: u8 = 4;
-    pub const REJECT_MERGE: u8 = 5;
-}
-
-/// Outcome byte values for [`AttributeConflictRecord::outcome`].
-pub mod conflict_outcome {
-    pub const KEPT_SURVIVOR: u8 = 1;
-    pub const REPLACED_WITH_MERGED: u8 = 2;
-    pub const CONCATENATED: u8 = 3;
-}
-
-// ---------------------------------------------------------------------------
-// AttributeConflictRecord.
-// ---------------------------------------------------------------------------
-
-/// One conflicting attribute resolved during merge. Stored so unmerge
-/// can restore the original split.
-///
-/// `survivor_value_blob` and `merged_value_blob` carry rkyv-encoded
-/// `StatementValueWire` bytes (the wire-level union of typed
-/// attribute values). The merge path treats these as opaque bytes; the
-/// schema validator gets typed access.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct AttributeConflictRecord {
-    pub attribute_key: String,
-    pub survivor_value_blob: Vec<u8>,
-    pub merged_value_blob: Vec<u8>,
-    /// See [`conflict_policy`].
-    pub policy: u8,
-    /// See [`conflict_outcome`].
-    pub outcome: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +61,27 @@ pub struct StatementReroute {
     /// Chain root (unchanged by reroute) — needed to rewrite the
     /// version-keyed chain-table row on unmerge.
     pub chain_root_bytes: [u8; 16],
+}
+
+/// One cell's open contest row re-keyed off the merged entity during a merge.
+///
+/// The contest index is keyed on the cell (§5b), so re-pointing a claim's
+/// subject re-keys the contest over it exactly as it re-keys the claim. The
+/// row either moved whole or was unioned into a contest the survivor's cell
+/// already held; `unioned` says which, because an unmerge splits the one case
+/// and moves the other back.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct ContestReroute {
+    pub predicate_id: u32,
+    /// The id the merged entity's contest row carried. A union discarded it
+    /// in favour of the survivor's, so it exists nowhere else.
+    pub audit_id_bytes: [u8; 16],
+    pub detected_at_unix_nanos: u64,
+    /// The claims that row named.
+    pub claim_ids: Vec<[u8; 16]>,
+    /// `1` iff the survivor's cell already held an open contest and the
+    /// merged entity's claims were unioned into it.
+    pub unioned: u8,
 }
 
 /// One relation re-routed off the merged entity during a merge. Stores
@@ -145,20 +127,9 @@ pub struct MergeRecord {
     /// `[0; 16]` when `actor_kind == SYSTEM`.
     pub actor_space_bytes: [u8; 16],
 
-    // Diffs against the survivor (replayed in reverse by unmerge).
-    /// Aliases that were `merged`'s but weren't already on `survivor`
-    /// — including `merged.canonical_name` itself.
-    pub aliases_added: Vec<String>,
-    /// Trigrams derived from `aliases_added` plus `merged.canonical_name`.
-    /// Stored explicitly so unmerge doesn't need to recompute.
-    pub trigrams_added: Vec<[u8; 3]>,
-    pub attribute_conflicts: Vec<AttributeConflictRecord>,
-
     // Re-routing counts.
     pub statements_rerouted: u32,
     pub relations_rerouted: u32,
-    /// `survivor.mention_count += this` on merge; reversed on unmerge.
-    pub mention_count_added: u32,
 
     /// Per-row statement re-route diff. Inlined (typical mention_count is
     /// well under 1000, so the row stays far below redb's per-value cap);
@@ -167,11 +138,10 @@ pub struct MergeRecord {
     pub rerouted_statements: Vec<StatementReroute>,
     /// Per-row relation re-route diff.
     pub rerouted_relations: Vec<RelationReroute>,
-    /// Survivor's `attributes_blob` before the merge folded merged's in.
-    /// Unmerge restores this verbatim (the attribute fold is
-    /// survivor-wins, so this is the survivor's own bytes unless the
-    /// survivor had no attributes and adopted merged's whole blob).
-    pub survivor_attributes_before: Vec<u8>,
+    /// Per-cell contest re-key diff. One entry per cell whose open contest
+    /// the merge moved onto the survivor; empty when no rerouted claim's
+    /// cell was contested.
+    pub rerouted_contests: Vec<ContestReroute>,
 
     // Status.
     /// `0` = reversible (within grace); `1` = finalized (post-grace
@@ -187,8 +157,13 @@ pub struct MergeRecord {
 
 impl MergeRecord {
     /// Build a fresh merge record with empty diff lists. Callers fill
-    /// in the diffs (aliases_added, attribute_conflicts, etc.) before
-    /// inserting.
+    /// in the re-route diffs before inserting.
+    ///
+    /// There is no name diff to record. An entity's names live on its
+    /// mentions, and a merge moves no mention: it is a redirect, so the
+    /// survivor is rendered from its own mentions and from those of
+    /// everything merged into it, and an unmerge is the removal of the
+    /// redirect. Nothing is folded, so nothing has to be unfolded.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -212,15 +187,11 @@ impl MergeRecord {
             reason,
             actor_kind,
             actor_space_bytes,
-            aliases_added: Vec::new(),
-            trigrams_added: Vec::new(),
-            attribute_conflicts: Vec::new(),
             statements_rerouted: 0,
             relations_rerouted: 0,
-            mention_count_added: 0,
             rerouted_statements: Vec::new(),
             rerouted_relations: Vec::new(),
-            survivor_attributes_before: Vec::new(),
+            rerouted_contests: Vec::new(),
             finalized: 0,
             unmerged_at_unix_nanos: 0,
             unmerged_by_actor_kind: 0,
@@ -272,10 +243,6 @@ pub struct MergeAuditOverflow {
 }
 
 impl_redb_rkyv_value!(MergeRecord, "brain_metadata::MergeRecord");
-impl_redb_rkyv_value!(
-    AttributeConflictRecord,
-    "brain_metadata::AttributeConflictRecord"
-);
 impl_redb_rkyv_value!(MergeAuditOverflow, "brain_metadata::MergeAuditOverflow");
 
 // ---------------------------------------------------------------------------
@@ -303,16 +270,8 @@ mod tests {
             actor_kind::SPACE,
             [7u8; 16],
         );
-        rec.aliases_added = vec!["P. Patel".into(), "Priya P".into()];
-        rec.trigrams_added = vec![*b"  p", *b" p ", *b"pat"];
-        rec.attribute_conflicts.push(AttributeConflictRecord {
-            attribute_key: "email".into(),
-            survivor_value_blob: b"survivor".to_vec(),
-            merged_value_blob: b"merged".to_vec(),
-            policy: conflict_policy::SURVIVOR_WINS,
-            outcome: conflict_outcome::KEPT_SURVIVOR,
-        });
-        rec.mention_count_added = 17;
+        rec.statements_rerouted = 2;
+        rec.relations_rerouted = 1;
         rec
     }
 
@@ -321,7 +280,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let rec = sample_record();
-        let key = (rec.merged_at_unix_nanos, rec.merge_id_bytes);
+        let key = (
+            1u32,
+            [7u8; 16],
+            rec.merged_at_unix_nanos,
+            rec.merge_id_bytes,
+        );
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -339,8 +303,10 @@ mod tests {
         assert_eq!(got.merge_id(), rec.merge_id());
         assert!(!got.is_finalized());
         assert!(!got.is_unmerged());
-        assert_eq!(got.aliases_added.len(), 2);
-        assert_eq!(got.attribute_conflicts.len(), 1);
+        // A merge records no name diff: an entity's names live on its
+        // mentions and a merge moves none of them.
+        assert_eq!(got.statements_rerouted, 2);
+        assert_eq!(got.relations_rerouted, 1);
     }
 
     #[test]
@@ -348,7 +314,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let mut rec = sample_record();
-        let key = (rec.merged_at_unix_nanos, rec.merge_id_bytes);
+        let key = (
+            1u32,
+            [7u8; 16],
+            rec.merged_at_unix_nanos,
+            rec.merge_id_bytes,
+        );
 
         // Insert the merge audit.
         {
@@ -392,7 +363,7 @@ mod tests {
             rerouted_statement_ids: vec![[1u8; 16], [2u8; 16]],
             rerouted_relation_ids: vec![[3u8; 16]],
         };
-        let key = (merge_id_bytes, 0u32);
+        let key = (1u32, [7u8; 16], merge_id_bytes, 0u32);
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -437,8 +408,16 @@ mod tests {
         {
             let mut t = wtxn.open_table(MERGE_LOG_TABLE).unwrap();
             for rec in &recs {
-                t.insert(&(rec.merged_at_unix_nanos, rec.merge_id_bytes), rec)
-                    .unwrap();
+                t.insert(
+                    &(
+                        1u32,
+                        [7u8; 16],
+                        rec.merged_at_unix_nanos,
+                        rec.merge_id_bytes,
+                    ),
+                    rec,
+                )
+                .unwrap();
             }
         }
         wtxn.commit().unwrap();

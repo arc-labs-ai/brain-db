@@ -18,6 +18,7 @@ use brain_core::SpaceId;
 use brain_metadata::api_keys::bits as perm_bits;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
+use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -62,6 +63,15 @@ pub struct RequestCaller {
     /// so a future transport that forgets to set this errs toward refusing a
     /// registration rather than leaking one.
     pub transport_confidential: bool,
+    /// Whether this caller is a delegated (`act_as`) identity rather than the
+    /// connection principal itself.
+    ///
+    /// Provenance, not a request field: the connection layer sets it when it
+    /// builds the effective caller, and nothing on the wire can raise it. It
+    /// is what caps the delegated trust tier at `Observed` — a channel that
+    /// recorded what an end user said has observed something, it has not
+    /// asserted a fact.
+    pub delegated: bool,
 }
 
 impl RequestCaller {
@@ -84,6 +94,7 @@ impl RequestCaller {
             space_string: String::new(),
             connection_id: [0u8; 16],
             transport_confidential: false,
+            delegated: false,
         }
     }
 
@@ -105,13 +116,93 @@ impl RequestCaller {
     pub fn for_tests() -> Self {
         Self {
             space_id: SpaceId::default(),
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
+            org_id: [0x66; 16],
+            // Non-zero on purpose: the all-zero id is the reserved
+            // knowledge-base subject, which has no contributing end user and
+            // which no erasure reaches. A caller that writes an entity name
+            // files it under its own credential identity, so a test caller
+            // needs a real one or it cannot write a name at all.
+            //
+            // It is `FIXTURE_SUBJECT` exactly, because the in-process fixture
+            // key source admits that subject and no other: a mention sealed
+            // under any other id is refused here as it would be in production.
+            user_id: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             namespace: String::new(),
             permissions: perm_bits::FULL,
             space_string: String::new(),
             connection_id: [0u8; 16],
             transport_confidential: true,
+            delegated: false,
+        }
+    }
+
+    /// Mark this caller as a delegated (`act_as`) identity. Called by the
+    /// connection layer when it materializes the effective caller.
+    #[must_use]
+    pub fn delegated(mut self) -> Self {
+        self.delegated = true;
+        self
+    }
+
+    /// The subject this caller's entity mentions belong to (§3c), or `None`
+    /// when the request names none.
+    ///
+    /// A first-party key writes for itself, so its own credential identity
+    /// IS the contributing subject and erasing it reaches exactly the
+    /// mentions it wrote. A **delegated** write carries an end user's
+    /// content, and nothing on the wire carries that end user's subject id
+    /// — `act_as` selects a namespace and a space, never a subject — so
+    /// there is no subject to name and this answers `None`.
+    /// An all-zero `user_id` also answers `None`: that id is the reserved
+    /// knowledge-base subject, which has no contributing end user and which
+    /// no erasure reaches, so filing a space entity's mention under it would
+    /// put a spelling beyond the reach of every erasure.
+    #[must_use]
+    pub fn mention_subject(&self) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
+        let subject = brain_metadata::tables::entity_mention::SubjectId::from_bytes(self.user_id);
+        if self.delegated || subject.is_knowledge_base() {
+            None
+        } else {
+            Some(subject)
+        }
+    }
+
+    /// The writer channel every claim this caller writes is keyed on.
+    ///
+    /// §6c's resolution ladder asks one question of it: are two claims in
+    /// one cell from the same channel? One source correcting itself is an
+    /// update, a dispute needs two sources. The channel is therefore the
+    /// credential — the `(org, user)` pair the key resolved to — digested
+    /// to the stable `key_id` the ladder compares.
+    ///
+    /// `acts_as` is left unset: it names the *entity* a delegated write
+    /// speaks for, and nothing on the wire carries one, so this layer
+    /// cannot claim a channel is a subject's own.
+    #[must_use]
+    pub fn writer_channel(&self) -> brain_core::WriterChannel {
+        let mut h = blake3::Hasher::new();
+        h.update(b"brain_ops::writer_channel:");
+        h.update(&self.org_id);
+        h.update(&self.user_id);
+        let mut k = [0u8; 8];
+        k.copy_from_slice(&h.finalize().as_bytes()[..8]);
+        brain_core::WriterChannel::first_party(u64::from_le_bytes(k))
+    }
+
+    /// The trust tier this identity may act and write at (§12a).
+    ///
+    /// Derived from the credential and the channel, never from the request: a
+    /// delegated write carries end-user content and is `Observed`; a
+    /// first-party key asserting explicitly is `Asserted`. `Curated` is the
+    /// knowledge-base curator's tier and no capability bit grants it, so no
+    /// credential reaches it today — which is what makes a `Curated` claim
+    /// undefeatable through this surface.
+    #[must_use]
+    pub fn trust_tier(&self) -> brain_core::TrustTier {
+        if self.delegated {
+            brain_core::TrustTier::Observed
+        } else {
+            brain_core::TrustTier::Asserted
         }
     }
 
@@ -362,8 +453,16 @@ pub async fn dispatch(
         )),
 
         // -----------------------------------------------------------
-        // Admin ops — workers / server own these.
+        // Typed-graph admin ops — per-shard reconciliation, served here.
+        // Each reads or decides rows this shard owns in the caller's own
+        // `(namespace, space)`, so it answers inline rather than on the
+        // HTTP admin listener the substrate admin range is routed to.
         // -----------------------------------------------------------
+        RequestBody::AdminListMergeProposals(r) => {
+            handle_list_merge_proposals(r, ctx).await.map(single)
+        }
+        RequestBody::AdminApproveMerge(r) => handle_approve_merge(r, ctx).await.map(single),
+        RequestBody::AdminRejectMerge(r) => handle_reject_merge(r, ctx).await.map(single),
         RequestBody::AdminListPendingContradictions(r) => {
             handle_list_pending_contradictions(r, ctx).map(single)
         }
@@ -464,8 +563,26 @@ pub async fn dispatch(
                 .await
                 .map(|b| single(ResponseBody::StatementTombstone(b)))
         }
+        RequestBody::StatementResolveConflict(r) => {
+            crate::handlers::statement::handle_statement_resolve_conflict(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::StatementResolveConflict(b)))
+        }
+
+        RequestBody::StatementVoid(r) => {
+            crate::handlers::statement::handle_statement_void(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::StatementVoid(b)))
+        }
+
+        RequestBody::StatementRetier(r) => {
+            crate::handlers::statement::handle_statement_retier(r, &caller, ctx)
+                .await
+                .map(|b| single(ResponseBody::StatementRetier(b)))
+        }
+
         RequestBody::StatementRetract(r) => {
-            crate::handlers::statement::handle_statement_retract(r, ctx)
+            crate::handlers::statement::handle_statement_retract(r, &caller, ctx)
                 .await
                 .map(|b| single(ResponseBody::StatementRetract(b)))
         }
@@ -647,15 +764,25 @@ pub fn build_per_request_ctx(
     if caller.space_id == brain_core::SpaceId::default() {
         // Test-only default-space caller — no space/namespace override needed.
         // Only clone when a session id must be stamped.
-        if needs_session {
+        if needs_session
+            || caller.trust_tier() != ctx.caller_trust_tier
+            || caller.writer_channel() != ctx.caller_writer_channel
+            || caller.mention_subject() != ctx.caller_subject
+        {
             let mut owned = ctx.clone();
             owned.caller_connection_id = caller.connection_id;
+            owned.caller_trust_tier = caller.trust_tier();
+            owned.caller_writer_channel = caller.writer_channel();
+            owned.caller_subject = caller.mention_subject();
             return Ok(Some(owned));
         }
         return Ok(None);
     }
     let mut owned = ctx.clone();
     owned.caller_connection_id = caller.connection_id;
+    owned.caller_trust_tier = caller.trust_tier();
+    owned.caller_writer_channel = caller.writer_channel();
+    owned.caller_subject = caller.mention_subject();
     owned.executor = owned
         .executor
         .with_caller_space(caller.space_id)
@@ -666,17 +793,28 @@ pub fn build_per_request_ctx(
         ));
     }
     let ns = {
-        let read = owned.executor.metadata.read_txn().ok().and_then(|rtxn| {
-            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &caller.namespace)
-                .ok()
-                .flatten()
-        });
+        // Deliberately the shard store, not `tenant_store()`: this read is what
+        // RESOLVES the namespace, so `caller_namespace` is still SYSTEM here and
+        // a per-namespace handle could not be chosen yet. The name→id registry
+        // stays shard-level for exactly this reason.
+        let read = owned
+            .executor
+            .stores
+            .shared()
+            .read_txn()
+            .ok()
+            .and_then(|rtxn| {
+                brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &caller.namespace)
+                    .ok()
+                    .flatten()
+            });
         match read {
             Some(ns) => ns,
             None => {
                 let wtxn = owned
                     .executor
-                    .metadata
+                    .stores
+                    .shared()
                     .write_txn()
                     .map_err(|e| OpError::Internal(format!("namespace intern txn: {e}")))?;
                 let ns =
@@ -684,6 +822,55 @@ pub fn build_per_request_ctx(
                         .map_err(|e| OpError::Internal(format!("namespace intern: {e}")))?;
                 wtxn.commit()
                     .map_err(|e| OpError::Internal(format!("namespace intern commit: {e}")))?;
+                // The redb commit is the authority.  Only after it succeeds
+                // may the best-effort cache name this namespace; a catalog
+                // failure must never turn a committed namespace into an API
+                // failure or make the store appear inconsistent.
+                // Shard store again: this asks the database for its own path to
+                // locate the shard root for the namespace catalog. A
+                // per-namespace handle would answer with the wrong directory.
+                if let Some(shard_root) = owned.executor.stores.shared().path().parent() {
+                    let catalog_entries =
+                        owned
+                            .executor
+                            .stores
+                            .shared()
+                            .read_txn()
+                            .ok()
+                            .and_then(|rtxn| {
+                                rtxn.open_table(
+                                    brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE,
+                                )
+                                .ok()
+                                .and_then(|table| {
+                                    table.iter().ok().map(|rows| {
+                                        rows.filter_map(Result::ok)
+                                            .map(|(name, id)| {
+                                                brain_storage::NamespaceCatalogEntry {
+                                                    id: id.value(),
+                                                    name: name.value().to_owned(),
+                                                }
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                            });
+                    if let Some(mut catalog_entries) = catalog_entries {
+                        catalog_entries.sort_by_key(|entry| entry.id);
+                        if let Err(error) =
+                            brain_storage::write_catalog(shard_root, &catalog_entries)
+                        {
+                            tracing::warn!(%error, "namespace catalog update failed after metadata commit");
+                        }
+                    } else {
+                        tracing::warn!(
+                            "namespace catalog update could not read committed metadata"
+                        );
+                    }
+                    if let Err(error) = brain_storage::ensure_namespace_dirs(shard_root, ns) {
+                        tracing::warn!(%error, "namespace catalog update failed after metadata commit");
+                    }
+                }
                 ns
             }
         }
@@ -736,12 +923,87 @@ pub async fn dispatch_recall_shape_merged(
     };
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    crate::handlers::recall::recall_shape_namespace(merged, req, ctx).await
+    crate::handlers::recall::recall_resolve_namespace(merged, req, ctx).await
 }
 
 /// Default cap on returned open contradictions when the request passes
 /// `limit == 0`.
 const DEFAULT_CONTRADICTION_LIST_LIMIT: usize = 256;
+
+/// `ADMIN_LIST_MERGE_PROPOSALS` — the caller's Pending entity-merge
+/// proposals. Scoped to the caller's `(namespace, space)`: a proposal
+/// belongs to the scope the resolver parked it under.
+async fn handle_list_merge_proposals(
+    req: brain_protocol::envelope::request::AdminListMergeProposalsRequest,
+    ctx: &OpsContext,
+) -> Result<ResponseBody, OpError> {
+    use brain_protocol::envelope::response::{
+        AdminListMergeProposalsResponse, MergeProposalView as WireMergeProposalView,
+    };
+
+    let limit = if req.limit == 0 {
+        None
+    } else {
+        Some(req.limit as usize)
+    };
+    let rows =
+        crate::handlers::admin::merge_review::handle_admin_list_merge_proposals(limit, ctx).await?;
+    let proposals = rows
+        .into_iter()
+        .map(|p| WireMergeProposalView {
+            proposal_id: p.proposal_id,
+            source_entity: p.source_entity,
+            candidate_entity: p.candidate_entity,
+            confidence: p.confidence,
+            tier_that_proposed: p.tier_that_proposed,
+            status: p.status,
+            proposed_at_unix_nanos: p.proposed_at_unix_nanos,
+            last_recheck_confidence: p.last_recheck_confidence,
+            last_recheck_unix_nanos: p.last_recheck_unix_nanos,
+            resolved_at_unix_nanos: p.resolved_at_unix_nanos,
+        })
+        .collect();
+    Ok(ResponseBody::AdminListMergeProposals(
+        AdminListMergeProposalsResponse { proposals },
+    ))
+}
+
+/// `ADMIN_APPROVE_MERGE` — approve a proposal in the caller's scope.
+async fn handle_approve_merge(
+    req: brain_protocol::envelope::request::AdminApproveMergeRequest,
+    ctx: &OpsContext,
+) -> Result<ResponseBody, OpError> {
+    use brain_protocol::envelope::response::AdminApproveMergeResponse;
+
+    let proposal_id = brain_core::MergeId::from(req.proposal_id);
+    let request_id = brain_core::RequestId::from(req.request_id);
+    let ack = crate::handlers::admin::merge_review::handle_admin_approve_merge(
+        proposal_id,
+        request_id,
+        ctx,
+    )
+    .await?;
+    Ok(ResponseBody::AdminApproveMerge(AdminApproveMergeResponse {
+        proposal_id: ack.proposal_id,
+        audit_id: ack.audit_id,
+    }))
+}
+
+/// `ADMIN_REJECT_MERGE` — reject a proposal in the caller's scope.
+async fn handle_reject_merge(
+    req: brain_protocol::envelope::request::AdminRejectMergeRequest,
+    ctx: &OpsContext,
+) -> Result<ResponseBody, OpError> {
+    use brain_protocol::envelope::response::AdminRejectMergeResponse;
+
+    let proposal_id = brain_core::MergeId::from(req.proposal_id);
+    let request_id = brain_core::RequestId::from(req.request_id);
+    crate::handlers::admin::merge_review::handle_admin_reject_merge(proposal_id, request_id, ctx)
+        .await?;
+    Ok(ResponseBody::AdminRejectMerge(AdminRejectMergeResponse {
+        proposal_id: req.proposal_id,
+    }))
+}
 
 /// `ADMIN_LIST_PENDING_CONTRADICTIONS` — return open Fact-vs-Fact
 /// contradictions. Opens one metadata write txn: the lister prunes
@@ -762,11 +1024,17 @@ fn handle_list_pending_contradictions(
     };
     let now = crate::clock::now_unix_nanos();
 
-    let metadata = &ctx.executor.metadata;
+    // Shard store on purpose: `contest_list_open` takes no
+    // scope, so this list is deployment-wide and a tenant handle would silently
+    // narrow it. Whether an operator-facing list SHOULD be deployment-wide is a
+    // separate question — the same shape was a cross-tenant leak in the
+    // merge-review listing, which now has a scoped variant. Flagged, not
+    // changed here: narrowing it is a behaviour change, not a migration.
+    let metadata = &ctx.executor.stores.shared();
     let wtxn = metadata
         .write_txn()
         .map_err(|e| OpError::Internal(format!("contradiction list wtxn: {e}")))?;
-    let rows = brain_metadata::statement::contradiction_audit_list_pending(&wtxn, limit, now)
+    let rows = brain_metadata::statement::contest_list_open(&wtxn, limit, now)
         .map_err(|e| OpError::Internal(format!("contradiction list: {e}")))?;
     wtxn.commit()
         .map_err(|e| OpError::Internal(format!("contradiction list commit: {e}")))?;
@@ -854,9 +1122,23 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::EntityUnmerge(_)
         | RequestBody::StatementCreate(_)
         | RequestBody::StatementSupersede(_)
-        | RequestBody::StatementRetract(_)
         | RequestBody::RelationCreate(_)
         | RequestBody::RelationSupersede(_) => (perm_bits::ENCODE, "GRAPH_WRITE"),
+
+        // The four operations that move a claim's currency. Their own
+        // capability bit, because excluding a claim is strictly more
+        // destructive than superseding one: a voided interval is removed from
+        // every world-time read, so an ungated invalidation lets a low-tier
+        // writer make a high-tier claim unreportable. `RESOLVE` is in no
+        // bundle, so an ENCODE key cannot reach any of them.
+        //
+        // The bit is half the gate. Each handler additionally requires the
+        // acting identity's trust tier to be at least the highest tier
+        // present in the contest, which only a read of the rows can decide.
+        RequestBody::StatementRetract(_)
+        | RequestBody::StatementResolveConflict(_)
+        | RequestBody::StatementVoid(_)
+        | RequestBody::StatementRetier(_) => (perm_bits::RESOLVE, "CURRENCY_MOVE"),
 
         // typed-graph tombstones ride under FORGET.
         RequestBody::EntityTombstone(_)
@@ -906,6 +1188,9 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::AdminMoveMemory(_)
         | RequestBody::AdminReclassify(_)
         | RequestBody::AdminListTombstoned(_)
+        | RequestBody::AdminListMergeProposals(_)
+        | RequestBody::AdminApproveMerge(_)
+        | RequestBody::AdminRejectMerge(_)
         | RequestBody::AdminListPendingContradictions(_)
         | RequestBody::AdminBackfill(_)
         | RequestBody::AdminBackfillCancel(_) => (perm_bits::ADMIN, "ADMIN"),
@@ -1026,6 +1311,47 @@ mod tests {
             enforce_permission(&caller, &req).unwrap_err(),
             OpError::Unauthorized(_)
         ));
+    }
+
+    /// The merge-review verbs decide whether two of a tenant's entities are
+    /// one. That is an operator judgement, so all three carry the ADMIN
+    /// capability and a data-plane key is refused before any proposal row is
+    /// read.
+    #[test]
+    fn merge_review_verbs_require_admin() {
+        use brain_protocol::envelope::request::{
+            AdminApproveMergeRequest, AdminListMergeProposalsRequest, AdminRejectMergeRequest,
+        };
+
+        let reqs = [
+            RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 0 }),
+            RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
+                proposal_id: [7u8; 16],
+                request_id: [8u8; 16],
+            }),
+            RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
+                proposal_id: [7u8; 16],
+                request_id: [9u8; 16],
+            }),
+        ];
+        let data_plane = strict(
+            perm_bits::ENCODE | perm_bits::RECALL | perm_bits::FORGET,
+            "acme",
+            space(1),
+        );
+        for req in reqs {
+            assert!(
+                enforce_permission(&full_caller(), &req).is_ok(),
+                "an ADMIN key must pass the gate"
+            );
+            assert!(
+                matches!(
+                    enforce_permission(&data_plane, &req).unwrap_err(),
+                    OpError::Unauthorized(_)
+                ),
+                "a key without ADMIN must be refused"
+            );
+        }
     }
 
     #[test]

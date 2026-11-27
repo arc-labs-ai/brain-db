@@ -100,7 +100,7 @@ pub fn plan_encode_inner(
 ///
 /// The check was `text.is_empty()`, a BYTE test, so `" "` passed it. A
 /// single space then travelled the whole write path: it was embedded into a
-/// 384-dimension vector, persisted, indexed, and linked into the graph by
+/// `VECTOR_DIM`-dimension vector, persisted, indexed, and linked into the graph by
 /// the auto-edge router. The result is a memory that can be recalled and
 /// cannot say anything — it occupies an id, a vector slot and edges while
 /// carrying no content for any of them to be about.

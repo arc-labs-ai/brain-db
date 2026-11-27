@@ -5,13 +5,34 @@
 //! redb transactions — that matters when callers need multi-table
 //! atomicity (HNSW insert + trigram write + this CRUD in a single txn).
 //!
+//! ## An entity's name is not on the entity
+//!
+//! An entity row is an identity row: id, type, name tag, optional
+//! `kb_ref`. Every spelling lives on a per-subject **mention**, payload
+//! under that subject's data key. So:
+//!
+//! - **Creating** an entity records its first mention, and an entity
+//!   can never exist without one having been recorded.
+//! - **Reading** an entity needs the keyring: a read renders the entity
+//!   by its earliest surviving mention by `recorded_at`, and an entity
+//!   with no surviving mention is returned **unnamed**. The displayed
+//!   name therefore changes when the subject who first named it is
+//!   erased.
+//! - **Resolving** a name goes through the name tag — a keyed digest of
+//!   `(entity type, normalised name)` under the space key — never
+//!   through a stored name. Two spellings that normalise alike are one
+//!   entity; the constraint cannot distinguish them and no exact-match
+//!   form of it is offered.
+//!
 //! ## Out of scope
 //!
-//! - Trigram index writes.
+//! - Trigram index writes ([`super::trigram`] owns the table; this
+//!   module calls it so a mention's spelling and its trigrams land in
+//!   one transaction).
 //! - Entity HNSW writes.
-//! - Merge / unmerge.
+//! - Merge / unmerge ([`super::merge`]).
 //! - Wire protocol.
-//! - Resolver (consumes the read paths here).
+//! - The lifecycle events ([`super::lifecycle`]).
 //!
 //! ## Atomicity
 //!
@@ -19,20 +40,27 @@
 //! `WriteTransaction`. A single redb transaction therefore covers:
 //!
 //! - The primary row in [`ENTITIES_TABLE`].
-//! - The exact-name index ([`ENTITY_BY_CANONICAL_NAME_TABLE`]).
-//! - The alias index ([`ENTITY_ALIASES_TABLE`]).
+//! - The uniqueness index ([`ENTITY_BY_NAME_TAG_TABLE`]).
+//! - The alias-tag index ([`ENTITY_ALIAS_TAGS_TABLE`]).
+//! - The mention and its two enumeration indexes.
 //!
 //! Callers must call `wtxn.commit()` themselves.
 
 use std::collections::HashSet;
 
-use brain_core::{Entity, EntityId, EntityTypeId};
+use brain_core::{Entity, EntityId, EntityTypeId, MemoryId, SessionId, VECTOR_DIM};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::entity::{
-    flags, ByTypeKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIASES_TABLE,
-    ENTITY_BY_CANONICAL_NAME_TABLE, ENTITY_BY_TYPE_TABLE, ENTITY_VECTORS_TABLE,
+    flags, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata, RenderedName, ENTITIES_TABLE,
+    ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE, ENTITY_VECTORS_TABLE,
     ENTITY_VECTOR_BYTES,
+};
+use crate::tables::entity_mention::{
+    mention_flags, mentions_of_entity_bounds, mentions_of_memory_bounds,
+    mentions_of_subject_bounds, EntityKeys, EntityMentionRow, MentionAad, MentionKeyError,
+    MentionPayload, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::scope::RowScope;
@@ -61,18 +89,29 @@ pub enum EntityOpError {
     #[error("entity type {0:?} is not registered")]
     UnknownEntityType(EntityTypeId),
 
-    #[error(
-        "duplicate canonical_name {name:?} for entity_type {type_id:?}; existing id {existing:?}"
-    )]
-    DuplicateCanonicalName {
+    /// The name tag for `(entity type, normalised name)` already names
+    /// another entity in this space. This **is** the §6b constraint: a
+    /// canonical name is unique within `(space, entity type)`, so the
+    /// second of two concurrent writes creating "Acme Corp" is refused
+    /// and the caller resolves to the existing id.
+    ///
+    /// The offending name is NOT carried: a tag is engine-internal and
+    /// a refusal is not a surface for the name either.
+    #[error("name tag for entity_type {type_id:?} already names entity {existing:?}")]
+    DuplicateNameTag {
         type_id: EntityTypeId,
-        name: String,
         existing: EntityId,
     },
 
+    /// A write or read needed a key the keyring does not hold — the
+    /// space key after a purge, or a subject's data key after an
+    /// erasure.
+    #[error("key: {0}")]
+    Key(#[from] MentionKeyError),
+
     /// Trigram index write/read failure. Forwarded from
-    /// [`crate::entity::trigram::TrigramOpError`] when entity_put / update /
-    /// tombstone touches the trigram index transactionally.
+    /// [`crate::entity::trigram::TrigramOpError`] when a mention write
+    /// or a teardown touches the trigram index transactionally.
     #[error("trigram op: {0}")]
     TrigramOp(#[from] super::trigram::TrigramOpError),
 }
@@ -81,7 +120,7 @@ pub enum EntityOpError {
 // Normalization.
 // ---------------------------------------------------------------------------
 
-/// Normalize a name for indexing.
+/// Normalize a name for tagging.
 ///
 /// 1. `trim()` leading/trailing whitespace.
 /// 2. `to_lowercase()` — Unicode-aware via the Rust stdlib.
@@ -90,8 +129,11 @@ pub enum EntityOpError {
 /// 4. Strip a leading English determiner (`the / a / an / this /
 ///    that`). LLM extractors routinely emit `"the customer support
 ///    team"`, `"the Phoenix project"`, etc.; stripping the article
-///    folds those into the same canonical key as the bare form so
-///    repeated extractions converge on one EntityId.
+///    folds those into the same tag as the bare form so repeated
+///    extractions converge on one EntityId.
+///
+/// Two spellings that normalise alike produce one tag and are therefore
+/// **one entity**.
 ///
 /// Idempotent: `normalize_name(normalize_name(s)) == normalize_name(s)`.
 #[must_use]
@@ -131,20 +173,394 @@ fn strip_leading_determiner(s: &str) -> &str {
     s
 }
 
+/// The name tag of a raw (un-normalised) spelling under `entity_type`.
+///
+/// # Errors
+/// [`MentionKeyError::NoSpaceKey`] once the space key is destroyed —
+/// after a space or namespace purge no tag is computable at all.
+pub fn name_tag_of(
+    keys: &dyn EntityKeys,
+    entity_type: EntityTypeId,
+    spelling: &str,
+) -> Result<NameTag, EntityOpError> {
+    Ok(keys.name_tag(entity_type, &normalize_name(spelling))?)
+}
+
+// ---------------------------------------------------------------------------
+// Mentions.
+// ---------------------------------------------------------------------------
+
+/// One subject's spelling of an entity, as a write supplies it.
+///
+/// Carries the four plaintext columns a `FORGET` and an erasure
+/// enumerate on — subject, session, memory, instant — and the payload
+/// those two operations make unreadable.
+#[derive(Debug, Clone)]
+pub struct MentionWrite {
+    /// The subject whose memory supplied the spelling. Its data key is
+    /// the only key that opens the payload.
+    pub subject: SubjectId,
+    pub session: SessionId,
+    /// The memory that cited the entity. A `FORGET` of this memory
+    /// archives the mention.
+    pub memory_id: MemoryId,
+    /// Record-axis instant. A read renders the entity by the earliest
+    /// surviving mention by this value.
+    pub recorded_at_unix_nanos: u64,
+    pub payload: MentionPayload,
+}
+
+impl MentionWrite {
+    /// A mention that says only how the subject spelled the name.
+    #[must_use]
+    pub fn named(
+        subject: SubjectId,
+        session: SessionId,
+        memory_id: MemoryId,
+        recorded_at_unix_nanos: u64,
+        spelling: impl Into<String>,
+    ) -> Self {
+        Self {
+            subject,
+            session,
+            memory_id,
+            recorded_at_unix_nanos,
+            payload: MentionPayload::named(spelling),
+        }
+    }
+}
+
+/// Record one mention of an existing entity.
+///
+/// Seals the spelling under the subject's data key, bound to the
+/// mention's own scope-qualified key, and extends the resolver
+/// structures the spelling implies: a spelling that normalises away from
+/// the entity's identity tag becomes an **alias tag**, and its trigrams
+/// join the entity's fuzzy set.
+///
+/// Recording the same `(entity, subject, memory, instant)` twice
+/// overwrites, so a replay is idempotent.
+///
+/// # Errors
+/// [`EntityOpError::NotFound`] if the entity has no row;
+/// [`EntityOpError::Key`] if the subject's data key is not loaded — an
+/// erased subject cannot contribute a mention.
+pub fn entity_mention_record(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity_id: EntityId,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    let row =
+        read_entity_inside_wtxn(wtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
+    let scope = row.scope();
+
+    let aad = MentionAad::new(
+        scope,
+        entity_id,
+        mention.subject,
+        mention.memory_id,
+        mention.recorded_at_unix_nanos,
+    );
+    let sealed = keys.seal_mention(mention.subject, &aad, &mention.payload.encode())?;
+    let m = EntityMentionRow {
+        entity_id_bytes: entity_id.to_bytes(),
+        subject_bytes: mention.subject.to_bytes(),
+        session_id: mention.session.raw(),
+        memory_id_bytes: mention.memory_id.to_be_bytes(),
+        recorded_at_unix_nanos: mention.recorded_at_unix_nanos,
+        sealed,
+        flags: 0,
+    };
+
+    {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        t.insert(&m.key(), &m)?;
+    }
+    {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                m.subject_bytes,
+                m.entity_id_bytes,
+                m.recorded_at_unix_nanos,
+                m.memory_id_bytes,
+            ),
+            &(),
+        )?;
+    }
+    {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                m.memory_id_bytes,
+                m.entity_id_bytes,
+                m.recorded_at_unix_nanos,
+                m.subject_bytes,
+            ),
+            &(),
+        )?;
+    }
+
+    index_spelling(wtxn, keys, &row, &mention.payload.spelling)?;
+    Ok(())
+}
+
+/// Add the resolver structures one spelling implies: an alias tag when
+/// the spelling normalises away from the identity tag, plus its
+/// trigrams.
+fn index_spelling(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    row: &EntityMetadata,
+    spelling: &str,
+) -> Result<(), EntityOpError> {
+    let scope = row.scope();
+    let tag = keys.name_tag(row.entity_type(), &normalize_name(spelling))?;
+    if tag != row.name_tag {
+        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                row.entity_type_id,
+                tag,
+                row.entity_id_bytes,
+            ),
+            &(),
+        )?;
+    }
+    let trigrams = super::trigram::extract_trigrams(&normalize_name(spelling));
+    super::trigram::index_entity_trigrams(
+        wtxn,
+        scope,
+        row.entity_type(),
+        row.entity_id(),
+        &trigrams,
+    )?;
+    Ok(())
+}
+
+/// Every mention row of one entity, in `recorded_at` order, archived
+/// rows included.
+pub fn entity_mentions(
+    rtxn: &ReadTransaction,
+    entity_id: EntityId,
+) -> Result<Vec<EntityMentionRow>, EntityOpError> {
+    let t = rtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let (lo, hi) = mentions_of_entity_bounds(entity_id);
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)? {
+        let (_, v) = entry?;
+        out.push(v.value());
+    }
+    Ok(out)
+}
+
+/// Wtxn-scoped twin of [`entity_mentions`].
+pub fn entity_mentions_inside_wtxn(
+    wtxn: &WriteTransaction,
+    entity_id: EntityId,
+) -> Result<Vec<EntityMentionRow>, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let (lo, hi) = mentions_of_entity_bounds(entity_id);
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)? {
+        let (_, v) = entry?;
+        out.push(v.value());
+    }
+    Ok(out)
+}
+
+/// Which mentions a render is allowed to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MentionResidency {
+    /// Live mentions only. What a **read** sees: a `FORGET` of the last
+    /// citing memory archives the mentions, and a read then returns the
+    /// entity unnamed.
+    Live,
+    /// Live and archived. What **collection** tests: an archived mention
+    /// is ciphertext under a live key and restorable, so its entity
+    /// still has a name to restore and is not collected. Collection is
+    /// on unrecoverability, never on residency.
+    LiveOrArchived,
+}
+
+impl MentionResidency {
+    const fn admits(self, m: &EntityMentionRow) -> bool {
+        match self {
+            Self::Live => !m.is_archived(),
+            Self::LiveOrArchived => true,
+        }
+    }
+}
+
+/// Assemble what an entity's surviving mentions say about its name.
+///
+/// The earliest readable mention by `recorded_at` supplies the canonical
+/// name and the attributes; every other distinct spelling becomes an
+/// alias. A mention whose subject's data key is destroyed is not
+/// readable and contributes nothing — which is exactly how an erasure
+/// changes a displayed name without rewriting a row.
+///
+/// Returns `None` when no mention is readable: the entity is **unnamed**.
+pub fn rendered_name_from(
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    mentions: &[EntityMentionRow],
+    residency: MentionResidency,
+) -> Option<RenderedName> {
+    let mut out: Option<RenderedName> = None;
+    let mut seen_norm: HashSet<String> = HashSet::new();
+    for m in mentions {
+        if !residency.admits(m) {
+            continue;
+        }
+        let aad = MentionAad::of_row(scope, m);
+        let Ok(plain) = keys.open_mention(m.subject(), &aad, &m.sealed) else {
+            continue;
+        };
+        let Ok(payload) = MentionPayload::decode(&plain) else {
+            continue;
+        };
+        let norm = normalize_name(&payload.spelling);
+        match out.as_mut() {
+            None => {
+                seen_norm.insert(norm);
+                out = Some(RenderedName {
+                    canonical_name: payload.spelling,
+                    aliases: Vec::new(),
+                    attributes: payload.attributes,
+                    mention_count: 1,
+                    first_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
+                    last_recorded_at_unix_nanos: m.recorded_at_unix_nanos,
+                });
+            }
+            Some(n) => {
+                n.mention_count = n.mention_count.saturating_add(1);
+                n.last_recorded_at_unix_nanos = m.recorded_at_unix_nanos;
+                if seen_norm.insert(norm) {
+                    n.aliases.push(payload.spelling);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a read renders this entity's name as: the earliest surviving
+/// **live** mention. `None` means the entity is unnamed.
+pub fn entity_rendered_name(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<RenderedName>, EntityOpError> {
+    let Some(row) = entity_identity_get(rtxn, id)? else {
+        return Ok(None);
+    };
+    let mentions = entity_mentions(rtxn, id)?;
+    Ok(rendered_name_from(
+        row.scope(),
+        keys,
+        &mentions,
+        MentionResidency::Live,
+    ))
+}
+
+/// Whether this entity still has a **recoverable** name — a readable
+/// mention, live or archived.
+///
+/// This, not residency, is what collection tests. An archived mention is
+/// ciphertext under a live key and restorable by id, so an entity whose
+/// mentions are all archived is still named and is not collected.
+pub fn entity_has_recoverable_name(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<bool, EntityOpError> {
+    let Some(row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(false);
+    };
+    let mentions = entity_mentions_inside_wtxn(wtxn, id)?;
+    Ok(rendered_name_from(
+        row.scope(),
+        keys,
+        &mentions,
+        MentionResidency::LiveOrArchived,
+    )
+    .is_some())
+}
+
+/// The name an entity can be restored to, archived mentions included. `None`
+/// means no mention of it is readable even from the archive.
+///
+/// Recoverability itself is tested inside a write transaction, by
+/// [`entity_has_recoverable_name`], which is the form collection and the
+/// forget cascade use. This form answers with the name rather than with a yes,
+/// and reads it from committed state.
+///
+/// A rendered entity name is tenant payload. It must not reach a log, and no
+/// operator-facing surface may report it: the admin restore path restores on
+/// behalf of a tenant without being that tenant, so answering a restore with
+/// the name the restore brought back would disclose one tenant's entity name
+/// to another principal. That is why there is no production caller, and why
+/// adding one means finding a site inside the owning tenant's own read.
+pub fn entity_recoverable_name(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<RenderedName>, EntityOpError> {
+    let Some(row) = entity_identity_get(rtxn, id)? else {
+        return Ok(None);
+    };
+    let mentions = entity_mentions(rtxn, id)?;
+    Ok(rendered_name_from(
+        row.scope(),
+        keys,
+        &mentions,
+        MentionResidency::LiveOrArchived,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Read paths.
 // ---------------------------------------------------------------------------
 
-/// Fetch an entity by id. Returns `None` if the row doesn't exist.
+/// The identity row for `id`, with no name attached. Returns `None` if
+/// the row doesn't exist.
+///
+/// The raw lookup: a merged entity is returned as-is (with
+/// `merged_into = Some(survivor)`).
+pub fn entity_identity_get(
+    rtxn: &ReadTransaction,
+    id: EntityId,
+) -> Result<Option<EntityMetadata>, EntityOpError> {
+    let t = rtxn.open_table(ENTITIES_TABLE)?;
+    Ok(t.get(&id.to_bytes())?.map(|g| g.value()))
+}
+
+/// Fetch an entity by id, rendered by its earliest surviving mention.
+/// Returns `None` if the row doesn't exist; returns an **unnamed**
+/// entity if the row exists and no mention is readable.
 ///
 /// This is the RAW lookup: a merged entity is returned as-is (with
 /// `merged_into = Some(survivor)`). Callers that want reads to
 /// transparently follow the merge redirect use
 /// [`entity_get_resolved_with_chain`].
-pub fn entity_get(rtxn: &ReadTransaction, id: EntityId) -> Result<Option<Entity>, EntityOpError> {
-    let t = rtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    Ok(row.as_ref().map(Entity::from))
+pub fn entity_get(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<Entity>, EntityOpError> {
+    let Some(row) = entity_identity_get(rtxn, id)? else {
+        return Ok(None);
+    };
+    let name = entity_rendered_name(rtxn, keys, id)?;
+    Ok(Some(row.render(name.as_ref())))
 }
 
 /// Hop cap for [`entity_get_resolved`]'s merge-chain walk. A merge chain
@@ -155,32 +571,20 @@ pub const MERGE_REDIRECT_MAX_HOPS: usize = 16;
 /// Fetch an entity by id, transparently following the `merged_into`
 /// redirect to the surviving entity.
 ///
-/// After `merge_entity(survivor, merged)`, a read through `merged`'s id
-/// must return the survivor (the merged row is a redirect, not a live
-/// entity). Multi-hop chains (`A → B → C`) are collapsed at read time:
-/// this walks `merged_into` until it reaches a live row and returns that.
-///
-/// Returns `Ok(None)` if the starting id has no row. Returns
+/// # Errors
 /// [`EntityOpError::MergeRedirectCycle`] if the chain exceeds
-/// [`MERGE_REDIRECT_MAX_HOPS`] (a corrupted cycle) — fail-stop rather than
-/// loop forever or silently return a mid-chain node.
-///
-/// No production call site: the entity read handler calls
-/// [`entity_get_resolved_with_chain`], which keeps the walked chain.
+/// [`MERGE_REDIRECT_MAX_HOPS`].
 pub fn entity_get_resolved(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<Option<Entity>, EntityOpError> {
-    // One walk; the chain is discarded here. Callers that need the audit
-    // trail of redirect hops use [`entity_get_resolved_with_chain`].
-    Ok(entity_get_resolved_with_chain(rtxn, id)?.map(|(entity, _chain)| entity))
+    Ok(entity_get_resolved_with_chain(rtxn, keys, id)?.map(|(entity, _chain)| entity))
 }
 
 /// Fetch an entity by id, following the `merged_into` redirect to the
-/// surviving entity, and additionally return the **chain of redirect hops**
-/// traversed to get there — the audit trail the §Multi-hop merge spec
-/// requires (`entity_get(A)` on `A → B → C` returns `C`'s row "with an audit
-/// trail showing both merges").
+/// surviving entity, and additionally return the **chain of redirect
+/// hops** traversed to get there.
 ///
 /// The returned `Vec<EntityId>` lists the redirect ids walked through, in
 /// order, **excluding** the final survivor:
@@ -189,26 +593,34 @@ pub fn entity_get_resolved(
 /// - `A → B` (get A): `[A]`.
 /// - `A → B → C` (get A): `[A, B]`.
 ///
-/// So the vec is exactly the set of ids that were redirected away; the
-/// survivor's own id is the returned [`Entity`]'s `id`, not in the chain.
+/// A merge is a redirect, not a rewrite: the survivor is rendered by the
+/// earliest surviving mention of **itself or of anything merged into
+/// it**, so a merge moves no ciphertext and needs no subject's key.
 ///
-/// Returns `Ok(None)` if the starting id has no row. Returns
+/// # Errors
 /// [`EntityOpError::MergeRedirectCycle`] if the chain exceeds
-/// [`MERGE_REDIRECT_MAX_HOPS`] (a corrupted cycle) — fail-stop rather than
-/// loop forever or silently return a mid-chain node.
+/// [`MERGE_REDIRECT_MAX_HOPS`].
 pub fn entity_get_resolved_with_chain(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<Option<(Entity, Vec<EntityId>)>, EntityOpError> {
-    let t = rtxn.open_table(ENTITIES_TABLE)?;
     let mut current = id;
     let mut chain: Vec<EntityId> = Vec::new();
     for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
-        let Some(row) = t.get(&current.to_bytes())?.map(|g| g.value()) else {
+        let Some(row) = entity_identity_get(rtxn, current)? else {
             return Ok(None);
         };
         match row.merged_into() {
-            None => return Ok(Some((Entity::from(&row), chain))),
+            None => {
+                let mut mentions = entity_mentions(rtxn, current)?;
+                for merged in &chain {
+                    mentions.extend(entity_mentions(rtxn, *merged)?);
+                }
+                mentions.sort_by_key(|m| (m.recorded_at_unix_nanos, m.subject_bytes));
+                let name = rendered_name_from(row.scope(), keys, &mentions, MentionResidency::Live);
+                return Ok(Some((row.render(name.as_ref()), chain)));
+            }
             Some(next) => {
                 chain.push(current);
                 current = next;
@@ -218,54 +630,41 @@ pub fn entity_get_resolved_with_chain(
     Err(EntityOpError::MergeRedirectCycle(id))
 }
 
-/// Tier-1 exact-match resolver lookup. Returns `Some(EntityId)` if a
-/// row with the `(type, normalized(candidate))` pair exists, else
-/// `None`. Performs normalization internally.
-pub fn entity_lookup_by_canonical_name(
+/// Tier-1 exact resolver lookup, over the name tag. Returns
+/// `Some(EntityId)` if a row with the `(type, tag(normalize(candidate)))`
+/// pair exists, else `None`. Normalizes and tags internally.
+pub fn entity_lookup_by_name_tag(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     type_id: EntityTypeId,
     candidate: &str,
 ) -> Result<Option<EntityId>, EntityOpError> {
-    let normalized = normalize_name(candidate);
-    let t = rtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
+    let tag = name_tag_of(keys, type_id, candidate)?;
+    let t = rtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let bytes: Option<[u8; 16]> = t
-        .get(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            type_id.raw(),
-            normalized.as_str(),
-        ))?
+        .get(&(scope.namespace_id, scope.space_id_bytes, type_id.raw(), tag))?
         .map(|g| g.value());
     Ok(bytes.map(EntityId::from))
 }
 
-/// Resolve a free-text candidate to entities by exact canonical-name
-/// match across **every** registered entity type. The canonical-name
-/// index is keyed `(type_id, normalized_name)`, so a bare cue with no
-/// type hint needs one point lookup per registered type — the registry
-/// is small (a few hundred entries at most). Returns the distinct
-/// EntityIds that matched (0, 1, or more); the caller decides how to
-/// treat ambiguity. No fuzzy / alias matching — exact canonical only,
-/// so this stays a high-precision resolver.
+/// Resolve a free-text candidate to entities by exact tag match across
+/// **every** registered entity type. The tag index is keyed `(type_id,
+/// tag)`, so a bare cue with no type hint needs one point lookup per
+/// registered type — the registry is small (a few hundred entries at
+/// most). Returns the distinct EntityIds that matched (0, 1, or more);
+/// the caller decides how to treat ambiguity. No fuzzy / alias matching
+/// — exact tag only, so this stays a high-precision resolver.
 pub fn entity_resolve_canonical_all_types(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
-    let type_ids: Vec<u32> = {
-        let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-        let mut v = Vec::new();
-        for entry in types_t.iter()? {
-            let (k, _) = entry?;
-            v.push(k.value());
-        }
-        v
-    };
     let mut out: Vec<EntityId> = Vec::new();
-    for tid in type_ids {
+    for tid in registered_type_ids(rtxn)? {
         if let Some(id) =
-            entity_lookup_by_canonical_name(rtxn, scope, EntityTypeId::from(tid), candidate)?
+            entity_lookup_by_name_tag(rtxn, keys, scope, EntityTypeId::from(tid), candidate)?
         {
             if !out.contains(&id) {
                 out.push(id);
@@ -275,42 +674,72 @@ pub fn entity_resolve_canonical_all_types(
     Ok(out)
 }
 
-/// Resolve a free-text candidate to entities by exact **alias** match
-/// across every registered entity type — the alias counterpart to
+/// Resolve a free-text candidate to entities by exact **alias-tag**
+/// match across every registered entity type — the alias counterpart to
 /// [`entity_resolve_canonical_all_types`].
 ///
-/// The alias index is keyed `(namespace, space, type_id, alias, entity_id)`,
-/// so like the canonical index it cannot be scanned without a type. Both
-/// walk the type registry for the same reason, and the registry is small.
-///
-/// Exact, not fuzzy: an alias is a declared alternate name, so matching one
-/// is the same kind of statement as matching a canonical name. That is why
-/// this belongs on the no-hint path and trigram scoring does not — a caller
-/// who knows a thing by one of its recorded names should not have to know
-/// its type as well.
-///
-/// Returns the distinct EntityIds that matched (0, 1, or more); the caller
-/// decides how to treat ambiguity.
+/// Exact, not fuzzy: an alias is a spelling some subject actually used,
+/// so matching one is the same kind of statement as matching the
+/// identity spelling. That is why this belongs on the no-hint path and
+/// trigram scoring does not — a caller who knows a thing by one of its
+/// recorded names should not have to know its type as well.
 pub fn entity_resolve_alias_all_types(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
-    let type_ids: Vec<u32> = {
-        let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-        let mut v = Vec::new();
-        for entry in types_t.iter()? {
-            let (k, _) = entry?;
-            v.push(k.value());
-        }
-        v
-    };
     let mut out: Vec<EntityId> = Vec::new();
-    for tid in type_ids {
-        for id in entity_lookup_by_alias(rtxn, scope, EntityTypeId::from(tid), candidate)? {
+    for tid in registered_type_ids(rtxn)? {
+        for id in entity_lookup_by_alias(rtxn, keys, scope, EntityTypeId::from(tid), candidate)? {
             if !out.contains(&id) {
                 out.push(id);
             }
+        }
+    }
+    Ok(out)
+}
+
+/// Alias lookup. Returns every EntityId carrying an alias tag equal to
+/// `tag(normalize(candidate))` under `type_id`. Multi-value index: the
+/// same alias may name entities of different types, and within one type
+/// the ambiguity surfaces to the resolver.
+pub fn entity_lookup_by_alias(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    candidate: &str,
+) -> Result<Vec<EntityId>, EntityOpError> {
+    let tag = name_tag_of(keys, type_id, candidate)?;
+    let t = rtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+    let lo = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        tag,
+        [0u8; 16],
+    );
+    let hi = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        tag,
+        [0xFFu8; 16],
+    );
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (k_ns, k_space, k_type, k_tag, k_id) = k.value();
+        // Defensive guard: range bounds carry the same scope+type+tag,
+        // so any entry inside the range must match all. Skip otherwise to
+        // be robust against future key-shape changes.
+        if k_ns == scope.namespace_id
+            && k_space == scope.space_id_bytes
+            && k_type == type_id.raw()
+            && k_tag == tag
+        {
+            out.push(EntityId::from(k_id));
         }
     }
     Ok(out)
@@ -325,27 +754,26 @@ pub const READ_RESOLVE_TRIGRAM_FLOOR: f32 = 0.5;
 
 /// Read-only, confidence-scored "resolve this surface to an EXISTING entity"
 /// helper — the primitive the read path needs to anchor a structured answer.
-/// Unlike the write-path resolver it never mints; unlike
-/// [`entity_resolve_canonical_all_types`] it returns a graded list so the
-/// caller can tell a decisive match from an ambiguous one.
 ///
 /// Tiers (a given entity keeps only its best score):
-///   1. exact canonical-name match → `1.0`
-///   2. alias match                → `0.95`
+///   1. exact identity-tag match → `1.0`
+///   2. alias-tag match          → `0.95`
 ///   3. trigram-Jaccard ≥ [`READ_RESOLVE_TRIGRAM_FLOOR`] → the Jaccard
 ///      score itself
 ///   4. partial-name coref — the surface's tokens are a strict subset of
 ///      exactly one candidate's token set → `0.9`. An ambiguous partial
 ///      (matching more than one candidate) yields nothing.
 ///
-/// Embedding-based resolution (entity HNSW) is intentionally NOT here: the
-/// in-RAM index lives outside the metadata layer, so the recall path layers
-/// it on top of this deterministic redb core when it wants the extra tier.
+/// Tiers 3 and 4 read the candidate's **rendered** name, so an entity
+/// whose mentions are all unreadable scores on neither: an unnamed
+/// entity is not fuzzy-resolvable, which is the same statement as "a
+/// read returns it unnamed".
 ///
 /// Results are sorted by confidence descending; ties keep insertion order.
 /// Bounded by `max_candidates` to cap the per-call trigram scan.
 pub fn entity_resolve_scored(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     surface: &str,
     max_candidates: usize,
@@ -358,15 +786,7 @@ pub fn entity_resolve_scored(
         return Ok(Vec::new());
     }
 
-    let type_ids: Vec<u32> = {
-        let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-        let mut v = Vec::new();
-        for entry in types_t.iter()? {
-            let (k, _) = entry?;
-            v.push(k.value());
-        }
-        v
-    };
+    let type_ids = registered_type_ids(rtxn)?;
 
     // Best score per entity. A later, lower-tier hit never overwrites a
     // higher-tier one (we only raise).
@@ -381,13 +801,14 @@ pub fn entity_resolve_scored(
             .or_insert(score);
     };
 
-    // Tier 1 + 2: exact canonical (1.0) and alias (0.95) across all types.
+    // Tier 1 + 2: exact identity tag (1.0) and alias tag (0.95) across
+    // all types.
     for &tid in &type_ids {
         let type_id = EntityTypeId::from(tid);
-        if let Some(id) = entity_lookup_by_canonical_name(rtxn, scope, type_id, surface)? {
+        if let Some(id) = entity_lookup_by_name_tag(rtxn, keys, scope, type_id, surface)? {
             raise(id, 1.0, &mut best);
         }
-        for id in entity_lookup_by_alias(rtxn, scope, type_id, surface)? {
+        for id in entity_lookup_by_alias(rtxn, keys, scope, type_id, surface)? {
             raise(id, 0.95, &mut best);
         }
     }
@@ -399,13 +820,10 @@ pub fn entity_resolve_scored(
     // partial reference to an entity stored under its full name ("Niraj
     // Georgian"). Trigram-Jaccard scores that pair below the floor — the longer
     // name dilutes the shared trigrams — so without this tier the short cue
-    // never reaches the full entity's facts. We cannot lean on write-time coref
-    // to have folded the short form in as an alias: independent extractor tiers
-    // mint the short and full forms as separate nodes (sometimes under different
-    // types), so the alias is often absent. A surface whose tokens are a STRICT
-    // subset of a candidate's tokens is a partial name of it; we offer the full
-    // entity only when EXACTLY ONE candidate is such a superset, since an
-    // ambiguous partial ("John" ⊂ both "John Smith" and "John Doe") would
+    // never reaches the full entity's facts. A surface whose tokens are a
+    // STRICT subset of a candidate's tokens is a partial name of it; we offer
+    // the full entity only when EXACTLY ONE candidate is such a superset, since
+    // an ambiguous partial ("John" ⊂ both "John Smith" and "John Doe") would
     // conflate distinct referents — decline rather than guess.
     const PARTIAL_NAME_SCORE: f32 = 0.9;
     let surface_tokens: HashSet<&str> = normalized
@@ -422,9 +840,12 @@ pub fn entity_resolve_scored(
                 if !scanned.insert(cand) {
                     continue;
                 }
-                let Some(entity) = entity_get(rtxn, cand)? else {
+                let Some(entity) = entity_get(rtxn, keys, cand)? else {
                     continue;
                 };
+                if entity.canonical_name.is_empty() {
+                    continue;
+                }
                 let score = jaccard(&query_trigrams, &trigrams_of_entity(&entity));
                 if score >= READ_RESOLVE_TRIGRAM_FLOOR {
                     raise(cand, score, &mut best);
@@ -455,13 +876,14 @@ pub fn entity_resolve_scored(
 }
 
 /// Wtxn-capable mirror of [`entity_resolve_canonical_all_types`]. Exact
-/// canonical-name match across every registered entity type, evaluated inside
-/// an open write transaction. Used by the extractor's coined-subject path to
+/// tag match across every registered entity type, evaluated inside an
+/// open write transaction. Used by the extractor's coined-subject path to
 /// reuse an already-typed entity (any type) instead of minting a duplicate
 /// generic node — the caller treats a *single* hit as the same referent and
 /// leaves 0-or-many to the normal type-scoped mint.
 pub fn entity_resolve_canonical_all_types_wtxn(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     candidate: &str,
 ) -> Result<Vec<EntityId>, EntityOpError> {
@@ -478,15 +900,11 @@ pub fn entity_resolve_canonical_all_types_wtxn(
         }
         v
     };
-    let canon_t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
+    let tag_t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
     let mut out: Vec<EntityId> = Vec::new();
     for tid in type_ids {
-        if let Some(g) = canon_t.get(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            tid,
-            normalized.as_str(),
-        ))? {
+        let tag = keys.name_tag(EntityTypeId::from(tid), &normalized)?;
+        if let Some(g) = tag_t.get(&(scope.namespace_id, scope.space_id_bytes, tid, tag))? {
             let id = EntityId::from(g.value());
             if !out.contains(&id) {
                 out.push(id);
@@ -496,96 +914,45 @@ pub fn entity_resolve_canonical_all_types_wtxn(
     Ok(out)
 }
 
-/// Alias lookup. Returns every EntityId whose alias set contains
-/// `normalize_name(candidate)` under `type_id`. Multi-value index
-/// (— "the same alias maps to entities of different
-/// types" plus within-type duplicates).
-pub fn entity_lookup_by_alias(
-    rtxn: &ReadTransaction,
-    scope: RowScope,
-    type_id: EntityTypeId,
-    candidate: &str,
-) -> Result<Vec<EntityId>, EntityOpError> {
-    let normalized = normalize_name(candidate);
-    let t = rtxn.open_table(ENTITY_ALIASES_TABLE)?;
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        normalized.as_str(),
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        normalized.as_str(),
-        [0xFFu8; 16],
-    );
-    let mut out = Vec::new();
-    for entry in t.range(lo..=hi)? {
+fn registered_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError> {
+    let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let mut v = Vec::new();
+    for entry in types_t.iter()? {
         let (k, _) = entry?;
-        let (k_ns, k_space, k_type, k_alias, k_id) = k.value();
-        // Defensive guard: range bounds carry the same scope+type+alias,
-        // so any entry inside the range must match all. Skip otherwise to
-        // be robust against future key-shape changes.
-        if k_ns == scope.namespace_id
-            && k_space == scope.space_id_bytes
-            && k_type == type_id.raw()
-            && k_alias == normalized
-        {
-            out.push(EntityId::from(k_id));
-        }
+        v.push(k.value());
     }
-    Ok(out)
+    Ok(v)
 }
 
 /// List every entity of a given `(scope, type)`, in ascending EntityId
-/// order.
+/// order, each rendered by its earliest surviving mention.
 ///
 /// Range-scans the [`ENTITY_BY_TYPE_TABLE`] index over the contiguous
 /// `(namespace, space, type)` prefix and point-gets each primary row —
 /// so the cost is proportional to this one tenant's entities of this
 /// type, never the whole cross-tenant primary table. Tombstoned and
 /// merged rows are included (they remain in the index); callers that
-/// want them filtered do so themselves. For paginated wire listings use
-/// [`entity_list_by_type_page`], which applies the wire filters and an
-/// early break inside the walk.
+/// want them filtered do so themselves.
 pub fn entity_list_by_type(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     type_id: EntityTypeId,
 ) -> Result<Vec<Entity>, EntityOpError> {
-    let idx = rtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
-    let primary = rtxn.open_table(ENTITIES_TABLE)?;
-    let lo: ByTypeKey = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        [0u8; 16],
-    );
-    let hi: ByTypeKey = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        [0xFFu8; 16],
-    );
-    let mut out = Vec::new();
-    for entry in idx.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let (k_ns, k_space, k_type, k_id) = k.value();
-        // Defensive: the range prefix already isolates this
-        // `(scope, type)`, but re-check so a corrupt key can never
-        // surface a foreign row.
-        if k_ns != scope.namespace_id || k_space != scope.space_id_bytes || k_type != type_id.raw()
-        {
-            continue;
-        }
-        if let Some(g) = primary.get(&k_id)? {
-            out.push((&g.value()).into());
-        }
-    }
-    Ok(out)
+    let page = entity_list_by_type_page(
+        rtxn,
+        keys,
+        scope,
+        type_id,
+        &EntityListFilter {
+            include_tombstoned: true,
+            include_merged: true,
+            ..EntityListFilter::default()
+        },
+        None,
+        usize::MAX,
+    )?;
+    Ok(page.rows)
 }
 
 /// Wire-filter predicates for a paginated `(scope, type)` listing,
@@ -597,9 +964,12 @@ pub struct EntityListFilter {
     pub include_tombstoned: bool,
     /// Keep merged (redirect) rows when `true` (default: drop them).
     pub include_merged: bool,
-    /// Drop rows whose `mention_count` is below this floor.
+    /// Drop rows with fewer readable mentions than this floor. Reads the
+    /// rendered mention count, so an entity whose contributors are all
+    /// erased counts zero.
     pub mention_count_min: u32,
-    /// Already-normalized name prefix; `None` = no prefix filter.
+    /// Already-normalized name prefix; `None` = no prefix filter. An
+    /// unnamed entity never matches a prefix.
     pub name_prefix_norm: Option<String>,
 }
 
@@ -617,18 +987,12 @@ pub struct EntityListPage {
 
 /// Keyset (seek) page over entities of a `(scope, type)`.
 ///
-/// Range-scans the [`ENTITY_BY_TYPE_TABLE`] index from strictly after
-/// `after_id` (when present) to the end of the `(scope, type)` prefix,
-/// point-gets each primary row, applies every wire filter inside the
-/// walk, collects at most `limit` admitted rows, then admits one more to
-/// set `has_more` without emitting it. Cost is proportional to one page,
-/// not to (pages × bucket) as a re-materialize-and-slice loop would be.
-///
 /// Ascending EntityId order matches the wire cursor's resume contract, so
 /// every row is emitted on exactly one page with no overlap or gap while
 /// the underlying rows are unchanged.
 pub fn entity_list_by_type_page(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     type_id: EntityTypeId,
     filter: &EntityListFilter,
@@ -678,11 +1042,16 @@ pub fn entity_list_by_type_page(
         if !filter.include_merged && m.merged_into_bytes.is_some() {
             continue;
         }
-        if m.mention_count < filter.mention_count_min {
+        let name = entity_rendered_name(rtxn, keys, EntityId::from(k_id))?;
+        let readable = name.as_ref().map_or(0, |n| n.mention_count);
+        if readable < filter.mention_count_min {
             continue;
         }
         if let Some(prefix) = &filter.name_prefix_norm {
-            if !m.normalized_name.starts_with(prefix.as_str()) {
+            let matches = name
+                .as_ref()
+                .is_some_and(|n| normalize_name(&n.canonical_name).starts_with(prefix.as_str()));
+            if !matches {
                 continue;
             }
         }
@@ -694,7 +1063,7 @@ pub fn entity_list_by_type_page(
             break;
         }
         last_id = Some(k_id);
-        rows.push((&m).into());
+        rows.push(m.render(name.as_ref()));
     }
 
     Ok(EntityListPage {
@@ -705,55 +1074,54 @@ pub fn entity_list_by_type_page(
 }
 
 /// Scan every live (non-tombstoned) entity, returning
-/// `(EntityId, canonical_name)`.
+/// `(EntityId, rendered canonical name)`. An unnamed entity yields an
+/// empty string rather than being skipped — the caller decides whether
+/// a nameless row is useful to it.
 ///
 /// O(N) over the primary table.
-///
-/// No production call site: the shard rebuilds the entity HNSW from
-/// [`entity_iter_all_live_with_vectors`], which carries the persisted
-/// vectors and needs no re-embedding.
 pub fn entity_iter_all_live(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
 ) -> Result<Vec<(EntityId, String)>, EntityOpError> {
-    let t = rtxn.open_table(ENTITIES_TABLE)?;
-    let mut out = Vec::new();
-    for entry in t.iter()? {
-        let (k, v) = entry?;
-        let m = v.value();
-        if m.flags & flags::TOMBSTONED != 0 {
-            continue;
-        }
-        out.push((EntityId::from(k.value()), m.canonical_name));
-    }
-    Ok(out)
+    Ok(entity_iter_all_live_with_vectors(rtxn, keys)?
+        .into_iter()
+        .map(|(id, name, _)| (id, name))
+        .collect())
 }
 
 /// One live entity as the entity-GC sweeper needs it:
-/// `(EntityId, owning scope, created_at_unix_nanos)`. The scope +
-/// created-at are the columns the sweeper tests for grace-window +
-/// inbound-reference eligibility without re-opening the primary row.
+/// `(EntityId, owning scope, earliest surviving mention instant)`.
+///
+/// The third column replaces the row's old `created_at`: an identity row
+/// carries no timestamp, so the grace window is measured from the
+/// earliest mention that is still readable. An entity with no readable
+/// mention yields `0` and is therefore always past any window — which is
+/// the right answer, because it is also a collection candidate.
 pub type EntityGcCandidate = (EntityId, RowScope, u64);
 
 /// Scan every live (non-tombstoned) entity, yielding the columns the
 /// entity-GC sweeper needs to test eligibility. O(N) over the primary
 /// table; the sweeper runs daily and off by default, so the full scan
-/// is acceptable (mirrors [`entity_iter_all_live`]).
+/// is acceptable.
 pub fn entity_iter_live_for_gc(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
 ) -> Result<Vec<EntityGcCandidate>, EntityOpError> {
     let t = rtxn.open_table(ENTITIES_TABLE)?;
-    let mut out = Vec::new();
+    let mut ids = Vec::new();
     for entry in t.iter()? {
         let (_, v) = entry?;
         let m = v.value();
         if m.flags & flags::TOMBSTONED != 0 {
             continue;
         }
-        out.push((
-            m.entity_id(),
-            RowScope::from_bytes(m.namespace_id, m.space_id_bytes),
-            m.created_at_unix_nanos,
-        ));
+        ids.push((m.entity_id(), m.scope()));
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for (id, scope) in ids {
+        let first =
+            entity_rendered_name(rtxn, keys, id)?.map_or(0, |n| n.first_recorded_at_unix_nanos);
+        out.push((id, scope, first));
     }
     Ok(out)
 }
@@ -820,11 +1188,106 @@ pub fn entity_inbound_reference_count(
     Ok(0)
 }
 
+/// Whether anything readable still cites `entity_id`, evaluated inside
+/// an open write transaction.
+///
+/// A row is collected only when nothing readable cites it: a surviving
+/// statement or relation row keeps the row, **unnamed**, rather than
+/// leaving a citation pointing at nothing.
+///
+/// **Readable is the load-bearing word.** An index row is not a citation
+/// on its own: the claim it points at must be one a read can still reach
+/// ([`StatementMetadata::is_readable`], and for a relation its sidecar's
+/// tombstone, which `relation_tombstone` sets without removing the edge
+/// row). A voided or retracted claim is excluded from every read, so
+/// counting it would keep an orphaned entity row — and with it §6b's name
+/// tag, a keyed digest no data-key destruction reaches — alive
+/// indefinitely, while §9a read the cited row as *completing* the scope and
+/// reported no miss (**I4**).
+///
+/// Reads the statement subject and object indexes and the edge table
+/// directly, because the collection pass runs inside the same
+/// transaction that removes the row.
+pub fn entity_is_cited_inside_wtxn(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity_id: EntityId,
+) -> Result<bool, EntityOpError> {
+    use crate::tables::edge::{range_bounds, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use crate::tables::relation::RELATION_METADATA_TABLE;
+    use crate::tables::statement::{
+        StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
+        STATEMENTS_TABLE,
+    };
+    use brain_core::NodeRef;
+
+    let ns = scope.namespace_id;
+    let sp = scope.space_id_bytes;
+    let eid = entity_id.to_bytes();
+
+    let mut cited_statements: Vec<[u8; 16]> = Vec::new();
+    {
+        let t = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
+        let lo = (ns, sp, eid, [0u8; 16]);
+        let hi = (ns, sp, eid, [0xffu8; 16]);
+        for entry in t.range(lo..=hi)? {
+            let (k, _) = entry?;
+            cited_statements.push(k.value().3);
+        }
+    }
+    {
+        let t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+        let lo = (ns, sp, eid, 0u8, [0u8; 16]);
+        let hi = (ns, sp, eid, u8::MAX, [0xffu8; 16]);
+        for entry in t.range(lo..=hi)? {
+            let (_, v) = entry?;
+            cited_statements.push(v.value());
+        }
+    }
+    {
+        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        for id in cited_statements {
+            let row: Option<StatementMetadata> = t.get(&id)?.map(|g| g.value());
+            if row.is_some_and(|m| m.is_readable()) {
+                return Ok(true);
+            }
+        }
+    }
+
+    let (lo, hi) = range_bounds(NodeRef::Entity(entity_id), None);
+    let mut edge_relations: Vec<[u8; 16]> = Vec::new();
+    for table in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
+        let t = wtxn.open_table(table)?;
+        for entry in t.range(lo.as_slice()..=hi.as_slice())? {
+            let (k, _) = entry?;
+            // The disambiguator is the relation id; a non-relation edge
+            // carries the zero disambiguator and no sidecar, so it counts
+            // as readable on its own.
+            match EdgeKey::decode(k.value()) {
+                Ok(key) => edge_relations.push(key.disambiguator),
+                Err(_) => return Ok(true),
+            }
+        }
+    }
+    {
+        let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
+        for id in edge_relations {
+            match t.get(&id)?.map(|g| g.value()) {
+                Some(row) if row.is_tombstoned() => {}
+                // No sidecar: the edge is not a relation's, so nothing
+                // withdraws it and it keeps the entity.
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Little-endian byte image of an entity vector. Safe, no-unsafe
 /// conversion (the arena's `bytemuck::Pod` cast lives in `brain-storage`,
 /// the one crate that's allowed `unsafe`). Compile-time array sizing
 /// keeps the dimensionality honest.
-fn vector_to_bytes(vector: &[f32; 384]) -> [u8; ENTITY_VECTOR_BYTES] {
+fn vector_to_bytes(vector: &[f32; VECTOR_DIM]) -> [u8; ENTITY_VECTOR_BYTES] {
     let mut out = [0u8; ENTITY_VECTOR_BYTES];
     for (i, v) in vector.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
@@ -832,10 +1295,10 @@ fn vector_to_bytes(vector: &[f32; 384]) -> [u8; ENTITY_VECTOR_BYTES] {
     out
 }
 
-/// Inverse of [`vector_to_bytes`]. Reads 384 little-endian f32s out of
-/// a 1536-byte image.
-fn bytes_to_vector(bytes: &[u8; ENTITY_VECTOR_BYTES]) -> [f32; 384] {
-    let mut out = [0.0f32; 384];
+/// Inverse of [`vector_to_bytes`]. Reads `VECTOR_DIM` little-endian f32s
+/// out of the byte image.
+fn bytes_to_vector(bytes: &[u8; ENTITY_VECTOR_BYTES]) -> [f32; VECTOR_DIM] {
+    let mut out = [0.0f32; VECTOR_DIM];
     for (i, slot) in out.iter_mut().enumerate() {
         let chunk: [u8; 4] = bytes[i * 4..(i + 1) * 4]
             .try_into()
@@ -845,18 +1308,17 @@ fn bytes_to_vector(bytes: &[u8; ENTITY_VECTOR_BYTES]) -> [f32; 384] {
     out
 }
 
-/// Persist an entity's embedding vector at write time. Stores the
-/// little-endian byte image of the f32 array; the table's fixed-size
-/// value enforces the dimensionality. Idempotent: upserts on the
+/// Persist an entity's embedding vector. Idempotent: upserts on the
 /// EntityId key, so a re-resolved entity overwrites with the same vector.
 ///
-/// Stored vectors let restart skip the synchronous re-embed of
-/// canonical names, turning the entity HNSW rebuild from O(N
-/// inferences) into O(N redb reads).
+/// A vector reconstructs its source text, so it is name-derived
+/// structure at space scope, not payload: it is removed when the entity
+/// loses its last readable mention and rebuilt from the mentions that
+/// survive.
 pub fn entity_vector_put(
     wtxn: &WriteTransaction,
     id: EntityId,
-    vector: &[f32; 384],
+    vector: &[f32; VECTOR_DIM],
 ) -> Result<(), EntityOpError> {
     let bytes = vector_to_bytes(vector);
     let mut t = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
@@ -864,45 +1326,56 @@ pub fn entity_vector_put(
     Ok(())
 }
 
+/// Drop an entity's persisted vector.
+pub fn entity_vector_remove(wtxn: &WriteTransaction, id: EntityId) -> Result<(), EntityOpError> {
+    let mut t = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
+    t.remove(&id.to_bytes())?;
+    Ok(())
+}
+
 /// Read a persisted entity vector. Returns `Ok(None)` when no vector
 /// has been written for the entity.
-///
-/// No production call site.
 pub fn entity_vector_get(
     rtxn: &ReadTransaction,
     id: EntityId,
-) -> Result<Option<[f32; 384]>, EntityOpError> {
+) -> Result<Option<[f32; VECTOR_DIM]>, EntityOpError> {
     let t = rtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let row = t.get(&id.to_bytes())?;
     Ok(row.map(|g| bytes_to_vector(&g.value())))
 }
 
 /// One row yielded by [`entity_iter_all_live_with_vectors`]:
-/// `(EntityId, canonical_name, Option<vector>)`. A `Some` vector goes
-/// straight into the HNSW at restart; a `None` triggers re-embed.
-pub type EntityRebuildRow = (EntityId, String, Option<[f32; 384]>);
+/// `(EntityId, rendered canonical name, Option<vector>)`. A `Some`
+/// vector goes straight into the HNSW at restart; a `None` triggers
+/// re-embed of the rendered name.
+pub type EntityRebuildRow = (EntityId, String, Option<[f32; VECTOR_DIM]>);
 
-/// Iterate every live entity, returning `(EntityId, canonical_name,
-/// Option<vector>)`. The startup rebuild uses this to drive the entity
-/// HNSW from durable vectors: rows whose vector is `Some` go straight
-/// into the index without an embedder call; rows whose vector is
-/// `None` (pre-feature data, or a partial write) fall back to
-/// re-embedding the canonical name.
+/// Iterate every live entity, returning `(EntityId, rendered canonical
+/// name, Option<vector>)`. The startup rebuild uses this to drive the
+/// entity HNSW from durable vectors.
 pub fn entity_iter_all_live_with_vectors(
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
 ) -> Result<Vec<EntityRebuildRow>, EntityOpError> {
-    let entities = rtxn.open_table(ENTITIES_TABLE)?;
-    let vectors = rtxn.open_table(ENTITY_VECTORS_TABLE)?;
-    let mut out = Vec::new();
-    for entry in entities.iter()? {
-        let (k, v) = entry?;
-        let m = v.value();
-        if m.flags & flags::TOMBSTONED != 0 {
-            continue;
+    let mut ids: Vec<[u8; 16]> = Vec::new();
+    {
+        let entities = rtxn.open_table(ENTITIES_TABLE)?;
+        for entry in entities.iter()? {
+            let (k, v) = entry?;
+            if v.value().flags & flags::TOMBSTONED != 0 {
+                continue;
+            }
+            ids.push(k.value());
         }
-        let id_bytes = k.value();
+    }
+    let vectors = rtxn.open_table(ENTITY_VECTORS_TABLE)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id_bytes in ids {
+        let id = EntityId::from(id_bytes);
         let vector = vectors.get(&id_bytes)?.map(|g| bytes_to_vector(&g.value()));
-        out.push((EntityId::from(id_bytes), m.canonical_name, vector));
+        let name =
+            entity_rendered_name(rtxn, keys, id)?.map_or_else(String::new, |n| n.canonical_name);
+        out.push((id, name, vector));
     }
     Ok(out)
 }
@@ -911,79 +1384,69 @@ pub fn entity_iter_all_live_with_vectors(
 // Write paths.
 // ---------------------------------------------------------------------------
 
-/// Insert a new entity. Writes the primary row + exact-name index +
-/// one alias-index row per `entity.aliases` entry.
+/// Insert a new entity and record its first mention.
+///
+/// An entity is created **by** a mention: the identity row carries the
+/// name tag of `mention.payload.spelling`, and the spelling itself is
+/// sealed onto the mention under the writing subject's data key. There
+/// is no way to create a nameless entity, and no way to create one
+/// without a contributing subject.
+///
+/// Writes the identity row, the uniqueness index row, the by-type
+/// listing row, the mention and its two enumeration indexes, and the
+/// trigrams the spelling implies.
 ///
 /// Errors:
 /// - [`EntityOpError::UnknownEntityType`] if `entity.entity_type` is
 ///   not present in `entity_types`.
-/// - [`EntityOpError::DuplicateCanonicalName`] if `(entity_type,
-///   normalize_name(canonical_name))` already maps to an existing
-///   EntityId.
+/// - [`EntityOpError::DuplicateNameTag`] if the tag already names an
+///   existing entity in this `(scope, type)` — two subjects naming the
+///   same thing therefore produce **one** entity and one id.
+/// - [`EntityOpError::Key`] if the space key or the subject's data key
+///   is not loaded.
 ///
-/// Does NOT write trigrams or HNSW embedding.
+/// Does NOT write the HNSW embedding.
 pub fn entity_put(
     wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
-    session: brain_core::SessionId,
-    entity: &Entity,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
-    require_entity_type_exists(wtxn, entity.entity_type)?;
+    require_entity_type_exists(wtxn, entity_type)?;
 
-    let normalized = normalize_name(&entity.canonical_name);
-    // Reject duplicate canonical_name within the same (scope, type). The
-    // index is keyed single-value PER SCOPE; the same name under a
-    // different `(namespace, space)` is a distinct entity, not a
-    // collision.
+    let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    let tag_key: ByNameTagKey = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity_type.raw(),
+        tag,
+    );
+
+    // The uniqueness constraint. The index is keyed single-value PER
+    // SCOPE; the same tag under a different `(namespace, space)` is a
+    // distinct entity, not a collision.
     {
-        let t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        let existing: Option<[u8; 16]> = t
-            .get(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                entity.entity_type.raw(),
-                normalized.as_str(),
-            ))?
-            .map(|g| g.value());
+        let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        let existing = t.get(&tag_key)?.map(|g| g.value());
         if let Some(bytes) = existing {
-            return Err(EntityOpError::DuplicateCanonicalName {
-                type_id: entity.entity_type,
-                name: normalized,
+            return Err(EntityOpError::DuplicateNameTag {
+                type_id: entity_type,
                 existing: EntityId::from(bytes),
             });
         }
     }
 
-    // Primary row — carries the owning scope. `entity_put` only ever
-    // CREATES (it rejects a duplicate canonical above), so the session it
-    // stamps is this entity's FIRST-MENTION provenance. Later mentions
-    // route through `entity_update`, which preserves this value — entity
-    // identity is session-agnostic and the session is never overwritten.
-    let mut m = EntityMetadata::from_entity(entity, scope);
-    m.session_id = session.raw();
-    // Make sure the on-disk normalized_name matches what we just
-    // computed (the caller may have passed a different form;
-    // normalize is canonical).
-    m.normalized_name = normalized.clone();
+    let row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&m.entity_id_bytes, &m)?;
+        t.insert(&row.entity_id_bytes, &row)?;
     }
-
-    // Exact-name index.
     {
-        let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        t.insert(
-            &(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                entity.entity_type.raw(),
-                normalized.as_str(),
-            ),
-            &m.entity_id_bytes,
-        )?;
+        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        t.insert(&tag_key, &row.entity_id_bytes)?;
     }
-
     // By-(scope, type) listing index — the capped ENTITY_LIST walk
     // range-scans this instead of the cross-tenant primary table.
     {
@@ -992,144 +1455,151 @@ pub fn entity_put(
             &(
                 scope.namespace_id,
                 scope.space_id_bytes,
-                entity.entity_type.raw(),
-                m.entity_id_bytes,
+                entity_type.raw(),
+                row.entity_id_bytes,
             ),
             &(),
         )?;
     }
 
-    // Alias index — one row per alias, normalized.
-    if !entity.aliases.is_empty() {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for alias in &entity.aliases {
-            let na = normalize_name(alias);
-            t.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    entity.entity_type.raw(),
-                    na.as_str(),
-                    m.entity_id_bytes,
-                ),
-                &(),
-            )?;
-        }
-    }
-
-    // Trigram index. Union of canonical_name + every alias contributes
-    // to the entity's trigram set.
-    let trigrams =
-        crate::entity::trigram::trigrams_of_components(&entity.canonical_name, &entity.aliases);
-    crate::entity::trigram::index_entity_trigrams(
-        wtxn,
-        scope,
-        entity.entity_type,
-        entity.id,
-        &trigrams,
-    )?;
-
+    entity_mention_record(wtxn, keys, entity_id, mention)?;
     Ok(())
 }
 
-/// Read-modify-write of an existing entity.
+/// Create an entity whose name and attributes come from one subject's
+/// mention, given as a [`brain_core::Entity`].
 ///
-/// The caller passes the **desired new state** as `new_state`. This
-/// function:
+/// The convenience a caller holding a rendered entity wants: it reads the
+/// id, the type, the spelling and the attribute blob off the entity and
+/// files the rest as the mention. It exists because a `brain_core::Entity`
+/// is a *rendered* view — a name plus the row it was rendered from — and a
+/// create is the one place a caller supplies both halves at once.
 ///
-/// 1. Loads the current row (errors if absent).
-/// 2. If `canonical_name` changed:
-///    - Removes the old `entity_by_canonical_name` entry.
-///    - Adds a new one (errors if collision).
-///    - Moves the old canonical_name into `aliases` (dedup).
-///    - Bumps `embedding_version`. No worker reads it; it is surfaced
-///      to clients on the entity row.
-/// 3. Computes the alias delta between `current.aliases` and
-///    `new_state.aliases`; removes / adds rows in the alias index.
-/// 4. Sets `updated_at_unix_nanos = now_unix_nanos`.
-/// 5. Writes the primary row back.
-pub fn entity_update(
+/// # Errors
+/// As [`entity_put`].
+#[allow(clippy::too_many_arguments)]
+pub fn entity_put_named(
     wtxn: &WriteTransaction,
-    new_state: &Entity,
-    now_unix_nanos: u64,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity: &Entity,
+    subject: SubjectId,
+    session: SessionId,
+    memory_id: MemoryId,
+    recorded_at_unix_nanos: u64,
 ) -> Result<(), EntityOpError> {
-    let current = read_entity_inside_wtxn(wtxn, new_state.id)?
-        .ok_or(EntityOpError::NotFound(new_state.id))?;
+    let mention = MentionWrite {
+        subject,
+        session,
+        memory_id,
+        recorded_at_unix_nanos,
+        payload: MentionPayload {
+            spelling: entity.canonical_name.clone(),
+            attributes: entity.attributes.as_bytes().to_vec(),
+        },
+    };
+    entity_put(wtxn, keys, scope, entity.id, entity.entity_type, &mention)
+}
 
-    require_entity_type_exists(wtxn, new_state.entity_type)?;
-
-    // The entity's owning scope is immutable; reuse the one stamped on
-    // the existing row so the rewritten secondary-index keys stay in the
-    // same tenant keyspace (an update can never re-home a row).
-    let scope = current.scope();
-
-    let mut next = new_state.clone();
-    next.updated_at_unix_nanos = now_unix_nanos;
-
-    let normalized_old = normalize_name(&current.canonical_name);
-    let normalized_new = normalize_name(&next.canonical_name);
-    let canonical_changed = normalized_old != normalized_new;
-    // A type change re-buckets every secondary-index row. All of the
-    // secondary indexes (canonical-name, alias, trigram) key on the
-    // entity's type_id, so a type change alone — even with an unchanged
-    // name and alias set — strands their rows under the OLD type_id. When
-    // the type changes we must re-key the canonical-name row and fully
-    // re-index the alias + trigram sets, not just apply the string delta.
-    let type_changed = current.entity_type_id != next.entity_type.raw();
-
-    if canonical_changed {
-        // Old canonical_name moves into aliases. The constructor
-        // form takes the raw name; we dedupe on the normalized form
-        // (the alias index keys on normalized).
-        let na_old = normalize_name(&current.canonical_name);
-        if !next.aliases.iter().any(|a| normalize_name(a) == na_old) {
-            next.aliases.push(current.canonical_name.clone());
-        }
-        next.embedding_version = current.embedding_version + 1;
-    }
-
-    // Re-key the canonical-name index whenever the canonical name OR the
-    // entity type changed. The row is keyed on (scope, type_id, name), so
-    // a type change alone would otherwise leave the row under the old
-    // type_id and make lookups under the new type miss.
-    if canonical_changed || type_changed {
-        let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            current.entity_type_id,
-            normalized_old.as_str(),
-        ))?;
-        let existing: Option<[u8; 16]> = t
+/// Resolve `spelling` to an existing entity of `entity_type` or create
+/// one, then record `mention` against it. Returns the entity's id.
+///
+/// This is the write path the extractor and the caller-facing create
+/// both want: two subjects naming the same thing converge on one id
+/// through the tag, and each still contributes its own mention.
+///
+/// # Errors
+/// As [`entity_put`], minus `DuplicateNameTag` — a duplicate tag is the
+/// resolution, not a failure.
+pub fn entity_resolve_or_create(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    new_id: EntityId,
+    entity_type: EntityTypeId,
+    mention: &MentionWrite,
+) -> Result<EntityId, EntityOpError> {
+    require_entity_type_exists(wtxn, entity_type)?;
+    let tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    let existing: Option<EntityId> = {
+        let t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        let found = t
             .get(&(
                 scope.namespace_id,
                 scope.space_id_bytes,
-                next.entity_type.raw(),
-                normalized_new.as_str(),
+                entity_type.raw(),
+                tag,
             ))?
-            .map(|g| g.value());
-        if let Some(bytes) = existing {
-            return Err(EntityOpError::DuplicateCanonicalName {
-                type_id: next.entity_type,
-                name: normalized_new,
+            .map(|g| EntityId::from(g.value()));
+        found
+    };
+    match existing {
+        Some(id) => {
+            entity_mention_record(wtxn, keys, id, mention)?;
+            Ok(id)
+        }
+        None => {
+            entity_put(wtxn, keys, scope, new_id, entity_type, mention)?;
+            Ok(new_id)
+        }
+    }
+}
+
+/// Move an entity to a different declared type.
+///
+/// Every secondary index keys on the type, so a type change re-buckets
+/// the identity tag, every alias tag and every trigram. The tag itself
+/// changes too — it is a digest of `(type, name)` — so none of them can
+/// be re-keyed from the old key: each is recomputed from the spellings
+/// the entity's mentions carry, which is why a type change needs the
+/// keys that read them, and why a spelling that is not on a mention
+/// cannot survive one.
+///
+/// # Errors
+/// [`EntityOpError::DuplicateNameTag`] if the new type already has an
+/// entity under this name.
+pub fn entity_retype(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+    new_type: EntityTypeId,
+) -> Result<(), EntityOpError> {
+    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    require_entity_type_exists(wtxn, new_type)?;
+    if current.entity_type_id == new_type.raw() {
+        return Ok(());
+    }
+    let scope = current.scope();
+    let mentions = entity_mentions_inside_wtxn(wtxn, id)?;
+    let name = rendered_name_from(scope, keys, &mentions, MentionResidency::LiveOrArchived);
+
+    // Tear the old buckets down before computing the new ones, so a
+    // self-collision cannot see its own row.
+    teardown_resolver_indexes(wtxn, keys, &current)?;
+
+    let new_tag = match name.as_ref() {
+        Some(n) => keys.name_tag(new_type, &normalize_name(&n.canonical_name))?,
+        None => crate::tables::entity_mention::NO_NAME_TAG,
+    };
+    if new_tag != crate::tables::entity_mention::NO_NAME_TAG {
+        let key: ByNameTagKey = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            new_type.raw(),
+            new_tag,
+        );
+        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        let taken = t.get(&key)?.map(|g| g.value());
+        if let Some(bytes) = taken {
+            return Err(EntityOpError::DuplicateNameTag {
+                type_id: new_type,
                 existing: EntityId::from(bytes),
             });
         }
-        t.insert(
-            &(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                next.entity_type.raw(),
-                normalized_new.as_str(),
-            ),
-            &next.id.to_bytes(),
-        )?;
+        t.insert(&key, &current.entity_id_bytes)?;
     }
 
-    // By-(scope, type) listing index follows a type change. Scope is
-    // immutable, so only a type change moves the row between type buckets;
-    // the trailing EntityId is unchanged.
-    if type_changed {
+    {
         let mut t = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
         t.remove(&(
             scope.namespace_id,
@@ -1141,224 +1611,214 @@ pub fn entity_update(
             &(
                 scope.namespace_id,
                 scope.space_id_bytes,
-                next.entity_type.raw(),
-                next.id.to_bytes(),
+                new_type.raw(),
+                current.entity_id_bytes,
             ),
             &(),
         )?;
     }
 
-    // Alias index. Compare on normalized forms. When the type changed
-    // every alias row must move type buckets, so we drop the FULL old set
-    // (under the old type_id) and insert the FULL new set (under the new
-    // type_id); a string delta would leave unchanged aliases stranded
-    // under the old type. When the type is unchanged, apply the delta.
-    let old_norms: HashSet<String> = current.aliases.iter().map(|a| normalize_name(a)).collect();
-    let new_norms: HashSet<String> = next.aliases.iter().map(|a| normalize_name(a)).collect();
-
-    {
-        // On a type change, remove the full old set and insert the full
-        // new set so every alias row moves type buckets; otherwise apply
-        // the string delta between the two sets.
-        let removed: Vec<&String> = if type_changed {
-            old_norms.iter().collect()
-        } else {
-            old_norms.difference(&new_norms).collect()
-        };
-        let added: Vec<&String> = if type_changed {
-            new_norms.iter().collect()
-        } else {
-            new_norms.difference(&old_norms).collect()
-        };
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for r in removed {
-            t.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                current.entity_type_id,
-                r.as_str(),
-                current.entity_id_bytes,
-            ))?;
-        }
-        for a in added {
-            t.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    next.entity_type.raw(),
-                    a.as_str(),
-                    next.id.to_bytes(),
-                ),
-                &(),
-            )?;
-        }
-    }
-
-    // Trigram index. The entity's old trigram set is derived from
-    // current.canonical_name + current.aliases; the new set from
-    // next.canonical_name + next.aliases. When the type changed, every
-    // trigram row moves type buckets, so drop the FULL old set (under the
-    // old type) and add the FULL new set (under the new type). When the
-    // type is unchanged, apply the delta: remove `old - new`, add
-    // `new - old`.
-    let old_trigrams =
-        crate::entity::trigram::trigrams_of_components(&current.canonical_name, &current.aliases);
-    let new_trigrams =
-        crate::entity::trigram::trigrams_of_components(&next.canonical_name, &next.aliases);
-    let (to_remove, to_add): (
-        std::collections::HashSet<[u8; 3]>,
-        std::collections::HashSet<[u8; 3]>,
-    ) = if type_changed {
-        (old_trigrams.clone(), new_trigrams.clone())
-    } else {
-        (
-            old_trigrams.difference(&new_trigrams).copied().collect(),
-            new_trigrams.difference(&old_trigrams).copied().collect(),
-        )
-    };
-    crate::entity::trigram::remove_entity_trigrams(
-        wtxn,
-        scope,
-        current.entity_type(),
-        current.entity_id(),
-        &to_remove,
-    )?;
-    crate::entity::trigram::index_entity_trigrams(wtxn, scope, next.entity_type, next.id, &to_add)?;
-
-    // Write back primary row — re-stamp the immutable owning scope AND
-    // preserve the entity's FIRST-MENTION session: an update is a later
-    // mention and must never overwrite the session that first created the
-    // entity (entity identity is session-agnostic).
-    let mut m = EntityMetadata::from_entity(&next, scope);
-    m.session_id = current.session_id;
-    m.normalized_name = normalized_new;
-    {
-        let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&m.entity_id_bytes, &m)?;
-    }
-
-    Ok(())
-}
-
-/// Convenience: rename without recomputing the rest of the entity.
-/// Loads the entity, replaces `canonical_name`, dispatches through
-/// [`entity_update`].
-pub fn entity_rename(
-    wtxn: &WriteTransaction,
-    id: EntityId,
-    new_canonical_name: String,
-    now_unix_nanos: u64,
-) -> Result<(), EntityOpError> {
-    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
-    let mut next: Entity = (&current).into();
-    next.canonical_name = new_canonical_name;
-    entity_update(wtxn, &next, now_unix_nanos)
-}
-
-/// Add a single alias (deduplicating on the normalized form). No-op
-/// if the alias is already present.
-pub fn entity_add_alias(
-    wtxn: &WriteTransaction,
-    id: EntityId,
-    alias: String,
-    now_unix_nanos: u64,
-) -> Result<(), EntityOpError> {
-    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
-    let na_new = normalize_name(&alias);
-    if current.aliases.iter().any(|a| normalize_name(a) == na_new) {
-        return Ok(());
-    }
-    let mut next: Entity = (&current).into();
-    next.aliases.push(alias);
-    entity_update(wtxn, &next, now_unix_nanos)
-}
-
-/// Remove a single alias by raw string (callers compare on the
-/// normalized form). No-op if the alias is absent.
-pub fn entity_remove_alias(
-    wtxn: &WriteTransaction,
-    id: EntityId,
-    alias: &str,
-    now_unix_nanos: u64,
-) -> Result<(), EntityOpError> {
-    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
-    let na_target = normalize_name(alias);
-    let mut next: Entity = (&current).into();
-    let before = next.aliases.len();
-    next.aliases.retain(|a| normalize_name(a) != na_target);
-    if next.aliases.len() == before {
-        return Ok(()); // alias not present
-    }
-    entity_update(wtxn, &next, now_unix_nanos)
-}
-
-/// Tombstone an entity. Tears down the secondary indexes so the
-/// resolver never sees the row again, sets `flags::TOMBSTONED`, and
-/// keeps the primary record for audit / unmerge.
-pub fn entity_tombstone(
-    wtxn: &WriteTransaction,
-    id: EntityId,
-    now_unix_nanos: u64,
-) -> Result<(), EntityOpError> {
-    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
-    // Tear down the SAME scoped keys that `entity_put` / `entity_update`
-    // wrote — the owning scope is on the row.
-    let scope = current.scope();
-
-    // Tear down exact-name index.
-    let normalized = normalize_name(&current.canonical_name);
-    {
-        let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            current.entity_type_id,
-            normalized.as_str(),
-        ))?;
-    }
-    // Tear down alias index (one row per alias).
-    {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for alias in &current.aliases {
-            let na = normalize_name(alias);
-            t.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                current.entity_type_id,
-                na.as_str(),
-                current.entity_id_bytes,
-            ))?;
-        }
-    }
-    // Tear down trigram index (one row per trigram in the entity's
-    // union set).
-    {
-        let trigrams = crate::entity::trigram::trigrams_of_components(
-            &current.canonical_name,
-            &current.aliases,
-        );
-        crate::entity::trigram::remove_entity_trigrams(
-            wtxn,
-            scope,
-            current.entity_type(),
-            current.entity_id(),
-            &trigrams,
-        )?;
-    }
-    // The by-(scope, type) listing index is deliberately NOT torn down:
-    // the primary row persists for audit/unmerge, and ENTITY_LIST supports
-    // `include_tombstoned`, so the row must remain range-scannable. The
-    // tombstone flag on the primary row is what the listing filters on.
-
-    // Update primary row with tombstone flag + timestamp.
     let mut next = current;
-    next.flags |= flags::TOMBSTONED;
-    next.updated_at_unix_nanos = now_unix_nanos;
-    next.aliases.clear();
+    next.entity_type_id = new_type.raw();
+    next.name_tag = new_tag;
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.insert(&next.entity_id_bytes, &next)?;
     }
+    // Re-index every surviving spelling under the new type.
+    for m in &mentions {
+        let aad = MentionAad::of_row(scope, m);
+        if let Ok(plain) = keys.open_mention(m.subject(), &aad, &m.sealed) {
+            if let Ok(payload) = MentionPayload::decode(&plain) {
+                index_spelling(wtxn, keys, &next, &payload.spelling)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Promote a spelling to the entity's identity key.
+///
+/// A rename moves the **identity tag**, which is what resolution keys
+/// on, and demotes the old tag to an alias tag so the old spelling still
+/// resolves. It records a mention, because a rename is a subject saying
+/// what this thing is called.
+///
+/// It does **not** change the displayed name. A read renders an entity
+/// by its earliest surviving mention, so the name a caller sees changes
+/// only when the mentions change — by erasure, by `FORGET`, or when the
+/// renaming subject's mention is itself the earliest surviving one.
+///
+/// # Errors
+/// [`EntityOpError::DuplicateNameTag`] if another entity of this type
+/// already holds the new name's tag.
+pub fn entity_rename(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    let scope = current.scope();
+    let entity_type = current.entity_type();
+    let new_tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
+    if new_tag == current.name_tag {
+        return entity_mention_record(wtxn, keys, id, mention);
+    }
+
+    {
+        let key: ByNameTagKey = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity_type.raw(),
+            new_tag,
+        );
+        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        let taken = t.get(&key)?.map(|g| g.value());
+        if let Some(bytes) = taken {
+            return Err(EntityOpError::DuplicateNameTag {
+                type_id: entity_type,
+                existing: EntityId::from(bytes),
+            });
+        }
+        t.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity_type.raw(),
+            current.name_tag,
+        ))?;
+        t.insert(&key, &current.entity_id_bytes)?;
+    }
+    // The displaced spelling keeps resolving, as an alias.
+    if current.has_name_tag() {
+        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                entity_type.raw(),
+                current.name_tag,
+                current.entity_id_bytes,
+            ),
+            &(),
+        )?;
+    }
+
+    let mut next = current;
+    next.name_tag = new_tag;
+    next.embedding_version = next.embedding_version.saturating_add(1);
+    {
+        let mut t = wtxn.open_table(ENTITIES_TABLE)?;
+        t.insert(&next.entity_id_bytes, &next)?;
+    }
+    entity_mention_record(wtxn, keys, id, mention)
+}
+
+/// Point this entity at a knowledge-base entity — the canonical name for
+/// this thing in this namespace.
+///
+/// Asserted, never inferred: a background resolver may only propose one.
+/// `kb_ref` is a plaintext pointer into the KB, which is why the KB must
+/// name nothing subject-identifying.
+pub fn entity_set_kb_ref(
+    wtxn: &WriteTransaction,
+    id: EntityId,
+    kb_ref: Option<EntityId>,
+) -> Result<(), EntityOpError> {
+    let mut row = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    row.kb_ref_bytes = kb_ref.map(EntityId::to_bytes);
+    let mut t = wtxn.open_table(ENTITIES_TABLE)?;
+    t.insert(&row.entity_id_bytes, &row)?;
+    Ok(())
+}
+
+// There is no "add an alias" operation, and that is a consequence
+// rather than an omission. An alias tag is a keyed digest of
+// `(entity type, normalised spelling)`, so it cannot be re-keyed into
+// another type bucket without the spelling — and the spelling lives on a
+// mention. An alias planted in the index with no mention behind it would
+// therefore be silently lost by a type change, and unrecoverable after
+// an erasure that reached nothing. Every spelling arrives the one way it
+// can survive: on a mention, through `entity_mention_record`.
+
+/// Tombstone an entity. Tears down the resolver indexes so the resolver
+/// never sees the row again, sets `flags::TOMBSTONED`, and keeps the
+/// primary row for audit / unmerge.
+///
+/// The mentions are left alone: a tombstone is a statement about
+/// resolution, not about storage, so an untombstone restores the name.
+pub fn entity_tombstone(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<(), EntityOpError> {
+    let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
+    teardown_resolver_indexes(wtxn, keys, &current)?;
+
+    // The by-(scope, type) listing index is deliberately NOT torn down:
+    // the primary row persists for audit/unmerge, and ENTITY_LIST supports
+    // `include_tombstoned`, so the row must remain range-scannable. The
+    // tombstone flag on the primary row is what the listing filters on.
+    let mut next = current;
+    next.flags |= flags::TOMBSTONED;
+    let mut t = wtxn.open_table(ENTITIES_TABLE)?;
+    t.insert(&next.entity_id_bytes, &next)?;
+    Ok(())
+}
+
+/// Remove every resolver structure that names this entity: its identity
+/// tag, every alias tag, every trigram and its vector.
+///
+/// Used by tombstone, by a type change, and by the structural pass that
+/// follows an erasure — name-derived structure at space scope is
+/// rebuilt away rather than shredded, because an index cannot be both
+/// encrypted and searchable.
+pub fn teardown_resolver_indexes(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    row: &EntityMetadata,
+) -> Result<(), EntityOpError> {
+    let scope = row.scope();
+    if row.has_name_tag() {
+        let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        t.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.entity_type_id,
+            row.name_tag,
+        ))?;
+    }
+    {
+        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+        let mut victims: Vec<AliasTagKey> = Vec::new();
+        let lo = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.entity_type_id,
+            [0u8; 32],
+            [0u8; 16],
+        );
+        let hi = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.entity_type_id,
+            [0xFFu8; 32],
+            [0xFFu8; 16],
+        );
+        for entry in t.range(lo..=hi)? {
+            let (k, _) = entry?;
+            let key = k.value();
+            if key.4 == row.entity_id_bytes {
+                victims.push(key);
+            }
+        }
+        for v in victims {
+            t.remove(&v)?;
+        }
+    }
+    super::trigram::remove_all_entity_trigrams(wtxn, scope, row.entity_type(), row.entity_id())?;
+    entity_vector_remove(wtxn, row.entity_id())?;
+    let _ = keys;
     Ok(())
 }
 
@@ -1368,7 +1828,7 @@ pub fn entity_tombstone(
 
 /// Read the current `EntityMetadata` row for `id` inside a write
 /// transaction. Returns `None` if the row doesn't exist.
-fn read_entity_inside_wtxn(
+pub(crate) fn read_entity_inside_wtxn(
     wtxn: &WriteTransaction,
     id: EntityId,
 ) -> Result<Option<EntityMetadata>, EntityOpError> {
@@ -1377,16 +1837,30 @@ fn read_entity_inside_wtxn(
     Ok(row)
 }
 
-/// Read an Entity row inside a write transaction. The wtxn-scoped
-/// counterpart to [`entity_get`] — apply functions need this because
-/// they receive the wtxn but mustn't open a separate read transaction.
-pub fn entity_get_inside_wtxn(
+/// The identity row for `id` inside a write transaction, with no name
+/// attached.
+pub fn entity_identity_get_inside_wtxn(
     wtxn: &WriteTransaction,
     id: EntityId,
+) -> Result<Option<EntityMetadata>, EntityOpError> {
+    read_entity_inside_wtxn(wtxn, id)
+}
+
+/// Read an entity inside a write transaction, rendered by its earliest
+/// surviving mention. The wtxn-scoped counterpart to [`entity_get`] —
+/// apply functions need this because they receive the wtxn but mustn't
+/// open a separate read transaction.
+pub fn entity_get_inside_wtxn(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
 ) -> Result<Option<Entity>, EntityOpError> {
-    Ok(read_entity_inside_wtxn(wtxn, id)?
-        .as_ref()
-        .map(Entity::from))
+    let Some(row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(None);
+    };
+    let mentions = entity_mentions_inside_wtxn(wtxn, id)?;
+    let name = rendered_name_from(row.scope(), keys, &mentions, MentionResidency::Live);
+    Ok(Some(row.render(name.as_ref())))
 }
 
 /// Verify `type_id` is present in the `entity_types` registry.
@@ -1402,6 +1876,97 @@ fn require_entity_type_exists(
     Ok(())
 }
 
+/// Every mention row one subject contributed in one scope, with its key.
+pub(crate) fn subject_mention_keys(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: SubjectId,
+) -> Result<Vec<(EntityId, u64, MemoryId)>, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+    let (lo, hi) = mentions_of_subject_bounds(scope, subject);
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, _, _, entity, at, memory) = k.value();
+        out.push((EntityId::from(entity), at, MemoryId::from_be_bytes(memory)));
+    }
+    Ok(out)
+}
+
+/// Every mention row one memory produced in one scope, with its key.
+pub(crate) fn memory_mention_keys(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<Vec<(EntityId, u64, SubjectId)>, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let (lo, hi) = mentions_of_memory_bounds(scope, memory_id);
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, _, _, entity, at, subject) = k.value();
+        out.push((EntityId::from(entity), at, SubjectId::from_bytes(subject)));
+    }
+    Ok(out)
+}
+
+/// Set or clear the archive flag on one mention. Returns whether the row
+/// existed.
+pub(crate) fn set_mention_archived(
+    wtxn: &WriteTransaction,
+    key: crate::tables::entity_mention::MentionKey,
+    archived: bool,
+) -> Result<bool, EntityOpError> {
+    let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let Some(mut row) = t.get(&key)?.map(|g| g.value()) else {
+        return Ok(false);
+    };
+    if archived {
+        row.flags |= mention_flags::ARCHIVED;
+    } else {
+        row.flags &= !mention_flags::ARCHIVED;
+    }
+    t.insert(&key, &row)?;
+    Ok(true)
+}
+
+/// Physically remove one mention and its two enumeration index rows.
+pub(crate) fn remove_mention(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    key: crate::tables::entity_mention::MentionKey,
+) -> Result<bool, EntityOpError> {
+    let (entity, at, subject, memory) = key;
+    let existed = {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+        let gone = t.remove(&key)?.is_some();
+        gone
+    };
+    {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+        t.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            subject,
+            entity,
+            at,
+            memory,
+        ))?;
+    }
+    {
+        let mut t = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        t.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory,
+            entity,
+            at,
+            subject,
+        ))?;
+    }
+    Ok(existed)
+}
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -1409,568 +1974,169 @@ fn require_entity_type_exists(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
     use crate::MetadataDb;
     use brain_core::EntityType;
-    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const NOW: u64 = 1_700_000_000_000_000_000;
-    const LATER: u64 = NOW + 60_000_000_000; // +1 minute
 
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
     }
 
-    fn db_path(dir: &TempDir) -> PathBuf {
-        dir.path().join("metadata.redb")
-    }
-
-    /// Open a fresh `MetadataDb` (which seeds the Person type at id=1
-    /// via the system-schema bootstrap).
+    /// A store with the fixture key source attached. Opening seeds the
+    /// `Person` type at id 1, so `require_entity_type_exists` passes.
     fn fresh_db(dir: &TempDir) -> MetadataDb {
-        MetadataDb::open(db_path(dir)).expect("open")
+        MetadataDb::open(dir.path().join("metadata.redb"))
+            .expect("open")
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()))
     }
 
-    fn person_entity(canonical: &str) -> Entity {
-        Entity::new_active(
-            EntityId::new(),
-            EntityType::PERSON_ID,
-            canonical.to_owned(),
-            normalize_name(canonical),
-            NOW,
+    fn mention(memory: u128, at: u64, spelling: &str) -> MentionWrite {
+        MentionWrite::named(
+            FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            MemoryId::from_raw(memory),
+            at,
+            spelling,
         )
     }
 
-    // ----- normalize_name ------------------------------------------------
-
-    #[test]
-    fn normalize_lowercases_and_collapses() {
-        assert_eq!(normalize_name("  Priya   Patel  "), "priya patel");
-        assert_eq!(normalize_name("PRIYA"), "priya");
-        assert_eq!(normalize_name("Priya\tPatel"), "priya patel");
-        assert_eq!(normalize_name("Priya\n\nPatel"), "priya patel");
-        assert_eq!(normalize_name(""), "");
-        assert_eq!(normalize_name("   "), "");
-    }
-
-    #[test]
-    fn normalize_handles_unicode() {
-        // German ß lowercases to ss; `to_lowercase()` is Unicode-aware.
-        assert_eq!(normalize_name("Straße"), "straße");
-        // CJK passes through (no case mapping).
-        assert_eq!(normalize_name("田中"), "田中");
-    }
-
-    #[test]
-    fn normalize_folds_nfc_composed_and_decomposed() {
-        // "São Paulo" with a precomposed ã (U+00E3) and with a decomposed
-        // a + combining tilde (U+0303) must produce the SAME key — otherwise
-        // the same city splits into two entities depending on input method.
-        let composed = "S\u{00E3}o Paulo";
-        let decomposed = "Sa\u{0303}o Paulo";
-        assert_ne!(composed, decomposed, "byte-distinct inputs");
-        assert_eq!(normalize_name(composed), normalize_name(decomposed));
-        // Same for an accented Latin name and a precomposed/decomposed é.
-        assert_eq!(
-            normalize_name("Jos\u{00E9}"),
-            normalize_name("Jose\u{0301}")
-        );
-    }
-
-    #[test]
-    fn cross_type_wtxn_reuses_single_match_only() {
-        // A coined surface that already exists as exactly one typed entity
-        // resolves to it (no duplicate); 0 or >1 matches return nothing so the
-        // caller mints under the generic type instead of risking a wrong merge.
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let aspirin = person_entity("aspirin"); // stand-in for a typed entity
-        let id = aspirin.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &aspirin,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
+    fn put(db: &MetadataDb, spelling: &str) -> EntityId {
+        let id = EntityId::new();
         let wtxn = db.write_txn().unwrap();
-        let hits = entity_resolve_canonical_all_types_wtxn(&wtxn, test_scope(), "Aspirin").unwrap();
-        assert_eq!(hits, vec![id], "single cross-type match is reused");
-        let none =
-            entity_resolve_canonical_all_types_wtxn(&wtxn, test_scope(), "ibuprofen").unwrap();
-        assert!(none.is_empty(), "no match → caller mints fresh");
+        entity_put(
+            &wtxn,
+            db.entity_keys().unwrap(),
+            test_scope(),
+            id,
+            EntityType::PERSON_ID,
+            &mention(1, NOW, spelling),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
     }
 
+    // -----------------------------------------------------------------
+    // Normalisation — what decides that two spellings are one entity.
+    // -----------------------------------------------------------------
+
     #[test]
-    fn normalize_is_idempotent() {
-        for s in ["Priya Patel", "  HELLO ", "Straße", "x", ""] {
+    fn normalize_name_is_idempotent_and_folds_the_four_differences_that_matter() {
+        // Every fold here is a pair of spellings the tag must collapse,
+        // because the tag is computed over this function's output and
+        // the constraint cannot distinguish what it collapses.
+        for s in [
+            "  Priya   Patel ",
+            "PRIYA PATEL",
+            "the Phoenix Project",
+            "São Paulo",
+        ] {
             let once = normalize_name(s);
-            let twice = normalize_name(&once);
-            assert_eq!(once, twice);
+            assert_eq!(normalize_name(&once), once, "not idempotent for {s:?}");
         }
-    }
-
-    // ----- entity_put + entity_get ---------------------------------------
-
-    #[test]
-    fn entity_put_then_get_round_trips() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya Patel");
-        let id = e.id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().expect("present");
-        assert_eq!(got, e);
-    }
-
-    // ----- entity_get_resolved_with_chain (merge audit trail) ------------
-
-    #[test]
-    fn get_resolved_with_chain_returns_redirect_hops() {
-        // A → B → C. get_resolved_with_chain(A) returns C plus the redirect
-        // trail [A, B] (the survivor C's id is NOT in the chain).
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut a = person_entity("ChainA");
-        let mut b = person_entity("ChainB");
-        let c = person_entity("ChainC");
-        a.merged_into = Some(b.id);
-        b.merged_into = Some(c.id);
-        let (aid, bid, cid) = (a.id, b.id, c.id);
-
-        let wtxn = db.write_txn().unwrap();
-        for e in [&a, &b, &c] {
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, e).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let (survivor, chain) = entity_get_resolved_with_chain(&rtxn, aid)
-            .unwrap()
-            .expect("present");
-        assert_eq!(survivor.id, cid);
-        assert_eq!(chain, vec![aid, bid]);
-
-        // get on the mid-chain id B yields [B].
-        let (survivor_b, chain_b) = entity_get_resolved_with_chain(&rtxn, bid)
-            .unwrap()
-            .expect("present");
-        assert_eq!(survivor_b.id, cid);
-        assert_eq!(chain_b, vec![bid]);
-    }
-
-    #[test]
-    fn get_resolved_with_chain_empty_for_live_entity() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("LiveOne");
-        let id = e.id;
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let (survivor, chain) = entity_get_resolved_with_chain(&rtxn, id)
-            .unwrap()
-            .expect("present");
-        assert_eq!(survivor.id, id);
-        assert!(chain.is_empty());
-    }
-
-    #[test]
-    fn get_resolved_with_chain_detects_cycle() {
-        // A malformed cycle A → B → A must fail-stop rather than loop.
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut a = person_entity("CycleA");
-        let mut b = person_entity("CycleB");
-        a.merged_into = Some(b.id);
-        b.merged_into = Some(a.id);
-        let aid = a.id;
-
-        let wtxn = db.write_txn().unwrap();
-        for e in [&a, &b] {
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, e).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        match entity_get_resolved_with_chain(&rtxn, aid) {
-            Err(EntityOpError::MergeRedirectCycle(id)) => assert_eq!(id, aid),
-            other => panic!("expected MergeRedirectCycle, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resolve_canonical_all_types_finds_match_without_type_hint() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya Patel");
-        let id = e.id;
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        // Resolves by canonical name across all types — no type hint, and
-        // normalization folds the casing.
-        let ids = entity_resolve_canonical_all_types(&rtxn, test_scope(), "priya patel").unwrap();
-        assert_eq!(ids, vec![id]);
-        // A name no entity carries resolves to nothing.
-        let none = entity_resolve_canonical_all_types(&rtxn, test_scope(), "Nobody Here").unwrap();
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn resolve_alias_all_types_finds_match_without_type_hint() {
-        // The alias counterpart of the canonical cross-type resolve. An
-        // alias is a declared alternate name, so a caller who knows a thing
-        // by that name should reach it without also knowing its type.
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("Folake Adebayo");
-        e.aliases.push("Fola".into());
-        let id = e.id;
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
+        assert_eq!(normalize_name("  Priya   Patel "), "priya patel");
+        assert_eq!(normalize_name("PRIYA PATEL"), "priya patel");
+        assert_eq!(normalize_name("the Phoenix Project"), "phoenix project");
+        // Composed vs decomposed: the same real-world name must not
+        // split into two entities on the client's input method.
         assert_eq!(
-            entity_resolve_alias_all_types(&rtxn, test_scope(), "Fola").unwrap(),
-            vec![id],
-            "an alias resolves with no type hint"
+            normalize_name("S\u{e3}o Paulo"),
+            normalize_name("Sa\u{303}o Paulo")
         );
-        // Normalization applies to aliases exactly as to canonical names.
+        // A bare determiner keeps its own identity rather than
+        // collapsing to an empty key.
+        assert_eq!(normalize_name("the"), "the");
+        assert_eq!(normalize_name("  "), "");
+    }
+
+    #[test]
+    fn a_tag_is_the_digest_of_the_normalised_name_not_the_spelling() {
+        // Two spellings, one tag. This is the one property the
+        // uniqueness constraint rests on.
+        let keys = fixture_entity_keys();
         assert_eq!(
-            entity_resolve_alias_all_types(&rtxn, test_scope(), "  fOLA ").unwrap(),
-            vec![id],
-            "alias matching folds case and trims"
+            name_tag_of(&keys, EntityType::PERSON_ID, "  Priya   PATEL ").unwrap(),
+            name_tag_of(&keys, EntityType::PERSON_ID, "priya patel").unwrap()
         );
-        // The canonical name is NOT an alias, and vice versa: the two
-        // indexes are separate, which is why the handler consults both.
-        assert!(
-            entity_resolve_alias_all_types(&rtxn, test_scope(), "Folake Adebayo")
-                .unwrap()
-                .is_empty(),
-            "a canonical name is not in the alias index"
-        );
-        assert!(
-            entity_resolve_alias_all_types(&rtxn, test_scope(), "Nobody")
-                .unwrap()
-                .is_empty()
+        assert_ne!(
+            name_tag_of(&keys, EntityType::PERSON_ID, "priya patel").unwrap(),
+            name_tag_of(&keys, EntityType::PERSON_ID, "priya pate").unwrap()
         );
     }
 
-    #[test]
-    fn resolve_alias_all_types_reports_every_holder_of_a_shared_alias() {
-        // Two entities can list the same alias; the resolver reports both
-        // rather than picking, so the caller can answer "ambiguous".
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut a = person_entity("Alexandra Stone");
-        a.aliases.push("Alex".into());
-        let mut b = person_entity("Alexander Pike");
-        b.aliases.push("Alex".into());
-        let (aid, bid) = (a.id, b.id);
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &a).unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &b).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let mut hits = entity_resolve_alias_all_types(&rtxn, test_scope(), "Alex").unwrap();
-        hits.sort();
-        let mut want = vec![aid, bid];
-        want.sort();
-        assert_eq!(hits, want, "both holders of the alias are reported");
-    }
+    // -----------------------------------------------------------------
+    // Resolution.
+    // -----------------------------------------------------------------
 
     #[test]
-    fn entity_put_writes_alias_index() {
+    fn an_entity_resolves_by_its_tag_and_by_an_alias_tag() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases.push("priya".into());
-        e.aliases.push("P. Patel".into()); // mixed case -> normalize
-        e.aliases.push("priya p.".into());
-        let id = e.id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        for alias in ["priya", "p. patel", "priya p."] {
-            let ids =
-                entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, alias).unwrap();
-            assert!(ids.contains(&id), "alias {alias:?} missing from index");
-        }
-    }
-
-    #[test]
-    fn entity_put_validates_entity_type_exists() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("X");
-        e.entity_type = EntityTypeId(99);
-
-        let wtxn = db.write_txn().unwrap();
-        let err = entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e)
-            .expect_err("should reject");
-        assert!(matches!(
-            err,
-            EntityOpError::UnknownEntityType(t) if t == EntityTypeId(99)
-        ));
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn entity_put_rejects_duplicate_canonical_name() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let a = person_entity("Priya Patel");
-        let b_id = EntityId::new();
-        let mut b = person_entity("Priya  Patel"); // normalizes to same
-        b.id = b_id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &a).unwrap();
-        let err =
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &b).expect_err("dup");
-        match err {
-            EntityOpError::DuplicateCanonicalName {
-                type_id,
-                name,
-                existing,
-            } => {
-                assert_eq!(type_id, EntityType::PERSON_ID);
-                assert_eq!(name, "priya patel");
-                assert_eq!(existing, a.id);
-            }
-            other => panic!("expected DuplicateCanonicalName, got {other:?}"),
-        }
-        wtxn.commit().unwrap();
-    }
-
-    // ----- lookups -------------------------------------------------------
-
-    #[test]
-    fn lookup_by_canonical_name_finds_inserted() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya Patel");
-        let id = e.id;
+        let keys = fixture_entity_keys();
+        let id = put(&db, "Priya Patel");
         {
             let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            entity_mention_record(&wtxn, &keys, id, &mention(2, NOW + 1, "P. Patel")).unwrap();
             wtxn.commit().unwrap();
         }
+
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
-            entity_lookup_by_canonical_name(
+            entity_lookup_by_name_tag(
                 &rtxn,
+                &keys,
                 test_scope(),
                 EntityType::PERSON_ID,
-                "PRIYA  PATEL"
+                "priya patel"
             )
             .unwrap(),
             Some(id),
-            "lookup must normalize the candidate"
+            "the identity tag resolves regardless of the spelling's case"
         );
         assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, test_scope(), EntityType::PERSON_ID, "nope")
+            entity_lookup_by_alias(
+                &rtxn,
+                &keys,
+                test_scope(),
+                EntityType::PERSON_ID,
+                "p. patel"
+            )
+            .unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            entity_resolve_canonical_all_types(&rtxn, &keys, test_scope(), "Priya Patel").unwrap(),
+            vec![id],
+            "the no-type-hint path walks the registry and finds the same row"
+        );
+    }
+
+    #[test]
+    fn a_tag_from_another_space_resolves_to_nothing() {
+        // The index is scope-prefixed AND the tag is keyed, so a tenant
+        // boundary is crossed by neither the key nor the keyspace.
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = fixture_entity_keys();
+        let id = put(&db, "Priya Patel");
+        let other = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_lookup_by_name_tag(&rtxn, &keys, other, EntityType::PERSON_ID, "Priya Patel")
                 .unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn lookup_by_alias_returns_multiple_ids_for_shared_alias() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        // Two entities with distinct canonical names share an alias.
-        let mut a = person_entity("Priya Patel");
-        a.aliases.push("Priya".into());
-        let mut b = person_entity("Priya Singh");
-        b.aliases.push("Priya".into());
-        let (a_id, b_id) = (a.id, b.id);
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &a).unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &b).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let mut ids =
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "priya").unwrap();
-        ids.sort();
-        let mut expected = vec![a_id, b_id];
-        expected.sort();
-        assert_eq!(ids, expected);
-    }
-
-    // ----- scored resolution --------------------------------------------
-
-    #[test]
-    fn resolve_scored_grades_exact_alias_and_fuzzy() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut exact = person_entity("Priya Patel");
-        exact.aliases.push("PP".into());
-        let exact_id = exact.id;
-        // A second entity whose name is a near-miss of the query surface,
-        // sharing most trigrams ("priya parel" vs "priya patel").
-        let fuzzy = person_entity("Priya Parel");
-        let fuzzy_id = fuzzy.id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &exact).unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &fuzzy).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-
-        // Exact canonical → 1.0, ranked first.
-        let scored = entity_resolve_scored(&rtxn, test_scope(), "Priya Patel", 8).unwrap();
-        assert_eq!(scored.first().map(|(id, _)| *id), Some(exact_id));
-        assert!((scored[0].1 - 1.0).abs() < f32::EPSILON);
-        // The near-miss also surfaces via the trigram tier, below the exact.
-        assert!(
-            scored.iter().any(|(id, s)| *id == fuzzy_id && *s < 1.0),
-            "fuzzy near-miss should surface below the exact match: {scored:?}"
-        );
-
-        // Alias resolves to 0.95.
-        let by_alias = entity_resolve_scored(&rtxn, test_scope(), "PP", 8).unwrap();
-        assert!(
-            by_alias
-                .iter()
-                .any(|(id, s)| *id == exact_id && (*s - 0.95).abs() < f32::EPSILON),
-            "alias hit should score 0.95: {by_alias:?}"
-        );
-
-        // A surface with no canonical/alias/trigram overlap resolves to nothing.
-        assert!(entity_resolve_scored(&rtxn, test_scope(), "Zzxqwv", 8)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn resolve_scored_partial_name_maps_short_cue_to_full_entity() {
-        // Fragmentation case: a person is stored under the full name ("Niraj
-        // Georgian") while a cue says just "Niraj". Trigram-Jaccard scores that
-        // pair below the fuzzy floor (the longer name dilutes the shared
-        // trigrams), so only the partial-name tier reaches it — at 0.9.
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let full = person_entity("Niraj Georgian");
-        let full_id = full.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &full).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let scored = entity_resolve_scored(&rtxn, test_scope(), "Niraj", 8).unwrap();
-        let hit = scored.iter().find(|(id, _)| *id == full_id);
-        assert!(
-            hit.is_some(),
-            "short cue 'Niraj' must resolve to 'Niraj Georgian': {scored:?}"
-        );
-        assert!(
-            (hit.unwrap().1 - 0.9).abs() < f32::EPSILON,
-            "partial-name tier scores 0.9: {scored:?}"
-        );
-    }
-
-    #[test]
-    fn resolve_scored_partial_name_declines_when_ambiguous() {
-        // "John" is a strict token-subset of BOTH "John Smith" and "John Doe" —
-        // two distinct people. The partial-name tier must decline rather than
-        // conflate them, so neither full entity is offered at the 0.9 tier.
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let smith = person_entity("John Smith");
-        let doe = person_entity("John Doe");
-        let (smith_id, doe_id) = (smith.id, doe.id);
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &smith).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &doe).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let scored = entity_resolve_scored(&rtxn, test_scope(), "John", 8).unwrap();
-        assert!(
-            !scored.iter().any(
-                |(id, s)| (*id == smith_id || *id == doe_id) && (*s - 0.9).abs() < f32::EPSILON
-            ),
-            "ambiguous partial name must not resolve to either full entity: {scored:?}"
-        );
-    }
-
-    // ----- update / rename ----------------------------------------------
-
-    #[test]
-    fn rename_moves_old_canonical_name_to_aliases() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya Patel");
-        let id = e.id;
-        let original_embedding_version = e.embedding_version;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_rename(&wtxn, id, "Priya Singh".into(), LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Priya Singh");
-        assert!(
-            got.aliases.iter().any(|a| a == "Priya Patel"),
-            "old canonical_name must move into aliases; got {:?}",
-            got.aliases
-        );
-        assert_eq!(got.embedding_version, original_embedding_version + 1);
-        assert_eq!(got.updated_at_unix_nanos, LATER);
-
-        // Old name no longer in canonical-name index; new name is.
         assert_eq!(
-            entity_lookup_by_canonical_name(
+            entity_lookup_by_name_tag(
                 &rtxn,
+                &keys,
                 test_scope(),
                 EntityType::PERSON_ID,
                 "Priya Patel"
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            entity_lookup_by_canonical_name(
-                &rtxn,
-                test_scope(),
-                EntityType::PERSON_ID,
-                "Priya Singh"
             )
             .unwrap(),
             Some(id)
@@ -1978,118 +2144,73 @@ mod tests {
     }
 
     #[test]
-    fn update_alias_delta_applied() {
+    fn a_name_under_two_types_is_two_entities() {
+        // The tag is a digest of (type, name), so the constraint is per
+        // `(space, entity type)` and not per space.
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases = vec!["A".into(), "B".into()];
-        let id = e.id;
+        let keys = fixture_entity_keys();
+        let org = {
+            let wtxn = db.write_txn().unwrap();
+            let t = crate::entity::types::entity_type_intern(
+                &wtxn,
+                crate::tables::scope::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
+                "Org",
+                Vec::new(),
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            t
+        };
+        let person_id = put(&db, "Acme");
+        let org_id = EntityId::new();
         {
             let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            entity_put(
+                &wtxn,
+                &keys,
+                test_scope(),
+                org_id,
+                org,
+                &mention(2, NOW, "Acme"),
+            )
+            .expect("the same name under another type is another entity");
             wtxn.commit().unwrap();
         }
-
-        // Update to {B, C}: remove A, add C, keep B.
-        let mut next = e.clone();
-        next.aliases = vec!["B".into(), "C".into()];
-
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_update(&wtxn, &next, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        assert!(
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "a")
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "b").unwrap(),
-            vec![id]
-        );
-        assert_eq!(
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "c").unwrap(),
-            vec![id]
-        );
+        assert_ne!(person_id, org_id);
     }
 
-    #[test]
-    fn add_alias_dedupes_on_normalized_form() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases.push("Priya".into());
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            // Different case + extra space → normalizes to same alias.
-            entity_add_alias(&wtxn, id, "  PRIYA  ".into(), LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_eq!(got.aliases.len(), 1, "dedup on normalized form");
-    }
+    // -----------------------------------------------------------------
+    // Teardown.
+    // -----------------------------------------------------------------
 
     #[test]
-    fn remove_alias_removes_index_row() {
+    fn a_tombstone_tears_down_every_resolver_structure_and_keeps_the_mentions() {
+        // A tombstone is a statement about resolution, not about
+        // storage: the name stops resolving and the mention stays, so an
+        // untombstone would restore the name.
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases = vec!["X".into(), "Y".into()];
-        let id = e.id;
+        let keys = fixture_entity_keys();
+        let id = put(&db, "Priya Patel");
         {
             let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            entity_mention_record(&wtxn, &keys, id, &mention(2, NOW + 1, "P. Patel")).unwrap();
+            entity_vector_put(&wtxn, id, &[0.5f32; VECTOR_DIM]).unwrap();
             wtxn.commit().unwrap();
         }
         {
             let wtxn = db.write_txn().unwrap();
-            entity_remove_alias(&wtxn, id, "X", LATER).unwrap();
+            entity_tombstone(&wtxn, &keys, id).unwrap();
             wtxn.commit().unwrap();
         }
-        let rtxn = db.read_txn().unwrap();
-        let got = entity_get(&rtxn, id).unwrap().unwrap();
-        assert_eq!(got.aliases, vec!["Y".to_string()]);
-        assert!(
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "x")
-                .unwrap()
-                .is_empty()
-        );
-    }
 
-    // ----- tombstone -----------------------------------------------------
-
-    #[test]
-    fn tombstone_removes_from_indexes_but_preserves_primary_row() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases = vec!["priya".into()];
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, id, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
         let rtxn = db.read_txn().unwrap();
-        // Indexes empty.
         assert_eq!(
-            entity_lookup_by_canonical_name(
+            entity_lookup_by_name_tag(
                 &rtxn,
+                &keys,
                 test_scope(),
                 EntityType::PERSON_ID,
                 "Priya Patel"
@@ -2097,825 +2218,154 @@ mod tests {
             .unwrap(),
             None
         );
+        assert!(entity_lookup_by_alias(
+            &rtxn,
+            &keys,
+            test_scope(),
+            EntityType::PERSON_ID,
+            "P. Patel"
+        )
+        .unwrap()
+        .is_empty());
         assert!(
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "priya")
-                .unwrap()
-                .is_empty()
+            entity_vector_get(&rtxn, id).unwrap().is_none(),
+            "the vector goes too: it reconstructs the name it was built from"
         );
-        // Primary row preserved with flag set.
-        let got = entity_get(&rtxn, id).unwrap().expect("primary preserved");
-        assert!(got.flags & flags::TOMBSTONED != 0);
-        assert!(got.aliases.is_empty(), "aliases drained on tombstone");
-        assert_eq!(got.updated_at_unix_nanos, LATER);
+        let row = entity_identity_get(&rtxn, id).unwrap().unwrap();
+        assert!(row.is_tombstoned());
+        assert_eq!(
+            entity_mentions(&rtxn, id).unwrap().len(),
+            2,
+            "both mentions stay, so the name is still recoverable"
+        );
     }
 
     #[test]
-    fn tombstone_then_recreate_with_same_name_succeeds() {
+    fn a_retype_moves_the_tag_the_alias_tags_and_the_trigrams() {
+        // Every secondary index keys on the type, and the tag itself is
+        // a digest of (type, name), so a type change re-keys all of
+        // them or the entity stops resolving under its new type.
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-        let e1 = person_entity("Priya Patel");
-        let id1 = e1.id;
+        let keys = fixture_entity_keys();
+        let id = put(&db, "Acme Corp");
+        let org = {
+            let wtxn = db.write_txn().unwrap();
+            let t = crate::entity::types::entity_type_intern(
+                &wtxn,
+                crate::tables::scope::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
+                "Org",
+                Vec::new(),
+                NOW,
+            )
+            .unwrap();
+            entity_mention_record(&wtxn, &keys, id, &mention(2, NOW + 1, "ACME")).unwrap();
+            wtxn.commit().unwrap();
+            t
+        };
         {
             let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e1).unwrap();
+            entity_retype(&wtxn, &keys, id, org).unwrap();
             wtxn.commit().unwrap();
         }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, id1, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-        // Same canonical_name, fresh EntityId — should succeed.
-        let e2 = person_entity("Priya Patel");
-        let id2 = e2.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e2).unwrap();
-            wtxn.commit().unwrap();
-        }
-        assert_ne!(id1, id2);
+
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
-            entity_lookup_by_canonical_name(
+            entity_lookup_by_name_tag(
                 &rtxn,
+                &keys,
+                test_scope(),
+                EntityType::PERSON_ID,
+                "Acme Corp"
+            )
+            .unwrap(),
+            None,
+            "the old type's tag row is gone"
+        );
+        assert_eq!(
+            entity_lookup_by_name_tag(&rtxn, &keys, test_scope(), org, "Acme Corp").unwrap(),
+            Some(id),
+            "and the new type's is in place"
+        );
+        assert_eq!(
+            entity_lookup_by_alias(&rtxn, &keys, test_scope(), org, "ACME").unwrap(),
+            vec![id],
+            "the alias tag moved type buckets with it"
+        );
+        assert_eq!(
+            entity_resolve_scored(&rtxn, &keys, test_scope(), "Acme Corp", 8).unwrap()[0],
+            (id, 1.0),
+            "and the fuzzy path still scores it, from the mention it reads"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_entity_is_not_fuzzy_resolvable() {
+        // The fuzzy tiers read the candidate's RENDERED name, so an
+        // entity nobody readable has named scores on none of them —
+        // which is the same statement as "a read returns it unnamed".
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let id = put(&db, "Priya Patel");
+        let blind = crate::tables::entity_mention::InMemoryEntityKeys::new([0x5A; 32]);
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            entity_resolve_scored(&rtxn, &blind, test_scope(), "Priya Patl", 8)
+                .unwrap()
+                .is_empty(),
+            "no subject key, no rendered name, no fuzzy candidate"
+        );
+        // The tag is still comparable without any subject's key, which
+        // is exactly the residue the design accepts: an exact name is
+        // still confirmable at space scope.
+        assert_eq!(
+            entity_lookup_by_name_tag(
+                &rtxn,
+                &blind,
                 test_scope(),
                 EntityType::PERSON_ID,
                 "Priya Patel"
             )
             .unwrap(),
-            Some(id2)
+            Some(id)
         );
     }
 
-    // ----- list ----------------------------------------------------------
-
     #[test]
-    fn list_by_type_returns_only_matching() {
+    fn a_mention_is_idempotent_on_its_own_key() {
+        // Keyed on (entity, instant, subject, memory), so a replay of
+        // the same write overwrites rather than accumulating.
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-
-        // Seed a second type so the filter is meaningful.
-        {
-            use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
-            let wtxn = db.write_txn().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-                let row = EntityTypeDefinition::new(
-                    EntityTypeId(7),
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    "Project".into(),
-                    Vec::new(),
-                    NOW,
-                );
-                t.insert(&7u32, &row).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let p1 = person_entity("Alpha");
-        let p2 = person_entity("Beta");
-        let mut proj = person_entity("ProjectOne");
-        proj.entity_type = EntityTypeId(7);
-
+        let keys = fixture_entity_keys();
+        let id = put(&db, "Priya Patel");
         {
             let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &p1).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &p2).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &proj).unwrap();
+            entity_mention_record(&wtxn, &keys, id, &mention(1, NOW, "Priya Patel")).unwrap();
             wtxn.commit().unwrap();
         }
-
         let rtxn = db.read_txn().unwrap();
-        let persons = entity_list_by_type(&rtxn, test_scope(), EntityType::PERSON_ID).unwrap();
-        assert_eq!(persons.len(), 2);
-        let projects = entity_list_by_type(&rtxn, test_scope(), EntityTypeId(7)).unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].canonical_name, "ProjectOne");
-    }
-
-    /// The `(scope, type)` index range must never surface another tenant's
-    /// entity of the same type. Before the index existed the list scanned
-    /// the shared primary table and filtered by scope in code; the index
-    /// prefix must give the same isolation by construction.
-    #[test]
-    fn list_by_type_is_scope_walled() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let scope_a = test_scope();
-        let scope_b = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16]);
-
-        let a = person_entity("Alice");
-        let b = person_entity("Bob");
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, scope_a, brain_core::SessionId::DEFAULT, &a).unwrap();
-            entity_put(&wtxn, scope_b, brain_core::SessionId::DEFAULT, &b).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let in_a = entity_list_by_type(&rtxn, scope_a, EntityType::PERSON_ID).unwrap();
-        assert_eq!(in_a.len(), 1);
-        assert_eq!(in_a[0].canonical_name, "Alice");
-        let in_b = entity_list_by_type(&rtxn, scope_b, EntityType::PERSON_ID).unwrap();
-        assert_eq!(in_b.len(), 1);
-        assert_eq!(in_b[0].canonical_name, "Bob");
-    }
-
-    /// Changing an entity's type must move its index row between type
-    /// buckets: it disappears from the old type's list and appears under
-    /// the new one. A missed migration here would leave a stale row that
-    /// lists the entity under a type it no longer has.
-    #[test]
-    fn entity_update_type_change_migrates_index() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-
-        // Register a second type to move into.
-        {
-            use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
-            let wtxn = db.write_txn().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-                let row = EntityTypeDefinition::new(
-                    EntityTypeId(7),
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    "Project".into(),
-                    Vec::new(),
-                    NOW,
-                );
-                t.insert(&7u32, &row).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let e = person_entity("Chameleon");
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            let mut next: Entity = e.clone();
-            next.entity_type = EntityTypeId(7);
-            entity_update(&wtxn, &next, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let persons = entity_list_by_type(&rtxn, test_scope(), EntityType::PERSON_ID).unwrap();
-        assert!(
-            persons.iter().all(|p| p.id != id),
-            "entity must leave its old type bucket"
-        );
-        let projects = entity_list_by_type(&rtxn, test_scope(), EntityTypeId(7)).unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].id, id);
-    }
-
-    /// A type change with an UNCHANGED canonical name and alias set must
-    /// still re-key every resolver index — canonical-name, alias, and
-    /// trigram all key on the entity's type_id, so a type change alone
-    /// strands their rows under the old type_id. Before the fix the
-    /// canonical/alias/trigram re-key ran only when the name string
-    /// changed, leaving stale rows that resolved under the OLD type and
-    /// nothing under the NEW one. This exercises exactly that path: retype
-    /// with identical name/aliases and assert every lookup follows.
-    #[test]
-    fn entity_update_type_change_rekeys_name_alias_trigram_indexes() {
-        use crate::entity::trigram::{extract_trigrams, lookup_candidates_by_trigram};
-
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-
-        // Register a second type to move into.
-        {
-            use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
-            let wtxn = db.write_txn().unwrap();
-            {
-                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-                let row = EntityTypeDefinition::new(
-                    EntityTypeId(7),
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    "Project".into(),
-                    Vec::new(),
-                    NOW,
-                );
-                t.insert(&7u32, &row).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let mut e = person_entity("Chameleon");
-        e.aliases.push("Cham Leon".into());
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        // Retype only — canonical name and aliases are byte-identical.
-        {
-            let wtxn = db.write_txn().unwrap();
-            let mut next: Entity = e.clone();
-            next.entity_type = EntityTypeId(7);
-            entity_update(&wtxn, &next, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let scope = test_scope();
-
-        // Canonical-name index follows the type.
-        assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, scope, EntityTypeId(7), "Chameleon").unwrap(),
-            Some(id),
-            "canonical-name resolves under the new type"
-        );
-        assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, scope, EntityType::PERSON_ID, "Chameleon")
-                .unwrap(),
-            None,
-            "canonical-name must not remain under the old type"
-        );
-
-        // Alias index follows the type.
-        assert_eq!(
-            entity_lookup_by_alias(&rtxn, scope, EntityTypeId(7), "Cham Leon").unwrap(),
-            vec![id],
-            "alias resolves under the new type"
-        );
-        assert!(
-            entity_lookup_by_alias(&rtxn, scope, EntityType::PERSON_ID, "Cham Leon")
-                .unwrap()
-                .is_empty(),
-            "alias must not remain under the old type"
-        );
-
-        // Trigram index follows the type: every trigram of the canonical
-        // name and the alias resolves under the new type and none under the
-        // old one.
-        for tg in extract_trigrams("chameleon")
-            .into_iter()
-            .chain(extract_trigrams("cham leon"))
-        {
-            let under_new =
-                lookup_candidates_by_trigram(&rtxn, scope, EntityTypeId(7), tg).unwrap();
-            assert!(
-                under_new.contains(&id),
-                "trigram {tg:?} must resolve under the new type"
-            );
-            let under_old =
-                lookup_candidates_by_trigram(&rtxn, scope, EntityType::PERSON_ID, tg).unwrap();
-            assert!(
-                !under_old.contains(&id),
-                "trigram {tg:?} must not remain under the old type"
-            );
-        }
-    }
-
-    /// Tombstoning must NOT tear the row out of the by-type index — unlike
-    /// the resolver indexes. The row stays range-scannable so
-    /// `include_tombstoned` can surface it; the tombstone flag on the
-    /// primary row is what the page filter honors.
-    #[test]
-    fn tombstoned_rows_stay_indexed_and_filter_honored() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-
-        let alice = person_entity("Alice");
-        let bob = person_entity("Bob");
-        let bob_id = bob.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &alice).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &bob).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, bob_id, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        // Raw list keeps the tombstoned row in the index.
-        let raw = entity_list_by_type(&rtxn, test_scope(), EntityType::PERSON_ID).unwrap();
-        assert_eq!(raw.len(), 2);
-
-        // Page filter drops it by default...
-        let default_filter = EntityListFilter::default();
-        let hidden = entity_list_by_type_page(
-            &rtxn,
-            test_scope(),
-            EntityType::PERSON_ID,
-            &default_filter,
-            None,
-            10,
-        )
-        .unwrap();
-        assert_eq!(hidden.rows.len(), 1);
-        assert!(hidden.rows.iter().all(|e| e.id != bob_id));
-
-        // ...and surfaces it when asked.
-        let show_filter = EntityListFilter {
-            include_tombstoned: true,
-            ..Default::default()
-        };
-        let shown = entity_list_by_type_page(
-            &rtxn,
-            test_scope(),
-            EntityType::PERSON_ID,
-            &show_filter,
-            None,
-            10,
-        )
-        .unwrap();
-        assert_eq!(shown.rows.len(), 2);
-        assert!(shown.rows.iter().any(|e| e.id == bob_id));
-    }
-
-    /// Keyset paging over the index must cover every row exactly once,
-    /// with no overlap or gap, and report `has_more` accurately — the
-    /// per-page cost the fix delivers instead of re-scanning the bucket.
-    #[test]
-    fn list_page_keyset_no_overlap_or_gap() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-
-        let mut ids = std::collections::HashSet::new();
-        {
-            let wtxn = db.write_txn().unwrap();
-            for i in 0..5 {
-                let e = person_entity(&format!("Person{i}"));
-                ids.insert(e.id);
-                entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let filter = EntityListFilter::default();
-        let mut seen: Vec<[u8; 16]> = Vec::new();
-        let mut after: Option<[u8; 16]> = None;
-        let mut pages = 0;
-        loop {
-            let page = entity_list_by_type_page(
-                &rtxn,
-                test_scope(),
-                EntityType::PERSON_ID,
-                &filter,
-                after,
-                2,
-            )
-            .unwrap();
-            for e in &page.rows {
-                seen.push(e.id.to_bytes());
-            }
-            pages += 1;
-            assert!(pages <= 10, "pagination must terminate");
-            if !page.has_more {
-                assert!(page.rows.len() <= 2);
-                break;
-            }
-            assert_eq!(page.rows.len(), 2, "a non-final page fills the limit");
-            after = page.last_id;
-            assert!(after.is_some());
-        }
-
-        // Every id seen exactly once, and all five covered.
-        let unique: std::collections::HashSet<_> = seen.iter().collect();
-        assert_eq!(unique.len(), seen.len(), "no row emitted on two pages");
-        assert_eq!(seen.len(), 5, "every row covered, no gap");
-        // Ascending id order across the whole walk.
-        let mut sorted = seen.clone();
-        sorted.sort();
-        assert_eq!(seen, sorted, "index walk is ascending EntityId order");
+        assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
     }
 
     #[test]
-    fn iter_all_live_returns_live_skips_tombstoned() {
+    fn a_rename_onto_a_taken_tag_is_refused() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
-
-        let alice = person_entity("Alice");
-        let bob = person_entity("Bob");
-        let bob_id = bob.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &alice).unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &bob).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, bob_id, NOW).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let live = entity_iter_all_live(&rtxn).unwrap();
-        // Bob is tombstoned → only Alice survives the rebuild source.
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].1, "Alice");
-    }
-
-    // ----- trigram integration -------------------------------------
-
-    #[test]
-    fn entity_put_writes_trigrams() {
-        use crate::entity::trigram::{extract_trigrams, lookup_candidates_by_trigram};
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya Patel");
-        let id = e.id;
+        let keys = fixture_entity_keys();
+        let held = put(&db, "Priya Patel");
+        let other = put(&db, "Ravi Shah");
 
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        // Every trigram of the normalized canonical_name resolves back
-        // to the inserted EntityId.
-        for tg in extract_trigrams("priya patel") {
-            let cands =
-                lookup_candidates_by_trigram(&rtxn, test_scope(), EntityType::PERSON_ID, tg)
-                    .unwrap();
-            assert!(
-                cands.contains(&id),
-                "trigram {tg:?} not in index for inserted entity"
-            );
-        }
-    }
-
-    #[test]
-    fn entity_put_aliases_contribute_trigrams() {
-        use crate::entity::trigram::lookup_candidates_by_trigram;
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("X"); // canonical "X" — short trigrams only
-        e.aliases.push("Priya Patel".into()); // adds rich trigrams
-        let id = e.id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        // A trigram that comes only from the alias "Priya Patel", not from the
-        // bare canonical "x". Trigrams are opaque buckets, so derive the query
-        // from `extract_trigrams` rather than a byte literal.
-        use crate::entity::trigram::extract_trigrams;
-        let alias_only = extract_trigrams("priya patel")
-            .difference(&extract_trigrams("x"))
-            .copied()
-            .next()
-            .expect("alias contributes trigrams the canonical lacks");
-        let cands =
-            lookup_candidates_by_trigram(&rtxn, test_scope(), EntityType::PERSON_ID, alias_only)
-                .unwrap();
-        assert!(cands.contains(&id));
-    }
-
-    #[test]
-    fn entity_rename_updates_trigrams() {
-        use crate::entity::trigram::lookup_candidates_by_trigram;
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Alpha");
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_rename(&wtxn, id, "Bravo".into(), LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        use crate::entity::trigram::extract_trigrams;
-        // A "bravo" trigram (new canonical) is indexed. Opaque buckets →
-        // derive the query from `extract_trigrams`.
-        let bravo_tg = extract_trigrams("bravo")
-            .into_iter()
-            .next()
-            .expect("bravo has trigrams");
+        let err =
+            entity_rename(&wtxn, &keys, other, &mention(3, NOW + 1, "priya   patel")).unwrap_err();
         assert!(
-            lookup_candidates_by_trigram(&rtxn, test_scope(), EntityType::PERSON_ID, bravo_tg)
-                .unwrap()
-                .contains(&id)
-        );
-        // An "alpha" trigram remains: the old canonical_name moves into
-        // aliases on rename, so its trigrams stay indexed (resolver
-        // continuity).
-        let alpha_tg = extract_trigrams("alpha")
-            .into_iter()
-            .next()
-            .expect("alpha has trigrams");
-        assert!(
-            lookup_candidates_by_trigram(&rtxn, test_scope(), EntityType::PERSON_ID, alpha_tg)
-                .unwrap()
-                .contains(&id),
-            "alpha trigrams should remain (moved to aliases on rename)"
-        );
-    }
-
-    #[test]
-    fn entity_tombstone_removes_trigrams() {
-        use crate::entity::trigram::lookup_candidates_by_trigram;
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let mut e = person_entity("Priya Patel");
-        e.aliases.push("Priya".into());
-        let id = e.id;
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, id, LATER).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        // No trigram of the original entity surfaces it.
-        for tg in [*b"pri", *b"riy", *b"pat", *b"tel"] {
-            let cands =
-                lookup_candidates_by_trigram(&rtxn, test_scope(), EntityType::PERSON_ID, tg)
-                    .unwrap();
-            assert!(
-                !cands.contains(&id),
-                "tombstoned entity surfaced via trigram {tg:?}"
-            );
-        }
-    }
-
-    // ----- vector persistence ---------------------------------------------
-
-    fn fixture_vector(seed: f32) -> [f32; 384] {
-        let mut v = [0.0f32; 384];
-        for (i, slot) in v.iter_mut().enumerate() {
-            *slot = seed + (i as f32) * 0.001;
-        }
-        v
-    }
-
-    #[test]
-    fn vector_round_trips_bit_exact() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("Priya");
-        let id = e.id;
-        let v = fixture_vector(0.5);
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        entity_vector_put(&wtxn, id, &v).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let got = entity_vector_get(&rtxn, id)
-            .unwrap()
-            .expect("vector present");
-        // Bit-exact: every f32 must survive the little-endian byte round-trip.
-        for i in 0..384 {
-            assert_eq!(got[i].to_bits(), v[i].to_bits(), "mismatch at {i}");
-        }
-    }
-
-    #[test]
-    fn vector_get_returns_none_for_missing_row() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let e = person_entity("NoVector");
-        let id = e.id;
-
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        // Entity exists, but no vector was persisted → caller falls back
-        // to re-embedding.
-        assert!(entity_vector_get(&rtxn, id).unwrap().is_none());
-    }
-
-    #[test]
-    fn iter_all_live_with_vectors_mixes_stored_and_missing() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let with_vec = person_entity("Priya");
-        let without_vec = person_entity("Dana");
-        let id_with = with_vec.id;
-        let id_without = without_vec.id;
-        let v = fixture_vector(0.25);
-
-        {
-            let wtxn = db.write_txn().unwrap();
-            entity_put(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &with_vec,
-            )
-            .unwrap();
-            entity_vector_put(&wtxn, id_with, &v).unwrap();
-            entity_put(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &without_vec,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let rows = entity_iter_all_live_with_vectors(&rtxn).unwrap();
-        let by_id: std::collections::HashMap<_, _> =
-            rows.into_iter().map(|(id, n, v)| (id, (n, v))).collect();
-        assert_eq!(by_id.len(), 2);
-        let (_, vec_for_with) = &by_id[&id_with];
-        let (_, vec_for_without) = &by_id[&id_without];
-        assert!(
-            vec_for_with.is_some(),
-            "stored vector must surface as Some on the rebuild path"
-        );
-        assert!(
-            vec_for_without.is_none(),
-            "absent vector must surface as None so caller re-embeds"
-        );
-    }
-
-    // ----- entity_inbound_reference_count --------------------------------
-
-    fn put_person(db: &MetadataDb, name: &str) -> EntityId {
-        let e = person_entity(name);
-        let id = e.id;
-        let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
-        wtxn.commit().unwrap();
-        id
-    }
-
-    /// Intern a Fact predicate with an Entity object.
-    fn intern_fact_pred(db: &MetadataDb, name: &str) -> brain_core::PredicateId {
-        use crate::schema::predicate::predicate_intern;
-        let wtxn = db.write_txn().unwrap();
-        let id = predicate_intern(
-            &wtxn,
-            crate::tables::scope::DeclScope::base("test"),
-            name,
-            Some(brain_core::StatementKind::Fact),
-            1, // object: Entity
-            1,
-            "",
-            false,
-            NOW,
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-        id
-    }
-
-    #[test]
-    fn inbound_count_zero_for_isolated_entity() {
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let id = put_person(&db, "Isolated Ivy");
-        let rtxn = db.read_txn().unwrap();
-        let n = entity_inbound_reference_count(&rtxn, test_scope(), id).unwrap();
-        assert_eq!(n, 0, "an entity with no inbound rows is orphaned");
-    }
-
-    #[test]
-    fn inbound_count_positive_for_subject_statement() {
-        use crate::statement::crud::statement_create;
-        use brain_core::{
-            EvidenceRef, ExtractorId, Statement, StatementKind, StatementObject, SubjectRef,
-        };
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let subj = put_person(&db, "Subject Sam");
-        let obj = put_person(&db, "Object Olly");
-        let pred = intern_fact_pred(&db, "likes");
-        let s = Statement::new_root(
-            brain_core::StatementId::new(),
-            StatementKind::Fact,
-            SubjectRef::Entity(subj),
-            pred,
-            StatementObject::Entity(obj),
-            0.9,
-            EvidenceRef::default(),
-            ExtractorId::from(0),
-            NOW,
-            1,
-        );
-        {
-            let wtxn = db.write_txn().unwrap();
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        // subj is referenced (subject of a statement); obj is not (the
-        // subject index keys on subject only).
-        assert!(entity_inbound_reference_count(&rtxn, test_scope(), subj).unwrap() > 0);
-        assert_eq!(
-            entity_inbound_reference_count(&rtxn, test_scope(), obj).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn inbound_count_positive_for_relation_from_and_to() {
-        use crate::relation::ops::relation_create;
-        use crate::relation::types::relation_type_intern;
-        use brain_core::{Cardinality, ExtractorId, Relation, RelationId};
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let from = put_person(&db, "From Fran");
-        let to = put_person(&db, "To Tom");
-        let rel_type = {
-            let wtxn = db.write_txn().unwrap();
-            let id = relation_type_intern(
-                &wtxn,
-                crate::tables::scope::DeclScope::base("test"),
-                "knows",
-                None,
-                None,
-                Cardinality::ManyToMany,
-                false,
-                1,
-                "",
-                NOW,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            id
-        };
-        let r = Relation::new_root(
-            RelationId::new(),
-            rel_type,
-            from,
-            to,
-            0.9,
-            vec![],
-            ExtractorId::from(0),
-            NOW,
-            false,
-        );
-        {
-            let wtxn = db.write_txn().unwrap();
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        // Both endpoints are referenced: `from` via relation_list_from,
-        // `to` via relation_list_to.
-        assert!(entity_inbound_reference_count(&rtxn, test_scope(), from).unwrap() > 0);
-        assert!(entity_inbound_reference_count(&rtxn, test_scope(), to).unwrap() > 0);
-    }
-
-    #[test]
-    fn inbound_count_isolates_by_scope() {
-        // A statement in a DIFFERENT scope must not count toward the
-        // entity's inbound references in the caller's scope.
-        use crate::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
-        let dir = TempDir::new().unwrap();
-        let db = fresh_db(&dir);
-        let id = put_person(&db, "Scoped Sue");
-        let other = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xCD; 16]);
-        let stmt = brain_core::StatementId::new();
-        {
-            let wtxn = db.write_txn().unwrap();
-            {
-                let mut t = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE).unwrap();
-                let key = (
-                    other.namespace_id,
-                    other.space_id_bytes,
-                    id.to_bytes(),
-                    0u8,
-                    0u32,
-                    1u8,
-                    stmt.to_bytes(),
-                );
-                t.insert(&key, &stmt.to_bytes()).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        // Counted in `other`, not in `test_scope`.
-        assert!(entity_inbound_reference_count(&rtxn, other, id).unwrap() > 0);
-        assert_eq!(
-            entity_inbound_reference_count(&rtxn, test_scope(), id).unwrap(),
-            0
+            matches!(
+                err,
+                EntityOpError::DuplicateNameTag { existing, .. } if existing == held
+            ),
+            "{err}"
         );
     }
 }

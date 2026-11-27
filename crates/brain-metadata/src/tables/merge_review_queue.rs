@@ -19,25 +19,33 @@
 //!
 //! ## Key layout
 //!
-//! Primary table: `proposal_id → MergeReviewProposal`. Reads keyed on
-//! the proposal id (admin "approve / reject by id", worker "re-check
-//! this proposal").
+//! Primary table: `(namespace_id, space_id_bytes, proposal_id) →
+//! MergeReviewProposal`. Reads name the owning scope and proposal id.
 //!
-//! Secondary index by status: `(status_byte, proposal_id) → ()`. The
-//! worker scans `(Pending, _) ..= (Pending, _)` to find pending rows
+//! Secondary index by status: `(status_byte, namespace_id, space_id_bytes,
+//! proposal_id) → ()`. The worker scans the bounded Pending slice to find rows
 //! without reading every proposal; admin "list pending" issues the
 //! same range query.
 
 use crate::impl_redb_rkyv_value;
 use redb::TableDefinition;
 
-/// `proposal_id → MergeReviewProposal`. Primary store.
-pub const MERGE_REVIEW_QUEUE_TABLE: TableDefinition<'static, [u8; 16], MergeReviewProposal> =
-    TableDefinition::new("merge_review_queue");
+/// `(namespace_id, space_id_bytes, proposal_id) → MergeReviewProposal`.
+/// Primary store; one space's proposals are a contiguous keyspace.
+pub const MERGE_REVIEW_QUEUE_TABLE: TableDefinition<
+    'static,
+    (u32, [u8; 16], [u8; 16]),
+    MergeReviewProposal,
+> = TableDefinition::new("merge_review_queue");
 
-/// `(status_byte, proposal_id) → ()`. Scan-by-status index.
-pub const MERGE_REVIEW_BY_STATUS_TABLE: TableDefinition<'static, (u8, [u8; 16]), ()> =
-    TableDefinition::new("merge_review_by_status");
+/// `(status_byte, namespace_id, space_id_bytes, proposal_id) → ()`.
+/// Scan-by-status index; each status holds one space's proposals
+/// contiguously.
+pub const MERGE_REVIEW_BY_STATUS_TABLE: TableDefinition<
+    'static,
+    (u8, u32, [u8; 16], [u8; 16]),
+    (),
+> = TableDefinition::new("merge_review_by_status");
 
 // ---------------------------------------------------------------------------
 // Status.
@@ -53,8 +61,9 @@ pub mod proposal_status {
     pub const AUTO_APPLIED: u8 = 1;
     /// Admin manually approved — the merge has been applied.
     pub const APPROVED: u8 = 2;
-    /// Admin manually rejected, or worker observed the recomputed cosine
-    /// drop below the partial-match floor.
+    /// Admin manually rejected, worker observed the recomputed cosine
+    /// drop below the partial-match floor, or one of the pair is no longer
+    /// an entity.
     pub const REJECTED: u8 = 3;
     /// Sat in the queue past `expire_after_secs` without ever clearing
     /// either threshold. The worker writes this terminal state and
@@ -85,6 +94,10 @@ pub mod proposal_tier {
 /// the source.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct MergeReviewProposal {
+    /// Owning namespace (tenant) — the outer wall.
+    pub namespace_id: u32,
+    /// Owning space (app) — the inner wall.
+    pub space_id_bytes: [u8; 16],
     pub proposal_id: [u8; 16],
     pub source_entity: [u8; 16],
     pub candidate_entity: [u8; 16],
@@ -111,6 +124,7 @@ impl MergeReviewProposal {
     /// Build a fresh `Pending` proposal with the supplied tier confidence.
     #[must_use]
     pub fn new_pending(
+        scope: crate::tables::scope::RowScope,
         proposal_id: [u8; 16],
         source_entity: [u8; 16],
         candidate_entity: [u8; 16],
@@ -119,6 +133,8 @@ impl MergeReviewProposal {
         now_unix_nanos: u64,
     ) -> Self {
         Self {
+            namespace_id: scope.namespace_id,
+            space_id_bytes: scope.space_id_bytes,
             proposal_id,
             source_entity,
             candidate_entity,
@@ -130,6 +146,13 @@ impl MergeReviewProposal {
             last_recheck_confidence: 0.0,
             last_recheck_unix_nanos: 0,
         }
+    }
+
+    /// The scope that owns the proposal. A promotion merges entities inside
+    /// this scope and nowhere else.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id_bytes)
     }
 
     #[must_use]
@@ -157,6 +180,7 @@ mod tests {
 
     fn sample_proposal(status: u8) -> MergeReviewProposal {
         let mut p = MergeReviewProposal::new_pending(
+            crate::tables::scope::RowScope::from_bytes(1, [7u8; 16]),
             [7u8; 16],
             [1u8; 16],
             [2u8; 16],
@@ -180,17 +204,26 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         {
             let mut t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE).unwrap();
-            t.insert(&p.proposal_id, &p).unwrap();
+            t.insert(&(p.namespace_id, p.space_id_bytes, p.proposal_id), &p)
+                .unwrap();
         }
         {
             let mut s = wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE).unwrap();
-            s.insert(&(p.status, p.proposal_id), &()).unwrap();
+            s.insert(
+                &(p.status, p.namespace_id, p.space_id_bytes, p.proposal_id),
+                &(),
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
 
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE).unwrap();
-        let got = t.get(&p.proposal_id).unwrap().unwrap().value();
+        let got = t
+            .get(&(p.namespace_id, p.space_id_bytes, p.proposal_id))
+            .unwrap()
+            .unwrap()
+            .value();
         assert_eq!(got, p);
         assert!(got.is_pending());
         assert!(!got.is_terminal());
@@ -198,11 +231,19 @@ mod tests {
         let s = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE).unwrap();
         let mut seen: Vec<[u8; 16]> = Vec::new();
         for entry in s
-            .range((proposal_status::PENDING, [0u8; 16])..=(proposal_status::PENDING, [0xFFu8; 16]))
+            .range(
+                (proposal_status::PENDING, 0u32, [0u8; 16], [0u8; 16])
+                    ..=(
+                        proposal_status::PENDING,
+                        u32::MAX,
+                        [0xFFu8; 16],
+                        [0xFFu8; 16],
+                    ),
+            )
             .unwrap()
         {
             let (k, _) = entry.unwrap();
-            seen.push(k.value().1);
+            seen.push(k.value().3);
         }
         assert_eq!(seen, vec![p.proposal_id]);
     }
@@ -223,12 +264,17 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             {
                 let mut t = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE).unwrap();
-                t.insert(&p.proposal_id, &p).unwrap();
+                t.insert(&(p.namespace_id, p.space_id_bytes, p.proposal_id), &p)
+                    .unwrap();
             }
             wtxn.commit().unwrap();
             let rtxn = db.begin_read().unwrap();
             let t = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE).unwrap();
-            let got = t.get(&p.proposal_id).unwrap().unwrap().value();
+            let got = t
+                .get(&(p.namespace_id, p.space_id_bytes, p.proposal_id))
+                .unwrap()
+                .unwrap()
+                .value();
             assert_eq!(got.status, st);
             assert!(got.is_terminal());
         }

@@ -19,9 +19,10 @@
 
 use std::ops::Bound;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use redb::{ReadTransaction, TableDefinition};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::tables::entity_mention::SubjectId;
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -109,6 +110,66 @@ pub fn space_timeline_prefix_space_time(
     p[4..20].copy_from_slice(&space_id_bytes);
     p[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
     p
+}
+
+/// Membership index keyed `(namespace_id, space_id_bytes, memory_id_bytes)`
+/// → `()`.
+///
+/// Names every memory the space holds, forgotten or not, from the moment the
+/// memory row is written until that row itself is deleted. A tombstone leaves
+/// the entry in place, so the space erase enumerates the space's memories in
+/// full whatever their forget state and reaches each one's metadata and
+/// plaintext. The leading `namespace_id` and `space_id` make one space's
+/// memories a contiguous keyspace, so the enumeration costs the space's own
+/// memories and never traverses another tenant's rows.
+pub const MEMORIES_BY_SCOPE_TABLE: TableDefinition<'static, (u32, [u8; 16], [u8; 16]), ()> =
+    TableDefinition::new("memories_by_scope");
+
+/// Why a membership-index write could not complete.
+#[derive(thiserror::Error, Debug)]
+pub enum MemoryScopeIndexError {
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+}
+
+/// Record that `(namespace_id, space_id_bytes)` holds `memory_id_bytes`.
+///
+/// Every path that writes a memory row calls this in the same write
+/// transaction, so the row and its membership entry commit together.
+/// Idempotent: recording a memory the space already names changes nothing.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_put(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.insert(&(namespace_id, space_id_bytes, memory_id_bytes), &())?;
+    Ok(())
+}
+
+/// Drop the membership entry for `memory_id_bytes`.
+///
+/// Only a path that deletes the memory row itself calls this: a forgotten
+/// memory is still a memory the space holds, so a tombstone keeps the entry.
+/// No-op when the space does not name the memory.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_remove(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.remove(&(namespace_id, space_id_bytes, memory_id_bytes))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +434,151 @@ pub enum BadMemoryKind {
 }
 
 // ---------------------------------------------------------------------------
+// The contributing subject of a memory row.
+// ---------------------------------------------------------------------------
+
+/// A subject a memory row may be filed under — an end user, agent or
+/// service account whose erasure reaches this row's derived mentions.
+///
+/// Distinct from [`SubjectId`] by what it refuses: the all-zero id is the
+/// knowledge-base subject, which has no contributing end user and which no
+/// erasure reaches, so a memory filed under it is content no erasure can
+/// destroy. It is refused here rather than accepted as "unset", because the
+/// two readings differ by exactly whether an erasure reaches the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemorySubject(SubjectId);
+
+/// Why a subject was refused for a memory row.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectRefused {
+    #[error(
+        "the all-zero subject names the knowledge base, which has no contributing end user and \
+         which no erasure reaches; it is refused rather than accepted as an unset subject"
+    )]
+    KnowledgeBase,
+}
+
+impl MemorySubject {
+    /// The subject a first-party write names for itself.
+    ///
+    /// Refuses the knowledge-base subject, so a caller that reached here with
+    /// an unbound credential identity cannot file its memory beyond the reach
+    /// of every erasure.
+    pub fn new(subject: SubjectId) -> Result<Self, SubjectRefused> {
+        if subject.is_knowledge_base() {
+            Err(SubjectRefused::KnowledgeBase)
+        } else {
+            Ok(Self(subject))
+        }
+    }
+
+    #[must_use]
+    pub const fn subject(self) -> SubjectId {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.to_bytes()
+    }
+}
+
+/// Why the tier of a derived claim could not be decided.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum DerivedTierError {
+    #[error(
+        "a derived claim takes the MIN over its evidence and the evidence set is empty; there is \
+         no minimum over nothing"
+    )]
+    NoEvidence,
+    #[error(
+        "evidence memory {0:?} has no row, so its tier cannot bound the derived claim; dropping \
+         it would raise the claim's tier by removing a member of the minimum"
+    )]
+    MissingEvidence(MemoryId),
+    #[error("evidence memory {memory:?} carries an unnameable tier: {source}")]
+    BadTier {
+        memory: MemoryId,
+        source: BadTrustTier,
+    },
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+/// The tier a claim derived from `evidence` takes: the `MIN` over the tier of
+/// every memory it cites (§12a).
+///
+/// This is what closes the laundering path. A statement extracted from
+/// `REPORTED` text is `REPORTED`, and an abstraction over `OBSERVED`
+/// statements is `OBSERVED`, so a poisoned input cannot launder itself upward
+/// through extraction, consolidation or abstraction.
+///
+/// Every cited memory must be present and must carry a nameable tier. A
+/// missing or unreadable member is refused rather than skipped: the minimum
+/// over a set with its lowest member dropped is higher than the minimum over
+/// the set, which is a raise performed by omission.
+pub fn derived_tier_over_evidence(
+    wtxn: &WriteTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = wtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+/// [`derived_tier_over_evidence`] against an already-open read transaction,
+/// for a worker that decides a derived row's tier before it submits the
+/// write that creates it.
+pub fn derived_tier_over_evidence_ro(
+    rtxn: &ReadTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+fn derived_tier_from_table<T>(t: &T, evidence: &[MemoryId]) -> Result<TrustTier, DerivedTierError>
+where
+    T: ReadableTable<[u8; 16], MemoryMetadata>,
+{
+    if evidence.is_empty() {
+        return Err(DerivedTierError::NoEvidence);
+    }
+    let mut tiers = Vec::with_capacity(evidence.len());
+    for id in evidence {
+        let row = t
+            .get(&id.to_be_bytes())
+            .map_err(|e| DerivedTierError::Storage(e.to_string()))?
+            .ok_or(DerivedTierError::MissingEvidence(*id))?;
+        let tier = row
+            .value()
+            .tier()
+            .map_err(|source| DerivedTierError::BadTier {
+                memory: *id,
+                source,
+            })?;
+        tiers.push(tier);
+    }
+    // `TrustTier::derived` is the rule; this function supplies the set it
+    // folds. A non-empty set always yields a minimum.
+    TrustTier::derived(tiers).ok_or(DerivedTierError::NoEvidence)
+}
+
+/// A stored tier byte this build cannot name.
+///
+/// Never substituted with one it can: a tier decides resolutions (§12a), so
+/// a default in place of a corrupt byte would decide them wrongly rather
+/// than report the corruption.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadTrustTier {
+    #[error("TrustTier byte {0} is not in {{0, 1, 2, 3}}")]
+    Invalid(u8),
+}
+
+// ---------------------------------------------------------------------------
 // MemoryMetadata.
 // ---------------------------------------------------------------------------
 
@@ -395,9 +601,31 @@ pub struct MemoryMetadata {
     pub session_id: u64,
     pub slot_id: u64,
     pub slot_version: u32,
+    /// The subject whose content this memory is — the identity whose data
+    /// key its derived mentions are payload under, and the identity whose
+    /// erasure reaches them (§3c). Plaintext scope metadata, which **I2**
+    /// names alongside space, session and the timestamps.
+    ///
+    /// `None` names no contributing end user, and it is the state a
+    /// delegated write leaves: `act_as` selects a namespace and a space,
+    /// never an end user, so the wire carries no subject for the content it
+    /// speaks for. A `None` row's typed-graph half is refused rather than
+    /// attributed, because attributing every end user's mentions to the
+    /// delegating credential would put one identity on all of them. The
+    /// all-zero subject is not representable here — see [`MemorySubject`].
+    pub subject_bytes: Option<[u8; 16]>,
 
     // -- Type and content --
     pub kind: u8,
+    /// Provenance tier of this memory's content (§12a). Derived from the
+    /// writing credential and the path, never from a request field, because
+    /// a self-declared tier is the first thing an attacker would set.
+    ///
+    /// Every claim extracted from this memory takes the `MIN` over its
+    /// evidence, of which this row is a member, so a `REPORTED` memory
+    /// cannot yield an `OBSERVED` statement — the raise through extraction
+    /// §12a's inheritance rule exists to stop.
+    pub tier: u8,
     pub text_size: u32,
 
     // -- Temporal (unix nanoseconds) --
@@ -428,10 +656,15 @@ pub struct MemoryMetadata {
     pub edges_in_count: u32,
 
     // -- Opt-in dedup index back-reference --
-    /// `Some(BLAKE3(text)[..32])` iff this row was written by an
-    /// ENCODE with `deduplicate = true` — the forget/tombstone and
-    /// slot-reclamation apply paths read it to evict the matching
-    /// `FINGERPRINTS` row in the same write txn as the tombstone.
+    /// The row's dedup index digest — a keyed BLAKE3 of the content hash
+    /// under the `(space, subject)` partition's own MAC key (§4c r1), never
+    /// a bare content hash — iff this row was written by an ENCODE with
+    /// `deduplicate = true`. The forget, restore and slot-reclamation apply
+    /// paths read it back to address the matching `FINGERPRINTS` row in the
+    /// same write txn as the tombstone, and the digest rather than the hash
+    /// is what the row keeps for two reasons: the hash does not address the
+    /// entry, and a bare content hash beside the row in the clear would be
+    /// the membership oracle the keyed index exists not to be.
     /// `None` for the dedup-off path.
     pub content_hash: Option<[u8; 32]>,
 
@@ -461,6 +694,8 @@ impl MemoryMetadata {
         session_id: SessionId,
         slot_id: u64,
         slot_version: u32,
+        subject: Option<MemorySubject>,
+        tier: TrustTier,
         kind: MemoryKind,
         embedding_model_fp: [u8; 16],
         salience_initial: f32,
@@ -469,6 +704,12 @@ impl MemoryMetadata {
     ) -> Self {
         Self {
             memory_id_bytes: memory_id.to_be_bytes(),
+            // Named, never defaulted. `None` is a decision the write path
+            // makes explicitly — a delegated write names no end user — and
+            // the all-zero knowledge-base subject cannot be spelled here at
+            // all, so no row reaches storage with a subject nobody chose.
+            subject_bytes: subject.map(MemorySubject::to_bytes),
+            tier: crate::statement::resolve::tier_to_byte(tier),
             // The owning tenant — required, never defaulted. The server
             // derives it from the authenticated connection's `(namespace,
             // space)` scope and threads it here; a row can never be built
@@ -500,9 +741,9 @@ impl MemoryMetadata {
         }
     }
 
-    /// Stamp the content hash on this row. Set by the ENCODE apply path
-    /// when the request opted in to fingerprint dedup; the forget and
-    /// slot-reclamation apply paths read it to evict the matching
+    /// Stamp the dedup index digest on this row. Set by the ENCODE apply
+    /// path when the request opted in to dedup; the forget, restore and
+    /// slot-reclamation apply paths read it back to address the matching
     /// `FINGERPRINTS` entry.
     pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
         self.content_hash = Some(content_hash);
@@ -550,6 +791,26 @@ impl MemoryMetadata {
 
     pub fn kind(&self) -> Result<MemoryKind, BadMemoryKind> {
         memory_kind_from_u8(self.kind)
+    }
+
+    /// The subject this memory is filed under, or `None` when the write
+    /// named no contributing end user (§3c).
+    ///
+    /// A stored all-zero subject is reported as `None` rather than as the
+    /// knowledge-base subject: [`MemorySubject`] refuses that id at every
+    /// construction site, so the bytes cannot have come from a write, and
+    /// treating them as a subject would hand an erasure a key to destroy
+    /// that nothing is sealed under.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject_bytes
+            .map(SubjectId::from_bytes)
+            .filter(|s| !s.is_knowledge_base())
+    }
+
+    /// The provenance tier of this memory's content (§12a).
+    pub fn tier(&self) -> Result<TrustTier, BadTrustTier> {
+        crate::statement::resolve::tier_from_byte(self.tier).ok_or(BadTrustTier::Invalid(self.tier))
     }
 
     // ---- Flag helpers ----
@@ -655,6 +916,8 @@ mod tests {
             SessionId(0xCAFE),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0xAB; 16],
             0.5,
@@ -742,6 +1005,8 @@ mod tests {
                     SessionId(0),
                     i,
                     1,
+                    None,
+                    brain_core::TrustTier::Observed,
                     MemoryKind::Episodic,
                     [0xAB; 16],
                     0.5,
@@ -822,6 +1087,8 @@ mod tests {
             context,
             0x1234_5678,
             42,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Semantic,
             [0; 16],
             0.5,

@@ -176,12 +176,38 @@ fn fact_request(subject: [u8; 16], object: [u8; 16]) -> StatementCreateRequest {
     }
 }
 
+/// One second in nanoseconds: the step between two Attribute claims' world
+/// times, so the later one replaces the earlier rather than contesting it.
+const WORLD_STEP_NANOS: u64 = 1_000_000_000;
+
+/// Now, on the world axis. A replacement claim carries this instant and the
+/// claim it replaces carries an earlier one; a claim whose `valid_from` is in
+/// the future is a plan and coexists with the current value instead of
+/// replacing it.
+fn world_now_nanos() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the unix epoch")
+            .as_nanos(),
+    )
+    .expect("unix nanos fit in u64")
+}
+
 /// Build an Attribute create request against an `app:home_city` predicate.
 /// Attribute is the single-valued kind: a new value supersedes the prior
 /// current one, which is what the supersession / history / current-only tests
 /// exercise (Preference accumulates as a set and never supersedes). `app` is a
 /// user namespace with no uploaded schema, so the qname is interned open-vocab.
-fn attr_request(subject: [u8; 16], value: &str) -> StatementCreateRequest {
+///
+/// `valid_from_unix_nanos` is required and must be non-zero: a zero is carried
+/// as no world time at all, and two claims with no world time cannot be
+/// ordered, so the later one contests the earlier instead of superseding it.
+fn attr_request(
+    subject: [u8; 16],
+    value: &str,
+    valid_from_unix_nanos: u64,
+) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Attribute,
         subject,
@@ -190,7 +216,7 @@ fn attr_request(subject: [u8; 16], value: &str) -> StatementCreateRequest {
         confidence: 0.85,
         evidence: EvidenceRefWire::Inline(vec![]),
         extractor_id: 0,
-        valid_from_unix_nanos: 0,
+        valid_from_unix_nanos,
         valid_to_unix_nanos: 0,
         event_at_unix_nanos: 0,
         schema_version: 0,
@@ -288,11 +314,12 @@ async fn create_attribute_auto_supersedes() {
     complete_handshake(&mut client, &server.token).await;
 
     let priya = make_entity(&mut client, 1, "Priya").await;
+    let t = world_now_nanos();
 
     let (_, body) = round_trip(
         &mut client,
         3,
-        RequestBody::StatementCreate(attr_request(priya, "Lisbon")),
+        RequestBody::StatementCreate(attr_request(priya, "Lisbon", t - WORLD_STEP_NANOS)),
     )
     .await;
     let p1 = match body {
@@ -303,7 +330,7 @@ async fn create_attribute_auto_supersedes() {
     let (_, body) = round_trip(
         &mut client,
         5,
-        RequestBody::StatementCreate(attr_request(priya, "Berlin")),
+        RequestBody::StatementCreate(attr_request(priya, "Berlin", t)),
     )
     .await;
     match body {
@@ -573,11 +600,12 @@ async fn history_returns_chain_in_version_order() {
     complete_handshake(&mut client, &server.token).await;
 
     let priya = make_entity(&mut client, 1, "Priya").await;
+    let t = world_now_nanos();
 
     let (_, body) = round_trip(
         &mut client,
         3,
-        RequestBody::StatementCreate(attr_request(priya, "v1")),
+        RequestBody::StatementCreate(attr_request(priya, "v1", t - 2 * WORLD_STEP_NANOS)),
     )
     .await;
     let p1 = match body {
@@ -587,7 +615,7 @@ async fn history_returns_chain_in_version_order() {
     let (_, body) = round_trip(
         &mut client,
         5,
-        RequestBody::StatementCreate(attr_request(priya, "v2")),
+        RequestBody::StatementCreate(attr_request(priya, "v2", t - WORLD_STEP_NANOS)),
     )
     .await;
     let p2 = match body {
@@ -597,7 +625,7 @@ async fn history_returns_chain_in_version_order() {
     let (_, body) = round_trip(
         &mut client,
         7,
-        RequestBody::StatementCreate(attr_request(priya, "v3")),
+        RequestBody::StatementCreate(attr_request(priya, "v3", t)),
     )
     .await;
     let p3 = match body {
@@ -717,16 +745,17 @@ async fn list_subject_predicate_filter() {
     complete_handshake(&mut client, &server.token).await;
 
     let priya = make_entity(&mut client, 1, "Priya").await;
+    let t = world_now_nanos();
     let _ = round_trip(
         &mut client,
         3,
-        RequestBody::StatementCreate(attr_request(priya, "v1")),
+        RequestBody::StatementCreate(attr_request(priya, "v1", t - WORLD_STEP_NANOS)),
     )
     .await;
     let _ = round_trip(
         &mut client,
         5,
-        RequestBody::StatementCreate(attr_request(priya, "v2")),
+        RequestBody::StatementCreate(attr_request(priya, "v2", t)),
     )
     .await;
 

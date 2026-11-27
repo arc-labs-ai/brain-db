@@ -150,6 +150,12 @@ fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 

@@ -105,12 +105,14 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
 
 pub fn apply_upsert_relation(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     let Phase::UpsertRelation {
         id,
+        subject,
         ty,
         session,
         from,
@@ -177,8 +179,25 @@ pub fn apply_upsert_relation(
     r.properties_blob = properties_blob.clone();
     r.valid_from_unix_nanos = *valid_from_unix_nanos;
     r.valid_to_unix_nanos = *valid_to_unix_nanos;
-    let stored_id = relation_create(wtxn, scope, *session, &r, *extracted_at_unix_nanos)
-        .map_err(|e| relation_op_err("relation_create", e))?;
+    // A relation row belongs to the subject whose memory asserted it. With
+    // no subject the edge is still written and its properties are refused,
+    // because a property blob with no subject has no key an erasure reaches.
+    let attribution = match (subject, keys) {
+        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
+            subject: *s,
+            keys: k,
+        },
+        _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
+    };
+    let stored_id = relation_create(
+        wtxn,
+        scope,
+        &attribution,
+        *session,
+        &r,
+        *extracted_at_unix_nanos,
+    )
+    .map_err(|e| relation_op_err("relation_create", e))?;
     // Ack the row `relation_create` actually settled on, not the phase's
     // minted id: the function has three exits — a fresh insert at the
     // minted id, a cardinality supersession, and a content-dedup no-op
@@ -209,6 +228,7 @@ fn lookup_is_symmetric_in_wtxn(
 
 pub fn apply_supersede_relation(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -216,6 +236,7 @@ pub fn apply_supersede_relation(
     let Phase::Supersede {
         target,
         replacement,
+        subject,
         at_unix_nanos,
     } = phase
     else {
@@ -235,9 +256,17 @@ pub fn apply_supersede_relation(
     relation_scope_guard(wtxn, *old_id, write)?;
     // Explicit RELATION_SUPERSEDE carries no session on the phase; the
     // replacement row lands in the default session.
+    let attribution = match (subject, keys) {
+        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
+            subject: *s,
+            keys: k,
+        },
+        _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
+    };
     relation_supersede(
         wtxn,
         scope,
+        &attribution,
         brain_core::SessionId::DEFAULT,
         *old_id,
         new_relation.as_ref(),
@@ -320,7 +349,17 @@ mod tenant_wall_tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -365,7 +404,15 @@ mod tenant_wall_tests {
         let ty = intern_type(db, "knows");
         let r = fresh_rel(ty, from, to);
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, scope_a(), SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            scope_a(),
+            &brain_metadata::tables::relation::RelationAttribution::Unattributed,
+            SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         (r.id, ty, from, to)
     }
@@ -407,11 +454,17 @@ mod tenant_wall_tests {
         let phase = Phase::Supersede {
             target: SupersedeTarget::Relation(old_id),
             replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             at_unix_nanos: NOW + 1_000,
         };
         let wtxn = db.write_txn().unwrap();
-        let err = apply_supersede_relation(&wtxn, &phase, &write_for(scope_b(), phase.clone()))
-            .expect_err("tenant B must not supersede tenant A's relation");
+        let err = apply_supersede_relation(
+            &wtxn,
+            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            &phase,
+            &write_for(scope_b(), phase.clone()),
+        )
+        .expect_err("tenant B must not supersede tenant A's relation");
         assert!(matches!(
             err,
             ApplyError::NotFound {
@@ -485,6 +538,7 @@ mod content_dedup_tests {
         Phase::UpsertRelation {
             id: RelationId::new(),
             ty,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             from,
             to,
@@ -523,7 +577,17 @@ mod content_dedup_tests {
                 normalize_name(name),
                 NOW,
             );
-            entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -545,7 +609,8 @@ mod content_dedup_tests {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
             let wtxn = db.write_txn().unwrap();
-            let ack = apply_upsert_relation(&wtxn, phase, &write).expect("apply must succeed");
+            let ack =
+                apply_upsert_relation(&wtxn, None, phase, &write).expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
                 PhaseAck::UpsertedRelation(id, _) => id,
@@ -606,6 +671,7 @@ mod missing_endpoint_tests {
         Phase::UpsertRelation {
             id: RelationId::new(),
             ty,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             from,
             to,
@@ -632,7 +698,17 @@ mod missing_endpoint_tests {
             normalize_name(name),
             NOW,
         );
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -657,7 +733,7 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, &phase, &write)
+        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
             .expect_err("a missing from entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),
@@ -681,7 +757,7 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, &phase, &write)
+        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
             .expect_err("a missing to entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),

@@ -78,12 +78,14 @@ This matches typical AI agent workloads.
 
 Memories:
 - Average text size: 1 KB (typical for a chat exchange or knowledge bullet).
-- Vector dimension: **384** — the output of the substrate's own embedder, BGE-small-en-v1.5, L2-normalised (`crates/brain-embed/src/model/forward.rs:24`, `crates/brain-embed/src/lib.rs:1-5`). Brain embeds server-side; it does not take vectors from a hosted embedding API, so the dimension is a property of the shipped model and not a benchmark choice.
-- Token cap per memory: 512 (`crates/brain-embed/src/model/tokenize.rs:23`). Text beyond it truncates, so a 1 KB average sits comfortably inside one full forward pass.
+- Vector dimension: **1024** lanes, L2-normalised — `brain_core::VECTOR_DIM` (`crates/brain-core/src/lib.rs:24`). The engine stores one width and refuses any other where it enters, so the dimension is a property of the build and not a benchmark choice. The model is the configured endpoint's; what the endpoint is asked for is this width.
+- Text length: no cap applies on this side. How a text divides into tokens is the endpoint's business, and a text past the endpoint's own limit is refused by it rather than truncated here, so a 1 KB average sits well inside any endpoint's limit.
 - Salience: distributed [0.1, 1.0].
 - Edges: average 5 per memory, distributed (some have 0, some 50).
 
-This matches realistic data. The dimension matters to every downstream budget in this section: an arena slot is 1600 bytes (`crates/brain-storage/src/arena/file.rs:54`), of which the 384-float vector is 1536 — so vector width, not text, sets the storage floor.
+This matches realistic data. The dimension matters to every downstream budget in this section: an arena slot is 4160 bytes (`crates/brain-storage/src/arena/slot.rs:56`), of which the 1024-lane vector is 4096 — so vector width, not text, sets the storage floor.
+
+**Brain embeds server-side, through one configured endpoint.** It does not take vectors from the client on the default path, so a benchmark's write latency includes an HTTP round trip it does not control and its write throughput is bounded by that endpoint's rate limit as much as by the engine. A benchmark that wants to measure the engine rather than the endpoint supplies its own `Dispatcher`, as the harnesses do; a benchmark that reports end-to-end write latency must say which endpoint it measured.
 
 ## 7. The dataset sizes
 

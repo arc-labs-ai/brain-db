@@ -33,7 +33,7 @@
 //!
 //! ## The adversarial corpus (the "two Johns")
 //!
-//! Random unit-norm 384-d vectors (BGE-small dimensionality). For each
+//! Random unit-norm 1024-d vectors. For each
 //! sampled SPARSE target space (M = 10) we plant:
 //!   * exactly **one** in-space near-duplicate of the query at
 //!     `cosine = TRUE_COSINE` — the ground-truth answer for that space;
@@ -107,16 +107,16 @@ impl Rng {
 }
 
 // ---------------------------------------------------------------------------
-// Vector helpers (384-d, unit-norm).
+// Vector helpers (1024-d, unit-norm).
 // ---------------------------------------------------------------------------
 
-type Vec384 = [f32; VECTOR_DIM];
+type VectorRow = [f32; VECTOR_DIM];
 
-fn dot(a: &Vec384, b: &Vec384) -> f32 {
+fn dot(a: &VectorRow, b: &VectorRow) -> f32 {
     // Scalar cosine (inputs are unit-norm, so dot == cosine). This is the
     // brute-force prototype's inner loop; the production prototype would
-    // widen this to `wide::f32x8` lanes (8-wide FMA over the 384 dims =
-    // 48 vector ops/pair) — a ~4–8× speedup that only *lowers* arm (b)
+    // widen this to `wide::f32x8` lanes (8-wide FMA over the 1024 dims =
+    // 128 vector ops/pair) — a ~4–8× speedup that only *lowers* arm (b)
     // latency, so the scalar numbers here are a conservative upper bound.
     let mut s = 0.0f32;
     for i in 0..VECTOR_DIM {
@@ -125,7 +125,7 @@ fn dot(a: &Vec384, b: &Vec384) -> f32 {
     s
 }
 
-fn normalize(v: &mut Vec384) {
+fn normalize(v: &mut VectorRow) {
     let mut n = 0.0f32;
     for &x in v.iter() {
         n += x * x;
@@ -136,7 +136,7 @@ fn normalize(v: &mut Vec384) {
     }
 }
 
-fn random_unit(rng: &mut Rng) -> Vec384 {
+fn random_unit(rng: &mut Rng) -> VectorRow {
     let mut v = [0.0f32; VECTOR_DIM];
     for x in v.iter_mut() {
         *x = rng.normal();
@@ -148,7 +148,7 @@ fn random_unit(rng: &mut Rng) -> Vec384 {
 /// A fresh unit vector at *exactly* cosine `c` to `q`:
 /// `v = c·q + sqrt(1−c²)·r⊥`, with `r⊥` a random unit vector orthogonal to
 /// `q`. `v·q == c` by construction.
-fn at_cosine(q: &Vec384, c: f32, rng: &mut Rng) -> Vec384 {
+fn at_cosine(q: &VectorRow, c: f32, rng: &mut Rng) -> VectorRow {
     let mut r = random_unit(rng);
     let d = dot(&r, q);
     for i in 0..VECTOR_DIM {
@@ -193,7 +193,11 @@ fn space_of(id: MemoryId) -> u32 {
 // Brute-force top-k (arm (b) inner kernel).
 // ---------------------------------------------------------------------------
 
-fn brute_force_topk(query: &Vec384, vecs: &[(MemoryId, Vec384)], k: usize) -> Vec<(MemoryId, f32)> {
+fn brute_force_topk(
+    query: &VectorRow,
+    vecs: &[(MemoryId, VectorRow)],
+    k: usize,
+) -> Vec<(MemoryId, f32)> {
     let mut scored: Vec<(MemoryId, f32)> =
         vecs.iter().map(|(id, v)| (*id, dot(v, query))).collect();
     scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -265,9 +269,9 @@ fn run_recall(cfg: RecallConfig) -> RecallResult {
 
     // Per-query state we retain (tiny): the query vector, its ground-truth
     // in-space hit id, and the target space's own vectors (for arm (b)).
-    let mut queries: Vec<Vec384> = Vec::with_capacity(cfg.num_queries);
+    let mut queries: Vec<VectorRow> = Vec::with_capacity(cfg.num_queries);
     let mut truth: Vec<MemoryId> = Vec::with_capacity(cfg.num_queries);
-    let mut space_vecs: Vec<Vec<(MemoryId, Vec384)>> = Vec::with_capacity(cfg.num_queries);
+    let mut space_vecs: Vec<Vec<(MemoryId, VectorRow)>> = Vec::with_capacity(cfg.num_queries);
 
     // We do NOT retain the full corpus (that would double peak RAM against
     // the HNSW's internal copy). Vectors are dropped right after insertion.
@@ -276,7 +280,7 @@ fn run_recall(cfg: RecallConfig) -> RecallResult {
     // 1. Target spaces + their in-space true hit + 9 random decoys.
     for q in 0..cfg.num_queries {
         let query = random_unit(&mut rng);
-        let mut this_space: Vec<(MemoryId, Vec384)> = Vec::with_capacity(cfg.sparse_m);
+        let mut this_space: Vec<(MemoryId, VectorRow)> = Vec::with_capacity(cfg.sparse_m);
 
         // slot 0: the in-space near-duplicate (ground truth).
         let hit_id = mid(q as u32, 0);
@@ -431,10 +435,10 @@ fn report_recall(r: &RecallResult) {
 
 fn run_latency(m: usize, iters: usize, seed: u64) -> (f64, f64) {
     let mut rng = Rng::new(seed);
-    let vecs: Vec<(MemoryId, Vec384)> = (0..m)
+    let vecs: Vec<(MemoryId, VectorRow)> = (0..m)
         .map(|i| (mid(7, i as u32), random_unit(&mut rng)))
         .collect();
-    let queries: Vec<Vec384> = (0..iters).map(|_| random_unit(&mut rng)).collect();
+    let queries: Vec<VectorRow> = (0..iters).map(|_| random_unit(&mut rng)).collect();
 
     // Warm the caches.
     let _ = brute_force_topk(&queries[0], &vecs, 10);

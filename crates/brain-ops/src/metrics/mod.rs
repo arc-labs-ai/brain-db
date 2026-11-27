@@ -28,7 +28,6 @@ pub mod confidence_sweep;
 pub mod extractor;
 pub mod forget_cascade;
 pub mod histograms;
-pub mod llm;
 pub mod llm_cache;
 pub mod query;
 pub mod read_degrade;
@@ -53,7 +52,6 @@ pub use histograms::{
     DEFAULT_NEIGHBOURS_BUCKETS, ITEM_KIND_LABELS, RESOLVER_OUTCOME_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS,
 };
-pub use llm::{LlmCacheMetrics, LlmCacheMetricsSnapshot, LlmCacheModelCounts};
 pub use llm_cache::{LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot};
 pub use query::{
     QueryMetrics, QueryMetricsSnapshot, QueryOutcome, QUERY_FUSION_K_BUCKETS,

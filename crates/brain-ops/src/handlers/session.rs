@@ -45,7 +45,7 @@ pub async fn handle_session_create(
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("session_create read: {e}")))?;
     let meta = brain_metadata::session_get(&rtxn, ns.raw(), space.into(), req.session_id)
@@ -78,7 +78,7 @@ pub async fn handle_session_list(
     let space = ctx.executor.caller_space;
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("session_list read: {e}")))?;
     let rows = brain_metadata::session_list(&rtxn, ns.raw(), space.into(), req.limit as usize)

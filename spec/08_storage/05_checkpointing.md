@@ -196,7 +196,8 @@ What is **not** in the computation:
 - **No SUBSCRIBE-LSN input.** Nothing tracks the oldest active subscriber and nothing feeds it to the sweep. A segment covered by the checkpoint is deleted whether or not a subscriber is still reading it; that subscriber then gets `SubscriptionLsnTooOld` (§7).
 - **No time floor and no size floor.** Neither exists.
 - **`retention_extra_lsns` is 0.** The field is settable on the worker and **no production path sets it**, so the cutoff is the checkpoint's `durable_lsn` exactly.
-- **`[shard] wal_retention_segments` reaches nothing.** It is a real key, validated as ≥ 1 at boot, and read by no code. An operator who raises it to keep more WAL will observe no change.
+
+The WAL's total-bytes checkpoint threshold is **1 GiB per shard**, compiled as `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES` with `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are hardcoded and the threshold is not configurable today. The live `[shard] wal_segment_size_bytes` setting controls segment rollover size independently. Rollover above the threshold forces a checkpoint; it is not a strict disk ceiling, and a failed checkpoint leaves the WAL over the threshold until a later retry succeeds. The sweep deletes only non-active segments whose last LSN is below `durable_lsn`, with the zero margin above. The highest-sequence active segment is never deleted and remains indefinitely if no rollover occurs.
 
 The source is wired in production (`WalDirRetentionSource`): `current_checkpoint` reads the metadata store's in-memory `durable_lsn`, `list_segments` opens a fresh reader to enumerate headers, and `delete_segment` is a `remove_file` that treats a missing file as success so a retry is idempotent.
 

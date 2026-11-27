@@ -14,10 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
 use brain_workers::{
     drive_batch, Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind, WorkerScheduler,
 };
@@ -46,16 +43,15 @@ impl Dispatcher for NopDispatcher {
 
 fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let _metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     (
         Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,

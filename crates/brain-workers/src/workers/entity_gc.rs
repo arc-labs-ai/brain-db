@@ -76,99 +76,110 @@ impl EntityGcWorker {
         let now_ns = now_unix_nanos();
         let grace_ns = self.grace_seconds.saturating_mul(1_000_000_000);
         let batch = self.config.batch_size;
-        let metadata = ctx.ops.executor.metadata.as_ref();
-
-        // Phase 1 — collect eligible candidates under a read txn.
-        let candidates: Vec<(brain_core::EntityId, brain_metadata::RowScope)> = {
-            let rtxn = metadata
-                .read_txn()
-                .map_err(|e| WorkerError::Internal(format!("entity gc rtxn: {e}")))?;
-            let live = entity_iter_live_for_gc(&rtxn)
-                .map_err(|e| WorkerError::Internal(format!("entity gc scan: {e}")))?;
-            let mut out = Vec::new();
-            for (id, scope, created_at) in live {
-                if now_ns.saturating_sub(created_at) < grace_ns {
-                    continue;
-                }
-                let count = entity_inbound_reference_count(&rtxn, scope, id)
-                    .map_err(|e| WorkerError::Internal(format!("entity gc inbound count: {e}")))?;
-                if count == 0 {
-                    out.push((id, scope));
-                    if out.len() >= batch {
-                        break;
-                    }
-                }
-                // Cooperative yield during the O(N) scan so foreground ops
-                // keep their latency. Safe on the glommio executor; the
-                // read txn is `!Send` and stays on this task.
-                glommio::executor().yield_if_needed().await;
-            }
-            out
-        };
-
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        // Phase 2 — re-check + tombstone under a single write txn.
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("entity gc wtxn: {e}")))?;
-        // A read txn opened while we hold the writer lock observes the
-        // latest committed state (redb has one writer at a time), so the
-        // re-check sees any inbound write that committed after phase 1.
-        let recheck = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Internal(format!("entity gc recheck rtxn: {e}")))?;
-        let mut tombstoned = 0usize;
-        for (id, scope) in candidates {
-            let Some(entity) = entity_get(&recheck, id)
-                .map_err(|e| WorkerError::Internal(format!("entity gc recheck get: {e}")))?
-            else {
-                continue; // vanished between the phases.
+        let mut total_tombstoned = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            // An entity row holds no name and no timestamp: the grace window
+            // is measured from the earliest mention still readable, and
+            // retiring a row tears down the tags its spellings imply. Both
+            // need the space's key source, so a space without one is swept
+            // by nobody rather than swept blind.
+            let Ok(keys) = metadata.entity_keys() else {
+                continue;
             };
-            if entity.flags & entity_flags::TOMBSTONED != 0 {
-                continue; // concurrently tombstoned.
-            }
-            if now_ns.saturating_sub(entity.created_at_unix_nanos) < grace_ns {
-                continue; // defensive — created_at is immutable.
-            }
-            let count = entity_inbound_reference_count(&recheck, scope, id)
-                .map_err(|e| WorkerError::Internal(format!("entity gc recheck count: {e}")))?;
-            if count != 0 {
-                continue; // gained a reference since phase 1.
+            // Phase 1 — collect eligible candidates under a read txn.
+            let candidates: Vec<(brain_core::EntityId, brain_metadata::RowScope)> = {
+                let rtxn = metadata
+                    .read_txn()
+                    .map_err(|e| WorkerError::Internal(format!("entity gc rtxn: {e}")))?;
+                let live = entity_iter_live_for_gc(&rtxn, keys)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc scan: {e}")))?;
+                let mut out = Vec::new();
+                for (id, scope, created_at) in live {
+                    if now_ns.saturating_sub(created_at) < grace_ns {
+                        continue;
+                    }
+                    let count = entity_inbound_reference_count(&rtxn, scope, id).map_err(|e| {
+                        WorkerError::Internal(format!("entity gc inbound count: {e}"))
+                    })?;
+                    if count == 0 {
+                        out.push((id, scope));
+                        if out.len() >= batch {
+                            break;
+                        }
+                    }
+                    // Cooperative yield during the O(N) scan so foreground ops
+                    // keep their latency. Safe on the glommio executor; the
+                    // read txn is `!Send` and stays on this task.
+                    glommio::executor().yield_if_needed().await;
+                }
+                out
+            };
+
+            if candidates.is_empty() {
+                continue;
             }
 
-            entity_tombstone(&wtxn, id, now_ns)
-                .map_err(|e| WorkerError::Internal(format!("entity gc tombstone: {e}")))?;
+            // Phase 2 — re-check + tombstone under a single write txn.
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Internal(format!("entity gc wtxn: {e}")))?;
+            // A read txn opened while we hold the writer lock observes the
+            // latest committed state (redb has one writer at a time), so the
+            // re-check sees any inbound write that committed after phase 1.
+            let recheck = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Internal(format!("entity gc recheck rtxn: {e}")))?;
+            let mut tombstoned = 0usize;
+            for (id, scope) in candidates {
+                let Some(entity) = entity_get(&recheck, keys, id)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc recheck get: {e}")))?
+                else {
+                    continue; // vanished between the phases.
+                };
+                if entity.flags & entity_flags::TOMBSTONED != 0 {
+                    continue; // concurrently tombstoned.
+                }
+                if now_ns.saturating_sub(entity.created_at_unix_nanos) < grace_ns {
+                    continue; // defensive — created_at is immutable.
+                }
+                let count = entity_inbound_reference_count(&recheck, scope, id)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc recheck count: {e}")))?;
+                if count != 0 {
+                    continue; // gained a reference since phase 1.
+                }
 
-            // One audit row per swept entity: outcome TOMBSTONED_ENTITY_GC
-            // (reason: no inbound references past grace — EntityGcEligible),
-            // committed in the same wtxn as the tombstone.
-            let mut audit = ResolutionAudit::new(
-                AuditId::new(),
-                entity.canonical_name.clone(),
-                entity.entity_type.raw(),
-                resolution_outcome::TOMBSTONED_ENTITY_GC,
-                1.0,
-                now_ns,
+                entity_tombstone(&wtxn, keys, id)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc tombstone: {e}")))?;
+
+                // One audit row per swept entity: outcome TOMBSTONED_ENTITY_GC
+                // (reason: no inbound references past grace — EntityGcEligible),
+                // committed in the same wtxn as the tombstone.
+                let mut audit = ResolutionAudit::new(
+                    AuditId::new(),
+                    entity.canonical_name.clone(),
+                    entity.entity_type.raw(),
+                    resolution_outcome::TOMBSTONED_ENTITY_GC,
+                    1.0,
+                    now_ns,
+                );
+                audit.resolved_entity_bytes = Some(id.to_bytes());
+                resolution_audit_write(&wtxn, scope, &audit)
+                    .map_err(|e| WorkerError::Internal(format!("entity gc audit: {e}")))?;
+                tombstoned += 1;
+            }
+            drop(recheck);
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("entity gc commit: {e}")))?;
+
+            tracing::debug!(
+                target: "brain_workers::entity_gc",
+                grace_seconds = self.grace_seconds,
+                tombstoned,
+                "entity GC sweep complete",
             );
-            audit.resolved_entity_bytes = Some(id.to_bytes());
-            resolution_audit_write(&wtxn, &audit)
-                .map_err(|e| WorkerError::Internal(format!("entity gc audit: {e}")))?;
-            tombstoned += 1;
+            total_tombstoned = total_tombstoned.saturating_add(tombstoned);
         }
-        drop(recheck);
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("entity gc commit: {e}")))?;
-
-        tracing::debug!(
-            target: "brain_workers::entity_gc",
-            grace_seconds = self.grace_seconds,
-            tombstoned,
-            "entity GC sweep complete",
-        );
-        Ok(tombstoned)
+        Ok(total_tombstoned)
     }
 }
 

@@ -8,6 +8,8 @@
 //! - **1..=4 and 6..=15** — substrate kinds.
 //! - **0x10..=0x51** — typed-graph kinds ("WAL frame types") carried as
 //!   opaque bodies, with reserved gaps inside the block for grouping.
+//!   `0x23..=0x25` are the three currency-moving statement operations
+//!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
 //! - **0x64** — memory-lifecycle kinds, which carry a first-class typed
 //!   payload rather than an opaque body.
@@ -59,6 +61,15 @@ pub enum WalRecordKind {
     StatementSupersede = 0x21,
     /// 0x22 — statement tombstoned.
     StatementTombstone = 0x22,
+    /// 0x23 — a contest over one `(subject, predicate)` cell closed in
+    /// favour of one claim.
+    StatementResolveConflict = 0x23,
+    /// 0x24 — retroactive invalidation: the claim's interval was never
+    /// valid, and every `valid_to` it caused is reverted.
+    StatementVoid = 0x24,
+    /// 0x25 — a claim's provenance tier changed. The one operation that
+    /// mutates a tier after write.
+    StatementRetier = 0x25,
     /// 0x30 — relation creation.
     RelationCreate = 0x30,
     /// 0x31 — supersession of an existing relation.
@@ -128,6 +139,9 @@ impl WalRecordKind {
             0x20 => Self::StatementCreate,
             0x21 => Self::StatementSupersede,
             0x22 => Self::StatementTombstone,
+            0x23 => Self::StatementResolveConflict,
+            0x24 => Self::StatementVoid,
+            0x25 => Self::StatementRetier,
             0x30 => Self::RelationCreate,
             0x31 => Self::RelationSupersede,
             0x32 => Self::RelationTombstone,
@@ -186,6 +200,9 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::StatementCreate,
     WalRecordKind::StatementSupersede,
     WalRecordKind::StatementTombstone,
+    WalRecordKind::StatementResolveConflict,
+    WalRecordKind::StatementVoid,
+    WalRecordKind::StatementRetier,
     WalRecordKind::RelationCreate,
     WalRecordKind::RelationSupersede,
     WalRecordKind::RelationTombstone,
@@ -233,6 +250,9 @@ mod tests {
         assert_eq!(WalRecordKind::StatementCreate.as_u8(), 0x20);
         assert_eq!(WalRecordKind::StatementSupersede.as_u8(), 0x21);
         assert_eq!(WalRecordKind::StatementTombstone.as_u8(), 0x22);
+        assert_eq!(WalRecordKind::StatementResolveConflict.as_u8(), 0x23);
+        assert_eq!(WalRecordKind::StatementVoid.as_u8(), 0x24);
+        assert_eq!(WalRecordKind::StatementRetier.as_u8(), 0x25);
         assert_eq!(WalRecordKind::RelationCreate.as_u8(), 0x30);
         assert_eq!(WalRecordKind::RelationSupersede.as_u8(), 0x31);
         assert_eq!(WalRecordKind::RelationTombstone.as_u8(), 0x32);
@@ -261,7 +281,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(5), None); // gap in the substrate block
                                                      // Gaps inside the opaque-body block (entity 0x16..=0x1F, etc.).
         assert_eq!(WalRecordKind::from_u8(0x16), None);
-        assert_eq!(WalRecordKind::from_u8(0x23), None);
+        assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
         assert_eq!(WalRecordKind::from_u8(0x65), None); // beyond RestoreMemory (0x64)
@@ -276,8 +296,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            34,
-            "14 substrate + 15 opaque-body + 4 registry + 1 memory-lifecycle = 34 kinds"
+            37,
+            "14 substrate + 18 opaque-body + 4 registry + 1 memory-lifecycle = 37 kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -286,8 +306,8 @@ mod tests {
             );
         }
         for v in [
-            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x30, 0x31, 0x32, 0x40, 0x50,
-            0x51, 0x60, 0x61, 0x62, 0x63, 0x64,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64,
         ] {
             assert!(
                 seen.contains(&v),

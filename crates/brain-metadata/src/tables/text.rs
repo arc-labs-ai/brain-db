@@ -1,12 +1,22 @@
-//! `texts` table: per-memory UTF-8 text, stored separately from
-//! `memories` so metadata reads don't pay for text bytes.
+//! `texts` table: one memory's own text, sealed beneath the subject's
+//! data key.
 //!
 //! ## What lives here
 //!
-//! - [`TEXTS_TABLE`] — `MemoryId` → raw UTF-8 bytes.
+//! - [`TEXTS_TABLE`] — `MemoryId` → [`MemoryPayload`].
 //!
-//! The substrate stores the bytes byte-for-byte; every other concern
-//! lives above the storage layer.
+//! The value is a sealed payload, never raw UTF-8. §9a names memory text
+//! among the classes a destroyed subject data key must reach, so the bytes at
+//! rest are ciphertext bound to the scope-qualified row id and the class
+//! `brain:memory-text:v1`. The only way in or out is
+//! [`crate::tables::memory_payload`]: a caller holds a key source or it reads
+//! nothing.
+//!
+//! An unattributed memory's text is [`MemoryPayload::Unattributed`] —
+//! plaintext, because §3c leaves no erasable key for a write that names no
+//! end user, and that class is registered in **I4** rather than hidden. Which
+//! variant a row may hold is decided by the memory row's subject column, so
+//! there is no fallback to read a sealed row as plaintext.
 //!
 //! ## What does NOT live here
 //!
@@ -18,7 +28,7 @@
 //! - **Hard-forget secure-erase** — the zero-then-delete
 //!   pattern needs `FALLOC_FL_PUNCH_HOLE` on the redb file to actually
 //!   evict pages, which is below redb's API. Maintenance-worker
-//!   territory.
+//!   territory. A subject erasure does not need it: the key is gone.
 //! - **Same-transaction coupling with `memories`** —
 //!   composed inside `MetadataDb`, which opens both tables inside one
 //!   `begin_write()`.
@@ -26,56 +36,14 @@
 
 use redb::TableDefinition;
 
-/// The `texts` table. Key is the `MemoryId`'s 16-byte raw form (`MemoryId::to_be_bytes()`);
-/// value is the memory's UTF-8 bytes, stored as redb's built-in
-/// variable-length `&[u8]` type.
+use super::memory_payload::MemoryPayload;
+
+/// The `texts` table. Key is the `MemoryId`'s 16-byte raw form
+/// (`MemoryId::to_be_bytes()`); value is the memory's text as a sealed
+/// payload.
 ///
-/// We deliberately use `&[u8]` rather than wrapping a `Vec<u8>` in a
-/// rkyv `Value` impl: there's no struct to evolve here, and routing
-/// every read through rkyv would add an encode/decode pass and the
-/// `AlignedVec` alignment-copy workaround for zero benefit.
-pub const TEXTS_TABLE: TableDefinition<'static, [u8; 16], &'static [u8]> =
+/// Read and written only through [`crate::tables::memory_payload`], which is
+/// what makes the seal an invariant of the table rather than a convention a
+/// later caller can skip.
+pub const TEXTS_TABLE: TableDefinition<'static, [u8; 16], MemoryPayload> =
     TableDefinition::new("texts");
-
-#[cfg(all(test, not(miri)))]
-mod tests {
-    use super::*;
-    use redb::{Database, ReadableDatabase};
-
-    fn mid(byte: u8) -> [u8; 16] {
-        let mut b = [0u8; 16];
-        b[15] = byte;
-        b
-    }
-
-    fn fresh_db(dir: &tempfile::TempDir) -> Database {
-        Database::create(dir.path().join("test.redb")).expect("create redb")
-    }
-
-    #[test]
-    fn utf8_bytes_round_trip_byte_for_byte() {
-        // Multi-byte UTF-8 sequences must survive unchanged. The
-        // substrate doesn't decode or re-encode.
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let key = mid(5);
-        let text = "héllo 🌍 — multibyte ☃ sequences".as_bytes();
-
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&key, text).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.begin_read().unwrap();
-        let t = rtxn.open_table(TEXTS_TABLE).unwrap();
-        let got = t.get(&key).unwrap().unwrap();
-        assert_eq!(got.value(), text);
-        // And the bytes still decode back to the original string.
-        assert_eq!(
-            std::str::from_utf8(got.value()).unwrap(),
-            "héllo 🌍 — multibyte ☃ sequences"
-        );
-    }
-}

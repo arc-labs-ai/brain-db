@@ -5,8 +5,7 @@
 //! selection is returned in one shot with `next_cursor: null`.
 //!
 //! Scope mirrors the query route: deployment-wide by default (compound
-//! cursor), a single shard under `?shard=N`, and the owning shard for
-//! `by=memory`.
+//! cursor), or a single shard under `?shard=N`.
 
 use std::sync::Arc;
 
@@ -17,12 +16,12 @@ use tracing::warn;
 
 use crate::admin::handlers::audit::{
     decode_compound_cursor, decode_cursor, deployment_wide_page, encode_compound_cursor,
-    encode_cursor, owning_shard, page_to_json, parse_params, AuditParams, ShardPos,
-    EXPORT_MAX_ROWS, EXPORT_PAGE_LIMIT,
+    encode_cursor, page_to_json, parse_params, AuditParams, ShardPos, EXPORT_MAX_ROWS,
+    EXPORT_PAGE_LIMIT,
 };
 use crate::admin::util::{json_response, text_response};
 use crate::admin::AdminState;
-use crate::shard::{AuditCursor, AuditPage, AuditSelector};
+use crate::shard::{AuditCursor, AuditPage};
 
 pub async fn export(
     req: Request<Incoming>,
@@ -36,12 +35,9 @@ pub async fn export(
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
-    match params.selector {
-        AuditSelector::Memory(bytes) => single_shard(state, owning_shard(bytes), params).await,
-        _ => match params.shard {
-            Some(shard_id) => single_shard(state, shard_id, params).await,
-            None => deployment_wide(state, params).await,
-        },
+    match params.shard {
+        Some(shard_id) => single_shard(state, shard_id, params).await,
+        None => deployment_wide(state, params).await,
     }
 }
 
@@ -56,13 +52,6 @@ async fn single_shard(
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        if matches!(params.selector, AuditSelector::Memory(_)) {
-            let empty = AuditPage::Extraction {
-                rows: Vec::new(),
-                next: None,
-            };
-            return Ok(json_response(StatusCode::OK, page_to_json(&empty, None)));
-        }
         return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
     };
 

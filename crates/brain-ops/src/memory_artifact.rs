@@ -16,12 +16,23 @@
 //! ## The embedding is not in the bundle
 //!
 //! The one stage output the bundle does *not* carry is the embedding. The
-//! vector's home is `MEMORY_VECTORS_TABLE` — a flat little-endian `f32` run
-//! read by id — and that is where every consumer resolves it from
-//! ([`get_artifact_vector`], and `MEMORY_INSPECT` when it assembles the view
-//! for a reader). Keeping a second copy inside the bundle would mean the ack
-//! path serialising 384 floats into JSON on every write, which cost more than
-//! the rest of the bundle put together and bought no reader anything.
+//! vector's home is `MEMORY_VECTORS_TABLE` — a **sealed payload** whose
+//! plaintext is a flat little-endian `f32` run, read by id — and that is
+//! where every consumer resolves it from ([`get_artifact_vector`], and
+//! `MEMORY_INSPECT` when it assembles the view for a reader). Keeping a
+//! second copy inside the bundle would mean the ack path serialising 1024
+//! floats into JSON on every write, which cost more than the rest of the
+//! bundle put together and bought no reader anything.
+//!
+//! ## A vector that will not open is not a vector that is absent
+//!
+//! The embedding is sealed under the same key as the memory's text, so a
+//! destroyed subject key makes it unreadable — which is §9a's guarantee, not
+//! a fault. Every reader here therefore answers in three states, never two:
+//! `Ok(Some(v))`, `Ok(None)` for a memory with no stored vector, and `Err`
+//! for a row that is present and will not open. Collapsing the last two is
+//! how a sealed class comes to read as an absent one, and the callers that
+//! can only return an `Option` log the downgrade rather than swallowing it.
 //!
 //! ## Incremental population, no lost update
 //!
@@ -44,15 +55,13 @@
 //! where no bundle can exist yet (see [`put_sync_artifact`]).
 
 use brain_core::MemoryId;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::memory_payload::{self, MemoryKeying};
+use brain_metadata::{MetadataDb, SubjectDataKeys};
 use brain_protocol::envelope::response::{
     EncodeGraphEdge, EncodeGraphNode, EncodeStageArtifact, EncodeStageGraph,
     EncodeStageKeywordField, EncodeStageRecord,
 };
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, WriteTransaction};
 
 use crate::apply::{RedbFault, StorageFault};
 
@@ -97,6 +106,11 @@ pub enum ArtifactError {
     },
     #[error("graph enrichment: {0}")]
     Enrichment(String),
+    /// The bundle could not be sealed or opened. Coarse by design (**I5**): a
+    /// destroyed subject key, a tampered row and a payload bound to another
+    /// row are one value to a caller.
+    #[error("artifact payload: {0}")]
+    Payload(String),
 }
 
 impl RedbFault for ArtifactError {
@@ -114,6 +128,11 @@ impl RedbFault for ArtifactError {
             // unclassified failure remains retryable rather than abandoning
             // durable work on a potentially transient cause.
             Self::Enrichment(_) => StorageFault::Transient,
+            // A key that is absent or destroyed answers the same way on every
+            // retry, and a retry that eventually "succeeded" would mean the
+            // payload landed in the clear. Misuse, so the work is abandoned
+            // rather than looped.
+            Self::Payload(_) => StorageFault::Misuse,
         }
     }
 }
@@ -139,27 +158,23 @@ const EXTRACTOR_EDGE_KINDS: [&str; 2] = ["statement", "relation"];
 /// store an embedding wants [`put_sync_artifact`].
 pub fn merge_memory_artifact<F>(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
     memory_id: [u8; 16],
     f: F,
 ) -> Result<(), ArtifactError>
 where
     F: FnOnce(&mut EncodeStageArtifact),
 {
-    let mut table =
-        wtxn.open_table(MEMORY_ARTIFACTS_TABLE)
-            .map_err(|source| ArtifactError::Table {
-                context: "open memory_artifacts",
-                source,
-            })?;
-    // The get-guard is a temporary bound only for this expression, so it is
-    // dropped before `table.insert` needs exclusive access below.
-    let mut bundle: EncodeStageArtifact = table
-        .get(&memory_id)
-        .map_err(|source| ArtifactError::Storage {
-            context: "artifact read",
-            source,
-        })?
-        .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok())
+    let id = MemoryId::from_be_bytes(memory_id);
+    // The whole bundle is opened and re-sealed, because a ciphertext has no
+    // field to rewrite in place. A bundle that exists and does not open
+    // refuses the merge rather than being replaced by one built from a
+    // default — a destroyed subject key must not look like a memory that had
+    // produced no artifacts.
+    let opened = memory_payload::open_artifacts_in_write(wtxn, keys, id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    let mut bundle: EncodeStageArtifact = opened
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
         .unwrap_or_default();
     f(&mut bundle);
     // Structural, not documented-and-hoped-for: whatever `f` did, the stored
@@ -171,12 +186,8 @@ where
         context: "artifact serialize",
         source,
     })?;
-    table
-        .insert(&memory_id, json.as_str())
-        .map_err(|source| ArtifactError::Storage {
-            context: "artifact write",
-            source,
-        })?;
+    memory_payload::put_artifacts_self_scoped(wtxn, keys, id, json.as_bytes())
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
 
@@ -187,31 +198,13 @@ pub fn delete_memory_artifact(
     wtxn: &WriteTransaction,
     memory_id: [u8; 16],
 ) -> Result<(), ArtifactError> {
-    let mut table =
-        wtxn.open_table(MEMORY_ARTIFACTS_TABLE)
-            .map_err(|source| ArtifactError::Table {
-                context: "open memory_artifacts",
-                source,
-            })?;
-    table
-        .remove(&memory_id)
-        .map_err(|source| ArtifactError::Storage {
-            context: "artifact remove",
-            source,
-        })?;
-    // The raw vector is embedding-at-rest too — drop it alongside the
-    // bundle so a reclaim / hard-forget leaves nothing behind.
-    let mut vt = wtxn
-        .open_table(MEMORY_VECTORS_TABLE)
-        .map_err(|source| ArtifactError::Table {
-            context: "open memory_vectors",
-            source,
-        })?;
-    vt.remove(&memory_id)
-        .map_err(|source| ArtifactError::Storage {
-            context: "vector remove",
-            source,
-        })?;
+    memory_payload::remove_artifacts(wtxn, MemoryId::from_be_bytes(memory_id))
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    // The vector is embedding-at-rest too — drop it alongside the bundle so
+    // a reclaim / hard-forget leaves nothing behind. Needs no key: an absence
+    // is not a read.
+    memory_payload::remove_vector(wtxn, MemoryId::from_be_bytes(memory_id))
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
 
@@ -225,30 +218,39 @@ fn vector_to_le_bytes(vector: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// Store one memory's embedding.
+/// Seal and store one memory's embedding.
 ///
-/// `MEMORY_VECTORS_TABLE` is the embedding's only durable home — a raw LE-`f32`
-/// run resolved by [`get_artifact_vector`] with a single point lookup and
-/// decode. The artifact bundle does not carry one, so this is the function that
-/// makes a memory's vector readable; writing the field on the bundle instead
-/// stores something no reader consults.
+/// `MEMORY_VECTORS_TABLE` is the embedding's only durable home, resolved by
+/// [`get_artifact_vector`] with a single point lookup, open and decode. The
+/// artifact bundle does not carry one, so this is the function that makes a
+/// memory's vector readable; writing the field on the bundle instead stores
+/// something no reader consults.
+///
+/// The key comes from `keying`, which the caller read off the memory row:
+/// the row's subject column is what decides whether the vector is sealed
+/// under a subject data key or under the space-level payload key, and a
+/// writer that chose for itself would be choosing which erasure reaches the
+/// embedding.
+///
+/// # Errors
+/// [`ArtifactError::Payload`] when the vector cannot be sealed — an absent or
+/// destroyed key. A vector that cannot be sealed is refused, never written in
+/// the clear.
 pub fn put_memory_vector(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
     memory_id: [u8; 16],
     vector: &[f32],
 ) -> Result<(), ArtifactError> {
-    let mut vt = wtxn
-        .open_table(MEMORY_VECTORS_TABLE)
-        .map_err(|source| ArtifactError::Table {
-            context: "open memory_vectors",
-            source,
-        })?;
-    vt.insert(&memory_id, vector_to_le_bytes(vector).as_slice())
-        .map_err(|source| ArtifactError::Storage {
-            context: "vector write",
-            source,
-        })?;
-    Ok(())
+    memory_payload::put_vector_keyed(
+        wtxn,
+        keys,
+        keying,
+        MemoryId::from_be_bytes(memory_id),
+        &vector_to_le_bytes(vector),
+    )
+    .map_err(|e| ArtifactError::Payload(e.to_string()))
 }
 
 /// Write the **sync** stage outputs inside the apply write txn: the embedding
@@ -263,12 +265,14 @@ pub fn put_memory_vector(
 /// information: one insert per table, no read of either.
 pub fn put_sync_artifact(
     wtxn: &WriteTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    keying: &MemoryKeying,
     memory_id: [u8; 16],
     vector: Vec<f32>,
     record: EncodeStageRecord,
     keyword_fields: Vec<EncodeStageKeywordField>,
 ) -> Result<(), ArtifactError> {
-    put_memory_vector(wtxn, memory_id, &vector)?;
+    put_memory_vector(wtxn, keys, keying, memory_id, &vector)?;
     // Written whole rather than merged. Every producer of a `UpsertMemory`
     // phase reserves a fresh memory id first, so at apply time this id has no
     // bundle and no async producer has run against it — a read-modify-write
@@ -282,18 +286,14 @@ pub fn put_sync_artifact(
         context: "artifact serialize",
         source,
     })?;
-    let mut table =
-        wtxn.open_table(MEMORY_ARTIFACTS_TABLE)
-            .map_err(|source| ArtifactError::Table {
-                context: "open memory_artifacts",
-                source,
-            })?;
-    table
-        .insert(&memory_id, json.as_str())
-        .map_err(|source| ArtifactError::Storage {
-            context: "artifact write",
-            source,
-        })?;
+    memory_payload::put_artifacts_keyed(
+        wtxn,
+        keys,
+        keying,
+        MemoryId::from_be_bytes(memory_id),
+        json.as_bytes(),
+    )
+    .map_err(|e| ArtifactError::Payload(e.to_string()))?;
     Ok(())
 }
 
@@ -338,9 +338,14 @@ pub fn merge_hype_questions(
             context: "hype merge write_txn",
             source,
         })?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        bundle.hype_questions = questions;
-    })?;
+    merge_memory_artifact(
+        &wtxn,
+        metadata.subject_keys(),
+        memory_id.to_be_bytes(),
+        |bundle| {
+            bundle.hype_questions = questions;
+        },
+    )?;
     wtxn.commit().map_err(|source| ArtifactError::Commit {
         context: "hype merge commit",
         source,
@@ -378,11 +383,15 @@ pub fn merge_graph_from_committed(
             // nothing to enrich, and the bundle was purged with the row.
             return Ok(0);
         };
+        let keys = metadata
+            .entity_keys()
+            .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
         let enr = crate::handlers::graph_enrichment::fetch_enrichment_for(
             &[memory_id],
             scope,
             None,
             &rtxn,
+            keys,
         )
         .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
         enrichment_to_graph_counted(enr.into_iter().next())
@@ -394,15 +403,20 @@ pub fn merge_graph_from_committed(
             context: "graph merge write_txn",
             source,
         })?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        let existing = bundle.graph.take().unwrap_or_default();
-        bundle.graph = Some(replace_owned_edges(
-            existing,
-            &EXTRACTOR_EDGE_KINDS,
-            graph.nodes,
-            graph.edges,
-        ));
-    })?;
+    merge_memory_artifact(
+        &wtxn,
+        metadata.subject_keys(),
+        memory_id.to_be_bytes(),
+        |bundle| {
+            let existing = bundle.graph.take().unwrap_or_default();
+            bundle.graph = Some(replace_owned_edges(
+                existing,
+                &EXTRACTOR_EDGE_KINDS,
+                graph.nodes,
+                graph.edges,
+            ));
+        },
+    )?;
     wtxn.commit().map_err(|source| ArtifactError::Commit {
         context: "graph merge commit",
         source,
@@ -452,12 +466,16 @@ pub fn merge_edge_links(
                 context: "edge merge read_txn",
                 source,
             })?;
-        let texts = rtxn
-            .open_table(TEXTS_TABLE)
-            .map_err(|source| ArtifactError::Table {
-                context: "open texts",
-                source,
-            })?;
+        // Self-scoped, like `merge_graph_from_committed`: an edge cycle runs
+        // post-commit across every namespace store and holds no caller scope,
+        // so the memory row is the authority on the scope its text is sealed
+        // under. A memory this store does not own is a `NoRow` refusal, which
+        // is what makes "try each store until one succeeds" correct.
+        let Some(scope) = memory_scope(&rtxn, memory_id)? else {
+            return Ok(());
+        };
+        let texts = brain_metadata::TextReader::open(&rtxn, metadata.subject_keys(), scope)
+            .map_err(|e| ArtifactError::Payload(e.to_string()))?;
 
         let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
         let mut nodes = Vec::new();
@@ -465,11 +483,12 @@ pub fn merge_edge_links(
             for id in [*from, *to] {
                 let key = id.to_be_bytes();
                 if seen.insert(key) {
+                    // A node whose text does not open refuses the merge: a
+                    // blank display name would put an erased subject's node
+                    // in the bundle looking like a memory with no text.
                     let name = texts
-                        .get(&key)
-                        .ok()
-                        .flatten()
-                        .and_then(|g| std::str::from_utf8(g.value()).ok().map(str::to_string))
+                        .get_string(id)
+                        .map_err(|e| ArtifactError::Payload(e.to_string()))?
                         .map(|s| memory_text_preview(&s))
                         .unwrap_or_default();
                     nodes.push(EncodeGraphNode {
@@ -502,10 +521,15 @@ pub fn merge_edge_links(
             context: "edge merge write_txn",
             source,
         })?;
-    merge_memory_artifact(&wtxn, memory_id.to_be_bytes(), |bundle| {
-        let existing = bundle.graph.take().unwrap_or_default();
-        bundle.graph = Some(append_owned_edges(existing, nodes, edges));
-    })?;
+    merge_memory_artifact(
+        &wtxn,
+        metadata.subject_keys(),
+        memory_id.to_be_bytes(),
+        |bundle| {
+            let existing = bundle.graph.take().unwrap_or_default();
+            bundle.graph = Some(append_owned_edges(existing, nodes, edges));
+        },
+    )?;
     wtxn.commit().map_err(|source| ArtifactError::Commit {
         context: "edge merge commit",
         source,
@@ -581,6 +605,7 @@ fn memory_text_preview(text: &str) -> String {
 /// async producers — the caller polls this until the bundle is complete).
 pub fn read_memory_artifact(
     metadata: &MetadataDb,
+    scope: brain_metadata::RowScope,
     memory_id: MemoryId,
 ) -> Result<Option<EncodeStageArtifact>, ArtifactError> {
     let rtxn = metadata
@@ -589,19 +614,12 @@ pub fn read_memory_artifact(
             context: "artifact read_txn",
             source,
         })?;
-    let table = rtxn
-        .open_table(MEMORY_ARTIFACTS_TABLE)
-        .map_err(|source| ArtifactError::Table {
-            context: "open memory_artifacts",
-            source,
-        })?;
-    Ok(table
-        .get(&memory_id.to_be_bytes())
-        .map_err(|source| ArtifactError::Storage {
-            context: "artifact read",
-            source,
-        })?
-        .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok()))
+    let artifacts = brain_metadata::ArtifactReader::open(&rtxn, metadata.subject_keys(), scope)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    Ok(artifacts
+        .get(memory_id)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok()))
 }
 
 /// Whether this memory's bundle still holds extractor-owned graph edges
@@ -620,7 +638,17 @@ pub fn read_memory_artifact(
 /// case still costs no write txn.
 #[must_use]
 pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId) -> bool {
-    match read_memory_artifact(metadata, memory_id) {
+    // Self-scoped, like `merge_graph_from_committed`: the gate runs
+    // post-commit inside the extractor, which holds no caller scope, and the
+    // memory row is the authority on the scope its bundle is sealed under.
+    let scope = match metadata.read_txn() {
+        Ok(rtxn) => match memory_scope(&rtxn, memory_id) {
+            Ok(Some(s)) => s,
+            _ => return false,
+        },
+        Err(_) => return false,
+    };
+    match read_memory_artifact(metadata, scope, memory_id) {
         Ok(Some(bundle)) => bundle.graph.is_some_and(|g| {
             g.edges
                 .iter()
@@ -633,36 +661,106 @@ pub fn artifact_holds_extractor_graph(metadata: &MetadataDb, memory_id: MemoryId
     }
 }
 
-/// Read just a memory's stored write-time embedding vector by id, under a
-/// caller-provided read txn. Returns `None` when the row is absent or the
-/// stored vector isn't the expected dimension.
+/// Read one memory's stored write-time embedding by id, under a
+/// caller-provided read txn.
 ///
 /// This is the LIVE by-id vector store, written on the ENCODE ack path by
-/// [`put_sync_artifact`] — unlike the memory-mapped arena (populated only
-/// by WAL recovery on shard restart), it is present for a memory encoded
-/// in the current run. Consumers needing a memory's vector by id
-/// (single-space brute-force recall, consolidation clustering, rebuild
-/// sources) must resolve it here, not from the arena.
+/// [`put_sync_artifact`] — unlike the memory-mapped arena (populated only by
+/// WAL recovery on shard restart, and whose per-vector accessor has no
+/// production caller), it is present for a memory encoded in the current run.
+/// Consumers needing a memory's vector by id (single-space brute-force
+/// recall, consolidation clustering, rebuild sources) must resolve it here,
+/// not from the arena.
 ///
-/// The `memory_vectors` table is the embedding's only durable home, so this
-/// is a single point lookup + little-endian decode — no JSON anywhere on the
-/// path.
-#[must_use]
+/// Three answers, not two. `Ok(None)` means this memory has **no stored
+/// vector** — no memory row, or a row that never produced one. An `Err` means
+/// a vector row is **there and did not open**, which is what §9a's guarantee
+/// looks like from a reader: the subject's key is gone. A caller that maps the
+/// second onto the first makes a sealed embedding indistinguishable from an
+/// absent one.
+///
+/// # Errors
+/// [`ArtifactError::Payload`] when the stored vector will not open, or opens
+/// to something that is not `VECTOR_DIM` little-endian `f32`s — which, after a
+/// successful AEAD open, is storage corruption and not a key problem.
 pub fn get_artifact_vector(
     rtxn: &ReadTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
     memory_id: [u8; 16],
-) -> Option<[f32; brain_embed::VECTOR_DIM]> {
-    let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).ok()?;
-    let bytes = vt.get(&memory_id).ok().flatten()?;
-    let bytes = bytes.value();
+) -> Result<Option<[f32; brain_embed::VECTOR_DIM]>, ArtifactError> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|source| ArtifactError::Table {
+            context: "open memories",
+            source,
+        })?;
+    let Some(row) = memories
+        .get(&memory_id)
+        .map_err(|source| ArtifactError::Storage {
+            context: "memory row read",
+            source,
+        })?
+    else {
+        // No memory row: the vector row dies with it, so there is nothing
+        // here to be unreadable.
+        return Ok(None);
+    };
+    get_artifact_vector_of_row(rtxn, keys, &row.value())
+}
+
+/// Decode an opened vector payload: `VECTOR_DIM` little-endian `f32`s.
+///
+/// Split out from the readers so a lane that resolves many vectors under one
+/// read transaction can hold ONE [`brain_metadata::VectorReader`] open and
+/// decode through this, instead of paying three redb table opens per
+/// candidate. The single-space scan resolves up to
+/// `SPACE_BRUTEFORCE_MAX` vectors per query, so that difference is on the
+/// hottest read path there is.
+///
+/// # Errors
+/// [`ArtifactError::Payload`] when the opened bytes are not `VECTOR_DIM`
+/// little-endian `f32`s — which, after a successful AEAD open, is storage
+/// corruption and not a key problem.
+pub fn decode_vector(bytes: &[u8]) -> Result<[f32; brain_embed::VECTOR_DIM], ArtifactError> {
     if bytes.len() != brain_embed::VECTOR_DIM * 4 {
-        return None;
+        return Err(ArtifactError::Payload(format!(
+            "stored vector is {} bytes, not {}",
+            bytes.len(),
+            brain_embed::VECTOR_DIM * 4
+        )));
     }
     let mut v = [0.0_f32; brain_embed::VECTOR_DIM];
     for (slot, chunk) in v.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
         *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
-    Some(v)
+    Ok(v)
+}
+
+/// [`get_artifact_vector`] against a memory row the caller already holds.
+///
+/// For a sweep that walks `MEMORIES_TABLE` — an index rebuild, a
+/// consolidation pass — which has the row in hand and would otherwise pay a
+/// second point lookup for it. The keying comes from the row's own scope,
+/// which is what the associated data binds.
+///
+/// # Errors
+/// As [`get_artifact_vector`].
+pub fn get_artifact_vector_of_row(
+    rtxn: &ReadTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    row: &brain_metadata::tables::memory::MemoryMetadata,
+) -> Result<Option<[f32; brain_embed::VECTOR_DIM]>, ArtifactError> {
+    let scope = brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let reader = brain_metadata::VectorReader::open(rtxn, keys, scope)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?;
+    let Some(bytes) = reader
+        .get_of_row(row)
+        .map_err(|e| ArtifactError::Payload(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    decode_vector(&bytes).map(Some)
 }
 
 /// Read a memory's `(namespace, space)` scope from its metadata row.
@@ -906,6 +1004,8 @@ pub fn sync_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
     };
@@ -913,17 +1013,183 @@ mod tests {
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(fixture_keys()));
         (dir, db)
+    }
+
+    fn fixture_keys() -> brain_metadata::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
+
+    /// The memory row a bundle belongs to.
+    ///
+    /// A bundle is a payload under the memory's own subject's data key, so
+    /// there is no bundle without a row to name that subject. Every fixture
+    /// here therefore writes one first — which is the write path's own rule,
+    /// not a test convenience.
+    fn seed_row(wtxn: &WriteTransaction, id: [u8; 16], subject: Option<brain_metadata::SubjectId>) {
+        use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+        let mid = MemoryId::from_be_bytes(id);
+        let row = MemoryMetadata::new_active(
+            mid,
+            brain_core::NamespaceId::SYSTEM,
+            brain_core::SpaceId::from([0u8; 16]),
+            brain_core::SessionId::from(0),
+            mid.slot(),
+            mid.version(),
+            subject.map(|s| MemorySubject::new(s).expect("not the knowledge base")),
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            0,
+            1_000,
+        );
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id, row)
+            .unwrap();
+    }
+
+    /// `seed_row` under the fixture subject, so the bundle is really sealed.
+    fn seed_sealed_row(wtxn: &WriteTransaction, id: [u8; 16]) {
+        seed_row(
+            wtxn,
+            id,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        );
+    }
+
+    fn keying_for(wtxn: &WriteTransaction, id: [u8; 16]) -> brain_metadata::MemoryKeying {
+        brain_metadata::tables::memory_payload::keying_of_row_in_write(
+            wtxn,
+            MemoryId::from_be_bytes(id),
+        )
+        .unwrap()
     }
 
     fn read_bundle(db: &MetadataDb, id: [u8; 16]) -> Option<EncodeStageArtifact> {
         let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
-        table
-            .get(&id)
-            .unwrap()
-            .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok())
+        brain_metadata::ArtifactReader::open(
+            &rtxn,
+            db.subject_keys(),
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
+        )
+        .unwrap()
+        .get(MemoryId::from_be_bytes(id))
+        .unwrap()
+        .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
+    }
+
+    /// The fail-open audit, artifact merge.
+    ///
+    /// `merge_memory_artifact` read the stored bundle with
+    /// `.and_then(|g| serde_json::from_str(..).ok()).unwrap_or_default()`.
+    /// With the bundle sealed, a destroyed subject key would have produced an
+    /// `Err` the `.ok()` swallowed, the merge would have started from
+    /// `EncodeStageArtifact::default()`, and the next write would have
+    /// REPLACED an erased subject's ciphertext with a fresh bundle under a
+    /// key that no longer exists — losing the only record that the row was
+    /// ever sealed.
+    #[test]
+    fn a_bundle_that_does_not_open_refuses_the_merge_instead_of_starting_from_default() {
+        let (_dir, mut db) = open_db();
+        let id = [0x4Du8; 16];
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            seed_sealed_row(&wtxn, id);
+            put_sync_artifact(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying_for(&wtxn, id),
+                id,
+                vec![0.1],
+                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                vec![],
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert!(
+            read_bundle(&db, id).is_some(),
+            "a live key reads the bundle"
+        );
+
+        let mut erased = fixture_keys();
+        erased.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        db.set_entity_keys(std::sync::Arc::new(erased));
+
+        let erased_keys = {
+            let mut k = fixture_keys();
+            k.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+            k
+        };
+        let wtxn = db.write_txn().unwrap();
+        let err = merge_memory_artifact(&wtxn, Some(&erased_keys), id, |b| {
+            b.hype_questions = vec!["this must not land".into()];
+        })
+        .expect_err("a bundle that will not open must refuse the merge");
+        assert!(
+            matches!(err, ArtifactError::Payload(_)),
+            "the refusal is the payload's, not a storage fault: {err}"
+        );
+        drop(wtxn);
+
+        // And nothing was overwritten: the ciphertext is still there, so the
+        // row is still provably sealed under a destroyed key.
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            matches!(
+                rtxn.open_table(MEMORY_ARTIFACTS_TABLE)
+                    .unwrap()
+                    .get(&id)
+                    .unwrap()
+                    .expect("the row survives")
+                    .value(),
+                brain_metadata::MemoryPayload::Subject(_)
+            ),
+            "a refused merge leaves the original ciphertext in place"
+        );
+    }
+
+    /// And the read side refuses too, rather than answering `Ok(None)` —
+    /// which is the answer a memory that produced no bundle gives, and the
+    /// one `MEMORY_INSPECT` renders as an empty-artifact success.
+    #[test]
+    fn read_memory_artifact_refuses_a_bundle_that_does_not_open() {
+        let (_dir, mut db) = open_db();
+        let id = [0x4Eu8; 16];
+        let mid = MemoryId::from_be_bytes(id);
+        let scope =
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]);
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            seed_sealed_row(&wtxn, id);
+            put_sync_artifact(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying_for(&wtxn, id),
+                id,
+                vec![0.1],
+                sync_record(id, 1, 0.5, 100, 0, 1, 4),
+                vec![],
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert!(read_memory_artifact(&db, scope, mid).unwrap().is_some());
+
+        let mut erased = fixture_keys();
+        erased.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        db.set_entity_keys(std::sync::Arc::new(erased));
+
+        let err = read_memory_artifact(&db, scope, mid)
+            .expect_err("an unreadable bundle must refuse, not read as absent");
+        assert!(matches!(err, ArtifactError::Payload(_)), "{err}");
     }
 
     /// The sync write splits its outputs between the two tables: the record
@@ -942,7 +1208,17 @@ mod tests {
         vector[2] = 0.3;
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vector.clone(), record, keywords).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            vector.clone(),
+            record,
+            keywords,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let b = read_bundle(&db, id).expect("bundle present");
@@ -957,12 +1233,14 @@ mod tests {
 
         // Every float survives, bit for bit, where readers look for it.
         let rtxn = db.read_txn().unwrap();
-        let got = get_artifact_vector(&rtxn, id).expect("vector resolves");
+        let got = get_artifact_vector(&rtxn, db.subject_keys(), id)
+            .expect("the vector opens")
+            .expect("vector resolves");
         assert_eq!(got.as_slice(), vector.as_slice());
     }
 
     #[test]
-    fn get_artifact_vector_reads_raw_table_and_delete_clears_it() {
+    fn get_artifact_vector_opens_the_sealed_row_and_delete_clears_it() {
         use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
         let (_dir, db) = open_db();
         let id = [9u8; 16];
@@ -972,55 +1250,196 @@ mod tests {
         let record = sync_record(id, 0, 1.0, 1, 0, brain_embed::VECTOR_DIM as u32, 4);
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vector.clone(), record, Vec::new()).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            vector.clone(),
+            record,
+            Vec::new(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
-        // The raw table row exists and is exactly VECTOR_DIM * 4 bytes.
+        // The stored row is a SEAL, not the little-endian run: the run is
+        // the plaintext, and the plaintext is what has to be VECTOR_DIM * 4
+        // bytes wide.
         {
             let rtxn = db.read_txn().unwrap();
             let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            let got = vt.get(&id).unwrap().expect("raw vector row present");
-            assert_eq!(got.value().len(), brain_embed::VECTOR_DIM * 4);
+            let stored = vt.get(&id).unwrap().expect("vector row present").value();
+            assert!(matches!(stored, brain_metadata::MemoryPayload::Subject(_)));
         }
-        // get_artifact_vector resolves it via the raw fast path.
+        // ...and it opens to the exact floats that went in.
         {
             let rtxn = db.read_txn().unwrap();
-            let v = get_artifact_vector(&rtxn, id).expect("vector resolves");
+            let v = get_artifact_vector(&rtxn, db.subject_keys(), id)
+                .expect("the vector opens")
+                .expect("vector resolves");
             assert!((v[0] - 0.5).abs() < f32::EPSILON);
             assert!((v[brain_embed::VECTOR_DIM - 1] + 0.25).abs() < f32::EPSILON);
         }
-        // delete_memory_artifact clears both the bundle and the raw row.
+        // delete_memory_artifact clears both the bundle and the vector row.
         let wtxn = db.write_txn().unwrap();
         delete_memory_artifact(&wtxn, id).unwrap();
         wtxn.commit().unwrap();
         {
             let rtxn = db.read_txn().unwrap();
             assert!(
-                get_artifact_vector(&rtxn, id).is_none(),
+                get_artifact_vector(&rtxn, db.subject_keys(), id)
+                    .expect("the read does not fault")
+                    .is_none(),
                 "vector gone after delete"
             );
             let vt = rtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            assert!(vt.get(&id).unwrap().is_none(), "raw row removed");
+            assert!(vt.get(&id).unwrap().is_none(), "row removed");
         }
     }
 
-    /// A vector row that is not the expected width is not an embedding —
-    /// a reader must get `None` rather than a silently truncated vector.
+    /// A vector that opens to something which is not the expected width is
+    /// not an embedding — and it is not an ABSENT embedding either.
+    ///
+    /// This used to assert `None`, which put storage corruption and "this
+    /// memory has no vector" in one answer. With the row sealed, the three
+    /// states are distinct and the corrupt one is an `Err`: the AEAD opened,
+    /// so the key is fine and what is wrong is the content.
     #[test]
-    fn get_artifact_vector_rejects_a_wrong_width_row() {
-        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
+    fn a_wrong_width_vector_is_an_error_and_not_an_absent_one() {
         let (_dir, db) = open_db();
         let id = [11u8; 16];
 
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut vt = wtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            vt.insert(&id, [0u8; 8].as_slice()).unwrap();
-        }
+        seed_sealed_row(&wtxn, id);
+        brain_metadata::tables::memory_payload::put_vector_self_scoped(
+            &wtxn,
+            Some(&fixture_keys()),
+            MemoryId::from_be_bytes(id),
+            &[0u8; 8],
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        assert!(get_artifact_vector(&rtxn, id).is_none());
+        let err = get_artifact_vector(&rtxn, db.subject_keys(), id)
+            .expect_err("a vector of the wrong width is reported, not read as absent");
+        assert!(matches!(err, ArtifactError::Payload(_)), "{err}");
+    }
+
+    /// After a subject's key is destroyed, that memory's **vector** is
+    /// unreadable — §14's ghost-vector row, closed.
+    ///
+    /// Asserted as the refusal from the reader, and separately as the row
+    /// still being there: what is gone is the key, which is what reaches a
+    /// snapshot and a backup without rewriting them.
+    #[test]
+    fn after_a_subjects_key_is_destroyed_that_memorys_vector_is_unreadable() {
+        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
+        let (_dir, mut db) = open_db();
+        let id = [0x5Eu8; 16];
+        let mut vector = vec![0.0f32; brain_embed::VECTOR_DIM];
+        vector[3] = 0.75;
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            seed_sealed_row(&wtxn, id);
+            put_sync_artifact(
+                &wtxn,
+                Some(&fixture_keys()),
+                &keying_for(&wtxn, id),
+                id,
+                vector.clone(),
+                sync_record(id, 1, 0.5, 100, 0, brain_embed::VECTOR_DIM as u32, 4),
+                vec![],
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(
+                get_artifact_vector(&rtxn, db.subject_keys(), id)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                vector.as_slice(),
+                "a live key reads its own subject's embedding"
+            );
+        }
+
+        let mut erased = fixture_keys();
+        erased.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        db.set_entity_keys(std::sync::Arc::new(erased));
+
+        let rtxn = db.read_txn().unwrap();
+        let err = get_artifact_vector(&rtxn, db.subject_keys(), id)
+            .expect_err("a destroyed subject key must make that memory's vector unreadable");
+        assert!(matches!(err, ArtifactError::Payload(_)), "{err}");
+        assert!(
+            rtxn.open_table(MEMORY_VECTORS_TABLE)
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .is_some(),
+            "the row survives as ciphertext; it is the key that is gone"
+        );
+    }
+
+    /// A memory's **vector** does not open as that memory's **text**, even
+    /// though both are under one key and bound to one row id: the payload
+    /// class is in the associated data.
+    #[test]
+    fn a_memorys_vector_does_not_open_as_its_text() {
+        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
+        use brain_metadata::tables::text::TEXTS_TABLE;
+        let (_dir, db) = open_db();
+        let id = [0x5Fu8; 16];
+        let mid = MemoryId::from_be_bytes(id);
+
+        let wtxn = db.write_txn().unwrap();
+        seed_sealed_row(&wtxn, id);
+        let keying = keying_for(&wtxn, id);
+        brain_metadata::tables::memory_payload::put_vector_keyed(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying,
+            mid,
+            &[7u8; brain_embed::VECTOR_DIM * 4],
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        // Move the vector's ciphertext onto the same memory's TEXT row.
+        let stored = {
+            let rtxn = db.read_txn().unwrap();
+            rtxn.open_table(MEMORY_VECTORS_TABLE)
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .unwrap()
+                .value()
+        };
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(TEXTS_TABLE)
+            .unwrap()
+            .insert(&id, stored)
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let got = brain_metadata::TextReader::open(
+            &rtxn,
+            db.subject_keys(),
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16]),
+        )
+        .unwrap()
+        .get(mid);
+        assert_eq!(
+            got,
+            Err(brain_metadata::MemoryPayloadError::Unreadable),
+            "the payload class is in the binding, so a vector cannot be read as a text"
+        );
     }
 
     #[test]
@@ -1035,11 +1454,21 @@ mod tests {
         vector[5] = 1.5;
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vector.clone(), record, Vec::new()).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            vector.clone(),
+            record,
+            Vec::new(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |bundle| {
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |bundle| {
             bundle.hype_questions = vec!["who?".to_string()];
         })
         .unwrap();
@@ -1050,7 +1479,9 @@ mod tests {
         assert_eq!(b.hype_questions, vec!["who?".to_string()]);
 
         let rtxn = db.read_txn().unwrap();
-        let got = get_artifact_vector(&rtxn, id).expect("vector resolves");
+        let got = get_artifact_vector(&rtxn, db.subject_keys(), id)
+            .expect("the vector opens")
+            .expect("vector resolves");
         assert_eq!(got.as_slice(), vector.as_slice());
     }
 
@@ -1061,7 +1492,17 @@ mod tests {
         let record = sync_record(id, 0, 0.5, 1, 0, 1, 1);
 
         let wtxn = db.write_txn().unwrap();
-        put_sync_artifact(&wtxn, id, vec![1.0], record, Vec::new()).unwrap();
+        seed_sealed_row(&wtxn, id);
+        put_sync_artifact(
+            &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
+            id,
+            vec![1.0],
+            record,
+            Vec::new(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         assert!(read_bundle(&db, id).is_some());
 
@@ -1085,12 +1526,20 @@ mod tests {
         assert_eq!(fields[0].terms.len(), 1, "duplicate terms deduped");
     }
 
+    /// A memory and its text. The row comes first because a text is a payload
+    /// under the memory's own subject's data key, and the row is the only
+    /// thing that names that subject — so a text with no row is unreadable by
+    /// construction, not merely untidy.
     fn put_text(db: &MetadataDb, id: [u8; 16], text: &str) {
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&id, text.as_bytes()).unwrap();
-        }
+        seed_sealed_row(&wtxn, id);
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            Some(&fixture_keys()),
+            MemoryId::from_be_bytes(id),
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1169,7 +1618,8 @@ mod tests {
         // Extractor-shaped write: goes through the same replace-only-owned-
         // kinds path `merge_graph_from_committed` uses.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, mid, |bundle| {
+        seed_sealed_row(&wtxn, mid);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), mid, |bundle| {
             let existing = bundle.graph.take().unwrap_or_default();
             bundle.graph = Some(replace_owned_edges(
                 existing,
@@ -1238,7 +1688,8 @@ mod tests {
         // Re-running the extractor merge (recomputing its full current
         // graph) must not drop the similar_to edge auto_edge added.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, mid, |bundle| {
+        seed_sealed_row(&wtxn, mid);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), mid, |bundle| {
             let existing = bundle.graph.take().unwrap_or_default();
             bundle.graph = Some(replace_owned_edges(
                 existing,
@@ -1641,7 +2092,8 @@ mod tests {
         };
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: vec![node(priya, "Priya Sharma"), node(updates, "async updates")],
                 edges: vec![
@@ -1678,8 +2130,13 @@ mod tests {
         let a = [3u8; 16];
         let nil = [0u8; 16];
 
-        // Simulate the old writer: put a dangling edge in directly.
+        // Simulate the old writer: put a dangling edge in directly. The row
+        // names no subject, so the bundle's legal variant is the unattributed
+        // one — which is what makes writing it straight into the table a
+        // faithful stand-in for a producer that predates the seal.
         let wtxn = db.write_txn().unwrap();
+        seed_row(&wtxn, id, None);
+        let keying = keying_for(&wtxn, id);
         {
             let mut table = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
             let bundle = EncodeStageArtifact {
@@ -1702,14 +2159,28 @@ mod tests {
                 ..Default::default()
             };
             let json = serde_json::to_string(&bundle).unwrap();
-            table.insert(&id, json.as_str()).unwrap();
+            // The row names no subject, so the bundle seals under the
+            // space-level payload key. Written through `seal` rather than as
+            // a plaintext value, because there is no plaintext variant.
+            table
+                .insert(
+                    &id,
+                    brain_metadata::tables::memory_payload::seal(
+                        Some(&fixture_keys()),
+                        &keying,
+                        brain_metadata::MemoryPayloadClass::Artifacts,
+                        json.as_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
         }
         wtxn.commit().unwrap();
         assert_eq!(read_bundle(&db, id).unwrap().graph.unwrap().edges.len(), 1);
 
         // Any later write — here one that only sets HyPE — repairs it.
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.hype_questions = vec!["what does A do?".into()];
         })
         .unwrap();
@@ -1725,7 +2196,8 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [13u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.hype_questions = vec!["q".into()];
         })
         .unwrap();
@@ -1776,8 +2248,11 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [4u8; 16];
         let wtxn = db.write_txn().unwrap();
+        seed_sealed_row(&wtxn, id);
         put_sync_artifact(
             &wtxn,
+            Some(&fixture_keys()),
+            &keying_for(&wtxn, id),
             id,
             vec![0.1],
             sync_record(id, 1, 0.5, 100, 0, 1, 4),
@@ -1797,7 +2272,8 @@ mod tests {
             let (_dir, db) = open_db();
             let id = [5u8; 16];
             let wtxn = db.write_txn().unwrap();
-            merge_memory_artifact(&wtxn, id, |b| {
+            seed_sealed_row(&wtxn, id);
+            merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
                 b.graph = Some(EncodeStageGraph {
                     nodes: edge_endpoints(),
                     edges: vec![edge_of_kind(kind)],
@@ -1822,7 +2298,8 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [6u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: edge_endpoints(),
                 edges: vec![edge_of_kind("similar_to"), edge_of_kind("followed_by")],
@@ -1844,7 +2321,8 @@ mod tests {
         let (_dir, db) = open_db();
         let id = [8u8; 16];
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             b.graph = Some(EncodeStageGraph {
                 nodes: edge_endpoints(),
                 edges: vec![
@@ -1858,7 +2336,8 @@ mod tests {
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
-        merge_memory_artifact(&wtxn, id, |b| {
+        seed_sealed_row(&wtxn, id);
+        merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
             let existing = b.graph.take().unwrap_or_default();
             b.graph = Some(replace_owned_edges(
                 existing,

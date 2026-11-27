@@ -14,11 +14,12 @@
 
 use brain_core::{Entity, EntityType, Relation};
 use brain_core::{EntityId, ExtractorId, RelationId, RelationTypeId};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::relation::ops::{
     relation_create, relation_get, relation_list_from, RelationListFilter,
 };
 use brain_metadata::relation::traversal::{traverse, TraversalConfig, TraversalDirection};
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
@@ -76,8 +77,17 @@ fn build_fixture(n: usize) -> Fixture {
                 normalize_name(&subj_name),
                 now,
             );
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &subj)
-                .expect("subj entity_put");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &subj,
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("subj entity_put");
 
             let obj_id = EntityId::new();
             let obj_name = format!("robj_{i}");
@@ -88,8 +98,17 @@ fn build_fixture(n: usize) -> Fixture {
                 normalize_name(&obj_name),
                 now,
             );
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &obj)
-                .expect("obj entity_put");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &obj,
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("obj entity_put");
 
             let rel_id = RelationId::new();
             let r = Relation::new_root(
@@ -106,6 +125,7 @@ fn build_fixture(n: usize) -> Fixture {
             relation_create(
                 &wtxn,
                 bench_scope(),
+                &brain_metadata::RelationAttribution::Unattributed,
                 brain_core::SessionId::DEFAULT,
                 &r,
                 now,
@@ -156,8 +176,28 @@ fn bench_relation_create(c: &mut Criterion) {
                 normalize_name(&o_name),
                 now,
             );
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &se).expect("se");
-            entity_put(&wtxn, bench_scope(), brain_core::SessionId::DEFAULT, &oe).expect("oe");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &se,
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("se");
+            entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                &oe,
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
+            )
+            .expect("oe");
         }
         wtxn.commit().expect("commit");
     }
@@ -183,6 +223,7 @@ fn bench_relation_create(c: &mut Criterion) {
             relation_create(
                 &wtxn,
                 bench_scope(),
+                &brain_metadata::RelationAttribution::Unattributed,
                 brain_core::SessionId::DEFAULT,
                 black_box(&r),
                 now,

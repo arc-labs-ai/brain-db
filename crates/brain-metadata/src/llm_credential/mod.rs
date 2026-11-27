@@ -33,9 +33,13 @@ use std::sync::Arc;
 
 use brain_crypto::{Binding, CryptoError, KeyRing};
 use parking_lot::RwLock;
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    WriteTransaction,
+};
 use zeroize::Zeroizing;
 
+use crate::storage_version::{open_or_init_sealed_format, SchemaError};
 use crate::tables::llm_credential::{
     CredentialPurpose, LlmCredentialRow, ProviderKind, LLM_CREDENTIALS_TABLE,
 };
@@ -66,8 +70,56 @@ pub enum LlmCredentialError {
     /// The stored key could not be opened. A tenant cannot act on this; it
     /// means the key-encryption key that sealed the row is no longer loaded,
     /// which is an operator problem.
+    ///
+    /// Carries [`CryptoError`] unchanged, so the two causes it does separate
+    /// stay separate at this boundary: [`CryptoError::UnknownKekId`] names a
+    /// key-encryption key the ring does not hold, and
+    /// [`CryptoError::OpenFailed`] means the row does not authenticate under
+    /// the key it names. `OpenFailed` stays deliberately coarse — it covers
+    /// wrong key material under a loaded id and a tampered ciphertext alike,
+    /// and telling those apart would answer questions about data the caller
+    /// is not entitled to. What it no longer covers is a whole-store format
+    /// break: that is [`LlmCredentialError::SealedFormat`], refused at open.
     #[error("stored credential could not be opened: {0}")]
     Sealed(#[from] CryptoError),
+
+    /// Every credential in this store is sealed under an earlier
+    /// authenticated encoding, so none of them can be opened.
+    ///
+    /// Refused by [`LlmCredentialDb::open`], which holds no key material at
+    /// all, so the refusal cannot be a key or a row verdict in disguise and
+    /// does not depend on which row a reader would have reached first.
+    ///
+    /// This variant exists because the alternative is a lie by omission.
+    /// `Binding` authenticates a structural kind tag, so a format change
+    /// alters the associated data of every row while leaving redb's types,
+    /// keys and row encoding identical — the previous encoding break was
+    /// caught by redb's own type check, and this one is invisible to it.
+    /// Without a stamp every row would come back
+    /// [`CryptoError::OpenFailed`], indistinguishable from the wrong key
+    /// being loaded and from a tampered row, and an operator would rotate
+    /// keys to fix a store that needs deleting.
+    #[error(
+        "llm-credential store at {path} holds credentials sealed under sealed-payload \
+         format v{found}; this build seals and opens v{current}. The AEAD associated \
+         data differs between the two, so no stored credential can be opened — this \
+         is neither a wrong key nor a tampered row. There is no migration: a sealed \
+         key cannot be read in order to be re-sealed. Delete the store and have each \
+         tenant register their provider key again."
+    )]
+    SealedFormat {
+        path: PathBuf,
+        found: u32,
+        current: u32,
+    },
+
+    /// The store's sealed-payload format could not be read at all.
+    #[error("reading the sealed-payload format of {path}: {source}")]
+    SealedFormatUnreadable {
+        path: PathBuf,
+        #[source]
+        source: SchemaError,
+    },
 }
 
 /// Standalone wrapper for the credential redb file.
@@ -94,8 +146,18 @@ impl LlmCredentialDb {
     /// Open (or create) the credential file, materializing its table so every
     /// read path can open it without a missing-table fallback.
     ///
+    /// Refuses a store whose credentials are sealed under an earlier
+    /// authenticated encoding. This file is its own redb database and is not
+    /// reached by [`crate::storage_version::open_or_init_schema`], so it
+    /// carries its own sealed-payload stamp in its own `__schema_meta`
+    /// singleton and checks it here — once, before any caller can present a
+    /// key ring. Nothing in this function holds key material, which is what
+    /// makes the refusal impossible to confuse with a key or row verdict.
+    ///
     /// # Errors
-    /// [`LlmCredentialError`] when the file cannot be opened or initialized.
+    /// [`LlmCredentialError::SealedFormat`] when the store's credentials are
+    /// bound to another sealed-payload format; [`LlmCredentialError`] when
+    /// the file cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
         let path = path.as_ref().to_path_buf();
         let db = Database::create(&path).map_err(|source| LlmCredentialError::Open {
@@ -107,6 +169,35 @@ impl LlmCredentialDb {
             let _ = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
         }
         wtxn.commit()?;
+
+        // A store with no credential is bound to no format: stamping it
+        // current claims nothing, because every key it goes on to hold will
+        // be sealed by this build. A store that holds one and carries no
+        // stamp was sealed before the stamp existed.
+        let holds_sealed_rows = {
+            let rtxn = db.begin_read()?;
+            let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+            !t.is_empty()?
+        };
+        match open_or_init_sealed_format(&db, holds_sealed_rows) {
+            Ok(_) => {}
+            Err(SchemaError::SealedFormatTooOld { found, current }) => {
+                return Err(LlmCredentialError::SealedFormat {
+                    path,
+                    found,
+                    current,
+                })
+            }
+            Err(SchemaError::SealedFormatTooNew { found, supported }) => {
+                return Err(LlmCredentialError::SealedFormat {
+                    path,
+                    found,
+                    current: supported,
+                })
+            }
+            Err(source) => return Err(LlmCredentialError::SealedFormatUnreadable { path, source }),
+        }
+
         Ok(Self { db, path })
     }
 
@@ -213,11 +304,7 @@ pub fn llm_credential_put(
     let purpose = write.purpose;
     let sealed = ring.seal(
         write.api_key.as_bytes(),
-        Binding {
-            namespace: scope.namespace(),
-            provider: write.provider,
-            purpose: purpose.as_str(),
-        },
+        Binding::credential(scope.namespace(), write.provider, purpose.as_str()),
     )?;
 
     let row = LlmCredentialRow {
@@ -301,11 +388,7 @@ pub fn llm_credential_open(
             let row = v.value();
             let key = ring.open(
                 &row.sealed,
-                Binding {
-                    namespace,
-                    provider: &row.provider,
-                    purpose: purpose.as_str(),
-                },
+                Binding::credential(namespace, &row.provider, purpose.as_str()),
             )?;
             return Ok(Some((CredentialStatus::from_row(&row, sp, purpose), key)));
         }
@@ -1241,11 +1324,7 @@ impl LlmCredentialAccess {
                 self.ring
                     .open(
                         &row.sealed,
-                        Binding {
-                            namespace,
-                            provider: &row.provider,
-                            purpose: purpose.as_str(),
-                        },
+                        Binding::credential(namespace, &row.provider, purpose.as_str()),
                     )
                     .is_ok()
             });
@@ -1497,11 +1576,7 @@ mod endpoint_tests {
             s.ring
                 .open(
                     &row.sealed,
-                    Binding {
-                        namespace: NS,
-                        provider: &row.provider,
-                        purpose: CredentialPurpose::Embedding.as_str(),
-                    },
+                    Binding::credential(NS, &row.provider, CredentialPurpose::Embedding.as_str(),),
                 )
                 .is_err(),
             "a chat row opening under the embedding binding would let one key be \
@@ -1511,11 +1586,11 @@ mod endpoint_tests {
             .ring
             .open(
                 &row.sealed,
-                Binding {
-                    namespace: NS,
-                    provider: &row.provider,
-                    purpose: CredentialPurpose::Chat.as_u8().to_string().as_str(),
-                },
+                Binding::credential(
+                    NS,
+                    &row.provider,
+                    CredentialPurpose::Chat.as_u8().to_string().as_str(),
+                ),
             )
             .is_err());
     }

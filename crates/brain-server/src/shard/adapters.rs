@@ -34,18 +34,20 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brain_core::{MemoryId, ShardId, SlotIndex, SlotVersion};
+use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_ops::memory_artifact::get_artifact_vector;
+use brain_ops::memory_artifact::decode_vector;
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
 use brain_storage::arena::ArenaFile;
 use brain_storage::wal::payload::{CheckpointBeginPayload, CheckpointEndPayload, WalPayload};
 use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
+use brain_storage::wal::CheckpointFuture as WalCheckpointFuture;
 use brain_storage::wal::Wal;
 use brain_workers::hnsw_maint::{RebuildSource, RebuildSourceError, SnapshotFuture};
 use brain_workers::snapshot::{
@@ -113,69 +115,6 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 }
 
 // ---------------------------------------------------------------------------
-// RebuildSource — scan the shard's arena for occupied/non-tombstoned slots.
-// ---------------------------------------------------------------------------
-
-/// Walks the shard's `ArenaFile` and yields a `(MemoryId, vector)` for
-/// every occupied, non-tombstoned, non-hard-forgotten slot. The
-/// rebuild source is the substrate for full HNSW rebuild.
-///
-/// Holds an `Rc<RefCell<ArenaFile>>` so the per-shard main loop can
-/// mutate the arena (via `borrow_mut`) between the adapter's
-/// `borrow()` scans. The borrow is released before each `.await`;
-/// the worker yields between batches.
-pub(crate) struct ArenaRebuildSource<const D: usize> {
-    shard_id: ShardId,
-    arena: Rc<RefCell<ArenaFile>>,
-}
-
-impl<const D: usize> ArenaRebuildSource<D> {
-    pub(crate) fn new(shard_id: ShardId, arena: Rc<RefCell<ArenaFile>>) -> Self {
-        Self { shard_id, arena }
-    }
-}
-
-impl<const D: usize> RebuildSource<D> for ArenaRebuildSource<D> {
-    fn snapshot_vectors(&self) -> SnapshotFuture<'_, D> {
-        let arena = self.arena.clone();
-        let shard_id = self.shard_id;
-        Box::pin(async move {
-            // Short borrow. The scan is mmap-resident → no syscalls →
-            // no need to interleave .await yields. Real production
-            // shards will hold tens of millions of slots; if that
-            // becomes a latency problem, batch + yield in v2.
-            let arena = arena.borrow();
-            let cap = arena.capacity_slots();
-            let mut out = Vec::with_capacity(cap as usize);
-            for idx in 0..cap {
-                let slot = arena.slot(idx);
-                if !slot.is_occupied() {
-                    continue;
-                }
-                if slot.is_tombstoned() || slot.is_hard_forgotten() {
-                    continue;
-                }
-                let mid = MemoryId::pack(shard_id, idx, slot.metadata.slot_version);
-                // Slot::vector is [f32; brain_embed::VECTOR_DIM]. The
-                // worker is monomorphised on the same const. Reinterpret
-                // by copy via array layout — both are [f32; D] when
-                // D == VECTOR_DIM.
-                // SAFETY-free path: bytemuck cast wouldn't compile across
-                // const generics; we copy through a slice.
-                let mut v = [0.0_f32; D];
-                // Defensive: if a future caller monomorphises with the
-                // wrong D, the slice copy short-stops to the lesser
-                // length. The shard only ever uses D = VECTOR_DIM.
-                let n = v.len().min(slot.vector.len());
-                v[..n].copy_from_slice(&slot.vector[..n]);
-                out.push((mid, v));
-            }
-            Ok(out)
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // RedbRebuildSource — enumerate live vectors from the authoritative redb store.
 // ---------------------------------------------------------------------------
 
@@ -185,127 +124,193 @@ impl<const D: usize> RebuildSource<D> for ArenaRebuildSource<D> {
 ///
 /// This is the rebuild substrate for **runtime** full rebuilds (the HNSW
 /// maintenance worker and the admin `rebuild-ann` route). Unlike
-/// [`ArenaRebuildSource`], it sees memories encoded in the current run: the
+/// the durable metadata source, it sees memories encoded in the current run: the
 /// arena is populated only by WAL recovery on restart, so a live encode never
 /// reaches it, whereas its vector is committed to redb on the ENCODE ack path.
 /// Rebuilding from the arena alone would silently drop every same-run memory;
 /// rebuilding from redb yields the complete live set.
 ///
-/// Holds the shared `MetadataDb` handle; the scan runs under a single redb
-/// read txn (snapshot-isolated), so a concurrent writer on the shard can't
-/// tear the enumeration.
+/// A memory row has two durable homes, and a complete rebuild reads both. A
+/// live write lands in its own namespace's store under `ns/<id>/`; WAL replay
+/// applies into the shard store, which is what makes a crashed shard
+/// restartable. So a rebuild over either one alone publishes a graph missing
+/// the other's memories, and the index is shard-wide, so the scan gathers every
+/// namespace plus the shard store and the caller publishes once.
+///
+/// **A namespace store's row wins** wherever a memory is in both. Replay runs
+/// at boot and live writes follow it, so the namespace copy is the later one —
+/// and a memory FORGOTten after a restart is tombstoned there while the shard
+/// store still holds the active row replay wrote. Preferring the shard store
+/// would put a forgotten memory back in the searchable graph.
+///
+/// Each store's scan runs under its own redb read txn (snapshot-isolated), so a
+/// concurrent writer on the shard can't tear an enumeration.
 pub(crate) struct RedbRebuildSource<const D: usize> {
-    metadata: SharedMetadataDb,
+    stores: brain_planner::executor::context::NamespaceStores,
+    shard_root: PathBuf,
 }
 
 impl<const D: usize> RedbRebuildSource<D> {
-    pub(crate) fn new(metadata: SharedMetadataDb) -> Self {
-        Self { metadata }
+    pub(crate) fn new(
+        stores: brain_planner::executor::context::NamespaceStores,
+        shard_root: PathBuf,
+    ) -> Self {
+        Self { stores, shard_root }
     }
 }
 
 impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
     fn snapshot_vectors(&self) -> SnapshotFuture<'_, D> {
-        let metadata = self.metadata.clone();
+        // A rebuild replaces the live graph, so a store set missing one
+        // namespace would publish that tenant's memories as unsearchable.
+        // Refuse instead and leave the graph as it is.
+        let stores =
+            crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
+                .map_err(RebuildSourceError::Failed);
+        let shard_store = self.stores.shared().clone();
         Box::pin(async move {
-            let rtxn = metadata
-                .read_txn()
-                .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
-            let table = rtxn
-                .open_table(MEMORIES_TABLE)
-                .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
+            let stores = stores?;
             let mut out = Vec::new();
-            for entry in table
-                .iter()
-                .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
-            {
-                let (key_guard, row_guard) =
-                    entry.map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
-                let row = row_guard.value();
-                // A tombstoned (inactive) or hard-forgotten memory must not
-                // re-enter the searchable graph. Mirrors ArenaRebuildSource's
-                // occupied-and-live filter.
-                if !row.is_active() || row.is_hard_forgotten() {
-                    continue;
+            // Every memory id a namespace store holds a row for, whatever its
+            // state. The shard store's replayed copy of such a row is skipped,
+            // so a FORGET that landed after the restart stands.
+            let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+            let scan = |metadata: &SharedMetadataDb,
+                        claimed: &mut std::collections::HashSet<[u8; 16]>,
+                        out: &mut Vec<(MemoryId, [f32; D])>,
+                        claim: bool|
+             -> Result<(), RebuildSourceError> {
+                let rtxn = metadata
+                    .read_txn()
+                    .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
+                let table = rtxn
+                    .open_table(MEMORIES_TABLE)
+                    .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
+                // One reader for the whole scan, not one per row: this walks
+                // every live memory in the store.
+                //
+                // The captured scope is a placeholder and MUST stay unused:
+                // a rebuild spans every space in the store, so there is no one
+                // caller scope to assert, and every read below goes through
+                // `get_of_row`, which takes the keying from the row's own
+                // scope. A `get(id)` on this reader would check against
+                // namespace 0 and refuse everything.
+                let vectors = brain_metadata::VectorReader::open(
+                    &rtxn,
+                    metadata.subject_keys(),
+                    brain_metadata::RowScope::from_bytes(0, [0u8; 16]),
+                )
+                .map_err(|e| RebuildSourceError::Failed(format!("open vector reader: {e}")))?;
+                for entry in table
+                    .iter()
+                    .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
+                {
+                    let (key_guard, row_guard) = entry
+                        .map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
+                    let key = key_guard.value();
+                    if claim {
+                        claimed.insert(key);
+                    } else if claimed.contains(&key) {
+                        continue;
+                    }
+                    let row = row_guard.value();
+                    // A tombstoned (inactive) or hard-forgotten memory must not
+                    // re-enter the searchable graph. This is the durable live-row
+                    // filter used by the metadata source.
+                    if !row.is_active() || row.is_hard_forgotten() {
+                        continue;
+                    }
+                    // The vector lives in redb `memory_vectors`, written on the
+                    // ack path. A missing row means the memory has no stored
+                    // vector — skip rather than insert a zero vector that would
+                    // pollute nearest-neighbour scores.
+                    // Three states. `Ok(None)` is a memory with no stored
+                    // vector; an `Err` is a vector that is THERE and will not
+                    // open — an erased subject's embedding. Both skip the
+                    // row, because a rebuild must not abort over one erasure,
+                    // but only the second is logged: conflating them would
+                    // make a sealed class read as an absent one.
+                    let vec = match vectors
+                        .get_of_row(&row)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| {
+                            b.map(|b| decode_vector(&b).map_err(|e| e.to_string()))
+                                .transpose()
+                        }) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "brain_server::rebuild",
+                                memory_id = ?key,
+                                error = %e,
+                                "stored vector did not open; this row stays out of the rebuilt \
+                                 index",
+                            );
+                            continue;
+                        }
+                    };
+                    let mut v = [0.0_f32; D];
+                    // D == VECTOR_DIM in every shard monomorphisation; the min
+                    // guard keeps a mismatched const from panicking.
+                    let n = v.len().min(vec.len());
+                    v[..n].copy_from_slice(&vec[..n]);
+                    out.push((MemoryId::from_be_bytes(key), v));
                 }
-                let key = key_guard.value();
-                // The vector lives in redb `memory_vectors`, written on the
-                // ack path. A missing row means the memory has no stored
-                // vector — skip rather than insert a zero vector that would
-                // pollute nearest-neighbour scores.
-                let Some(vec) = get_artifact_vector(&rtxn, key) else {
-                    continue;
-                };
-                let mut v = [0.0_f32; D];
-                // D == VECTOR_DIM in every shard monomorphisation; the min
-                // guard keeps a mismatched const from panicking.
-                let n = v.len().min(vec.len());
-                v[..n].copy_from_slice(&vec[..n]);
-                out.push((MemoryId::from_be_bytes(key), v));
+                Ok(())
+            };
+            for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
+                scan(metadata, &mut claimed, &mut out, true)?;
             }
+            scan(&shard_store, &mut claimed, &mut out, false)?;
             Ok(out)
         })
     }
 }
 
 // ---------------------------------------------------------------------------
-// ArenaSpaceVectorSource — read a live memory's vector by arena slot.
+// ArenaSpaceVectorSource — the shard read path's presence marker.
 // ---------------------------------------------------------------------------
 
-/// Reads a live memory's full-precision vector out of the mmap'd arena
-/// by slot index + expected slot version.
+/// The shard read path's PRESENCE marker. It holds no vector and returns
+/// none.
 ///
-/// No production call site reads a vector through it. The semantic
-/// retriever takes this source only as a presence marker — `arena
-/// .is_some()` tells it the shard read path is active, which is what
-/// admits the single-space brute-force lane — and then resolves every
-/// vector from redb `memory_vectors`, because the arena holds nothing
-/// encoded in the current run. `vector_at` is exercised by tests only.
+/// The arena holds no embedding. Recovery stopped copying one into the
+/// mapping — a WAL record's embedding is sealed, and the arena is an mmap
+/// inside the snapshot set, so a decrypted copy there would put a plaintext
+/// payload in every Active space's snapshot. A slot carries occupancy, a
+/// slot version, an embedding-model fingerprint and timestamps, and nothing
+/// a reader could return.
 ///
-/// Holds an `Rc<RefCell<ArenaFile>>` shared with the main loop; the read
-/// takes a short immutable borrow, copies the vector, and releases it —
-/// no `.await` is held across the borrow. `!Send` by construction (the
-/// mmap), which is why it reaches the retriever as a borrowed
-/// `&dyn SpaceVectorSource`, never stored on the `Send + Sync` retriever.
-pub(crate) struct ArenaSpaceVectorSource {
-    arena: Rc<RefCell<ArenaFile>>,
-}
+/// What this type is still FOR: the semantic retriever reads
+/// `arena.is_some()` to decide that the shard read path is active, which is
+/// what admits the single-space brute-force lane. Every vector that lane
+/// scores comes from the sealed by-id row, which is the embedding's only
+/// durable home.
+///
+/// It takes the shared arena handle and drops it, so the shard's wiring is
+/// unchanged and nothing holds a borrow across an `.await`.
+pub(crate) struct ArenaSpaceVectorSource;
 
 impl ArenaSpaceVectorSource {
-    pub(crate) fn new(arena: Rc<RefCell<ArenaFile>>) -> Self {
-        Self { arena }
+    pub(crate) fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
+        Self
     }
 }
 
 impl SpaceVectorSource for ArenaSpaceVectorSource {
+    /// Always `None`: the arena carries no embedding.
+    ///
+    /// Returning `None` rather than the slot's zeroed bytes is the whole
+    /// point. A zero vector scores against every cue, so handing one back
+    /// would put a silent wrong answer on the brute-force lane where an
+    /// honest absence belongs.
     fn vector_at(
         &self,
-        slot: SlotIndex,
-        expected_version: SlotVersion,
+        _slot: SlotIndex,
+        _expected_version: SlotVersion,
     ) -> Option<[f32; VECTOR_DIM]> {
-        let arena = self.arena.borrow();
-        if slot >= arena.capacity_slots() {
-            return None;
-        }
-        let s = arena.slot(slot);
-        // A stale id (invariant #4), an unoccupied slot, or a
-        // tombstoned / hard-forgotten memory yields no vector — the
-        // candidate is dropped from the brute-force set.
-        if !s.is_occupied() || s.is_tombstoned() || s.is_hard_forgotten() {
-            return None;
-        }
-        if s.metadata.slot_version != expected_version {
-            return None;
-        }
-        // No per-read CRC. This mirrors `ArenaRebuildSource` — the only
-        // other vector-read path, which feeds every HNSW rebuild — so the
-        // two are consistent; verify-on-read is a deliberate non-goal on
-        // the hot brute-force lane. Copy element-wise: `Slot::vector` and
-        // the return type are both `[f32; VECTOR_DIM]` (384).
-        let mut v = [0.0_f32; VECTOR_DIM];
-        let n = v.len().min(s.vector.len());
-        v[..n].copy_from_slice(&s.vector[..n]);
-        Some(v)
+        None
     }
 }
 
@@ -429,6 +434,8 @@ impl WalRetentionSource for WalDirRetentionSource {
 ///     arena.bin       (copy of the arena at checkpoint time)
 ///     metadata.redb   (copy of the redb file under read txn)
 ///     hnsw.{graph,data,brain}   (SharedHnsw::save_snapshot output)
+///     entity_hnsw.{graph,data,brain}, hype_hnsw.{graph,data,brain},
+///     statement_hnsw.{graph,data,brain}, statement_question_hnsw.{graph,data,brain}
 ///     manifest.toml   ({ shard_uuid, durable_lsn, taken_at, ... })
 /// ```
 ///
@@ -436,7 +443,24 @@ impl WalRetentionSource for WalDirRetentionSource {
 /// msync arena → CHECKPOINT_END), copies the on-disk arena + metadata
 /// files, then asks the per-shard `SharedHnsw` to write its snapshot
 /// triple (`hnsw.graph` / `hnsw.data` / `hnsw.brain` per SD-4.5-1)
-/// into the same directory.
+/// into the same directory. Taking the snapshot advances the shard's durable
+/// point so retention can retire the bytes covered by that bound.
+///
+/// The checkpoint's `durable_lsn` is covered by the bundled `metadata.redb`:
+/// every record at or below it reached a successful redb commit, and that
+/// commit is in the copied redb file. Recovery replays the bundled WAL from
+/// `durable_lsn` forward. `arena.bin` is a derived at-rest image, never the
+/// sole home of anything recovery needs. A live memory's embedding is
+/// committed to redb `memory_vectors` on the ENCODE ack path, arena slot
+/// contents are materialised only by WAL replay, and every HNSW rebuild — at
+/// boot and at runtime — enumerates redb. A torn or stale arena image therefore
+/// costs nothing a rebuild from redb does not restore. The msync guarantees
+/// that every arena write made on the shard reactor before the checkpoint — the
+/// allocator's pending-write flags and the slot contents materialised by a
+/// previous replay — is on stable storage. Arena writes run only on the shard
+/// reactor, and the checkpoint sequence holds the reactor from the msync
+/// through the `durable_lsn` sample without awaiting, so the bytes msynced
+/// cover every write the sampled `durable_lsn` admits.
 pub(crate) struct ShardSnapshotSource {
     shard_uuid: [u8; 16],
     snapshots_root: PathBuf,
@@ -446,7 +470,18 @@ pub(crate) struct ShardSnapshotSource {
     arena: Rc<RefCell<ArenaFile>>,
     wal: Rc<RefCell<Option<Wal>>>,
     metadata: SharedMetadataDb,
+    /// Namespace→store resolution. The derived snapshots' currency proofs read
+    /// the per-namespace stores, never `metadata` above: that one holds the
+    /// namespace registry and no tenant row, so a proof taken over it would
+    /// certify an empty index as current and a restore would serve it.
+    /// Resolved at checkpoint time rather than held as a list, because a
+    /// namespace can be provisioned after the shard started.
+    tenant_stores: brain_planner::executor::context::NamespaceStores,
+    shard_root: PathBuf,
     hnsw: SharedHnsw,
+    /// The derived HNSW indexes whose snapshots ride in the same bundle as
+    /// the memory graph's.
+    derived: crate::shard::rebuild::DerivedIndexes,
     next_checkpoint_id: RefCell<u64>,
     /// The per-shard writer's redb-committed-LSN watermark. The
     /// checkpoint's `durable_lsn` must be this value (clamped to the
@@ -467,8 +502,10 @@ impl ShardSnapshotSource {
         arena: Rc<RefCell<ArenaFile>>,
         wal: Rc<RefCell<Option<Wal>>>,
         metadata: SharedMetadataDb,
+        tenant_stores: brain_planner::executor::context::NamespaceStores,
         hnsw: SharedHnsw,
         redb_committed_watermark: RedbCommittedWatermark,
+        derived: crate::shard::rebuild::DerivedIndexes,
     ) -> Self {
         // metadata.redb lives at the shard root; the WAL directory is a
         // sibling. Derive it through ShardPaths so the snapshot bundle's
@@ -477,6 +514,9 @@ impl ShardSnapshotSource {
             .parent()
             .map(|root| brain_storage::ShardPaths::at(root).wal_dir())
             .unwrap_or_else(|| metadata_path.clone());
+        let shard_root = metadata_path
+            .parent()
+            .map_or_else(|| metadata_path.clone(), std::path::Path::to_path_buf);
         // Resume the checkpoint counter past the highest snapshot id that
         // already exists on disk. Snapshot directory names *are* the id
         // (`snapshots/{id:020}`), and `reflink_or_copy` truncates an
@@ -493,7 +533,10 @@ impl ShardSnapshotSource {
             arena,
             wal,
             metadata,
+            tenant_stores,
+            shard_root,
             hnsw,
+            derived,
             next_checkpoint_id: RefCell::new(next_id),
             redb_committed_watermark,
         }
@@ -582,6 +625,7 @@ impl SnapshotSource for ShardSnapshotSource {
                     .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint begin: {e}")))?;
                 target_lsn_hint = wal.next_lsn().saturating_sub(1);
             }
+            self.metadata.note_checkpoint_begin(ckpt_id, started);
 
             // Step 3: msync arena (sync). Short mutex-style borrow.
             let arena_capacity_at_checkpoint = {
@@ -607,7 +651,13 @@ impl SnapshotSource for ShardSnapshotSource {
             let checkpoint_durable_lsn = self.redb_committed_watermark.load().min(target_lsn_hint);
 
             // Step 6: CHECKPOINT_END.
-            {
+            let end_payload = CheckpointEndPayload {
+                checkpoint_id: ckpt_id,
+                durable_lsn: checkpoint_durable_lsn,
+                arena_capacity: arena_capacity_at_checkpoint,
+            };
+            let completed_at = now_unix_nanos();
+            let end_lsn = {
                 let wal_guard = self.wal.borrow();
                 let wal = match wal_guard.as_ref() {
                     Some(w) => w,
@@ -617,16 +667,26 @@ impl SnapshotSource for ShardSnapshotSource {
                         ));
                     }
                 };
-                let payload = WalPayload::CheckpointEnd(CheckpointEndPayload {
-                    checkpoint_id: ckpt_id,
-                    durable_lsn: checkpoint_durable_lsn,
-                    arena_capacity: arena_capacity_at_checkpoint,
-                });
-                let record = WalRecord::from_typed(Lsn(0), 0, now_unix_nanos(), 0, &payload);
+                let record = WalRecord::from_typed(
+                    Lsn(0),
+                    0,
+                    completed_at,
+                    0,
+                    &WalPayload::CheckpointEnd(end_payload),
+                );
                 wal.append(record)
                     .await
-                    .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint end: {e}")))?;
-            }
+                    .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint end: {e}")))?
+                    .raw()
+            };
+
+            // The checkpoint becomes the recovery target here: the row is
+            // durable in metadata before the durable point it promises is
+            // reported, so WAL retention retires a segment only once every
+            // record in it is recoverable without the log.
+            self.metadata
+                .record_checkpoint_end(end_lsn, completed_at, &end_payload)
+                .map_err(|e| SnapshotSourceError::Failed(format!("record checkpoint end: {e}")))?;
 
             // 4. Lay out the snapshot directory.
             let snap_id = SnapshotId(ckpt_id);
@@ -635,11 +695,12 @@ impl SnapshotSource for ShardSnapshotSource {
                 SnapshotSourceError::Failed(format!("create_dir_all {}: {e}", dir.display()))
             })?;
 
-            // 5. Reflink arena.bin. msync_all already ran inside the
-            //    checkpoint sequence; the on-disk image at this instant
-            //    is consistent with the checkpoint's durable_lsn. The
-            //    reflink (FICLONE) shares blocks copy-on-write where the
-            //    filesystem supports it, falling back to a full copy.
+            // 5. Reflink arena.bin. The checkpoint-sequence msync has already
+            //    put every reactor-side arena write on disk. This image is a
+            //    derived copy; the bundle's authoritative record of the
+            //    checkpoint's durable_lsn is metadata.redb. The reflink
+            //    (FICLONE) shares blocks copy-on-write where the filesystem
+            //    supports it, falling back to a full copy.
             let arena_dst = dir.join("arena.bin");
             brain_storage::reflink_or_copy(&self.arena_path, &arena_dst).map_err(|e| {
                 SnapshotSourceError::Failed(format!(
@@ -740,6 +801,26 @@ impl SnapshotSource for ShardSnapshotSource {
             self.hnsw
                 .save_snapshot(&dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
                 .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
+            // The derived snapshots are caches over rows this bundle already
+            // captured, so a sweep that cannot be completed costs the bundle
+            // nothing but the snapshots: the restore rebuilds them from rows.
+            match crate::shard::rebuild::NamespaceSweep::complete(
+                &self.tenant_stores,
+                &self.shard_root,
+            ) {
+                Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
+                    &dir,
+                    self.shard_uuid,
+                    durable_lsn_for_hnsw,
+                    &stores,
+                    &self.derived,
+                ),
+                Err(reason) => tracing::debug!(
+                    %reason,
+                    "derived HNSW snapshots skipped: the per-namespace stores could not be \
+                     swept completely",
+                ),
+            }
 
             // 8. Manifest. The snapshot's LSN is the checkpoint's
             //    durable_lsn — the point recovery replays the bundled WAL
@@ -839,6 +920,53 @@ impl SnapshotSource for ShardSnapshotSource {
 }
 
 // ---------------------------------------------------------------------------
+// CheckpointBarrier — back the WAL's total-retention bound with the shard's
+// checkpoint.
+// ---------------------------------------------------------------------------
+
+/// The checkpoint a shard's log forces once its retained bytes outgrow
+/// `WalConfig::max_total_bytes`.
+///
+/// One log serves every namespace a shard owns, so a segment may be retired
+/// only once every record in it is reproducible from the data directory alone.
+/// Running the snapshot is what makes that true: it brackets the arena msync in
+/// CHECKPOINT_BEGIN / CHECKPOINT_END and lays down a verifiable bundle. The LSN
+/// reported back is the shard's redb-committed frontier — the highest WAL record
+/// whose state a restart finds in metadata without replay — so retention never
+/// retires a segment holding a record redb has not committed.
+pub(crate) struct ShardCheckpointBarrier {
+    snapshot: Arc<dyn SnapshotSource>,
+    redb_committed_watermark: RedbCommittedWatermark,
+}
+
+impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
+    fn checkpoint(&self) -> WalCheckpointFuture<'_> {
+        Box::pin(async move {
+            self.snapshot
+                .take_snapshot()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(self.redb_committed_watermark.load())
+        })
+    }
+}
+
+/// Install the checkpoint `wal` forces once it outgrows its retention bound.
+/// A shard installs exactly one barrier for the whole log, over the same
+/// snapshot source its snapshot worker drives, so one shared log shrinks on a
+/// single LSN rather than on whichever namespace checkpointed last.
+pub(crate) fn install_wal_checkpoint_barrier(
+    wal: &Wal,
+    snapshot: Arc<dyn SnapshotSource>,
+    redb_committed_watermark: RedbCommittedWatermark,
+) {
+    wal.install_checkpoint_barrier(Rc::new(ShardCheckpointBarrier {
+        snapshot,
+        redb_committed_watermark,
+    }));
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -871,8 +999,6 @@ fn dir_size_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
     use brain_embed::VECTOR_DIM;
     use brain_metadata::MetadataDb;
     use brain_storage::arena::ArenaFile;
@@ -880,11 +1006,23 @@ mod tests {
     use glommio::LocalExecutorBuilder;
     use tempfile::TempDir;
 
-    fn fresh_arena(dir: &std::path::Path, capacity_slots: u64) -> (ArenaFile, [u8; 16], PathBuf) {
-        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-        let path = dir.join("arena.bin");
-        let arena = ArenaFile::open(&path, uuid, capacity_slots).expect("ArenaFile::open");
-        (arena, uuid, path)
+    /// A namespace resolver over the same shard root the snapshot bundle uses.
+    ///
+    /// The derived-index snapshots' currency proofs read the per-namespace
+    /// stores under `ns/`, so the source needs the resolver and not just the
+    /// shard store. These bundle tests provision no namespace, so the sweep is
+    /// empty and the derived proofs are taken over no rows.
+    fn test_resolver(
+        metadata: &SharedMetadataDb,
+    ) -> brain_planner::executor::context::NamespaceStores {
+        let root = metadata.path().parent().map_or_else(
+            || metadata.path().to_path_buf(),
+            std::path::Path::to_path_buf,
+        );
+        brain_planner::executor::context::NamespaceStores::new(metadata.clone(), root)
+            .with_key_sources(std::sync::Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ))
     }
 
     fn glommio_run<F, Fut, T>(f: F) -> T
@@ -899,63 +1037,6 @@ mod tests {
         handle.join().expect("join glommio executor")
     }
 
-    // ---- ArenaRebuildSource ------------------------------------------------
-
-    #[test]
-    fn rebuild_source_skips_unoccupied_and_tombstoned() {
-        let tmp = TempDir::new().unwrap();
-        let tmp_path = tmp.path().to_path_buf();
-
-        let pairs = glommio_run(move || async move {
-            let (mut arena, _uuid, _path) = fresh_arena(&tmp_path, 8);
-            // Slot 0: occupied, non-tombstoned.
-            {
-                let s = arena.slot_mut(0);
-                s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
-                s.metadata.slot_version = 1;
-                s.vector[0] = 1.0;
-            }
-            // Slot 1: occupied + tombstoned → skip.
-            {
-                let s = arena.slot_mut(1);
-                s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED
-                    | brain_storage::arena::slot::flags::TOMBSTONED;
-                s.metadata.slot_version = 2;
-            }
-            // Slot 2: unoccupied → skip.
-            // Slot 3: occupied + hard-forgotten → skip.
-            {
-                let s = arena.slot_mut(3);
-                s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED
-                    | brain_storage::arena::slot::flags::HARD_FORGOTTEN;
-                s.metadata.slot_version = 3;
-            }
-            // Slot 4: occupied with vector data.
-            {
-                let s = arena.slot_mut(4);
-                s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
-                s.metadata.slot_version = 7;
-                s.vector[5] = 0.5;
-            }
-
-            let arena_cell = Rc::new(RefCell::new(arena));
-            let src: ArenaRebuildSource<{ VECTOR_DIM }> = ArenaRebuildSource::new(3, arena_cell);
-            src.snapshot_vectors().await
-        })
-        .expect("snapshot_vectors");
-
-        assert_eq!(pairs.len(), 2, "only slots 0 + 4 should be returned");
-        // Slot 0
-        let (mid0, _) = pairs.iter().find(|(m, _)| m.slot() == 0).unwrap();
-        assert_eq!(mid0.shard(), 3);
-        assert_eq!(mid0.version(), 1);
-        // Slot 4
-        let (mid4, v4) = pairs.iter().find(|(m, _)| m.slot() == 4).unwrap();
-        assert_eq!(mid4.shard(), 3);
-        assert_eq!(mid4.version(), 7);
-        assert!((v4[5] - 0.5).abs() < f32::EPSILON);
-    }
-
     // ---- RedbRebuildSource ------------------------------------------------
 
     /// The runtime rebuild source must enumerate the durable redb store, not
@@ -964,16 +1045,34 @@ mod tests {
     /// by WAL recovery). This proves the source returns exactly the live
     /// (active, vector-bearing) memories and skips tombstoned rows and rows
     /// with no stored vector.
+    ///
+    /// The rows are seeded in the **per-namespace** store, which is where the
+    /// writer puts them, and the shard store is left empty: a source reading
+    /// the shard store returns nothing and publishing that empties the memory
+    /// graph on the first maintenance rebuild.
     #[test]
     fn redb_rebuild_source_enumerates_live_same_run_memories() {
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
         use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
         use brain_ops::memory_artifact::put_memory_vector;
+        use brain_planner::executor::context::NamespaceStores;
 
         let tmp = TempDir::new().unwrap();
-        let md_path = tmp.path().join("metadata.redb");
-        let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
-        let metadata: SharedMetadataDb = Arc::new(md);
+        let shard_root = tmp.path().to_path_buf();
+        let md_path = brain_storage::ShardPaths::at(&shard_root).metadata_db();
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        let shard_store: SharedMetadataDb = Arc::new(md);
+        let resolver = NamespaceStores::new(shard_store.clone(), shard_root.clone())
+            .with_key_sources(std::sync::Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+        let metadata = resolver
+            .get(NamespaceId::SYSTEM)
+            .expect("the namespace store opens");
 
         let space: SpaceId = [0u8; 16].into();
         let row = |slot: u64| {
@@ -984,6 +1083,11 @@ mod tests {
                 SessionId(1),
                 slot,
                 1,
+                // No contributing end user and no credential chain in a
+                // fixture row: a delegated write names no subject, and the
+                // lowest tier is the one a replay can never raise.
+                None,
+                brain_core::TrustTier::Asserted,
                 MemoryKind::Episodic,
                 [0u8; 16],
                 0.5,
@@ -1016,21 +1120,69 @@ mod tests {
             }
             for (slot, first) in [(1u64, 0.25_f32), (2, 0.5), (3, 0.75)] {
                 let id = MemoryId::pack(0, slot, 1);
-                put_memory_vector(&wtxn, id.to_be_bytes(), &live_vec(first)).expect("seed vector");
+                put_memory_vector(
+                    &wtxn,
+                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+                        .expect("keying"),
+                    id.to_be_bytes(),
+                    &live_vec(first),
+                )
+                .expect("seed vector");
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        // The shard store is where WAL replay applies, so it holds two kinds
+        // of row and the rebuild must treat them differently.
+        //
+        // slot 9: replay-only — no namespace store has it, so it is the sole
+        //         home of a live memory and must be returned.
+        // slot 3: a replayed copy of a row the namespace store has TOMBSTONED,
+        //         which is what a FORGET after a restart leaves behind. The
+        //         namespace store's row wins, so this one must not resurrect it.
+        {
+            let wtxn = shard_store.write_txn().expect("write_txn");
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+                let replay_only = row(9);
+                let forgotten_live = row(3);
+                t.insert(&replay_only.memory_id_bytes, &replay_only)
+                    .unwrap();
+                t.insert(&forgotten_live.memory_id_bytes, &forgotten_live)
+                    .unwrap();
+            }
+            for (slot, first) in [(9u64, 0.9_f32), (3, 0.75)] {
+                let id = MemoryId::pack(0, slot, 1);
+                put_memory_vector(
+                    &wtxn,
+                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+                        .expect("keying"),
+                    id.to_be_bytes(),
+                    &live_vec(first),
+                )
+                .expect("seed vector");
             }
             wtxn.commit().expect("commit");
         }
 
         let pairs = glommio_run({
-            let metadata = metadata.clone();
+            let resolver = resolver.clone();
+            let shard_root = shard_root.clone();
             move || async move {
-                let src: RedbRebuildSource<{ VECTOR_DIM }> = RedbRebuildSource::new(metadata);
+                let src: RedbRebuildSource<{ VECTOR_DIM }> =
+                    RedbRebuildSource::new(resolver, shard_root);
                 src.snapshot_vectors().await
             }
         })
         .expect("snapshot_vectors");
 
-        assert_eq!(pairs.len(), 2, "only the two live vector-bearing memories");
+        assert_eq!(
+            pairs.len(),
+            3,
+            "the two live namespace rows plus the replay-only row"
+        );
         let (_m1, v1) = pairs
             .iter()
             .find(|(m, _)| m.slot() == 1)
@@ -1043,11 +1195,16 @@ mod tests {
         assert!((v2[0] - 0.5).abs() < f32::EPSILON);
         assert!(
             pairs.iter().all(|(m, _)| m.slot() != 3),
-            "tombstoned memory must be excluded"
+            "a memory tombstoned in its namespace store stays excluded, whatever the \
+             shard store's replayed copy says"
         );
         assert!(
             pairs.iter().all(|(m, _)| m.slot() != 4),
             "vectorless memory must be excluded"
+        );
+        assert!(
+            pairs.iter().any(|(m, _)| m.slot() == 9),
+            "a replay-only row is the sole home of a live memory and is rebuild input"
         );
     }
 
@@ -1060,7 +1217,11 @@ mod tests {
         std::fs::create_dir_all(&wal_dir).unwrap();
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
         let md_path = tmp.path().join("metadata.redb");
-        let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         let metadata: SharedMetadataDb = Arc::new(md);
 
         // The source's future returns are `!Send` (their trait dropped
@@ -1081,7 +1242,11 @@ mod tests {
         std::fs::create_dir_all(&wal_dir).unwrap();
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
         let md_path = tmp.path().join("metadata.redb");
-        let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         let metadata: SharedMetadataDb = Arc::new(md);
 
         glommio_run(move || async move {
@@ -1098,7 +1263,11 @@ mod tests {
         let wal_dir = tmp.path().join("wal");
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
         let md_path = tmp.path().join("metadata.redb");
-        let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         let metadata: SharedMetadataDb = Arc::new(md);
 
         let segs = glommio_run(move || async move {
@@ -1117,6 +1286,102 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].segment_id, 0);
         assert_eq!(segs[0].first_lsn, 1);
+    }
+
+    #[test]
+    fn wal_segments_are_retired_after_a_runtime_checkpoint() {
+        let tmp = TempDir::new().unwrap();
+        let snapshots_root = tmp.path().join("snapshots");
+        let arena_path = tmp.path().join("arena.bin");
+        let metadata_path = tmp.path().join("metadata.redb");
+        let wal_dir = tmp.path().join("wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
+        let metadata: SharedMetadataDb = Arc::new(
+            MetadataDb::open(&metadata_path)
+                .expect("MetadataDb::open")
+                .with_entity_keys(std::sync::Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        );
+
+        let (doomed, active_segment_seq) = glommio_run({
+            let metadata = metadata.clone();
+            let snapshots_root = snapshots_root.clone();
+            let arena_path = arena_path.clone();
+            let metadata_path = metadata_path.clone();
+            let wal_dir = wal_dir.clone();
+            move || async move {
+                let arena = ArenaFile::open(&arena_path, uuid, 64).expect("ArenaFile::open");
+                let arena_cell = Rc::new(RefCell::new(arena));
+                let wal = Wal::create_with_config(
+                    &wal_dir,
+                    uuid,
+                    WalConfig {
+                        max_segment_bytes: 16 * 1024,
+                        max_total_bytes: usize::MAX,
+                        ..WalConfig::default()
+                    },
+                )
+                .await
+                .expect("Wal::create_with_config");
+                for slot in 0..12 {
+                    wal.append(encode_record(slot)).await.expect("wal append");
+                }
+                let wal_cell = Rc::new(RefCell::new(Some(wal)));
+                let initial_segments = WalReader::open(&wal_dir, uuid)
+                    .expect("WalReader::open")
+                    .segments()
+                    .len();
+                assert!(
+                    initial_segments >= 3,
+                    "expected at least 3 WAL segments, got {initial_segments}"
+                );
+                let active_segment_seq = WalReader::open(&wal_dir, uuid)
+                    .expect("WalReader::open")
+                    .segments()
+                    .last()
+                    .expect("active segment")
+                    .segment_seq;
+                let (hnsw, _writer) =
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+                        .expect("SharedHnsw::new");
+                let src = ShardSnapshotSource::new(
+                    uuid,
+                    snapshots_root,
+                    arena_path,
+                    metadata_path,
+                    arena_cell,
+                    wal_cell.clone(),
+                    metadata.clone(),
+                    test_resolver(&metadata),
+                    hnsw,
+                    RedbCommittedWatermark::sealed_through(u64::MAX),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
+                );
+                src.take_snapshot().await.expect("take_snapshot");
+                let durable_lsn =
+                    brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
+                assert!(durable_lsn > 0);
+                let ret = WalDirRetentionSource::new(wal_dir.clone(), uuid, metadata);
+                let cp = ret.current_checkpoint().await.expect("checkpoint");
+                assert_eq!(cp.durable_lsn, durable_lsn);
+                let segs = ret.list_segments().await.expect("list segments");
+                let doomed = brain_workers::decide_deletions(&segs, cp, 0);
+                assert!(!doomed.is_empty(), "no segments selected from {segs:?}");
+                for id in &doomed {
+                    ret.delete_segment(*id).await.expect("delete segment");
+                }
+                (doomed, active_segment_seq)
+            }
+        });
+
+        for seq in &doomed {
+            assert!(!wal_dir.join(format!("{seq:010}.wal")).exists());
+        }
+        assert!(wal_dir
+            .join(format!("{active_segment_seq:010}.wal"))
+            .exists());
     }
 
     // ---- ShardSnapshotSource ----------------------------------------------
@@ -1140,8 +1405,34 @@ mod tests {
         std::fs::create_dir_all(&wal_dir).unwrap();
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
 
-        let md = brain_metadata::MetadataDb::open(&md_path).expect("MetadataDb::open");
+        let md = brain_metadata::MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         let metadata: SharedMetadataDb = std::sync::Arc::new(md);
+
+        // A non-empty `aids.cache` beside the row store, so the exclusion
+        // assertion below has something to exclude. Without a seeded file the
+        // test would pass on a shard that simply never derived an aid.
+        let aids_path = tmp.path().join(brain_metadata::AIDS_CACHE_FILE);
+        {
+            let aids = brain_metadata::AidsCache::open(&aids_path).expect("aids.cache");
+            let wtxn = aids.write_txn().expect("aid write txn");
+            brain_metadata::hype_vector_put(
+                &wtxn,
+                MemoryId::from_raw(1),
+                0,
+                &[0.25; brain_core::VECTOR_DIM],
+            )
+            .expect("aid put");
+            wtxn.commit().expect("aid commit");
+            assert_eq!(aids.len().expect("len"), 1);
+        }
+        assert!(
+            aids_path.is_file(),
+            "the aid cache is on disk beside the row store"
+        );
 
         let arena_path_cloned = arena_path.clone();
         let md_path_cloned = md_path.clone();
@@ -1196,12 +1487,14 @@ mod tests {
                     md_path_cloned,
                     arena_cell,
                     wal_cell.clone(),
-                    metadata,
+                    metadata.clone(),
+                    test_resolver(&metadata),
                     hnsw_shared,
                     // Watermark seeded past the WAL tail so this
                     // bundle-completeness test exercises the normal
                     // (all-committed) checkpoint path.
                     RedbCommittedWatermark::sealed_through(u64::MAX),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
 
                 let id = src.take_snapshot().await.expect("take_snapshot");
@@ -1265,6 +1558,48 @@ mod tests {
             );
         }
 
+        // §2's `aids.cache` is NOT in the bundle, at any depth, and the
+        // manifest does not name it.
+        //
+        // The exclusion is structural rather than a list to maintain: the
+        // bundle is built by NAMING the files it takes — `arena.bin`,
+        // `metadata.redb`, the WAL segments whose starting LSN is at or below
+        // the snapshot's, the HNSW triple and the derived snapshots — so a
+        // file nothing names is excluded by default and joining the set takes
+        // an edit to the code above. That is what **I2**'s declared set
+        // (`rows.redb` + `vectors.arena` + `archive/`) asks for, and it is why
+        // the aid vectors could be MOVED instead of sealed: a plaintext vector
+        // outside the snapshot set is not a snapshot's plaintext index.
+        let mut found: Vec<String> = Vec::new();
+        let mut stack = vec![snap_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("walk bundle") {
+                let entry = entry.expect("bundle entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.file_name().and_then(|n| n.to_str())
+                    == Some(brain_metadata::AIDS_CACHE_FILE)
+                {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a snapshot must carry no retrieval-aid cache, found {found:?}",
+        );
+        assert!(
+            !manifest
+                .files
+                .keys()
+                .any(|k| k.contains(brain_metadata::AIDS_CACHE_FILE)),
+            "the manifest must not name the aid cache: {:?}",
+            manifest.files.keys().collect::<Vec<_>>(),
+        );
+
         // Delete cleans the directory; the root persists.
         glommio_run({
             let metadata = metadata.clone();
@@ -1284,9 +1619,11 @@ mod tests {
                     md_path,
                     arena_cell,
                     wal_cell,
-                    metadata,
+                    metadata.clone(),
+                    test_resolver(&metadata),
                     hnsw_shared,
                     RedbCommittedWatermark::new(),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 src.delete_snapshot(SnapshotId(1))
                     .await
@@ -1296,6 +1633,154 @@ mod tests {
             }
         });
         assert!(snapshots_root.exists());
+    }
+
+    /// The snapshot's `durable_lsn` is reconstructible without the arena. A
+    /// memory whose vector is committed to redb but whose arena slot was never
+    /// materialised is still enumerable from redb, so the arena image the
+    /// checkpoint msyncs is never the sole home of a live vector.
+    ///
+    /// The enumeration reads the LIVE shard root rather than the bundle,
+    /// because the row is in the per-namespace store where the writer puts it
+    /// and `take_snapshot` reflinks only the shard root's own `metadata.redb`.
+    /// A bundle therefore carries no tenant row today; that is a gap in the
+    /// bundle, not a property of the rebuild source, and this test is about
+    /// the rebuild source.
+    #[test]
+    fn snapshot_bundle_reconstructs_vectors_from_redb_not_arena() {
+        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_ops::memory_artifact::put_memory_vector;
+        use brain_planner::executor::context::NamespaceStores;
+
+        let tmp = TempDir::new().unwrap();
+        let shard_root = tmp.path().to_path_buf();
+        let arena_path = tmp.path().join("arena.bin");
+        let md_path = brain_storage::ShardPaths::at(&shard_root).metadata_db();
+        let wal_dir = tmp.path().join("wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let snapshots_root = tmp.path().join("snapshots");
+        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
+
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        let shard_store: SharedMetadataDb = Arc::new(md);
+        let resolver = NamespaceStores::new(shard_store.clone(), shard_root.clone())
+            .with_key_sources(std::sync::Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+        let metadata = resolver
+            .get(NamespaceId::SYSTEM)
+            .expect("the namespace store opens");
+        let memory_id = MemoryId::pack(0, 3, 1);
+        {
+            let wtxn = metadata.write_txn().expect("write_txn");
+            let row = MemoryMetadata::new_active(
+                memory_id,
+                NamespaceId::SYSTEM,
+                SpaceId::from([0u8; 16]),
+                SessionId(1),
+                3,
+                1,
+                None,
+                brain_core::TrustTier::Asserted,
+                MemoryKind::Episodic,
+                [0u8; 16],
+                0.5,
+                8,
+                1_700_000_000_000_000_000,
+            );
+            {
+                let mut table = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+                table
+                    .insert(&row.memory_id_bytes, &row)
+                    .expect("insert memory metadata");
+            }
+            let mut v = vec![0.0_f32; VECTOR_DIM];
+            v[0] = 0.75;
+            put_memory_vector(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, memory_id)
+                    .expect("keying"),
+                memory_id.to_be_bytes(),
+                &v,
+            )
+            .expect("seed vector");
+            wtxn.commit().expect("commit");
+        }
+
+        let (snap_dir, durable_lsn) = glommio_run({
+            let arena_path = arena_path.clone();
+            let md_path = md_path.clone();
+            let snapshots_root = snapshots_root.clone();
+            let wal_dir = wal_dir.clone();
+            let shard_store = shard_store.clone();
+            let resolver = resolver.clone();
+            move || async move {
+                let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
+                let arena_cell = Rc::new(RefCell::new(arena));
+                let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
+                    .await
+                    .expect("Wal::create_with_config");
+                let wal_cell = Rc::new(RefCell::new(Some(wal)));
+                let (hnsw_shared, _hnsw_writer) =
+                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
+                        .expect("SharedHnsw::new");
+                let src = ShardSnapshotSource::new(
+                    uuid,
+                    snapshots_root.clone(),
+                    arena_path,
+                    md_path,
+                    arena_cell,
+                    wal_cell.clone(),
+                    shard_store.clone(),
+                    resolver,
+                    hnsw_shared,
+                    RedbCommittedWatermark::sealed_through(u64::MAX),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
+                );
+                let id = src.take_snapshot().await.expect("take_snapshot");
+                let durable_lsn =
+                    brain_storage::recovery::MetadataSink::durable_lsn(shard_store.as_ref());
+                let mut guard = wal_cell.borrow_mut();
+                if let Some(w) = guard.take() {
+                    w.shutdown().await.expect("Wal::shutdown");
+                }
+                (snapshots_root.join(format!("{:020}", id.0)), durable_lsn)
+            }
+        });
+
+        assert!(durable_lsn > 0, "the checkpoint must advance durable_lsn");
+        let bundled_arena =
+            ArenaFile::open(snap_dir.join("arena.bin"), uuid, 8).expect("open bundled arena");
+        for idx in 0..bundled_arena.capacity_slots() {
+            assert!(
+                !bundled_arena.slot(idx).is_occupied(),
+                "the arena contributed nothing to this checkpoint"
+            );
+        }
+
+        assert!(
+            snap_dir.join("metadata.redb").exists(),
+            "the bundle carries the shard store"
+        );
+        let pairs = glommio_run({
+            let resolver = resolver.clone();
+            let shard_root = shard_root.clone();
+            move || async move {
+                let src: RedbRebuildSource<{ VECTOR_DIM }> =
+                    RedbRebuildSource::new(resolver, shard_root);
+                src.snapshot_vectors().await
+            }
+        })
+        .expect("snapshot_vectors");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0.slot(), 3);
+        assert!((pairs[0].1[0] - 0.75).abs() < f32::EPSILON);
     }
 
     // ---- HIGH-1: snapshot-id resume across restart ------------------------
@@ -1333,7 +1818,11 @@ mod tests {
             let arena_path = tmp_path.join("arena.bin");
             let md_path = tmp_path.join("metadata.redb");
             let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-            let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
+            let md = MetadataDb::open(&md_path)
+                .expect("MetadataDb::open")
+                .with_entity_keys(std::sync::Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                ));
             let metadata: SharedMetadataDb = Arc::new(md);
             let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
             let arena_cell = Rc::new(RefCell::new(arena));
@@ -1347,9 +1836,11 @@ mod tests {
                 md_path,
                 arena_cell,
                 wal_cell,
-                metadata,
+                metadata.clone(),
+                test_resolver(&metadata),
                 hnsw_shared,
                 RedbCommittedWatermark::new(),
+                crate::shard::rebuild::DerivedIndexes::empty(),
             );
             // The next allocated checkpoint id is 4 → bundle #3 is safe.
             src.next_ckpt_id()
@@ -1375,13 +1866,21 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: [0xAB; 16],
-            text: "hello".to_string(),
-            vector: vec![0.5; VECTOR_DIM],
+            // Opaque bytes standing in for a seal the encode path made. This
+            // fixture drives the checkpoint / watermark tests, which care
+            // about record counts and LSNs and never about the payload.
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; VECTOR_DIM * 4 + 16],
+            vector_dims: u16::try_from(VECTOR_DIM).expect("VECTOR_DIM fits in u16"),
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Asserted),
+            content_hash: None,
         };
         WalRecord::from_typed(
             Lsn(0),
@@ -1408,7 +1907,11 @@ mod tests {
         let wal_dir = base.join("wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-        let md = MetadataDb::open(&md_path).expect("MetadataDb::open");
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         let metadata: SharedMetadataDb = Arc::new(md);
 
         let wm = RedbCommittedWatermark::sealed_through(watermark);
@@ -1438,9 +1941,11 @@ mod tests {
                     md_path,
                     arena_cell,
                     wal_cell.clone(),
-                    metadata,
+                    metadata.clone(),
+                    test_resolver(&metadata),
                     hnsw,
                     wm,
+                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 src.take_snapshot().await.expect("take_snapshot");
                 let mut g = wal_cell.borrow_mut();
@@ -1452,6 +1957,135 @@ mod tests {
         (tmp, wal_dir, uuid, arena_path)
     }
 
+    #[test]
+    fn crossing_the_total_bound_runs_the_shard_checkpoint() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let arena_path = base.join("arena.bin");
+        let metadata_path = base.join("metadata.redb");
+        let wal_dir = base.join("wal");
+        let snapshots_root = base.join("snapshots");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
+        let metadata: SharedMetadataDb = Arc::new(
+            MetadataDb::open(&metadata_path)
+                .expect("MetadataDb::open")
+                .with_entity_keys(std::sync::Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        );
+        let record_len = encode_record(0).encoded_len();
+        let cfg = WalConfig {
+            group_commit: brain_storage::wal::group_commit::GroupCommitConfig::default(),
+            max_segment_bytes: brain_storage::wal::segment::WAL_SEGMENT_HEADER_LEN + 2 * record_len,
+            max_total_bytes: 2 * brain_storage::wal::segment::WAL_SEGMENT_HEADER_LEN,
+        };
+
+        let snapshot_root_for_executor = snapshots_root.clone();
+        glommio_run(move || async move {
+            let arena = ArenaFile::open(&arena_path, uuid, 16).expect("ArenaFile::open");
+            let arena_cell = Rc::new(RefCell::new(arena));
+            let wal = Wal::create_with_config(&wal_dir, uuid, cfg)
+                .await
+                .expect("Wal::create_with_config");
+            let wal_cell = Rc::new(RefCell::new(Some(wal)));
+            let watermark = RedbCommittedWatermark::sealed_through(2);
+            let (hnsw, _writer) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let snapshot: Arc<dyn SnapshotSource> = Arc::new(ShardSnapshotSource::new(
+                uuid,
+                snapshot_root_for_executor,
+                arena_path,
+                metadata_path,
+                arena_cell,
+                wal_cell.clone(),
+                metadata.clone(),
+                test_resolver(&metadata),
+                hnsw,
+                watermark.clone(),
+                crate::shard::rebuild::DerivedIndexes::empty(),
+            ));
+            install_wal_checkpoint_barrier(
+                wal_cell.borrow().as_ref().unwrap(),
+                snapshot,
+                watermark,
+            );
+            for i in 0..6 {
+                wal_cell
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .append(encode_record(i))
+                    .await
+                    .expect("wal append");
+            }
+            let wal = wal_cell.borrow_mut().take().unwrap();
+            wal.shutdown().await.expect("Wal::shutdown");
+        });
+
+        let snapshot_dir = snapshots_root.join("00000000000000000001");
+        assert!(
+            snapshot_dir.join(MANIFEST_FILE).is_file(),
+            "crossing the log's total bound must run the shard's checkpoint"
+        );
+        assert!(
+            snapshot_dir.join("arena.bin").is_file(),
+            "crossing the log's total bound must write the checkpoint arena"
+        );
+    }
+
+    #[test]
+    fn the_barrier_reports_the_redb_committed_frontier() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let arena_path = base.join("arena.bin");
+        let metadata_path = base.join("metadata.redb");
+        let wal_dir = base.join("wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
+        let metadata: SharedMetadataDb = Arc::new(
+            MetadataDb::open(&metadata_path)
+                .expect("MetadataDb::open")
+                .with_entity_keys(std::sync::Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        );
+        let watermark = RedbCommittedWatermark::sealed_through(3);
+        glommio_run(move || async move {
+            let arena = ArenaFile::open(&arena_path, uuid, 16).expect("ArenaFile::open");
+            let arena_cell = Rc::new(RefCell::new(arena));
+            let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
+                .await
+                .expect("Wal::create_with_config");
+            let wal_cell = Rc::new(RefCell::new(Some(wal)));
+            let (hnsw, _writer) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let snapshot: Arc<dyn SnapshotSource> = Arc::new(ShardSnapshotSource::new(
+                uuid,
+                base.join("snapshots"),
+                arena_path,
+                metadata_path,
+                arena_cell,
+                wal_cell.clone(),
+                metadata.clone(),
+                test_resolver(&metadata),
+                hnsw,
+                watermark.clone(),
+                crate::shard::rebuild::DerivedIndexes::empty(),
+            ));
+            let barrier = ShardCheckpointBarrier {
+                snapshot,
+                redb_committed_watermark: watermark,
+            };
+            let lsn = brain_storage::wal::CheckpointBarrier::checkpoint(&barrier)
+                .await
+                .expect("checkpoint");
+            assert_eq!(lsn, 3);
+            let wal = wal_cell.borrow_mut().take().unwrap();
+            wal.shutdown().await.expect("Wal::shutdown");
+        });
+    }
+
     /// The gap: three writes are WAL-durable (LSN 1,2,3) but only the
     /// first has been committed to redb (watermark = 1). The periodic
     /// snapshot stamps CHECKPOINT_END while records 2 and 3 are still
@@ -1461,16 +2095,15 @@ mod tests {
     /// WAL-durable data.
     #[test]
     fn checkpoint_durable_lsn_is_redb_watermark_not_wal_tail() {
-        use brain_storage::recovery::MetadataSink;
+        use brain_storage::recovery::{RecoverySinks, RoutedInMemorySinks};
         let (_tmp, wal_dir, uuid, arena_path) = snapshot_with_watermark(3, 1);
 
         // Pass 1 (fresh sink): reads the CHECKPOINT_END record, which
         // carries durable_lsn = watermark.
         let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
-        let mut sink = brain_storage::recovery::InMemoryMetadataSink::new();
-        let (report1, _alloc) =
-            brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &mut sink)
-                .expect("recover pass 1");
+        let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+        let (report1, _alloc) = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
+            .expect("recover pass 1");
         assert_eq!(
             sink.durable_lsn(),
             1,
@@ -1488,17 +2121,17 @@ mod tests {
         // recovery REPLAYS the WAL-durable-but-redb-uncommitted records
         // rather than skipping them.
         let mut arena2 = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena 2");
-        let mut sink2 =
-            brain_storage::recovery::InMemoryMetadataSink::with_durable_lsn(sink.durable_lsn());
+        let sink2 = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+        sink2.set_durable_lsn(sink.durable_lsn());
         let (report2, _alloc2) =
-            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &mut sink2)
+            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
                 .expect("recover pass 2");
         assert!(
-            sink2.applied().contains_key(&2),
+            sink2.applied_everywhere().contains_key(&2),
             "LSN 2 (WAL-durable, redb-uncommitted) must be REPLAYED",
         );
         assert!(
-            sink2.applied().contains_key(&3),
+            sink2.applied_everywhere().contains_key(&3),
             "LSN 3 (WAL-durable, redb-uncommitted) must be REPLAYED",
         );
         assert_eq!(
@@ -1513,14 +2146,14 @@ mod tests {
     /// so recovery correctly skips the whole already-durable prefix.
     #[test]
     fn checkpoint_durable_lsn_advances_when_all_writes_committed() {
-        use brain_storage::recovery::MetadataSink;
+        use brain_storage::recovery::{RecoverySinks, RoutedInMemorySinks};
         // watermark = u64::MAX → "everything committed"; durable_lsn is
         // clamped to the WAL tail (the CHECKPOINT_BEGIN LSN, 4).
         let (_tmp, wal_dir, uuid, arena_path) = snapshot_with_watermark(3, u64::MAX);
 
         let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
-        let mut sink = brain_storage::recovery::InMemoryMetadataSink::new();
-        brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &mut sink).expect("recover");
+        let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+        brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink).expect("recover");
         // Three data records (1,2,3) + CHECKPOINT_BEGIN (4); the tail
         // sampled at BEGIN is 4, so the checkpoint advances there.
         assert_eq!(
@@ -1543,7 +2176,7 @@ mod tests {
     ///   and skips exactly the `watermark` truly-committed ones — never
     ///   silently dropping a WAL-durable record.
     fn assert_watermark_gap_replays(n_data: u64, watermark: u64) {
-        use brain_storage::recovery::MetadataSink;
+        use brain_storage::recovery::{RecoverySinks, RoutedInMemorySinks};
         assert!(
             (1..n_data).contains(&watermark),
             "gap case requires 1 <= watermark < n_data (got n_data={n_data}, watermark={watermark})",
@@ -1552,10 +2185,9 @@ mod tests {
 
         // Pass 1 (fresh sink): CHECKPOINT_END carries durable_lsn = watermark.
         let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
-        let mut sink = brain_storage::recovery::InMemoryMetadataSink::new();
-        let (report1, _alloc) =
-            brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &mut sink)
-                .expect("recover pass 1");
+        let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+        let (report1, _alloc) = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
+            .expect("recover pass 1");
         assert_eq!(
             sink.durable_lsn(),
             watermark,
@@ -1571,14 +2203,14 @@ mod tests {
         // Pass 2 (sink seeded with the checkpoint's durable_lsn): every
         // uncommitted record is replayed; exactly `watermark` are skipped.
         let mut arena2 = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena 2");
-        let mut sink2 =
-            brain_storage::recovery::InMemoryMetadataSink::with_durable_lsn(sink.durable_lsn());
+        let sink2 = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+        sink2.set_durable_lsn(sink.durable_lsn());
         let (report2, _alloc2) =
-            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &mut sink2)
+            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
                 .expect("recover pass 2");
         for lsn in (watermark + 1)..=n_data {
             assert!(
-                sink2.applied().contains_key(&lsn),
+                sink2.applied_everywhere().contains_key(&lsn),
                 "n_data={n_data}, watermark={watermark}: LSN {lsn} \
                  (WAL-durable, redb-uncommitted) must be REPLAYED",
             );
@@ -1624,5 +2256,33 @@ mod tests {
             let watermark = 1 + next() % (n_data - 1);
             assert_watermark_gap_replays(n_data, watermark);
         }
+    }
+
+    /// The arena source answers "no vector", whatever the slot says.
+    ///
+    /// Asserted against an arena slot deliberately made to look live —
+    /// occupied, right version, non-zero bytes in its vector field. A reader
+    /// that went to the mapping would return those bytes; this one must not,
+    /// because the arena is no longer where an embedding lives and a slot's
+    /// bytes are whatever the file was created with.
+    #[test]
+    fn the_arena_vector_source_returns_no_vector_for_a_live_slot() {
+        let tmp = TempDir::new().unwrap();
+        let arena_path = tmp.path().join("arena.bin");
+        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
+        let mut arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
+        {
+            let s = arena.slot_mut(3);
+            s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
+            s.metadata.slot_version = 1;
+            s.vector[0] = 0.25;
+            s.refresh_crc();
+        }
+        let source = ArenaSpaceVectorSource::new(Rc::new(RefCell::new(arena)));
+        assert!(
+            source.vector_at(3, 1).is_none(),
+            "the arena holds no embedding, and a zeroed or stale slot read as \
+             one would score against every cue",
+        );
     }
 }

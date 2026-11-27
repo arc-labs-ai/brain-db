@@ -17,9 +17,9 @@
 //! disk, and the published image carries no such weights. Enabling it
 //! without them is not a degradation to RRF-only ranking: the shard
 //! fails to spawn with `CrossEncoderInitFailed`. Left disabled — the
-//! default — an opt-in rerank request is refused with
-//! `CapabilityNotEnabled`, and `GET_CAPABILITIES` reports
-//! `rerank: false`.
+//! default — every recall orders by RRF alone and no request is
+//! refused, and `GET_CAPABILITIES` reports `rerank: false` so a client
+//! knows whether the results it holds were reranked.
 
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 #![forbid(unsafe_code)]

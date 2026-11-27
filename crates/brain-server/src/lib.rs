@@ -21,6 +21,8 @@ pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod network;
 #[cfg(target_os = "linux")]
+pub mod residency;
+#[cfg(target_os = "linux")]
 pub mod shard;
 pub mod storage_layout;
 
@@ -99,15 +101,6 @@ pub fn run() -> ExitCode {
     }
     .install();
 
-    // Same one-shot install for the precision-decision tuning from `[precision]`.
-    // Defaults are no-ops, so an uncalibrated deploy shapes answers exactly as
-    // before; a fitted calibration makes None reachable and Many minimal.
-    let _ = brain_core::PrecisionTuning {
-        commit_min_support: cfg.precision.commit_min_support,
-        many_min_support: cfg.precision.many_min_support,
-    }
-    .install();
-
     // The egress policy every provider and embedder client in this process is
     // built over. Installed before any client exists, because a client built
     // earlier carries the unwidened policy and reaches no private range the
@@ -152,20 +145,20 @@ pub fn run() -> ExitCode {
     }
     let cfg = cfg;
 
-    // Settle how wide a single embedding forward pass may fan out, now that
-    // the shard count is known and before the model loads or any shard spawns.
-    // The embed is 95.7% of client-visible write latency, and both the Rayon
-    // pool that runs gemm and candle's own matmul split size themselves from
-    // the host's core count unless told otherwise — which on a ten-core
-    // machine running nine shards had every shard's embed asking for all ten
-    // cores and measured a 46.0 ms p50 against 20.7 ms when one pass took one
-    // core. Nothing reads the setting until a shard first embeds and nothing
-    // re-reads it after, so this is the only point at which it can be written.
-    let embed_threads = machine::install_embed_thread_width(cfg.storage.shards());
+    // Settle how wide a single in-process model's forward pass may fan out,
+    // now that the shard count is known and before any model loads or any
+    // shard spawns. Both the Rayon pool that runs gemm and candle's own matmul
+    // split size themselves from the host's core count unless told otherwise —
+    // which on a ten-core machine running nine shards had every shard's pass
+    // asking for all ten cores and measured a 46.0 ms p50 against 20.7 ms when
+    // one pass took one core. Nothing reads the setting until a shard first
+    // runs a model and nothing re-reads it after, so this is the only point at
+    // which it can be written.
+    let model_threads = machine::install_model_thread_width(cfg.storage.shards());
     tracing::info!(
-        threads = embed_threads,
+        threads = model_threads,
         shards = cfg.storage.shards(),
-        "embedding fan-out sized against the shard count"
+        "model fan-out sized against the shard count"
     );
 
     // RLIMIT_MEMLOCK is a runtime property of the container. Glommio's
@@ -298,12 +291,13 @@ pub fn run() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     {
-        // Load the embedding model once at process startup. The same
-        // CachingDispatcher Arc is cloned into each shard executor so
-        // the ~130 MiB BGE weights live in memory exactly once
-        // regardless of shard count. We fail-stop here when the model
-        // is missing — the substrate has no honest fallback that still
-        // produces meaningful recall results.
+        // Probe the embedding endpoint once at process startup and bind the
+        // arena to the vector space it answered in. The same
+        // CachingDispatcher Arc is cloned into each shard executor, so one
+        // cache and one bound space serve every shard. A deployment whose
+        // endpoint cannot be reached or whose space has moved fails to start
+        // — the substrate has no honest fallback that still produces
+        // meaningful recall results.
         // The embedding cache holds one vector per cued text for the whole
         // process, so its budget is the share undivided rather than a slice
         // per shard.
@@ -320,10 +314,14 @@ pub fn run() -> ExitCode {
                 Err(e) => {
                     eprintln!("error: failed to initialise embedder: {e}");
                     eprintln!();
-                    eprintln!("brain-server requires a BERT-shaped embedding model on disk.");
-                    eprintln!("To install BGE-small-en-v1.5:");
-                    eprintln!("  ./.devcontainer/bootstrap-model.sh");
-                    eprintln!("Or set BRAIN_EMBED_MODEL_DIR=/path/to/model");
+                    eprintln!(
+                        "brain-server embeds through one OpenAI-compatible endpoint, declared \
+                         in `[embedder]`:"
+                    );
+                    eprintln!("  kind     = \"openai\"");
+                    eprintln!("  base_url = \"https://api.openai.com/v1\"");
+                    eprintln!("  model    = \"text-embedding-3-small\"");
+                    eprintln!("  key_env  = \"BRAIN_EMBED_OPENAI_KEY\"   # or key_file");
                     return ExitCode::FAILURE;
                 }
             };
@@ -439,11 +437,9 @@ mod linux_main {
         /// What every shard embeds through.
         pub dispatcher: Arc<dyn brain_embed::Dispatcher>,
         /// The space the arena is bound to, measured from the endpoint's own
-        /// rows and recorded in the data directory. `None` on a deployment
-        /// embedding on the shard's own CPU: no endpoint was probed, so no
-        /// tenant embedding credential can be registered against a measured
-        /// space and every tenant embeds on the operator's model.
-        pub identity: Option<brain_llm::VectorSpaceIdentity>,
+        /// rows and recorded in the data directory. Every shard and every
+        /// tenant embedding credential is held to it.
+        pub identity: brain_llm::VectorSpaceIdentity,
     }
 
     /// Errors surfaced by [`build_dispatcher`]. Hand-rolled `Display`
@@ -451,11 +447,6 @@ mod linux_main {
     /// error never crosses a library boundary.
     #[derive(Debug)]
     pub enum EmbedderInitError {
-        ResolvePath(String),
-        MissingFile {
-            expected: std::path::PathBuf,
-        },
-        Load(String),
         /// The hosted embedder's key could not be read from the source the
         /// config names. Carries the refusal, which names the entry and the
         /// variable or the path, and never what was read from it.
@@ -477,11 +468,6 @@ mod linux_main {
     impl std::fmt::Display for EmbedderInitError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::ResolvePath(e) => write!(f, "resolve model path: {e}"),
-                Self::MissingFile { expected } => {
-                    write!(f, "missing required model file: {}", expected.display())
-                }
-                Self::Load(e) => write!(f, "load model: {e}"),
                 Self::MissingApiKey(e) => write!(f, "read the embedding provider key: {e}"),
                 Self::Endpoint(e) => write!(f, "{e}"),
                 Self::ProbeRefused(e) => write!(f, "the embedding endpoint was refused: {e}"),
@@ -502,35 +488,27 @@ mod linux_main {
 
     /// Build the embedder this deployment configured, behind a
     /// `CachingDispatcher` bounded to `cache_bytes` so process-wide repeated
-    /// query embeds skip the model.
+    /// query embeds skip the endpoint.
     ///
     /// The cache covers single cue texts only — `embed_batch` is a
     /// passthrough — so the write path, which embeds through the batch
-    /// window, reaches the model on every memory. On a hosted embedder that
-    /// means every write is a billed call.
-    ///
+    /// window, reaches the endpoint on every memory, and every write is a
+    /// billed call.
     pub fn build_dispatcher(
         cfg: &super::config::EmbedderConfig,
         data_dir: &std::path::Path,
         cache_bytes: u64,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
-        match cfg {
-            super::config::EmbedderConfig::Local(_) => Ok(BoundEmbedder {
-                dispatcher: build_local_dispatcher(cfg, cache_bytes)?,
-                identity: None,
-            }),
-            super::config::EmbedderConfig::Openai(openai) => {
-                let endpoint = openai
-                    .endpoint()
-                    .map_err(|e| EmbedderInitError::Endpoint(e.to_string()))?;
-                let transport: Arc<dyn brain_llm::EmbedTransport> =
-                    Arc::new(brain_llm::ReqwestTransport::new(
-                        brain_llm::Provider::OpenAi.name(),
-                        brain_llm::OpenAiEmbeddings::AUTH,
-                    ));
-                build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport)
-            }
-        }
+        let super::config::EmbedderConfig::Openai(openai) = cfg;
+        let endpoint = openai
+            .endpoint()
+            .map_err(|e| EmbedderInitError::Endpoint(e.to_string()))?;
+        let transport: Arc<dyn brain_llm::EmbedTransport> =
+            Arc::new(brain_llm::ReqwestTransport::new(
+                brain_llm::Provider::OpenAi.name(),
+                brain_llm::OpenAiEmbeddings::AUTH,
+            ));
+        build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport)
     }
 
     /// The hosted path over a supplied transport.
@@ -666,36 +644,8 @@ mod linux_main {
         let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
         Ok(BoundEmbedder {
             dispatcher: Arc::new(brain_embed::CachingDispatcher::new(api, cache_bytes)),
-            identity: Some(identity),
+            identity,
         })
-    }
-
-    /// Resolve the local embedder model to a directory, verify the three
-    /// required model files are present, and load the BERT weights once.
-    fn build_local_dispatcher(
-        cfg: &super::config::EmbedderConfig,
-        cache_bytes: u64,
-    ) -> Result<Arc<dyn brain_embed::Dispatcher>, EmbedderInitError> {
-        let model_dir = cfg
-            .resolve_model_dir()
-            .map_err(|e| EmbedderInitError::ResolvePath(e.to_string()))?;
-
-        // Friendly pre-check: the loader would fail with a candle /
-        // tokenizers diagnostic that doesn't help operators figure out
-        // which file is missing. Surface the path ourselves.
-        for required in ["config.json", "tokenizer.json", "model.safetensors"] {
-            let p = model_dir.join(required);
-            if !p.exists() {
-                return Err(EmbedderInitError::MissingFile { expected: p });
-            }
-        }
-
-        let embed_cfg = brain_embed::EmbedderConfig::new(model_dir);
-        let handle = brain_embed::ModelHandle::load(&embed_cfg)
-            .map_err(|e| EmbedderInitError::Load(e.to_string()))?;
-        let cpu = brain_embed::CpuDispatcher::new(handle);
-        let cached = brain_embed::CachingDispatcher::new(cpu, cache_bytes);
-        Ok(Arc::new(cached))
     }
 
     pub fn run(
@@ -735,10 +685,30 @@ mod linux_main {
             }
         };
 
+        // This deployment's key material, shared by every shard. Opened
+        // before any shard spawns for the same reason the credential store
+        // is: a keystore that is configured and will not open means a
+        // rollback, an unreachable destruction-log replica or a key the ring
+        // cannot unwrap, and the server stops here with the reason rather
+        // than per write later.
+        let key_sources = match open_key_sources(&cfg) {
+            Ok(k) => k,
+            Err(detail) => {
+                tracing::error!(detail = %detail, "refusing to start");
+                return ExitCode::FAILURE;
+            }
+        };
+
         // Spawn one Glommio shard per `cfg.storage.shard_count`,
         // then build a `Topology` (shards + `RoutingTable` + `ServerCapabilities`)
         // and feed it into the `ConnectionListener`.
-        let (shards, joiners) = match spawn_shards(&cfg, &summarizer, &embedder, &credentials) {
+        let (shards, joiners) = match spawn_shards(
+            &cfg,
+            &summarizer,
+            &embedder,
+            &credentials,
+            key_sources.clone(),
+        ) {
             Ok(pair) => pair,
             Err(rc) => return rc,
         };
@@ -872,6 +842,7 @@ mod linux_main {
                     Arc::new(cfg.clone()),
                     request_metrics.clone(),
                     topology.auth_store.clone(),
+                    key_sources.clone(),
                 )
                 .with_reload(config_path, {
                     let h = log_handle.clone();
@@ -1005,11 +976,49 @@ mod linux_main {
     /// Spawn one shard per `cfg.storage.shard_count`. Returns the
     /// cloneable `Vec<ShardHandle>` for the listener + the `Vec<ShardJoiner>`
     /// to await on shutdown.
+    /// Open this deployment's key material.
+    ///
+    /// Shared by every shard: a space key is one answer per `(namespace,
+    /// space)` and every shard that touches that space must unwrap the same
+    /// one. The destruction log's write-once replica is shared for the same
+    /// reason — one keystore chain per deployment, under one custody.
+    ///
+    /// `None` is the **no key material** state. It is not a failure to start:
+    /// memories, statements and recall all work without the entity graph, so
+    /// a deployment that has not configured a keystore serves what it can and
+    /// refuses the rest, naming the cause here at boot and again at every
+    /// shard. A keystore that IS configured and will not open is fatal: it
+    /// means a rollback, an unreachable replica or a key the ring cannot
+    /// unwrap, and serving past any of those is what §9a's open rule exists
+    /// to prevent.
+    fn open_key_sources(
+        cfg: &Config,
+    ) -> Result<Option<Arc<crate::shard::keys::KeystoreKeySources>>, String> {
+        match crate::shard::keys::open(
+            &cfg.keystore,
+            &cfg.storage.data_dir,
+            cfg.llm.credentials.kek.as_deref(),
+        ) {
+            Ok(sources) => Ok(Some(Arc::new(sources))),
+            Err(crate::shard::keys::KeystoreSourceError::NotConfigured) => {
+                tracing::error!(
+                    target: "brain_server::keys",
+                    "no key material is configured: this deployment provisions no space, \
+                     mints no key and serves no entity graph. Memories, statements and \
+                     recall are unaffected. Set [keystore] dir and [keystore] replica_dir.",
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn spawn_shards(
         cfg: &Config,
         summarizer: &Arc<dyn brain_workers::Summarizer>,
         embedder: &BoundEmbedder,
         credentials: &Arc<brain_metadata::llm_credential::LlmCredentialAccess>,
+        key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let dispatcher = &embedder.dispatcher;
         let shard_count = cfg.storage.shards();
@@ -1024,7 +1033,7 @@ mod linux_main {
             // credential is registered against a measured space, and a
             // tenant's dispatcher reports this deployment's own fingerprint
             // so the stamp and the vector it stamps agree by construction.
-            spawn_cfg.embedding_identity = embedder.identity.clone();
+            spawn_cfg.embedding_identity = Some(embedder.identity.clone());
             // Ferry `[hnsw]` into the shard's index. Until this existed the
             // section reached only a metrics label, so an operator who tuned
             // `ef_search` got no change in behaviour.
@@ -1041,6 +1050,13 @@ mod linux_main {
                 extractor_max_tokens: Some(cfg.extractors.llm.max_tokens),
                 credentials: Some(credentials.clone()),
             };
+            // Every shard resolves a namespace's key sources through the one
+            // deployment keystore, for the same reason it resolves credentials
+            // through one store: there is one answer per namespace and all
+            // shards must agree on it.
+            spawn_cfg.key_sources = key_sources
+                .clone()
+                .map(|s| s as Arc<dyn brain_planner::executor::context::NamespaceKeySources>);
             // Ferry the operator's `[workers.auto_edge]`
             // overrides into the per-shard spawn config so the
             // AutoEdgeWorker registers with the configured knobs
@@ -1293,6 +1309,19 @@ mod linux_main {
         cfg: &Config,
     ) -> Result<Option<std::sync::Arc<tokio_rustls::rustls::ServerConfig>>, ExitCode> {
         if !cfg.server.tls.enabled {
+            // A cleartext listener protects nothing that leaves the host:
+            // the API key a client presents at AUTH, and every memory it
+            // then reads or writes, cross the network readable. A loopback
+            // listener has no such hop.
+            if !cfg.server.listen_addr.ip().is_loopback() {
+                tracing::warn!(
+                    listen_addr = %cfg.server.listen_addr,
+                    "data plane is cleartext on a non-loopback address: API keys and memory \
+                     contents cross the network unprotected. Set server.tls.enabled with \
+                     server.tls.cert and server.tls.key, or terminate TLS in front of this \
+                     listener."
+                );
+            }
             return Ok(None);
         }
         let cert = match cfg.server.tls.cert.as_ref() {
@@ -1508,9 +1537,7 @@ mod linux_main {
             data_dir: &std::path::Path,
             transport: Arc<ScriptedTransport>,
         ) -> Result<BoundEmbedder, EmbedderInitError> {
-            let crate::config::EmbedderConfig::Openai(entry) = cfg else {
-                panic!("a declared endpoint")
-            };
+            let crate::config::EmbedderConfig::Openai(entry) = cfg;
             let endpoint = entry.endpoint().expect("a well-formed endpoint");
             build_api_dispatcher(
                 entry,
@@ -1544,8 +1571,8 @@ mod linux_main {
                 ),
             );
             assert_eq!(
-                built.identity.as_ref(),
-                Some(&measured_identity(brain_embed::VECTOR_DIM, 0)),
+                built.identity,
+                measured_identity(brain_embed::VECTOR_DIM, 0),
                 "the bound identity reaches every shard",
             );
         }
@@ -1600,7 +1627,7 @@ mod linux_main {
                 Ok(_) => panic!("an endpoint that ignores dimensions must refuse the boot"),
                 Err(e) => e.to_string(),
             };
-            assert!(err.contains("384"), "{err}");
+            assert!(err.contains(&brain_embed::VECTOR_DIM.to_string()), "{err}");
             assert!(err.contains("1536"), "{err}");
         }
 
@@ -1724,9 +1751,7 @@ mod linux_main {
                 "http://api.betterrate.staging.scalerailabs.com/v1",
                 key_at(dir.path(), "sk-not-a-real-key"),
             );
-            let crate::config::EmbedderConfig::Openai(entry) = &cfg else {
-                panic!("a declared endpoint")
-            };
+            let crate::config::EmbedderConfig::Openai(entry) = &cfg;
             let err = entry.endpoint().expect_err("cleartext").to_string();
             assert!(err.contains("cleartext"), "{err}");
         }
@@ -1756,7 +1781,7 @@ mod linux_main {
                 bound.identity,
                 measured_identity(brain_embed::VECTOR_DIM, 0)
             );
-            assert_eq!(built.identity, Some(bound.identity));
+            assert_eq!(built.identity, bound.identity);
         }
 
         /// The change this scheme exists for. A self-hosted endpoint serving
@@ -1821,17 +1846,6 @@ mod linux_main {
                 "the refusal must name the space the endpoint serves: {err}",
             );
             assert!(err.contains("cosine"), "{err}");
-        }
-
-        /// A deployment that declares no endpoint reads none, which is what an
-        /// image with no provider account does. It binds no vector space, so
-        /// no tenant embedding credential can be registered against one.
-        #[test]
-        fn a_deployment_with_no_fallback_reaches_no_endpoint() {
-            let cfg = crate::config::EmbedderConfig::Local(crate::config::LocalEmbedderConfig {
-                model: "bge-small-en-v1.5".to_owned(),
-            });
-            assert!(cfg.is_local());
         }
     }
 }

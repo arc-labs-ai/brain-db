@@ -35,5 +35,28 @@
   ],
   "txn_id": null,
   "trace": true,
-  "scope": "Space"
+  "scope": "Space",
+  "want": 0,
+  "resolved_cell": {
+    "subject": [
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68
+    ],
+    "predicate": "acme:sky_color"
+  },
+  "claims_cursor": []
 }

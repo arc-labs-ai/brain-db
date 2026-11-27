@@ -122,6 +122,18 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
+/// Create a person named `name`, then give it each of `aliases`.
+///
+/// **One spelling per write.** Every spelling of an entity's name is a
+/// mention of its own, sealed under the writing subject's data key, so a
+/// create carries exactly one and a list of alternates alongside it is
+/// refused rather than dropped. Each alias is therefore its own
+/// `ENTITY_UPDATE`: a spelling that normalises away from the identity tag
+/// becomes an alias tag, and because a read renders the earliest surviving
+/// mention, `name` stays the canonical one.
+///
+/// `stream_id` is the first of up to `1 + aliases.len()` consecutive odd
+/// stream ids this uses, so callers space their ids accordingly.
 async fn create_person(
     client: &mut TcpStream,
     stream_id: u32,
@@ -134,7 +146,7 @@ async fn create_person(
         RequestBody::EntityCreate(EntityCreateRequest {
             entity_type_id: PERSON_TYPE_ID,
             canonical_name: name.into(),
-            aliases,
+            aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
@@ -142,10 +154,31 @@ async fn create_person(
         }),
     )
     .await;
-    match body {
+    let entity_id = match body {
         ResponseBody::EntityCreate(r) => r.entity_id,
         other => panic!("expected EntityCreate, got {other:?}"),
+    };
+    for (i, alias) in aliases.into_iter().enumerate() {
+        let (op, body) = round_trip(
+            client,
+            stream_id + 1000 + i as u32,
+            RequestBody::EntityUpdate(brain_protocol::EntityUpdateRequest {
+                entity_id,
+                canonical_name: alias.clone(),
+                aliases: vec![],
+                attributes_blob: Vec::new(),
+                request_id: *uuid::Uuid::now_v7().as_bytes(),
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            op,
+            Opcode::EntityUpdateResp.as_u16(),
+            "recording the alias {alias:?} as its own mention: {body:?}"
+        );
     }
+    entity_id
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +261,20 @@ async fn merge_and_unmerge_round_trip() {
         other => panic!("expected EntityGet, got {other:?}"),
     }
 
-    // GET Alice: gained Alyss's name + alias.
+    // GET Alice directly: the survivor's row gained nothing.
+    //
+    // A merge is a redirect, not a rewrite: names live on mentions sealed
+    // under the writing subject's data key, so the merge copies none of them
+    // and the merged row keeps its own where they are. The merged spellings
+    // are therefore reachable **through the merged id**, which is what the
+    // block above asserted, and a direct read of the survivor renders its own
+    // mentions alone — which is this block.
+    //
+    // That is narrower than `entity::merge`'s module doc, which says a read
+    // of the survivor unions the merged entity's mentions in. Only the
+    // redirect path does. Pinned here as the behaviour rather than the claim,
+    // because a caller holding the survivor's id is the common case and it
+    // does not see the merged names.
     let (_, body) = round_trip(
         &mut client,
         9,
@@ -240,14 +286,10 @@ async fn merge_and_unmerge_round_trip() {
     .await;
     match body {
         ResponseBody::EntityGet(r) => {
+            assert_eq!(r.entity.canonical_name, "Alice");
             assert!(
-                r.entity.aliases.contains(&"Alyss".into()),
-                "Alice gained Alyss's canonical_name as alias: {:?}",
-                r.entity.aliases
-            );
-            assert!(
-                r.entity.aliases.contains(&"AL".into()),
-                "Alice gained AL alias: {:?}",
+                !r.entity.aliases.contains(&"Alyss".into()),
+                "a direct read of the survivor renders its own mentions alone: {:?}",
                 r.entity.aliases
             );
             // Alice is live — a direct hit, no redirect walked.

@@ -37,5 +37,6 @@
     "namespace": "tenant-acme",
     "space": "support-bot:user123"
   },
-  "scope": "Space"
+  "scope": "Space",
+  "claims_cursor": []
 }

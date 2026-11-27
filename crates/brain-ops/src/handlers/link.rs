@@ -91,8 +91,9 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
         created_at_unix_nanos: created_at,
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
 
     // Project the single PhaseAck back into the wire shape.
@@ -117,7 +118,7 @@ fn peek_link_state(
     target: MemoryId,
     kind: EdgeKind,
 ) -> Result<(bool, bool, bool), OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let mem_t = rtxn
@@ -130,18 +131,15 @@ fn peek_link_state(
     // NotFound-shaped leniency as a genuinely missing id (no create, no
     // existence oracle over foreign ids). Mirrors the read paths; the apply
     // layer re-checks inside the write txn as the authoritative guard.
-    let caller_ns = ctx.executor.caller_namespace.raw();
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+    let caller =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let owned = |id: MemoryId| -> bool {
         mem_t
             .get(id.to_be_bytes())
             .ok()
             .flatten()
-            .map(|g| {
-                let m = g.value();
-                m.namespace_id == caller_ns && m.space_id_bytes == caller_space
-            })
-            .unwrap_or(false)
+            .map(|g| g.value())
+            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
     };
     let src_exists = owned(source);
     let tgt_exists = owned(target);
@@ -212,8 +210,12 @@ pub async fn handle_unlink(
 
     // Peek the edge to compute `removed`: the wire response needs to
     // distinguish a real delete from a no-op, and apply_unlink doesn't
-    // surface it on its phase ack.
-    let removed = peek_edge_exists(ctx, source, target, kind)?;
+    // surface it on its phase ack. The peek is scoped the way the apply
+    // guard is, so an edge the caller does not own reports `removed: false`
+    // — the answer an absent edge gets — and the flag is never an existence
+    // oracle over another tenant's graph.
+    let removed =
+        caller_owns_endpoints(ctx, source, target)? && peek_edge_exists(ctx, source, target, kind)?;
 
     let phase = Phase::Unlink {
         from: NodeRef::Memory(source),
@@ -221,8 +223,9 @@ pub async fn handle_unlink(
         kind: EdgeKindRef::Builtin(kind),
         disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
     debug_assert!(matches!(ack.single_phase(), PhaseAck::Unlinked));
     Ok(UnlinkResponse {
@@ -231,6 +234,38 @@ pub async fn handle_unlink(
         kind: EdgeKindWire::from(kind),
         removed,
     })
+}
+
+/// `true` when the caller's `(namespace, space)` owns the memory rows behind
+/// both edge endpoints. An endpoint that is missing, or owned by another
+/// tenant, answers `false` — the same answer, so a caller learns nothing
+/// about ids outside its own scope. UNLINK uses this to decide whether the
+/// edge is its to report on at all; the apply layer re-asks inside the write
+/// txn as the authoritative guard.
+fn caller_owns_endpoints(
+    ctx: &OpsContext,
+    source: MemoryId,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+    })?;
+    let mem_t = rtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .map_err(|e| {
+            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+        })?;
+    let caller =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let owned = |id: MemoryId| -> bool {
+        mem_t
+            .get(id.to_be_bytes())
+            .ok()
+            .flatten()
+            .map(|g| g.value())
+            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
+    };
+    Ok(owned(source) && owned(target))
 }
 
 /// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
@@ -242,7 +277,7 @@ fn peek_edge_exists(
     target: MemoryId,
     kind: EdgeKind,
 ) -> Result<bool, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let edges_t = rtxn
@@ -326,7 +361,7 @@ async fn handle_link_in_txn(
 
     // Validate both endpoints (committed or pending in-buffer).
     let (src_committed, tgt_committed) = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn
@@ -373,7 +408,7 @@ async fn handle_link_in_txn(
 
     // Detect already_existed against committed edges + earlier-in-txn links.
     let already_existed = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn
@@ -519,10 +554,12 @@ async fn handle_unlink_in_txn(
     // Decide `removed` at preview time. An edge "exists" if it's in
     // the committed `edges_out` table OR appears in any pending
     // LINK in the buffer (including inline encode-edges), and isn't
-    // already queued for unlink.
+    // already queued for unlink. A committed edge counts only when the
+    // caller owns both endpoints, so the preview answers for a foreign
+    // edge exactly as it answers for an absent one.
     let key_triple = (source, kind, target);
-    let committed_has = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let committed_has = caller_owns_endpoints(ctx, source, target)? && {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let table = rtxn

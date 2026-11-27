@@ -74,7 +74,7 @@ mod tests {
         MemoryId::pack(1, slot, 1)
     }
 
-    /// Build a 384-dim unit vector with `value` in the first
+    /// Build a 1024-dim unit vector with `value` in the first
     /// component, zero elsewhere — normalised. Quick fixture for
     /// rebuild tests that don't need realistic distributions.
     fn unit_first(value: f32) -> [f32; VECTOR_DIM] {

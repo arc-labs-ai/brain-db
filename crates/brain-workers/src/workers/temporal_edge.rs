@@ -465,7 +465,6 @@ async fn do_temporal_edge_cycle(
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let mut by_successor: HashMap<MemoryId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for (prev_id, new_memory_id, weight) in &to_link {
             by_successor.entry(*new_memory_id).or_default().push((
@@ -475,16 +474,25 @@ async fn do_temporal_edge_cycle(
             ));
         }
         for (successor, links) in by_successor {
-            if let Err(e) = brain_ops::memory_artifact::merge_edge_links(
-                metadata,
-                successor,
-                "followed_by",
-                &links,
-            ) {
+            let merged = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .any(|store| {
+                    brain_ops::memory_artifact::merge_edge_links(
+                        &store,
+                        successor,
+                        "followed_by",
+                        &links,
+                    )
+                    .is_ok()
+                });
+            if !merged {
                 warn!(
                     target: "brain_workers::temporal_edge",
                     memory_id = ?successor,
-                    error = %e,
                     "artifact edge merge failed (durable edges are committed; bundle detail deferred)",
                 );
             }
@@ -576,9 +584,32 @@ fn lookup_predecessor(
     new_memory_id: MemoryId,
     cross_session: bool,
 ) -> PredecessorOutcome {
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let outcome = lookup_predecessor_in_store(
+            &store,
+            space_id,
+            session_id,
+            new_ts,
+            new_memory_id,
+            cross_session,
+        );
+        if matches!(&outcome, PredecessorOutcome::Found(_, _)) {
+            return outcome;
+        }
+    }
+    PredecessorOutcome::Skip(TemporalSkipReason::NoPrev)
+}
+
+fn lookup_predecessor_in_store(
+    db: &brain_metadata::MetadataDb,
+    space_id: SpaceId,
+    session_id: SessionId,
+    new_ts: u64,
+    new_memory_id: MemoryId,
+    cross_session: bool,
+) -> PredecessorOutcome {
     use brain_metadata::tables::memory::flags as memory_flags;
 
-    let db = ctx.ops.executor.metadata.as_ref();
     let rtxn = match db.read_txn() {
         Ok(t) => t,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),

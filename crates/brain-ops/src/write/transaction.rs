@@ -206,6 +206,8 @@ mod tests {
             embedding_model_fp: [0; 16],
             content_hash: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         }
     }
 

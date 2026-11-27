@@ -16,8 +16,10 @@
 //!     metadata.redb         the authoritative store
 //!     llm_cache.redb        LLM extractor response cache
 //!     wal/                  *.wal segments
-//!     memory_text.tantivy/  lexical index over memory text
-//!     statements.tantivy/   lexical index over statements
+//!     ns/
+//!       <id>/
+//!         memory_text.tantivy/  lexical index over memory text
+//!         statements.tantivy/   lexical index over statements
 //!     snapshots/            snapshot bundles, once one is taken
 //! ```
 //!
@@ -62,6 +64,7 @@
 
 pub mod adapters;
 pub mod credential_resolver;
+pub mod keys;
 pub mod llm_bridge;
 pub mod llm_setup;
 pub mod rebuild;
@@ -83,6 +86,7 @@ use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{IndexParams, PendingEntry, SharedHnsw};
+use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
@@ -92,8 +96,11 @@ use brain_protocol::envelope::request::{ForgetMode, RequestBody};
 use brain_storage::arena::{
     AllocError, ArenaFile, ArenaOpenError, SlotAllocator, DEFAULT_INITIAL_CAPACITY_SLOTS,
 };
-use brain_storage::recovery::{recover, RecoveryError, WalTail};
+use brain_storage::recovery::{
+    recover, MetadataSink, RecoveryError, RecoverySinks, SinkRouteError, WalTail,
+};
 use brain_storage::wal::{Wal, WalConfig, WalError, WalRecord};
+use brain_storage::ShardPaths;
 use brain_workers::cache_evict::CacheEvictionSource;
 use brain_workers::hnsw_maint::RebuildSource;
 use brain_workers::snapshot::SnapshotSource;
@@ -103,16 +110,17 @@ use brain_workers::{
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
     EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, HnswMaintenanceWorker,
     IdempotencyCleanupWorker, LlmCacheSweeper, MetricsSnapshot, SlotReclamationWorker,
-    SnapshotWorker, StatisticsUpdateWorker, Summarizer, WalRetentionWorker, Worker, WorkerConfig,
-    WorkerKind, WorkerScheduler,
+    SnapshotWorker, SpaceGraphWarmWorker, StatisticsUpdateWorker, Summarizer, WalRetentionWorker,
+    Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
-    ArenaRebuildSource, ArenaSpaceVectorSource, RedbRebuildSource, ShardSnapshotSource,
+    install_wal_checkpoint_barrier, ArenaSpaceVectorSource, RedbRebuildSource, ShardSnapshotSource,
     WalDirRetentionSource,
 };
 use flume::{Receiver, Sender};
 use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
+use redb::ReadableTable;
 use tracing::{error, info, warn, Instrument as _};
 
 // ---------------------------------------------------------------------------
@@ -131,6 +139,9 @@ pub(crate) enum ShardRequest {
     /// tombstoned, stale (slot-version mismatch), or belongs to another
     /// space.
     GetMemoryVector {
+        /// Owning namespace, so the lookup can pick that tenant's store
+        /// instead of searching every store for a first match.
+        namespace: String,
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
         reply_tx: Sender<Option<[f32; VECTOR_DIM]>>,
@@ -514,7 +525,7 @@ pub struct ShardSpawnConfig {
     /// Applied before registration because that is the only moment that
     /// matters: the scheduler reads a worker's config once and sleeps on that
     /// interval for the life of the process.
-    pub maintenance_worker_configs: [(WorkerKind, WorkerConfig); 11],
+    pub maintenance_worker_configs: [(WorkerKind, WorkerConfig); 12],
     /// Consolidation worker's Summarizer. Defaults to
     /// [`DisabledSummarizer`], which makes consolidation a no-op.
     /// `main.rs::linux_main::run` injects an LLM-backed impl when
@@ -552,16 +563,15 @@ pub struct ShardSpawnConfig {
     pub index: IndexSpawnConfig,
     /// Text → vector dispatcher used inside the shard's executor.
     ///
-    /// The same `Arc` is cloned into every shard at process startup so
-    /// the ~130 MiB BERT weights are loaded once and shared across all
-    /// N shards ("weights shared via `Arc<Model>`"). In
-    /// production this is a `CachingDispatcher<CpuDispatcher>`; tests
+    /// The same `Arc` is cloned into every shard at process startup, so one
+    /// endpoint binding and one cue cache serve all N shards. In production
+    /// this is a `CachingDispatcher` over the configured endpoint; tests
     /// inject a file-local stub.
     pub dispatcher: Arc<dyn Dispatcher>,
     /// Operator gate on the cross-encoder rerank capability. Operator
-    /// flips `enabled = false` to opt out — request-time opt-ins then
-    /// surface as `CapabilityNotEnabled`. Enabled-but-fails-to-load is
-    /// a hard spawn failure (see [`ShardError::CrossEncoderInitFailed`]).
+    /// flips `enabled = false` to opt out — recall then orders by RRF
+    /// alone, with no rerank stage and no error. Enabled-but-fails-to-load
+    /// is a hard spawn failure (see [`ShardError::CrossEncoderInitFailed`]).
     pub rerank: RerankSpawnConfig,
     /// Provider credentials / model overrides for the LLM extractor
     /// tier, ferried from `Config.llm`. Resolved env-first /
@@ -572,6 +582,17 @@ pub struct ShardSpawnConfig {
     /// measurable space, where no tenant embedding credential can be
     /// registered and every tenant embeds on the operator's key.
     pub embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
+    /// What supplies each namespace store's key sources: the space key a
+    /// provisioning mints, the name-tag MAC key the entity index is keyed
+    /// on, and the per-subject data keys mentions are sealed under.
+    ///
+    /// `None` is the **no key material** state, and it is a refusal rather
+    /// than a mode: every namespace store this shard opens then provisions
+    /// no space, mints no key and serves no entity graph. Production builds
+    /// one from `[keystore]` (`self::keys::open`); a test that needs a write
+    /// to land supplies
+    /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
+    pub key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
 }
 
 /// Knobs ferried from `Config.llm` into the spawn path: the single
@@ -914,9 +935,9 @@ impl Default for IndexSpawnConfig {
 
 impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
-    /// defaulted. The caller supplies the embedding `dispatcher`
-    /// because a real `CpuDispatcher` requires a ~130 MiB model load
-    /// that can't reasonably default; tests pass in their own stub.
+    /// defaulted. The caller supplies the embedding `dispatcher` because a
+    /// real one is an endpoint, a credential and a measured vector space
+    /// that cannot reasonably default; tests pass in their own stub.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
@@ -945,7 +966,42 @@ impl ShardSpawnConfig {
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
             embedding_identity: None,
+            // No key material by default. A shard spawned this way
+            // provisions no space and serves no entity graph, which is the
+            // state a deployment with no `[keystore]` is in; a caller that
+            // needs writes to land attaches a source explicitly.
+            key_sources: None,
         }
+    }
+
+    /// Attach what supplies each namespace store's key sources.
+    #[must_use]
+    pub fn with_key_sources(
+        mut self,
+        keys: Arc<dyn brain_planner::executor::context::NamespaceKeySources>,
+    ) -> Self {
+        self.key_sources = Some(keys);
+        self
+    }
+
+    /// Attach the in-process fixture key sources.
+    ///
+    /// **Test-only.** A shard with no key material provisions no space and
+    /// admits no write, which is correct and is what a deployment with no
+    /// `[keystore]` is — so a test that needs a write to land has to supply
+    /// something rather than have the engine invent a key. This is that
+    /// something, and it is weaker than production in every respect that
+    /// matters: the material is held in a map, so a destruction here is not a
+    /// destruction record and proves nothing, and every namespace shares one
+    /// tag key, so nothing on it proves cross-namespace tag isolation.
+    ///
+    /// Production uses [`Self::with_key_sources`] with `shard::keys::open`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_fixture_key_sources(self) -> Self {
+        self.with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ))
     }
 }
 
@@ -1030,7 +1086,7 @@ pub enum ShardError {
     #[error("tantivy init failed: {source}")]
     TantivyInitFailed {
         #[source]
-        source: brain_index::TantivyShardError,
+        source: brain_index::LexicalOpenError,
     },
 
     /// Snapshot-restore + rebuild on tantivy open failed. Same
@@ -1040,15 +1096,6 @@ pub enum ShardError {
     TantivyRecoveryFailed {
         #[source]
         source: crate::shard::tantivy_recovery::RecoveryError,
-    },
-
-    /// `TantivyLexicalRetriever::new` failed against an open
-    /// `TantivyShard`. Treat the same as `TantivyInitFailed`: the
-    /// shard can't serve recalls correctly, so spawn aborts.
-    #[error("lexical retriever init failed: {source}")]
-    LexicalRetrieverInitFailed {
-        #[source]
-        source: brain_index::LexicalError,
     },
 
     /// Operator left `rerank.enabled = true` (the default) but the
@@ -1102,6 +1149,8 @@ pub enum ShardOpError {
 /// The thread itself is awaited through [`ShardJoiner::join`].
 #[derive(Clone)]
 pub struct ShardHandle {
+    /// Shared resolver for the namespace registry and tenant row stores.
+    pub(crate) namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     /// Cross-shard event-feed. The shard's
@@ -1133,15 +1182,19 @@ pub struct ShardHandle {
     temporal_edge_metrics: Option<Arc<brain_ops::TemporalEdgeMetrics>>,
     /// CausalEdgeWorker metrics. Same shape.
     causal_edge_metrics: Option<Arc<brain_ops::CausalEdgeMetrics>>,
-    /// LLM cache sweeper metrics. `None` when the shard has no LLM
-    /// cache configured (no API keys / lock contention at startup).
+    /// LLM cache sweeper metrics. Wired on every spawned shard. The sweeper
+    /// itself is registered only when the shard opened an LLM cache and the
+    /// worker is enabled, so a family standing at zero is a sweeper that is
+    /// not running. `None` only on a test-constructed handle, which has no
+    /// worker behind it.
     llm_cache_sweep_metrics: Option<Arc<brain_ops::LlmCacheSweepMetrics>>,
     /// StatementEmbedWorker metrics. Always wired — the worker is
     /// unconditional. `/metrics` exposition reads this directly.
     statement_embed_metrics: Arc<brain_ops::StatementEmbedMetrics>,
-    /// ConfidenceSweepWorker metrics. Always wired — the worker is
-    /// unconditional (drains an empty STATEMENTS table on substrate-
-    /// only shards). `/metrics` exposition reads this directly.
+    /// ConfidenceSweepWorker metrics. Wired on every spawned shard. The worker
+    /// is registered unless `[workers.confidence_sweep] enabled = false`, so a
+    /// family standing at zero is a sweep that found no drift or an operator
+    /// who opted out. `/metrics` exposition reads this directly.
     confidence_sweep_metrics: Arc<brain_ops::ConfidenceSweepMetrics>,
     /// Read-path per-retriever metrics. Always wired — recall runs on
     /// every shard. Shared by `Arc` with the shard's `OpsContext`, which
@@ -1168,6 +1221,7 @@ impl ShardHandle {
     pub(crate) fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
         let (_events_tx, events_rx) = flume::bounded::<EventEnvelope>(1);
         Self {
+            namespace_stores: None,
             shard_id,
             tx,
             events: events_rx,
@@ -1248,8 +1302,8 @@ impl ShardHandle {
     }
 
     /// Read-only handle to the LLM cache sweeper's metric state.
-    /// `None` when no LLM cache was opened on this shard (no API
-    /// keys, or another process held the redb lock).
+    /// `/metrics` exposition reads this directly. `None` only on a
+    /// test-constructed handle; every spawned shard wires it.
     #[must_use]
     pub fn llm_cache_sweep_metrics(&self) -> Option<Arc<brain_ops::LlmCacheSweepMetrics>> {
         self.llm_cache_sweep_metrics.clone()
@@ -1263,9 +1317,9 @@ impl ShardHandle {
         self.statement_embed_metrics.clone()
     }
 
-    /// Read-only handle to the ConfidenceSweepWorker's metric state.
-    /// Always wired — the worker is unconditional. `/metrics`
-    /// exposition reads this directly.
+    /// Read-only handle to the ConfidenceSweepWorker's metric state. Wired on
+    /// every shard; the worker behind it is registered unless the operator
+    /// disabled it. `/metrics` exposition reads this directly.
     #[must_use]
     pub fn confidence_sweep_metrics(&self) -> Arc<brain_ops::ConfidenceSweepMetrics> {
         self.confidence_sweep_metrics.clone()
@@ -1338,12 +1392,14 @@ impl ShardHandle {
     /// different space; `Err` only if the shard is unreachable.
     pub async fn get_memory_vector(
         &self,
+        namespace: &str,
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
     ) -> Result<Option<[f32; VECTOR_DIM]>, ShardError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
             .send_async(ShardRequest::GetMemoryVector {
+                namespace: namespace.to_owned(),
                 space,
                 memory_id,
                 reply_tx,
@@ -1911,8 +1967,8 @@ impl Drop for ShardJoiner {
 
 struct Shard {
     shard_id: ShardId,
-    /// `Rc<RefCell<…>>` so the shard's worker adapters
-    /// (`ArenaRebuildSource`, `ShardSnapshotSource`) can hold an
+    /// `Rc<RefCell<…>>` so the shard's worker adapters — `ShardSnapshotSource`
+    /// among them — can hold an
     /// independent handle into the same on-disk arena. The main loop's
     /// `AllocSlot` handler borrows mutably for the duration of one
     /// `allocator.alloc(&mut arena)` call (no `.await` while held);
@@ -1969,19 +2025,22 @@ struct Shard {
     /// memory's text on disk and keyword-searchable.
     memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
-    /// Concrete lexical retriever handle, kept alongside the
-    /// `Arc<dyn LexicalRetriever>` in `ops` so the hot tantivy rebuild
-    /// (`do_rebuild_tantivy`) can atomically swap its open-index bundle
-    /// via `TantivyLexicalRetriever::swap_shard` without disturbing the
-    /// stable trait handle every reader holds.
-    lexical_retriever: Arc<brain_index::TantivyLexicalRetriever>,
-    /// Shard directory — root of the `memory_text.tantivy/` and
-    /// `statements.tantivy/` index directories the hot rebuild
-    /// reconstructs from authoritative redb and swaps in place.
+    /// The per-namespace lexical index registry. The hot rebuild publishes
+    /// each rebuilt namespace into it; the retriever reads from it and picks
+    /// up the replacement on that namespace's next query, so one tenant's
+    /// rebuild never disturbs another's readers.
+    lexical_indexes: Arc<brain_index::LexicalIndexes>,
+    /// Shard directory — the root `ns/<id>/` hangs off, which is where each
+    /// namespace's two lexical index directories live.
     tantivy_dir: std::path::PathBuf,
+    /// Shard directory — root of `ns/<id>/`, the per-namespace stores every
+    /// derived-index rebuild reads its rows from.
+    shard_root: std::path::PathBuf,
     /// Control-plane senders to the two text indexers, used by the hot
-    /// rebuild to `Quiesce` (drop the writer, release the per-directory
-    /// lock) and `Resume` (rebuild the writer on the reopened index).
+    /// rebuild to `Quiesce` one namespace (drop that namespace's writer,
+    /// releasing its per-directory lock) and `Resume` it (re-ask the registry
+    /// for its reopened handle). Every other namespace keeps draining
+    /// throughout.
     /// `None` when the corresponding indexer failed to spawn.
     memory_text_control: Option<flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     statement_text_control: Option<flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
@@ -2031,6 +2090,30 @@ where
     Ok((rows, next))
 }
 
+/// Order a page gathered from several namespace stores and cut it to `limit`.
+///
+/// `key` is the selector's own order — `audit_id` alone for the by-memory and
+/// by-extractor indexes, `(started_at, audit_id)` for the by-time index — and
+/// it must match the bound the cursor is applied with, or a resumed page skips
+/// or repeats rows. Each store contributed one row more than the page holds, so
+/// a surplus here proves a further page exists.
+fn merge_extraction_pages<K: Ord>(
+    mut rows: Vec<brain_metadata::tables::audit::ExtractionAudit>,
+    limit: usize,
+    key: impl Fn(&brain_metadata::tables::audit::ExtractionAudit) -> K,
+) -> AuditPage {
+    rows.sort_by_key(&key);
+    let next = (rows.len() > limit).then(|| {
+        let last = &rows[limit - 1];
+        AuditCursor {
+            ts: last.started_at_unix_nanos,
+            audit_id: last.audit_id_bytes,
+        }
+    });
+    rows.truncate(limit);
+    AuditPage::Extraction { rows, next }
+}
+
 impl Shard {
     /// Count the live rows in `MEMORIES_TABLE`. There is exactly one
     /// arena slot per memory row (occupied + tombstoned until reclaimed),
@@ -2041,13 +2124,25 @@ impl Shard {
         use brain_metadata::tables::memory::MEMORIES_TABLE;
         use redb::ReadableTableMetadata;
 
-        let Ok(rtxn) = self.ops.executor.metadata.read_txn() else {
-            return 0;
-        };
-        let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
-            return 0;
-        };
-        table.len().unwrap_or(0)
+        // Sums every namespace's store. Each namespace has its own database,
+        // and arena occupancy is a shard-wide figure, so it must stay a sum: a
+        // single handle here under-reports every tenant but one, and the shard
+        // store holds no memory row at all.
+        self.ops
+            .executor
+            .stores
+            .sweep_targets()
+            .into_iter()
+            .map(|store| {
+                let Ok(rtxn) = store.read_txn() else {
+                    return 0;
+                };
+                let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
+                    return 0;
+                };
+                table.len().unwrap_or(0)
+            })
+            .sum()
     }
 
     /// Resolve a memory's full-precision embedding vector by id,
@@ -2064,14 +2159,30 @@ impl Shard {
     /// at encode time.
     async fn memory_vector_for(
         &self,
+        namespace: &str,
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
     ) -> Option<[f32; VECTOR_DIM]> {
         use brain_metadata::tables::memory::MEMORIES_TABLE;
-        use brain_metadata::tables::text::TEXTS_TABLE;
 
         let text = {
-            let rtxn = self.ops.executor.metadata.read_txn().ok()?;
+            // The caller passes the owning namespace, so this reads exactly one
+            // tenant's store. It must never search `sweep_targets()` for a first
+            // match: `MemoryId` is an enumerable packed integer, so that would be a
+            // cross-tenant read wearing a by-id disguise once stores are split.
+            //
+            // The name resolves through the shard-level registry first, because a
+            // store cannot be chosen before the name is interned. An unknown
+            // namespace has no memories, so it answers `None` — the same
+            // "not visible" the caller already handles, never a wrong-tenant row.
+            let namespace_id = {
+                let shard_rtxn = self.ops.executor.stores.shared().read_txn().ok()?;
+                brain_metadata::namespace::namespace_lookup_by_name(&shard_rtxn, namespace)
+                    .ok()
+                    .flatten()?
+            };
+            let store = self.ops.executor.stores.get(namespace_id).ok()?;
+            let rtxn = store.read_txn().ok()?;
             let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
             let row = table.get(memory_id.to_be_bytes()).ok().flatten()?.value();
             // Space wall + liveness: a subscriber may only anchor similarity
@@ -2086,9 +2197,33 @@ impl Shard {
             // which silently rejected every same-run similarity subscription.
             // The embedder is deterministic, so re-embedding the stored text
             // reproduces the exact vector that was indexed at encode time.
-            let texts = rtxn.open_table(TEXTS_TABLE).ok()?;
-            let stored = texts.get(memory_id.to_be_bytes()).ok().flatten()?;
-            std::str::from_utf8(stored.value()).ok()?.to_owned()
+            //
+            // The text is sealed under this memory's own subject's data key,
+            // so this read needs the key source. A text that will not open —
+            // the subject was erased — answers `None`, which the caller turns
+            // into `InvalidRequest`: a similarity subscription anchored on a
+            // memory nobody can read is not a subscription that can be served.
+            // The open was `.ok()?` while the text was plaintext and a failure
+            // there meant only a missing table; it now also means a destroyed
+            // key, and both correctly refuse the registration.
+            let texts = brain_metadata::TextReader::open(
+                &rtxn,
+                store.subject_keys(),
+                brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+            )
+            .ok()?;
+            match texts.get_string_of_row(&row) {
+                Ok(t) => t?,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_server::shard",
+                        ?memory_id,
+                        error = %e,
+                        "similarity anchor refused: the memory's text did not open",
+                    );
+                    return None;
+                }
+            }
         };
         brain_ops::embedding::embed_reactor_safe(&self.ops.executor.embedder, &text)
             .await
@@ -2118,110 +2253,144 @@ impl Shard {
         // never terminates the "one-past" check); the handler caps it, but
         // guard here too so the executor can never wedge.
         let limit = limit.max(1);
-        let rtxn = self
-            .ops
-            .executor
-            .metadata
-            .read_txn()
-            .map_err(|e| format!("read txn: {e}"))?;
+        // An audit row is written in the transaction that extracted the memory
+        // it describes, which is the memory's own namespace store. The shard
+        // store holds no audit row, so this page is gathered from every
+        // namespace and ordered by the selector's key — the same key the cursor
+        // bounds each store's range with, so a resumed page neither skips nor
+        // repeats. Each store yields one row past the page, which is what
+        // proves whether a further page exists once the pages are merged.
+        let stores = self.tenant_stores()?;
+        let per_store = limit.saturating_add(1);
 
-        // Shared page-accumulation over an extractor-audit index: `entries`
-        // yields `(leading, audit_id)` in ascending key order; each hit is
-        // loaded from the primary table. `next` is set to the last row we
-        // actually returned when a further entry exists past the page.
         match selector {
             AuditSelector::Memory(mem) => {
-                let idx = rtxn
-                    .open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)
-                    .map_err(|e| format!("open by-memory index: {e}"))?;
-                let primary = rtxn
-                    .open_table(EXTRACTOR_AUDIT_TABLE)
-                    .map_err(|e| format!("open audit table: {e}"))?;
-                let lo = match cursor {
-                    Some(c) => Bound::Excluded((mem, c.audit_id)),
-                    None => Bound::Included((mem, [0u8; 16])),
-                };
-                let hi = Bound::Included((mem, [0xffu8; 16]));
-                let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
-                let (rows, next) = collect_extraction_page(
-                    range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
-                    &primary,
-                    limit,
-                )?;
-                Ok(AuditPage::Extraction { rows, next })
+                let mut merged = Vec::new();
+                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                    let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
+                    let idx = rtxn
+                        .open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)
+                        .map_err(|e| format!("open by-memory index: {e}"))?;
+                    let primary = rtxn
+                        .open_table(EXTRACTOR_AUDIT_TABLE)
+                        .map_err(|e| format!("open audit table: {e}"))?;
+                    let lo = match cursor {
+                        Some(c) => Bound::Excluded((mem, c.audit_id)),
+                        None => Bound::Included((mem, [0u8; 16])),
+                    };
+                    let hi = Bound::Included((mem, [0xffu8; 16]));
+                    let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
+                    let (rows, _) = collect_extraction_page(
+                        range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
+                        &primary,
+                        per_store,
+                    )?;
+                    merged.extend(rows);
+                }
+                Ok(merge_extraction_pages(merged, limit, |row| {
+                    row.audit_id_bytes
+                }))
             }
             AuditSelector::Extractor(ext) => {
-                let idx = rtxn
-                    .open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)
-                    .map_err(|e| format!("open by-extractor index: {e}"))?;
-                let primary = rtxn
-                    .open_table(EXTRACTOR_AUDIT_TABLE)
-                    .map_err(|e| format!("open audit table: {e}"))?;
-                let lo = match cursor {
-                    Some(c) => Bound::Excluded((ext, c.audit_id)),
-                    None => Bound::Included((ext, [0u8; 16])),
-                };
-                let hi = Bound::Included((ext, [0xffu8; 16]));
-                let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
-                let (rows, next) = collect_extraction_page(
-                    range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
-                    &primary,
-                    limit,
-                )?;
-                Ok(AuditPage::Extraction { rows, next })
+                let mut merged = Vec::new();
+                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                    let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
+                    let idx = rtxn
+                        .open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)
+                        .map_err(|e| format!("open by-extractor index: {e}"))?;
+                    let primary = rtxn
+                        .open_table(EXTRACTOR_AUDIT_TABLE)
+                        .map_err(|e| format!("open audit table: {e}"))?;
+                    let lo = match cursor {
+                        Some(c) => Bound::Excluded((ext, c.audit_id)),
+                        None => Bound::Included((ext, [0u8; 16])),
+                    };
+                    let hi = Bound::Included((ext, [0xffu8; 16]));
+                    let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
+                    let (rows, _) = collect_extraction_page(
+                        range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
+                        &primary,
+                        per_store,
+                    )?;
+                    merged.extend(rows);
+                }
+                Ok(merge_extraction_pages(merged, limit, |row| {
+                    row.audit_id_bytes
+                }))
             }
             AuditSelector::Time { since, until } => {
-                let idx = rtxn
-                    .open_table(EXTRACTOR_AUDIT_BY_TIME_TABLE)
-                    .map_err(|e| format!("open by-time index: {e}"))?;
-                let primary = rtxn
-                    .open_table(EXTRACTOR_AUDIT_TABLE)
-                    .map_err(|e| format!("open audit table: {e}"))?;
-                let lo = match cursor {
-                    Some(c) => Bound::Excluded((c.ts, c.audit_id)),
-                    None => Bound::Included((since, [0u8; 16])),
-                };
-                let hi = Bound::Included((until, [0xffu8; 16]));
-                let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
-                let (rows, next) = collect_extraction_page(
-                    range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
-                    &primary,
-                    limit,
-                )?;
-                Ok(AuditPage::Extraction { rows, next })
+                let mut merged = Vec::new();
+                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                    let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
+                    let idx = rtxn
+                        .open_table(EXTRACTOR_AUDIT_BY_TIME_TABLE)
+                        .map_err(|e| format!("open by-time index: {e}"))?;
+                    let primary = rtxn
+                        .open_table(EXTRACTOR_AUDIT_TABLE)
+                        .map_err(|e| format!("open audit table: {e}"))?;
+                    let lo = match cursor {
+                        Some(c) => Bound::Excluded((c.ts, c.audit_id)),
+                        None => Bound::Included((since, [0u8; 16])),
+                    };
+                    let hi = Bound::Included((until, [0xffu8; 16]));
+                    let range = idx.range((lo, hi)).map_err(|e| format!("range: {e}"))?;
+                    let (rows, _) = collect_extraction_page(
+                        range.map(|e| e.map(|(k, _)| k.value().1).map_err(|e| format!("row: {e}"))),
+                        &primary,
+                        per_store,
+                    )?;
+                    merged.extend(rows);
+                }
+                Ok(merge_extraction_pages(merged, limit, |row| {
+                    (row.started_at_unix_nanos, row.audit_id_bytes)
+                }))
             }
             AuditSelector::Resolution { since, until } => {
-                let table = rtxn
-                    .open_table(ENTITY_RESOLUTION_AUDIT_TABLE)
-                    .map_err(|e| format!("open resolution table: {e}"))?;
-                let lo = match cursor {
-                    Some(c) => Bound::Excluded(c.audit_id),
-                    None => Bound::Included([0u8; 16]),
-                };
-                let hi = Bound::Included([0xffu8; 16]);
-                let mut rows = Vec::new();
-                let mut last: Option<AuditCursor> = None;
-                let mut next = None;
-                for entry in table.range((lo, hi)).map_err(|e| format!("range: {e}"))? {
-                    let (_k, v) = entry.map_err(|e| format!("row: {e}"))?;
-                    let row = v.value();
-                    // Primary-key scan is creation-ordered (UUIDv7) but the
-                    // window filter is applied in memory since no time index
-                    // exists for the resolution table.
-                    if row.created_at_unix_nanos < since || row.created_at_unix_nanos > until {
-                        continue;
+                // The resolution audit is keyed by owning scope, so a scan
+                // visits one tenant's rows before the next tenant's rather
+                // than every row in creation order. A page is ordered by the
+                // `(created_at, audit_id)` pair the cursor carries, so a
+                // resumed page continues from the last row returned whichever
+                // scope the next row belongs to. The window filter is applied
+                // in memory since no time index exists for this table.
+                let lo = Bound::Included((0u32, [0u8; 16], [0u8; 16]));
+                let hi = Bound::Included((u32::MAX, [0xffu8; 16], [0xffu8; 16]));
+                let mut ordered = Vec::new();
+                for store in rebuild::TenantStores::tenant_stores(&stores) {
+                    let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
+                    let table = rtxn
+                        .open_table(ENTITY_RESOLUTION_AUDIT_TABLE)
+                        .map_err(|e| format!("open resolution table: {e}"))?;
+                    for entry in table.range((lo, hi)).map_err(|e| format!("range: {e}"))? {
+                        let (_k, v) = entry.map_err(|e| format!("row: {e}"))?;
+                        let row = v.value();
+                        if row.created_at_unix_nanos < since || row.created_at_unix_nanos > until {
+                            continue;
+                        }
+                        if let Some(c) = cursor {
+                            if (row.created_at_unix_nanos, row.audit_id_bytes) <= (c.ts, c.audit_id)
+                            {
+                                continue;
+                            }
+                        }
+                        ordered.push(row);
                     }
-                    if rows.len() >= limit {
-                        next = last;
-                        break;
-                    }
-                    last = Some(AuditCursor {
-                        ts: row.created_at_unix_nanos,
-                        audit_id: row.audit_id_bytes,
-                    });
-                    rows.push(row);
                 }
-                Ok(AuditPage::Resolution { rows, next })
+                ordered.sort_by_key(|row| (row.created_at_unix_nanos, row.audit_id_bytes));
+                let next = if ordered.len() > limit {
+                    let last = &ordered[limit - 1];
+                    Some(AuditCursor {
+                        ts: last.created_at_unix_nanos,
+                        audit_id: last.audit_id_bytes,
+                    })
+                } else {
+                    None
+                };
+                ordered.truncate(limit);
+                Ok(AuditPage::Resolution {
+                    rows: ordered,
+                    next,
+                })
             }
         }
     }
@@ -2229,24 +2398,38 @@ impl Shard {
     /// Sample the shard's on-disk storage footprint for `/metrics`.
     /// WAL + metadata sizes are stat'd off disk; arena capacity comes
     /// from the live arena header. Occupancy is the metadata memory-row
-    /// count, not the arena `SlotAllocator`: the writer allocates slots
-    /// from its own in-process counter, so the `SlotAllocator` never
-    /// advances and would always report 0. Blocking `fs::metadata` is
-    /// fine here — this runs on the shard's own core at scrape cadence,
-    /// and a missing/rotated file degrades to 0 rather than failing the
-    /// scrape.
+    /// count, not the arena `SlotAllocator`, which the writer bypasses by
+    /// minting slots from the persisted cursor.
+    /// Blocking `fs::metadata` is fine here — this runs on the
+    /// shard's own core at scrape cadence, and a missing/rotated file
+    /// degrades to 0 rather than failing the scrape.
     fn storage_stats(&self) -> StorageStatsSnapshot {
-        let metadata_path = self.ops.executor.metadata.path().to_path_buf();
-        let metadata_size_bytes = std::fs::metadata(&metadata_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // On-disk size is the sum over every namespace's store.
+        let metadata_size_bytes: u64 = self
+            .ops
+            .executor
+            .stores
+            .sweep_targets()
+            .into_iter()
+            .map(|store| {
+                std::fs::metadata(store.path())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            })
+            .sum();
 
+        // The shard root comes from the SHARD-level store deliberately. A
+        // per-namespace database lives under `ns/<id>/`, so taking its parent
+        // would yield that directory rather than the shard root and the wal dir
+        // would be wrong. Same reasoning as the namespace-catalog path lookup in
+        // `brain-ops`'s dispatch.
+        let shard_metadata_path = self.ops.executor.stores.shared().path().to_path_buf();
         // The shard root is metadata.redb's parent; derive the wal dir
         // from it so we go through the same layout the writer uses.
-        let wal_dir = metadata_path
+        let wal_dir = shard_metadata_path
             .parent()
             .map(|root| brain_storage::ShardPaths::at(root).wal_dir())
-            .unwrap_or_else(|| metadata_path.clone());
+            .unwrap_or_else(|| shard_metadata_path.clone());
         let (wal_size_bytes, wal_segments) = brain_storage::wal_segment_stats(&wal_dir);
 
         let capacity_slots = self.arena.borrow().capacity_slots();
@@ -2278,26 +2461,36 @@ impl Shard {
     /// Returns `None` if the metadata read fails — a failed measurement
     /// must read as "unknown", not as "no backlog".
     fn extraction_backlog(&self) -> Option<ExtractionBacklogSnapshot> {
-        let rtxn = self
-            .ops
-            .executor
-            .metadata
-            .read_txn()
-            .inspect_err(|e| {
+        // Folded over every store: depth sums, and the oldest age is the
+        // maximum. `None` is reserved for "no store could be measured", so a
+        // reachable-but-empty queue still reports a real zero — the
+        // distinction this function's contract rests on.
+        let now = brain_ops::clock::now_unix_nanos();
+        let mut measured = false;
+        let mut depth = 0u64;
+        let mut oldest_age_secs = 0u64;
+        for store in self.ops.executor.stores.sweep_targets() {
+            let Ok(rtxn) = store.read_txn().inspect_err(|e| {
                 warn!(shard_id = self.shard_id, error = %e, "extraction backlog read_txn failed");
-            })
-            .ok()?;
-        let backlog = brain_metadata::extraction_queue_backlog(
-            &rtxn,
-            brain_metadata::EXTRACTION_BACKLOG_SCAN_CAP,
-        )
-        .inspect_err(|e| {
-            warn!(shard_id = self.shard_id, error = %e, "extraction backlog read failed");
-        })
-        .ok()?;
-        Some(ExtractionBacklogSnapshot {
-            depth: backlog.depth,
-            oldest_age_secs: backlog.oldest_age_secs(brain_ops::clock::now_unix_nanos()),
+            }) else {
+                continue;
+            };
+            let Ok(backlog) = brain_metadata::extraction_queue_backlog(
+                &rtxn,
+                brain_metadata::EXTRACTION_BACKLOG_SCAN_CAP,
+            )
+            .inspect_err(|e| {
+                warn!(shard_id = self.shard_id, error = %e, "extraction backlog read failed");
+            }) else {
+                continue;
+            };
+            measured = true;
+            depth += backlog.depth;
+            oldest_age_secs = oldest_age_secs.max(backlog.oldest_age_secs(now));
+        }
+        measured.then_some(ExtractionBacklogSnapshot {
+            depth,
+            oldest_age_secs,
         })
     }
 
@@ -2332,25 +2525,42 @@ impl Shard {
         }
     }
 
+    /// The per-namespace stores a derived-index rebuild reads, complete or
+    /// refused.
+    ///
+    /// A derived index is shard-wide, so one published over a store set missing
+    /// a namespace reports that tenant's rows as absent — which is what a
+    /// best-effort sweep would do for a namespace whose store will not open.
+    /// A rebuild refuses instead, naming the namespace, and leaves the live
+    /// index in place.
+    fn tenant_stores(&self) -> Result<rebuild::NamespaceSweep, String> {
+        rebuild::NamespaceSweep::complete(&self.ops.executor.stores, &self.shard_root)
+    }
+
     /// Rebuild one derived index from authoritative redb state. The HNSW
     /// helpers reinsert in place under the index's write lock, so the
     /// rebuild is immediately visible on the serve path and a failure
     /// leaves the prior index intact. `All` runs each HNSW target in turn
     /// and returns an aggregate report (summed entries, total elapsed).
+    ///
+    /// Each index is shard-wide and every tenant row is in a per-namespace
+    /// store, so a rebuild **gathers the whole store set and publishes once**.
+    /// Publishing per namespace would leave only the namespace published last,
+    /// since each publish replaces the index rather than adding to it.
     async fn do_rebuild_index(
         &self,
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         use rebuild::RebuildTarget as T;
-        let metadata = &self.ops.executor.metadata;
         let embedder = self.ops.executor.embedder.as_ref();
         match target {
             T::MemoryHnsw => self.do_rebuild_memory().await,
             T::EntityHnsw => {
                 let start = std::time::Instant::now();
+                let stores = self.tenant_stores()?;
                 let entries = rebuild::rebuild_entity_hnsw(
                     &self.entity_hnsw,
-                    metadata,
+                    &stores,
                     embedder,
                     self.shard_id,
                 )?;
@@ -2361,7 +2571,8 @@ impl Shard {
             }
             T::HypeHnsw => {
                 let start = std::time::Instant::now();
-                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, metadata, self.shard_id)?;
+                let stores = self.tenant_stores()?;
+                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
                 Ok(RebuildReport {
                     entries,
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -2369,9 +2580,10 @@ impl Shard {
             }
             T::StatementQuestionHnsw => {
                 let start = std::time::Instant::now();
+                let stores = self.tenant_stores()?;
                 let entries = rebuild::rebuild_statement_question_hnsw(
                     &self.statement_question_hnsw,
-                    metadata,
+                    &stores,
                     self.shard_id,
                 )?;
                 Ok(RebuildReport {
@@ -2386,16 +2598,17 @@ impl Shard {
                 // rebuilds. Any failure short-circuits with the prior
                 // indexes intact (each target swaps atomically).
                 entries += self.do_rebuild_memory().await?.entries;
+                let stores = self.tenant_stores()?;
                 entries += rebuild::rebuild_entity_hnsw(
                     &self.entity_hnsw,
-                    metadata,
+                    &stores,
                     embedder,
                     self.shard_id,
                 )?;
-                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, metadata, self.shard_id)?;
+                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
                 entries += rebuild::rebuild_statement_question_hnsw(
                     &self.statement_question_hnsw,
-                    metadata,
+                    &stores,
                     self.shard_id,
                 )?;
                 Ok(RebuildReport {
@@ -2408,139 +2621,113 @@ impl Shard {
         }
     }
 
-    /// Hot-rebuild the two tantivy (lexical) indexes from authoritative
-    /// redb while the shard keeps serving, then live-swap the read side
-    /// and the indexer writers onto the rebuilt indexes.
+    /// Hot-rebuild each namespace's two tantivy (lexical) indexes from
+    /// authoritative redb while the shard keeps serving, then publish the
+    /// reopened namespace and resume its indexer writers.
     ///
     /// A tantivy index cannot be rebuilt in place: the running indexer
     /// holds tantivy's exclusive per-directory writer lock, and the
     /// retriever's cached readers are bound to the `Index` opened at spawn.
-    /// The dance below resolves both:
+    /// The per-namespace dance resolves both:
     ///
-    /// 1. **Quiesce** both indexers — each drops its writer, releasing the
-    ///    lock; ops keep buffering on their channels.
-    /// 2. **Rebuild** both on-disk indexes from redb into `<live>.rebuild`
-    ///    and atomically rename them over `<live>` (the offline rebuild the
-    ///    boot path already uses; it is safe now that no writer holds the
-    ///    live lock).
-    /// 3. **Reopen** the shard from disk and **swap** the retriever's
-    ///    open-index bundle onto it in one atomic publish.
-    /// 4. **Resume** both indexers with fresh writers on the reopened
-    ///    index; their buffered ops re-drain idempotently.
+    /// 1. **Quiesce** both indexers for one namespace — each drops that
+    ///    namespace's writer, releasing its directory lock; other namespaces
+    ///    keep draining.
+    /// 2. **Rebuild** both of that namespace's on-disk indexes from its store
+    ///    into their rebuild directories and atomically rename them over the
+    ///    live directories.
+    /// 3. **Reopen** that namespace into the registry, publishing the rebuilt
+    ///    handles for readers and indexers.
+    /// 4. **Resume** both indexers for that namespace; buffered ops re-drain
+    ///    idempotently against the reopened indexes.
     ///
-    /// Both indexes are rebuilt regardless of the requested `target`: the
-    /// reopen + retriever swap are whole-shard, and reconstructing both
-    /// from redb keeps the swap atomic and lossless (a quiesced indexer
-    /// discards its uncommitted batch, which is only safe when that index
-    /// is itself reconstructed from the authoritative rows). At no instant
-    /// does a read observe a partial or stale-mixed index: the whole method
-    /// runs on the single-threaded shard main loop, so no read is dispatched
-    /// between quiesce and resume, and the retriever swap is atomic
-    /// (invariant #7).
+    /// Both indexes are rebuilt for every namespace regardless of the
+    /// requested `target`: a quiesced indexer discards its uncommitted batch,
+    /// which is safe because that namespace's index is reconstructed from its
+    /// authoritative rows. The whole method runs on the single-threaded shard
+    /// main loop, so no read is dispatched between a namespace's quiesce and
+    /// its resume. A namespace whose dance fails is recorded and the loop
+    /// continues, because leaving a later namespace quiesced would wedge its
+    /// writes forever; the first failure is returned once every namespace has
+    /// been resumed.
     async fn do_rebuild_tantivy(
         &self,
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         let start = std::time::Instant::now();
-        let metadata = self.ops.executor.metadata.as_ref();
+        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&self.tantivy_dir);
+        let sweep = self.tenant_stores()?;
 
-        // The quiesce → rebuild → reopen/swap → resume orchestration lives in
-        // `drive_tantivy_rebuild`, which guarantees BOTH indexers are resumed
-        // on every exit path — including one whose own quiesce ack timed out
-        // while its drain loop had already dropped its writer and parked. A
-        // quiesced-but-never-resumed indexer is wedged forever and every later
-        // ENCODE/FORGET silently loses its lexical op (invariant #7). The
-        // middle closure runs synchronously between quiesce and resume.
-        let entries = drive_tantivy_rebuild(
-            self.memory_text_control.as_ref(),
-            self.statement_text_control.as_ref(),
-            |mem_quiesced, stmt_quiesced| {
-                // 2. Rebuild each on-disk index from authoritative redb, gated
-                //    on ITS OWN indexer having quiesced: an un-quiesced indexer
-                //    still holds the per-directory writer lock, so the on-disk
-                //    replace could not complete cleanly. Resume is still
-                //    guaranteed for both below regardless.
-                let rebuild_result: Result<u64, String> = (|| {
-                    let mem = if mem_quiesced {
-                        brain_ops::index::text_indexer::rebuild_memory_text(
-                            &self.tantivy_dir,
-                            metadata,
-                        )
-                        .map_err(|e| format!("memory text rebuild: {e}"))?
-                        .rows_processed
-                    } else {
-                        0
-                    };
-                    let stmt = if stmt_quiesced {
-                        brain_ops::index::text_indexer::rebuild_statements(
-                            &self.tantivy_dir,
-                            metadata,
-                        )
-                        .map_err(|e| format!("statement text rebuild: {e}"))?
-                        .rows_processed
-                    } else {
-                        0
-                    };
-                    Ok(mem + stmt)
-                })();
+        let mut entries: u64 = 0;
+        let mut first_error: Option<String> = None;
+        for (namespace, store) in sweep.pairs() {
+            let outcome = drive_tantivy_rebuild(
+                namespace,
+                self.memory_text_control.as_ref(),
+                self.statement_text_control.as_ref(),
+                |mem_quiesced, stmt_quiesced| {
+                    let rebuild_result: Result<u64, String> = (|| {
+                        let mem = if mem_quiesced {
+                            brain_ops::index::text_indexer::rebuild_memory_text(
+                                &dirs,
+                                namespace,
+                                store.as_ref(),
+                            )
+                            .map_err(|e| format!("memory text rebuild: {e}"))?
+                            .rows_processed
+                        } else {
+                            0
+                        };
+                        let stmt = if stmt_quiesced {
+                            brain_ops::index::text_indexer::rebuild_statements(
+                                &dirs,
+                                namespace,
+                                store.as_ref(),
+                            )
+                            .map_err(|e| format!("statement text rebuild: {e}"))?
+                            .rows_processed
+                        } else {
+                            0
+                        };
+                        Ok(mem + stmt)
+                    })();
 
-                // 3. Reopen the shard from disk and swap the retriever's cached
-                //    readers onto it. `TantivyShard::open` reconciles any
-                //    interrupted swap, so even a mid-rebuild failure yields a
-                //    valid index (the completed rebuild or the restored prior
-                //    one). Capture — never swallow — the swap error: a failed
-                //    swap leaves the retriever bound to the pre-rebuild `Index`
-                //    whose segment files the completed on-disk rebuild has
-                //    already deleted, so reads would serve from unlinked
-                //    segments (stale / vanishing data), exactly what invariant
-                //    #7 forbids. A swap failure must therefore fail-stop.
-                let reopened = brain_index::TantivyShard::open(&self.tantivy_dir)
-                    .map_err(|e| format!("reopen tantivy after rebuild: {e}"));
-                let mut swap_err: Option<String> = None;
-                let (reopen_err, resume_handles) = match &reopened {
-                    Ok(startup) => {
-                        let new_shard = startup.shard.clone();
-                        if let Err(e) = self.lexical_retriever.swap_shard(new_shard.clone()) {
-                            tracing::error!(
-                                shard_id = self.shard_id,
-                                error = %e,
-                                "lexical retriever swap failed during tantivy rebuild",
-                            );
-                            swap_err = Some(format!("lexical retriever swap after rebuild: {e}"));
-                        }
-                        (
-                            None,
-                            Some((new_shard.memory_text.clone(), new_shard.statements.clone())),
-                        )
+                    let reopen_err = self
+                        .lexical_indexes
+                        .open_with_status(namespace)
+                        .err()
+                        .map(|e| format!("reopen namespace lexical index after rebuild: {e}"));
+
+                    RebuildMiddle {
+                        rebuild_result,
+                        reopen_err,
                     }
-                    // Reopen failed: fall back to the pre-rebuild handles so the
-                    // indexers can still resume (writes keep flowing); the read
-                    // side keeps its prior bundle.
-                    Err(e) => (
-                        Some(e.clone()),
-                        self.ops
-                            .tantivy
-                            .as_ref()
-                            .map(|s| (s.memory_text.clone(), s.statements.clone())),
-                    ),
-                };
-
-                RebuildMiddle {
-                    rebuild_result,
-                    reopen_err,
-                    swap_err,
-                    resume_handles,
+                },
+            )
+            .await;
+            match outcome {
+                Ok(rows) => entries += rows,
+                Err(error) => {
+                    tracing::error!(
+                        shard_id = self.shard_id,
+                        namespace = namespace.raw(),
+                        %error,
+                        "namespace lexical rebuild failed; remaining namespaces still run",
+                    );
+                    first_error.get_or_insert(error);
                 }
-            },
-        )
-        .await?;
+            }
+        }
 
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         tracing::info!(
             shard_id = self.shard_id,
             ?target,
             entries,
             elapsed_ms = start.elapsed().as_millis() as u64,
-            "tantivy indexes rebuilt live and swapped",
+            "tantivy indexes rebuilt live per namespace",
         );
         Ok(RebuildReport {
             entries: entries as usize,
@@ -2555,40 +2742,35 @@ impl Shard {
 /// guards against a dead/wedged indexer task.
 const INDEXER_CONTROL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Middle phase of the hot tantivy rebuild, produced by the caller between
-/// quiesce and resume: the on-disk rebuild outcome plus the reopen/swap
-/// results and the handles to resume the indexers onto.
+/// Middle phase of the hot tantivy rebuild, produced between a namespace's
+/// quiesce and its resume: that namespace's rebuild outcome and reopen result.
 #[cfg(target_os = "linux")]
 struct RebuildMiddle {
-    /// Rows reindexed across the (possibly-skipped) memory + statement
-    /// rebuilds, or the first rebuild error.
+    /// Rows reindexed across this namespace's (possibly-skipped) memory +
+    /// statement rebuilds, or the first rebuild error.
     rebuild_result: Result<u64, String>,
-    /// Error reopening the shard from disk after the rebuild, if any.
+    /// Error reopening this namespace's indexes into the registry after the
+    /// rebuild, if any. An indexer resumes by re-asking the registry, so a
+    /// failed reopen leaves it to open the on-disk state itself.
     reopen_err: Option<String>,
-    /// Error swapping the retriever onto the reopened index, if any.
-    swap_err: Option<String>,
-    /// Handles to resume both indexers onto — the reopened index, or the
-    /// pre-rebuild fallback. `None` only when no index is available at all.
-    resume_handles: Option<(brain_index::IndexHandle, brain_index::IndexHandle)>,
 }
 
-/// Drive the quiesce → rebuild → reopen/swap → resume dance for the two
+/// Drive the quiesce → rebuild → reopen → resume dance for one namespace's two
 /// lexical indexers, returning the rows reindexed or the first fail-stop.
 ///
 /// The ordering is invariant #7's load-bearing part: once an indexer receives
 /// `Quiesce` it drops its writer and parks, so a quiesced-but-never-resumed
 /// indexer is wedged forever and every later ENCODE/FORGET silently loses its
 /// lexical op. Therefore NOTHING between the first quiesce and the resume
-/// region may short-circuit — the bug this replaced `?`-returned on the FIRST
-/// quiesce, stranding an already-parked `memory_text` indexer whenever its ack
-/// timed out. Instead BOTH quiesce results are recorded (never `?`), `middle`
-/// runs synchronously to rebuild/reopen/swap, and BOTH indexers are resumed
-/// independently — even the one whose own quiesce ack failed (the `Quiesce`
-/// was still delivered; the indexer parked and is alive to be resumed). Only
-/// after both are resumed are the recorded failures surfaced, in dependency
-/// order, as fail-stop.
+/// region may short-circuit — a quiesced-but-never-resumed namespace loses
+/// every later lexical op for that tenant. Instead BOTH quiesce results are
+/// recorded (never `?`), `middle` runs synchronously to rebuild/reopen, and
+/// BOTH indexers are resumed independently for this namespace — even the one
+/// whose own quiesce ack failed. Only after both are resumed are the recorded
+/// failures surfaced, in dependency order, as fail-stop.
 #[cfg(target_os = "linux")]
 async fn drive_tantivy_rebuild<M>(
+    namespace: brain_core::NamespaceId,
     memory_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     statement_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     middle: M,
@@ -2599,29 +2781,29 @@ where
     // 1. Quiesce both indexers (release the per-directory writer locks).
     //    Record — never `?` — BOTH quiesce results. An early return here would
     //    strand an already-parked indexer with its writer dropped.
-    let mem_quiesce_err = quiesce_indexer(memory_control, "memory_text").await.err();
-    let stmt_quiesce_err = quiesce_indexer(statement_control, "statements").await.err();
+    let mem_quiesce_err = quiesce_indexer(memory_control, namespace, "memory_text")
+        .await
+        .err();
+    let stmt_quiesce_err = quiesce_indexer(statement_control, namespace, "statements")
+        .await
+        .err();
 
     // 2-3. Rebuild each on-disk index (gated on its own quiesce), reopen the
     //       shard, and swap the retriever — all synchronous, no `?`.
     let RebuildMiddle {
         rebuild_result,
         reopen_err,
-        swap_err,
-        resume_handles,
     } = middle(mem_quiesce_err.is_none(), stmt_quiesce_err.is_none());
 
-    // 4. Resume BOTH indexers on the resolved handles, independently: a failed
-    //    first resume must never skip the second. This region runs on every
-    //    path above so no quiesced indexer is left parked.
+    // 4. Resume BOTH indexers independently: a failed first resume must never
+    //    skip the second. This region runs on every path above so no quiesced
+    //    namespace is left parked.
     let mut resume_err: Option<String> = None;
-    if let Some((mem_handle, stmt_handle)) = resume_handles {
-        if let Err(e) = resume_indexer(memory_control, mem_handle, "memory_text").await {
-            resume_err.get_or_insert(e);
-        }
-        if let Err(e) = resume_indexer(statement_control, stmt_handle, "statements").await {
-            resume_err.get_or_insert(e);
-        }
+    if let Err(e) = resume_indexer(memory_control, namespace, "memory_text").await {
+        resume_err.get_or_insert(e);
+    }
+    if let Err(e) = resume_indexer(statement_control, namespace, "statements").await {
+        resume_err.get_or_insert(e);
     }
 
     // Both indexers are resumed (or their revival failure recorded). Only now
@@ -2636,22 +2818,21 @@ where
     if let Some(e) = reopen_err {
         return Err(e);
     }
-    if let Some(e) = swap_err {
-        return Err(e);
-    }
     if let Some(e) = resume_err {
         return Err(e);
     }
     Ok(entries)
 }
 
-/// Send `Quiesce` to an indexer (if it is running) and await its ack. The
-/// indexer drops its writer, releasing tantivy's per-directory lock, so the
-/// rebuild can replace the directory. A `None` control channel means the
-/// indexer never spawned — nothing holds the lock, so this is a no-op.
+/// Send `Quiesce` for one namespace to an indexer (if it is running) and await
+/// its ack. The indexer drops that namespace's writer, releasing its lock,
+/// while continuing to drain every other namespace. A `None` control channel
+/// means the indexer never spawned — nothing holds the lock, so this is a
+/// no-op.
 #[cfg(target_os = "linux")]
 async fn quiesce_indexer(
     control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
+    namespace: brain_core::NamespaceId,
     label: &str,
 ) -> Result<(), String> {
     let Some(control) = control else {
@@ -2659,19 +2840,27 @@ async fn quiesce_indexer(
     };
     let (ack_tx, ack_rx) = flume::bounded::<()>(1);
     control
-        .send_async(brain_ops::index::text_indexer::IndexerControl::Quiesce { ack: ack_tx })
+        .send_async(brain_ops::index::text_indexer::IndexerControl::Quiesce {
+            namespace,
+            ack: ack_tx,
+        })
         .await
-        .map_err(|_| format!("{label} indexer control channel closed (quiesce)"))?;
+        .map_err(|_| {
+            format!(
+                "{label} indexer control channel closed (quiesce, namespace {})",
+                namespace.raw()
+            )
+        })?;
     await_ack(&ack_rx, label, "quiesce").await
 }
 
-/// Send `Resume` with a fresh handle on the reopened index and await the
-/// ack. The indexer rebuilds its writer against `handle` and resumes
-/// draining. A `None` control channel is a no-op.
+/// Send `Resume` for one namespace and await the ack. The indexer re-asks the
+/// registry for that namespace's handle, picking up the reopened index and its
+/// commit generation. A `None` control channel is a no-op.
 #[cfg(target_os = "linux")]
 async fn resume_indexer(
     control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
-    handle: brain_index::IndexHandle,
+    namespace: brain_core::NamespaceId,
     label: &str,
 ) -> Result<(), String> {
     let Some(control) = control else {
@@ -2680,11 +2869,16 @@ async fn resume_indexer(
     let (ack_tx, ack_rx) = flume::bounded::<()>(1);
     control
         .send_async(brain_ops::index::text_indexer::IndexerControl::Resume {
-            handle,
+            namespace,
             ack: ack_tx,
         })
         .await
-        .map_err(|_| format!("{label} indexer control channel closed (resume)"))?;
+        .map_err(|_| {
+            format!(
+                "{label} indexer control channel closed (resume, namespace {})",
+                namespace.raw()
+            )
+        })?;
     await_ack(&ack_rx, label, "resume").await
 }
 
@@ -2707,10 +2901,10 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
     }
 }
 
-/// Register the twelve maintenance workers against `scheduler`,
+/// Register the thirteen maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Eleven of the twelve take their cadence from `[workers]`;
+/// one. Twelve of the thirteen take their cadence from `[workers]`;
 /// `access_boost` has no cadence key and keeps its built-in tick.
 ///
 /// The shard's other workers — backfill, the extractor, statement
@@ -2723,7 +2917,7 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Arc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 11],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 12],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Arc<dyn SnapshotSource>,
@@ -2754,6 +2948,7 @@ fn register_phase8_workers(
     register_tuned!(DecayWorker::new());
     register_tuned!(ConsolidationWorker::new(summarizer));
     register_tuned!(HnswMaintenanceWorker::new(rebuild_source));
+    register_tuned!(SpaceGraphWarmWorker::new());
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
     register_tuned!(SlotReclamationWorker::new());
@@ -2818,15 +3013,6 @@ fn interpret_wal_ready(
     }
 }
 
-/// Next arena slot to issue given the shard's persisted high-water mark.
-///
-/// `max_assigned_slot` answers `0` for a shard that has never held a
-/// memory, so a fresh shard issues slot 1; a shard whose highest assigned
-/// slot is `n` resumes at `n + 1` and never re-issues a live slot.
-fn seeded_next_slot(high_water: u64) -> u64 {
-    high_water.saturating_add(1)
-}
-
 /// Classify one `read_dir` item as a WAL segment.
 ///
 /// `DirEntry::path()` and `Path::extension()` issue no syscalls, so the only
@@ -2860,6 +3046,343 @@ fn wal_segments_present(wal_dir: &Path) -> Result<bool, ShardError> {
         }
     }
     Ok(false)
+}
+
+/// Reconcile the non-authoritative namespace cache after the shared metadata
+/// store is open and WAL recovery has completed.  The store remains the
+/// authority in B1; no per-namespace store is opened here.  B4 may move the
+/// authority only when boot can no longer read this shared table first.
+fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Result<(), ShardError> {
+    let authoritative = {
+        let rtxn = metadata
+            .read_txn()
+            .map_err(|source| ShardError::DirCreate {
+                path: shard_root.to_path_buf(),
+                source: std::io::Error::other(format!("namespace catalog read txn: {source}")),
+            })?;
+        let table =
+            rtxn.open_table(NAMESPACE_BY_NAME_TABLE)
+                .map_err(|source| ShardError::DirCreate {
+                    path: shard_root.to_path_buf(),
+                    source: std::io::Error::other(format!("namespace catalog table: {source}")),
+                })?;
+        let mut rows = table
+            .iter()
+            .map_err(|source| ShardError::DirCreate {
+                path: shard_root.to_path_buf(),
+                source: std::io::Error::other(format!("namespace catalog scan: {source}")),
+            })?
+            .map(|row| {
+                let (name, id) = row.map_err(|source| ShardError::DirCreate {
+                    path: shard_root.to_path_buf(),
+                    source: std::io::Error::other(format!("namespace catalog row: {source}")),
+                })?;
+                Ok(brain_storage::NamespaceCatalogEntry {
+                    id: id.value(),
+                    name: name.value().to_owned(),
+                })
+            })
+            .collect::<Result<Vec<_>, ShardError>>()?;
+        rows.sort_by_key(|entry| entry.id);
+        rows
+    };
+
+    let mut already_reported = false;
+    let cached = match brain_storage::load_catalog(shard_root) {
+        Ok(mut entries) => {
+            entries.sort_by_key(|entry| entry.id);
+            Some(entries)
+        }
+        Err(brain_storage::NamespaceCatalogError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(error) => {
+            warn!(path = %ShardPaths::at(shard_root).namespace_catalog().display(), %error,
+                "namespace catalog unreadable; rebuilding from metadata store");
+            already_reported = true;
+            None
+        }
+    };
+
+    if cached.as_ref() != Some(&authoritative) {
+        if cached.is_some() {
+            warn!("namespace catalog disagrees with metadata store; metadata store wins");
+        } else if !already_reported {
+            info!("namespace catalog absent; rebuilding from metadata store");
+        }
+        brain_storage::write_catalog(shard_root, &authoritative).map_err(|error| {
+            ShardError::DirCreate {
+                path: ShardPaths::at(shard_root).namespace_catalog(),
+                source: std::io::Error::other(error.to_string()),
+            }
+        })?;
+    }
+
+    for entry in &authoritative {
+        brain_storage::ensure_namespace_dirs(shard_root, brain_core::NamespaceId::from(entry.id))
+            .map_err(|source| ShardError::dir_create(shard_root.to_path_buf(), source))?;
+    }
+
+    let ns_root = ShardPaths::at(shard_root).ns_root();
+    for item in std::fs::read_dir(&ns_root)
+        .map_err(|source| ShardError::dir_create(ns_root.clone(), source))?
+    {
+        let item = item.map_err(|source| ShardError::dir_create(ns_root.clone(), source))?;
+        if !item
+            .file_type()
+            .map_err(|source| ShardError::dir_create(ns_root.clone(), source))?
+            .is_dir()
+        {
+            continue;
+        }
+        let Some(raw) = item
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            warn!(path = %item.path().display(), "unrecognised namespace directory preserved");
+            continue;
+        };
+        if !authoritative.iter().any(|entry| entry.id == raw) {
+            warn!(namespace_id = raw, path = %item.path().display(),
+                "unrecognised namespace directory preserved");
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The stores WAL recovery replays into
+// ---------------------------------------------------------------------------
+
+/// The stores a WAL replay writes into: one per namespace, plus the shard
+/// store.
+///
+/// A tenant read resolves through the per-namespace store and a live write
+/// applies to the record's own namespace, so a replay rebuilds each record's
+/// rows into that same store. The shard store takes only what is never split
+/// by namespace: the checkpoint rows and the LSN watermark a boot must read
+/// before it knows which namespaces exist.
+///
+/// This holds the ONE resolver the shard builds. redb takes an exclusive lock
+/// per file, so a namespace's store is opened once and cached for the life of
+/// the shard; a replay is usually the first thing to open each of them, and
+/// the writer, the lexical rebuild and every sweep then reach the same handles.
+/// Stores open lazily, one per namespace the log actually names — never one per
+/// record, and never batched by namespace, because the log decides order and a
+/// batch would replay a namespace's records out of it.
+struct ShardRecoverySinks {
+    stores: brain_planner::executor::context::NamespaceStores,
+}
+
+impl ShardRecoverySinks {
+    fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
+        Self { stores }
+    }
+
+    /// Whether this shard owns `namespace`.
+    ///
+    /// Read from the shard store's namespace registry, which is the authority:
+    /// interning a namespace is a direct commit there, ahead of the WAL append
+    /// of anything written under it, so the registry is complete before replay
+    /// starts. The per-namespace DIRECTORY is deliberately not consulted — it
+    /// is created on first access, so its presence would answer yes for any id
+    /// at all, which is the defaulting this routing exists to remove.
+    fn registered(&self, namespace: brain_core::NamespaceId) -> Result<bool, SinkRouteError> {
+        let rtxn =
+            self.stores
+                .shared()
+                .read_txn()
+                .map_err(|error| SinkRouteError::StoreUnavailable {
+                    namespace: namespace.raw(),
+                    reason: format!("shard store read transaction: {error}"),
+                })?;
+        brain_metadata::namespace::namespace_row(&rtxn, namespace)
+            .map(|row| row.is_some())
+            .map_err(|error| SinkRouteError::StoreUnavailable {
+                namespace: namespace.raw(),
+                reason: format!("namespace registry read: {error}"),
+            })
+    }
+}
+
+impl RecoverySinks for ShardRecoverySinks {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.stores.shared().as_ref())
+    }
+
+    fn namespace_sink(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        if !self.registered(namespace)? {
+            return Err(SinkRouteError::UnknownNamespace(namespace.raw()));
+        }
+        self.stores
+            .get(namespace)
+            .map(|store| store as Arc<dyn MetadataSink>)
+            .map_err(|error| SinkRouteError::StoreUnavailable {
+                namespace: namespace.raw(),
+                reason: error.to_string(),
+            })
+    }
+
+    fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+        Arc::clone(self.stores.shared()) as Arc<dyn MetadataSink>
+    }
+
+    /// The namespace a phase body was written under, read out of the body.
+    ///
+    /// Every body carries its owning scope in the clear, which is what makes
+    /// routing possible without opening a payload: the namespace is the key the
+    /// store is chosen by, so it cannot be sealed under a key that store holds.
+    ///
+    /// A `SchemaUpdate` names its namespace by NAME rather than by id, so that
+    /// one resolves through the shard store's registry — the same registry the
+    /// live schema path interned it in.
+    ///
+    /// A kind this build does not decode is REFUSED rather than sent to the
+    /// shard store. The sink already refuses a phase body it cannot replay, for
+    /// the reason that applies here too: a record that moves durable state,
+    /// written where nothing reads it, restores a claim to a state an operator
+    /// deliberately left.
+    fn phase_body_namespace(
+        &self,
+        record: &brain_storage::wal::payload::PhaseBodyRecord,
+    ) -> Result<brain_core::NamespaceId, SinkRouteError> {
+        use brain_metadata::recovery::phase_bodies as bodies;
+        use brain_storage::wal::kinds::WalRecordKind as Kind;
+
+        let kind = record.kind.as_u8();
+        let body = record.body.as_slice();
+        let unreadable = |reason: String| SinkRouteError::UnreadableBody { kind, reason };
+        let decoded = |reason: bodies::PhaseBodyError| unreadable(reason.to_string());
+
+        let raw = match record.kind {
+            Kind::EntityCreate => {
+                bodies::decode_entity_create(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::EntityUpdate => {
+                bodies::decode_entity_update(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::EntityRename => {
+                bodies::decode_entity_rename(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::EntityMerge => {
+                bodies::decode_entity_merge(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::EntityUnmerge => {
+                bodies::decode_entity_unmerge(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::EntityTombstone => {
+                bodies::decode_entity_tombstone(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementCreate => {
+                bodies::decode_statement_create(body)
+                    .map_err(decoded)?
+                    .meta
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementSupersede => {
+                bodies::decode_statement_supersede(body)
+                    .map_err(decoded)?
+                    .new
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementTombstone => {
+                bodies::decode_statement_tombstone(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementResolveConflict => {
+                bodies::decode_statement_resolve_conflict(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementVoid => {
+                bodies::decode_statement_void(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::StatementRetier => {
+                bodies::decode_statement_retier(body)
+                    .map_err(decoded)?
+                    .scope()
+                    .namespace_id
+            }
+            Kind::SpaceCreate => {
+                bodies::decode_space_create(body)
+                    .map_err(decoded)?
+                    .namespace_id
+            }
+            Kind::SpaceDelete => {
+                bodies::decode_space_delete(body)
+                    .map_err(decoded)?
+                    .namespace_id
+            }
+            Kind::SessionCreate => {
+                bodies::decode_session_create(body)
+                    .map_err(decoded)?
+                    .namespace_id
+            }
+            Kind::SessionDelete => {
+                bodies::decode_session_delete(body)
+                    .map_err(decoded)?
+                    .namespace_id
+            }
+            // The one body that names its namespace by name. The registry is
+            // the same one the live upload interned it in, and it is on the
+            // shard store, so it is readable before any namespace store is.
+            Kind::SchemaUpdate => {
+                let schema = bodies::decode_schema_update(body).map_err(decoded)?;
+                let rtxn = self.stores.shared().read_txn().map_err(|error| {
+                    unreadable(format!("shard store read transaction: {error}"))
+                })?;
+                brain_metadata::namespace::namespace_lookup_by_name(&rtxn, &schema.namespace)
+                    .map_err(|error| unreadable(format!("namespace registry read: {error}")))?
+                    .ok_or_else(|| {
+                        unreadable(format!(
+                            "the schema namespace {:?} is not interned on this shard",
+                            schema.namespace
+                        ))
+                    })?
+                    .raw()
+            }
+            other => {
+                return Err(unreadable(format!(
+                    "record kind {other:?} carries a phase body this build does not route; \
+                     replaying it into the shard store would write durable state where no \
+                     tenant read resolves"
+                )));
+            }
+        };
+        Ok(brain_core::NamespaceId::from(raw))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2929,12 +3452,56 @@ pub fn spawn_shard(
         None => {}
     }
 
-    // ---- 4. MetadataDb open + WAL recovery against the real sink ----------
+    // ---- 4. MetadataDb open + the namespace-store resolver ----------------
     //
-    // `recover()` is sync (mmap-based, reads only — io_uring
-    // brings nothing). The durable redb-backed MetadataDb is the sink.
+    // The shard store holds what is never split by namespace: the namespace
+    // name→id registry, the checkpoint rows, the worker checkpoints. It holds
+    // no tenant row, and recovery no longer writes one into it.
+    //
+    // It therefore needs no key material. The replay-only key shims that used
+    // to be installed here — a space-key source and a payload-key source, each
+    // routing on the namespace a record named, so that a replay into the SHARD
+    // store could still seal under the right tenant's key tree — exist only
+    // because recovery was handed the wrong store. Each namespace store is
+    // keyed with its own namespace's real sources by the resolver below, which
+    // also gives a replayed entity phase the `EntityKeys` handle neither shim
+    // could carry.
     let metadata_path = paths.metadata_db();
-    let mut metadata_db = MetadataDb::open(&metadata_path)?;
+    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&metadata_path)?);
+
+    // Namespace→store resolution, keyed once here and shared by WAL recovery,
+    // the writer, the executor, the lexical rebuild and every derived-index
+    // rebuild.
+    //
+    // One resolver, not two: it caches each database it opens, and a second
+    // resolver over the same shard root would try to open the same file again
+    // — redb refuses that. `with_key_sources` is on the chain from `new` for
+    // the same reason, because a store already opened keyless cannot be
+    // re-keyed. It is built HERE, before WAL recovery, because recovery is the
+    // first thing that opens a tenant store and every later reader must reach
+    // the handle it opened.
+    //
+    // With no key material the resolver keys nothing, and every namespace
+    // store it opens refuses every entity write and every space provisioning.
+    // That is the state to be in, named at boot rather than discovered on a
+    // first write.
+    let stores = {
+        let resolver =
+            brain_planner::executor::context::NamespaceStores::new(metadata.clone(), dir.clone());
+        match cfg.key_sources.clone() {
+            Some(sources) => resolver.with_key_sources(sources),
+            None => {
+                tracing::error!(
+                    target: "brain_server::shard",
+                    shard_id,
+                    "no key material is configured: this shard provisions no space, \
+                     mints no key and serves no entity graph. Set [keystore] dir and \
+                     [keystore] replica_dir.",
+                );
+                resolver
+            }
+        }
+    };
 
     // The LLM extractor cache (`llm_cache.redb`) is opened exactly
     // once per shard — inside the Glommio executor closure below via
@@ -2954,7 +3521,14 @@ pub fn spawn_shard(
     // dangling-transaction prefix is dropped rather than appended past.
     let recovered_tail: Option<WalTail>;
     let allocator = if segments_present {
-        let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &mut metadata_db)?;
+        // Each record goes to the store that owns its namespace. A record
+        // naming a namespace this shard does not own refuses the spawn rather
+        // than landing in the shard store, where it would be present and
+        // unreadable: a tenant read resolving through the namespace store
+        // would find nothing, and a namespace with no rows yet looks exactly
+        // the same.
+        let sinks = ShardRecoverySinks::new(stores.clone());
+        let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
         info!(
             shard_id,
             records_replayed = report.records_replayed,
@@ -2973,34 +3547,44 @@ pub fn spawn_shard(
         recovered_tail = None;
         SlotAllocator::rebuild_from_arena(&arena)
     };
-    let metadata: SharedMetadataDb = Arc::new(metadata_db);
+    reconcile_namespace_catalog(&dir, &metadata)?;
 
-    // ---- 4b. Tantivy open + recovery (must succeed at spawn) -------------
+    // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
     //
     // Lexical retrieval is a core capability. A shard that can't open or
-    // recover its tantivy indexes can't serve recalls correctly, so we
-    // refuse to spawn rather than silently flip to a degraded mode. We
-    // do this *outside* the Glommio executor closure so the error can
-    // bubble through `spawn_shard`'s `Result` directly.
-    let tantivy_shard: Arc<brain_index::TantivyShard> = {
-        let startup = brain_index::TantivyShard::open(&dir)
-            .map_err(|source| ShardError::TantivyInitFailed { source })?;
-        crate::shard::tantivy_recovery::recover_tantivy_on_open(&dir, metadata.as_ref(), startup)
-            .map_err(|source| ShardError::TantivyRecoveryFailed { source })?
-    };
-    // Build the lexical retriever from the same `TantivyShard` the
-    // indexer workers will write to. Constructing it here (outside the
-    // closure) propagates the failure through `spawn_shard`'s `Result`
-    // just like the open above.
-    // Keep the concrete retriever so the hot rebuild can call
-    // `swap_shard`; hand `OpsContext` the trait object cloned from it, so
-    // the read path and the rebuild path share one retriever instance.
-    let lexical_retriever_concrete: Arc<brain_index::TantivyLexicalRetriever> = Arc::new(
-        brain_index::TantivyLexicalRetriever::new(tantivy_shard.clone())
-            .map_err(|source| ShardError::LexicalRetrieverInitFailed { source })?,
+    // recover a namespace's lexical indexes can't serve recalls correctly,
+    // so spawn refuses rather than silently flipping to a degraded mode.
+    // This runs outside the Glommio executor closure so the error bubbles
+    // through `spawn_shard`'s `Result`.
+    let lexical_dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&dir);
+    let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes_at(&dir);
+    {
+        // Complete or refused: every namespace's rows must be reachable
+        // before any namespace's index is published, because a namespace
+        // whose store will not open would be published as holding nothing.
+        let sweep =
+            crate::shard::rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
+                ShardError::TantivyRecoveryFailed {
+                    source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
+                }
+            })?;
+        let namespaces: Vec<(brain_core::NamespaceId, &brain_metadata::MetadataDb)> = sweep
+            .pairs()
+            .map(|(namespace, store)| (namespace, store.as_ref()))
+            .collect();
+        crate::shard::tantivy_recovery::recover_tantivy_on_open(
+            &lexical_indexes,
+            &lexical_dirs,
+            &namespaces,
+        )
+        .map_err(|source| ShardError::TantivyRecoveryFailed { source })?;
+    }
+    // One retriever over the same registry the indexer workers write
+    // through, so the read path and the rebuild path share one view of every
+    // namespace's indexes.
+    let lexical_retriever: Arc<dyn brain_index::LexicalRetriever> = Arc::new(
+        brain_index::TantivyLexicalRetriever::new(lexical_indexes.clone()),
     );
-    let lexical_retriever: Arc<dyn brain_index::LexicalRetriever> =
-        lexical_retriever_concrete.clone();
 
     // ---- 5. Spawn the Glommio executor + build the rest of the stack -----
     let (tx, rx) = flume::bounded::<ShardRequest>(cfg.channel_capacity);
@@ -3037,9 +3621,9 @@ pub fn spawn_shard(
     // `ShardError::CrossEncoderInitFailed` instead of an in-closure panic.
     // The `Arc<CrossEncoder>` is then cloned into the closure and lives
     // on `OpsContext` via `CrossEncoderSlot::Enabled`. When the operator
-    // turns rerank off in config, the slot is `Disabled` and request-time
-    // opt-ins surface as `CapabilityNotEnabled` — clients learn the
-    // capability isn't available without falling back to RRF silently.
+    // turns rerank off in config, the slot is `Disabled` and recall orders
+    // by RRF alone — `GET_CAPABILITIES` carries `rerank: false`, which is
+    // how a client learns whether the results it holds were reranked.
     let cross_encoder_slot: brain_ops::CrossEncoderSlot = if cfg.rerank.enabled {
         match brain_rerank::try_load() {
             Ok(Some(encoder)) => {
@@ -3078,7 +3662,7 @@ pub fn spawn_shard(
         tracing::info!(
             target: "brain_server::shard",
             shard_id,
-            "rerank disabled by config; opt-in requests will return CapabilityNotEnabled",
+            "rerank disabled by config; recall orders by RRF alone",
         );
         brain_ops::CrossEncoderSlot::Disabled
     };
@@ -3171,9 +3755,9 @@ pub fn spawn_shard(
         Arc::new(brain_ops::WriterMetrics::new());
     let writer_metrics_for_closure = writer_metrics_for_handle.clone();
     // Clone the process-wide dispatcher Arc into the executor closure.
-    // The CachingDispatcher<CpuDispatcher> built once in main.rs is
-    // shared across every shard so the BERT weights live in memory
-    // exactly once no matter how many shards spawn.
+    // The CachingDispatcher built once at startup is shared across every
+    // shard, so one cue cache and one bound vector space serve them all no
+    // matter how many spawn.
     let dispatcher_for_closure = cfg.dispatcher.clone();
     let embedding_identity_for_closure = cfg.embedding_identity.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
@@ -3185,14 +3769,16 @@ pub fn spawn_shard(
     // The shard dir is also home to the per-shard LLM
     // extractor response cache (`<shard_dir>/llm_cache.redb`).
     let shard_dir_for_executor = dir.clone();
-    // Tantivy is opened above and propagated into the closure pre-built.
+    // The lexical registry is built above and propagated into the closure.
     // The closure cannot downgrade lexical retrieval to `None`.
-    let tantivy_for_closure = tantivy_shard.clone();
+    let lexical_indexes_for_closure = lexical_indexes.clone();
     let lexical_retriever_for_closure = lexical_retriever.clone();
-    // Concrete retriever + shard dir, captured for the shard's hot
-    // tantivy rebuild (`do_rebuild_tantivy`).
-    let lexical_retriever_concrete_for_closure = lexical_retriever_concrete.clone();
+    // Registry + shard dir, captured for the shard's hot per-namespace
+    // rebuild (`do_rebuild_tantivy`).
+    let lexical_indexes_for_shard = lexical_indexes.clone();
     let tantivy_dir_for_closure = dir.clone();
+    let shard_root_for_closure = dir.clone();
+    let stores_for_closure = stores.clone();
     // WAL open/create runs *inside* the Glommio executor closure below —
     // it needs the executor's io_uring reactor to `.await`, and it depends
     // on `next_lsn_after_recovery` / `recovered_tail` produced by the
@@ -3278,13 +3864,16 @@ pub fn spawn_shard(
             // embedder + the shared memory HNSW reader. The statement
             // HNSW handle lets the retriever fan out to the statement
             // corpus when `SemanticScope::Statement` or
-            // `SemanticScope::Both` is requested.
+            // `SemanticScope::Both` is requested. It is handed the namespace
+            // store set rather than one store: every read resolves its store
+            // from the request's namespace, so no read answers out of a
+            // tenant it was not scoped to.
             let semantic_retriever_concrete =
                 brain_ops::index::semantic_retriever::BrainSemanticRetriever::new(
                     dispatcher.clone(),
                     hnsw_shared.clone(),
                     Some(statement_hnsw_for_shard.clone()),
-                    metadata.clone(),
+                    stores_for_closure.clone(),
                 )
                 .with_hype_index(hype_hnsw_for_shard.clone())
                 .with_statement_question_index(statement_question_hnsw_for_shard.clone());
@@ -3296,16 +3885,19 @@ pub fn spawn_shard(
             };
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
                 Arc::new(semantic_retriever_concrete);
-            // Per-shard graph retriever. Reads from the entity /
-            // relation / statement redb tables.
+            // Per-shard graph retriever. Reads the entity / relation /
+            // statement redb tables of the namespace the request carries,
+            // resolved per walk from the store set rather than from one
+            // handle, so a walk never answers out of a tenant it was not
+            // scoped to.
             let graph_retriever_for_ops: Arc<dyn brain_index::GraphRetriever> = Arc::new(
-                brain_ops::index::graph_retriever::BrainGraphRetriever::new(metadata.clone()),
+                brain_ops::index::graph_retriever::BrainGraphRetriever::new(
+                    stores_for_closure.clone(),
+                ),
             );
             // Per-shard writer wraps metadata + hnsw_writer. The
-            // shard_id stamp on `reserve_memory_id` is required —
-            // without it every MemoryId claims shard 0, and
-            // dispatch::shard_for_memory routes LINK / UNLINK /
-            // FORGET to shard 0 regardless of where the row lives.
+            // Memory ids carry tenant and slot identity; LINK, UNLINK, and
+            // FORGET execute on the request space's shard.
             //
             // The shared `event_bus` is also handed to OpsContext
             // below so the writer's commit-time publishes land on
@@ -3457,7 +4049,7 @@ pub fn spawn_shard(
             // here. `IndexStatus::NeedsRebuild` is *not* a spawn
             // failure: the maintenance worker handles steady-state
             // rebuilds while the live indexes keep serving reads.
-            let tantivy_for_ops = tantivy_for_closure;
+            let lexical_indexes_for_ops = lexical_indexes_for_closure;
 
             // Resolve the classifier model config. Cascades through
             // `[extractors.classifier] model_path` (operator override)
@@ -3612,14 +4204,11 @@ pub fn spawn_shard(
             // batches share one dispatch point; OpsContext also
             // carries it so FORGET (which doesn't go through the
             // writer's post-commit hook) can tombstone the row.
-            // No-schema deployments (no tantivy handle) skip
-            // both.
             // Held (not detached) so `shard_main_loop` can flush the
             // lexical indexes before the executor drops pending tasks.
             let mut __memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             let mut __statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
-            // Control-plane senders for the hot tantivy rebuild. `Some`
-            // only when the matching indexer spawned.
+            // Control-plane senders for the hot tantivy rebuild.
             let mut __memory_text_control: Option<
                 flume::Sender<brain_ops::index::text_indexer::IndexerControl>,
             > = None;
@@ -3640,27 +4229,17 @@ pub fn spawn_shard(
                     // sends at most a Quiesce then a Resume at a time.
                     let (control_tx, control_rx) =
                         flume::bounded::<brain_ops::index::text_indexer::IndexerControl>(4);
-                    match brain_ops::index::text_indexer::memory::spawn_memory_text_indexer_local(
-                        tantivy_for_ops.memory_text.clone(),
-                        receiver,
-                        policy,
-                        stop_rx,
-                        control_rx,
-                    ) {
-                        Ok(task) => {
-                            __memory_text_task = Some((stop_tx, task));
-                            __memory_text_control = Some(control_tx);
-                            Some(Arc::new(dispatcher))
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                target: "brain_server::shard",
-                                error = %err,
-                                "memory text indexer spawn failed; lexical writes unavailable",
-                            );
-                            None
-                        }
-                    }
+                    let task =
+                        brain_ops::index::text_indexer::memory::spawn_memory_text_indexer_local(
+                            lexical_indexes_for_ops.clone(),
+                            receiver,
+                            policy,
+                            stop_rx,
+                            control_rx,
+                        );
+                    __memory_text_task = Some((stop_tx, task));
+                    __memory_text_control = Some(control_tx);
+                    Some(Arc::new(dispatcher))
                 };
 
                 let statement_dispatcher = {
@@ -3669,27 +4248,16 @@ pub fn spawn_shard(
                     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
                     let (control_tx, control_rx) =
                         flume::bounded::<brain_ops::index::text_indexer::IndexerControl>(4);
-                    match brain_ops::index::text_indexer::statement::spawn_statement_text_indexer_local(
-                        tantivy_for_ops.statements.clone(),
+                    let task = brain_ops::index::text_indexer::statement::spawn_statement_text_indexer_local(
+                        lexical_indexes_for_ops.clone(),
                         receiver,
                         policy,
                         stop_rx,
                         control_rx,
-                    ) {
-                        Ok(task) => {
-                            __statement_text_task = Some((stop_tx, task));
-                            __statement_text_control = Some(control_tx);
-                            Some(Arc::new(dispatcher))
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                target: "brain_server::shard",
-                                error = %err,
-                                "statement text indexer spawn failed; lexical writes unavailable",
-                            );
-                            None
-                        }
-                    }
+                    );
+                    __statement_text_task = Some((stop_tx, task));
+                    __statement_text_control = Some(control_tx);
+                    Some(Arc::new(dispatcher))
                 };
 
                 (memory_dispatcher, statement_dispatcher)
@@ -3706,39 +4274,24 @@ pub fn spawn_shard(
                 next_lsn_after_recovery.saturating_sub(1),
             );
 
-            let mut real_writer = RealWriterHandle::new(metadata.clone(), hnsw_writer)
-                .with_shard_id(shard_id)
+            // The one resolver, built before tantivy recovery and moved in
+            // here. Not rebuilt: a second resolver over the same shard root
+            // would re-open files this one already holds, which redb refuses.
+            let stores = stores_for_closure;
+
+            let mut real_writer = RealWriterHandle::new(stores.clone(), hnsw_writer)
                 .with_event_bus(event_bus.clone())
                 .with_wal_sink(wal_sink)
                 .with_writer_metrics(writer_metrics_for_closure.clone())
                 .with_redb_committed_watermark(redb_committed_watermark.clone());
-            // Seed the slot counter from the persisted high-water mark so a
-            // restart on a non-empty shard never re-issues a live arena slot.
-            // (The counter resets to 1 in-process; without this, restart-reuse
-            // collides memory_ids — overwriting rows and skipping extraction.)
-            // A shard that cannot determine its high-water mark refuses to
-            // start: an unreadable scan is not evidence of an empty shard.
-            // A successful scan finding nothing is the legitimate fresh-shard
-            // case and still starts at slot 1.
-            let high_water = {
-                // Confine the read transaction because its snapshot pages cannot be reclaimed while open.
-                let rtxn = metadata.read_txn().unwrap_or_else(|e| {
-                    panic!(
-                        "shard {shard_id}: cannot open the metadata read transaction that \
-                         recovers the slot high-water mark: {e}. Refusing to start: a shard \
-                         that starts at slot 1 over live memories overwrites them."
-                    )
-                });
-                brain_metadata::tables::slot_version::max_assigned_slot(&rtxn)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "shard {shard_id}: slot high-water scan failed: {e}. Refusing to \
-                             start: an unreadable scan is not an empty shard, and starting at \
-                             slot 1 over live memories overwrites them."
-                        )
-                    })
-            };
-            real_writer.seed_next_slot(seeded_next_slot(high_water));
+            // A shard that cannot reserve arena slots refuses to start: handing out slots
+            // from the start of the space over live memories overwrites them.
+            real_writer.open_slot_run().unwrap_or_else(|e| {
+                panic!(
+                    "shard {shard_id}: cannot reserve a run of arena slots: {e}. Refusing to \
+                     start: a shard that issues slots a live memory already holds overwrites it."
+                )
+            });
             // Bind the writer to the model the arena holds, so a
             // vector-bearing write carrying any other fingerprint is
             // refused before the WAL append.
@@ -3800,7 +4353,7 @@ pub fn spawn_shard(
             let backfill_worker =
                 Arc::new(brain_workers::workers::backfill::BackfillWorker::new());
 
-            let executor_ctx = ExecutorContext::new(
+            let mut executor_ctx = ExecutorContext::new(
                 dispatcher.clone(),
                 hnsw_shared.clone(),
                 metadata.clone(),
@@ -3812,6 +4365,12 @@ pub fn spawn_shard(
             // Backfill control handle — same Arc registered in the
             // scheduler below.
             .with_backfill_handle(backfill_worker.clone());
+            // The executor reads a tenant's rows through the same resolver
+            // the writer writes through, so a store is opened once and both
+            // sides see its key sources. `ExecutorContext::new` builds its
+            // own keyless resolver; replacing it before anything resolves a
+            // store is what makes the two halves one.
+            executor_ctx.stores = stores.clone();
 
             // The lexical retriever was constructed alongside the
             // tantivy open above and propagated in here pre-built.
@@ -3858,7 +4417,6 @@ pub fn spawn_shard(
                 .with_llm_credential_resolver(llm_resolver_for_ops)
                 .with_llm_credentials(llm_credentials_for_ops)
                 .with_tenant_embedder_resolver(tenant_embedder_for_ops)
-                .with_tantivy(Some(tantivy_for_ops))
                 .with_entity_vector_index(std::sync::Arc::new(
                     self::adapters::ShardEntityVectorIndex::new(entity_hnsw_for_shard.clone()),
                 ))
@@ -4019,22 +4577,13 @@ pub fn spawn_shard(
 
             // Build real worker adapters.
             //
-            // Two rebuild sources, by lifecycle phase:
-            //
-            // - `rebuild_source` (arena) feeds the *boot recovery* rebuild
-            //   below. On restart the arena is the freshly-WAL-replayed image
-            //   of every durable memory, so it is the authoritative substrate
-            //   here.
-            // - `redb_rebuild_source` feeds every *runtime* rebuild (the HNSW
-            //   maintenance worker + the admin `rebuild-ann` route). The arena
-            //   is never written by the live encode path, so a runtime rebuild
-            //   from it would silently drop every same-run memory; redb holds
-            //   the durable write-time vector for the complete live set.
-            let rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>> = Arc::new(
-                ArenaRebuildSource::<{ VECTOR_DIM }>::new(shard_id, arena_cell.clone()),
-            );
+            // The durable metadata store holds the write-time vector for every
+            // live memory, so boot and runtime rebuilds enumerate the same source.
             let redb_rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>> =
-                Arc::new(RedbRebuildSource::<{ VECTOR_DIM }>::new(metadata.clone()));
+                Arc::new(RedbRebuildSource::<{ VECTOR_DIM }>::new(
+                    stores.clone(),
+                    shard_root_for_closure.clone(),
+                ));
             // Keep a clone for the admin `rebuild-ann` route.
             let rebuild_source_for_shard = redb_rebuild_source.clone();
 
@@ -4071,7 +4620,7 @@ pub fn spawn_shard(
                         // Push them into pending via the recovery insert
                         // path — boot is single-threaded so this is safe.
                         let mut tail = 0usize;
-                        match rebuild_source.snapshot_vectors().await {
+                        match redb_rebuild_source.snapshot_vectors().await {
                             Ok(arena_vectors) => {
                                 for (mid, v) in arena_vectors {
                                     if !hnsw_shared.contains(mid) {
@@ -4141,7 +4690,7 @@ pub fn spawn_shard(
                 // recovery path — correct on its own; it just costs
                 // O(N·log N) graph-build time vs O(load) for the
                 // snapshot path.
-                match rebuild_source.snapshot_vectors().await {
+                match redb_rebuild_source.snapshot_vectors().await {
                     Ok(vectors) if !vectors.is_empty() => {
                         let params = hnsw_shared.params();
                         let reseeded = vectors.len();
@@ -4194,70 +4743,78 @@ pub fn spawn_shard(
                 }
             }
 
-            // Recovery: rebuild the entity / HyPE / statement-question
-            // HNSW indexes from the authoritative redb tables. All three
-            // are in-RAM only (not persisted), so without this they start
-            // empty and the resolver + question-bridge reads degrade until
-            // each surface is re-extracted. Boot and the on-demand admin
-            // `RebuildIndex` route share one implementation in
-            // `shard::rebuild`; boot logs any failure and continues (a
-            // degraded index is better than refusing to start).
-            self::rebuild::log_boot_result(
-                shard_id,
-                "entity HNSW",
-                self::rebuild::rebuild_entity_hnsw(
-                    &entity_hnsw_for_shard,
-                    &metadata,
-                    dispatcher.as_ref(),
-                    shard_id,
-                ),
-            );
-            self::rebuild::log_boot_result(
-                shard_id,
-                "HyPE HNSW",
-                self::rebuild::rebuild_hype_hnsw(&hype_hnsw_for_shard, &metadata, shard_id),
-            );
-            self::rebuild::log_boot_result(
-                shard_id,
-                "statement question-bridge",
-                self::rebuild::rebuild_statement_question_hnsw(
-                    &statement_question_hnsw_for_shard,
-                    &metadata,
-                    shard_id,
-                ),
-            );
+            let derived_snap_dir = find_latest_snapshot_dir(&snapshots_root_for_executor);
 
-            // Recovery: re-enqueue every live statement so the
-            // StatementEmbedWorker repopulates the (in-RAM, non-persisted)
-            // statement HNSW. Runs in the background off the embed queue, so
-            // it doesn't block the serve path; statement-scoped semantic
-            // search fills in as the worker drains.
-            match metadata.write_txn() {
-                Ok(wtxn) => {
-                    match brain_metadata::statement::statement_embed_queue_seed_all_live(&wtxn) {
-                        Ok(seeded) => match wtxn.commit() {
-                            Ok(()) => info!(
-                                shard_id,
-                                seeded,
-                                "statement embed queue seeded from live statements on startup"
-                            ),
-                            Err(e) => error!(
-                                shard_id,
-                                error = ?e,
-                                "statement embed queue seed commit failed"
-                            ),
-                        },
-                        Err(e) => error!(
+            // Restore each derived index from a checkpoint snapshot when its
+            // authoritative rows prove it current, and rebuild from those
+            // rows otherwise. Boot continues after a failed recovery because
+            // a degraded index is safer than refusing to start the shard.
+            //
+            // The rows are read from the PER-NAMESPACE stores under `ns/<id>/`.
+            // The shard store holds the namespace registry and no tenant row,
+            // so recovering from it publishes every derived index empty and
+            // leaves the entity resolver's embedding tier dark until an admin
+            // rebuild. The sweep is complete or it refuses: an index missing
+            // one namespace is published as though that tenant had no rows.
+            match self::rebuild::NamespaceSweep::complete(&stores, &shard_root_for_closure) {
+                Ok(tenant_stores) => {
+                    self::rebuild::log_boot_result(
+                        shard_id,
+                        "entity HNSW",
+                        self::rebuild::load_or_rebuild_entity_hnsw(
+                            &entity_hnsw_for_shard,
+                            &tenant_stores,
+                            dispatcher.as_ref(),
                             shard_id,
-                            error = ?e,
-                            "statement embed queue seed failed; statement semantic search degraded"
+                            shard_uuid,
+                            derived_snap_dir.as_deref(),
                         ),
+                    );
+                    self::rebuild::log_boot_result(
+                        shard_id,
+                        "HyPE HNSW",
+                        self::rebuild::load_or_rebuild_hype_hnsw(
+                            &hype_hnsw_for_shard,
+                            &tenant_stores,
+                            shard_id,
+                            shard_uuid,
+                            derived_snap_dir.as_deref(),
+                        ),
+                    );
+                    self::rebuild::log_boot_result(
+                        shard_id,
+                        "statement question-bridge",
+                        self::rebuild::load_or_rebuild_statement_question_hnsw(
+                            &statement_question_hnsw_for_shard,
+                            &tenant_stores,
+                            shard_id,
+                            shard_uuid,
+                            derived_snap_dir.as_deref(),
+                        ),
+                    );
+
+                    // Seed the embed queue when no current statement snapshot
+                    // restored the index; the worker then rebuilds statement
+                    // vectors from the live authoritative statements. The queue
+                    // is per store, so each namespace seeds its own.
+                    if !self::rebuild::load_statement_hnsw(
+                        &statement_hnsw_for_shard,
+                        &tenant_stores,
+                        shard_id,
+                        shard_uuid,
+                        dispatcher.fingerprint(),
+                        derived_snap_dir.as_deref(),
+                    ) {
+                        self::rebuild::seed_statement_embed_queues(shard_id, &tenant_stores);
                     }
                 }
                 Err(e) => error!(
                     shard_id,
-                    error = ?e,
-                    "statement embed queue seed: write_txn failed"
+                    error = %e,
+                    "derived-index recovery refused: the per-namespace stores could not be \
+                     swept completely. The entity, HyPE and statement-question indexes stay \
+                     empty and the entity resolver's embedding tier is dark until \
+                     POST /v1/rebuild succeeds",
                 ),
             }
 
@@ -4275,9 +4832,29 @@ pub fn spawn_shard(
                 arena_cell.clone(),
                 wal_cell.clone(),
                 metadata.clone(),
+                stores.clone(),
                 hnsw_shared.clone(),
                 redb_committed_watermark.clone(),
+                self::rebuild::DerivedIndexes {
+                    entity: entity_hnsw_for_shard.clone(),
+                    hype: hype_hnsw_for_shard.clone(),
+                    statement: statement_hnsw_for_shard.clone(),
+                    statement_question: statement_question_hnsw_for_shard.clone(),
+                    embedding_model_fp: dispatcher.fingerprint(),
+                },
             ));
+            // The log forces this checkpoint once its retained bytes outgrow the
+            // WAL's total bound: the bundle it writes is what makes those bytes
+            // replaceable, and the LSN it reports is the highest record a restart
+            // recovers from metadata without replaying the log.
+            install_wal_checkpoint_barrier(
+                wal_cell
+                    .borrow()
+                    .as_ref()
+                    .expect("a shard's log is live for the whole of its setup"),
+                snapshot_source.clone(),
+                redb_committed_watermark.clone(),
+            );
             // CacheEvictionSource stays Disabled* until a
             // real CachingDispatcher is wired per shard.
             let cache_eviction_source: Arc<dyn CacheEvictionSource> =
@@ -4332,7 +4909,7 @@ pub fn spawn_shard(
             // ticking no-op.
             {
                 let worker = brain_workers::StatementEmbedWorker::new(
-                    metadata.clone(),
+                    stores.clone(),
                     statement_hnsw_for_shard.clone(),
                     dispatcher.clone(),
                 )
@@ -4354,7 +4931,7 @@ pub fn spawn_shard(
             // `[workers.confidence_sweep] enabled = false`, which skips
             // registration entirely.
             if confidence_sweep_spawn_cfg.enabled {
-                let worker = brain_workers::ConfidenceSweepWorker::new(metadata.clone())
+                let worker = brain_workers::ConfidenceSweepWorker::new(stores.clone())
                     .with_interval_secs(confidence_sweep_spawn_cfg.interval_secs)
                     .with_metrics(confidence_sweep_metrics_for_closure.clone());
                 scheduler
@@ -4563,6 +5140,21 @@ pub fn spawn_shard(
                     .expect("register EntityGcWorker");
             }
 
+            // EntityCollectWorker — drives §9's entity lifecycle: expires a
+            // FORGET's grace window (range-deleting the archived mentions and
+            // relation rows, then collecting the entity rows that qualify) and
+            // runs erasure phase 2's collection pass against the deadline the
+            // receipt named. On by default, unlike the reclaimers above: one
+            // pass is the only thing that ever removes an archived mention and
+            // the other is the second half of an erasure guarantee, so an
+            // unregistered or disabled worker means the deadline is never met.
+            {
+                let worker = brain_workers::workers::entity_collect::EntityCollectWorker::new();
+                scheduler
+                    .register(Arc::new(worker), ops.clone())
+                    .expect("register EntityCollectWorker");
+            }
+
             // AmbiguityResolverWorker — promotes / expires entries in the
             // entity-merge review queue using the per-shard entity HNSW. Each
             // recheck's embed runs on the credential the entity's owning
@@ -4574,7 +5166,7 @@ pub fn spawn_shard(
             // `[workers.ambiguity_resolver] enabled = false`.
             if ambiguity_resolver_spawn_cfg.enabled {
                 let worker = brain_workers::AmbiguityResolverWorker::new(
-                    metadata.clone(),
+                    stores.clone(),
                     entity_hnsw_for_shard.clone(),
                 )
                 .with_interval_secs(ambiguity_resolver_spawn_cfg.interval_secs);
@@ -4673,7 +5265,7 @@ pub fn spawn_shard(
                             resolver,
                             dispatcher.clone(),
                             hype_hnsw_for_shard.clone(),
-                            metadata.clone(),
+                            stores.clone(),
                             text_dispatcher,
                             cache,
                             num_questions,
@@ -4754,8 +5346,9 @@ pub fn spawn_shard(
                 wal_drain_task: Some(__wal_drain_task),
                 memory_text_task: __memory_text_task,
                 statement_text_task: __statement_text_task,
-                lexical_retriever: lexical_retriever_concrete_for_closure,
+                lexical_indexes: lexical_indexes_for_shard,
                 tantivy_dir: tantivy_dir_for_closure,
+                shard_root: shard_root_for_closure.clone(),
                 memory_text_control: __memory_text_control,
                 statement_text_control: __statement_text_control,
             };
@@ -4767,6 +5360,7 @@ pub fn spawn_shard(
     // fails the spawn here instead of leaving a dead shard serving requests.
     interpret_wal_ready(wal_ready_rx.recv())?;
     let handle = ShardHandle {
+        namespace_stores: Some(stores),
         shard_id,
         tx,
         events: events_rx,
@@ -4863,11 +5457,12 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 }
             }
             ShardRequest::GetMemoryVector {
+                namespace,
                 space,
                 memory_id,
                 reply_tx,
             } => {
-                let vector = shard.memory_vector_for(space, memory_id).await;
+                let vector = shard.memory_vector_for(&namespace, space, memory_id).await;
                 if reply_tx.send_async(vector).await.is_err() {
                     warn!(
                         shard_id = shard.shard_id,
@@ -4984,23 +5579,31 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 }
             }
             ShardRequest::PredicateReview { reply_tx } => {
-                let queue = shard
-                    .ops
-                    .executor
-                    .metadata
-                    .read_txn()
-                    .map_err(|e| e.to_string())
-                    .and_then(|rtxn| {
-                        brain_metadata::predicate_review_list(&rtxn).map_err(|e| e.to_string())
-                    })
-                    .unwrap_or_else(|e| {
-                        warn!(
+                // A predicate is interned in the declaring namespace's own
+                // store, so the review queue is one queue per namespace and
+                // this operator surface is their concatenation. The shard
+                // store holds no predicate. A namespace whose queue cannot be
+                // read is reported and the rest are still returned: an
+                // operator reviewing a shorter list is better served than one
+                // handed nothing.
+                let mut queue = Vec::new();
+                for store in shard.ops.executor.stores.sweep_targets() {
+                    let read = store
+                        .read_txn()
+                        .map_err(|e| e.to_string())
+                        .and_then(|rtxn| {
+                            brain_metadata::predicate_review_list(&rtxn).map_err(|e| e.to_string())
+                        });
+                    match read {
+                        Ok(rows) => queue.extend(rows),
+                        Err(e) => warn!(
                             shard_id = shard.shard_id,
+                            store = %store.path().display(),
                             error = %e,
                             "predicate review queue read failed"
-                        );
-                        Vec::new()
-                    });
+                        ),
+                    }
+                }
                 if reply_tx.send_async(queue).await.is_err() {
                     warn!(
                         shard_id = shard.shard_id,
@@ -5505,9 +6108,6 @@ async fn run_restore_memory(
 ) -> Result<brain_ops::AdminRestoreOutcome, String> {
     // Cheap shard-belongs check: an id that routes elsewhere is a clean
     // miss on this shard (the admin handler fans out to every shard).
-    if memory_id.shard() != shard.shard_id {
-        return Ok(brain_ops::AdminRestoreOutcome::NotFound);
-    }
     let grace_nanos =
         u64::try_from(brain_workers::workers::slot_reclaim::DEFAULT_FORGET_GRACE.as_nanos())
             .unwrap_or(u64::MAX);
@@ -5547,132 +6147,146 @@ async fn run_extract_backfill(
 ) -> Result<ExtractBackfillReport, String> {
     use brain_core::MemoryId;
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_protocol::BackfillSelector;
     use redb::ReadableTable;
 
     let mut report = ExtractBackfillReport::default();
-    let metadata = shard.ops.executor.metadata.clone();
+    let stores = &shard.ops.executor.stores;
     let writer = shard.ops.executor.writer.clone();
 
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| format!("extract_backfill read_txn: {e}"))?;
-    let memories = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| format!("open MEMORIES: {e}"))?;
-    let texts = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| format!("open TEXTS: {e}"))?;
+    for metadata in stores.sweep_targets() {
+        let rtxn = metadata
+            .read_txn()
+            .map_err(|e| format!("extract_backfill read_txn: {e}"))?;
+        let memories = rtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|e| format!("open MEMORIES: {e}"))?;
+        // Every text is sealed under its own memory's subject data key. A
+        // store with no key source backfills nothing rather than backfilling
+        // from ciphertext.
+        let subject_keys = metadata.subject_keys();
 
-    // Closure: try to enqueue one memory by its 16-byte id.
-    let mut try_one = |key: [u8; 16]| -> Result<(), String> {
-        let Some(meta_guard) = memories
-            .get(&key)
-            .map_err(|e| format!("memories.get: {e}"))?
-        else {
-            // For `Memory(id)` callers we already know the id; for the
-            // table-scan path this never fires (we got the key from the
-            // iter). Count as skipped either way.
-            report.skipped = report.skipped.saturating_add(1);
-            return Ok(());
-        };
-        let row = meta_guard.value();
-        if !row.is_active() || row.is_hard_forgotten() {
-            report.skipped = report.skipped.saturating_add(1);
-            return Ok(());
-        }
-        let text_guard = texts.get(&key).map_err(|e| format!("texts.get: {e}"))?;
-        let Some(text_guard) = text_guard else {
-            report.skipped = report.skipped.saturating_add(1);
-            return Ok(());
-        };
-        let bytes = text_guard.value();
-        let text = match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
+        // Closure: try to enqueue one memory by its 16-byte id.
+        let mut try_one = |key: [u8; 16]| -> Result<(), String> {
+            let Some(meta_guard) = memories
+                .get(&key)
+                .map_err(|e| format!("memories.get: {e}"))?
+            else {
+                // For `Memory(id)` callers we already know the id; for the
+                // table-scan path this never fires (we got the key from the
+                // iter). Count as skipped either way.
+                report.skipped = report.skipped.saturating_add(1);
+                return Ok(());
+            };
+            let row = meta_guard.value();
+            if !row.is_active() || row.is_hard_forgotten() {
                 report.skipped = report.skipped.saturating_add(1);
                 return Ok(());
             }
-        };
-        let memory_id = MemoryId::from_be_bytes(key);
-        if writer.enqueue_for_extraction(memory_id, &text) {
-            report.enqueued = report.enqueued.saturating_add(1);
-        } else {
-            report.skipped = report.skipped.saturating_add(1);
-        }
-        Ok(())
-    };
-
-    // Set by the namespace-scoped `Memory(id)` arm; copied onto the report
-    // after the match (`try_one` holds the report mutably until then).
-    let mut namespace_matched = 0u64;
-    match selector {
-        BackfillSelector::Memory(wire_id) => {
-            let memory_id: MemoryId = wire_id.into();
-            // Cheap shard-belongs check: skip without error when the id
-            // routes elsewhere. The admin handler fans out to every
-            // shard; only the owning shard reports a hit.
-            if memory_id.shard() != shard.shard_id {
-                return Ok(report);
+            // A memory with no text row is a skip, as before. A text that
+            // exists and does not open FAILS the backfill: counting it as
+            // skipped would report a backfill that covered the corpus while
+            // every erased subject's memory was passed over unnamed.
+            let texts = brain_metadata::TextReader::open(
+                &rtxn,
+                subject_keys,
+                brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+            )
+            .map_err(|e| format!("open texts: {e}"))?;
+            let Some(text) = texts
+                .get_string_of_row(&row)
+                .map_err(|e| format!("text unreadable for {key:?}: {e}"))?
+            else {
+                report.skipped = report.skipped.saturating_add(1);
+                return Ok(());
+            };
+            let memory_id = MemoryId::from_be_bytes(key);
+            if writer.enqueue_for_extraction(memory_id, &text) {
+                report.enqueued = report.enqueued.saturating_add(1);
+            } else {
+                report.skipped = report.skipped.saturating_add(1);
             }
-            if let Some(ns) = namespace {
-                // Tenant wall. Resolve the named namespace and compare it to
-                // the row's owner; anything else is indistinguishable from a
-                // missing memory.
-                let resolved = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, ns)
-                    .map_err(|e| format!("namespace lookup: {e}"))?;
-                let owner = memories
+            Ok(())
+        };
+
+        // Set by the namespace-scoped `Memory(id)` arm; copied onto the report
+        // after the match (`try_one` holds the report mutably until then).
+        let mut namespace_matched = 0u64;
+        match selector {
+            BackfillSelector::Memory(wire_id) => {
+                let memory_id: MemoryId = wire_id.into();
+                // A shard that holds no row for the id contributes nothing to the fan-out.
+                if memories
                     .get(&memory_id.to_be_bytes())
                     .map_err(|e| format!("memories.get: {e}"))?
-                    .map(|g| g.value().namespace_id);
-                match (resolved, owner) {
-                    (Some(ns_id), Some(owner)) if owner == ns_id.raw() => {}
-                    _ => return Ok(report),
-                }
-                namespace_matched = 1;
-            }
-            try_one(memory_id.to_be_bytes())?;
-        }
-        BackfillSelector::Since { since_unix_nanos } => {
-            let cutoff_nanos = since_unix_nanos;
-            let mut examined = 0usize;
-            for entry in memories.iter().map_err(|e| format!("memories.iter: {e}"))? {
-                examined += 1;
-                if backfill_should_yield(examined) {
-                    glommio::executor().yield_if_needed().await;
-                }
-                let (k, v) = entry.map_err(|e| format!("memories.entry: {e}"))?;
-                let key = k.value();
-                let row = v.value();
-                if row.created_at_unix_nanos < cutoff_nanos {
+                    .is_none()
+                {
                     continue;
                 }
-                if !row.is_active() || row.is_hard_forgotten() {
-                    continue;
+                if let Some(ns) = namespace {
+                    // Tenant wall. Resolve the named namespace and compare it to
+                    // the row's owner; anything else is indistinguishable from a
+                    // missing memory.
+                    let shared_rtxn = stores
+                        .shared()
+                        .read_txn()
+                        .map_err(|e| format!("namespace lookup read_txn: {e}"))?;
+                    let resolved =
+                        brain_metadata::namespace::namespace_lookup_by_name(&shared_rtxn, ns)
+                            .map_err(|e| format!("namespace lookup: {e}"))?;
+                    let owner = memories
+                        .get(&memory_id.to_be_bytes())
+                        .map_err(|e| format!("memories.get: {e}"))?
+                        .map(|g| g.value().namespace_id);
+                    match (resolved, owner) {
+                        (Some(ns_id), Some(owner)) if owner == ns_id.raw() => {}
+                        _ => continue,
+                    }
+                    namespace_matched = 1;
                 }
-                try_one(key)?;
+                try_one(memory_id.to_be_bytes())?;
+            }
+            BackfillSelector::Since { since_unix_nanos } => {
+                let cutoff_nanos = since_unix_nanos;
+                let mut examined = 0usize;
+                for entry in memories.iter().map_err(|e| format!("memories.iter: {e}"))? {
+                    examined += 1;
+                    if backfill_should_yield(examined) {
+                        glommio::executor().yield_if_needed().await;
+                    }
+                    let (k, v) = entry.map_err(|e| format!("memories.entry: {e}"))?;
+                    let key = k.value();
+                    let row = v.value();
+                    if row.created_at_unix_nanos < cutoff_nanos {
+                        continue;
+                    }
+                    if !row.is_active() || row.is_hard_forgotten() {
+                        continue;
+                    }
+                    try_one(key)?;
+                }
+            }
+            BackfillSelector::All => {
+                let mut examined = 0usize;
+                for entry in memories.iter().map_err(|e| format!("memories.iter: {e}"))? {
+                    examined += 1;
+                    if backfill_should_yield(examined) {
+                        glommio::executor().yield_if_needed().await;
+                    }
+                    let (k, v) = entry.map_err(|e| format!("memories.entry: {e}"))?;
+                    let key = k.value();
+                    let row = v.value();
+                    if !row.is_active() || row.is_hard_forgotten() {
+                        continue;
+                    }
+                    try_one(key)?;
+                }
             }
         }
-        BackfillSelector::All => {
-            let mut examined = 0usize;
-            for entry in memories.iter().map_err(|e| format!("memories.iter: {e}"))? {
-                examined += 1;
-                if backfill_should_yield(examined) {
-                    glommio::executor().yield_if_needed().await;
-                }
-                let (k, v) = entry.map_err(|e| format!("memories.entry: {e}"))?;
-                let key = k.value();
-                let row = v.value();
-                if !row.is_active() || row.is_hard_forgotten() {
-                    continue;
-                }
-                try_one(key)?;
-            }
-        }
+
+        report.namespace_matched = report.namespace_matched.saturating_add(namespace_matched);
     }
 
-    report.namespace_matched = namespace_matched;
     Ok(report)
 }
 
@@ -5812,10 +6426,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// File-local stub: substrate tests don't exercise embedding
-    /// quality and we don't want to load a ~130 MiB BERT model per
-    /// `cargo test` invocation. Production paths go through the real
-    /// `CachingDispatcher<CpuDispatcher>` built in `main.rs`.
+    /// File-local stub: substrate tests don't exercise embedding quality
+    /// and must not reach a billed endpoint per `cargo test` invocation.
+    /// Production paths go through the `CachingDispatcher` over the
+    /// configured endpoint, built once at startup.
     struct TestStubDispatcher;
     impl Dispatcher for TestStubDispatcher {
         fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
@@ -5836,22 +6450,82 @@ mod tests {
         Arc::new(TestStubDispatcher)
     }
 
+    /// Every cadence `[workers]` declares must belong to a worker the
+    /// scheduler actually runs.
+    ///
+    /// The cadence test in `config` proves a key reaches a `WorkerConfig`;
+    /// it cannot see whether any worker was then registered under that kind.
+    /// A kind with a cadence and no registration is a knob an operator can
+    /// set, validate and never observe.
+    #[test]
+    fn every_declared_cadence_belongs_to_a_registered_worker() {
+        let registered = glommio::LocalExecutorBuilder::default()
+            .name("worker-registration-test")
+            .spawn(|| async {
+                let tempdir = TempDir::new().expect("tempdir");
+                let metadata =
+                    Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open"));
+                let (shared, hnsw_writer) =
+                    SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
+                let stores = brain_planner::executor::context::NamespaceStores::new(
+                    metadata.clone(),
+                    tempdir.path().to_path_buf(),
+                )
+                .with_key_sources(Arc::new(
+                    brain_planner::executor::context::FixtureKeySources,
+                ));
+                let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+                let mut executor = ExecutorContext::new(
+                    stub_dispatcher(),
+                    shared,
+                    metadata,
+                    writer as Arc<dyn WriterHandle>,
+                );
+                executor.stores = stores;
+                let ops = Arc::new(brain_ops::test_support::ops_context_for_tests(
+                    executor,
+                    tempdir.path(),
+                ));
+                let mut scheduler = WorkerScheduler::new();
+                register_phase8_workers(
+                    &mut scheduler,
+                    ops,
+                    &crate::config::WorkersConfig::default().maintenance_worker_configs(),
+                    Arc::new(brain_workers::DisabledRebuildSource),
+                    Arc::new(brain_workers::DisabledWalRetentionSource),
+                    Arc::new(brain_workers::DisabledSnapshotSource),
+                    Arc::new(DisabledCacheEvictionSource),
+                    Arc::new(DisabledSummarizer),
+                )
+                .expect("registration");
+                let names: Vec<String> =
+                    scheduler.names().iter().map(|n| (*n).to_string()).collect();
+                scheduler.shutdown().await.expect("shutdown");
+                names
+            })
+            .expect("spawn glommio test executor")
+            .join()
+            .expect("test executor join");
+
+        for (kind, _) in crate::config::WorkersConfig::default().maintenance_worker_configs() {
+            assert!(
+                registered.iter().any(|n| n == kind.name()),
+                "{} declares a cadence but no worker registered under it",
+                kind.name()
+            );
+        }
+        assert!(
+            registered
+                .iter()
+                .any(|n| n == WorkerKind::SpaceGraphWarm.name()),
+            "the per-space graph build must run on a shard, or no large tenant \
+             ever gets its own graph"
+        );
+    }
+
     #[test]
     fn wal_ready_ok_yields_ok() {
         assert!(interpret_wal_ready(Ok(Ok(()))).is_ok());
-    }
-
-    #[test]
-    fn fresh_shard_seeds_slot_one() {
-        // A successful scan finding nothing is the legitimate empty-shard case.
-        assert_eq!(seeded_next_slot(0), 1);
-    }
-
-    #[test]
-    fn populated_shard_resumes_past_high_water() {
-        // A populated shard resumes after its high-water mark, saturating at the maximum.
-        assert_eq!(seeded_next_slot(7), 8);
-        assert_eq!(seeded_next_slot(u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -6211,14 +6885,10 @@ mod tests {
         );
     }
 
-    /// Regression: a delivered-but-unacked FIRST quiesce must NOT strand the
-    /// `memory_text` indexer. Before the fix `do_rebuild_tantivy` `?`-returned
-    /// on the first quiesce, skipping the whole resume region — so a
-    /// `memory_text` indexer that received `Quiesce` (dropped its writer,
-    /// parked) but whose ack never arrived was left parked forever, silently
-    /// losing every later ENCODE/FORGET lexical op (invariant #7). The drive
-    /// helper must instead resume BOTH indexers and only then surface the
-    /// quiesce failure as fail-stop.
+    /// Regression: a delivered-but-unacked quiesce must not strand one
+    /// namespace's `memory_text` indexer. Quiesce and resume cover one
+    /// namespace, and a quiesced-but-never-resumed namespace loses that
+    /// tenant's later lexical ops.
     #[cfg(target_os = "linux")]
     #[test]
     fn first_quiesce_failure_still_resumes_memory_text() {
@@ -6245,7 +6915,7 @@ mod tests {
                     glommio::spawn_local(async move {
                         while let Ok(ctl) = mem_rx.recv_async().await {
                             match ctl {
-                                IndexerControl::Quiesce { ack } => {
+                                IndexerControl::Quiesce { ack, .. } => {
                                     mem_quiesced.set(true);
                                     drop(ack); // parked; never acks
                                 }
@@ -6266,7 +6936,7 @@ mod tests {
                     glommio::spawn_local(async move {
                         while let Ok(ctl) = stmt_rx.recv_async().await {
                             match ctl {
-                                IndexerControl::Quiesce { ack } => {
+                                IndexerControl::Quiesce { ack, .. } => {
                                     let _ = ack.send(());
                                 }
                                 IndexerControl::Resume { ack, .. } => {
@@ -6279,30 +6949,25 @@ mod tests {
                     })
                 };
 
-                // Real handles to resume onto (a fresh empty on-disk shard).
-                let dir = TempDir::new().expect("tempdir");
-                let shard = brain_index::TantivyShard::open(dir.path())
-                    .expect("open tantivy shard")
-                    .shard;
-                let mem_handle = shard.memory_text.clone();
-                let stmt_handle = shard.statements.clone();
-
                 // Record which per-index rebuilds the middle was asked to run.
                 let mem_rebuild_run = Rc::new(Cell::new(false));
                 let stmt_rebuild_run = Rc::new(Cell::new(false));
                 let result = {
                     let mem_rebuild_run = mem_rebuild_run.clone();
                     let stmt_rebuild_run = stmt_rebuild_run.clone();
-                    drive_tantivy_rebuild(Some(&mem_tx), Some(&stmt_tx), move |mem_ok, stmt_ok| {
-                        mem_rebuild_run.set(mem_ok);
-                        stmt_rebuild_run.set(stmt_ok);
-                        RebuildMiddle {
-                            rebuild_result: Ok(0),
-                            reopen_err: None,
-                            swap_err: None,
-                            resume_handles: Some((mem_handle, stmt_handle)),
-                        }
-                    })
+                    drive_tantivy_rebuild(
+                        brain_core::NamespaceId::SYSTEM,
+                        Some(&mem_tx),
+                        Some(&stmt_tx),
+                        move |mem_ok, stmt_ok| {
+                            mem_rebuild_run.set(mem_ok);
+                            stmt_rebuild_run.set(stmt_ok);
+                            RebuildMiddle {
+                                rebuild_result: Ok(0),
+                                reopen_err: None,
+                            }
+                        },
+                    )
                     .await
                 };
 
@@ -6456,9 +7121,7 @@ mod tests {
         joiner.join().expect("shard should join cleanly");
     }
 
-    /// Spawning a shard must leave the opaque-body
-    /// tantivy directories present on disk so the owning modules can
-    /// open them without a separate mkdir step.
+    /// Spawning a shard creates lexical directories per namespace.
     #[test]
     fn spawn_creates_graph_directories() {
         let dir = TempDir::new().unwrap();
@@ -6472,14 +7135,21 @@ mod tests {
         let shard_dir = dir.path().join("3");
         let paths = brain_storage::ShardPaths::at(&shard_dir);
         assert!(paths.wal_dir().is_dir(), "wal/ should exist");
-        assert!(
-            paths.statements_tantivy().is_dir(),
-            "statements.tantivy/ should exist after spawn"
-        );
-        assert!(
-            paths.memory_text_tantivy().is_dir(),
-            "memory_text.tantivy/ should exist after spawn"
-        );
+        assert!(paths.ns_root().is_dir(), "ns/ should exist");
+        // A lexical index belongs to a namespace, so none of them belongs at
+        // the shard root. Checked by shape rather than by name: the names are
+        // defined in the storage layout and nowhere else.
+        for entry in std::fs::read_dir(&shard_dir)
+            .expect("read shard root")
+            .flatten()
+        {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with(".tantivy"),
+                "no lexical index directory belongs at the shard root; found {name}"
+            );
+        }
 
         // Substrate files are present (arena + metadata + uuid).
         assert!(paths.arena().exists(), "arena.bin should exist");
@@ -6503,19 +7173,41 @@ mod tests {
             "llm_cache.redb should be created by spawn (sub-task 15.4)"
         );
 
-        // Spawn opens the tantivy indexes via
-        // `TantivyShard::open`, which calls `Index::create_in_dir`
-        // on a fresh shard. The presence of `meta.json` is the
-        // observable proof that this happened (a bare mkdir
-        // leaves the directory empty).
-        assert!(
-            paths.memory_text_tantivy().join("meta.json").exists(),
-            "memory_text.tantivy/meta.json should exist after spawn (sub-task 22.1)"
-        );
-        assert!(
-            paths.statements_tantivy().join("meta.json").exists(),
-            "statements.tantivy/meta.json should exist after spawn (sub-task 22.1)"
-        );
+        // A lexical index belongs to a namespace, so spawn creates one only
+        // for a namespace the shard holds. For every namespace directory
+        // present, spawn opened both of its indexes: the `meta.json` is the
+        // observable proof, because a bare mkdir leaves the directory empty.
+        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&shard_dir);
+        let mut namespaces_checked = 0usize;
+        for entry in std::fs::read_dir(paths.ns_root())
+            .expect("read ns/")
+            .flatten()
+        {
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let namespace = brain_core::NamespaceId::from(id);
+            for scope in [
+                brain_index::LexicalScope::MemoryText,
+                brain_index::LexicalScope::StatementText,
+            ] {
+                let index_dir = brain_index::LexicalDirs::dir(&dirs, namespace, scope);
+                assert!(
+                    index_dir.is_dir(),
+                    "namespace {id}'s {scope:?} index directory should exist after spawn"
+                );
+                assert!(
+                    index_dir.join("meta.json").exists(),
+                    "namespace {id}'s {scope:?} index should be opened, not just mkdir'd"
+                );
+            }
+            namespaces_checked += 1;
+        }
+        let _ = namespaces_checked;
     }
 
     #[test]
@@ -6542,6 +7234,8 @@ mod tests {
                 SessionId(1),
                 slot,
                 1,
+                None,
+                brain_core::TrustTier::Asserted,
                 MemoryKind::Episodic,
                 [0xAB; 16],
                 0.5,
@@ -6598,5 +7292,383 @@ mod tests {
         // Idempotent: a second pass tombstones nothing more.
         let n2 = reconcile_forgotten_memories(&hnsw, &md, &snapshot_ids).unwrap();
         assert_eq!(n2, 0, "reconciliation is idempotent");
+    }
+
+    // ── namespace catalog reconciliation (B1) ───────────────────────────
+    //
+    // The catalog is a CACHE; `NAMESPACE_BY_NAME_TABLE` is the authority.
+    // These tests pin that asymmetry, and pin the rule that an unrecognised
+    // namespace directory is preserved rather than deleted.
+
+    fn catalog_fixture() -> (TempDir, MetadataDb) {
+        let dir = TempDir::new().unwrap();
+        brain_storage::ensure_dirs(dir.path()).expect("shard dirs");
+        let md = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
+        (dir, md)
+    }
+
+    fn intern_ns(md: &MetadataDb, name: &str) -> u32 {
+        let wtxn = md.write_txn().expect("write txn");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
+            .expect("intern namespace");
+        wtxn.commit().expect("commit");
+        id.raw()
+    }
+
+    #[test]
+    fn catalog_absent_is_rebuilt_from_the_store() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        assert!(
+            brain_storage::load_catalog(dir.path()).is_err(),
+            "no catalog yet"
+        );
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let entries = brain_storage::load_catalog(dir.path()).expect("catalog written");
+        assert!(entries.iter().any(|e| e.id == id && e.name == "acme"));
+    }
+
+    #[test]
+    fn catalog_contradicting_the_store_loses() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        brain_storage::write_catalog(
+            dir.path(),
+            &[brain_storage::NamespaceCatalogEntry {
+                id: 999,
+                name: "ghost".to_owned(),
+            }],
+        )
+        .expect("seed a wrong catalog");
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let entries = brain_storage::load_catalog(dir.path()).expect("catalog");
+        assert!(
+            entries.iter().any(|e| e.id == id && e.name == "acme"),
+            "the store's namespace must win"
+        );
+        assert!(
+            !entries.iter().any(|e| e.name == "ghost"),
+            "the catalog's invention must not survive"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_catalog_is_rebuilt_rather_than_fatal() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        std::fs::write(
+            ShardPaths::at(dir.path()).namespace_catalog(),
+            b"{ not json",
+        )
+        .expect("write a corrupt catalog");
+        reconcile_namespace_catalog(dir.path(), &md).expect("a corrupt catalog must not be fatal");
+        let entries = brain_storage::load_catalog(dir.path()).expect("catalog rebuilt");
+        assert!(entries.iter().any(|e| e.id == id));
+    }
+
+    #[test]
+    fn a_namespace_in_the_store_gets_its_directory() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        let ns_dir = ShardPaths::at(dir.path()).ns_root().join(id.to_string());
+        let _ = std::fs::remove_dir_all(&ns_dir);
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        assert!(
+            ns_dir.is_dir(),
+            "a missing namespace directory must be created"
+        );
+    }
+
+    /// Non-negotiable: an unrecognised directory may hold a tenant's data, so
+    /// reconciliation reports it and leaves it exactly as it found it.
+    #[test]
+    fn unrecognised_namespace_directory_is_preserved() {
+        let (dir, md) = catalog_fixture();
+        intern_ns(&md, "acme");
+        let stray = ShardPaths::at(dir.path()).ns_root().join("4242");
+        std::fs::create_dir_all(&stray).unwrap();
+        let witness = stray.join("tenant.data");
+        std::fs::write(&witness, b"a tenant's bytes").unwrap();
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        assert!(
+            stray.is_dir(),
+            "an unrecognised namespace directory must never be deleted"
+        );
+        assert_eq!(
+            std::fs::read(&witness).unwrap(),
+            b"a tenant's bytes",
+            "its contents must be untouched"
+        );
+    }
+
+    #[test]
+    fn a_non_numeric_namespace_directory_is_preserved() {
+        let (dir, md) = catalog_fixture();
+        intern_ns(&md, "acme");
+        let stray = ShardPaths::at(dir.path()).ns_root().join("not-an-id");
+        std::fs::create_dir_all(&stray).unwrap();
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        assert!(
+            stray.is_dir(),
+            "a directory whose name is not an id is preserved too"
+        );
+    }
+
+    /// First boot: nothing has been interned, so the name index may not exist
+    /// yet. Reconciliation must not turn that into a failed boot.
+    #[test]
+    fn reconciliation_survives_a_store_with_no_namespaces_yet() {
+        let (dir, md) = catalog_fixture();
+        reconcile_namespace_catalog(dir.path(), &md)
+            .expect("a store with no interned namespace must not fail boot");
+    }
+
+    // ── WAL replay routes each record to the store that owns it ─────────
+    //
+    // Every tenant read resolves through the per-namespace store, so these
+    // assert a SEPARATION rather than a presence: the namespace store holds
+    // the row AND the shard store does not. Only the separation tells the
+    // fix from the defect — a row in the shard store is present in a file no
+    // tenant read resolves through, and that is indistinguishable from a
+    // namespace that simply has no rows yet.
+
+    /// A shard directory with its stores open and one namespace interned.
+    ///
+    /// The namespace is interned in the SHARD store, because that registry is
+    /// the authority routing refuses against and the live path commits it there
+    /// ahead of the WAL append of anything written under it.
+    struct ReplayFixture {
+        _dir: TempDir,
+        paths: brain_storage::ShardPaths,
+        shard_uuid: [u8; 16],
+        stores: brain_planner::executor::context::NamespaceStores,
+    }
+
+    impl ReplayFixture {
+        fn new() -> Self {
+            let dir = TempDir::new().expect("tempdir");
+            brain_storage::ensure_dirs(dir.path()).expect("shard dirs");
+            let paths = brain_storage::ShardPaths::at(dir.path());
+            let shard: SharedMetadataDb =
+                Arc::new(MetadataDb::open(paths.metadata_db()).expect("open shard store"));
+            let stores = brain_planner::executor::context::NamespaceStores::new(
+                shard,
+                dir.path().to_path_buf(),
+            )
+            .with_key_sources(Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ));
+            Self {
+                _dir: dir,
+                paths,
+                shard_uuid: [7u8; 16],
+                stores,
+            }
+        }
+
+        fn intern(&self, name: &str) -> brain_core::NamespaceId {
+            let wtxn = self.stores.shared().write_txn().expect("write txn");
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
+                .expect("intern namespace");
+            wtxn.commit().expect("commit");
+            id
+        }
+
+        /// Append `records` to a fresh WAL and shut it down cleanly — the state
+        /// a crash leaves for replay: durable records, no store.
+        fn write_wal(&self, records: Vec<WalRecord>) {
+            let wal_dir = self.paths.wal_dir();
+            let shard_uuid = self.shard_uuid;
+            glommio::LocalExecutorBuilder::default()
+                .name("shard-replay-routing-wal")
+                .spawn(move || async move {
+                    let wal = Wal::create(&wal_dir, shard_uuid).await.expect("create wal");
+                    for record in records {
+                        wal.append(record).await.expect("append");
+                    }
+                    wal.shutdown().await.expect("shutdown");
+                })
+                .expect("spawn")
+                .join()
+                .expect("join");
+        }
+
+        fn replay(&self) -> Result<u64, ShardError> {
+            let mut arena =
+                ArenaFile::open(self.paths.arena(), self.shard_uuid, 16).expect("open arena");
+            let sinks = ShardRecoverySinks::new(self.stores.clone());
+            let (report, _alloc) =
+                recover(&mut arena, &self.paths.wal_dir(), self.shard_uuid, &sinks)?;
+            Ok(report.records_replayed)
+        }
+    }
+
+    /// An ENCODE record naming `namespace` in both of the places a record
+    /// states one: the payload's own field and the namespace packed into the
+    /// memory id.
+    fn replay_encode_record(namespace: brain_core::NamespaceId, slot: u64) -> WalRecord {
+        use brain_core::{MemoryKind, SessionId, SpaceId};
+        use brain_storage::wal::payload::{EncodePayload, WalPayload};
+        use brain_storage::wal::record::Lsn;
+
+        let payload = EncodePayload {
+            memory_id: MemoryId::pack(namespace.raw(), slot, 1),
+            request_id: [1u8; 16].into(),
+            space_id: SpaceId::default(),
+            namespace_id: namespace,
+            session_id: SessionId(0),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.5,
+            embedding_model_fp: [0xAB; 16],
+            // Opaque bytes standing in for the seal the encode path made.
+            // Replay copies ciphertext; it never opens it.
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: Vec::new(),
+            vector_dims: 0,
+            edges: Vec::new(),
+            request_hash: [0; 32],
+            response_payload: Vec::new(),
+            deduplicate: false,
+            occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
+        };
+        WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_000,
+            0,
+            &WalPayload::Encode(payload),
+        )
+    }
+
+    fn holds_memory(db: &MetadataDb, memory_id: MemoryId) -> bool {
+        use brain_metadata::tables::memory::MEMORIES_TABLE;
+        let rtxn = db.read_txn().expect("read txn");
+        let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
+            return false;
+        };
+        table
+            .get(&memory_id.to_be_bytes())
+            .expect("memory lookup")
+            .is_some()
+    }
+
+    /// A replayed record lands in the store a tenant read consults.
+    #[test]
+    fn a_replayed_record_lands_in_the_store_a_tenant_read_consults() {
+        let fixture = ReplayFixture::new();
+        let namespace = fixture.intern("acme");
+        let memory_id = MemoryId::pack(namespace.raw(), 0, 1);
+        fixture.write_wal(vec![replay_encode_record(namespace, 0)]);
+
+        assert_eq!(fixture.replay().expect("replay"), 1);
+
+        let tenant = fixture.stores.get(namespace).expect("namespace store");
+        assert!(
+            holds_memory(&tenant, memory_id),
+            "the replayed memory is in the store a tenant read of its namespace resolves \
+             through, which is the one store that decides whether the row is visible",
+        );
+        assert!(
+            !holds_memory(fixture.stores.shared(), memory_id),
+            "and NOT in the shard store: a row there is present in a file no tenant read \
+             resolves through, and looks exactly like a namespace with no rows",
+        );
+    }
+
+    /// A phase body routes on the namespace inside the body.
+    ///
+    /// The half the storage crate cannot route on its own: a phase body is an
+    /// rkyv row type `brain-storage` does not depend on, so the namespace is
+    /// read here. It is readable in the clear for exactly this reason — the
+    /// namespace chooses the store, so it cannot be sealed under a key that
+    /// store holds.
+    #[test]
+    fn a_phase_body_routes_to_the_namespace_inside_its_body() {
+        use brain_core::SpaceId;
+        use brain_metadata::recovery::phase_bodies::{encode_space_create, SpaceCreateBody};
+        use brain_storage::wal::kinds::WalRecordKind;
+        use brain_storage::wal::payload::{PhaseBodyRecord, WalPayload};
+        use brain_storage::wal::record::Lsn;
+
+        let fixture = ReplayFixture::new();
+        let namespace = fixture.intern("acme");
+        let space = SpaceId::default();
+        let body = encode_space_create(&SpaceCreateBody {
+            namespace_id: namespace.raw(),
+            space_id: space.into(),
+            space_string: "acme/app/default".to_string(),
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            metadata: None,
+        });
+        fixture.write_wal(vec![WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_000,
+            0,
+            &WalPayload::PhaseBody(PhaseBodyRecord::new(
+                WalRecordKind::SpaceCreate,
+                space,
+                body,
+            )),
+        )]);
+
+        assert_eq!(fixture.replay().expect("replay"), 1);
+
+        let registered = |db: &MetadataDb| -> bool {
+            let rtxn = db.read_txn().expect("read txn");
+            brain_metadata::space_get(&rtxn, namespace.raw(), space.into())
+                .expect("space get")
+                .is_some()
+        };
+
+        let tenant = fixture.stores.get(namespace).expect("namespace store");
+        assert!(
+            registered(&tenant),
+            "the replayed space is in its own namespace's registry, which is where a live \
+             create put it and where every read of it looks",
+        );
+        assert!(
+            !registered(fixture.stores.shared()),
+            "and not in the shard store's",
+        );
+    }
+
+    /// A record naming an unknown namespace refuses the spawn.
+    ///
+    /// Not a fallback and not a skip. The shard store would accept the row and
+    /// report a clean boot while no tenant read could ever see it; skipping
+    /// would drop an acknowledged write. Both read as success, which is why
+    /// this is the one place the boot stops.
+    #[test]
+    fn a_record_naming_an_unknown_namespace_refuses_the_spawn() {
+        use brain_storage::recovery::SinkRouteError;
+
+        let fixture = ReplayFixture::new();
+        // Never interned: the only namespace in a fresh registry is the
+        // reserved system one at id 0.
+        let unknown = brain_core::NamespaceId::from(404);
+        let memory_id = MemoryId::pack(404, 0, 1);
+        fixture.write_wal(vec![replay_encode_record(unknown, 0)]);
+
+        let error = fixture
+            .replay()
+            .expect_err("an unknown namespace must refuse");
+        let message = error.to_string();
+        match error {
+            ShardError::Recovery(RecoveryError::Routing {
+                source: SinkRouteError::UnknownNamespace(namespace),
+                ..
+            }) => assert_eq!(namespace, 404),
+            other => panic!("expected a routing refusal, got {other:?} ({message})"),
+        }
+
+        assert!(
+            !holds_memory(fixture.stores.shared(), memory_id),
+            "nothing is written to the shard store on the way to the refusal",
+        );
     }
 }

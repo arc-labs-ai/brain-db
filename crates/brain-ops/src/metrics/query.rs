@@ -25,8 +25,7 @@ pub const QUERY_LATENCY_MS_BUCKETS: &[f64] = &[
 ];
 
 /// Bucket bounds (unitless) for the effective-fusion-`k` histogram.
-/// RRF `adaptive_k` scales with the candidate-pool size; these buckets
-/// span the small-store default through a large-pool deepening pass.
+/// Records the configured smoothing constant `k` that fusion ran at.
 pub const QUERY_FUSION_K_BUCKETS: &[f64] = &[
     10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 200.0,
 ];

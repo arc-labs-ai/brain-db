@@ -101,8 +101,8 @@ redb memory_vectors (the durable
 Edges (avg 5 × ~50 bytes):            ~250 bytes          (estimate)
 Text (variable; avg 2 KB):            ~2 KB               (estimate)
 Lexical postings (tantivy):           text-dependent      (estimate)
-WAL:                                  bounded by [shard] wal_segment_size_bytes
-                                        × wal_retention_segments
+WAL:                                  compiled checkpoint threshold: 1 GiB per shard
+                                        (WAL_MAX_TOTAL_BYTES = 4 × 256 MiB)
 
 Total per memory: ~6 KB, of which 3.1 KB is the two exact vector copies
 ```
@@ -112,8 +112,17 @@ The vector is stored **twice**: once in the arena slot and once in redb
 rebuild reads. Budget both.
 
 For 1M memories: ~6 GB. For 10M: ~60 GB. Plus disk headroom for:
-- WAL, which is `wal_segment_size_bytes × wal_retention_segments` per shard —
-  `config/dev.toml`'s 256 MiB × 4 is 1 GiB per shard.
+- WAL has a compiled total-bytes threshold of **1 GiB per shard**:
+  `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, where
+  `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both the multiplier and this segment-size
+  constant are hardcoded; the total-bytes threshold is not configurable today.
+  `[shard] wal_segment_size_bytes` controls segment rollover size, independently
+  of this threshold. A rollover that pushes retained bytes above the threshold
+  forces a checkpoint; this is not a strict disk ceiling. A failed checkpoint
+  leaves the WAL over the threshold and the next rollover retries it. Retention
+  deletes only non-active segments whose last LSN is below `durable_lsn`:
+  `retention_extra_lsns` is 0 in every deployment. The highest-sequence (active)
+  segment is never deleted and is retained indefinitely if no rollover occurs.
 - **Tombstoned slots, which are permanent until an explicit `forget` plus a
   reclamation pass, and whose slot ids are then retired rather than reused.**
   There is no eviction to reclaim them on your behalf.

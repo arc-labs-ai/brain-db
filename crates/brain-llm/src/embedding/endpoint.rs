@@ -18,6 +18,8 @@
 //! - **A credential over cleartext.** `https` is required, except against a
 //!   loopback host, which is the local vLLM and Ollama case.
 //! - **A base URL that is not an absolute http(s) URL with a host.**
+//! - **A width the model does not answer in**, for a model this build
+//!   describes. A model it does not describe is served at the width declared.
 //!
 //! Following a redirect is refused too, but that belongs to the transport
 //! rather than to the URL: see [`crate::embedding::transport::ReqwestTransport`].
@@ -30,6 +32,21 @@ use std::fmt;
 /// `10.x`, `172.16.x` and a `.internal` name all cross a network where a key
 /// can be read off the wire, and a deployment that wants one of them wants TLS.
 const CLEARTEXT_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Widths a model named here answers in.
+///
+/// A model appears here only when its accepted widths are a closed set. A
+/// model absent from the table is served at whatever width the operator
+/// declares: an OpenAI-compatible endpoint fronts models this build has never
+/// been told about, and a width it cannot describe is not a width it may
+/// refuse.
+const MODEL_DIMENSIONS: [(&str, &[u32]); 2] = [
+    (
+        "text-embedding-v4",
+        &[2048, 1536, 1024, 768, 512, 256, 128, 64],
+    ),
+    ("text-embedding-ada-002", &[1536]),
+];
 
 /// Suffix of a name that resolves to the loopback by convention.
 const CLEARTEXT_HOST_SUFFIX: &str = ".localhost";
@@ -83,6 +100,13 @@ pub enum EndpointError {
     CleartextCredential { provider: String, host: String },
     /// `model` is blank.
     Blank { provider: String, field: String },
+    /// `dimensions` is a width `model` does not answer in.
+    UnsupportedDimensions {
+        provider: String,
+        model: String,
+        dimensions: u32,
+        accepted: &'static [u32],
+    },
 }
 
 impl fmt::Display for EndpointError {
@@ -109,6 +133,23 @@ impl fmt::Display for EndpointError {
             ),
             Self::Blank { provider, field } => {
                 write!(f, "provider `{provider}`: `{field}` must not be blank")
+            }
+            Self::UnsupportedDimensions {
+                provider,
+                model,
+                dimensions,
+                accepted,
+            } => {
+                let accepted = accepted
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "provider `{provider}`: model `{model}` does not answer in \
+                     {dimensions} lanes; it serves {accepted}"
+                )
             }
         }
     }
@@ -213,6 +254,16 @@ impl EmbedEndpoint {
                 field: "model".to_owned(),
             });
         }
+        if let Some(accepted) = accepted_dimensions(model) {
+            if !accepted.contains(&dimensions) {
+                return Err(EndpointError::UnsupportedDimensions {
+                    provider: name.to_owned(),
+                    model: model.to_owned(),
+                    dimensions,
+                    accepted,
+                });
+            }
+        }
         let checked_base_url = CheckedBaseUrl::new(name, base_url)?;
 
         Ok(Self {
@@ -266,6 +317,17 @@ impl EmbedEndpoint {
 fn is_cleartext_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     CLEARTEXT_HOSTS.contains(&host) || host.ends_with(CLEARTEXT_HOST_SUFFIX)
+}
+
+/// Widths `model` answers in, for a model this build describes.
+///
+/// The model id is matched as the endpoint spells it. A proxy exposing a
+/// model under another name is a model this build does not describe.
+fn accepted_dimensions(model: &str) -> Option<&'static [u32]> {
+    MODEL_DIMENSIONS
+        .iter()
+        .find(|(name, _)| *name == model)
+        .map(|(_, widths)| *widths)
 }
 
 #[cfg(test)]
@@ -410,5 +472,110 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("betterrate"), "{rendered}");
         assert!(!rendered.contains("sk-"), "{rendered}");
+    }
+
+    /// The hosted model the shipped configs declare, at each width it serves.
+    #[test]
+    fn a_width_the_model_answers_in_is_accepted() {
+        for dimensions in [2048, 1536, 1024, 768, 512, 256, 128, 64] {
+            assert!(
+                EmbedEndpoint::new(
+                    "openai",
+                    "https://host.example/v1",
+                    "text-embedding-v4",
+                    dimensions,
+                )
+                .is_ok(),
+                "{dimensions} is a width this model serves"
+            );
+        }
+    }
+
+    /// A width outside the model's set is a typo the startup probe would
+    /// otherwise refuse the boot over. The refusal names the value and the
+    /// whole set, so the nearest legal width is readable from it.
+    #[test]
+    fn a_width_the_model_does_not_answer_in_is_refused() {
+        for dimensions in [1000, 1, 384, 3072] {
+            let err = EmbedEndpoint::new(
+                "openai",
+                "https://host.example/v1",
+                "text-embedding-v4",
+                dimensions,
+            )
+            .expect_err("a width this model does not serve");
+            assert!(
+                matches!(err, EndpointError::UnsupportedDimensions { .. }),
+                "{dimensions} gave {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(rendered.contains(&dimensions.to_string()), "{rendered}");
+            for accepted in [2048, 1536, 1024, 768, 512, 256, 128, 64] {
+                assert!(
+                    rendered.contains(&accepted.to_string()),
+                    "the refusal must name {accepted}: {rendered}"
+                );
+            }
+            assert!(rendered.contains("openai"), "{rendered}");
+            assert!(rendered.contains("text-embedding-v4"), "{rendered}");
+        }
+    }
+
+    /// A model with one width serves that one only.
+    #[test]
+    fn a_single_width_model_serves_that_width_alone() {
+        assert!(EmbedEndpoint::new(
+            "openai",
+            "https://host.example/v1",
+            "text-embedding-ada-002",
+            1536
+        )
+        .is_ok());
+        let err = EmbedEndpoint::new(
+            "openai",
+            "https://host.example/v1",
+            "text-embedding-ada-002",
+            1024,
+        )
+        .expect_err("this model answers in 1536 lanes only");
+        assert!(
+            matches!(err, EndpointError::UnsupportedDimensions { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// An OpenAI-compatible endpoint fronts models this build has never been
+    /// told about, and a width it cannot describe is not a width it refuses.
+    #[test]
+    fn a_model_this_build_does_not_describe_is_served_at_the_width_declared() {
+        for model in [
+            "text-embedding-3-small",
+            "text-embedding-3-large",
+            "qwen3-embedding-8b",
+            "nomic-embed-text",
+            "TEXT-EMBEDDING-V4",
+        ] {
+            for dimensions in [1000, 1, 384, 4096] {
+                assert!(
+                    EmbedEndpoint::new("openai", "https://host.example/v1", model, dimensions)
+                        .is_ok(),
+                    "{model} at {dimensions} is not this build's to refuse"
+                );
+            }
+        }
+    }
+
+    /// This refusal reaches a log and an operator's terminal. Nothing here
+    /// has read a credential.
+    #[test]
+    fn a_width_refusal_carries_no_credential() {
+        let err = EmbedEndpoint::new(
+            "betterrate",
+            "https://host.example/v1",
+            "text-embedding-v4",
+            1000,
+        )
+        .expect_err("refused");
+        assert!(!err.to_string().contains("sk-"), "{err}");
     }
 }

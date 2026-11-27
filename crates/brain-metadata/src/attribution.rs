@@ -191,10 +191,13 @@ pub fn person_anchors(
         .iter()
         .copied()
         .filter(|id| {
-            crate::entity::ops::entity_get(rtxn, *id)
+            // The identity row answers this: the gate reads the
+            // entity's TYPE, which is on the row, and never its name,
+            // which is not.
+            crate::entity::ops::entity_identity_get(rtxn, *id)
                 .ok()
                 .flatten()
-                .is_some_and(|entity| type_is_person(entity.entity_type))
+                .is_some_and(|row| type_is_person(row.entity_type()))
         })
         .collect()
 }

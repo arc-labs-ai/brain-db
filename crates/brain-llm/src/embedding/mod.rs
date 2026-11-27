@@ -1,9 +1,8 @@
 //! Embedding served over an API.
 //!
-//! Brain's built-in embedder runs BGE-small on the shard's own CPU. This
-//! module is the other shape: a [`brain_embed::Dispatcher`] whose model is
-//! served by an OpenAI-compatible endpoint, reached over HTTP on the same
-//! runtime this crate's completions already run on.
+//! The embedder every deployment runs: a [`brain_embed::Dispatcher`] whose
+//! model is served by an OpenAI-compatible endpoint, reached over HTTP on the
+//! same runtime this crate's completions already run on.
 //!
 //! - [`endpoint`] — `EmbedEndpoint`: the one operator-declared endpoint,
 //!   checked. It carries where to POST, what to ask for and how the credential
@@ -20,10 +19,10 @@
 //!
 //! ## The host is configuration
 //!
-//! No base URL is compiled in. An operator declares at most one fallback
-//! endpoint. A credential is sent only over `https`, or over `http` to the
-//! loopback for a local engine, and a redirect is never followed with the
-//! credential attached.
+//! No base URL is compiled in. An operator declares exactly one endpoint. A
+//! credential is sent only over `https`, or over `http` to the loopback for a
+//! local engine, and a redirect is never followed with the credential
+//! attached.
 //!
 //! ## Switching an existing deployment
 //!

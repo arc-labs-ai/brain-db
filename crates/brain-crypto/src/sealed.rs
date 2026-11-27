@@ -62,35 +62,140 @@ pub enum CryptoError {
     OpenFailed,
 }
 
-/// What a secret is bound to. All three parts are authenticated with the
-/// ciphertext, so a sealed secret only ever opens in the place it was sealed
-/// for.
+/// The version of the authenticated binding encoding below.
+///
+/// Every store that seals a payload stamps this value and refuses a stamp it did
+/// not write, because a change here changes the associated data and **no
+/// previously sealed row opens again**. There is nothing to migrate to: the
+/// material in an old row cannot be read in order to be re-sealed.
+///
+/// It lives beside the encoding rather than in a storage crate so that a change
+/// to [`Binding::as_bytes`] and the bump that change requires are one edit in
+/// one file. `binding_encoding_is_pinned_to_its_version` is the guard: it holds a
+/// golden byte string for each kind, so altering the encoding fails that test,
+/// and the fix is to bump this constant and re-pin the goldens.
+pub const BINDING_FORMAT: u32 = 2;
+
+/// Which of the two things a ciphertext is: a stored provider credential, or
+/// a payload on a row.
+///
+/// A structural tag, authenticated with the ciphertext. Without it the two
+/// uses are separated only by the shape of the strings a caller happens to
+/// pass — a row id is `hex:hex:hex:hex:nanos` and a credential label is a
+/// provider name, so they do not collide today — and a convention nothing
+/// enforces is one a later caller can break by picking a label that looks
+/// like a row id. With it, a credential ciphertext does not open as a row
+/// payload whatever the strings are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+enum BindingKind {
+    /// A stored provider credential.
+    Credential,
+    /// A payload on a row, beneath a data key.
+    Row,
+}
+
+impl BindingKind {
+    /// The byte that opens the authenticated encoding. Neither value is NUL,
+    /// so the tag can never be read as an empty leading field.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Credential => 1,
+            Self::Row => 2,
+        }
+    }
+}
+
+/// What a ciphertext is bound to: its kind and three strings, all four
+/// authenticated with the ciphertext, so a sealed value only ever opens in
+/// the place it was sealed for.
+///
+/// The fields are private and the kind is a value, not a convention: a
+/// `Binding` exists only as one of the two things a constructor builds, and
+/// a credential binding and a row binding are different values even when
+/// their strings coincide.
+///
+/// - [`Binding::credential`] — a stored provider key, bound to the namespace,
+///   the tenant's credential label and what the key may be spent on.
+/// - [`Binding::row`] — a payload on a row, bound to the **scope-qualified
+///   row id**, so a ciphertext cannot be relocated to another row, subject,
+///   space or instant and still open. This is the associated data the key
+///   tree requires of every payload beneath a data key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'a> {
-    /// The tenant namespace that owns the credential.
-    pub namespace: &'a str,
-    /// The tenant's label for the credential this key belongs to. A row
-    /// cannot be moved to another of the tenant's credentials and still
-    /// open, so re-registering under a new label makes the old row dead.
-    pub provider: &'a str,
-    /// What the key may be spent on — chat completion or embedding. A key
-    /// registered for one must not be sendable to the other's endpoint, so
-    /// the purpose is authenticated rather than merely recorded beside the
-    /// row: a chat row read as an embedding credential fails to open.
-    pub purpose: &'a str,
+    /// Which of the two uses this is. Authenticated, so the two are not
+    /// interchangeable.
+    kind: BindingKind,
+    /// The tenant namespace that owns the ciphertext.
+    namespace: &'a str,
+    /// What the ciphertext belongs to: a credential label for
+    /// [`Binding::credential`], the scope-qualified row id for
+    /// [`Binding::row`]. A ciphertext cannot be moved to another and still
+    /// open, so re-registering a credential under a new label makes the old
+    /// row dead, and a row id is the whole of a payload's relocation
+    /// defence.
+    target: &'a str,
+    /// What the ciphertext is for — chat completion or embedding for a
+    /// credential, the row class for a row. A key registered for one purpose
+    /// must not be sendable to another's endpoint, so the purpose is
+    /// authenticated rather than merely recorded beside the row: a chat row
+    /// read as an embedding credential fails to open.
+    purpose: &'a str,
+}
+
+impl<'a> Binding<'a> {
+    /// A stored provider credential: namespace, the tenant's label for it,
+    /// and what it may be spent on.
+    #[must_use]
+    pub const fn credential(namespace: &'a str, provider: &'a str, purpose: &'a str) -> Self {
+        Self {
+            kind: BindingKind::Credential,
+            namespace,
+            target: provider,
+            purpose,
+        }
+    }
+
+    /// A payload on a row, bound to its **scope-qualified row id**.
+    ///
+    /// The row id is the associated data, which is what stops a ciphertext
+    /// being relocated: an id that names the space, the row, its subject and
+    /// the instant it was recorded binds the ciphertext to all four at once,
+    /// and a ciphertext moved to any other row fails to open rather than
+    /// decrypting as that row's content. The caller renders the id, because
+    /// the caller is the layer that knows what qualifies a row — this crate
+    /// only authenticates it.
+    ///
+    /// `purpose` names the row class, so two payload kinds on one row — a
+    /// mention and its vector, say — do not open as each other.
+    #[must_use]
+    pub const fn row(
+        namespace: &'a str,
+        scope_qualified_row_id: &'a str,
+        purpose: &'a str,
+    ) -> Self {
+        Self {
+            kind: BindingKind::Row,
+            namespace,
+            target: scope_qualified_row_id,
+            purpose,
+        }
+    }
 }
 
 impl Binding<'_> {
-    /// The authenticated byte string: namespace, provider and purpose, each
-    /// separated by a NUL. No valid namespace, provider or purpose name
-    /// contains a NUL, so two different bindings can never produce the same
-    /// bytes.
+    /// The authenticated byte string: the kind's tag, then the namespace, the
+    /// target and the purpose, each separated by a NUL. No valid namespace,
+    /// target or purpose name contains a NUL, and the tag is a fixed leading
+    /// byte, so two different bindings can never produce the same bytes.
     fn as_bytes(&self) -> Vec<u8> {
         let mut out =
-            Vec::with_capacity(self.namespace.len() + self.provider.len() + self.purpose.len() + 2);
+            Vec::with_capacity(self.namespace.len() + self.target.len() + self.purpose.len() + 4);
+        out.push(self.kind.tag());
+        out.push(0);
         out.extend_from_slice(self.namespace.as_bytes());
         out.push(0);
-        out.extend_from_slice(self.provider.as_bytes());
+        out.extend_from_slice(self.target.as_bytes());
         out.push(0);
         out.extend_from_slice(self.purpose.as_bytes());
         out
@@ -307,11 +412,7 @@ mod tests {
     }
 
     fn binding<'a>(namespace: &'a str, provider: &'a str) -> Binding<'a> {
-        Binding {
-            namespace,
-            provider,
-            purpose: "chat",
-        }
+        Binding::credential(namespace, provider, "chat")
     }
 
     #[test]
@@ -349,24 +450,10 @@ mod tests {
         // request to an embedding endpoint the tenant never authorised it for.
         let ring = ring();
         let sealed = ring
-            .seal(
-                b"sk-acme",
-                Binding {
-                    namespace: NS,
-                    provider: "openai",
-                    purpose: "chat",
-                },
-            )
+            .seal(b"sk-acme", Binding::credential(NS, "openai", "chat"))
             .unwrap();
         assert_eq!(
-            ring.open(
-                &sealed,
-                Binding {
-                    namespace: NS,
-                    provider: "openai",
-                    purpose: "embedding",
-                }
-            ),
+            ring.open(&sealed, Binding::credential(NS, "openai", "embedding")),
             Err(CryptoError::OpenFailed)
         );
     }
@@ -471,10 +558,218 @@ mod tests {
         assert!(!rendered.contains("00"), "{rendered}");
     }
 
+    /// A scope-qualified row id, as a caller renders one: the space, the row,
+    /// the subject it belongs to and the instant it was recorded.
+    fn row_id(space: &str, row: &str, subject: &str, instant: u64) -> String {
+        format!("{space}:{row}:{subject}:{instant}")
+    }
+
+    #[test]
+    fn a_row_bound_ciphertext_does_not_open_under_a_different_row_id() {
+        // Each of the four parts of the scope-qualified id, varied one at a
+        // time: the payload is bound to the exact row, subject, space and
+        // instant it was written for, so no relocation of the ciphertext
+        // yields plaintext.
+        let ring = ring();
+        let here = row_id("prod", "row-42", "subject-7", 1_700_000_000);
+        let sealed = ring
+            .seal(b"mention: Acme Corp", Binding::row(NS, &here, "mention"))
+            .unwrap();
+
+        for (what, elsewhere) in [
+            (
+                "another row",
+                row_id("prod", "row-43", "subject-7", 1_700_000_000),
+            ),
+            (
+                "another subject",
+                row_id("prod", "row-42", "subject-8", 1_700_000_000),
+            ),
+            (
+                "another space",
+                row_id("staging", "row-42", "subject-7", 1_700_000_000),
+            ),
+            (
+                "another instant",
+                row_id("prod", "row-42", "subject-7", 1_700_000_001),
+            ),
+        ] {
+            assert_eq!(
+                ring.open(&sealed, Binding::row(NS, &elsewhere, "mention")),
+                Err(CryptoError::OpenFailed),
+                "a payload relocated to {what} must not open"
+            );
+        }
+
+        assert_eq!(
+            ring.open(&sealed, Binding::row("globex", &here, "mention")),
+            Err(CryptoError::OpenFailed),
+            "nor into another namespace's row of the same id"
+        );
+        assert_eq!(
+            ring.open(&sealed, Binding::row(NS, &here, "vector")),
+            Err(CryptoError::OpenFailed),
+            "nor as another payload class on the same row"
+        );
+        assert_eq!(
+            ring.open(&sealed, Binding::row(NS, &here, "mention"))
+                .unwrap()
+                .as_slice(),
+            b"mention: Acme Corp",
+            "and it opens for its own row"
+        );
+    }
+
+    #[test]
+    fn a_credential_and_a_row_do_not_open_as_each_other_on_identical_strings() {
+        // The structural tag, asserted as the mechanism it is. Give both
+        // constructors the same three strings — the one case where the shape
+        // of a row id would otherwise be the only thing keeping the two uses
+        // apart — and the authenticated bytes still differ, so neither
+        // ciphertext opens under the other binding.
+        let credential = Binding::credential(NS, "openai", "chat");
+        let row = Binding::row(NS, "openai", "chat");
+        assert_ne!(
+            credential, row,
+            "a credential binding and a row binding are different values"
+        );
+        assert_ne!(
+            credential.as_bytes(),
+            row.as_bytes(),
+            "and they authenticate different bytes"
+        );
+
+        let ring = ring();
+        let as_credential = ring.seal(b"sk-acme", credential).unwrap();
+        let as_row = ring.seal(b"mention: Acme Corp", row).unwrap();
+
+        assert_eq!(
+            ring.open(&as_credential, row),
+            Err(CryptoError::OpenFailed),
+            "a stored provider key must not open as a row payload"
+        );
+        assert_eq!(
+            ring.open(&as_row, credential),
+            Err(CryptoError::OpenFailed),
+            "nor a row payload as a provider key"
+        );
+        assert_eq!(
+            ring.open(&as_credential, credential).unwrap().as_slice(),
+            b"sk-acme",
+            "and each opens for the use it was sealed under"
+        );
+        assert_eq!(
+            ring.open(&as_row, row).unwrap().as_slice(),
+            b"mention: Acme Corp"
+        );
+    }
+
+    #[test]
+    fn a_binding_is_only_ever_one_of_the_two_things_a_constructor_builds() {
+        // `Binding`'s fields — the kind included — are private to this
+        // module, so no caller anywhere, inside this crate or outside it, can
+        // write a `Binding { .. }` literal: privacy is enforced by the module
+        // boundary and there is no compile-fail harness in this crate's
+        // dependencies to restate it with. What that leaves reachable is the
+        // two constructors, and the property worth asserting is that they are
+        // total: every `Binding` that exists carries one of the two tags, and
+        // the purpose string cannot smuggle a third.
+        assert_eq!(BindingKind::Credential.tag(), 1);
+        assert_eq!(BindingKind::Row.tag(), 2);
+        assert_eq!(
+            Binding::credential(NS, "openai", "chat").kind,
+            BindingKind::Credential
+        );
+        assert_eq!(Binding::row(NS, "row-1", "mention").kind, BindingKind::Row);
+        assert_eq!(
+            Binding::credential(NS, "openai", "chat").as_bytes()[0],
+            BindingKind::Credential.tag(),
+            "the tag leads the authenticated encoding"
+        );
+        assert_eq!(
+            Binding::row(NS, "row-1", "mention").as_bytes()[0],
+            BindingKind::Row.tag()
+        );
+    }
+
+    #[test]
+    fn the_kind_tag_cannot_be_forged_from_a_namespace_or_a_purpose() {
+        // The tag is a leading byte followed by a NUL, so a caller cannot
+        // shift the fields along and land on the other kind's encoding: the
+        // separator after the tag is what makes the first field unambiguous,
+        // exactly as it does between the three strings.
+        let ring = ring();
+        let row = Binding::row(NS, "openai", "chat");
+        let sealed = ring.seal(b"sk", row).unwrap();
+        // "\u{2}\0acme": the row tag and its separator spelled into the
+        // namespace of a credential binding.
+        let shifted =
+            String::from_utf8(vec![BindingKind::Row.tag(), 0, b'a', b'c', b'm', b'e']).unwrap();
+        for forged in [
+            Binding::credential(&shifted, "openai", "chat"),
+            Binding::credential("", "openai", "chat"),
+        ] {
+            assert_eq!(
+                ring.open(&sealed, forged),
+                Err(CryptoError::OpenFailed),
+                "no namespace spelling reproduces the other kind's tag"
+            );
+        }
+    }
+
     #[test]
     fn a_fingerprint_shows_only_the_tail() {
         assert_eq!(fingerprint("sk-proj-abcdef1234"), "…1234");
         assert_eq!(fingerprint("ab"), "…ab");
         assert_eq!(fingerprint(""), "…");
+    }
+}
+
+#[cfg(test)]
+mod binding_format_tests {
+    use super::*;
+
+    /// The guard that makes [`BINDING_FORMAT`] self-maintaining.
+    ///
+    /// A change to the associated-data encoding stops every previously sealed
+    /// row from opening, so the version must move with it. Pinning the exact
+    /// bytes here means the encoding cannot be altered without this test
+    /// failing, and the only correct way to make it pass again is to bump the
+    /// version and re-pin — which is the bump a storage crate is waiting for.
+    #[test]
+    fn binding_encoding_is_pinned_to_its_version() {
+        assert_eq!(BINDING_FORMAT, 2, "re-pin the goldens below when bumping");
+
+        let credential = Binding::credential("ns", "provider", "purpose");
+        assert_eq!(
+            credential.as_bytes(),
+            b"\x01\0ns\0provider\0purpose".to_vec()
+        );
+
+        let row = Binding::row("ns", "row-id", "purpose");
+        assert_eq!(row.as_bytes(), b"\x02\0ns\0row-id\0purpose".to_vec());
+    }
+
+    /// The tag is what stops one ciphertext opening as the other when the three
+    /// strings coincide, so the two kinds must never render alike.
+    #[test]
+    fn the_two_kinds_never_render_alike() {
+        let c = Binding::credential("ns", "same", "same");
+        let r = Binding::row("ns", "same", "same");
+        assert_ne!(c.as_bytes(), r.as_bytes());
+        assert_eq!(c.as_bytes()[0], 1);
+        assert_eq!(r.as_bytes()[0], 2);
+    }
+
+    /// Neither tag byte may be NUL, or the leading field stops being
+    /// unambiguous the way the separators keep the three strings unambiguous.
+    #[test]
+    fn no_tag_byte_collides_with_the_separator() {
+        for b in [
+            Binding::credential("n", "t", "p"),
+            Binding::row("n", "t", "p"),
+        ] {
+            assert_ne!(b.as_bytes()[0], 0);
+        }
     }
 }

@@ -22,6 +22,7 @@
 //! - Single-owner; the shard wraps it in `Arc<RwLock<_>>`.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use brain_core::{Slot, StatementId};
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
@@ -29,6 +30,9 @@ use thiserror::Error;
 
 use crate::entity_hnsw::EntityHnswParams;
 use crate::params::{MAX_LAYER, VECTOR_DIM};
+use crate::persistence::{
+    load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
+};
 use crate::tombstones::TombstoneBitmap;
 
 /// Over-fetch multiplier for `search` — several question points collapse to
@@ -55,6 +59,9 @@ pub enum StatementQuestionHnswError {
 
     #[error("ef_search {ef} above ef_search_max {max}")]
     EfSearchTooLarge { ef: usize, max: usize },
+
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 /// Outcome of [`StatementQuestionHnswIndex::rebuild`].
@@ -66,8 +73,8 @@ pub struct RebuildReport {
     pub statements: usize,
 }
 
-/// Per-shard HNSW over per-statement question embeddings (384-dim,
-/// BGE-small). Many question points map to one [`StatementId`].
+/// Per-shard HNSW over per-statement question embeddings (1024-dim stored
+/// vectors). Many question points map to one [`StatementId`].
 ///
 /// **Single-writer** by `&mut self` discipline.
 pub struct StatementQuestionHnswIndex {
@@ -86,6 +93,135 @@ pub struct StatementQuestionHnswIndex {
 }
 
 impl StatementQuestionHnswIndex {
+    /// Captures the graph-defining parameters for snapshot compatibility checks.
+    fn fingerprint(params: EntityHnswParams) -> ParamsFingerprint {
+        ParamsFingerprint {
+            m: u32::try_from(params.m).expect("invariant: m fits in u32"),
+            ef_construction: u32::try_from(params.ef_construction)
+                .expect("invariant: ef_construction fits in u32"),
+            ef_search: u32::try_from(params.ef_search).expect("invariant: ef_search fits in u32"),
+            ef_search_max: u32::try_from(params.ef_search_max)
+                .expect("invariant: ef_search_max fits in u32"),
+            vector_dim: u32::try_from(VECTOR_DIM).expect("invariant: vector dim fits in u32"),
+        }
+    }
+
+    /// Saves the non-empty index and returns whether a snapshot was written.
+    /// `Ok(false)` means the index was empty and nothing was written. The
+    /// `<basename>.brain` wrapper is written last, so a crash mid-save leaves a
+    /// snapshot that cannot load.
+    pub fn save_snapshot(
+        &self,
+        dir: &Path,
+        basename: &str,
+        taken_at_lsn: u64,
+        shard_uuid: [u8; 16],
+        source_digest: &[u8; 32],
+    ) -> Result<bool, StatementQuestionHnswError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let keys: Vec<[u8; 17]> = self
+            .forward
+            .iter()
+            .map(|(id, slot)| {
+                let mut key = [0u8; 17];
+                key[..16].copy_from_slice(&id.to_bytes());
+                key[16] = slot.as_u8();
+                key
+            })
+            .collect();
+        let refs: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let header = Self::fingerprint(self.params).header(
+            shard_uuid,
+            taken_at_lsn,
+            u64::try_from(self.forward.len()).expect("invariant: node count fits in u64"),
+        );
+        save_derived_snapshot(
+            &self.inner,
+            dir,
+            basename,
+            header,
+            &refs,
+            &self.tombstones,
+            source_digest,
+        )?;
+        Ok(true)
+    }
+
+    /// Loads an index only when its source digest, shard, parameters, and files validate.
+    pub fn load_snapshot(
+        dir: &Path,
+        basename: &str,
+        shard_uuid: [u8; 16],
+        params: EntityHnswParams,
+        source_digest: &[u8; 32],
+    ) -> Result<(Self, u64), StatementQuestionHnswError> {
+        params.validate()?;
+        let loaded = load_derived_snapshot(
+            dir,
+            basename,
+            17,
+            shard_uuid,
+            source_digest,
+            Self::fingerprint(params),
+        )?;
+        let mut forward = Vec::with_capacity(loaded.forward_keys.len());
+        let mut by_statement = HashMap::new();
+        for (internal, key) in loaded.forward_keys.into_iter().enumerate() {
+            let statement_id = StatementId::from_bytes(
+                key[..16]
+                    .try_into()
+                    .expect("invariant: parsed statement key width"),
+            );
+            let slot = Slot::from_u8(key[16]).ok_or_else(|| {
+                StatementQuestionHnswError::Snapshot(SnapshotError::Corrupt(format!(
+                    "slot discriminant {}",
+                    key[16]
+                )))
+            })?;
+            let internal_id = u32::try_from(internal).expect("invariant: node count fits in u32");
+            forward.push((statement_id, slot));
+            by_statement
+                .entry(statement_id)
+                .or_insert_with(Vec::new)
+                .push(internal_id);
+        }
+        Ok((
+            Self {
+                inner: loaded.inner,
+                params,
+                forward,
+                by_statement,
+                tombstones: loaded.tombstones,
+            },
+            loaded.taken_at_lsn,
+        ))
+    }
+
+    /// Returns one sorted key for every live point; an owner with several
+    /// points appears several times. Callers compare these keys with redb rows
+    /// before persisting, so drift is never saved.
+    #[must_use]
+    pub fn live_keys(&self) -> Vec<[u8; 17]> {
+        let mut keys: Vec<[u8; 17]> = self
+            .forward
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (id, slot))| {
+                let internal = u32::try_from(i).expect("invariant: node count fits in u32");
+                (!self.tombstones.is_set(internal)).then(|| {
+                    let mut key = [0u8; 17];
+                    key[..16].copy_from_slice(&id.to_bytes());
+                    key[16] = slot.as_u8();
+                    key
+                })
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// Construct an empty index with the given parameters.
     pub fn new(params: EntityHnswParams) -> Result<Self, StatementQuestionHnswError> {
         params.validate()?;
@@ -305,6 +441,194 @@ mod tests {
         let mut v = [0.0; VECTOR_DIM];
         v[seed % VECTOR_DIM] = 1.0;
         v
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_search_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        let a = StatementId::new();
+        let b = StatementId::new();
+        idx.insert(a, Slot::Object, &one_hot(0));
+        idx.insert(a, Slot::Time, &one_hot(1));
+        idx.insert(b, Slot::Object, &one_hot(2));
+        idx.mark_statement_tombstoned(a);
+        let before = idx.search(&one_hot(2), 1).unwrap();
+        assert!(idx
+            .save_snapshot(dir.path(), "question", 6, [1; 16], &[7; 32])
+            .unwrap());
+        let (loaded, _) = StatementQuestionHnswIndex::load_snapshot(
+            dir.path(),
+            "question",
+            [1; 16],
+            statement_question_default_params(),
+            &[7; 32],
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.tombstone_count(), 2);
+        assert_eq!(loaded.search(&one_hot(2), 1).unwrap()[0].0, before[0].0);
+    }
+
+    #[test]
+    fn snapshot_of_an_empty_index_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        assert!(!idx
+            .save_snapshot(dir.path(), "empty", 0, [0; 16], &[0; 32])
+            .unwrap());
+        assert!(!dir.path().join("empty.brain").exists());
+    }
+
+    #[test]
+    fn load_refuses_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            StatementQuestionHnswIndex::load_snapshot(
+                dir.path(),
+                "question",
+                [1; 16],
+                statement_question_default_params(),
+                &[2; 32]
+            ),
+            Err(StatementQuestionHnswError::Snapshot(SnapshotError::Stale))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_foreign_shard_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            StatementQuestionHnswIndex::load_snapshot(
+                dir.path(),
+                "question",
+                [2; 16],
+                statement_question_default_params(),
+                &[1; 32]
+            ),
+            Err(StatementQuestionHnswError::Snapshot(
+                SnapshotError::Corrupt(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_changed_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let mut changed = statement_question_default_params();
+        changed.ef_construction += 1;
+        assert!(matches!(
+            StatementQuestionHnswIndex::load_snapshot(
+                dir.path(),
+                "question",
+                [1; 16],
+                changed,
+                &[1; 32]
+            ),
+            Err(StatementQuestionHnswError::Snapshot(
+                SnapshotError::Corrupt(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("question.brain");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[70] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            StatementQuestionHnswIndex::load_snapshot(
+                dir.path(),
+                "question",
+                [1; 16],
+                statement_question_default_params(),
+                &[1; 32]
+            ),
+            Err(StatementQuestionHnswError::Snapshot(
+                SnapshotError::Corrupt(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("question.hnsw.data");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let error = StatementQuestionHnswIndex::load_snapshot(
+            dir.path(),
+            "question",
+            [1; 16],
+            statement_question_default_params(),
+            &[1; 32],
+        )
+        .err()
+        .expect("corrupt sibling must be rejected");
+        assert!(error.to_string().contains("data"));
+        assert!(matches!(
+            error,
+            StatementQuestionHnswError::Snapshot(SnapshotError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn load_without_a_wrapper_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        idx.insert(StatementId::new(), Slot::Object, &one_hot(0));
+        idx.save_snapshot(dir.path(), "question", 0, [1; 16], &[1; 32])
+            .unwrap();
+        std::fs::remove_file(dir.path().join("question.brain")).unwrap();
+        assert!(matches!(
+            StatementQuestionHnswIndex::load_snapshot(
+                dir.path(),
+                "question",
+                [1; 16],
+                statement_question_default_params(),
+                &[1; 32]
+            ),
+            Err(StatementQuestionHnswError::Snapshot(SnapshotError::Io(_)))
+        ));
+    }
+
+    #[test]
+    fn live_keys_excludes_tombstoned_points_and_is_sorted() {
+        let mut idx = StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap();
+        let a = StatementId::new();
+        let b = StatementId::new();
+        idx.insert(a, Slot::Object, &one_hot(0));
+        idx.insert(a, Slot::Time, &one_hot(1));
+        idx.insert(b, Slot::Object, &one_hot(2));
+        idx.mark_statement_tombstoned(a);
+        let keys = idx.live_keys();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(&keys[0][..16], &b.to_bytes());
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]));
     }
 
     /// The query / anchor vector the widening tests probe with.

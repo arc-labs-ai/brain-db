@@ -149,7 +149,7 @@ pub async fn handle_materialize_procedural(
     let (matched_rows, total_candidates) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 

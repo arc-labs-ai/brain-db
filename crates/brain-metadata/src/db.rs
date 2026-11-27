@@ -34,13 +34,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteTransaction};
 
+use crate::entity::ops::EntityOpError;
+use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
 use crate::storage_version::{open_or_init_schema, SchemaError};
 use crate::system_schema::{seed_system_schema, SystemSchemaError};
-use crate::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
+use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
+use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
 
 /// Public type wrapping the redb metadata file.
 ///
@@ -52,7 +56,6 @@ use crate::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
 /// adding any actual safety. The single-writer-per-shard invariant is
 /// enforced architecturally — one dedicated writer task per shard
 /// drives `write_txn` — not by the borrow checker.
-#[derive(Debug)]
 pub struct MetadataDb {
     pub(crate) db: Database,
     schema_version: u32,
@@ -78,6 +81,57 @@ pub struct MetadataDb {
     /// trait-required `MetadataSink::apply(&mut self)` impl while
     /// production code holds the DB through `Arc<MetadataDb>`.
     pub(crate) pending_checkpoints: Mutex<HashMap<u64, u64>>,
+
+    /// The key source the entity graph reads: the MAC key its name tags
+    /// are computed under, and the per-subject data keys its mentions
+    /// are sealed under.
+    ///
+    /// Injected rather than derived, and `None` until it is. Key
+    /// material never lives in the space directory, so an open cannot
+    /// find it there — and nothing may invent one, because a name tag is
+    /// only an index key for as long as every write in the space
+    /// computes the same one. An entity operation that needs a name
+    /// while this is `None` refuses rather than guessing.
+    entity_keys: Option<Arc<dyn EntityKeys + Send + Sync>>,
+
+    /// The space-key half of the key tree: what mints a space's key when
+    /// the space comes into being and destroys it first on a purge.
+    ///
+    /// Injected rather than derived, and `None` until it is — in which
+    /// case [`MetadataDb::space_keys`] answers
+    /// [`RefuseSpaceKeys`], so **no space is provisioned and no write
+    /// lands**. That is the fail-closed state a store with no key
+    /// material is in, stated as a refusal at the moment a space would
+    /// be created rather than as a surprise at the first entity write.
+    space_keys: Option<Arc<dyn SpaceKeys + Send + Sync>>,
+
+    /// The retrieval aids that belong to this store, in their own file
+    /// ([`crate::aids`]).
+    ///
+    /// `None` is a COLD CACHE, not a missing dependency: an aid read finds
+    /// nothing, an aid write is dropped, and every answer is unchanged
+    /// because no answer depends on an aid existing (§4a). Attached by
+    /// whoever opened the store, because the cache is a sibling file and the
+    /// opener is the one that knows the directory.
+    aids: Option<Arc<crate::AidsCache>>,
+}
+
+/// The key source a store with no keystore attached uses: every mint is
+/// refused, so no space exists to write into.
+static REFUSE_SPACE_KEYS: RefuseSpaceKeys = RefuseSpaceKeys;
+
+/// Prints shape only — a key source has no `Debug`, and one that did
+/// would put key material in any log line that formats the handle.
+impl std::fmt::Debug for MetadataDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataDb")
+            .field("path", &self.path)
+            .field("schema_version", &self.schema_version)
+            .field("entity_keys", &self.entity_keys.is_some())
+            .field("space_keys", &self.space_keys.is_some())
+            .field("aids", &self.aids.is_some())
+            .finish()
+    }
 }
 
 /// Errors returned by [`MetadataDb::open`].
@@ -121,18 +175,15 @@ impl MetadataDb {
             .create(&path)?;
         let schema_version = open_or_init_schema(&db)?;
 
-        // Seed `durable_lsn` from the latest checkpoint, if any. Empty
-        // checkpoints table → 0 (fresh shard or no checkpoint has
-        // completed yet): "the substrate keeps the most recent one as
-        // the recovery target."
+        // Seed the durable point so a reopen never reports below one a
+        // previous run already reported: that point authorizes retiring WAL
+        // segments.
         let durable_lsn = {
             let rtxn = db.begin_read()?;
             let t = rtxn
                 .open_table(CHECKPOINTS_TABLE)
                 .map_err(|e| MetadataDbError::Schema(SchemaError::from(e)))?;
-            latest_checkpoint(&t)
-                .map_err(|e| MetadataDbError::Schema(SchemaError::Storage(e)))?
-                .map_or(0, |c| c.durable_lsn)
+            max_durable_lsn(&t).map_err(|e| MetadataDbError::Schema(SchemaError::Storage(e)))?
         };
 
         // Single parse-validate-apply over the embedded
@@ -147,7 +198,107 @@ impl MetadataDb {
             path,
             durable_lsn: AtomicU64::new(durable_lsn),
             pending_checkpoints: Mutex::new(HashMap::new()),
+            entity_keys: None,
+            space_keys: None,
+            aids: None,
         })
+    }
+
+    /// Attach the retrieval-aid cache that sits beside this store.
+    ///
+    /// Opened by the caller, not here: a store's path is this type's business
+    /// but a sibling file's lifetime is the opener's, and `MetadataDb::open`
+    /// is called on throwaway paths all over the test suite where creating a
+    /// second file would be a surprise.
+    #[must_use]
+    pub fn with_aids(mut self, aids: Arc<crate::AidsCache>) -> Self {
+        self.aids = Some(aids);
+        self
+    }
+
+    /// Attach the retrieval-aid cache in place.
+    pub fn set_aids(&mut self, aids: Arc<crate::AidsCache>) {
+        self.aids = Some(aids);
+    }
+
+    /// This store's retrieval aids, or `None` for a cold cache.
+    ///
+    /// Every caller treats `None` as "no aid for this row", which is the same
+    /// answer an evicted entry gives. Nothing refuses on a missing aid cache:
+    /// §4a's aids are never authoritative, so a store without one answers
+    /// every read, slightly worse ordered.
+    #[must_use]
+    pub fn aids(&self) -> Option<&crate::AidsCache> {
+        self.aids.as_deref()
+    }
+
+    /// Attach the entity graph's key source. Called once, by whoever
+    /// activated the space and therefore holds its keys.
+    #[must_use]
+    pub fn with_entity_keys(mut self, keys: Arc<dyn EntityKeys + Send + Sync>) -> Self {
+        self.entity_keys = Some(keys);
+        self
+    }
+
+    /// Attach the entity graph's key source in place.
+    pub fn set_entity_keys(&mut self, keys: Arc<dyn EntityKeys + Send + Sync>) {
+        self.entity_keys = Some(keys);
+    }
+
+    /// The entity graph's key source.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] when no key source has been
+    /// attached: without one no tag is computable and no mention is
+    /// readable, which is the same state a purged space is in.
+    pub fn entity_keys(&self) -> Result<&(dyn EntityKeys + Send + Sync), EntityOpError> {
+        self.entity_keys
+            .as_deref()
+            .ok_or(EntityOpError::Key(MentionKeyError::NoSpaceKey))
+    }
+
+    /// The keys this store's sealed payloads open under, or `None` when no
+    /// key source has been attached.
+    ///
+    /// Every per-memory payload class is sealed, so `None` means this store
+    /// writes none and reads none — which is the state to be in rather than
+    /// one to discover later. A payload refuses under `None` exactly as it
+    /// refuses under a destroyed key, which is the coarseness **I5** asks
+    /// for, so handing this straight to a payload reader is not a fail-open:
+    /// it moves the refusal from the table open to the payload.
+    #[must_use]
+    pub fn subject_keys(&self) -> Option<&dyn crate::SubjectDataKeys> {
+        self.entity_keys
+            .as_deref()
+            .map(|k| k as &dyn crate::SubjectDataKeys)
+    }
+
+    /// Attach the key source space provisioning mints from. Called once,
+    /// by whoever holds the keystore — the same keystore the entity
+    /// graph's key source reads, so a space's key and its subjects' keys
+    /// are one tree.
+    #[must_use]
+    pub fn with_space_keys(mut self, keys: Arc<dyn SpaceKeys + Send + Sync>) -> Self {
+        self.space_keys = Some(keys);
+        self
+    }
+
+    /// Attach the space-key source in place.
+    pub fn set_space_keys(&mut self, keys: Arc<dyn SpaceKeys + Send + Sync>) {
+        self.space_keys = Some(keys);
+    }
+
+    /// The key source space provisioning mints from.
+    ///
+    /// Infallible on purpose: with nothing attached this is
+    /// [`RefuseSpaceKeys`], whose every mint refuses. A store with no
+    /// key material therefore provisions no space and admits no write,
+    /// which is the state to be in rather than one to discover later.
+    #[must_use]
+    pub fn space_keys(&self) -> &(dyn SpaceKeys + Send + Sync) {
+        self.space_keys
+            .as_deref()
+            .unwrap_or(&REFUSE_SPACE_KEYS as &(dyn SpaceKeys + Send + Sync))
     }
 
     /// Begin a read transaction. `&self` — many can coexist (redb

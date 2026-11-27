@@ -25,15 +25,17 @@ use std::time::{Duration, Instant};
 use brain_core::{
     EdgeKind, EdgeKindRef, EntityId, ExtractorId, MemoryId, NodeRef, RelationId, RelationTypeId,
 };
-use brain_core::{Entity, EntityType, Relation};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_core::{EntityType, Relation};
+use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::relation::ops::relation_create;
 use brain_metadata::relation::traversal::{traverse, TraversalConfig, TraversalDirection};
 use brain_metadata::tables::edge::{
     derived_by, link, origin, walk_outgoing, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE,
     EDGES_TABLE,
 };
+use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::MetadataDb;
+use brain_metadata::RelationAttribution;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use tempfile::TempDir;
 
@@ -61,7 +63,11 @@ struct EntityFixture {
 
 fn build_entity_fixture() -> EntityFixture {
     let dir = TempDir::new().expect("tempdir");
-    let db = MetadataDb::open(dir.path().join("md.redb")).expect("open db");
+    let db = MetadataDb::open(dir.path().join("md.redb"))
+        .expect("open db")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
 
     // Use the seeded `brain:related_to` plus two ad-hoc types.
     let related_to: RelationTypeId = {
@@ -93,14 +99,21 @@ fn build_entity_fixture() -> EntityFixture {
         for i in 0..N_ENTITIES {
             let id = EntityId::new();
             let name = format!("e_{i}");
-            let e = Entity::new_active(
+            entity_put(
+                &wtxn,
+                db.entity_keys().expect("fixture keys"),
+                __ts(),
                 id,
                 EntityType::PERSON_ID,
-                name.clone(),
-                normalize_name(&name),
-                T0,
-            );
-            entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).expect("entity_put");
+                &MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    brain_core::SessionId::DEFAULT,
+                    MemoryId::from(0u128),
+                    T0,
+                    &name,
+                ),
+            )
+            .expect("entity_put");
             entities.push(id);
         }
         wtxn.commit().expect("commit");
@@ -139,7 +152,14 @@ fn build_entity_fixture() -> EntityFixture {
             // Cardinality conflicts silently auto-supersede or error;
             // both are fine for the bench fixture (we just want
             // realistic row counts).
-            let _ = relation_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &r, T0);
+            let _ = relation_create(
+                &wtxn,
+                __ts(),
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &r,
+                T0,
+            );
         }
         wtxn.commit().expect("commit");
     }

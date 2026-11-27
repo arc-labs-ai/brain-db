@@ -21,7 +21,7 @@ use brain_core::{
     RelationId, SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
     SubjectRef, TombstoneReason,
 };
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
 use brain_metadata::relation::ops::relation_reference_count_by_type;
 use brain_metadata::relation::types::{
     relation_type_drop_one, relation_type_id_by_qname, relation_type_lookup_by_qname,
@@ -31,6 +31,7 @@ use brain_metadata::schema::predicate::{
     predicate_drop_one, predicate_id_by_qname, predicate_intern_or_get, predicate_lookup_by_qname,
 };
 use brain_metadata::schema::store::{schema_upload, schema_upload_with_mode, SourceMode};
+use brain_metadata::RelationAttribution;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, relation_supersede,
     relation_tombstone, statement_create, statement_get, statement_list, statement_list_page,
@@ -85,10 +86,10 @@ fn schema(predicates: &[&str], relations: &[&str], changed: Option<&str>) -> Val
 fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -96,6 +97,10 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        NOW,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -109,9 +114,13 @@ fn statement_for(predicate: brain_core::PredicateId, subject: EntityId) -> State
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("value".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            brain_core::WriterIdentity::from_key_id(1),
             1.0,
             0,
             ExtractorId::default(),
@@ -566,8 +575,15 @@ fn apply(
                 return Ok("type absent; skipped".into());
             };
             let r = relation_for(ty, entities[0], entities[1]);
-            let id = relation_create(&w, scope(), SessionId::DEFAULT, &r, NOW)
-                .map_err(model_rejection)?;
+            let id = relation_create(
+                &w,
+                scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::DEFAULT,
+                &r,
+                NOW,
+            )
+            .map_err(model_rejection)?;
             w.commit().unwrap();
             model.relations.push((id, qname(RELATIONS[name])));
             Ok(format!("rid={id:?} type={}", ty.raw()))
@@ -610,8 +626,16 @@ fn apply(
             next.id = RelationId::new();
             drop(rtxn);
             let w = db.write_txn().unwrap();
-            let id = relation_supersede(&w, scope(), SessionId::DEFAULT, old, &next, NOW)
-                .map_err(model_rejection)?;
+            let id = relation_supersede(
+                &w,
+                scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::DEFAULT,
+                old,
+                &next,
+                NOW,
+            )
+            .map_err(model_rejection)?;
             w.commit().unwrap();
             model.relations.push((id, written));
             Ok(format!("old={old:?} new={id:?}"))
@@ -741,6 +765,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
     let rid = relation_create(
         &w,
         scope(),
+        &RelationAttribution::Unattributed,
         SessionId::DEFAULT,
         &relation_for(r, subject, other),
         NOW,
@@ -792,3 +817,11 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
         qname("works_at")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

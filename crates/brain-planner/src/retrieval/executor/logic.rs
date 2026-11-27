@@ -46,8 +46,10 @@ use futures_lite::future::poll_fn;
 
 use crate::retrieval::diversity::{mmr_reorder, tokenize, MMR_LAMBDA_LIST, MMR_WINDOW};
 use crate::retrieval::filters::{apply_filter_chain, FilterChainStats, FilterError};
-use crate::retrieval::fusion::{adaptive_k, fuse_rrf, FusedItem};
-use crate::retrieval::planner::{PreFilter, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N};
+use crate::retrieval::fusion::{fuse_rrf, FusedItem};
+use crate::retrieval::planner::{
+    PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N,
+};
 use crate::retrieval::recency::apply_recency_boost;
 use crate::retrieval::rerank::{rerank_top_n, RerankCandidate, RERANK_TOP_N};
 use crate::retrieval::router::{GraphAnchorMode, QueryRequest, Retriever};
@@ -151,8 +153,7 @@ pub struct QueryMetadata {
     pub retriever_total_results: Vec<(Retriever, usize)>,
     pub filter_stats: FilterChainStats,
     pub total_latency_ms: f64,
-    /// The RRF smoothing constant [`adaptive_k`] selected from the real
-    /// candidate-pool size for this execution.
+    /// The plan's configured RRF smoothing constant used for this execution.
     pub effective_fusion_k: u32,
     /// Outcome of the always-on cross-encoder rerank stage. `None`
     /// means the cross-encoder isn't loaded on this shard (operator
@@ -296,9 +297,8 @@ pub async fn execute(
         }
         let retry = execute_once(&deepened, request, include_statements, trace_detail, ctx).await?;
         // Union the two passes rather than swapping wholesale. The passes
-        // fuse at different adaptive_k (the deeper pool crosses a bucket
-        // boundary), so their orderings aren't comparable and `retry` is
-        // truncated to `limit` — a shallow survivor that ranks past `limit`
+        // can rank shared hits differently as lane candidates change, and
+        // `retry` is truncated to `limit` — a shallow survivor past `limit`
         // under the deep ordering would be dropped even though `retry` is
         // longer. Unioning keeps every shallow hit while filling the rest
         // with the deeper pass, honouring the recall-additive invariant.
@@ -401,11 +401,16 @@ fn resolve_cue_anchor(
         return None;
     }
     let rtxn = ctx.metadata.read_txn().ok()?;
+    let keys = ctx.metadata.entity_keys().ok()?;
     let mut resolved: Option<EntityId> = None;
     for cue in &cues {
-        let ids =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, ctx.caller_scope(), cue)
-                .ok()?;
+        let ids = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            keys,
+            ctx.caller_scope(),
+            cue,
+        )
+        .ok()?;
         for id in ids {
             match resolved {
                 None => resolved = Some(id),
@@ -624,10 +629,8 @@ async fn execute_once(
     let graph_expanded =
         maybe_apply_graph_expansion(&mut outputs, plan, request, ctx, include_statements);
 
-    // Adaptive RRF k from the actual candidate-pool size (small pools →
-    // smaller k → sharper top ranks).
-    let candidate_pool: usize = outputs.iter().map(|(_, v)| v.len()).sum();
-    let fusion_k = adaptive_k(candidate_pool);
+    // The caller's configured k reaches fusion through the plan.
+    let fusion_k = plan.fusion.k;
     // NOTE: the graph-expansion lane is intentionally NOT down-weighted. It is
     // the load-bearing mechanism for entity-terminal multi-hop ("Niraj's
     // manager's former employer's city" → Infosys → Bangalore): those answer
@@ -728,11 +731,8 @@ async fn execute_once(
     let as_of = plan.post_filters.as_of_record_time_unix_nanos;
     if plan.routing.temporal_pushdown || as_of.is_some() {
         let reference_time = as_of.unwrap_or_else(now_unix_nanos);
-        // Use the SAME `k` that `fuse_rrf` used. The recency term is one
-        // top-rank vote — `1 / (k + 1)` — so sizing it to the plan's default
-        // k=60 while RRF actually fused
-        // at adaptive_k (15/30) would make the boost ~4-7x weaker than the
-        // per-retriever contributions it is meant to tie-break against.
+        // The recency term uses the configured fusion k so its top-rank
+        // vote, `1 / (k + 1)`, matches the per-retriever contribution scale.
         apply_recency_boost(
             &mut filtered,
             ctx.metadata.as_ref(),
@@ -953,41 +953,59 @@ async fn rerank_stage(
 }
 
 /// Fetch text for each `MemoryId` in `ids` from the per-shard
-/// `texts` table. Misses (tombstoned mid-query, never had text)
-/// are silently skipped; the returned `Vec` may be shorter than
-/// `ids.len()`. Order is preserved.
+/// `texts` table, opening each payload under its own subject's data key.
+///
+/// A memory that never had text, or whose row is gone mid-query, is skipped
+/// and the returned `Vec` may be shorter than `ids.len()`; order is
+/// preserved. A text that exists and does not open is an error, not a skip:
+/// a destroyed subject key must not read as a candidate that happened to
+/// carry no text.
 fn fetch_texts(
     ids: &[brain_core::MemoryId],
     ctx: &RetrievalExecutorContext,
 ) -> Result<Vec<RerankCandidate>, String> {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-
     let rtxn = ctx
         .metadata
         .read_txn()
         .map_err(|e| format!("rerank read_txn: {e}"))?;
-    let table = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| format!("rerank open TEXTS_TABLE: {e}"))?;
+    let texts =
+        brain_metadata::TextReader::open(&rtxn, ctx.metadata.subject_keys(), ctx.caller_scope())
+            .map_err(|e| format!("rerank open texts: {e}"))?;
+    // The tenant wall is applied here rather than inherited from the payload
+    // reader's own scope, because namespace-wide RECALL admits rows from
+    // several of the caller's spaces (`scope_mode`). It is also a wall this
+    // path did not have: the text was read by global id with no scope check
+    // at all, so a foreign candidate's text was readable.
+    let memories = rtxn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .map_err(|e| format!("rerank open MEMORIES_TABLE: {e}"))?;
+    let caller_scope = ctx.caller_scope();
 
     let mut out: Vec<RerankCandidate> = Vec::with_capacity(ids.len());
     for id in ids {
-        match table.get(&id.to_be_bytes()) {
-            Ok(Some(guard)) => {
-                let text = std::str::from_utf8(guard.value())
-                    .map_err(|e| format!("rerank TEXTS_TABLE non-UTF-8 for {id:?}: {e}"))?
-                    .to_string();
-                if text.is_empty() {
-                    continue;
-                }
-                out.push(RerankCandidate {
-                    id: RankedItemId::Memory(*id),
-                    text,
-                });
-            }
-            Ok(None) => continue,
-            Err(e) => return Err(format!("rerank TEXTS_TABLE get: {e}")),
+        let Some(row) = memories
+            .get(&id.to_be_bytes())
+            .map_err(|e| format!("rerank MEMORIES_TABLE get: {e}"))?
+            .map(|g| g.value())
+            .filter(|row| {
+                caller_scope.admits(row.namespace_id, &row.space_id_bytes, ctx.scope_mode)
+            })
+        else {
+            continue;
+        };
+        let Some(text) = texts
+            .get_string_of_row(&row)
+            .map_err(|e| format!("rerank text unreadable for {id:?}: {e}"))?
+        else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
         }
+        out.push(RerankCandidate {
+            id: RankedItemId::Memory(*id),
+            text,
+        });
     }
     Ok(out)
 }
@@ -1158,19 +1176,24 @@ fn invoke_semantic(
         .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))
 }
 
-fn apply_pre_filter_to_semantic(pre: &Option<PreFilter>, filters: &mut SemanticFilters) {
-    let Some(pf) = pre else {
-        return;
-    };
-    match pf {
-        PreFilter::SpaceIds(ids) => filters.space_ids = ids.clone(),
-        PreFilter::MemoryKind(ks) => filters.memory_kind = ks.first().copied(),
-        PreFilter::StatementKind(ks) => filters.statement_kind = ks.first().copied(),
-        PreFilter::PredicateId(ps) => filters.predicate_id = ps.first().copied(),
-        PreFilter::Temporal(range) => {
-            filters.created_at_ms = range_to_inclusive(range.from_unix_ms, range.to_unix_ms);
-        }
+/// Push the vector lane's share of the plan's pre-filter set into the HNSW
+/// probe. Every axis the probe ranks on is written from the projection, so
+/// [`PreFilterSet::project`] is the only place that decides what this target
+/// receives; an axis the projection withholds arrives unset here and is
+/// enforced by the post-fusion chain.
+///
+/// An empty space scope never replaces a scope already set: the projection
+/// narrows a lane's universe and can never widen it.
+fn apply_pre_filter_to_semantic(pre: &PreFilterSet, filters: &mut SemanticFilters) {
+    let pre = pre.project(PushdownTarget::SemanticVectors);
+    if !pre.space_ids.is_empty() {
+        filters.space_ids = pre.space_ids;
     }
+    filters.statement_kind = pre.statement_kinds.first().copied();
+    filters.predicate_id = pre.predicate_ids.first().copied();
+    filters.created_at_ms = pre
+        .temporal
+        .and_then(|range| range_to_inclusive(range.from_unix_ms, range.to_unix_ms));
 }
 
 /// English stopwords plus interrogatives, dropped from the BM25 term
@@ -1437,9 +1460,12 @@ fn maybe_apply_graph_expansion(
     const ANCHOR_FLOOR: f32 = 0.9;
     let mut anchors: Vec<EntityId> = Vec::new();
     let mut visited: HashSet<EntityId> = HashSet::new();
+    let Ok(keys) = ctx.metadata.entity_keys() else {
+        return false;
+    };
     for cue in crate::retrieval::router::entity_cue_candidates(text) {
         if let Ok(scored) =
-            brain_metadata::entity_resolve_scored(&rtxn, ctx.caller_scope(), &cue, 5)
+            brain_metadata::entity_resolve_scored(&rtxn, keys, ctx.caller_scope(), &cue, 5)
         {
             for (id, score) in scored {
                 if score >= ANCHOR_FLOOR && visited.insert(id) {
@@ -1480,7 +1506,7 @@ fn maybe_apply_graph_expansion(
                 if !visited.insert(other) {
                     continue;
                 }
-                if let Ok(Some(e)) = brain_metadata::entity_get(&rtxn, other) {
+                if let Ok(Some(e)) = brain_metadata::entity_get(&rtxn, keys, other) {
                     if !e.canonical_name.trim().is_empty() {
                         names.push(e.canonical_name);
                     }
@@ -1711,7 +1737,11 @@ fn invoke_lexical(
     };
 
     let mut filters = LexicalFilters::default();
-    apply_pre_filter_to_lexical(&planned.pre_filter, &mut filters);
+    apply_pre_filter_to_lexical_scope(
+        &planned.pre_filter,
+        PushdownTarget::LexicalMemoryText,
+        &mut filters,
+    );
     // Same front gate as the semantic invocation — BM25 ranks within
     // the requested context universe only.
     filters.session_ids = req.session_filter.clone();
@@ -1736,26 +1766,33 @@ fn invoke_lexical(
         timeout_ms,
     };
 
+    // The namespace is the authenticated caller's, so the probe reaches one
+    // namespace's index and no other namespace's documents are on its path.
+    let namespace = brain_core::NamespaceId::from(ctx.caller_namespace);
     let mut hits = handle
-        .retrieve(&query, LexicalScope::MemoryText, &config)
+        .retrieve(namespace, &query, LexicalScope::MemoryText, &config)
         .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
 
-    // Typed-graph QUERY also searches the statement-text index. The
-    // StatementText scope rejects the memory-only filters (memory_kind,
-    // created_at_ms), so build a statement-scoped filter carrying the
-    // space wall, the predicate / statement-kind pre-filter and the shared
-    // context scope. The two corpora return disjoint id variants (Memory vs
-    // Statement), so fusion merges them without collision.
+    // Typed-graph QUERY also searches the statement-text index. The probe
+    // ranks statements, so it carries the space wall, the statement kind and
+    // predicate axes and the shared session scope, and never the memory-only
+    // axes the scope refuses. The two corpora return disjoint id variants
+    // (Memory vs Statement), so fusion merges them without collision.
     if include_statements {
         let mut stmt_filters = LexicalFilters {
             session_ids: req.session_filter.clone(),
             ..Default::default()
         };
-        apply_pre_filter_to_lexical_statement(&planned.pre_filter, &mut stmt_filters);
+        apply_pre_filter_to_lexical_scope(
+            &planned.pre_filter,
+            PushdownTarget::LexicalStatementText,
+            &mut stmt_filters,
+        );
         // A single-space read ranks inside the caller's space whatever the
-        // planner chose as its pre-filter; foreign statements would
-        // otherwise fill top-k and only be dropped (unlabelled) afterwards.
-        // Namespace-wide reads leave it open, like the semantic lane.
+        // planner chose as its pre-filter; another of the caller's own spaces
+        // would otherwise fill top-k and only be dropped (unlabelled)
+        // afterwards. Namespace-wide reads leave it open, like the semantic
+        // lane. The namespace wall is the index itself, not this filter.
         if stmt_filters.space_ids.is_empty() && ctx.scope_mode == brain_metadata::ScopeMode::Space {
             stmt_filters.space_ids = vec![ctx.caller_space];
         }
@@ -1765,7 +1802,7 @@ fn invoke_lexical(
             filters: stmt_filters,
         };
         let stmt_hits = handle
-            .retrieve(&stmt_query, LexicalScope::StatementText, &config)
+            .retrieve(namespace, &stmt_query, LexicalScope::StatementText, &config)
             .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
         hits.extend(stmt_hits);
     }
@@ -1773,36 +1810,29 @@ fn invoke_lexical(
     Ok(hits)
 }
 
-/// Project a pre-filter onto the statement-text lexical scope. The space
-/// wall and the statement-relevant predicates carry over; the memory-only
-/// filters (memory_kind / created_at_ms) would be rejected by the
-/// StatementText scope, so they are dropped here.
-fn apply_pre_filter_to_lexical_statement(pre: &Option<PreFilter>, filters: &mut LexicalFilters) {
-    let Some(pf) = pre else {
-        return;
-    };
-    match pf {
-        PreFilter::SpaceIds(ids) => filters.space_ids = ids.clone(),
-        PreFilter::StatementKind(ks) => filters.statement_kind = ks.first().copied(),
-        PreFilter::PredicateId(ps) => filters.predicate_id = ps.first().map(|p| p.raw()),
-        // Memory-only pre-filters don't apply to the statement corpus.
-        PreFilter::MemoryKind(_) | PreFilter::Temporal(_) => {}
+/// Push one lexical probe's share of the plan's pre-filter set into its BM25
+/// query. Both probes go through this one function with their own target, so
+/// the memory-text and statement-text probes differ in exactly one place —
+/// [`PreFilterSet::project`] — and a probe is never handed an axis its scope
+/// refuses. An axis the projection withholds arrives unset and is enforced by
+/// the post-fusion chain.
+///
+/// An empty space scope never replaces a scope already set: the projection
+/// narrows a probe's universe and can never widen it.
+fn apply_pre_filter_to_lexical_scope(
+    pre: &PreFilterSet,
+    target: PushdownTarget,
+    filters: &mut LexicalFilters,
+) {
+    let pre = pre.project(target);
+    if !pre.space_ids.is_empty() {
+        filters.space_ids = pre.space_ids;
     }
-}
-
-fn apply_pre_filter_to_lexical(pre: &Option<PreFilter>, filters: &mut LexicalFilters) {
-    let Some(pf) = pre else {
-        return;
-    };
-    match pf {
-        PreFilter::SpaceIds(ids) => filters.space_ids = ids.clone(),
-        PreFilter::MemoryKind(ks) => filters.memory_kind = ks.first().copied(),
-        PreFilter::StatementKind(ks) => filters.statement_kind = ks.first().copied(),
-        PreFilter::PredicateId(ps) => filters.predicate_id = ps.first().map(|p| p.raw()),
-        PreFilter::Temporal(range) => {
-            filters.created_at_ms = range_to_inclusive(range.from_unix_ms, range.to_unix_ms);
-        }
-    }
+    filters.statement_kind = pre.statement_kinds.first().copied();
+    filters.predicate_id = pre.predicate_ids.first().map(|p| p.raw());
+    filters.created_at_ms = pre
+        .temporal
+        .and_then(|range| range_to_inclusive(range.from_unix_ms, range.to_unix_ms));
 }
 
 fn invoke_graph(
@@ -1828,17 +1858,41 @@ fn invoke_graph(
         ));
     };
 
+    // Space scope the walk must enforce. A `GraphRetrieverConfig` names one
+    // space — the caller's own — or, namespace-wide, every space the caller
+    // owns; it cannot name a set. The lane therefore walks exactly the scope
+    // the request asked for, or refuses: a request naming any space set
+    // other than the caller's own single space is answered by no graph
+    // results rather than by results from a space nobody asked for.
+    let walk_pre_filter = planned.pre_filter.project(PushdownTarget::GraphWalk);
+    let requested_spaces: &[brain_core::SpaceId] = &walk_pre_filter.space_ids;
+    if !requested_spaces.is_empty() && requested_spaces != [ctx.caller_space] {
+        return Err(RetrieverInvocationError::Failure(format!(
+            "graph lane walks one space; request named {}",
+            requested_spaces.len()
+        )));
+    }
+
     let config = GraphRetrieverConfig {
         top_k: planned.top_n,
         max_depth: *max_depth,
         max_branching: *max_branching,
         timeout_ms: *timeout_ms,
         // Tenant wall: the graph lane walks only the caller's namespace.
-        // Space is pinned in Space mode, relaxed across the caller's own
-        // spaces in Namespace mode — the namespace half is never relaxed.
+        // Space is pinned whenever the scope names one — the request's own
+        // space set when it has one, the caller's space under a single-space
+        // read — and is relaxed across the caller's own spaces only when a
+        // namespace-wide read names no space at all. The namespace half is
+        // never relaxed.
         caller_namespace: ctx.caller_namespace,
         caller_space_bytes: ctx.caller_space.into(),
-        namespace_wide: matches!(ctx.scope_mode, brain_metadata::ScopeMode::Namespace),
+        namespace_wide: requested_spaces.is_empty()
+            && matches!(ctx.scope_mode, brain_metadata::ScopeMode::Namespace),
+        // Session narrowing: the same front gate the semantic and lexical
+        // lanes apply. Empty admits every session; non-empty narrows the walk
+        // to the listed sessions, so a request scoped to one conversation
+        // receives a typed graph built only from that conversation's evidence.
+        session_ids: req.session_filter.clone(),
     };
 
     match anchor_mode {

@@ -1,5 +1,5 @@
 //! Reactor-safe embedding helpers shared by async operation and worker paths,
-//! and the per-shard window that collects waiting writes into one forward pass.
+//! and the per-shard window that collects waiting writes into one pass.
 //!
 //! The window is assembled here rather than behind the dispatcher: the model
 //! surface honours a batch its caller already holds and never waits for one to
@@ -167,10 +167,10 @@ pub async fn embed_batch_reactor_safe(
 /// and sitting at the embed step can be collected into one pass. Under the
 /// default budget that ceiling is the lower of the two, so a default
 /// deployment never reaches this cap; it binds only where the budget is
-/// configured to admit more. What it refuses there is padding rather than
-/// passes — a batch pads every row to the longest row's token count, and past
-/// the first few rows the shared matmul has no amortisation left to give
-/// back.
+/// configured to admit more. What it refuses there is coupling rather than
+/// round trips: one request is one fate, so a wider batch puts more writes
+/// behind one fault, and past the first few rows a single request has no
+/// latency left to give back.
 const MAX_BATCH_TEXTS: usize = 32;
 
 /// A request waiting on its vector.
@@ -202,16 +202,16 @@ thread_local! {
     /// by another collector ends that collector's loop.
     static EMBED_QUEUE: RefCell<VecDeque<PendingEmbed>> = const { RefCell::new(VecDeque::new()) };
 
-    /// How many of this shard's batches are currently inside the model.
+    /// How many of this shard's batches are currently in flight.
     ///
     /// A request that finds room under the embedder's own
     /// `max_concurrent_passes` collects a
-    /// batch: it drains the queue, runs the forward pass, and answers everyone
+    /// batch: it drains the queue, runs the pass, and answers everyone
     /// it drained, itself included. A request that finds no room has already
     /// queued its text and only waits, because a running collector will drain
     /// it when the pass it is inside returns. That is what makes the window
     /// adaptive without a timer — a batch is exactly what arrived during the
-    /// previous forward pass, so a lone request under no load collects a batch
+    /// previous pass, so a lone request under no load collects a batch
     /// of one and waits on nothing.
     static EMBED_BATCHES_IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
 
@@ -251,10 +251,11 @@ impl Drop for CollectorSlot {
 ///
 /// The caller queues its text and then either collects the next batch or waits
 /// for a batch already running to collect it. Every text a shard has waiting
-/// when the model frees up goes through together, so a shard under load pays
-/// one pass per window instead of one pass per text: a full window costs about
-/// three quarters of what its texts cost separately. No caller ever waits for
-/// a window to form.
+/// when a slot frees up goes through together, so a shard under load pays one
+/// pass per window instead of one pass per text. An endpoint takes an array of
+/// inputs and answers it in one response, so what a window saves is round
+/// trips, not the tokens they carry. No caller ever waits for a window to
+/// form.
 ///
 /// How many batches a shard may have inside the model at once is the
 /// embedder's own answer, because what binds it is a property of the provider:
@@ -472,8 +473,9 @@ mod tests {
                     .rsplit(' ')
                     .next()
                     .and_then(|tail| tail.parse().ok())
-                    .ok_or_else(|| {
-                        EmbedError::TokenizationFailed(format!("text carries no serial: {text}"))
+                    .ok_or_else(|| EmbedError::ProviderDecode {
+                        provider: "serial-marker",
+                        detail: format!("text carries no serial: {text}"),
                     })?;
                 let mut vector = [0.0_f32; VECTOR_DIM];
                 vector[0] = serial;
@@ -672,8 +674,9 @@ mod tests {
         text.rsplit(' ')
             .next()
             .and_then(|tail| tail.parse().ok())
-            .ok_or_else(|| {
-                EmbedError::TokenizationFailed(format!("text carries no serial: {text}"))
+            .ok_or_else(|| EmbedError::ProviderDecode {
+                provider: "serial-marker",
+                detail: format!("text carries no serial: {text}"),
             })
     }
 

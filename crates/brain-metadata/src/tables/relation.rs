@@ -4,7 +4,29 @@
 //! [`crate::tables::edge::EDGES_TABLE`]; this module owns the
 //! per-relation fields that have no substrate analog — confidence,
 //! validity window, supersession chain, evidence pointers,
-//! tombstone state, and the per-row property blob.
+//! tombstone state, and the per-row properties.
+//!
+//! ## A relation's properties are payload
+//!
+//! A relation row belongs to **one** contributing subject — the subject
+//! whose memory asserted it — and its properties are that subject's
+//! content. They are therefore sealed under that subject's data key and
+//! never stored in the clear: destroying the key makes them unreadable
+//! in every copy that key reaches, a pre-erasure snapshot included.
+//!
+//! Everything else on the row is plaintext scope by necessity, because
+//! the indexes a `FORGET`, an erasure and a graph walk range over are
+//! keyed on it. That split is deliberate: erasure must still be able to
+//! **find** the row it has made unreadable, so the shape stays
+//! enumerable after the key is gone.
+//!
+//! A relation takes no row key. A row key is for a row shared between
+//! subjects, and two subjects asserting the same edge produce two rows a
+//! graph walk unions rather than one shared row.
+//!
+//! A row whose writer could not name a contributing subject carries
+//! **no** properties — [`RelationAttribution::Unattributed`] refuses
+//! them rather than storing them unsealed.
 //!
 //! ## Tables
 //!
@@ -16,18 +38,25 @@
 //! - [`RELATION_BY_EVIDENCE_TABLE`] keyed by `(MemoryId.to_be_bytes(),
 //!   RelationId.to_bytes())` → `()`. FORGET cascade reads this to
 //!   discover which relations cite a forgotten memory.
+//! - [`RELATIONS_BY_SESSION_TABLE`] keyed by `(namespace_id,
+//!   space_id_bytes, session_id, RelationId.to_bytes())` → `()`. A
+//!   session-scoped read ranges over one session's relations instead of
+//!   every edge at an endpoint.
 //!
 //! The old `RELATIONS_TABLE` / `RELATIONS_BY_FROM_TABLE` /
 //! `RELATIONS_BY_TO_TABLE` from v1 are gone — the unified edge table
 //! is the directional index.
 
 use crate::impl_redb_rkyv_value;
+use crate::tables::entity_mention::{MentionAad, MentionKeyError, SubjectDataKeys, SubjectId};
 use crate::tables::scope::RowScope;
 use brain_core::Relation;
 use brain_core::{
     EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
 };
+use brain_crypto::SealedSecret;
 use redb::TableDefinition;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Tables.
@@ -37,6 +66,11 @@ use redb::TableDefinition;
 /// RelationId)`. Named so the `(namespace, space)` prefix stays under
 /// clippy's type-complexity threshold.
 type EvidenceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+/// Session-anchored key: `(namespace_id, space_id_bytes, session_id,
+/// relation_id)`. Named so the scope prefix stays under clippy's
+/// type-complexity threshold.
+type SessionKey = (u32, [u8; 16], u64, [u8; 16]);
 
 pub const RELATION_METADATA_TABLE: TableDefinition<'static, [u8; 16], RelationMetadata> =
     TableDefinition::new("relation_metadata");
@@ -49,9 +83,24 @@ pub const RELATION_METADATA_TABLE: TableDefinition<'static, [u8; 16], RelationMe
 pub const RELATION_BY_EVIDENCE_TABLE: TableDefinition<'static, EvidenceKey, ()> =
     TableDefinition::new("relation_by_evidence");
 
+/// `(namespace_id, space_id_bytes, session_id, relation_id)` → `()`.
+///
+/// Session-anchored listing index. A range scan over
+/// `(namespace, space, session, *)` yields exactly the relations extracted
+/// within that session. `session_id` is carried verbatim, `0` included: a
+/// relation with no session occupies the `session_id = 0` range and is
+/// unreachable from a scan for any other session, and a scan for `0`
+/// reaches only relations with no session. "Every session" is the absence
+/// of a scan bound, never the value `0`.
+///
+/// The trailing `relation_id` never changes, so supersession and tombstoning
+/// leave a row where it is.
+pub const RELATIONS_BY_SESSION_TABLE: TableDefinition<'static, SessionKey, ()> =
+    TableDefinition::new("relations_by_session");
+
 /// `relation_type_embeddings` — per-relation-type semantic vector, keyed
 /// by `RelationTypeId.raw()` (u32). Value is the embedding as
-/// little-endian `f32` bytes (BGE-small → 384 dims → 1536 bytes). Written
+/// little-endian `f32` bytes (`VECTOR_DIM` lanes → 4096 bytes). Written
 /// when a relation type is first interned at extraction time; read by the
 /// grounded answer engine to match a query's relation against a subject's
 /// relation types by cosine (the "two-way match", alongside the exact
@@ -60,6 +109,221 @@ pub const RELATION_BY_EVIDENCE_TABLE: TableDefinition<'static, EvidenceKey, ()> 
 /// Mirrors [`crate::tables::predicate::PREDICATE_EMBEDDINGS_TABLE`].
 pub const RELATION_TYPE_EMBEDDINGS_TABLE: TableDefinition<'static, u32, &[u8]> =
     TableDefinition::new("relation_type_embeddings");
+
+// ---------------------------------------------------------------------------
+// Properties as payload: attribution, associated data, errors.
+// ---------------------------------------------------------------------------
+
+/// What can go wrong sealing or opening a relation's properties.
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+pub enum RelationPropertyError {
+    /// Properties were supplied by a writer that cannot name the subject
+    /// whose memory asserted the relation. Refused: there is no key to
+    /// seal them under, and storing them in the clear would leave them
+    /// readable in a snapshot after every key is destroyed.
+    #[error("relation properties need a contributing subject to seal them under")]
+    Unattributed,
+
+    /// The subject's data key could not seal or open the properties.
+    #[error("{0}")]
+    Key(#[from] MentionKeyError),
+}
+
+/// Who asserted a relation, and the keys its properties seal under.
+///
+/// A relation row belongs to the subject whose memory asserted it, so
+/// the write path has to name that subject or admit that it cannot. The
+/// live-write cases are a value rather than an `Option<SubjectId>` because the
+/// second one is a refusal with consequences: it is what a caller with
+/// no subject gets, and it stores no properties at all. Replay supplies the
+/// producer-sealed properties and their subject without a key source.
+pub enum RelationAttribution<'a> {
+    /// The subject whose memory asserted the relation, with the key
+    /// source its properties seal under.
+    Subject {
+        subject: SubjectId,
+        keys: &'a dyn SubjectDataKeys,
+    },
+
+    /// No contributing subject is known here. The relation row is
+    /// written — a graph edge is still an edge — and its properties are
+    /// **refused**, because a property blob with no subject has no key
+    /// that an erasure could destroy.
+    Unattributed,
+
+    /// Producer-sealed properties and their contributing subject for replay.
+    Sealed {
+        subject: Option<SubjectId>,
+        properties: Option<&'a SealedSecret>,
+    },
+}
+
+impl std::fmt::Debug for RelationAttribution<'_> {
+    /// Prints the subject only. A `Debug` that rendered `keys` would put
+    /// key material in any log line that formats an attribution.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Subject { subject, .. } => f
+                .debug_struct("RelationAttribution::Subject")
+                .field("subject", subject)
+                .finish_non_exhaustive(),
+            Self::Sealed { subject, .. } => f
+                .debug_struct("RelationAttribution::Sealed")
+                .field("subject", subject)
+                .finish_non_exhaustive(),
+            Self::Unattributed => f.write_str("RelationAttribution::Unattributed"),
+        }
+    }
+}
+
+impl RelationAttribution<'_> {
+    /// The subject this attribution names, or `None`.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        match self {
+            Self::Subject { subject, .. } => Some(*subject),
+            Self::Sealed { subject, .. } => *subject,
+            Self::Unattributed => None,
+        }
+    }
+}
+
+/// The reserved id standing in the relation AAD's memory slot.
+///
+/// A relation's properties and an entity's mention are two payload
+/// classes sealed through one key source, whose row class is fixed at
+/// `brain:entity-mention:v1`. The class therefore cannot separate them,
+/// and the separator moves into the row id itself: the all-ones id,
+/// which no allocator can mint — a [`MemoryId`] is
+/// `namespace | space_ord | slot | version` and every one of those is
+/// handed out from a cursor starting at zero — so no mention's
+/// associated data can ever equal a relation's.
+const RELATION_PROPERTIES_SLOT: [u8; 16] = [0xFF; 16];
+
+/// The associated data a relation's sealed properties authenticate: the
+/// scope-qualified relation row.
+///
+/// Bound to the space, the relation id, the contributing subject and the
+/// instant the relation was extracted, so a ciphertext cannot be
+/// relocated to another row, subject, space or instant and still open.
+pub struct RelationAad(MentionAad);
+
+impl RelationAad {
+    #[must_use]
+    pub fn new(
+        scope: RowScope,
+        relation_id: RelationId,
+        subject: SubjectId,
+        extracted_at_unix_nanos: u64,
+    ) -> Self {
+        Self(MentionAad::new(
+            scope,
+            EntityId::from_bytes(relation_id.to_bytes()),
+            subject,
+            MemoryId::from_be_bytes(RELATION_PROPERTIES_SLOT),
+            extracted_at_unix_nanos,
+        ))
+    }
+
+    /// The associated data a stored row's own columns imply. `None` when
+    /// the row names no contributing subject, and therefore holds no
+    /// properties to authenticate.
+    #[must_use]
+    pub fn of_row(scope: RowScope, id: RelationId, m: &RelationMetadata) -> Option<Self> {
+        Some(Self::new(
+            scope,
+            id,
+            m.subject()?,
+            m.extracted_at_unix_nanos,
+        ))
+    }
+}
+
+/// Seal a relation's properties under its contributing subject's data
+/// key, bound to the scope-qualified relation row.
+///
+/// On a live write, an empty blob seals to `None`: a row with no properties stores no
+/// ciphertext, so an open never has to distinguish "no properties" from
+/// "properties that will not open". Replay copies the supplied ciphertext.
+///
+/// # Errors
+/// [`RelationPropertyError::Unattributed`] when a non-empty blob arrives
+/// with no subject to seal it under; [`RelationPropertyError::Key`] when
+/// the subject's data key is absent or destroyed.
+pub fn seal_relation_properties(
+    scope: RowScope,
+    relation_id: RelationId,
+    extracted_at_unix_nanos: u64,
+    properties: &[u8],
+    attribution: &RelationAttribution<'_>,
+) -> Result<Option<SealedSecret>, RelationPropertyError> {
+    match attribution {
+        RelationAttribution::Sealed {
+            subject,
+            properties,
+        } => {
+            if properties.is_some() && subject.is_none() {
+                return Err(RelationPropertyError::Unattributed);
+            }
+            Ok(properties.cloned())
+        }
+        RelationAttribution::Unattributed => {
+            if properties.is_empty() {
+                Ok(None)
+            } else {
+                Err(RelationPropertyError::Unattributed)
+            }
+        }
+        RelationAttribution::Subject { subject, keys } => {
+            if properties.is_empty() {
+                return Ok(None);
+            }
+            let aad = RelationAad::new(scope, relation_id, *subject, extracted_at_unix_nanos);
+            Ok(Some(keys.seal_mention(*subject, &aad.0, properties)?))
+        }
+    }
+}
+
+/// Open a stored relation's properties.
+///
+/// `Ok(None)` means the row carries none. An error means the row carries
+/// properties that this key source cannot open — which is what erasure
+/// leaves behind, and is deliberately distinguishable from their
+/// absence.
+///
+/// # Errors
+/// [`MentionKeyError::NoSubjectKey`] once the contributing subject's key
+/// is destroyed, [`MentionKeyError::Unreadable`] for a ciphertext that
+/// belongs to another row.
+pub fn relation_properties(
+    keys: &dyn SubjectDataKeys,
+    scope: RowScope,
+    id: RelationId,
+    m: &RelationMetadata,
+) -> Result<Option<Zeroizing<Vec<u8>>>, MentionKeyError> {
+    let Some(sealed) = m.sealed_properties.as_ref() else {
+        return Ok(None);
+    };
+    let subject = m.subject().ok_or(MentionKeyError::NoSubjectKey)?;
+    let aad = RelationAad::new(scope, id, subject, m.extracted_at_unix_nanos);
+    keys.open_mention(subject, &aad.0, sealed).map(Some)
+}
+
+// ---------------------------------------------------------------------------
+// Status flags.
+// ---------------------------------------------------------------------------
+
+/// Bits in [`RelationMetadata::flags`].
+pub mod relation_flags {
+    /// Bit 0: the relation row has moved to the archive segment with the
+    /// text of the memory that evidenced it. Still restorable for as
+    /// long as the grace window lasts, which is why an archived row is
+    /// not a deleted one.
+    pub const ARCHIVED: u32 = 1 << 0;
+
+    /// Bits 1..=31 reserved.
+    pub const RESERVED_MASK: u32 = !ARCHIVED;
+}
 
 // ---------------------------------------------------------------------------
 // Sidecar value type.
@@ -85,10 +349,13 @@ pub struct RelationMetadata {
     pub space_id_bytes: [u8; 16],
     /// Conversation/run this relation was extracted from — the REAL
     /// per-utterance `session_id`, copied from the source memory (or the
-    /// explicit `RELATION_CREATE` request). A GROUPING/FILTER column,
-    /// NOT part of the `(namespace, space)` isolation prefix. `0` is the
-    /// default session. Appended after the scope so old rkyv rows still
-    /// decode (positional).
+    /// explicit `RELATION_CREATE` request). `0` means the relation carries
+    /// no session, and a filter naming a session never admits it.
+    ///
+    /// A GROUPING column, not an isolation boundary: `(namespace, space)`
+    /// alone is the tenant wall. [`RELATIONS_BY_SESSION_TABLE`] keys on
+    /// this value below that prefix, so a session-scoped read ranges over
+    /// one session inside one tenant.
     pub session_id: u64,
     pub from_tag: u8,
     pub from_bytes: [u8; 16],
@@ -96,7 +363,21 @@ pub struct RelationMetadata {
     pub to_bytes: [u8; 16],
     pub relation_type_id: u32,
     pub chain_root_bytes: [u8; 16],
-    pub properties_blob: Vec<u8>,
+    /// The subject whose memory asserted this relation. Its data key is
+    /// the only key that opens `sealed_properties`, and destroying that
+    /// key is what makes the properties unrecoverable everywhere.
+    ///
+    /// Plaintext beside the other scope columns, because the enumeration
+    /// an erasure walks is keyed on it: erasure must be able to find the
+    /// rows it has made unreadable.
+    ///
+    /// `None` on a row written by a path that cannot name a contributing
+    /// subject. Such a row carries no properties at all.
+    pub subject_bytes: Option<[u8; 16]>,
+    /// The properties, sealed under the contributing subject's data key
+    /// and bound to this row's scope-qualified id. `None` when the row
+    /// has no properties.
+    pub sealed_properties: Option<SealedSecret>,
     pub version: u32,
     pub confidence: f32,
     pub extractor_id: u32,
@@ -110,8 +391,8 @@ pub struct RelationMetadata {
     pub tombstoned_at_unix_nanos: Option<u64>,
     pub is_current: u8,
     pub is_symmetric: u8,
-    /// Bit-flag scratch space for schema-evolution markers. No bit is
-    /// defined or written for relation rows.
+    /// Status bits; see [`relation_flags`]. `ARCHIVED` is set when a
+    /// `FORGET` of an evidencing memory moves this row to the archive.
     pub flags: u32,
 }
 
@@ -173,6 +454,20 @@ impl RelationMetadata {
         brain_core::SessionId::from(self.session_id)
     }
 
+    /// The subject whose memory asserted this relation, or `None` on a
+    /// row written with no attribution.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject_bytes.map(SubjectId::from_bytes)
+    }
+
+    /// Whether this row carries sealed properties. A predicate over the
+    /// row's shape, so it answers after the key that opens them is gone.
+    #[must_use]
+    pub fn has_properties(&self) -> bool {
+        self.sealed_properties.is_some()
+    }
+
     /// Project the `(from, to)` pair as [`EntityId`]s. Returns `None`
     /// if either endpoint is not an `Entity` — typed-graph
     /// relations canonically have entity endpoints; a Memory endpoint
@@ -210,12 +505,30 @@ impl_redb_rkyv_value!(RelationMetadata, "brain_metadata::RelationMetadata");
 /// `Relation → RelationMetadata`. Derives the `is_current` byte from
 /// `superseded_by / tombstoned` only — validity-window timing is left
 /// to query-time.
-#[must_use]
-pub fn metadata_from_relation(r: &Relation, scope: RowScope) -> RelationMetadata {
+///
+/// Seals `r.properties_blob` under the attributed subject's data key;
+/// the plaintext never reaches the row.
+///
+/// # Errors
+/// As [`seal_relation_properties`]: properties with no contributing
+/// subject are refused, and a subject whose key is absent or destroyed
+/// cannot seal.
+pub fn metadata_from_relation(
+    r: &Relation,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+) -> Result<RelationMetadata, RelationPropertyError> {
     let is_current = u8::from(!r.tombstoned && r.superseded_by.is_none());
     let evidence_inline: Vec<[u8; 16]> = r.evidence.iter().map(|m| m.to_be_bytes()).collect();
+    let sealed_properties = seal_relation_properties(
+        scope,
+        r.id,
+        r.extracted_at_unix_nanos,
+        &r.properties_blob,
+        attribution,
+    )?;
 
-    RelationMetadata {
+    Ok(RelationMetadata {
         namespace_id: scope.namespace_id,
         space_id_bytes: scope.space_id_bytes,
         // Default session; `relation_create`/`relation_supersede` stamp the
@@ -228,7 +541,8 @@ pub fn metadata_from_relation(r: &Relation, scope: RowScope) -> RelationMetadata
         to_bytes: r.to_entity.to_bytes(),
         relation_type_id: r.relation_type.raw(),
         chain_root_bytes: r.chain_root.to_bytes(),
-        properties_blob: r.properties_blob.clone(),
+        subject_bytes: attribution.subject().map(SubjectId::to_bytes),
+        sealed_properties,
         version: r.version,
         confidence: r.confidence,
         extractor_id: r.extractor_id.raw(),
@@ -243,12 +557,20 @@ pub fn metadata_from_relation(r: &Relation, scope: RowScope) -> RelationMetadata
         is_current,
         is_symmetric: u8::from(r.is_symmetric),
         flags: 0,
-    }
+    })
 }
 
-/// `(RelationId, RelationMetadata) → Relation`. The `id` is supplied
-/// separately because the sidecar table key carries the
+/// `(RelationId, RelationMetadata) → Relation`, **shape only**. The
+/// `id` is supplied separately because the sidecar table key carries the
 /// authoritative `RelationId`.
+///
+/// `properties_blob` comes back empty, always: the properties are
+/// payload under the contributing subject's data key, and a projection
+/// takes no key. This is what keeps the row enumerable after an erasure
+/// — the shape of a relation whose subject has been erased reads
+/// exactly like the shape of one whose has not, which is what lets
+/// erasure find what to remove. [`relation_with_properties`] is the
+/// keyed projection.
 #[must_use]
 pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation {
     let (from_entity, to_entity) = m
@@ -264,7 +586,7 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
         relation_type: RelationTypeId::from(m.relation_type_id),
         from_entity,
         to_entity,
-        properties_blob: m.properties_blob.clone(),
+        properties_blob: Vec::new(),
         confidence: m.confidence,
         evidence,
         extractor_id: ExtractorId::from(m.extractor_id),
@@ -281,6 +603,25 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
     }
 }
 
+/// `(RelationId, RelationMetadata) → Relation` with its properties
+/// opened under the contributing subject's data key.
+///
+/// # Errors
+/// As [`relation_properties`]: once the contributing subject's key is
+/// destroyed this refuses, where [`relation_from_metadata`] still
+/// renders the shape.
+pub fn relation_with_properties(
+    keys: &dyn SubjectDataKeys,
+    scope: RowScope,
+    id: RelationId,
+    m: &RelationMetadata,
+) -> Result<Relation, MentionKeyError> {
+    let properties = relation_properties(keys, scope, id, m)?;
+    let mut r = relation_from_metadata(id, m);
+    r.properties_blob = properties.map(|p| p.to_vec()).unwrap_or_default();
+    Ok(r)
+}
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -288,6 +629,7 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::tables::entity_mention::{InMemoryEntityKeys, KEY_LEN};
     use crate::tables::fresh_db;
     use brain_core::Relation;
     use redb::ReadableDatabase;
@@ -295,6 +637,17 @@ mod tests {
     /// Fixed test scope: system namespace + a stable test space.
     fn test_scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    fn subject() -> SubjectId {
+        SubjectId::from_bytes([0x33; 16])
+    }
+
+    /// A key source holding [`subject`]'s data key.
+    fn keys() -> InMemoryEntityKeys {
+        let mut k = InMemoryEntityKeys::new([0x5A; KEY_LEN]);
+        k.mint_subject(subject()).unwrap();
+        k
     }
 
     fn sample_relation() -> Relation {
@@ -312,12 +665,19 @@ mod tests {
         )
     }
 
+    fn with_properties(blob: &[u8]) -> Relation {
+        let mut r = sample_relation();
+        r.properties_blob = blob.to_vec();
+        r
+    }
+
     #[test]
     fn sidecar_metadata_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let r = sample_relation();
-        let row = metadata_from_relation(&r, test_scope());
+        let row =
+            metadata_from_relation(&r, test_scope(), &RelationAttribution::Unattributed).unwrap();
         let key = r.id.to_bytes();
 
         let wtxn = db.begin_write().unwrap();
@@ -341,10 +701,204 @@ mod tests {
     #[test]
     fn endpoint_projection_recovers_entity_pair() {
         let r = sample_relation();
-        let row = metadata_from_relation(&r, test_scope());
+        let row =
+            metadata_from_relation(&r, test_scope(), &RelationAttribution::Unattributed).unwrap();
         let (a, b) = row.entity_endpoints().unwrap();
         assert_eq!(a, r.from_entity);
         assert_eq!(b, r.to_entity);
+    }
+
+    #[test]
+    fn a_rows_properties_never_reach_the_row_in_the_clear() {
+        // The plaintext blob is nowhere in the stored row's bytes: what
+        // is there is a ciphertext under the contributing subject's key.
+        let k = keys();
+        let r = with_properties(b"since=2024-03-01;weight=0.80");
+        let row = metadata_from_relation(
+            &r,
+            test_scope(),
+            &RelationAttribution::Subject {
+                subject: subject(),
+                keys: &k,
+            },
+        )
+        .unwrap();
+
+        let bytes = <RelationMetadata as redb::Value>::as_bytes(&row);
+        assert!(
+            !bytes
+                .windows(r.properties_blob.len())
+                .any(|w| w == r.properties_blob.as_slice()),
+            "the properties plaintext is present in the encoded row"
+        );
+        assert!(row.has_properties());
+        assert_eq!(row.subject(), Some(subject()));
+        assert_eq!(
+            relation_properties(&k, test_scope(), r.id, &row)
+                .unwrap()
+                .map(|p| p.to_vec()),
+            Some(r.properties_blob.clone()),
+        );
+    }
+
+    #[test]
+    fn properties_do_not_open_under_another_row_subject_space_or_instant() {
+        // The seal is bound to the scope-qualified relation row, so a
+        // ciphertext relocated to any other row fails to open rather
+        // than decrypting as that row's properties.
+        let mut k = keys();
+        let other_subject = SubjectId::from_bytes([0x44; 16]);
+        k.mint_subject(other_subject).unwrap();
+        let r = with_properties(b"weight=0.80");
+        let row = metadata_from_relation(
+            &r,
+            test_scope(),
+            &RelationAttribution::Subject {
+                subject: subject(),
+                keys: &k,
+            },
+        )
+        .unwrap();
+        let sealed = row.sealed_properties.clone().unwrap();
+
+        let other_scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+        let cases: [(&str, RowScope, RelationId, SubjectId, u64); 4] = [
+            (
+                "another row",
+                test_scope(),
+                RelationId::new(),
+                subject(),
+                r.extracted_at_unix_nanos,
+            ),
+            (
+                "another subject",
+                test_scope(),
+                r.id,
+                other_subject,
+                r.extracted_at_unix_nanos,
+            ),
+            (
+                "another space",
+                other_scope,
+                r.id,
+                subject(),
+                r.extracted_at_unix_nanos,
+            ),
+            (
+                "another instant",
+                test_scope(),
+                r.id,
+                subject(),
+                r.extracted_at_unix_nanos + 1,
+            ),
+        ];
+        for (what, scope, id, subj, at) in cases {
+            let mut moved = row.clone();
+            moved.subject_bytes = Some(subj.to_bytes());
+            moved.extracted_at_unix_nanos = at;
+            moved.sealed_properties = Some(sealed.clone());
+            assert_eq!(
+                relation_properties(&k, scope, id, &moved).err(),
+                Some(MentionKeyError::Unreadable),
+                "a relation's properties opened under {what}"
+            );
+        }
+    }
+
+    #[test]
+    fn destroying_the_contributing_subjects_key_leaves_the_shape_enumerable() {
+        // Erasure phase 1 as the relation row sees it: the properties
+        // are unrecoverable and every plaintext scope column is intact,
+        // because erasure has to be able to find what to remove.
+        let mut k = keys();
+        let r = with_properties(b"since=2024-03-01");
+        let row = metadata_from_relation(
+            &r,
+            test_scope(),
+            &RelationAttribution::Subject {
+                subject: subject(),
+                keys: &k,
+            },
+        )
+        .unwrap();
+        assert!(relation_properties(&k, test_scope(), r.id, &row).is_ok());
+
+        assert!(k.destroy_subject(subject()));
+        assert_eq!(
+            relation_properties(&k, test_scope(), r.id, &row).err(),
+            Some(MentionKeyError::NoSubjectKey),
+        );
+        assert_eq!(
+            relation_with_properties(&k, test_scope(), r.id, &row).err(),
+            Some(MentionKeyError::NoSubjectKey),
+        );
+
+        // The shape is still there, and still says which subject held it.
+        assert_eq!(row.subject(), Some(subject()));
+        assert!(row.has_properties());
+        assert_eq!(row.scope(), test_scope());
+        assert_eq!(row.entity_endpoints(), Some((r.from_entity, r.to_entity)));
+        assert_eq!(row.session(), brain_core::SessionId::DEFAULT);
+        let shape = relation_from_metadata(r.id, &row);
+        assert_eq!(shape.relation_type, r.relation_type);
+        assert!(
+            shape.properties_blob.is_empty(),
+            "the shape projection renders no properties, with or without a key"
+        );
+    }
+
+    #[test]
+    fn properties_with_no_contributing_subject_are_refused_not_stored() {
+        // There is no key to seal them under, so storing them would
+        // leave them readable in a snapshot after every key is gone.
+        let r = with_properties(b"weight=0.80");
+        assert_eq!(
+            metadata_from_relation(&r, test_scope(), &RelationAttribution::Unattributed).err(),
+            Some(RelationPropertyError::Unattributed),
+        );
+
+        // A row with no properties needs no subject.
+        let bare = sample_relation();
+        let row = metadata_from_relation(&bare, test_scope(), &RelationAttribution::Unattributed)
+            .unwrap();
+        assert!(!row.has_properties() && row.subject().is_none());
+    }
+
+    #[test]
+    fn a_subject_whose_key_is_gone_cannot_seal_new_properties() {
+        let mut k = keys();
+        assert!(k.destroy_subject(subject()));
+        let r = with_properties(b"weight=0.80");
+        assert_eq!(
+            metadata_from_relation(
+                &r,
+                test_scope(),
+                &RelationAttribution::Subject {
+                    subject: subject(),
+                    keys: &k,
+                },
+            )
+            .err(),
+            Some(RelationPropertyError::Key(MentionKeyError::NoSubjectKey)),
+        );
+    }
+
+    #[test]
+    fn an_attribution_does_not_render_its_keys() {
+        let k = keys();
+        let shown = format!(
+            "{:?}",
+            RelationAttribution::Subject {
+                subject: subject(),
+                keys: &k,
+            }
+        );
+        assert!(shown.contains("subject"), "{shown}");
+        assert!(!shown.contains("5a"), "{shown}");
+        assert_eq!(
+            format!("{:?}", RelationAttribution::Unattributed),
+            "RelationAttribution::Unattributed"
+        );
     }
 
     #[test]

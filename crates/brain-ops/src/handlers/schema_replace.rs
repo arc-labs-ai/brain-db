@@ -166,7 +166,7 @@ pub async fn handle_schema_replace(
     let blockers = {
         let wtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let redeclared =
@@ -251,8 +251,9 @@ pub async fn handle_schema_replace(
         replace_all: true,
         drops: Vec::new(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer
         .submit(write)
         .await
@@ -351,18 +352,23 @@ mod tests {
             id
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(crate::writer::RealWriterHandle::new(
-            metadata.clone(),
-            hnsw_writer,
-        ));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
 
@@ -393,17 +399,29 @@ mod tests {
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let (tx, rx) = flume::unbounded::<crate::writer::SchemaFlagSweepJob>();
-        let mut real = crate::writer::RealWriterHandle::new(metadata.clone(), hnsw_writer);
+        // One keyed resolver, shared by this writer and the executor below: a
+        // second over the same shard root could not open the per-namespace
+        // file redb already holds.
+        let stores = crate::test_support::keyed_stores_for_tests(metadata.clone(), dir.path());
+        let mut real = crate::writer::RealWriterHandle::new(stores.clone(), hnsw_writer);
         real.set_schema_flag_sweep_sender(tx);
         let writer = Arc::new(real);
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::executor_sharing_stores(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
-            metadata.clone(),
+            stores,
             writer as Arc<dyn WriterHandle>,
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata, rx)
     }
 
@@ -449,7 +467,7 @@ mod tests {
             Entity, EntityId, EntityType, EvidenceRef, ExtractorId, SessionId, Statement,
             StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
         };
-        use brain_metadata::entity::ops::{entity_put, normalize_name};
+        use brain_metadata::entity::ops::normalize_name;
         use brain_metadata::schema::predicate::predicate_id_by_qname;
         use brain_metadata::statement::crud::statement_create;
         use brain_metadata::tables::scope::RowScope;
@@ -462,9 +480,19 @@ mod tests {
             EntityType::PERSON_ID,
             "Priya".into(),
             normalize_name("Priya"),
-            1_700_000_000_000_000_000,
+            1,
         );
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &entity).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         let predicate =
             predicate_id_by_qname(&wtxn, brain_metadata::DeclScope::base("acme"), "prefers")
                 .unwrap()
@@ -475,6 +503,9 @@ mod tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text("tea".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),

@@ -6,21 +6,30 @@
 //! vector + derived graph) that a soft FORGET deferred to grace expiry —
 //! one wtxn per memory keeps lock duration small.
 //!
+//! The reclaimed memory also leaves its space's membership index, so no
+//! index entry outlives the row it addresses: a tombstone keeps a memory
+//! inside the space it belongs to, and reclamation is where the space stops
+//! holding it.
+//!
 //! ## v1 deviations (documented)
 //!
 //! - **No arena / free-list push.** Reclamation wants the slot id
 //!   pushed back onto the arena free list. v1 has no arena and never
 //!   reuses slots (each ENCODE mints a fresh slot from a monotonic
 //!   counter), so the push is a no-op for now.
-//! - **The vacated slot is retired, not freed.** Removing the memory row
-//!   takes the slot out of the high-water scan that seeds the writer's slot
-//!   counter at boot, so reclamation records the slot's next version in
-//!   SLOT_VERSIONS. That row holds the high-water mark above the freed slot
-//!   and, if the slot is ever minted again, forces a version above the one
-//!   just reclaimed. Without it a restart hands the next ENCODE the exact
-//!   `MemoryId` of the reclaimed memory, and the references reclamation
-//!   deliberately leaves behind — dangling forward edges, the tombstoned
-//!   HNSW node, any id a client still holds — resolve to a different memory.
+//! - **The vacated slot is retired, not freed.** Reclamation records the
+//!   slot's next version in SLOT_VERSIONS, in the same transaction that
+//!   removes the memory row. That row is what forces a version above the one
+//!   just reclaimed if the slot is ever minted again; without it the next
+//!   ENCODE at that slot is handed the exact `MemoryId` of the reclaimed
+//!   memory, and the references reclamation deliberately leaves behind —
+//!   dangling forward edges, the tombstoned HNSW node, any id a client still
+//!   holds — resolve to a different memory.
+//!
+//!   The retirement lands in the store the memory row left, which is the
+//!   store the id minter reads. One store holds both halves because the two
+//!   must commit together: a removal without its retirement frees the
+//!   identifier for re-issue.
 //! - **Adjacent edges only.**: we delete `EDGES_OUT` where
 //!   `source = id` and `EDGES_IN` where `target = id`. Other-direction
 //!   dangling edges (`EDGES_OUT` where `target = id`) survive — the
@@ -47,7 +56,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::MemoryId;
 use brain_metadata::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
 use brain_metadata::tables::slot_version::{retire_slot, SLOT_VERSIONS_TABLE};
 use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use brain_metadata::tables::text::TEXTS_TABLE;
@@ -130,66 +139,68 @@ async fn do_reclaim_cycle(
     let grace_nanos = u64::try_from(worker.grace_period.as_nanos()).unwrap_or(u64::MAX);
     let now_nanos = now_unix_nanos();
     let cutoff_nanos = now_nanos.saturating_sub(grace_nanos);
-    let metadata = ctx.ops.executor.metadata.clone();
     let started = Instant::now();
-
-    // ── Scan phase: collect candidates above the cutoff. Bounded by
-    //    batch_size + max_runtime. Reads run inside one read txn
-    //    with the mutex held; no .await crosses the lock. ─────────
-    let candidates: Vec<MemoryId> = {
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Ops(format!("reclaim read_txn: {e:?}")))?;
-        let table = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
-        let mut out = Vec::with_capacity(cfg.batch_size.min(1024));
-        for entry in table
-            .iter()
-            .map_err(|e| WorkerError::Ops(format!("iter MEMORIES: {e:?}")))?
-        {
-            let (key, value) = entry.map_err(|e| WorkerError::Ops(format!("row: {e:?}")))?;
-            let meta = value.value();
-            let Some(ts) = meta.tombstoned_at_unix_nanos else {
-                continue;
-            };
-            if ts >= cutoff_nanos {
-                continue;
+    let mut total_reclaimed = 0usize;
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
+        // ── Scan phase: collect candidates above the cutoff. Bounded by
+        //    batch_size + max_runtime. Reads run inside one read txn
+        //    with the mutex held; no .await crosses the lock. ─────────
+        let candidates: Vec<MemoryId> = {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Ops(format!("reclaim read_txn: {e:?}")))?;
+            let table = rtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
+            let mut out = Vec::with_capacity(cfg.batch_size.min(1024));
+            for entry in table
+                .iter()
+                .map_err(|e| WorkerError::Ops(format!("iter MEMORIES: {e:?}")))?
+            {
+                let (key, value) = entry.map_err(|e| WorkerError::Ops(format!("row: {e:?}")))?;
+                let meta = value.value();
+                let Some(ts) = meta.tombstoned_at_unix_nanos else {
+                    continue;
+                };
+                if ts >= cutoff_nanos {
+                    continue;
+                }
+                out.push(MemoryId::from_be_bytes(key.value()));
+                if out.len() >= cfg.batch_size {
+                    break;
+                }
             }
-            out.push(MemoryId::from_be_bytes(key.value()));
-            if out.len() >= cfg.batch_size {
+            out
+        };
+
+        if candidates.is_empty() {
+            continue;
+        }
+
+        // ── Reclaim phase: one wtxn per memory. ────────────
+        let mut reclaimed = 0usize;
+        for id in candidates {
+            if started.elapsed() >= cfg.max_runtime {
                 break;
             }
+            if ctx.is_shutdown() {
+                break;
+            }
+            if reclaim_one(&metadata, id, cutoff_nanos)? {
+                reclaimed += 1;
+            }
+            // Yield between reclamations so we don't monopolise the mutex.
+            glommio::executor().yield_if_needed().await;
         }
-        out
-    };
 
-    if candidates.is_empty() {
-        return Ok(0);
+        trace!(
+            reclaimed,
+            cycle_ms = started.elapsed().as_millis() as u64,
+            "slot reclamation cycle"
+        );
+        total_reclaimed = total_reclaimed.saturating_add(reclaimed);
     }
-
-    // ── Reclaim phase: one wtxn per memory. ────────────
-    let mut reclaimed = 0usize;
-    for id in candidates {
-        if started.elapsed() >= cfg.max_runtime {
-            break;
-        }
-        if ctx.is_shutdown() {
-            break;
-        }
-        if reclaim_one(&metadata, id, cutoff_nanos)? {
-            reclaimed += 1;
-        }
-        // Yield between reclamations so we don't monopolise the mutex.
-        glommio::executor().yield_if_needed().await;
-    }
-
-    trace!(
-        reclaimed,
-        cycle_ms = started.elapsed().as_millis() as u64,
-        "slot reclamation cycle"
-    );
-    Ok(reclaimed)
+    Ok(total_reclaimed)
 }
 
 /// Atomically delete one tombstoned memory + its adjacent edges.
@@ -248,12 +259,19 @@ fn reclaim_one(
     let did_remove = reclaimed_scope.is_some();
 
     if let Some((namespace_id, space_id_bytes)) = reclaimed_scope {
-        // The memory row was the only thing holding this slot inside the
-        // boot-time high-water scan, so retire the slot in the same
-        // transaction that removes the row. The stored version is what the
-        // writer packs into the next memory minted here, and it sits above
-        // the version just reclaimed, so the two can never share a
-        // `MemoryId`.
+        // The space holds a memory until the memory's row is gone, so the
+        // membership entry is dropped in the same transaction that removes
+        // the row: no index entry outlives the row it addresses, and the
+        // space erase enumerates exactly the memories whose rows it can
+        // still reach.
+        memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, id.to_be_bytes())
+            .map_err(|e| WorkerError::Ops(format!("memory scope index remove: {e}")))?;
+
+        // The slot is retired in the same transaction that removes the row,
+        // and in the same store: this is where the memory row lived and where
+        // the id minter reads a slot's version. The stored version is what the
+        // next memory minted here carries, and it sits above the version just
+        // reclaimed, so the two can never share a `MemoryId`.
         {
             let mut versions = wtxn
                 .open_table(SLOT_VERSIONS_TABLE)
@@ -295,12 +313,9 @@ fn reclaim_one(
         brain_ops::memory_artifact::delete_memory_artifact(&wtxn, id.to_be_bytes())
             .map_err(|e| WorkerError::Ops(format!("reclaim artifact delete: {e}")))?;
 
-        // Idempotent backstop: FORGET already dropped these at tombstone
-        // time, but re-run the delete so a memory tombstoned before that
-        // path existed can't leave orphan HyPE rows past grace. No-op
-        // (removes 0) when the memory owns none.
-        brain_metadata::hype_vectors_delete_memory(&wtxn, id)
-            .map_err(|e| WorkerError::Ops(format!("reclaim hype delete: {e:?}")))?;
+        // The HyPE rows are NOT reclaimed inside this transaction, because
+        // they are not in this file: they are rows in §2's `aids.cache`, and
+        // the backstop runs against it below, after this transaction commits.
 
         // Grace has expired for this memory, so its soft-FORGET cascade is
         // now irreversible: drop every undo-log row keyed on it. This is the
@@ -313,6 +328,30 @@ fn reclaim_one(
 
     wtxn.commit()
         .map_err(|e| WorkerError::Ops(format!("reclaim commit: {e:?}")))?;
+
+    // Idempotent backstop against the AID CACHE, after the row store's commit:
+    // FORGET already dropped these at tombstone time, but re-run the delete so
+    // a memory tombstoned before that path existed cannot leave an orphan HyPE
+    // row past grace. Removes 0 when the memory owns none, and does nothing at
+    // all when the cache is cold.
+    //
+    // After the commit rather than before it, and that ordering is the safe
+    // one: a crash in between leaves an aid for a reclaimed memory, which the
+    // read path filters against the absent row and the boot rebuild drops. The
+    // other order would drop an aid for a memory that is still there, which
+    // costs ranking until the worker regenerates it.
+    if did_remove {
+        if let Some(aids) = metadata.aids() {
+            let aid_wtxn = aids
+                .write_txn()
+                .map_err(|e| WorkerError::Ops(format!("reclaim aid write_txn: {e}")))?;
+            brain_metadata::hype_vectors_delete_memory(&aid_wtxn, id)
+                .map_err(|e| WorkerError::Ops(format!("reclaim hype delete: {e:?}")))?;
+            aid_wtxn
+                .commit()
+                .map_err(|e| WorkerError::Ops(format!("reclaim aid commit: {e}")))?;
+        }
+    }
     Ok(did_remove)
 }
 
@@ -456,20 +495,34 @@ mod tests {
     use std::sync::Arc;
 
     use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId};
-    use brain_metadata::tables::memory::{flags, MemoryMetadata};
+    use brain_metadata::tables::memory::{
+        flags, memory_scope_index_put, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
+    };
     use brain_metadata::MetadataDb;
 
+    /// A fixture store with key material attached.
+    ///
+    /// Every per-memory payload is sealed, so a store with no key source
+    /// writes none — which is the state to be in, and the wrong state for a
+    /// reclamation fixture whose whole subject is payload rows that exist and
+    /// then do not.
     fn open_shared() -> (tempfile::TempDir, Arc<MetadataDb>) {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
         (dir, Arc::new(db))
     }
 
     /// Seed a tombstoned (soft-forgotten) memory: the MEMORIES row (inactive,
-    /// tombstoned_at stamped), its plaintext (TEXTS), and its write-artifact
-    /// bundle (MEMORY_ARTIFACTS + raw MEMORY_VECTORS). This mirrors the state
-    /// a default soft FORGET leaves behind — the text/artifact are deferred to
-    /// reclamation, not purged at tombstone time.
+    /// tombstoned_at stamped), its space's membership entry, its plaintext
+    /// (TEXTS), and its write-artifact bundle (MEMORY_ARTIFACTS + raw
+    /// MEMORY_VECTORS). This mirrors the state a default soft FORGET leaves
+    /// behind — the membership entry survives a tombstone, and the
+    /// text/artifact are deferred to reclamation, not purged at tombstone
+    /// time.
     fn seed_soft_forgotten(db: &MetadataDb, id: MemoryId, tombstoned_at: u64) {
         let mut row = MemoryMetadata::new_active(
             id,
@@ -478,6 +531,8 @@ mod tests {
             SessionId(1),
             id.slot(),
             id.version(),
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0xAB; 16],
             0.5,
@@ -493,10 +548,14 @@ mod tests {
             let mut m = wtxn.open_table(MEMORIES_TABLE).unwrap();
             m.insert(&key, &row).unwrap();
         }
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&key, b"hello world".as_slice()).unwrap();
-        }
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            db.subject_keys(),
+            id,
+            b"hello world",
+        )
+        .unwrap();
+        memory_scope_index_put(&wtxn, row.namespace_id, row.space_id_bytes, key).unwrap();
         wtxn.commit().unwrap();
 
         // Write the artifact bundle + raw by-id vector through the ops helper
@@ -506,6 +565,8 @@ mod tests {
         let record = brain_ops::memory_artifact::sync_record(key, 0, 0.5, 1_000, 0, dim as u32, 11);
         brain_ops::memory_artifact::put_sync_artifact(
             &wtxn,
+            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
             key,
             vec![0.1_f32; dim],
             record,
@@ -543,7 +604,11 @@ mod tests {
                 .get(&key)
                 .unwrap()
                 .is_some());
-            assert!(brain_ops::memory_artifact::get_artifact_vector(&rtxn, key).is_some());
+            assert!(
+                brain_ops::memory_artifact::get_artifact_vector(&rtxn, db.subject_keys(), key)
+                    .expect("the vector opens")
+                    .is_some()
+            );
         }
 
         // Grace has expired: cutoff sits strictly after tombstoned_at.
@@ -569,7 +634,9 @@ mod tests {
             "plaintext must be purged after grace"
         );
         assert!(
-            brain_ops::memory_artifact::get_artifact_vector(&rtxn, key).is_none(),
+            brain_ops::memory_artifact::get_artifact_vector(&rtxn, db.subject_keys(), key)
+                .expect("the read does not fault")
+                .is_none(),
             "artifact vector must be unresolvable after grace"
         );
         // The raw by-id vector row underlying get_artifact_vector is gone.
@@ -678,6 +745,63 @@ mod tests {
             .is_some());
     }
 
+    /// A space holds a forgotten memory for as long as the memory's row
+    /// exists, and stops holding it when reclamation removes that row. The
+    /// space erase enumerates the space through this index, so an entry left
+    /// behind would name a memory the erase can no longer reach, and an entry
+    /// dropped at tombstone time would hide a forgotten memory from the erase
+    /// altogether.
+    #[test]
+    fn reclaim_drops_the_space_membership_entry_a_tombstone_keeps() {
+        let (_dir, db) = open_shared();
+        let id = MemoryId::pack(1, 11, 0);
+        let tombstoned_at = 10_000u64;
+        seed_soft_forgotten(&db, id, tombstoned_at);
+
+        // A second memory in the same space, never forgotten: the reclaim
+        // must leave its membership entry alone.
+        let sibling = MemoryId::pack(1, 12, 0);
+        let namespace_id = NamespaceId::SYSTEM.raw();
+        let space_id_bytes: [u8; 16] = SpaceId::default().into();
+        {
+            let wtxn = db.write_txn().unwrap();
+            memory_scope_index_put(&wtxn, namespace_id, space_id_bytes, sibling.to_be_bytes())
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let names = |memory: MemoryId| {
+            let rtxn = db.read_txn().unwrap();
+            rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)
+                .unwrap()
+                .get(&(namespace_id, space_id_bytes, memory.to_be_bytes()))
+                .unwrap()
+                .is_some()
+        };
+
+        // The tombstone alone does not end membership: reclamation declines
+        // before grace, and the entry is still there.
+        assert!(
+            !reclaim_one(&db, id, tombstoned_at).unwrap(),
+            "must not reclaim before grace expiry"
+        );
+        assert!(
+            names(id),
+            "a tombstoned memory is still a memory the space holds"
+        );
+
+        // Past grace the row goes, and the entry goes with it.
+        assert!(reclaim_one(&db, id, tombstoned_at + 1).unwrap());
+        assert!(
+            !names(id),
+            "no membership entry may outlive the memory row it addresses"
+        );
+        assert!(
+            names(sibling),
+            "reclaiming one memory must not unname the space's others"
+        );
+    }
+
     /// Reclamation is not eligible before grace expires (cutoff <= tombstoned).
     #[test]
     fn reclaim_skips_before_grace() {
@@ -723,6 +847,7 @@ mod tests {
                 let rec = ForgetUndoRecord {
                     record_kind: record_kind::STATEMENT,
                     dropped_memory_id_bytes: mem,
+                    dropped_writer_key_id: 1,
                     dropped_confidence_milli: 900,
                     dropped_timestamp_unix_nanos: 1_000,
                     dropped_extractor_id: 0,
@@ -752,9 +877,8 @@ mod tests {
         assert!(t.get(&(mem, dep_b)).unwrap().is_none());
     }
 
-    /// Reclamation must retire the slot it frees: the version row outlives
-    /// the memory row, so the slot stays inside the boot-time high-water
-    /// scan and its next occupant is minted one version higher.
+    /// Reclamation must retire the slot it frees: the version row outlives the
+    /// memory row, and its next occupant is minted one version higher.
     #[test]
     fn reclaim_retires_the_vacated_slot() {
         use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
@@ -775,37 +899,44 @@ mod tests {
         );
     }
 
-    /// Reclaiming the highest-slot memory must not let a restart re-mint its
-    /// identifier. Boot seeds the writer's slot counter one past
-    /// `max_assigned_slot`, and the writer packs the slot's stored version
-    /// into every id it mints; replaying both here must land elsewhere.
+    /// Reclaiming a memory leaves its slot below the persistent arena cursor,
+    /// so a later allocation receives a distinct slot.
     #[test]
     fn reclaimed_memory_id_is_not_reminted_after_restart() {
-        use brain_metadata::tables::slot_version::{max_assigned_slot, SLOT_VERSIONS_TABLE};
+        use brain_metadata::tables::id_cursor::{reserve_arena_slot_run, ARENA_SLOT_CURSOR_TABLE};
+        use brain_metadata::tables::slot_version::version_for_next_occupant;
 
         let (_dir, db) = open_shared();
         // The highest-slot memory on the shard, soft-forgotten and past grace.
         let reclaimed = MemoryId::pack(1, 9, 1);
         let tombstoned_at = 10_000u64;
         seed_soft_forgotten(&db, reclaimed, tombstoned_at);
+        {
+            let wtxn = db.write_txn().unwrap();
+            wtxn.open_table(ARENA_SLOT_CURSOR_TABLE)
+                .unwrap()
+                .insert(&(), &reclaimed.slot())
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
         assert!(reclaim_one(&db, reclaimed, tombstoned_at + 1).unwrap());
 
-        let rtxn = db.read_txn().unwrap();
-        // Boot: the slot counter starts one past the persisted high-water mark.
-        let next_slot = max_assigned_slot(&rtxn).unwrap() + 1;
+        let next_slot = {
+            let wtxn = db.write_txn().unwrap();
+            let (first, _) = reserve_arena_slot_run(&wtxn, 1).unwrap();
+            wtxn.commit().unwrap();
+            first
+        };
         assert!(
             next_slot > reclaimed.slot(),
-            "the freed slot must stay inside the high-water mark"
+            "the freed slot must stay below the arena slot cursor"
         );
-        // Mint: the writer packs the slot's stored version, defaulting to 1.
+        let rtxn = db.read_txn().unwrap();
+        // The minter's own read, not a stand-in for it: a test that packs its
+        // own version cannot tell whether the writer reads the same rows.
         let mint = |slot: u64| {
-            let version = rtxn
-                .open_table(SLOT_VERSIONS_TABLE)
-                .unwrap()
-                .get(&slot)
-                .unwrap()
-                .map_or(1u32, |v| v.value());
-            MemoryId::pack(1, slot, version)
+            let version = version_for_next_occupant(&rtxn, reclaimed.namespace(), slot).unwrap();
+            MemoryId::pack(reclaimed.namespace().raw(), slot, version)
         };
         assert_ne!(
             mint(next_slot),
@@ -816,6 +947,37 @@ mod tests {
             mint(reclaimed.slot()),
             reclaimed,
             "even minting on the freed slot must not reproduce the reclaimed id"
+        );
+    }
+
+    /// The removal and the retirement share one store, and it is the store the
+    /// id minter reads. Asserted through the minter's own read rather than
+    /// inferred from a version number: a retirement filed anywhere else is a
+    /// guard that never engages, and the mint it was meant to raise comes back
+    /// at version 1.
+    #[test]
+    fn the_retirement_and_the_removed_row_share_the_store_the_minter_reads() {
+        use brain_metadata::tables::slot_version::version_for_next_occupant;
+
+        let (_dir, db) = open_shared();
+        let reclaimed = MemoryId::pack(1, 9, 1);
+        let tombstoned_at = 10_000u64;
+        seed_soft_forgotten(&db, reclaimed, tombstoned_at);
+        assert!(reclaim_one(&db, reclaimed, tombstoned_at + 1).unwrap());
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            rtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&reclaimed.to_be_bytes())
+                .unwrap()
+                .is_none(),
+            "the row left this store",
+        );
+        assert_eq!(
+            version_for_next_occupant(&rtxn, reclaimed.namespace(), reclaimed.slot()).unwrap(),
+            reclaimed.version() + 1,
+            "and the retirement the minter reads is in the same store",
         );
     }
 }

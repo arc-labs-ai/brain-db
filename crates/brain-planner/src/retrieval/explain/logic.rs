@@ -17,7 +17,9 @@ use std::fmt::Write;
 
 use crate::retrieval::executor::{QueryMetadata, RetrieverStatus};
 use crate::retrieval::filters::{FilterChain, FilterChainStats};
-use crate::retrieval::planner::{PreFilter, QueryPlan, RetrieverConfig};
+use crate::retrieval::planner::{
+    pushdown_targets, PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig,
+};
 use crate::retrieval::router::{OverrideKind, Retriever};
 
 /// Render a `QueryPlan` as a human-readable EXPLAIN report.
@@ -107,24 +109,128 @@ fn render_routing(s: &mut String, plan: &QueryPlan) {
     let _ = writeln!(s, "  ROUTING: {kind}, features=[{}]", features.join(", "));
 }
 
+/// What each lane pushes into an index, and nothing else.
+///
+/// A member is listed only when some probe of that lane admits it, so a
+/// member on a lane's line reached an index. When only part of the lane
+/// admits it, the probe that takes it is named as `@probe` — a lane whose
+/// probes differ never reads as if both took the same filter. A member no
+/// probe admits is absent here and appears on the POST_FILTERS line, which
+/// is where it is enforced.
 fn render_pre_filters(s: &mut String, plan: &QueryPlan) {
     let _ = writeln!(s, "  PRE_FILTERS:");
     for r in &plan.retrievers {
         let label = retriever_label(r.retriever);
-        let pf = match &r.pre_filter {
-            None => "none".to_string(),
-            Some(PreFilter::Temporal(range)) => {
-                format!(
-                    "temporal({:?}..={:?})",
-                    range.from_unix_ms, range.to_unix_ms,
-                )
+        let targets = pushdown_targets(r.retriever);
+        let mut parts: Vec<String> = Vec::new();
+        for member in pre_filter_members(&r.pre_filter) {
+            let admitting: Vec<PushdownTarget> = targets
+                .iter()
+                .copied()
+                .filter(|t| member.admitted_by(&r.pre_filter.project(*t)))
+                .collect();
+            if admitting.is_empty() {
+                continue;
             }
-            Some(PreFilter::SpaceIds(ids)) => format!("space_ids({} items)", ids.len()),
-            Some(PreFilter::MemoryKind(ks)) => format!("memory_kind({ks:?})"),
-            Some(PreFilter::StatementKind(ks)) => format!("statement_kind({ks:?})"),
-            Some(PreFilter::PredicateId(ps)) => format!("predicate_id({ps:?})"),
+            if admitting.len() == targets.len() {
+                parts.push(member.rendered);
+            } else {
+                let probes: Vec<&str> = admitting.iter().map(|t| t.label()).collect();
+                parts.push(format!("{}@{}", member.rendered, probes.join("+")));
+            }
+        }
+        let pf = if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
         };
-        let _ = writeln!(s, "    {label}: {pf}");
+        let scope = render_session_scope(&plan.session_scope);
+        let _ = writeln!(s, "    {label}: {pf} | {scope}");
+    }
+}
+
+/// One rendered member of a pre-filter set, paired with the test that says
+/// whether a projection of that set still carries it.
+struct RenderedMember {
+    rendered: String,
+    axis: PreFilterAxis,
+}
+
+#[derive(Clone, Copy)]
+enum PreFilterAxis {
+    SpaceIds,
+    Temporal,
+    StatementKinds,
+    PredicateIds,
+}
+
+impl RenderedMember {
+    fn admitted_by(&self, projected: &PreFilterSet) -> bool {
+        match self.axis {
+            PreFilterAxis::SpaceIds => !projected.space_ids.is_empty(),
+            PreFilterAxis::Temporal => projected.temporal.is_some(),
+            PreFilterAxis::StatementKinds => !projected.statement_kinds.is_empty(),
+            PreFilterAxis::PredicateIds => !projected.predicate_ids.is_empty(),
+        }
+    }
+}
+
+/// The members the request actually constrained, in a stable order.
+fn pre_filter_members(set: &PreFilterSet) -> Vec<RenderedMember> {
+    let mut out: Vec<RenderedMember> = Vec::new();
+    if !set.space_ids.is_empty() {
+        out.push(RenderedMember {
+            rendered: format!("space_ids({} items)", set.space_ids.len()),
+            axis: PreFilterAxis::SpaceIds,
+        });
+    }
+    if let Some(range) = set.temporal {
+        out.push(RenderedMember {
+            rendered: format!(
+                "temporal({:?}..={:?})",
+                range.from_unix_ms, range.to_unix_ms,
+            ),
+            axis: PreFilterAxis::Temporal,
+        });
+    }
+    if !set.statement_kinds.is_empty() {
+        out.push(RenderedMember {
+            rendered: format!("statement_kind({:?})", set.statement_kinds),
+            axis: PreFilterAxis::StatementKinds,
+        });
+    }
+    if !set.predicate_ids.is_empty() {
+        out.push(RenderedMember {
+            rendered: format!("predicate_id({:?})", set.predicate_ids),
+            axis: PreFilterAxis::PredicateIds,
+        });
+    }
+    out
+}
+
+/// The session scope this lane searched within.
+///
+/// Every lane gates on the plan's session scope, so each lane line reports
+/// the same scope and `sessions=all` names a request that narrowed to no
+/// session at all. A named scope prints its size and its ids, so the default
+/// session reads as `sessions(1)=[0]` and is never confused with the
+/// unscoped form. Long scopes print the first ids and the count of the
+/// remainder, keeping the line readable at the 1024-session bound.
+fn render_session_scope(scope: &[u64]) -> String {
+    const PREVIEW: usize = 8;
+    if scope.is_empty() {
+        return "sessions=all".to_string();
+    }
+    let shown: Vec<String> = scope.iter().take(PREVIEW).map(u64::to_string).collect();
+    let remainder = scope.len().saturating_sub(shown.len());
+    if remainder == 0 {
+        format!("sessions({})=[{}]", scope.len(), shown.join(", "))
+    } else {
+        format!(
+            "sessions({})=[{}, +{remainder} more]",
+            scope.len(),
+            shown.join(", "),
+        )
     }
 }
 
@@ -198,9 +304,6 @@ fn render_post_filters(s: &mut String, chain: &FilterChain) {
     let mut parts: Vec<String> = Vec::new();
     if !chain.kind_filter.is_empty() {
         parts.push(format!("kind in {:?}", chain.kind_filter));
-    }
-    if !chain.memory_kind_filter.is_empty() {
-        parts.push(format!("memory_kind in {:?}", chain.memory_kind_filter));
     }
     if !chain.predicate_filter.is_empty() {
         parts.push(format!("predicate in {:?}", chain.predicate_filter));

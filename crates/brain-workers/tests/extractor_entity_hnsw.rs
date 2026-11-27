@@ -28,15 +28,13 @@ use brain_extractors::{
     ExtractorRegistry, StatementMention,
 };
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::tables::audit::{
     resolution_outcome, ResolutionAudit, ENTITY_RESOLUTION_AUDIT_TABLE,
 };
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{ExtractorWorker, Worker, WorkerContext};
 use parking_lot::RwLock as PLRwLock;
 use redb::ReadableTable;
@@ -324,7 +322,6 @@ impl Fixture {
     fn enqueue(&self, memory_id: MemoryId, text: &str) {
         use brain_core::{MemoryKind, NamespaceId, SessionId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_metadata::tables::text::TEXTS_TABLE;
 
         let now = now_unix_nanos();
         let row = MemoryMetadata::new_active(
@@ -334,6 +331,13 @@ impl Fixture {
             SessionId(0),
             0,
             0,
+            Some(
+                brain_metadata::tables::memory::MemorySubject::new(
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                )
+                .expect("fixture subject is not the knowledge base"),
+            ),
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             1.0,
@@ -345,10 +349,17 @@ impl Fixture {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
             t.insert(&memory_id.to_be_bytes(), &row).unwrap();
         }
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-            t.insert(&memory_id.to_be_bytes(), text.as_bytes()).unwrap();
-        }
+        // The row above names a subject, so its text is SEALED. Writing an
+        // unattributed payload onto a subject-named row is a refusal, not a
+        // fallback — which is exactly the property that stops the
+        // unattributed class from becoming a way to read a sealed row.
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            self.metadata.subject_keys(),
+            memory_id,
+            text.as_bytes(),
+        )
+        .unwrap();
         brain_metadata::extraction_queue_enqueue(&wtxn, memory_id, now).unwrap();
         wtxn.commit().unwrap();
         let _ = self.extractor_tx.send((memory_id, Arc::from(text)));
@@ -357,7 +368,8 @@ impl Fixture {
     /// Every live entity as `(id, canonical_name, has_stored_vector)`.
     fn live_entities(&self) -> Vec<(EntityId, String, bool)> {
         let rtxn = self.metadata.read_txn().unwrap();
-        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn)
+        let keys = self.metadata.entity_keys().expect("entity keys");
+        brain_metadata::entity::ops::entity_iter_all_live_with_vectors(&rtxn, keys)
             .unwrap()
             .into_iter()
             .map(|(id, name, vector)| (id, name, vector.is_some()))
@@ -391,16 +403,11 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
 
 fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extractor>) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
-        embedder.clone(),
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
+
+    let fx = brain_workers::test_support::shard_fixture(tempdir.path(), embedder.clone());
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
 
     let mut registry = ExtractorRegistry::new();
     registry.register(extractor);
@@ -571,61 +578,6 @@ async fn rolled_back_plan_pass_leaves_no_ghost_points() {
             "live entity {name} missing from the index",
         );
     }
-}
-
-/// The same three surfaces driven through the REAL BGE-small embedder
-/// instead of the scripted table — the check that the fixture cosines
-/// above still describe the model actually shipped. Ignored by default
-/// because it needs the model on disk; run with
-/// `--ignored` once `~/.local/share/brain/models/bge-small-en-v1.5`
-/// (or `BRAIN_EMBED_MODEL_DIR`) is populated.
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires the BGE-small model directory on disk"]
-async fn real_embeddings_merge_the_paraphrase_and_keep_the_distinct_team() {
-    use brain_embed::{CpuDispatcher, EmbedderConfig, ModelHandle};
-
-    let model_dir = std::env::var("BRAIN_EMBED_MODEL_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.local/share/brain/models/bge-small-en-v1.5",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    });
-    let model = ModelHandle::load(&EmbedderConfig::new(model_dir.into())).expect("load BGE-small");
-    let embedder: Arc<dyn Dispatcher> = Arc::new(CpuDispatcher::new(model));
-
-    // Report the real cosines the resolver will see, so a model swap that
-    // moves them shows up in the test output rather than as a silent
-    // behaviour change.
-    let cos = |a: &str, b: &str| {
-        let (va, vb) = (
-            futures_lite::future::block_on(embedder.embed(a)).unwrap(),
-            futures_lite::future::block_on(embedder.embed(b)).unwrap(),
-        );
-        va.iter().zip(vb.iter()).map(|(x, y)| x * y).sum::<f32>()
-    };
-    println!(
-        "cosines: platform={:.3} diego={:.3} (threshold {EMBED_RESOLVE_THRESHOLD})",
-        cos(BILLING_TEAM, BILLING_PLATFORM_TEAM),
-        cos(BILLING_TEAM, DIEGOS_TEAM),
-    );
-
-    let fixture = build_fixture_with_embedder(embedder);
-    encode(&fixture, 1, "the billing team owns invoicing").await;
-    encode(
-        &fixture,
-        2,
-        "the billing platform team shipped the migration",
-    )
-    .await;
-    encode(&fixture, 3, "Diego's team reviewed the rollout").await;
-
-    let mut names: Vec<String> = fixture.live_entities().into_iter().map(|e| e.1).collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![DIEGOS_TEAM.to_string(), BILLING_TEAM.to_string()],
-        "real embeddings: the paraphrase folds in, the distinct team does not",
-    );
 }
 
 // ---------------------------------------------------------------------------

@@ -367,17 +367,22 @@ The substrate `RECALL` opcode (`0x0021`) is the primary vector recall. The pipel
 
 | Opcode | Name | Body | Response |
 |---|---|---|---|
+| 0x0170 | `ADMIN_LIST_MERGE_PROPOSALS` | limit | the caller's Pending entity-merge proposals |
+| 0x0171 | `ADMIN_APPROVE_MERGE` | proposal_id, request_id | proposal_id, merge audit_id |
+| 0x0172 | `ADMIN_REJECT_MERGE` | proposal_id, request_id | proposal_id |
 | 0x0178 | `ADMIN_LIST_PENDING_CONTRADICTIONS` | limit | list of open Fact-vs-Fact contradictions |
 
-Responses live at `0x01F0–0x01FF`; `ADMIN_LIST_PENDING_CONTRADICTIONS_RESP` is `0x01F8`.
+Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8` respectively.
 
-**This is the only `ADMIN_*` opcode the dispatcher serves.** It requires the
-`ADMIN` permission bit like the rest of the family, but unlike the substrate
-admin numbers in §1.6 it is a per-shard read of this shard's own contradiction
-audit, so it belongs on the plane the shard answers. Everything operational —
-snapshots, rebuilds, backfill control, key provisioning — is HTTP.
+**These four are the `ADMIN_*` opcodes the dispatcher serves.** Each requires
+the `ADMIN` permission bit like the rest of the family, but unlike the
+substrate admin numbers in §1.6 none of them is an operational command: the
+merge-review trio decides rows in this shard's own entity-ambiguity queue and
+the contradiction listing reads this shard's own audit, so they belong on the
+plane the shard answers. Everything operational — snapshots, rebuilds,
+backfill control, key provisioning — is HTTP.
 
-`0x0170`–`0x0177` are **unallocated**. Backfill is not among them: it is a substrate admin op at `0x006E` / `0x006F` (§1.6), where it is implemented with a scope selector, extractor-id list, dry-run flag and a cancel verb — see [`05_frame_layouts.md`](05_frame_layouts.md) §35.
+`0x0173`–`0x0177` are **unallocated**. Backfill is not among them: it is a substrate admin op at `0x006E` / `0x006F` (§1.6), where it is implemented with a scope selector, extractor-id list, dry-run flag and a cancel verb — see [`05_frame_layouts.md`](05_frame_layouts.md) §35.
 
 ### 2.7 SUBSCRIBE event types (typed graph)
 
@@ -420,11 +425,11 @@ Within the substrate namespace (`0x00xx`), the following low-byte ranges are res
 
 Within the typed-graph namespace (`0x01xx`):
 
-- 0x0100–0x010F — reserved.
-- 0x0110–0x011F — reserved future.
-- 0x0126 — reserved (the schema range allocates `0x0125` `SCHEMA_DROP` and `0x0127` `SCHEMA_REPLACE` around it).
-- 0x0170–0x0177 — reserved future (the admin range's only allocated opcode is `0x0178`).
-- 0x0180–0x018F — reserved future.
+- `0x0100–0x010F` — reserved.
+- `0x0110–0x011F` — reserved future.
+- `0x0126` — reserved (the schema range allocates `0x0125` `SCHEMA_DROP` and `0x0127` `SCHEMA_REPLACE` around it).
+- `0x0173–0x0177` — reserved future (the admin range allocates `0x0170`, `0x0171`, `0x0172` and `0x0178`).
+- `0x0180–0x018F` — reserved future.
 
 Receivers MUST treat unknown opcodes as protocol errors (sending `ERROR` with `BadOpcode`) — no silent discarding.
 

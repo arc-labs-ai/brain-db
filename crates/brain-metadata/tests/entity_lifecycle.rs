@@ -1,0 +1,1020 @@
+//! The entity lifecycle, and the mention split it rests on.
+//!
+//! Every test here names the property it protects and asserts the
+//! mechanism that delivers it, not a convenient consequence of it. The
+//! properties are the ones the design turns on:
+//!
+//! - two subjects naming the same thing produce **one** entity, via the
+//!   name tag;
+//! - two spellings that normalise alike are one entity;
+//! - an entity row carries no name and no subject;
+//! - erasing the only contributor leaves the entity unnamed, then
+//!   collected;
+//! - erasing one of several contributors moves the displayed name to the
+//!   earliest surviving mention;
+//! - an entity whose mentions are all **archived** still has a name and
+//!   is **not** collected — collection is on unrecoverability, never on
+//!   residency;
+//! - a surviving statement keeps a nameless row alive rather than
+//!   dangling, and that statement does not become `Unsupported`.
+
+use brain_metadata::RelationAttribution;
+use std::sync::Arc;
+
+use brain_core::{
+    Currency, EntityId, EntityType, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId,
+    MemoryId, Polarity, PredicateId, SessionId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+};
+use brain_metadata::entity::lifecycle::{
+    entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
+    entity_forget_memory, entity_forget_revert, try_collect, Collected,
+};
+use brain_metadata::{
+    entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mentions, entity_put,
+    entity_recoverable_name, entity_rendered_name, entity_resolve_or_create, statement_create,
+    statement_get, InMemoryEntityKeys, MentionWrite, MetadataDb, RowScope, SubjectId,
+};
+use smallvec::SmallVec;
+
+const NOW: u64 = 1_700_000_000_000_000_000;
+const SEC: u64 = 1_000_000_000;
+
+fn scope() -> RowScope {
+    RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+}
+
+/// A fresh store plus a key source holding `subjects`' data keys.
+///
+/// The tag key is a fixed test value, because a tag computed in one
+/// transaction has to match one computed in the next. The production key
+/// source is `KeystoreEntityKeys`, whose MAC key comes from the space
+/// key; `entity_space_key.rs` is where the lifecycle's key guarantees
+/// are asserted against it.
+fn store(subjects: &[SubjectId]) -> (tempfile::TempDir, MetadataDb, Arc<InMemoryEntityKeys>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut keys = InMemoryEntityKeys::new(TAG_KEY);
+    for s in subjects {
+        keys.admit_subject(*s, test_dk(*s));
+    }
+    let keys = Arc::new(keys);
+    let db = MetadataDb::open(dir.path().join("meta.redb"))
+        .unwrap()
+        .with_entity_keys(keys.clone());
+    (dir, db, keys)
+}
+
+const TAG_KEY: [u8; 32] = [0x5A; 32];
+
+/// A subject's test data key. Fixed per subject so a ring rebuilt after
+/// a destruction still opens the mentions of the subjects it kept —
+/// which is the whole point of an erasure reaching exactly one subject.
+fn test_dk(subject: SubjectId) -> [u8; 32] {
+    [subject.to_bytes()[0]; 32]
+}
+
+/// The same key source with one subject's data key destroyed — erasure
+/// phase 1, as the entity layer observes it. Every other subject's key
+/// is untouched, so their mentions still open.
+///
+/// The destruction is **recorded**, not merely absent. Phase 1 refuses a
+/// key that is simply not there: a purged space and a keystore opened
+/// behind its destruction log both look like that, and marking rows
+/// erased on either would be a guarantee with no record behind it.
+fn without_subject(keys: &Arc<InMemoryEntityKeys>, erased: SubjectId) -> Arc<InMemoryEntityKeys> {
+    let mut next = InMemoryEntityKeys::new(TAG_KEY);
+    for s in keys.subjects() {
+        if s != erased {
+            next.admit_subject(s, test_dk(s));
+        }
+    }
+    next.destroy_subject(erased);
+    Arc::new(next)
+}
+
+fn alice() -> SubjectId {
+    SubjectId::from_bytes([1; 16])
+}
+
+fn bob() -> SubjectId {
+    SubjectId::from_bytes([2; 16])
+}
+
+fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
+    MentionWrite::named(
+        subject,
+        SessionId::DEFAULT,
+        MemoryId::from_raw(memory),
+        at,
+        spelling,
+    )
+}
+
+fn person() -> EntityTypeId {
+    EntityType::PERSON_ID
+}
+
+// ---------------------------------------------------------------------------
+// §6b — the uniqueness constraint, over the tag.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_subjects_naming_the_same_entity_produce_one_entity_and_one_id() {
+    // The mechanism is the name tag: both writes compute the same keyed
+    // digest of (type, normalised name), so the second write finds the
+    // first one's row through a single-valued index instead of minting a
+    // duplicate. Asserted by resolving twice and comparing ids, AND by
+    // checking the second write produced a second MENTION — one entity,
+    // two contributors.
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let first = EntityId::new();
+    let second = EntityId::new();
+
+    let wtxn = db.write_txn().unwrap();
+    let a = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        first,
+        person(),
+        &mention(alice(), 1, NOW, "Acme Corp"),
+    )
+    .unwrap();
+    let b = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        second,
+        person(),
+        &mention(bob(), 2, NOW + SEC, "Acme Corp"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    assert_eq!(a, b, "one name, one entity");
+    assert_eq!(a, first, "the first writer's id is the one that survives");
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(
+        entity_identity_get(&rtxn, second).unwrap().is_none(),
+        "the second write minted no row"
+    );
+    let mentions = entity_mentions(&rtxn, a).unwrap();
+    assert_eq!(mentions.len(), 2, "both subjects contributed a mention");
+    let subjects: Vec<SubjectId> = mentions.iter().map(|m| m.subject()).collect();
+    assert!(subjects.contains(&alice()) && subjects.contains(&bob()));
+
+    // The index that enforced it is keyed on the tag, and it points at
+    // the one id.
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Acme Corp").unwrap(),
+        Some(a)
+    );
+}
+
+#[test]
+fn a_direct_create_on_an_existing_tag_is_refused_rather_than_duplicated() {
+    // `entity_resolve_or_create` folds; `entity_put` refuses. Both are
+    // the same constraint — a canonical name is unique within (space,
+    // entity type) — seen from the two sides a caller can take.
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let first = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        first,
+        person(),
+        &mention(alice(), 1, NOW, "Acme Corp"),
+    )
+    .unwrap();
+    let err = entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        EntityId::new(),
+        person(),
+        &mention(bob(), 2, NOW, "ACME   corp"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            brain_metadata::EntityOpError::DuplicateNameTag { existing, .. } if existing == first
+        ),
+        "the refusal names the entity that already holds the tag: {err}"
+    );
+}
+
+#[test]
+fn two_spellings_that_normalise_alike_are_one_entity() {
+    // The constraint cannot distinguish them — the tag is computed over
+    // the NORMALISED name — and no exact-match form of it is offered.
+    // Both spellings are kept, on their own mentions.
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let first = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    let a = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        first,
+        person(),
+        &mention(alice(), 1, NOW, "The Phoenix Project"),
+    )
+    .unwrap();
+    let b = entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        EntityId::new(),
+        person(),
+        &mention(bob(), 2, NOW + SEC, "  phoenix   project  "),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(a, b);
+
+    let rtxn = db.read_txn().unwrap();
+    let rendered = entity_get(&rtxn, keys.as_ref(), a).unwrap().unwrap();
+    assert_eq!(
+        rendered.canonical_name, "The Phoenix Project",
+        "the earliest mention supplies the displayed name"
+    );
+    assert!(
+        rendered.aliases.is_empty(),
+        "the second spelling is not an ALIAS — it normalises to the same \
+         name, which is the whole reason the two writes are one entity"
+    );
+    assert_eq!(
+        entity_mentions(&rtxn, a).unwrap().len(),
+        2,
+        "but both spellings are still stored, each on its own mention"
+    );
+    assert_eq!(rendered.mention_count, 2);
+}
+
+#[test]
+fn an_entity_row_contains_no_name_and_no_subject() {
+    // Asserted over the row itself, not over a projection of it: the
+    // identity row's fields are id, scope, type, tag, kb_ref, merge
+    // redirect, embedding version and flags — and the serialized row
+    // contains no spelling and no subject id.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    let row = entity_identity_get(&rtxn, id).unwrap().unwrap();
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&row).unwrap();
+    assert!(
+        !contains(&bytes, b"Priya"),
+        "no spelling of the name is in the row"
+    );
+    assert!(
+        !contains(&bytes, b"priya"),
+        "not the normalised spelling either"
+    );
+    assert!(
+        !contains(&bytes, &alice().to_bytes()),
+        "no contributing subject is in the row"
+    );
+    // The name is readable, but only through the mention.
+    assert_eq!(
+        entity_rendered_name(&rtxn, keys.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        "Priya Patel"
+    );
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------
+// §9 — erasure.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erasing_the_only_contributor_leaves_the_entity_unnamed_then_collects_it() {
+    // Two claims, in order. The key destruction alone already makes the
+    // name unreadable — that is the guarantee, and it is observable
+    // before any sweep touches a row. The sweep then marks the row
+    // ORPHANED and destroys its tag, and phase 2 collects it because
+    // nothing readable cites it.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    // Phase 1: the subject's data key is destroyed.
+    let erased = without_subject(&keys, alice());
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            entity_rendered_name(&rtxn, erased.as_ref(), id)
+                .unwrap()
+                .is_none(),
+            "the key destruction alone unnames the entity — no row was touched"
+        );
+        assert!(
+            entity_identity_get(&rtxn, id).unwrap().is_some(),
+            "and the row is still there, which is what makes it a key claim"
+        );
+        assert!(
+            entity_get(&rtxn, erased.as_ref(), id)
+                .unwrap()
+                .unwrap()
+                .canonical_name
+                .is_empty(),
+            "a read returns the entity unnamed rather than failing"
+        );
+    }
+
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.orphaned, vec![id]);
+    assert!(report.renamed.is_empty());
+    assert_eq!(report.mentions_removed, 1);
+
+    {
+        let rtxn = db.read_txn().unwrap();
+        let row = entity_identity_get(&rtxn, id).unwrap().unwrap();
+        assert!(row.is_orphaned(), "the row says why it can never be named");
+        assert!(
+            !row.has_name_tag(),
+            "and its tag is destroyed: a row that can never be named again has no use for one"
+        );
+        assert_eq!(
+            entity_lookup_by_name_tag(&rtxn, erased.as_ref(), scope(), person(), "Priya Patel")
+                .unwrap(),
+            None,
+            "the name no longer resolves to anything"
+        );
+    }
+
+    // Phase 2: collected, because nothing readable cites it.
+    let wtxn = db.write_txn().unwrap();
+    let collected = entity_collect_orphaned(&wtxn, erased.as_ref(), scope()).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(collected.collected, vec![id]);
+    assert!(collected.kept_unnamed.is_empty());
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(
+        entity_identity_get(&rtxn, id).unwrap().is_none(),
+        "the id has stopped resolving"
+    );
+    assert!(entity_mentions(&rtxn, id).unwrap().is_empty());
+}
+
+#[test]
+fn erasing_one_of_several_contributors_moves_the_name_to_the_earliest_survivor() {
+    // The displayed name of an entity changes when the subject who first
+    // named it is erased. That is the accepted cost of the name living
+    // on a mention, and this is the test that holds it to it.
+    let alice_first = SubjectId::from_bytes([1; 16]);
+    let bob_second = SubjectId::from_bytes([2; 16]);
+    let (_dir, db, keys) = store(&[alice_first, bob_second]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice_first, 1, NOW, "Acme Corporation"),
+    )
+    .unwrap();
+    entity_resolve_or_create(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        EntityId::new(),
+        person(),
+        &mention(bob_second, 2, NOW + SEC, "acme corporation"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_get(&rtxn, keys.as_ref(), id)
+                .unwrap()
+                .unwrap()
+                .canonical_name,
+            "Acme Corporation",
+            "before the erasure the first namer's spelling is the displayed one"
+        );
+    }
+
+    let erased = without_subject(&keys, alice_first);
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice_first).unwrap();
+    wtxn.commit().unwrap();
+
+    assert_eq!(report.renamed, vec![id], "the entity survives, renamed");
+    assert!(report.orphaned.is_empty());
+
+    let rtxn = db.read_txn().unwrap();
+    let row = entity_identity_get(&rtxn, id).unwrap().unwrap();
+    assert!(!row.is_orphaned());
+    assert_eq!(
+        entity_get(&rtxn, erased.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        "acme corporation",
+        "the earliest SURVIVING mention now supplies the name"
+    );
+    assert_eq!(
+        entity_mentions(&rtxn, id).unwrap().len(),
+        1,
+        "and the erased subject's mention row is gone from the live store"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §9 — FORGET, and the two collection rules.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_entity_whose_mentions_are_all_archived_is_still_named_and_is_not_collected() {
+    // Collection is on unrecoverability, never on residency. A FORGET
+    // archives the mention; the ciphertext is still under a live key, so
+    // the name is restorable and the row stays. A read, which sees live
+    // mentions only, returns it unnamed in the meantime — the two are
+    // different questions and this test asks both.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 7, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let report =
+        entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(7)).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.archived_mentions, 1);
+    assert_eq!(report.unnamed, vec![id]);
+
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            entity_rendered_name(&rtxn, keys.as_ref(), id)
+                .unwrap()
+                .is_none(),
+            "a read returns no name while every mention is archived"
+        );
+        assert_eq!(
+            entity_recoverable_name(&rtxn, keys.as_ref(), id)
+                .unwrap()
+                .unwrap()
+                .canonical_name,
+            "Priya Patel",
+            "but the name is still THERE, restorable, under a live key"
+        );
+        assert!(entity_mentions(&rtxn, id).unwrap()[0].is_archived());
+    }
+
+    // Collection must decline. This is the rule, asserted on the
+    // predicate that implements it rather than on a side effect.
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        try_collect(&wtxn, keys.as_ref(), scope(), id).unwrap(),
+        Collected::StillNamed,
+        "an archived mention is a recoverable name, so the row is not collected"
+    );
+    wtxn.commit().unwrap();
+    let rtxn = db.read_txn().unwrap();
+    assert!(entity_identity_get(&rtxn, id).unwrap().is_some());
+    drop(rtxn);
+
+    // Reverting the forget inside the grace window restores the name.
+    let wtxn = db.write_txn().unwrap();
+    entity_forget_revert(&wtxn, scope(), MemoryId::from_raw(7)).unwrap();
+    wtxn.commit().unwrap();
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(
+        entity_rendered_name(&rtxn, keys.as_ref(), id)
+            .unwrap()
+            .unwrap()
+            .canonical_name,
+        "Priya Patel"
+    );
+}
+
+#[test]
+fn grace_expiry_range_deletes_the_archived_mentions_and_collects_the_row() {
+    // The other half of the FORGET path: reversible means something
+    // still exists to restore, so the archived rows are deleted at
+    // expiry rather than at the forget — and only then is the row
+    // collectable.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 7, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    entity_forget_memory(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(7)).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let report =
+        entity_forget_grace_expire(&wtxn, keys.as_ref(), scope(), MemoryId::from_raw(7)).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.deleted_mentions, 1);
+    assert_eq!(report.collected, vec![id]);
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(entity_identity_get(&rtxn, id).unwrap().is_none());
+    assert_eq!(
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Priya Patel").unwrap(),
+        None,
+        "the tag index row went with the row that held the tag"
+    );
+}
+
+#[test]
+fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsupported() {
+    // A row is collected only when nothing readable cites it. A
+    // statement whose subject is the entity keeps the row — unnamed —
+    // rather than leaving a citation pointing at nothing. And the
+    // statement itself stays CURRENT: its evidence is its own memory,
+    // which is intact, so `Unsupported` would be the wrong state.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let statement_id = StatementId::new();
+
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 7, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    let predicate = brain_metadata::predicate_intern(
+        &wtxn,
+        brain_metadata::DeclScope::base("test"),
+        "works_at",
+        Some(StatementKind::Fact),
+        0u8, // object: a typed value
+        1,
+        "",
+        false,
+        NOW,
+    )
+    .unwrap();
+    statement_create(
+        &wtxn,
+        scope(),
+        SessionId::DEFAULT,
+        &fact(statement_id, id, predicate, MemoryId::from_raw(7)),
+        NOW,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    // The only contributor is erased: the entity can never be named
+    // again, so phase 1 orphans it — but the statement still cites it.
+    let erased = without_subject(&keys, alice());
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.orphaned, vec![id]);
+
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        try_collect(&wtxn, erased.as_ref(), scope(), id).unwrap(),
+        Collected::KeptUnnamed,
+        "a readable citation keeps the row, unnamed, rather than dangling"
+    );
+    let collected = entity_collect_orphaned(&wtxn, erased.as_ref(), scope()).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(collected.kept_unnamed, vec![id]);
+    assert!(collected.collected.is_empty());
+
+    let rtxn = db.read_txn().unwrap();
+    let rendered = entity_get(&rtxn, erased.as_ref(), id).unwrap().unwrap();
+    assert!(
+        rendered.canonical_name.is_empty(),
+        "the citation resolves, to an unnamed entity"
+    );
+    let s = statement_get(&rtxn, statement_id).unwrap().unwrap();
+    assert_eq!(
+        s.currency,
+        Currency::Current,
+        "the statement's evidence is its own memory; citing a nameless entity is not losing evidence"
+    );
+    assert!(!s.tombstoned);
+}
+
+/// **Readable** is the load-bearing word in "collected only when nothing
+/// readable cites it". A retroactively voided claim is excluded from every
+/// world-time read (§7a), so it is not something a read can hand back and the
+/// citation it carries keeps nothing alive. Counting it would hold the
+/// orphaned row — and with it §6b's name tag, a keyed digest no data-key
+/// destruction reaches — indefinitely, while §9a read the cited row as
+/// *completing* the scope and reported no miss (**I4**).
+#[test]
+fn an_entity_cited_only_by_a_voided_claim_is_collectable() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let statement_id = StatementId::new();
+
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 7, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    let predicate = brain_metadata::predicate_intern(
+        &wtxn,
+        brain_metadata::DeclScope::base("test"),
+        "works_at_voided",
+        Some(StatementKind::Fact),
+        0u8,
+        1,
+        "",
+        false,
+        NOW,
+    )
+    .unwrap();
+    statement_create(
+        &wtxn,
+        scope(),
+        SessionId::DEFAULT,
+        &fact(statement_id, id, predicate, MemoryId::from_raw(7)),
+        NOW,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let erased = without_subject(&keys, alice());
+    let wtxn = db.write_txn().unwrap();
+    entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
+    wtxn.commit().unwrap();
+
+    // While the claim is readable the row is kept, unnamed.
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        try_collect(&wtxn, erased.as_ref(), scope(), id).unwrap(),
+        Collected::KeptUnnamed,
+        "a current claim is a readable citation"
+    );
+    wtxn.commit().unwrap();
+
+    // Void the claim: it was never true, so no read reports it.
+    let wtxn = db.write_txn().unwrap();
+    let outcome = brain_metadata::recovery::currency::void_statement(
+        &wtxn,
+        scope(),
+        statement_id,
+        None,
+        &[],
+        NOW + SEC,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    assert!(matches!(
+        outcome,
+        brain_metadata::recovery::currency::VoidOutcome::Voided { .. }
+    ));
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            statement_get(&rtxn, statement_id)
+                .unwrap()
+                .unwrap()
+                .currency,
+            Currency::Voided
+        );
+    }
+
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        try_collect(&wtxn, erased.as_ref(), scope(), id).unwrap(),
+        Collected::Yes,
+        "a voided claim is excluded from every read, so it cites nothing readable"
+    );
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(
+        entity_identity_get(&rtxn, id).unwrap().is_none(),
+        "the row is gone and its id stops resolving"
+    );
+}
+
+#[test]
+fn a_collected_row_is_only_collected_once_nothing_cites_it() {
+    // Same mechanism from the other side: remove the citation and the
+    // row that was kept unnamed becomes collectable. Keeps the two
+    // conditions — no recoverable name, no readable citation —
+    // independently observable.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 7, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let erased = without_subject(&keys, alice());
+    let wtxn = db.write_txn().unwrap();
+    entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    assert_eq!(
+        try_collect(&wtxn, erased.as_ref(), scope(), id).unwrap(),
+        Collected::Yes
+    );
+    wtxn.commit().unwrap();
+}
+
+#[test]
+fn the_erasure_sweep_refuses_to_run_while_the_subjects_key_is_live() {
+    // A row must not be marked orphaned before the key destruction that
+    // orphaned it. The sweep is bookkeeping that follows a guarantee; it
+    // is not the guarantee, and it refuses to pretend otherwise.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let err = entity_erase_subject_phase1(&wtxn, keys.as_ref(), scope(), alice()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            brain_metadata::EntityOpError::Key(
+                brain_metadata::MentionKeyError::SubjectKeyStillLive
+            )
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_space_purge_destroys_the_key_first_so_no_tag_is_computable() {
+    // The space key dies first, so no tag is computable and no mention
+    // is readable. Everything the entity graph can do afterwards is
+    // refuse.
+    let (_dir, db, keys) = store(&[alice()]);
+    let id = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        id,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let mut purged = InMemoryEntityKeys::new(TAG_KEY);
+    purged.destroy_space();
+    let rtxn = db.read_txn().unwrap();
+    assert!(matches!(
+        entity_lookup_by_name_tag(&rtxn, &purged, scope(), person(), "Priya Patel"),
+        Err(brain_metadata::EntityOpError::Key(
+            brain_metadata::MentionKeyError::NoSpaceKey
+        ))
+    ));
+    assert!(
+        entity_rendered_name(&rtxn, &purged, id).unwrap().is_none(),
+        "and no mention is readable"
+    );
+}
+
+#[test]
+fn erasing_one_contributor_loses_exactly_the_edges_that_subject_asserted() {
+    // A relation row needs no name tag — two entity ids and a declared
+    // type are already comparable — but it does belong to the subject
+    // whose memory asserted it. Two subjects asserting the SAME edge
+    // share one row, because the write path's dedup is keyed on content
+    // with no subject in it; so an erasure removes the attribution and
+    // takes the row only when the last contributor goes. An edge one
+    // subject alone asserted goes with that subject.
+    let (_dir, db, keys) = store(&[alice(), bob()]);
+    let from = EntityId::new();
+    let to = EntityId::new();
+    let wtxn = db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        from,
+        person(),
+        &mention(alice(), 1, NOW, "Priya Patel"),
+    )
+    .unwrap();
+    entity_put(
+        &wtxn,
+        keys.as_ref(),
+        scope(),
+        to,
+        person(),
+        &mention(bob(), 2, NOW, "Ravi Shah"),
+    )
+    .unwrap();
+    let rel_type = brain_metadata::relation_type_intern(
+        &wtxn,
+        brain_metadata::DeclScope::base("test"),
+        "knows",
+        None,
+        None,
+        brain_core::Cardinality::ManyToMany,
+        false,
+        1,
+        "",
+        NOW,
+    )
+    .unwrap();
+    // The shared edge: both subjects assert it, so it is one row with
+    // two attributions.
+    let shared = edge(rel_type, from, to, MemoryId::from_raw(1));
+    let shared_id = brain_metadata::relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &shared,
+        NOW,
+    )
+    .unwrap();
+    brain_metadata::relation_attribute_to_subject(&wtxn, scope(), shared_id, alice()).unwrap();
+    brain_metadata::relation_attribute_to_subject(&wtxn, scope(), shared_id, bob()).unwrap();
+    // An edge only Alice asserted.
+    let alices_only = edge(rel_type, to, from, MemoryId::from_raw(3));
+    let alices_only_id = brain_metadata::relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &alices_only,
+        NOW,
+    )
+    .unwrap();
+    brain_metadata::relation_attribute_to_subject(&wtxn, scope(), alices_only_id, alice()).unwrap();
+    wtxn.commit().unwrap();
+
+    let erased = without_subject(&keys, alice());
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(
+        report.relations_removed, 1,
+        "exactly the edge this subject alone asserted"
+    );
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(
+        brain_metadata::relation_get(&rtxn, alices_only_id)
+            .unwrap()
+            .is_none(),
+        "the edge only the erased subject asserted is gone"
+    );
+    assert!(
+        brain_metadata::relation_get(&rtxn, shared_id)
+            .unwrap()
+            .is_some(),
+        "the shared edge outlives one contributor's erasure"
+    );
+    assert_eq!(
+        brain_metadata::relations_asserted_by(&db.write_txn().unwrap(), scope(), alice()).unwrap(),
+        Vec::new(),
+        "and nothing is attributed to the erased subject any more"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures.
+// ---------------------------------------------------------------------------
+
+fn edge(
+    relation_type: brain_core::RelationTypeId,
+    from: EntityId,
+    to: EntityId,
+    evidence: MemoryId,
+) -> brain_core::Relation {
+    let id = brain_core::RelationId::new();
+    brain_core::Relation {
+        id,
+        relation_type,
+        from_entity: from,
+        to_entity: to,
+        properties_blob: Vec::new(),
+        confidence: 0.9,
+        evidence: vec![evidence],
+        extractor_id: ExtractorId::from(1),
+        extracted_at_unix_nanos: NOW,
+        valid_from_unix_nanos: None,
+        valid_to_unix_nanos: None,
+        superseded_by: None,
+        supersedes: None,
+        chain_root: id,
+        tombstoned: false,
+        tombstoned_at_unix_nanos: None,
+        is_symmetric: false,
+        version: 1,
+    }
+}
+
+fn fact(
+    id: StatementId,
+    subject: EntityId,
+    predicate: PredicateId,
+    evidence: MemoryId,
+) -> Statement {
+    let mut entries: SmallVec<[EvidenceEntry; brain_core::INLINE_EVIDENCE_CAP]> = SmallVec::new();
+    entries.push(EvidenceEntry::from_parts(
+        evidence,
+        brain_core::WriterIdentity::from_key_id(1),
+        0.9,
+        NOW,
+        ExtractorId::from(1),
+    ));
+    Statement::new_root(
+        id,
+        StatementKind::Fact,
+        SubjectRef::Entity(subject),
+        predicate,
+        StatementObject::Value(StatementValue::Text("Acme".into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::Inline(Box::new(entries)),
+        ExtractorId::from(1),
+        NOW,
+        1,
+    )
+}

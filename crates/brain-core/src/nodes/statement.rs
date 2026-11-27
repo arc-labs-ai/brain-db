@@ -28,6 +28,7 @@
 //! superseded statement (record axis still active then); a query "what
 //! was true on April 1?" does not (object axis already closed).
 
+use crate::truth::claim::{Currency, Polarity, TrustTier, WriterChannel, WriterIdentity};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -185,15 +186,30 @@ impl StatementObject {
 // ---------------------------------------------------------------------------
 
 /// One piece of evidence backing a statement.
+///
+/// Evidence is keyed on `(writer, source)`: `writer` is the source that cited
+/// it, `memory_id` is what was cited. Two writers citing one memory are two
+/// pieces of evidence and raise the claim's confidence; one writer citing one
+/// memory again is the same piece however many extractors read it, and moves
+/// neither confidence nor recency.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceEntry {
     pub memory_id: MemoryId,
+    /// The source that cited `memory_id` — the writer of the write this
+    /// citation arrived on. Half of the key, so an entry cannot exist without
+    /// it: an entry with no writer is one the fold cannot tell from any other
+    /// writer's.
+    pub writer: WriterIdentity,
     /// Per-source confidence in `[0, 1]`. Aggregated into the
     /// statement's `confidence` via noisy-OR.
     pub confidence_milli: u16,
     /// When the evidence was first observed. Drives confidence decay.
     pub timestamp_unix_nanos: u64,
-    /// Which extractor (`0` = user-authored).
+    /// Which extractor (`0` = user-authored). Descriptive, and deliberately
+    /// **not** part of the key: one writer reaching one memory through two
+    /// extractors has corroborated nothing, and keying on it was a
+    /// self-corroboration path any writer able to trigger two extractors
+    /// could walk.
     pub extractor_id: ExtractorId,
 }
 
@@ -208,11 +224,16 @@ impl EvidenceEntry {
 
     /// Build from a float `[0, 1]` confidence.
     ///
+    /// `writer` is the source that cited `memory_id` and has no default: a
+    /// caller that cannot name the writer of the citation cannot build an
+    /// entry.
+    ///
     /// # Panics
     /// Panics if `confidence` is not in `[0, 1]` or is NaN.
     #[must_use]
     pub fn from_parts(
         memory_id: MemoryId,
+        writer: WriterIdentity,
         confidence: f32,
         timestamp_unix_nanos: u64,
         extractor_id: ExtractorId,
@@ -224,10 +245,22 @@ impl EvidenceEntry {
         let confidence_milli = (confidence * 1000.0).round() as u16;
         Self {
             memory_id,
+            writer,
             confidence_milli: confidence_milli.min(1000),
             timestamp_unix_nanos,
             extractor_id,
         }
+    }
+
+    /// The `(writer, source)` pair this entry is keyed on (§6).
+    ///
+    /// The fold appends an entry whose key it has not seen and increments a
+    /// count on one it has. `extractor_id` is not in it, and neither is the
+    /// per-entry confidence or timestamp — two entries differing only in those
+    /// are one piece of evidence recorded twice.
+    #[must_use]
+    pub const fn key(&self) -> (WriterIdentity, MemoryId) {
+        (self.writer, self.memory_id)
     }
 }
 
@@ -436,6 +469,16 @@ pub struct Statement {
     pub predicate: PredicateId,
     pub object: StatementObject,
 
+    /// Whether this claim affirms its object or denies it. Stored, never
+    /// inferred from the text.
+    pub polarity: Polarity,
+    /// Provenance. A higher tier wins a resolution outright; a writer may lower
+    /// its own, never raise it.
+    pub tier: TrustTier,
+    /// The channel that wrote this claim. A claim from a subject's own
+    /// delegated channel is never defeated silently by a tier comparison.
+    pub writer: WriterChannel,
+
     pub confidence: f32,
     pub evidence: EvidenceRef,
     pub extractor_id: ExtractorId,
@@ -476,6 +519,16 @@ pub struct Statement {
     /// date X" without resurrecting tombstones.
     pub record_invalidated_at_unix_nanos: Option<u64>,
 
+    /// The one stored state this claim is in. Time eligibility is not a state
+    /// and is not stored here: a lapsed lease and a future plan are both
+    /// `Current` rows that a read declines to report, which
+    /// [`Statement::in_force`] computes from the validity window.
+    pub currency: Currency,
+    /// The record-time instant this claim entered `currency`. Without it a
+    /// present-tense state flag would rewrite the record axis, and a read at an
+    /// earlier record time would report a state the claim was not yet in.
+    pub state_since_unix_nanos: u64,
+
     /// Per-statement statefulness flag. Copied from
     /// `PredicateDefinition.is_stateful` at write time for schema-
     /// declared predicates.
@@ -497,6 +550,9 @@ impl Statement {
         subject: SubjectRef,
         predicate: PredicateId,
         object: StatementObject,
+        polarity: Polarity,
+        tier: TrustTier,
+        writer: WriterChannel,
         confidence: f32,
         evidence: EvidenceRef,
         extractor_id: ExtractorId,
@@ -509,6 +565,9 @@ impl Statement {
             subject,
             predicate,
             object,
+            polarity,
+            tier,
+            writer,
             confidence,
             evidence,
             extractor_id,
@@ -525,18 +584,20 @@ impl Statement {
             tombstoned_at_unix_nanos: None,
             tombstone_reason: None,
             record_invalidated_at_unix_nanos: None,
+            currency: Currency::Current,
+            state_since_unix_nanos: extracted_at_unix_nanos,
             is_stateful: false,
         }
     }
 
-    /// `true` iff the statement is the current entry in its chain:
-    /// not superseded, not tombstoned, and (if validity-bounded) the
-    /// `now` value falls within `[valid_from, valid_to)`.
+    /// `true` iff `now` falls inside `[valid_from, valid_to)`.
+    ///
+    /// Time eligibility only, and it says nothing about what the substrate
+    /// believes. A lapsed lease and a future plan are both stored as `Current`
+    /// and are excluded here, which is why the expiry sweep only materialises
+    /// what a read already decided.
     #[must_use]
-    pub fn is_current(&self, now_unix_nanos: u64) -> bool {
-        if self.tombstoned || self.superseded_by.is_some() {
-            return false;
-        }
+    pub fn in_force(&self, now_unix_nanos: u64) -> bool {
         if let Some(start) = self.valid_from_unix_nanos {
             if now_unix_nanos < start {
                 return false;
@@ -548,6 +609,19 @@ impl Statement {
             }
         }
         true
+    }
+
+    /// `true` iff a read may report a value from this statement: the stored
+    /// state is `Current` and `now` falls inside the validity window.
+    ///
+    /// Every reason a claim might not be reportable is conjoined here, so no
+    /// single source can make a displaced claim read as current.
+    #[must_use]
+    pub fn is_current(&self, now_unix_nanos: u64) -> bool {
+        self.currency.reportable()
+            && !self.tombstoned
+            && self.superseded_by.is_none()
+            && self.in_force(now_unix_nanos)
     }
 
     /// `true` iff this statement is the chain root (was never
@@ -602,6 +676,14 @@ pub struct Predicate {
     /// accumulate. Resolved from the schema's `stateful` keyword or
     /// the kind-derived default at intern time.
     pub is_stateful: bool,
+    /// The predicate's value legitimately changes over time, so §6c's world-time
+    /// rung may supersede on a later `valid_from` instead of contesting.
+    ///
+    /// Declared, never derived. A `stateful` predicate is not volatile by
+    /// implication: `stateful` says a later observation replaces the prior one,
+    /// while `volatile` says the value itself moves in the world. Deriving one
+    /// from the other would supersede facts that cannot change.
+    pub volatile: bool,
 }
 
 impl Predicate {
@@ -628,6 +710,7 @@ mod tests {
     fn sample_evidence() -> EvidenceRef {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            WriterIdentity::from_key_id(1),
             0.9,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -646,6 +729,9 @@ mod tests {
             sample_subject(),
             PredicateId::default(),
             StatementObject::Value(StatementValue::Text("test".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
             0.9,
             sample_evidence(),
             ExtractorId::default(),
@@ -654,12 +740,85 @@ mod tests {
         )
     }
 
+    // ---- stored state versus time eligibility (I7) ----
+
+    /// A lapsed lease is stored `Current` and is simply not reported. The
+    /// state is not rewritten by the passage of time.
+    #[test]
+    fn a_lapsed_lease_stays_current_and_stops_being_reported() {
+        let mut st = sample_statement(StatementKind::Fact);
+        st.valid_from_unix_nanos = Some(100);
+        st.valid_to_unix_nanos = Some(200);
+        assert!(st.is_current(150), "inside the window it is reportable");
+        assert!(
+            !st.is_current(250),
+            "past valid_to a read must not report it"
+        );
+        assert!(!st.in_force(250));
+        assert_eq!(
+            st.currency,
+            Currency::Current,
+            "expiry is a property of the read, never a stored state"
+        );
+    }
+
+    /// A plan is stored `Current` too, and is not reported until its time.
+    #[test]
+    fn a_future_plan_stays_current_and_is_not_yet_reported() {
+        let mut st = sample_statement(StatementKind::Fact);
+        st.valid_from_unix_nanos = Some(1_000);
+        assert!(!st.is_current(500));
+        assert!(!st.in_force(500));
+        assert!(st.is_current(1_500));
+        assert_eq!(st.currency, Currency::Current);
+    }
+
+    /// Every reason a claim is unreportable is conjoined, so no single source
+    /// can make a displaced claim read as current.
+    #[test]
+    fn a_displaced_claim_is_never_reported_whichever_source_says_so() {
+        let base = sample_statement(StatementKind::Fact);
+        let now = base.extracted_at_unix_nanos;
+        assert!(base.is_current(now));
+
+        let mut by_state = base.clone();
+        by_state.currency = Currency::Contested;
+        assert!(!by_state.is_current(now));
+
+        let mut by_tombstone = base.clone();
+        by_tombstone.tombstoned = true;
+        assert!(!by_tombstone.is_current(now));
+
+        let mut by_pointer = base.clone();
+        by_pointer.superseded_by = Some(StatementId::new());
+        assert!(!by_pointer.is_current(now));
+    }
+
+    /// A new claim enters `Current` at the instant it was recorded, so the
+    /// record axis can answer what state it was in at an earlier read.
+    #[test]
+    fn a_new_claim_is_stamped_when_it_enters_its_state() {
+        let st = sample_statement(StatementKind::Fact);
+        assert_eq!(st.currency, Currency::Current);
+        assert_eq!(st.state_since_unix_nanos, st.extracted_at_unix_nanos);
+    }
+
+    /// Polarity is carried by the claim rather than inferred at read time.
+    #[test]
+    fn polarity_is_stored_on_the_claim() {
+        let mut st = sample_statement(StatementKind::Fact);
+        assert_eq!(st.polarity, Polarity::Affirmed);
+        st.polarity = Polarity::Denied;
+        assert!(st.polarity.is_denied());
+    }
+
     // ---- EvidenceEntry / EvidenceRef ----
 
     #[test]
     fn evidence_entry_round_trips_confidence() {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, 0, 0),
+            WriterIdentity::from_key_id(1),
             0.873,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -671,8 +830,13 @@ mod tests {
 
     #[test]
     fn evidence_entry_clamps_at_one() {
-        let entry =
-            EvidenceEntry::from_parts(MemoryId::pack(1, 0, 0), 1.0, 0, ExtractorId::default());
+        let entry = EvidenceEntry::from_parts(
+            MemoryId::pack(1, 0, 0),
+            WriterIdentity::from_key_id(1),
+            1.0,
+            0,
+            ExtractorId::default(),
+        );
         assert_eq!(entry.confidence_milli, 1000);
         assert!((entry.confidence() - 1.0).abs() < 1e-6);
     }
@@ -680,7 +844,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "invariant: confidence must be in [0, 1]")]
     fn evidence_entry_rejects_out_of_range() {
-        let _ = EvidenceEntry::from_parts(MemoryId::pack(1, 0, 0), 1.5, 0, ExtractorId::default());
+        let _ = EvidenceEntry::from_parts(
+            MemoryId::pack(1, 0, 0),
+            WriterIdentity::from_key_id(1),
+            1.5,
+            0,
+            ExtractorId::default(),
+        );
     }
 
     #[test]
@@ -695,6 +865,64 @@ mod tests {
         let r = EvidenceRef::Overflow(EvidenceOverflowId::new());
         assert!(!r.is_empty());
         assert_eq!(r.inline_len(), None);
+    }
+
+    // ---- the (writer, source) key ----
+
+    fn entry_by(writer_key: u64, memory: u64, extractor: u32) -> EvidenceEntry {
+        EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), memory as u32),
+            WriterIdentity::from_key_id(writer_key),
+            0.9,
+            1_700_000_000_000_000_000,
+            ExtractorId::from(extractor),
+        )
+    }
+
+    /// Two writers citing one memory are two keys. §6's whole point: without
+    /// the writer in the key fifty independent corroborations were one entry
+    /// that moved nothing.
+    #[test]
+    fn two_writers_citing_one_memory_are_two_keys() {
+        assert_ne!(entry_by(1, 7, 0).key(), entry_by(2, 7, 0).key());
+    }
+
+    /// One writer reaching one memory through two extractors is one key. The
+    /// self-corroboration path: keying on the extractor let a writer able to
+    /// trigger two of them count itself twice.
+    #[test]
+    fn one_writer_through_two_extractors_is_one_key() {
+        assert_eq!(entry_by(1, 7, 0).key(), entry_by(1, 7, 9).key());
+    }
+
+    /// The key is `(writer, source)` and not the writer alone: one writer
+    /// citing two memories has corroborated its claim from two places.
+    #[test]
+    fn one_writer_citing_two_memories_are_two_keys() {
+        assert_ne!(entry_by(1, 7, 0).key(), entry_by(1, 8, 0).key());
+    }
+
+    /// Per-entry confidence and timestamp describe a citation; they do not
+    /// identify one. Two entries differing only there are the same piece of
+    /// evidence recorded twice, so re-submission cannot split one key in two
+    /// by varying them.
+    #[test]
+    fn confidence_and_timestamp_are_not_part_of_the_key() {
+        let a = EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            WriterIdentity::from_key_id(1),
+            0.1,
+            1,
+            ExtractorId::from(0),
+        );
+        let b = EvidenceEntry::from_parts(
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            WriterIdentity::from_key_id(1),
+            0.99,
+            999_999,
+            ExtractorId::from(0),
+        );
+        assert_eq!(a.key(), b.key());
     }
 
     // ---- Statement ----
@@ -783,6 +1011,7 @@ mod tests {
             schema_version: 1,
             description: "entity type assertion".into(),
             is_stateful: false,
+            volatile: false,
         };
         assert_eq!(p.canonical(), "brain:is_a");
     }

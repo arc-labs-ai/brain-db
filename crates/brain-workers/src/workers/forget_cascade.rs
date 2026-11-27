@@ -34,6 +34,20 @@
 //! the 7-day grace window. The slot-reclamation worker is a separate
 //! sweep that operates against the eventual byte-zero; it does NOT
 //! enqueue the cascade today (a known gap; see plan W1.5).
+//!
+//! ## The entity half
+//!
+//! A forgotten memory's entity **mentions** move with its text, in the
+//! same transaction as the statement and edge cascade. Until they do,
+//! the entity goes on rendering a name derived from a memory the tenant
+//! believes is forgotten, and the row can never reach the state the
+//! entity lifecycle collects on.
+//!
+//! The archive is a state and not a removal: the mention rows and their
+//! indexes stay, so the forward pass is reversible and the memory's
+//! mention index still names every row it archived. That index is what
+//! the revert replays — the undo journal carries only the values the
+//! forward pass destroyed, and an archive destroys none.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,6 +58,7 @@ use brain_metadata::cascade::{
     cascade_forget_to_edges, cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx,
     DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
+use brain_metadata::{entity_forget_memory, entity_forget_revert};
 use brain_ops::{ForgetCascadeJob, ForgetCascadeKind, ForgetCascadeMetrics, ForgetCascadeMode};
 use parking_lot::RwLock;
 
@@ -60,6 +75,31 @@ pub const WORKER_ID: &str = "forget_cascade";
 /// Per-cascade-job wall-time cap. Heavily-referenced memories
 /// produce continuation jobs (post-v1).
 pub const PER_JOB_BATCH_CAP: usize = 256;
+
+/// The `(namespace, space)` scope of a memory, read from its row.
+///
+/// Every half of a cascade is scope-bounded: the edge cascade reaches
+/// only this tenant's typed relations, and the mention archive only this
+/// tenant's mentions. A memory whose row is already gone has no scope to
+/// read, and the system scope reaches no tenant's rows.
+fn memory_scope(
+    wtxn: &redb::WriteTransaction,
+    memory_id: brain_core::MemoryId,
+) -> brain_metadata::RowScope {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use redb::ReadableTable;
+    wtxn.open_table(MEMORIES_TABLE)
+        .ok()
+        .and_then(|t| {
+            t.get(&memory_id.to_be_bytes()).ok().flatten().map(|g| {
+                let m = g.value();
+                brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
+            })
+        })
+        .unwrap_or_else(|| {
+            brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0u8; 16])
+        })
+}
 
 pub struct ForgetCascadeWorker {
     config: WorkerConfig,
@@ -198,7 +238,26 @@ impl ForgetCascadeWorker {
             }),
             ForgetCascadeMode::Hard => None,
         };
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        let metadata = ctx
+            .ops
+            .executor
+            .stores
+            .sweep_targets()
+            .into_iter()
+            .find(|store| {
+                store
+                    .read_txn()
+                    .ok()
+                    .and_then(|rtxn| {
+                        rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                            .ok()
+                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                    })
+                    .is_some()
+            })
+            .ok_or_else(|| {
+                WorkerError::Internal(format!("cascade memory {:?} not found", job.memory_id))
+            })?;
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("cascade write_txn: {e}")))?;
@@ -216,26 +275,26 @@ impl ForgetCascadeWorker {
         // evidence was that memory. Splitting these would leave a dangling
         // edge / orphan relation past the FORGET visibility boundary if the
         // second txn failed.
-        // The forgotten memory's `(namespace, space)` scope, read from its
-        // row so the edge cascade tombstones only this tenant's typed
-        // relations. Falls back to system scope if the row is already gone.
-        let cascade_scope = {
-            use brain_metadata::tables::memory::MEMORIES_TABLE;
-            use redb::ReadableTable;
-            wtxn.open_table(MEMORIES_TABLE)
-                .ok()
-                .and_then(|t| {
-                    t.get(&job.memory_id.to_be_bytes()).ok().flatten().map(|g| {
-                        let m = g.value();
-                        brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-                    })
-                })
-                .unwrap_or_else(|| {
-                    brain_metadata::RowScope::from_bytes(
-                        brain_core::NamespaceId::SYSTEM.raw(),
-                        [0u8; 16],
-                    )
-                })
+        let cascade_scope = memory_scope(&wtxn, job.memory_id);
+        // The memory's entity mentions move with its text. A read renders
+        // an entity from its live mentions, so until these are archived
+        // the entity names itself from a memory the tenant believes is
+        // forgotten, and no pass can collect the row.
+        //
+        // Before the edge cascade: the relation rows this archives are
+        // the ones the memory's `RELATION_BY_EVIDENCE` entries name, and
+        // the edge cascade removes those entries.
+        //
+        // A store with no entity key source is in the state a purged
+        // space is in — no tag is computable and no mention is readable,
+        // so the entity already renders no name and there is nothing to
+        // withdraw.
+        let entity_report = match metadata.entity_keys() {
+            Ok(keys) => Some(
+                entity_forget_memory(&wtxn, keys, cascade_scope, job.memory_id)
+                    .map_err(|e| WorkerError::Internal(format!("cascade mentions: {e}")))?,
+            ),
+            Err(_) => None,
         };
         let edge_summary =
             cascade_forget_to_edges(&wtxn, cascade_scope, job.memory_id, now_ns, undo)
@@ -269,6 +328,8 @@ impl ForgetCascadeWorker {
             None => 0,
         };
 
+        // Counts only. An entity's rendered name is tenant payload and
+        // never reaches a log.
         tracing::debug!(
             target: "brain_workers::forget_cascade",
             memory_id = ?job.memory_id,
@@ -281,6 +342,8 @@ impl ForgetCascadeWorker {
             substrate_unlinked = edge_summary.substrate_unlinked,
             relations_tombstoned = edge_summary.relations_tombstoned,
             relations_evidence_dropped = edge_summary.relations_evidence_dropped,
+            mentions_archived = entity_report.as_ref().map_or(0, |r| r.archived_mentions),
+            entities_unnamed = entity_report.as_ref().map_or(0, |r| r.unnamed.len()),
             "cascade applied",
         );
         Ok(())
@@ -292,12 +355,44 @@ impl ForgetCascadeWorker {
     /// structural no-op.
     fn revert_job(&self, ctx: &WorkerContext, job: &ForgetCascadeJob) -> Result<(), WorkerError> {
         let now_ns = job.forgot_at_unix_nanos.max(1);
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        let metadata = ctx
+            .ops
+            .executor
+            .stores
+            .sweep_targets()
+            .into_iter()
+            .find(|store| {
+                store
+                    .read_txn()
+                    .ok()
+                    .and_then(|rtxn| {
+                        rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                            .ok()
+                            .and_then(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten())
+                    })
+                    .is_some()
+            })
+            .ok_or_else(|| {
+                WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
+            })?;
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("revert write_txn: {e}")))?;
         let summary = cascade_revert_forget(&wtxn, job.memory_id, now_ns, PER_JOB_BATCH_CAP)
             .map_err(|e| WorkerError::Internal(format!("revert: {e}")))?;
+        // The archived mentions come back with the statements and
+        // relations. A restore that left them archived would hand back a
+        // live memory whose entity still renders no name derived from it
+        // — a half-restored state, inside a window whose whole promise is
+        // that the forget is reversible.
+        //
+        // After the statement and relation revert: the relation rows this
+        // un-archives are the ones the revert puts back into
+        // `RELATION_BY_EVIDENCE`. The mention set is the memory's own
+        // mention index, which the forward pass left intact.
+        let entity_report =
+            entity_forget_revert(&wtxn, memory_scope(&wtxn, job.memory_id), job.memory_id)
+                .map_err(|e| WorkerError::Internal(format!("revert mentions: {e}")))?;
         wtxn.commit()
             .map_err(|e| WorkerError::Internal(format!("revert commit: {e}")))?;
 
@@ -311,6 +406,8 @@ impl ForgetCascadeWorker {
         self.metrics
             .add_revert_relations_untombstoned(summary.relations_untombstoned);
 
+        // Counts only. An entity's rendered name is tenant payload and
+        // never reaches a log.
         tracing::debug!(
             target: "brain_workers::forget_cascade",
             memory_id = ?job.memory_id,
@@ -319,6 +416,7 @@ impl ForgetCascadeWorker {
             statements_untombstoned = summary.statements_untombstoned,
             relations_reverted = summary.relations_reverted,
             relations_untombstoned = summary.relations_untombstoned,
+            mentions_restored = entity_report.archived_mentions,
             skipped = summary.skipped,
             "cascade reverted",
         );
@@ -358,7 +456,7 @@ mod tests {
     use brain_core::{
         EntityId, ExtractorId as CoreExtractorId, MemoryId, MemoryKind, SessionId, SpaceId,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::{statement_create, statements_citing_memory};
     use brain_metadata::tables::memory::MemoryMetadata;
@@ -384,6 +482,8 @@ mod tests {
             SessionId::DEFAULT,
             /* arena_slot */ memory_id.slot(),
             memory_id.version(),
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             /* salience */ 0.5,
@@ -410,7 +510,17 @@ mod tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -441,7 +551,15 @@ mod tests {
     ) -> StatementId {
         let entries: Vec<EvidenceEntry> = evidence
             .iter()
-            .map(|(mid, c)| EvidenceEntry::from_parts(*mid, *c, NOW, CoreExtractorId::from(0)))
+            .map(|(mid, c)| {
+                EvidenceEntry::from_parts(
+                    *mid,
+                    brain_core::WriterIdentity::from_key_id(1),
+                    *c,
+                    NOW,
+                    CoreExtractorId::from(0),
+                )
+            })
             .collect();
         // Statement-level confidence reflects the seeded inline list so
         // re-derivation after FORGET is observably different (the
@@ -459,6 +577,9 @@ mod tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text("placeholder".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             stmt_conf,
             EvidenceRef::Inline(Box::new(SmallVec::from_vec(entries))),
             CoreExtractorId::from(0),
@@ -526,6 +647,10 @@ mod tests {
             undo,
         )
         .unwrap();
+        // Before the edge cascade, as in `apply_job`: the relation rows
+        // the mention archive reaches are the ones the edge cascade's
+        // `RELATION_BY_EVIDENCE` entries name.
+        entity_forget_memory(&wtxn, &fixture_keys(), __ts(), job.memory_id).unwrap();
         let _edge_summary =
             cascade_forget_to_edges(&wtxn, __ts(), job.memory_id, job.forgot_at_unix_nanos, undo)
                 .unwrap();
@@ -543,8 +668,136 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let summary =
             cascade_revert_forget(&wtxn, memory_id, now_unix_nanos, PER_JOB_BATCH_CAP).unwrap();
+        // After the statement and relation revert, as in `revert_job`.
+        entity_forget_revert(&wtxn, __ts(), memory_id).unwrap();
         wtxn.commit().unwrap();
         summary
+    }
+
+    /// The fixture key source every entity in these tests is sealed
+    /// under. Fixed, not random, so a tag computed in one transaction
+    /// matches one computed in the next.
+    fn fixture_keys() -> brain_metadata::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
+
+    /// An entity whose only mention comes from `memory`, recorded at
+    /// `at`. `make_entity` pins its mention to one memory, which is the
+    /// wrong shape for a test about which memory a name came from.
+    fn entity_named_by(db: &mut MetadataDb, name: &str, memory: MemoryId, at: u64) -> EntityId {
+        let id = EntityId::new();
+        let e = Entity::new_active(
+            id,
+            EntityType::PERSON_ID,
+            name.into(),
+            normalize_name(name),
+            NOW,
+        );
+        let wtxn = db.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &fixture_keys(),
+            __ts(),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            memory,
+            at,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    /// A second memory's spelling of an entity that already exists.
+    fn mention_from(db: &mut MetadataDb, id: EntityId, memory: MemoryId, at: u64, spelling: &str) {
+        let wtxn = db.write_txn().unwrap();
+        brain_metadata::entity_mention_record(
+            &wtxn,
+            &fixture_keys(),
+            id,
+            &brain_metadata::MentionWrite::named(
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                memory,
+                at,
+                spelling,
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// What a read renders the entity's name as: the earliest surviving
+    /// **live** mention. `None` is the entity unnamed.
+    fn rendered(db: &MetadataDb, id: EntityId) -> Option<String> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::entity_rendered_name(&rtxn, &fixture_keys(), id)
+            .unwrap()
+            .map(|n| n.canonical_name)
+    }
+
+    /// The name the entity can be restored to, archived mentions
+    /// included — what collection tests, and what an un-forget brings
+    /// back.
+    fn recoverable(db: &MetadataDb, id: EntityId) -> Option<String> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::entity_recoverable_name(&rtxn, &fixture_keys(), id)
+            .unwrap()
+            .map(|n| n.canonical_name)
+    }
+
+    /// Every mention row of one entity, archive flag included. The flag
+    /// is the mechanism; a name is only its consequence.
+    fn mention_rows(db: &MetadataDb, id: EntityId) -> Vec<brain_metadata::EntityMentionRow> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::entity_mentions(&rtxn, id).unwrap()
+    }
+
+    /// Whether the identity row is still there, which is whether the id
+    /// still resolves.
+    fn row_exists(db: &MetadataDb, id: EntityId) -> bool {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::entity_identity_get(&rtxn, id)
+            .unwrap()
+            .is_some()
+    }
+
+    /// Whether a spelling still finds a row through the uniqueness
+    /// index. A name tag is a keyed digest no data-key destruction
+    /// reaches, and its cover is that it dies with the row — so its
+    /// absence is the property, not the row's.
+    fn resolves_by_name(db: &MetadataDb, name: &str) -> Option<EntityId> {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::entity_lookup_by_name_tag(
+            &rtxn,
+            &fixture_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            name,
+        )
+        .unwrap()
+    }
+
+    /// Close the grace window on one memory: range-delete its archived
+    /// mentions and relation rows, then collect every entity left with
+    /// neither a recoverable mention nor a readable citation.
+    fn expire_grace(db: &mut MetadataDb, memory: MemoryId) -> brain_metadata::CollectionReport {
+        let wtxn = db.write_txn().unwrap();
+        let report =
+            brain_metadata::entity_forget_grace_expire(&wtxn, &fixture_keys(), __ts(), memory)
+                .unwrap();
+        wtxn.commit().unwrap();
+        report
+    }
+
+    fn soft_apply(memory_id: MemoryId, at: u64) -> ForgetCascadeJob {
+        ForgetCascadeJob {
+            memory_id,
+            mode: ForgetCascadeMode::Soft,
+            kind: ForgetCascadeKind::Apply,
+            forgot_at_unix_nanos: at,
+        }
     }
 
     #[test]
@@ -1041,5 +1294,204 @@ mod tests {
         }
         assert!(probeable(&pool, &survivor_object).contains(&survivor));
         assert!(probeable(&pool, &survivor_subject).contains(&survivor));
+    }
+
+    #[test]
+    fn a_forgotten_memorys_mentions_are_archived() {
+        let (_dir, mut db) = open_db();
+        let m = MemoryId::pack(0, 31, 1);
+        seed_memory(&mut db, m);
+        let id = entity_named_by(&mut db, "archive-alice", m, NOW);
+        assert_eq!(rendered(&db, id).as_deref(), Some("archive-alice"));
+
+        drive_cascade(
+            &mut db,
+            soft_apply(m, NOW + 1),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+
+        let rows = mention_rows(&db, id);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the archive is a state, not a removal: the mention row is still there"
+        );
+        assert!(
+            rows[0].is_archived(),
+            "a forgotten memory's mention is archived"
+        );
+        assert_eq!(
+            rendered(&db, id),
+            None,
+            "so the entity stops rendering a name derived from that memory"
+        );
+        assert_eq!(
+            recoverable(&db, id).as_deref(),
+            Some("archive-alice"),
+            "and the name is still restorable, which is why the row is not collected"
+        );
+        assert!(row_exists(&db, id));
+    }
+
+    #[test]
+    fn an_un_forget_inside_grace_restores_the_mention_exactly() {
+        let (_dir, mut db) = open_db();
+        let m = MemoryId::pack(0, 32, 1);
+        seed_memory(&mut db, m);
+        let id = entity_named_by(&mut db, "restore-alice", m, NOW);
+        let before = mention_rows(&db, id);
+
+        drive_cascade(
+            &mut db,
+            soft_apply(m, NOW + 1),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        assert!(mention_rows(&db, id)[0].is_archived());
+
+        drive_revert(&mut db, m, NOW + 2);
+
+        assert_eq!(
+            mention_rows(&db, id),
+            before,
+            "the un-forget restores the mention exactly: same key, same sealed \
+             spelling, same instant, same flags"
+        );
+        assert_eq!(
+            rendered(&db, id).as_deref(),
+            Some("restore-alice"),
+            "so a read renders the name the forget withdrew"
+        );
+    }
+
+    #[test]
+    fn a_row_with_no_readable_mention_becomes_collectable() {
+        let (_dir, mut db) = open_db();
+        let m = MemoryId::pack(0, 33, 1);
+        seed_memory(&mut db, m);
+        let id = entity_named_by(&mut db, "collect-alice", m, NOW);
+        assert_eq!(resolves_by_name(&db, "collect-alice"), Some(id));
+
+        drive_cascade(
+            &mut db,
+            soft_apply(m, NOW + 1),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        let report = expire_grace(&mut db, m);
+
+        assert_eq!(
+            report.deleted_mentions, 1,
+            "grace expiry range-deletes the archived mention"
+        );
+        assert_eq!(
+            report.collected,
+            vec![id],
+            "a row with neither a readable mention nor a readable citation is collected"
+        );
+        assert!(mention_rows(&db, id).is_empty());
+        assert!(!row_exists(&db, id), "its id stops resolving");
+        assert_eq!(
+            resolves_by_name(&db, "collect-alice"),
+            None,
+            "and the name tag dies with the row it sat on"
+        );
+    }
+
+    #[test]
+    fn an_entity_another_live_memory_mentions_keeps_its_name() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 34, 1);
+        let surviving = MemoryId::pack(0, 35, 1);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, surviving);
+        // The forgotten memory named it first, so it is the mention a
+        // read renders from until the forget archives it.
+        let id = entity_named_by(&mut db, "first-spelling", forgotten, NOW);
+        mention_from(&mut db, id, surviving, NOW + 1, "second-spelling");
+
+        drive_cascade(
+            &mut db,
+            soft_apply(forgotten, NOW + 2),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+
+        let rows = mention_rows(&db, id);
+        assert_eq!(rows.len(), 2);
+        let forgotten_row = rows
+            .iter()
+            .find(|r| r.memory_id_bytes == forgotten.to_be_bytes())
+            .expect("the forgotten memory's mention");
+        let surviving_row = rows
+            .iter()
+            .find(|r| r.memory_id_bytes == surviving.to_be_bytes())
+            .expect("the surviving memory's mention");
+        assert!(
+            forgotten_row.is_archived(),
+            "the forgotten memory's mention is archived"
+        );
+        assert!(
+            !surviving_row.is_archived(),
+            "another memory's mention is untouched"
+        );
+        assert_eq!(
+            rendered(&db, id).as_deref(),
+            Some("second-spelling"),
+            "the entity keeps a name, rendered from the earliest mention that survives"
+        );
+
+        let report = expire_grace(&mut db, forgotten);
+        assert!(
+            report.collected.is_empty(),
+            "a row another memory still names is not collected"
+        );
+        assert!(row_exists(&db, id));
+    }
+
+    #[test]
+    fn a_merge_redirect_is_kept_when_nothing_names_it() {
+        let (_dir, mut db) = open_db();
+        let forgotten = MemoryId::pack(0, 36, 1);
+        let surviving = MemoryId::pack(0, 37, 1);
+        seed_memory(&mut db, forgotten);
+        seed_memory(&mut db, surviving);
+        let survivor = entity_named_by(&mut db, "merge-survivor", surviving, NOW);
+        let merged = entity_named_by(&mut db, "merge-loser", forgotten, NOW + 1);
+        {
+            let wtxn = db.write_txn().unwrap();
+            brain_metadata::entity::merge::merge_entity(
+                &wtxn,
+                survivor,
+                merged,
+                0.9,
+                "duplicate".to_string(),
+                brain_metadata::entity::merge::MergeActor::System,
+                3600,
+                NOW + 2,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        drive_cascade(
+            &mut db,
+            soft_apply(forgotten, NOW + 3),
+            DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        );
+        let report = expire_grace(&mut db, forgotten);
+
+        // A merge leaves the merged entity's mentions where they are and
+        // reroutes its statements and relations onto the survivor, so
+        // the merged row ends up named by nothing and cited by nothing.
+        // It is kept anyway: the merged id resolves through it and an
+        // unmerge restores from it.
+        assert!(
+            report.kept_unnamed.contains(&merged),
+            "a merge redirect is kept, unnamed"
+        );
+        assert!(
+            !report.collected.contains(&merged),
+            "and is never collected"
+        );
+        assert!(row_exists(&db, merged), "the merged id goes on resolving");
+        assert!(row_exists(&db, survivor));
     }
 }

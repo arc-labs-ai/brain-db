@@ -40,8 +40,9 @@ use brain_protocol::codec::opcode::Opcode;
 /// What used to live here was the typed-graph admin range. `spec/` declared
 /// nine opcodes at `0x0170–0x0178` and exactly one of them —
 /// `ADMIN_LIST_PENDING_CONTRADICTIONS` (`0x0178`) — existed. The other eight
-/// have been removed from the spec rather than excused here; `0x0170–0x0177`
-/// are now documented as unallocated.
+/// have been removed from the spec rather than excused here. The merge-review
+/// trio at `0x0170–0x0172` was later implemented and the spec allocates it;
+/// `0x0173–0x0177` are documented as unallocated.
 ///
 /// One of the eight was not missing at all. `ADMIN_BACKFILL` was tabulated
 /// twice — at `0x0176` in the typed-graph admin range, where nothing
@@ -188,8 +189,8 @@ fn every_unimplemented_entry_is_actually_tabulated() {
 // ---------------------------------------------------------------------------
 
 /// `(lo, hi)` for every range the spec declares **reserved** or
-/// **unallocated**, from the one shape that is unambiguous to parse: a bullet
-/// naming a 4-hex-digit range in backticks.
+/// **unallocated**, read from the one shape that carries exactly one claim per
+/// line: a bullet naming a 4-hex-digit range.
 ///
 /// A full enum → spec check is not worth asserting (see the module docs: the
 /// spec declares opcodes in three shapes and only tables parse cleanly, so the
@@ -197,6 +198,17 @@ fn every_unimplemented_entry_is_actually_tabulated() {
 /// the subset that has no false positives: the spec states these ranges hold
 /// nothing, so an implemented opcode inside one is drift by the spec's own
 /// words, with no interpretation needed.
+///
+/// Every range on a matching bullet is collected, not only the first. A bullet
+/// naming two reserved ranges makes two claims, and reading one of them is the
+/// same silent skip this test exists to catch.
+///
+/// Bullets only, deliberately. Prose names ranges that are *allocated* in the
+/// same sentence as the word "unallocated" — `09_typed_graph_admin.md` has
+/// "Responses live at `0x01F0–0x01FF`; … `0x0173`–`0x0177` are unallocated" —
+/// so a line-wide read would report the response range as holding nothing.
+/// `03_opcodes.md` §3's bullet list is the spec's one-claim-per-line form, and
+/// one claim per line is what makes a claim checkable at all.
 fn reserved_ranges() -> Vec<(u16, u16, String)> {
     let mut out = Vec::new();
     let mut stack = vec![spec_dir()];
@@ -225,8 +237,8 @@ fn reserved_ranges() -> Vec<(u16, u16, String)> {
                 if !lowered.contains("reserved") && !lowered.contains("unallocated") {
                     continue;
                 }
-                if let Some(range) = parse_backticked_range(trimmed) {
-                    out.push((range.0, range.1, trimmed.to_string()));
+                for (lo, hi) in parse_ranges(trimmed) {
+                    out.push((lo, hi, trimmed.to_string()));
                 }
             }
         }
@@ -234,42 +246,76 @@ fn reserved_ranges() -> Vec<(u16, u16, String)> {
     out
 }
 
-/// Pulls `` `0x007A–0x007F` `` out of a bullet. Accepts an en dash or a
-/// hyphen, and requires both ends to be 4 hex digits so a prose mention of a
-/// single opcode is not read as a range.
-fn parse_backticked_range(line: &str) -> Option<(u16, u16)> {
-    // Every `?` here must stay inside a helper: used directly in the loop it
-    // returns from the whole function on the first chunk that does not parse,
-    // so a bullet's leading "- " would abort before the backticked range was
-    // ever reached. The floor test above is what caught that.
-    fn range_of(chunk: &str) -> Option<(u16, u16)> {
-        let normalized = chunk.replace(['\u{2013}', '\u{2014}'], "-");
-        let (lo, hi) = normalized.split_once('-')?;
-        let lo = lo.trim().strip_prefix("0x")?;
-        let hi = hi.trim().strip_prefix("0x")?;
-        if lo.len() != 4 || hi.len() != 4 {
-            return None;
-        }
-        let lo = u16::from_str_radix(lo, 16).ok()?;
-        let hi = u16::from_str_radix(hi, 16).ok()?;
-        (lo <= hi).then_some((lo, hi))
-    }
-
-    // Odd indices are the backticked spans.
-    line.split('`').skip(1).step_by(2).find_map(range_of)
+/// Pulls every `0x007A–0x007F` out of a bullet, in backticks or not. Accepts
+/// an en dash or a hyphen, and requires both ends to be 4 hex digits so a
+/// prose mention of a single opcode is not read as a range.
+///
+/// Backticks are stripped before the scan rather than used as the delimiter.
+/// They *were* the delimiter, and that is why the range check was dead: in
+/// `03_opcodes.md` §3 the substrate bullets wrote their ranges in backticks
+/// and the typed-graph bullets did not, so every typed-graph reserved claim
+/// parsed as nothing and the whole `0x01xx` namespace went unchecked —
+/// including the bullet that called `0x0170–0x0177` reserved while three
+/// implemented opcodes sat inside it. Markdown formatting does not get to
+/// decide what this test reads.
+fn parse_ranges(line: &str) -> Vec<(u16, u16)> {
+    let normalized = line.replace(['\u{2013}', '\u{2014}'], "-").replace('`', "");
+    normalized
+        .split_whitespace()
+        .filter_map(|token| {
+            // A range can close a clause or a parenthesis:
+            // `(server-bound, 0x007D-0x007F) — reserved`.
+            let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let (lo, hi) = token.split_once('-')?;
+            let lo = lo.strip_prefix("0x")?;
+            let hi = hi.strip_prefix("0x")?;
+            if lo.len() != 4 || hi.len() != 4 {
+                return None;
+            }
+            let lo = u16::from_str_radix(lo, 16).ok()?;
+            let hi = u16::from_str_radix(hi, 16).ok()?;
+            (lo <= hi).then_some((lo, hi))
+        })
+        .collect()
 }
+
+/// Minimum number of reserved ranges the spec must declare per opcode
+/// namespace, keyed by the namespace byte.
+///
+/// A single global floor is the exact shape that let the defect through: the
+/// two substrate bullets alone satisfied `>= 2`, so all four typed-graph
+/// reserved bullets could parse as nothing and the range check below stayed
+/// green while the `0x01xx` namespace went entirely unread. A floor per
+/// namespace cannot be met by a neighbour, so a namespace whose bullets stop
+/// parsing fails on its own account.
+///
+/// Lower a number only together with the bullet that accounted for it:
+/// substrate `0x007D–0x007F` and `0x00FD–0x00FE` (§3 of `03_opcodes.md`), and
+/// typed-graph `0x0100–0x010F`, `0x0110–0x011F`, `0x0173–0x0177` and
+/// `0x0180–0x018F`.
+const RESERVED_RANGE_FLOOR: &[(u16, usize)] = &[(0x00, 2), (0x01, 4)];
 
 #[test]
 fn the_spec_declares_reserved_ranges_we_can_read() {
-    // The same floor as above: without this, the assertion below passes
-    // against an empty set.
-    let ranges = reserved_ranges();
-    assert!(
-        ranges.len() >= 2,
-        "only {} reserved ranges parsed out of the spec (expected >=2). The \
-         bullet format changed, so the check below is vacuous.",
-        ranges.len()
-    );
+    // The same floor as above, counted per namespace: without it the check
+    // below passes against an empty set, and with a global count it passes
+    // against a set that is empty for one whole namespace.
+    let mut per_namespace: BTreeMap<u16, usize> = BTreeMap::new();
+    for (lo, _, _) in reserved_ranges() {
+        *per_namespace.entry(lo >> 8).or_default() += 1;
+    }
+    for (namespace, floor) in RESERVED_RANGE_FLOOR {
+        let found = per_namespace.get(namespace).copied().unwrap_or(0);
+        assert!(
+            found >= *floor,
+            "only {found} reserved range(s) parsed in the {namespace:#04x}xx \
+             opcode namespace (expected >= {floor}). A reserved claim the \
+             parser cannot read is a claim nothing checks, so \
+             `no_implemented_opcode_sits_in_a_range_the_spec_calls_reserved` \
+             is now blind to part of that namespace. Fix the bullet or the \
+             parser — do not lower the floor."
+        );
+    }
 }
 
 #[test]

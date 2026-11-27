@@ -28,7 +28,8 @@ use brain_llm::{
 };
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::{JudgeError, JudgeFuture, JudgeVerdict, StatementJudge};
+use brain_metadata::statement::{JudgeError, JudgeVerdict};
+use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::LlmCacheDb;
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
@@ -540,12 +541,17 @@ impl LlmExtractor {
     /// tenant's statements is billed to that tenant's key, the same as the
     /// extraction that produced them. Without this the judge would quietly run
     /// on the house key while extraction ran on the tenant's.
+    ///
+    /// `keys` opens the mentions the prompt names the pair's entities by. A
+    /// subject whose entities are all unnamed is judged on ids, because the
+    /// spellings are sealed under keys this caller does not hold.
     pub async fn judge_supersedes_call(
         &self,
         namespace: &str,
         new: &Statement,
         existing: &Statement,
         rtxn: &ReadTransaction,
+        keys: &dyn EntityKeys,
     ) -> Result<JudgeVerdict, JudgeError> {
         let Some(inner) = self.inner.as_ref() else {
             return Err(JudgeError::Transport(
@@ -553,9 +559,9 @@ impl LlmExtractor {
             ));
         };
 
-        let new_human = render_statement_human_readable(new, rtxn)
+        let new_human = render_statement_human_readable(new, rtxn, keys)
             .map_err(|e| JudgeError::Transport(format!("render new statement: {e}")))?;
-        let old_human = render_statement_human_readable(existing, rtxn)
+        let old_human = render_statement_human_readable(existing, rtxn, keys)
             .map_err(|e| JudgeError::Transport(format!("render existing statement: {e}")))?;
 
         let user_body = format!(
@@ -658,16 +664,21 @@ pub(super) fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
 }
 
 /// Render a [`Statement`] into a one-line human-readable phrase using
-/// the subject's canonical name and the predicate's qname. Used by
-/// the judge to give the LLM a stable, terse rendering of the pair.
+/// the name its subject's earliest surviving mention carries and the
+/// predicate's qname. Used by the judge to give the LLM a stable, terse
+/// rendering of the pair.
+///
+/// An entity with no readable mention renders as its id: it is unnamed,
+/// and there is no name column to fall back to.
 fn render_statement_human_readable(
     s: &Statement,
     rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
 ) -> Result<String, String> {
     let subject = match s.subject {
-        SubjectRef::Entity(eid) => match entity_get(rtxn, eid) {
-            Ok(Some(e)) => e.canonical_name,
-            Ok(None) => format!("entity:{eid:?}"),
+        SubjectRef::Entity(eid) => match entity_get(rtxn, keys, eid) {
+            Ok(Some(e)) if !e.canonical_name.is_empty() => e.canonical_name,
+            Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get: {e}")),
         },
         SubjectRef::Memory(mid) => format!("memory:{mid:?}"),
@@ -679,9 +690,9 @@ fn render_statement_human_readable(
         Err(e) => return Err(format!("predicate_get: {e}")),
     };
     let object = match &s.object {
-        StatementObject::Entity(eid) => match entity_get(rtxn, *eid) {
-            Ok(Some(e)) => e.canonical_name,
-            Ok(None) => format!("entity:{eid:?}"),
+        StatementObject::Entity(eid) => match entity_get(rtxn, keys, *eid) {
+            Ok(Some(e)) if !e.canonical_name.is_empty() => e.canonical_name,
+            Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get(object): {e}")),
         },
         StatementObject::Value(v) => render_value(v),
@@ -699,21 +710,6 @@ fn render_value(v: &StatementValue) -> String {
         StatementValue::Bool(b) => b.to_string(),
         StatementValue::UnixNanos(n) => format!("unix_ns:{n}"),
         StatementValue::Blob(b) => format!("<blob:{}>", b.len()),
-    }
-}
-
-impl StatementJudge for LlmExtractor {
-    fn judge_supersedes<'a>(
-        &'a self,
-        namespace: &'a str,
-        new_stmt: &'a Statement,
-        existing_stmt: &'a Statement,
-        rtxn: &'a ReadTransaction,
-    ) -> JudgeFuture<'a> {
-        Box::pin(async move {
-            self.judge_supersedes_call(namespace, new_stmt, existing_stmt, rtxn)
-                .await
-        })
     }
 }
 

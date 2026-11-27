@@ -16,6 +16,7 @@ fn scope_bytes(write: &Write) -> (u32, [u8; 16]) {
 /// Apply [`Phase::SpaceCreate`].
 pub fn apply_space_create(
     wtxn: &WriteTransaction,
+    space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -30,6 +31,7 @@ pub fn apply_space_create(
     let (ns, space) = scope_bytes(write);
     let (_, created) = brain_metadata::space_create(
         wtxn,
+        space_keys,
         ns,
         space,
         space_string.clone(),
@@ -40,25 +42,45 @@ pub fn apply_space_create(
     Ok(PhaseAck::SpaceCreated { created })
 }
 
-/// Apply [`Phase::SpaceDelete`] — removes the registry rows. The underlying
-/// memory/graph cascade is the handler's job (it drives FORGET tombstones).
+/// Apply [`Phase::SpaceDelete`] — physically erases the caller's complete
+/// space-owned metadata graph and registry rows.
+/// `space_keys` is the store's own key source. `space_purge` destroys the
+/// space key before it releases a single row, so a purge handed anything but
+/// the real keystore would release the directory while the key that decrypts
+/// every backup of it lived on — strictly weaker than the key destruction a
+/// purge is offered as an alternative to. The instant is the write's own,
+/// because the destruction is a record in the signed destruction log and a
+/// zero would file a real destruction at the epoch.
+///
+/// `aids` is the store's retrieval-aid cache (§2's `aids.cache`). The purge
+/// drops it first, before anything is released: the aid vectors are plaintext
+/// and the space key is already gone by then, so an aid left behind would be
+/// readable content under a destroyed key. `None` is a cold cache and there
+/// is nothing to reach.
 pub fn apply_space_delete(
     wtxn: &WriteTransaction,
+    aids: Option<&brain_metadata::AidsCache>,
+    space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
-    let Phase::SpaceDelete { .. } = phase else {
+    let Phase::SpaceDelete { at_unix_nanos } = phase else {
         return Err(ApplyError::PhaseMisShape("expected SpaceDelete"));
     };
     let (ns, space) = scope_bytes(write);
-    let existed = brain_metadata::space_delete_registry(wtxn, ns, space)
-        .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
-    Ok(PhaseAck::SpaceDeleted { existed })
+    let report =
+        brain_metadata::space_purge(wtxn, aids, space_keys, ns, space, at_unix_nanos / 1_000_000)
+            .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
+    Ok(PhaseAck::SpaceDeleted {
+        existed: report.existed,
+        memories_purged: report.memories,
+    })
 }
 
 /// Apply [`Phase::SessionCreate`].
 pub fn apply_session_create(
     wtxn: &WriteTransaction,
+    space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -73,6 +95,7 @@ pub fn apply_session_create(
     let (ns, space) = scope_bytes(write);
     let (_, created) = brain_metadata::session_create(
         wtxn,
+        space_keys,
         ns,
         space,
         session_id.raw(),
@@ -114,7 +137,7 @@ mod tests {
     fn apply(db: &MetadataDb, phase: Phase, space: SpaceId, ns: NamespaceId) -> PhaseAck {
         let w = write_for(phase.clone(), space, ns);
         let wtxn = db.write_txn().unwrap();
-        let ack = dispatch(&wtxn, &phase, &w).unwrap();
+        let ack = dispatch(&wtxn, db, &phase, &w).unwrap();
         wtxn.commit().unwrap();
         ack
     }
@@ -124,7 +147,16 @@ mod tests {
     #[test]
     fn space_and_session_create_list_delete_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        // A keyless store mints no space key, so `space_create` refuses and
+        // the round trip never reaches the rows under test.
+        let mut db = MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        db.set_space_keys(std::sync::Arc::new(
+            brain_metadata::registry::keys::InMemorySpaceKeys::new(),
+        ));
+        db.set_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
+        let db = db;
         let ns = NamespaceId::from(3);
         let space = SpaceId::from([0x9A; 16]);
 
@@ -205,7 +237,7 @@ mod tests {
         // SPACE_DELETE removes the space registry row.
         assert!(matches!(
             apply(&db, Phase::SpaceDelete { at_unix_nanos: 500 }, space, ns),
-            PhaseAck::SpaceDeleted { existed: true }
+            PhaseAck::SpaceDeleted { existed: true, .. }
         ));
         {
             let r = db.read_txn().unwrap();

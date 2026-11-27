@@ -72,15 +72,19 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
+    // The store the LINK lands in: edges and memory rows belong to the
+    // caller's namespace, not to the shard.
+    let metadata = brain_ops::test_support::default_tenant_store(&ctx);
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
+        ctx,
         metadata,
         _tempdir: tempdir,
     }

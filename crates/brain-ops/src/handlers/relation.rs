@@ -69,7 +69,11 @@ const TRAVERSE_MAX_NODES: u32 = 1000;
 /// Fail-closed: a missing row or read error denies.
 fn relation_id_in_caller_scope(ctx: &OpsContext, id: RelationId) -> bool {
     use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
-    let Ok(rtxn) = ctx.executor.metadata.read_txn() else {
+    let Ok(rtxn) = ctx
+        .executor
+        .tenant_store()
+        .and_then(|store| store.read_txn().map_err(Into::into))
+    else {
         return false;
     };
     let Ok(t) = rtxn.open_table(RELATION_METADATA_TABLE) else {
@@ -128,7 +132,7 @@ pub async fn handle_relation_create(
     let (resolved_ty, resolved_is_symmetric, intern_hint) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -209,6 +213,10 @@ pub async fn handle_relation_create(
     let phase = Phase::UpsertRelation {
         id: new_id,
         ty: resolved_ty,
+        // The edge belongs to the subject whose memory asserted it. A
+        // delegated request names none, and its properties are then refused
+        // rather than sealed under the delegating credential.
+        subject: ctx.caller_subject,
         session: brain_core::SessionId::from(req.session_id),
         from: EntityId::from(req.from_entity),
         to: EntityId::from(req.to_entity),
@@ -270,7 +278,7 @@ pub async fn handle_relation_get(
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -329,7 +337,7 @@ pub async fn handle_relation_supersede(
     let rt = {
         let wtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let active_version = schema_active_wtxn(&wtxn, DeclScope::space(namespace, caller_space))
@@ -416,6 +424,7 @@ pub async fn handle_relation_supersede(
     let phase = Phase::Supersede {
         target: SupersedeTarget::Relation(old_id),
         replacement: SupersedeReplacement::Relation(Box::new(new_relation)),
+        subject: ctx.caller_subject,
         at_unix_nanos: now,
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
@@ -441,7 +450,7 @@ pub async fn handle_relation_supersede(
     let version = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let new = relation_get(&rtxn, new_id)
@@ -619,7 +628,7 @@ fn run_list(
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -811,7 +820,7 @@ pub async fn handle_relation_traverse(
     let caller_space: [u8; 16] = ctx.executor.caller_space.into();
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -972,24 +981,18 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
         .ok_or_else(|| OpError::InvalidRequest("relation_type missing ':' separator".into()))
 }
 
-/// Decode the wire `EvidenceRefWire` into the inline `Vec<MemoryId>`
-/// shape the unified `Phase::UpsertRelation` carries. Overflow form is
-/// not supported for relations in v1.
+/// Decode the wire evidence list into the `Vec<MemoryId>` shape the unified
+/// `Phase::UpsertRelation` carries.
 fn evidence_memories_from_create(
     req: &RelationCreateRequest,
 ) -> Result<Vec<brain_core::MemoryId>, OpError> {
-    use brain_protocol::evidence_ref_from_wire;
+    use brain_protocol::evidence_memory_ids_from_wire;
 
-    let evidence = evidence_ref_from_wire(&req.evidence)
-        .map_err(|e| OpError::InvalidRequest(format!("evidence decode: {e}")))?;
-    match evidence {
-        brain_core::EvidenceRef::Inline(entries) => {
-            Ok(entries.iter().map(|e| e.memory_id).collect())
-        }
-        brain_core::EvidenceRef::Overflow(_) => Err(OpError::InvalidRequest(
-            "RELATION evidence overflow not supported in v1".into(),
-        )),
-    }
+    // A relation cites memories and nothing else — no per-entry writer,
+    // confidence or extractor — so the ids are taken directly rather than
+    // through entries that would need a writer only to be discarded.
+    evidence_memory_ids_from_wire(&req.evidence)
+        .map_err(|e| OpError::InvalidRequest(format!("evidence decode: {e}")))
 }
 
 fn build_relation_from_create(
@@ -1100,22 +1103,15 @@ fn hash_relation_tombstone_request(req: &RelationTombstoneRequest) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// Fold the wire `EvidenceRefWire` discriminant + inline entries into the
-/// running BLAKE3 state. Mirrors the inline-vs-overflow split decoded by
-/// `evidence_ref_from_wire`.
+/// Fold the wire evidence list into the running BLAKE3 state.
+///
+/// The `inline:` tag is kept although the wire carries only a list: it is part
+/// of the idempotency key every stored replay was hashed under.
 fn hash_evidence_ref(h: &mut blake3::Hasher, ev: &brain_protocol::EvidenceRefWire) {
-    use brain_protocol::EvidenceRefWire;
-    match ev {
-        EvidenceRefWire::Inline(entries) => {
-            h.update(b"inline:");
-            for e in entries {
-                h.update(e);
-            }
-        }
-        EvidenceRefWire::Overflow(id) => {
-            h.update(b"overflow:");
-            h.update(id);
-        }
+    let brain_protocol::EvidenceRefWire::Inline(entries) = ev;
+    h.update(b"inline:");
+    for e in entries {
+        h.update(e);
     }
 }
 
@@ -1203,6 +1199,32 @@ fn map_relation_op_error(err: RelationOpError) -> OpError {
         RelationOpError::RelationTypeOp(e) => OpError::from(e),
         RelationOpError::EntityOp(e) => {
             OpError::Internal(format!("entity op forwarded from relation_ops: {e}"))
+        }
+        // A hierarchy edge decides contradiction for the whole namespace,
+        // so the walk's refusals are the caller's to fix: an edge that
+        // would close a cycle names both endpoints, and a type declared a
+        // hierarchy below ASSERTED names the tier. Only the walk's own
+        // failures are the engine's.
+        // A property blob needs a contributing subject to seal it under, and
+        // a subject's data key to do the sealing. Both are the caller's to
+        // fix: send the write on a channel that names a subject, or send no
+        // properties.
+        RelationOpError::Properties(e) => OpError::InvalidRequest(e.to_string()),
+        RelationOpError::Hierarchy(e) => {
+            use brain_metadata::schema::hierarchy::HierarchyError as H;
+            match &e {
+                H::WouldCloseCycle { .. } | H::AlreadyCyclic { .. } | H::TierTooLow { .. } => {
+                    OpError::InvalidRequest(e.to_string())
+                }
+                H::NotFound(id) => OpError::NotFound {
+                    what: "relation_type",
+                    detail: format!("{id:?}"),
+                },
+                H::SearchTooLarge(_) => OpError::PermanentFault(e.to_string()),
+                H::Storage(_) | H::Table(_) | H::KeyDecode(_) => {
+                    OpError::Internal(format!("hierarchy: {e}"))
+                }
+            }
         }
     }
 }
@@ -1450,7 +1472,12 @@ mod supersession_walk_tests {
                 .open_table(RELATION_METADATA_TABLE)
                 .expect("relation metadata table");
             for (r, next) in rows {
-                let mut metadata = metadata_from_relation(r, scope);
+                let mut metadata = metadata_from_relation(
+                    r,
+                    scope,
+                    &brain_metadata::tables::relation::RelationAttribution::Unattributed,
+                )
+                .expect("a relation with no properties needs no subject");
                 metadata.superseded_by_bytes = next.map(|id| id.to_bytes());
                 table
                     .insert(&r.id.to_bytes(), &metadata)

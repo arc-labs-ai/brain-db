@@ -601,15 +601,25 @@ curl -s -X DELETE http://127.0.0.1:9092/v1/api-keys/<key-hash-hex> \
 
 `permissions` is either a list of names or a raw `u32` bitfield. Names are matched case-insensitively and cover **exactly twelve** values — the single bits `ENCODE`, `RECALL`, `FORGET`, `LINK`, `SCHEMA_UPLOAD`, `ADMIN`, `ACT_AS`, `LLM_CREDENTIAL`, plus the bundles `STANDARD_SPACE`, `READ_ONLY`, `READ_WRITE` and `FULL` (`crates/brain-server/src/admin/handlers/api_keys.rs:72-98`). An unknown name is refused rather than silently dropped — there is **no `SUBSCRIBE` permission**, so naming one is a `400`.
 
-The body's whole field set is `space_id_hex` and `namespace` (required),
-`permissions`, and the optional `org_id_hex`, `user_id_hex`, `may_act` and
-`service_principal` (`crates/brain-server/src/admin/handlers/api_keys.rs:30-62`).
+The body's whole field set is `namespace` and `permissions` (required),
+**exactly one** of `space` or `space_id_hex`, and the optional `org_id_hex`,
+`user_id_hex`, `may_act` and `service_principal` (`MintBody` in
+`crates/brain-server/src/admin/handlers/api_keys.rs`). `space` is the structured
+space string, which the server folds into the 16-byte id with the same
+derivation `act_as` uses, so an operator never computes a UUIDv5 by hand;
+`space_id_hex` names that id directly. Supplying both, or neither, is refused.
+The **nil space id is refused** either way — "nil space id is reserved and a key
+must name a real space" — because the all-zero id is byte-identical in every
+namespace and so can never be the half that separates tenants.
+`org_id_hex` is a reserved audit tag only; it carries no identity or
+authorization meaning.
 The reply carries the raw secret once and never again — capture it at mint, because
 it is unrecoverable afterwards.
 
 **There is no `agent` field and no `user` field on the mint body.** A key names
-a space, and the space is the identity; `user_id_hex` is a 16-byte audit tag,
-not a name. The body is not `deny_unknown_fields`, so an invented `"agent"` key
+a space, and the space is the identity; `user_id_hex` and `org_id_hex` are
+16-byte audit tags, not identity or authorization fields. The body is not
+`deny_unknown_fields`, so an invented `"agent"` key
 is silently ignored rather than refused — which is why it is worth stating.
 
 #### The `ACT_AS` permission and the `may_act` allowlist

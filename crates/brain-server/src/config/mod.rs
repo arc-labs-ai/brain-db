@@ -119,10 +119,10 @@ pub struct Config {
     /// Cross-encoder rerank capability. **Defaults to disabled**
     /// (`default_rerank_enabled() == false`).
     ///
-    /// While disabled, an opt-in rerank request hard-fails with
-    /// `CapabilityNotEnabled` rather than silently falling back to RRF, so a
-    /// caller is told the capability is off instead of quietly getting
-    /// different results. `GET_CAPABILITIES` reports `rerank: false`.
+    /// While disabled, every recall orders by RRF alone and no request is
+    /// refused — rerank has no per-request toggle. `GET_CAPABILITIES`
+    /// reports `rerank: false`, which is how a caller knows whether the
+    /// results it holds were reranked.
     ///
     /// Not part of the current release. The published image carries no
     /// cross-encoder model, and `enabled = true` without one is a fatal
@@ -145,11 +145,6 @@ pub struct Config {
     pub index: IndexConfig,
     #[serde(default)]
     pub retrieval: RetrievalConfig,
-    /// Deploy-time precision-decision tuning (calibrated selective shaping of
-    /// the RECALL answer). Every field defaults to a no-op, so the section may
-    /// be omitted and an uncalibrated deploy shapes nothing.
-    #[serde(default)]
-    pub precision: PrecisionConfig,
     #[serde(default)]
     pub monitoring: MonitoringConfig,
     /// Operator admin-plane config. The admin HTTP listener (key mint /
@@ -173,6 +168,87 @@ pub struct Config {
     /// loopback is.
     #[serde(default)]
     pub egress: EgressConfig,
+    /// Where the key material under this deployment's key-encryption key
+    /// lives: every space key, every subject data key, every row-key
+    /// wrapping, and the signed destruction log they are opened against.
+    ///
+    /// Section may be omitted, and omitted the deployment holds **no key
+    /// material**: it provisions no space, mints no key and refuses the
+    /// entity graph, naming that cause. Nothing is generated to stand in for
+    /// it — a deletion guarantee that cannot be honoured must not be offered.
+    #[serde(default)]
+    pub keystore: KeystoreConfig,
+}
+
+/// `[keystore]` TOML section — where the key tree below the deployment KEK
+/// lives, and where a destruction is recorded before it becomes an absence.
+///
+/// Three things are configured, in the shape `kek_file` already uses: the
+/// keystore directory, the write-once replica the destruction log is
+/// replicated to, and the Ed25519 seed the engine signs destruction records
+/// with.
+///
+/// **The key-encryption key is the deployment's existing one**, not a fourth
+/// knob: `[llm.credentials] kek` when set, else the key file `kek_file`
+/// creates in the data directory. One deployment has one KEK, and a second
+/// one would mean two roots of trust where the design names a single key
+/// above the space keys. The knob's name predates this use and reads as
+/// though it covered only provider credentials; it does not, and an operator
+/// who rotates it rotates what wraps every space key.
+///
+/// `dir` unset is the no-key-material state, and it is a refusal rather than
+/// a default: the entity graph is unavailable and every space provisioning
+/// is refused, loudly, at startup. `dir` set with `replica_dir` unset is a
+/// configuration error, not a weaker mode — a destruction is a record in
+/// write-once storage before it is an absence in the keystore, so a keystore
+/// with nowhere to replicate to could not honour an erasure.
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KeystoreConfig {
+    /// Directory holding this deployment's keystore files, one per
+    /// namespace. Override with `BRAIN__KEYSTORE__DIR`.
+    ///
+    /// Unset: the deployment holds no key material.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+
+    /// Directory the destruction log is replicated to, under custody the
+    /// engine does not hold. Append-only: a record there cannot be deleted
+    /// by the party the proof is against.
+    ///
+    /// A local directory is as much as a filesystem can enforce against the
+    /// operator who owns it; separate custody in a deployment is an
+    /// immutable bucket with a retention lock, and reaching one is an
+    /// operator's mount, not a dependency of this process.
+    #[serde(default)]
+    pub replica_dir: Option<PathBuf>,
+
+    /// The destruction log's Ed25519 signing seed, as 64 hex characters.
+    /// Override with `BRAIN__KEYSTORE__SIGNING_SEED`.
+    ///
+    /// Unset, the seed is loaded from — or created in — `dir`, exactly as
+    /// the key-encryption key is loaded from or created in the data
+    /// directory. The signature is what separates a destruction record from
+    /// the operator's own note about their own conduct, so a seed that
+    /// changed between restarts would make every earlier receipt
+    /// unverifiable.
+    #[serde(default)]
+    pub signing_seed: Option<String>,
+}
+
+/// Redact the signing seed: it is what lets anything sign a destruction
+/// record in this engine's name.
+impl std::fmt::Debug for KeystoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeystoreConfig")
+            .field("dir", &self.dir)
+            .field("replica_dir", &self.replica_dir)
+            .field(
+                "signing_seed",
+                &self.signing_seed.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// `[llm]` TOML section. The default model id for every LLM consumer in
@@ -378,7 +454,6 @@ pub struct ShardConfig {
     pub arena_capacity_bytes: u64,
     #[serde(deserialize_with = "deserialize_human_bytes")]
     pub wal_segment_size_bytes: u64,
-    pub wal_retention_segments: u32,
     /// Bytes the WAL group-commit batch accumulates before it flushes, and
     /// with it how many requests one shard admits and dispatches at once
     /// (`wal_batch_bytes / 4 KiB`, never below two).
@@ -469,8 +544,9 @@ pub struct OpenaiEmbedderConfig {
     /// Must be [`brain_embed::VECTOR_DIM`]. The arena slot, `memory_vectors`,
     /// the HNSW graph and the `ENCODE_VECTOR_DIRECT` wire contract are all
     /// built for that width, so another value is refused at load rather than
-    /// failing every write. Whether the endpoint honours it is not taken on
-    /// trust: it is measured by the startup probe.
+    /// failing every write. A width the named model does not answer in is
+    /// refused at load too, naming the set it does. Whether the endpoint
+    /// honours it is not taken on trust: it is measured by the startup probe.
     #[serde(default = "default_embedder_dimensions")]
     pub dimensions: u32,
 
@@ -570,12 +646,17 @@ impl OpenaiEmbedderConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+/// `[embedder]` TOML section. The one endpoint this deployment embeds
+/// through, selected by `kind`.
+///
+/// One variant, and still a tagged enum: `kind` is the key an operator
+/// writes, so it is the key a refusal has to name. A deployment that asks
+/// for a kind this engine does not serve is refused at load with what it
+/// must do instead, because the arena binds its embedding model on first
+/// boot and there is no other kind of embedder to fall back to.
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum EmbedderConfig {
-    /// Directory name or absolute path of the built-in model.
-    Local(LocalEmbedderConfig),
-
     /// The one OpenAI-compatible endpoint this deployment embeds through.
     ///
     /// **Declaring one on a deployment that already holds data refuses every
@@ -589,85 +670,61 @@ pub enum EmbedderConfig {
     Openai(OpenaiEmbedderConfig),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LocalEmbedderConfig {
-    pub model: String,
+/// The only `kind` this engine serves.
+pub const EMBEDDER_KIND: &str = "openai";
+
+/// What an operator who named another `kind` is told, and what they must do.
+///
+/// Serde's own wording for an unknown variant names the kinds it expected and
+/// stops there, which leaves an operator migrating a deployment with nothing
+/// to act on: the engine embeds through an endpoint, and a data set already
+/// bound to a vector space cannot simply be pointed at another one.
+fn unknown_embedder_kind(kind: &str) -> String {
+    format!(
+        "`[embedder] kind = \"{kind}\"` is not served; the only embedder is \
+         `kind = \"{EMBEDDER_KIND}\"`, an OpenAI-compatible endpoint declared with \
+         `base_url`, `model` and one of `key_env` or `key_file`. A deployment that \
+         already holds data is bound to the vector space its first boot measured, so \
+         point this one at an endpoint serving that space, or start from a fresh data \
+         directory and re-embed."
+    )
+}
+
+impl<'de> Deserialize<'de> for EmbedderConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let mut table = toml::Table::deserialize(deserializer)?;
+        let kind = table
+            .remove("kind")
+            .ok_or_else(|| {
+                D::Error::custom(format!(
+                    "`[embedder]` names no `kind`; set `kind = \"{EMBEDDER_KIND}\"` and \
+                     declare the endpoint it embeds through"
+                ))
+            })?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| D::Error::custom("`[embedder] kind` must be a string"))?;
+        if kind != EMBEDDER_KIND {
+            return Err(D::Error::custom(unknown_embedder_kind(&kind)));
+        }
+        OpenaiEmbedderConfig::deserialize(toml::Value::Table(table))
+            .map(Self::Openai)
+            .map_err(D::Error::custom)
+    }
 }
 
 impl EmbedderConfig {
-    /// The model directory name for local embedding, or the endpoint model id
-    /// for hosted embedding.
+    /// The endpoint's model id, as that endpoint spells it.
     #[must_use]
     pub fn model(&self) -> &str {
         match self {
-            Self::Local(cfg) => &cfg.model,
             Self::Openai(cfg) => &cfg.model,
         }
-    }
-}
-
-impl EmbedderConfig {
-    /// Whether this deployment embeds on the shard's own CPU.
-    #[must_use]
-    pub fn is_local(&self) -> bool {
-        match self {
-            Self::Local(_) => true,
-            Self::Openai(_) => false,
-        }
-    }
-    /// Resolve the on-disk directory containing the embedding model
-    /// files (`config.json`, `tokenizer.json`, `model.safetensors`).
-    ///
-    /// Priority cascade:
-    ///   1. `BRAIN_EMBED_MODEL_DIR` env var if set (must be absolute).
-    ///   2. `self.model` if it starts with `/` (absolute path literal).
-    ///   3. `$XDG_DATA_HOME/brain/models/<self.model>` (XDG default).
-    ///   4. `~/.local/share/brain/models/<self.model>` (last resort).
-    ///
-    /// Path resolution only; existence checks belong to the loader. The
-    /// env-override slot lets devs point at any local checkout without
-    /// editing TOML; the XDG default keeps the no-config first-run
-    /// experience clean.
-    pub fn resolve_model_dir(&self) -> Result<PathBuf, ConfigError> {
-        self.resolve_model_dir_with(&|k| std::env::var(k).ok())
-    }
-
-    /// Same as [`Self::resolve_model_dir`] but reads env via the supplied
-    /// closure so tests can drive the cascade without touching the
-    /// global process environment.
-    pub fn resolve_model_dir_with<F>(&self, env: &F) -> Result<PathBuf, ConfigError>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        if let Some(env_path) = env("BRAIN_EMBED_MODEL_DIR") {
-            let p = PathBuf::from(env_path);
-            if !p.is_absolute() {
-                return Err(ConfigError::Invariant(format!(
-                    "BRAIN_EMBED_MODEL_DIR must be an absolute path; got {}",
-                    p.display()
-                )));
-            }
-            return Ok(p);
-        }
-        let model = self.model();
-        if model.starts_with('/') {
-            return Ok(PathBuf::from(model));
-        }
-        if let Some(xdg) = env("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(xdg).join("brain").join("models").join(model));
-        }
-        if let Some(home) = env("HOME") {
-            return Ok(PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("brain")
-                .join("models")
-                .join(model));
-        }
-        Err(ConfigError::Invariant(format!(
-            "cannot resolve model directory for '{model}': set BRAIN_EMBED_MODEL_DIR or HOME",
-        )))
     }
 }
 
@@ -839,6 +896,12 @@ pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
     pub consolidation_interval_sec: Option<u64>,
     pub hnsw_maintenance_interval_sec: Option<u64>,
+    /// Cadence of the per-space HNSW graph build. A marked space waits at
+    /// most this long for its own graph, so it is the degraded window a cold
+    /// large tenant sees — separate from the rebuild decision's cadence
+    /// because construction is bursty and finite where a rebuild decision is
+    /// periodic.
+    pub space_graph_warm_interval_sec: Option<u64>,
     pub idempotency_cleanup_interval_sec: Option<u64>,
     pub slot_reclamation_interval_sec: Option<u64>,
     pub wal_retention_interval_sec: Option<u64>,
@@ -914,10 +977,10 @@ impl WorkersConfig {
     /// without a compile error.
     ///
     /// `access_boost` is deliberately absent. It is a registered maintenance
-    /// worker with no cadence key — twelve workers, eleven keys — and its tick
-    /// is a property of the build.
+    /// worker with no cadence key — thirteen workers, twelve keys — and its
+    /// tick is a property of the build.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 11] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 12] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -931,6 +994,10 @@ impl WorkersConfig {
             resolve(
                 WorkerKind::HnswMaintenance,
                 self.hnsw_maintenance_interval_sec,
+            ),
+            resolve(
+                WorkerKind::SpaceGraphWarm,
+                self.space_graph_warm_interval_sec,
             ),
             resolve(
                 WorkerKind::IdempotencyCleanup,
@@ -1249,24 +1316,6 @@ impl Default for RetrievalConfig {
 
 fn default_lexical_language() -> String {
     "english".to_string()
-}
-
-/// `[precision]` TOML section. Deploy-time tuning for the read path's
-/// calibrated precision decision (RECALL membership → answer shape /
-/// abstention). Both fields default to `0`, which shapes nothing, so
-/// the section may be omitted. The generic `BRAIN__PRECISION__FIELD`
-/// override applies like any other section.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct PrecisionConfig {
-    /// Minimum cross-lane `support` (0..=5) the uncommitted lead must carry to
-    /// commit rather than abstain with `None`. `0` never abstains on this signal.
-    #[serde(default)]
-    pub commit_min_support: u8,
-    /// Minimum `support` a member needs to join a `Many` answer's committed set
-    /// (vs. retained context). `0` keeps every band member (no trim).
-    #[serde(default)]
-    pub many_min_support: u8,
 }
 
 /// `[workers.auto_edge]` TOML section. Controls the substrate
@@ -1987,6 +2036,12 @@ fn coercion_reference() -> toml::Value {
     cfg.extractors.classifier.model_path = Some(String::new());
     cfg.server.tls.cert = Some(PathBuf::from("x"));
     cfg.server.tls.key = Some(PathBuf::from("x"));
+    // The keystore's three knobs are two paths and a hex seed. Without the
+    // oracle a seed of pure digits would coerce to an integer and stop being
+    // a key.
+    cfg.keystore.dir = Some(PathBuf::from("x"));
+    cfg.keystore.replica_dir = Some(PathBuf::from("x"));
+    cfg.keystore.signing_seed = Some(String::new());
     // admin.token is already `Some(..)` in `for_tests`.
     toml::Value::try_from(cfg).expect("invariant: Config serializes to TOML")
 }
@@ -2114,7 +2169,6 @@ impl Config {
             shard: ShardConfig {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
-                wal_retention_segments: 4,
                 wal_batch_bytes: None,
             },
             hnsw: HnswConfig {
@@ -2123,15 +2177,18 @@ impl Config {
                 ef_search: 64,
                 ef_factor: 1,
             },
-            embedder: EmbedderConfig::Local(LocalEmbedderConfig {
-                model: "test".into(),
+            embedder: EmbedderConfig::Openai(OpenaiEmbedderConfig {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "text-embedding-3-small".into(),
+                dimensions: default_embedder_dimensions(),
+                key_env: Some("BRAIN_EMBED_OPENAI_KEY".into()),
+                key_file: None,
             }),
             rerank: RerankConfig::default(),
             extractors: ExtractorsConfig::default(),
             workers: WorkersConfig::default(),
             index: IndexConfig::default(),
             retrieval: RetrievalConfig::default(),
-            precision: PrecisionConfig::default(),
             monitoring: MonitoringConfig::default(),
             admin: AdminConfig {
                 // Non-empty so the admin listener boots in tests; admin
@@ -2141,6 +2198,7 @@ impl Config {
             summarizer: SummarizerConfig::default(),
             llm: LlmConfig::default(),
             egress: EgressConfig::default(),
+            keystore: KeystoreConfig::default(),
         }
     }
 
@@ -2175,11 +2233,6 @@ impl Config {
                 "shard.wal_segment_size_bytes must be > 0".into(),
             ));
         }
-        if self.shard.wal_retention_segments == 0 {
-            return Err(ConfigError::Invariant(
-                "shard.wal_retention_segments must be >= 1".into(),
-            ));
-        }
         if self.server.tls.enabled
             && (self.server.tls.cert.is_none() || self.server.tls.key.is_none())
         {
@@ -2191,7 +2244,8 @@ impl Config {
         // The one declared endpoint, checked at load: the day an operator
         // first points a deployment at it is the wrong day to find out its
         // URL sends a key in cleartext.
-        if let EmbedderConfig::Openai(openai) = &self.embedder {
+        {
+            let EmbedderConfig::Openai(openai) = &self.embedder;
             // Every layer below the dispatcher is built for this width, so a
             // deployment asking for another one is refused here rather than
             // having its every write refused by the arena.
@@ -2232,6 +2286,10 @@ impl Config {
             (
                 "workers.hnsw_maintenance_interval_sec",
                 w.hnsw_maintenance_interval_sec,
+            ),
+            (
+                "workers.space_graph_warm_interval_sec",
+                w.space_graph_warm_interval_sec,
             ),
             (
                 "workers.idempotency_cleanup_interval_sec",
@@ -2430,6 +2488,7 @@ mod tests {
             decay_interval_sec: Some(1_001),
             consolidation_interval_sec: Some(1_002),
             hnsw_maintenance_interval_sec: Some(1_003),
+            space_graph_warm_interval_sec: Some(1_012),
             idempotency_cleanup_interval_sec: Some(1_004),
             slot_reclamation_interval_sec: Some(1_005),
             wal_retention_interval_sec: Some(1_006),
@@ -2445,6 +2504,7 @@ mod tests {
             decay_interval_sec,
             consolidation_interval_sec,
             hnsw_maintenance_interval_sec,
+            space_graph_warm_interval_sec,
             idempotency_cleanup_interval_sec,
             slot_reclamation_interval_sec,
             wal_retention_interval_sec,
@@ -2482,6 +2542,11 @@ mod tests {
                 "workers.hnsw_maintenance_interval_sec",
                 WorkerKind::HnswMaintenance,
                 hnsw_maintenance_interval_sec,
+            ),
+            (
+                "workers.space_graph_warm_interval_sec",
+                WorkerKind::SpaceGraphWarm,
+                space_graph_warm_interval_sec,
             ),
             (
                 "workers.idempotency_cleanup_interval_sec",
@@ -2592,7 +2657,7 @@ mod tests {
         }
 
         // `access_boost` is a registered maintenance worker with no cadence
-        // key — twelve workers, eleven keys. It must not appear here, or
+        // key — thirteen workers, twelve keys. It must not appear here, or
         // registration would claim a cadence no config declares.
         assert!(
             !resolved
@@ -2784,12 +2849,6 @@ mod tests {
         );
     }
 
-    fn embedder(model: &str) -> EmbedderConfig {
-        EmbedderConfig::Local(LocalEmbedderConfig {
-            model: model.to_owned(),
-        })
-    }
-
     fn entry(base_url: &str) -> OpenaiEmbedderConfig {
         OpenaiEmbedderConfig {
             base_url: base_url.to_owned(),
@@ -2807,25 +2866,40 @@ mod tests {
         cfg
     }
 
-    /// A deployment using the local variant embeds locally: no egress, no
-    /// provider account, and the model on disk the image already ships.
+    /// The one embedder is the endpoint, and the section parses to it.
     #[test]
-    fn the_default_embedder_is_the_built_in_model() {
-        let parsed: EmbedderConfig =
-            toml::from_str("kind = \"local\"\nmodel = \"bge-small-en-v1.5\"")
-                .expect("a local section parses");
-        assert!(parsed.is_local());
-        assert_eq!(parsed.model(), "bge-small-en-v1.5");
+    fn the_embedder_is_the_configured_endpoint() {
+        let parsed: EmbedderConfig = toml::from_str(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\n\
+             model = \"text-embedding-3-small\"\nkey_env = \"K\"",
+        )
+        .expect("an endpoint section parses");
+        assert_eq!(parsed.model(), "text-embedding-3-small");
+        assert!(matches!(parsed, EmbedderConfig::Openai(_)));
     }
 
-    /// A local deployment must parse and validate with no provider section
-    /// present at all, and must not be held to a width or a key source it
-    /// never asked for.
+    /// A deployment asking for the engine's former on-CPU embedder is refused
+    /// with the endpoint it must declare instead, and with what a data set
+    /// already bound to a vector space needs.
     #[test]
-    fn a_local_deployment_is_not_held_to_any_endpoint() {
-        let cfg = Config::for_tests();
-        assert!(cfg.embedder.is_local());
-        assert!(cfg.validate_post().is_ok());
+    fn a_kind_this_engine_does_not_serve_names_what_the_operator_must_do() {
+        let err = toml::from_str::<EmbedderConfig>("kind = \"local\"\nmodel = \"whatever\"")
+            .expect_err("only one kind is served")
+            .to_string();
+        assert!(err.contains("kind = \"local\""), "{err}");
+        assert!(err.contains("kind = \"openai\""), "{err}");
+        assert!(err.contains("base_url"), "{err}");
+        assert!(err.contains("re-embed"), "{err}");
+    }
+
+    /// An `[embedder]` section with no `kind` is refused naming the key, not
+    /// the fields of a variant the operator never selected.
+    #[test]
+    fn an_embedder_section_without_a_kind_is_refused_by_name() {
+        let err = toml::from_str::<EmbedderConfig>("model = \"text-embedding-3-small\"")
+            .expect_err("the kind is required")
+            .to_string();
+        assert!(err.contains("kind"), "{err}");
     }
 
     #[test]
@@ -2836,15 +2910,11 @@ mod tests {
         let err = cfg.validate_post().expect_err("neither source named");
         assert!(err.to_string().contains("key_env"), "{err}");
 
-        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
-            panic!("the entry")
-        };
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
         api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());
         assert!(cfg.validate_post().is_ok(), "one source is enough");
 
-        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
-            panic!("the entry")
-        };
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
         api.key_file = Some(PathBuf::from("/run/secrets/embed"));
         let err = cfg.validate_post().expect_err("both sources named");
         assert!(err.to_string().contains("exactly one"), "{err}");
@@ -2858,11 +2928,13 @@ mod tests {
         api.dimensions = 1536;
         let mut cfg = hosted(api);
         let err = cfg.validate_post().expect_err("a foreign width");
-        assert!(err.to_string().contains("384"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&brain_embed::VECTOR_DIM.to_string()),
+            "{err}"
+        );
         assert!(err.to_string().contains("1536"), "{err}");
-        let EmbedderConfig::Openai(api) = &mut cfg.embedder else {
-            panic!("the entry")
-        };
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
         api.dimensions = brain_embed::VECTOR_DIM as u32;
         assert!(cfg.validate_post().is_ok());
     }
@@ -3007,12 +3079,12 @@ mod tests {
         assert!(!rendered.contains("sk-"), "{rendered}");
     }
 
-    /// A declared endpoint is what makes a deployment hosted. There is no
-    /// selector: the entry's presence is the selection.
+    /// A declared endpoint is what the deployment embeds through, and it is
+    /// checked at load like every other key.
     #[test]
     fn a_declared_hosted_entry_makes_the_deployment_hosted() {
         let cfg = hosted(entry("https://api.betterrate.staging.scalerailabs.com/v1"));
-        assert!(!cfg.embedder.is_local());
+        assert!(matches!(cfg.embedder, EmbedderConfig::Openai(_)));
         assert!(cfg.validate_post().is_ok());
     }
 
@@ -3036,20 +3108,26 @@ mod tests {
     /// parse error, not a deployment that quietly embeds somewhere else.
     #[test]
     fn the_embedder_section_has_no_provider_selector() {
-        assert!(toml::from_str::<EmbedderConfig>(
-            "model = \"bge-small-en-v1.5\"\nprovider = \"betterrate\""
+        let err = toml::from_str::<EmbedderConfig>(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n\
+             key_env = \"K\"\nprovider = \"betterrate\"",
         )
-        .is_err());
+        .expect_err("`provider` is not a key")
+        .to_string();
+        assert!(err.contains("provider"), "{err}");
     }
 
     /// There is no registry. A deployment that still declares one is a parse
     /// error rather than a deployment with endpoints nothing reads.
     #[test]
     fn the_embedder_section_has_no_provider_registry() {
-        assert!(toml::from_str::<EmbedderConfig>(
-            "model = \"bge-small-en-v1.5\"\n\n[embedder.providers.openai]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\""
+        let err = toml::from_str::<EmbedderConfig>(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n\
+             key_env = \"K\"\n\n[providers.openai]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"",
         )
-        .is_err());
+        .expect_err("`providers` is not a key")
+        .to_string();
+        assert!(err.contains("providers"), "{err}");
     }
 
     /// The vector space is measured from the endpoint's rows and is not
@@ -3097,74 +3175,6 @@ mod tests {
         )
         .expect("an entry parses");
         assert_eq!(parsed.dimensions, brain_embed::VECTOR_DIM as u32);
-    }
-
-    #[test]
-    fn resolve_model_dir_honours_env() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "BRAIN_EMBED_MODEL_DIR" => Some("/var/lib/brain/models/x".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(p, PathBuf::from("/var/lib/brain/models/x"));
-    }
-
-    #[test]
-    fn resolve_model_dir_honours_absolute_path() {
-        let cfg = embedder("/opt/models/bge");
-        let env = |_: &str| None;
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(p, PathBuf::from("/opt/models/bge"));
-    }
-
-    #[test]
-    fn resolve_model_dir_xdg_default() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "XDG_DATA_HOME" => Some("/home/dev/.local/share".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(
-            p,
-            PathBuf::from("/home/dev/.local/share/brain/models/bge-small-en-v1.5"),
-        );
-    }
-
-    #[test]
-    fn resolve_model_dir_home_default() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "HOME" => Some("/home/dev".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(
-            p,
-            PathBuf::from("/home/dev/.local/share/brain/models/bge-small-en-v1.5"),
-        );
-    }
-
-    #[test]
-    fn resolve_model_dir_rejects_relative_env() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "BRAIN_EMBED_MODEL_DIR" => Some("relative/path".to_owned()),
-            _ => None,
-        };
-        let err = cfg.resolve_model_dir_with(&env).unwrap_err();
-        assert!(matches!(err, ConfigError::Invariant(ref m) if m.contains("absolute")));
-    }
-
-    #[test]
-    fn resolve_model_dir_errors_without_env_or_home() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |_: &str| None;
-        assert!(matches!(
-            cfg.resolve_model_dir_with(&env),
-            Err(ConfigError::Invariant(_))
-        ));
     }
 
     #[test]

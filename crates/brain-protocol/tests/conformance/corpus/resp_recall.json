@@ -1,5 +1,9 @@
 {
-  "answer_kind": "None",
+  "shape": 5,
+  "shape_disposition": 0,
+  "claims": [],
+  "claims_next_cursor": [],
+  "evidence_complete": true,
   "memories": [],
   "is_final": true,
   "cumulative_count": 0,

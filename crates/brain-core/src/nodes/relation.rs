@@ -4,6 +4,7 @@
 //! storage shape lives in `brain-metadata::tables::relation`;
 //! the wire-archived shape lives in `brain-protocol::ops::relation`.
 
+use crate::truth::claim::TrustTier;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId};
@@ -35,6 +36,15 @@ pub struct RelationType {
     pub is_symmetric: bool,
     pub schema_version: u32,
     pub description: String,
+    /// The tier this relation type was declared a refinement hierarchy at, if
+    /// it was. `Some` makes its edges readable by §6c's refinement rung.
+    ///
+    /// Only `Asserted` and `Curated` are admissible: a hierarchy edge changes
+    /// how truth resolves, so a lower tier declaring one would let an extraction
+    /// error decide which claims contradict. The tier lives in the declaration
+    /// because no ambient tier exists to test against — `SCHEMA_UPLOAD` is gated
+    /// by capability, not by tier.
+    pub hierarchy_tier: Option<TrustTier>,
 }
 
 impl RelationType {
@@ -277,5 +287,42 @@ mod tests {
     fn canonical_pair_handles_equal() {
         let a = eid(7);
         assert_eq!(canonical_pair(a, a), (a, a));
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tier_tests {
+    use super::*;
+    use crate::truth::claim::TrustTier;
+
+    /// A relation type is not a hierarchy unless it was declared one. Absence
+    /// of a hierarchy degrades precision, never correctness (§6a).
+    #[test]
+    fn a_relation_type_is_not_a_hierarchy_by_default() {
+        let rt = RelationType {
+            id: crate::ids::RelationTypeId::from(1),
+            namespace: "brain".into(),
+            name: "within".into(),
+            from_type: None,
+            to_type: None,
+            cardinality: crate::nodes::kinds::Cardinality::ManyToOne,
+            is_symmetric: false,
+            schema_version: 1,
+            description: String::new(),
+            hierarchy_tier: None,
+        };
+        assert!(rt.hierarchy_tier.is_none());
+    }
+
+    /// Only a high-provenance declaration may change how truth resolves, so the
+    /// two admissible tiers are the two the declaration accepts.
+    #[test]
+    fn only_asserted_and_curated_are_admissible_hierarchy_tiers() {
+        for t in [TrustTier::Asserted, TrustTier::Curated] {
+            assert!(t >= TrustTier::Asserted);
+        }
+        for t in [TrustTier::Observed, TrustTier::Reported] {
+            assert!(t < TrustTier::Asserted);
+        }
     }
 }

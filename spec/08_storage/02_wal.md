@@ -40,7 +40,9 @@ LSNs persist across restarts. The recovery process determines the highest LSN se
 
 ### 4. Segments
 
-The WAL is split into **segments** of `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. That figure is a compiled-in constant. `[shard] wal_segment_size_bytes` is a real key, is validated as non-zero at boot, and **reaches nothing**: a shard is spawned with `WalConfig::default()`, whose `max_segment_bytes` is the constant, and no code path ferries the configured value into it. An operator who edits it will observe no change.
+The WAL is split into **segments**. `[shard] wal_segment_size_bytes` controls their rollover size, is validated as non-zero at boot, and is passed into the shard's `WalConfig::max_segment_bytes`. The storage library's default segment size is the compiled constant `WAL_SEGMENT_SIZE_BYTES = 256 MiB`.
+
+The total-bytes checkpoint threshold is independently compiled as `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`: **1 GiB per shard**, with both factors hardcoded. It is not configurable today. Rollover above the threshold forces a checkpoint; this is not a strict disk ceiling. A failed checkpoint leaves the WAL over the threshold and the next rollover retries it. Retention deletes only non-active segments whose last LSN is below `durable_lsn`, with `retention_extra_lsns = 0` in every deployment. The highest-sequence active segment is never deleted and remains indefinitely without a rollover.
 
 Each segment is a separate file:
 
@@ -53,7 +55,7 @@ wal/
 
 Segment names are 10-digit zero-padded sequence numbers. The `.wal` extension is for tools; Brain identifies segments by the name pattern.
 
-When the active segment fills (reaches ~256 MiB), a new segment is started. The previous segment is closed and made read-only (logically; Brain just stops appending).
+When the active segment plus the next record would exceed the configured segment size, a new segment is started. The previous segment is closed and made read-only (logically; Brain just stops appending).
 
 256 MiB is a balance:
 - Larger segments → fewer files, less overhead per fsync.

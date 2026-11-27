@@ -1,15 +1,18 @@
-//! Recovery apply path for checkpoint pairing.
+//! Checkpoint completion establishes the recovery target.
 //!
-//! `CheckpointBegin` is handled inline in [`super`]'s dispatcher: it
-//! only updates `MetadataDb::pending_checkpoints` (in-memory) and
-//! bumps `next_lsn`. No file in this module is needed for that.
+//! `record_checkpoint_end` commits the checkpoint row and then advances the
+//! durable point reported by `MetadataSink::durable_lsn`. The row is committed
+//! before that point moves, so a caller that retires WAL segments at or below
+//! the reported point does so only once recovery would already resume above
+//! them.
 //!
-//! `apply_checkpoint_end` (this
-//! file) pairs an incoming `CheckpointEnd` with its earlier `BEGIN`
-//! and writes a [`CheckpointMeta`] row. It also advances the cached
-//! `durable_lsn` so future [`MetadataSink::durable_lsn`](
-//! brain_storage::recovery::MetadataSink::durable_lsn) calls see the
-//! new watermark without re-reading the table.
+//! Both WAL replay and the live checkpoint path call it, so a checkpoint taken
+//! while the shard runs establishes the same recovery target a replayed one
+//! does.
+//!
+//! `CheckpointBegin` carries no persistent state: the dispatcher hands it to
+//! `note_checkpoint_begin`, which holds the start time until the matching
+//! `END` stamps it into the row.
 
 use std::sync::atomic::Ordering;
 
@@ -23,17 +26,34 @@ use crate::tables::checkpoint::{CheckpointMeta, CHECKPOINTS_TABLE};
 use super::transient;
 
 impl MetadataDb {
-    pub(super) fn apply_checkpoint_end(
+    /// Note the start of a checkpoint so the matching
+    /// [`Self::record_checkpoint_end`] can stamp its row with the real
+    /// start time.
+    pub fn note_checkpoint_begin(&self, checkpoint_id: u64, started_at_unix_nanos: u64) {
+        self.pending_checkpoints
+            .lock()
+            .insert(checkpoint_id, started_at_unix_nanos);
+    }
+
+    /// Record a completed checkpoint: write its row, then advance the durable
+    /// point [`MetadataSink::durable_lsn`](brain_storage::recovery::MetadataSink::durable_lsn)
+    /// reports.
+    ///
+    /// The row is committed before the point moves, so the point a caller
+    /// reads is always one a restart reconstructs from metadata alone. A
+    /// caller retiring WAL segments at or below it therefore removes only
+    /// records recovery no longer replays.
+    ///
+    /// The durable point never moves backwards, whatever order checkpoint ids
+    /// arrive in.
+    pub fn record_checkpoint_end(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &CheckpointEndPayload,
     ) -> Result<(), MetadataSinkError> {
-        // Pair with the matching CheckpointBegin's `started_at`. If
-        // no BEGIN was seen (e.g. recovery resumed after a crash that
-        // landed between BEGIN and END), use 0 as a sentinel — the
-        // row is still useful for `latest()` because `durable_lsn`
-        // is authoritative.
+        // A checkpoint whose BEGIN this process never saw is stamped with a
+        // zero start time; the row is read for its durable point.
         let started_at = self
             .pending_checkpoints
             .lock()
@@ -58,11 +78,80 @@ impl MetadataDb {
         }
         wtxn.commit().map_err(transient)?;
 
-        // Advance cached durable_lsn (also returned by durable_lsn()).
-        // fetch_max guarantees monotonicity even if another apply
-        // path races us (the writer task is single-threaded today,
-        // but the atomic stays correct under future evolution).
+        // The reported point only ever rises, so a checkpoint recorded out of
+        // order cannot lower the LSN retention is allowed to retire through.
         self.durable_lsn.fetch_max(p.durable_lsn, Ordering::AcqRel);
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use brain_storage::recovery::MetadataSink;
+
+    const TS: u64 = 1_700_000_000_000_000_000;
+
+    fn end(id: u64, durable_lsn: u64) -> CheckpointEndPayload {
+        CheckpointEndPayload {
+            checkpoint_id: id,
+            durable_lsn,
+            arena_capacity: 1024,
+        }
+    }
+
+    #[test]
+    fn record_checkpoint_end_advances_durable_lsn_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        assert_eq!(db.durable_lsn(), 0);
+        db.record_checkpoint_end(11, TS, &end(1, 100)).unwrap();
+        assert_eq!(db.durable_lsn(), 100);
+    }
+
+    #[test]
+    fn recorded_checkpoint_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.redb");
+        {
+            let db = MetadataDb::open(&path).unwrap();
+            db.record_checkpoint_end(11, TS, &end(1, 100)).unwrap();
+        }
+        assert_eq!(MetadataDb::open(&path).unwrap().durable_lsn(), 100);
+    }
+
+    #[test]
+    fn durable_point_never_regresses_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.redb");
+        {
+            let db = MetadataDb::open(&path).unwrap();
+            db.record_checkpoint_end(5, TS, &end(5, 500)).unwrap();
+            db.record_checkpoint_end(6, TS + 1, &end(1, 900)).unwrap();
+        }
+        assert_eq!(MetadataDb::open(&path).unwrap().durable_lsn(), 900);
+    }
+
+    #[test]
+    fn a_later_checkpoint_cannot_lower_the_reported_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        db.record_checkpoint_end(11, TS, &end(1, 900)).unwrap();
+        db.record_checkpoint_end(12, TS + 1, &end(2, 500)).unwrap();
+        assert_eq!(db.durable_lsn(), 900);
+    }
+
+    #[test]
+    fn note_checkpoint_begin_pairs_started_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        db.note_checkpoint_begin(7, TS);
+        db.record_checkpoint_end(2, TS + 5_000, &end(7, 100))
+            .unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        let row = table.get(&7).unwrap().unwrap().value();
+        assert_eq!(row.started_at_unix_nanos, TS);
+        assert_eq!(row.completed_at_unix_nanos, TS + 5_000);
     }
 }

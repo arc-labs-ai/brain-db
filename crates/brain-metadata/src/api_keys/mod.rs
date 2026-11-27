@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
-use crate::tables::api_keys::{permissions, ApiKeyRow, API_KEYS_BY_SPACE_TABLE, API_KEYS_TABLE};
+use crate::tables::api_keys::{ApiKeyRow, API_KEYS_BY_SPACE_TABLE, API_KEYS_TABLE};
 
 pub use crate::tables::api_keys::permissions as bits;
 
@@ -270,24 +270,6 @@ impl ResolvedScope {
         }
     }
 
-    /// A scope carrying the space the client claimed, full permissions,
-    /// no namespace lock and zero org/user.
-    ///
-    /// No production call site: auth is mandatory and every request
-    /// scope is built from a real key row.
-    #[must_use]
-    pub fn permissive(space_id: [u8; 16]) -> Self {
-        Self {
-            key_hash: [0u8; 32],
-            org_id: [0u8; 16],
-            user_id: [0u8; 16],
-            namespace: String::new(),
-            space_id,
-            permissions: permissions::FULL,
-            may_act: Vec::new(),
-        }
-    }
-
     /// True iff every bit in `op` is set on this scope.
     #[must_use]
     pub fn allows(&self, op: u32) -> bool {
@@ -502,14 +484,5 @@ mod tests {
         let rtxn = store.read_txn().unwrap();
         let row = api_key_lookup_by_hash(&rtxn, &key_hash).unwrap().unwrap();
         assert_eq!(row.last_used_at_unix_nanos, 5_000);
-    }
-
-    #[test]
-    fn resolved_scope_permissive_grants_full() {
-        let scope = ResolvedScope::permissive(space(9));
-        assert!(scope.allows(bits::ENCODE));
-        assert!(scope.allows(bits::ADMIN));
-        assert!(scope.allows(bits::FULL));
-        assert_eq!(scope.space_id, space(9));
     }
 }

@@ -276,8 +276,13 @@ async fn do_causal_edge_cycle(
     // the worker is built before the metadata DB is wired up with the
     // schema's predicates. First cycle resolves once and caches.
     if worker.resolved.get().is_none() {
-        let metadata = ctx.ops.executor.metadata.clone();
-        let resolved = resolve_whitelist(&metadata, &worker.knobs.whitelist_qnames)?;
+        let mut resolved = HashSet::new();
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            resolved.extend(resolve_whitelist(
+                &metadata,
+                &worker.knobs.whitelist_qnames,
+            )?);
+        }
         let count = resolved.len() as u64;
         let _ = worker.resolved.set(resolved);
         worker.metrics.set_whitelist_resolved(count);
@@ -411,7 +416,22 @@ fn collect_pairs_for_statement(
     pairs: &mut Vec<(MemoryId, MemoryId, f32)>,
     spaces: &mut HashMap<MemoryId, Scope>,
 ) -> Result<Option<CausalSkipReason>, WorkerError> {
-    let metadata = ctx.ops.executor.metadata.clone();
+    let metadata = ctx
+        .ops
+        .executor
+        .stores
+        .sweep_targets()
+        .into_iter()
+        .find(|store| {
+            store
+                .read_txn()
+                .ok()
+                .and_then(|rtxn| statement_get(&rtxn, sid).ok().flatten())
+                .is_some()
+        });
+    let Some(metadata) = metadata else {
+        return Ok(Some(CausalSkipReason::StatementMissing));
+    };
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("causal_edge read_txn: {e:?}")))?;

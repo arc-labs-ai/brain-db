@@ -14,6 +14,7 @@ brain-protocol = { path = "../brain-protocol" }
 brain-embed = { path = "../brain-embed" }
 brain-index = { path = "../brain-index" }
 brain-metadata = { path = "../brain-metadata" }
+brain-storage = { path = "../brain-storage" }
 brain-rerank = { path = "../brain-rerank" }
 thiserror.workspace = true
 tracing.workspace = true

@@ -118,7 +118,7 @@ mod tests {
         let db = brain_metadata::MetadataDb::open(tmp.path().join("md.redb")).unwrap();
         let rtxn = db.read_txn().unwrap();
 
-        // Dim 5 ≠ DIM (384) → empty.
+        // Dim 5 ≠ VECTOR_DIM → empty.
         let out = source.nearest(&rtxn, &[1.0; 5], 10).unwrap();
         assert!(out.is_empty());
     }

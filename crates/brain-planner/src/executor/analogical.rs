@@ -15,6 +15,7 @@ use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::statement_get;
 use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use brain_metadata::EntityKeys;
 use brain_metadata::RowScope;
 
 use crate::vsa::{analogy_query, encode_triple, Codebook, ROLE_OBJECT};
@@ -67,6 +68,7 @@ pub struct EvidenceTriple {
 #[must_use]
 pub fn resolve_statement_triple(
     rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Option<EvidenceTriple> {
@@ -98,12 +100,12 @@ pub fn resolve_statement_triple(
         }
     }
     let stmt = best?;
-    let subject = render_subject(rtxn, &stmt.subject)?;
+    let subject = render_subject(rtxn, keys, &stmt.subject)?;
     let predicate = predicate_get(rtxn, stmt.predicate)
         .ok()
         .flatten()?
         .canonical();
-    let object = render_object(rtxn, &stmt.object)?;
+    let object = render_object(rtxn, keys, &stmt.object)?;
     Some(EvidenceTriple {
         subject,
         predicate,
@@ -111,9 +113,13 @@ pub fn resolve_statement_triple(
     })
 }
 
-pub(crate) fn render_subject(rtxn: &redb::ReadTransaction, subject: &SubjectRef) -> Option<String> {
+pub(crate) fn render_subject(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    subject: &SubjectRef,
+) -> Option<String> {
     match subject {
-        SubjectRef::Entity(eid) => entity_get(rtxn, *eid)
+        SubjectRef::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
             .map(|e| e.canonical_name),
@@ -125,10 +131,11 @@ pub(crate) fn render_subject(rtxn: &redb::ReadTransaction, subject: &SubjectRef)
 
 pub(crate) fn render_object(
     rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
     object: &StatementObject,
 ) -> Option<String> {
     match object {
-        StatementObject::Entity(eid) => entity_get(rtxn, *eid)
+        StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
             .map(|e| e.canonical_name),

@@ -45,8 +45,10 @@ use brain_metadata::entity::review::{
 };
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewProposal};
-use brain_metadata::MetadataDb;
+use brain_metadata::RowScope;
 use brain_ops::AmbiguityResolverMetrics;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use parking_lot::RwLock;
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -122,10 +124,26 @@ impl Default for AmbiguityResolverConfig {
 // Worker.
 // ---------------------------------------------------------------------------
 
+/// What one proposal re-check established.
+#[derive(Debug)]
+enum Recheck {
+    /// The recomputed cosine between the proposal's pair.
+    Score(f32),
+    /// One of the pair is no longer an entity, so the proposal has nothing
+    /// left to merge and is resolved rather than re-checked again.
+    EndpointGone,
+}
+
 pub struct AmbiguityResolverWorker {
     config: WorkerConfig,
     knobs: AmbiguityResolverConfig,
-    metadata: Arc<MetadataDb>,
+    /// The namespace-store resolver. A merge-review proposal, the entity
+    /// rows it names and the merge-log row a promotion writes all live in
+    /// the owning namespace's own database under `ns/<id>/`, never in the
+    /// shard-level store. A worker handed a single `Arc<MetadataDb>` was
+    /// handed the shard store by its wiring and listed proposals from a
+    /// table no proposal is ever written to.
+    stores: NamespaceStores,
     entity_hnsw: Arc<RwLock<EntityHnswIndex>>,
     metrics: Option<Arc<AmbiguityResolverMetrics>>,
 }
@@ -139,13 +157,13 @@ impl AmbiguityResolverWorker {
     /// Override the cadence with [`Self::with_interval_secs`], which the
     /// shard wires from `[workers.ambiguity_resolver] interval_secs`.
     #[must_use]
-    pub fn new(metadata: Arc<MetadataDb>, entity_hnsw: Arc<RwLock<EntityHnswIndex>>) -> Self {
+    pub fn new(stores: NamespaceStores, entity_hnsw: Arc<RwLock<EntityHnswIndex>>) -> Self {
         let mut config = WorkerConfig::defaults_for(WorkerKind::AmbiguityResolver);
         config.interval = Duration::from_secs(DEFAULT_INTERVAL_SECS);
         Self {
             config,
             knobs: AmbiguityResolverConfig::default(),
-            metadata,
+            stores,
             entity_hnsw,
             metrics: None,
         }
@@ -189,24 +207,42 @@ impl AmbiguityResolverWorker {
         if let Some(m) = &self.metrics {
             m.inc_sweeps();
         }
+        let mut total = 0usize;
+        let mut depth = 0usize;
+        for metadata in self.stores.sweep_targets() {
+            if ctx.is_shutdown() {
+                break;
+            }
+            let (processed, pending_depth) = self.sweep_store(&metadata, ctx, now_ns).await?;
+            total = total.saturating_add(processed);
+            depth = depth.saturating_add(pending_depth);
+        }
+        if let Some(m) = &self.metrics {
+            m.set_pending_queue_depth(depth as u64);
+            m.observe_sweep_duration(started.elapsed().as_secs_f64());
+        }
+        Ok(total)
+    }
 
+    /// One tick's work against one namespace's store. Returns
+    /// `(proposals processed, pending proposals the snapshot held)`.
+    async fn sweep_store(
+        &self,
+        metadata: &SharedMetadataDb,
+        ctx: &WorkerContext,
+        now_ns: u64,
+    ) -> Result<(usize, usize), WorkerError> {
         // ── 1. Snapshot up to `max_per_tick` Pending proposals. ─────
         let pending: Vec<MergeReviewProposal> = {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
             list_proposals_by_status(&rtxn, proposal_status::PENDING, self.knobs.max_per_tick)
                 .map_err(|e| WorkerError::Internal(format!("list_proposals: {e}")))?
         };
-        if let Some(m) = &self.metrics {
-            m.set_pending_queue_depth(pending.len() as u64);
-        }
+        let depth = pending.len();
         if pending.is_empty() {
-            if let Some(m) = &self.metrics {
-                m.observe_sweep_duration(started.elapsed().as_secs_f64());
-            }
-            return Ok(0);
+            return Ok((0, 0));
         }
 
         // ── 2. Walk each proposal. ─────────────────────────────────
@@ -226,6 +262,8 @@ impl AmbiguityResolverWorker {
             let age_secs = (now_ns.saturating_sub(proposal.proposed_at_unix_nanos)) / 1_000_000_000;
             if age_secs >= self.knobs.expire_after_secs {
                 if let Err(e) = self.write_terminal(
+                    metadata,
+                    proposal.scope(),
                     proposal_id,
                     proposal_status::EXPIRED,
                     proposal.last_recheck_confidence,
@@ -251,8 +289,26 @@ impl AmbiguityResolverWorker {
             // the candidate.
             let source = EntityId::from(proposal.source_entity);
             let candidate = EntityId::from(proposal.candidate_entity);
-            let new_score = match self.recheck_score(ctx, source, candidate).await {
-                Ok(s) => s,
+            let new_score = match self.recheck_score(metadata, ctx, source, candidate).await {
+                Ok(Recheck::Score(s)) => s,
+                Ok(Recheck::EndpointGone) => {
+                    if let Err(e) = self.write_terminal(
+                        metadata,
+                        proposal.scope(),
+                        proposal_id,
+                        proposal_status::REJECTED,
+                        proposal.last_recheck_confidence,
+                        now_ns,
+                    ) {
+                        if let Some(m) = &self.metrics {
+                            m.inc_errors();
+                        }
+                        tracing::warn!(target: "brain_workers::ambiguity_resolver", ?proposal_id, error = %e, "failed to reject proposal with missing endpoint");
+                        continue;
+                    }
+                    rejected += 1;
+                    continue;
+                }
                 Err(reason) => {
                     if let Some(m) = &self.metrics {
                         m.inc_errors();
@@ -268,7 +324,15 @@ impl AmbiguityResolverWorker {
             };
 
             if new_score >= self.knobs.auto_apply_threshold {
-                match self.promote(proposal_id, source, candidate, new_score, now_ns) {
+                match self.promote(
+                    metadata,
+                    proposal.scope(),
+                    proposal_id,
+                    source,
+                    candidate,
+                    new_score,
+                    now_ns,
+                ) {
                     Ok(()) => promoted += 1,
                     Err(e) => {
                         if let Some(m) = &self.metrics {
@@ -283,9 +347,14 @@ impl AmbiguityResolverWorker {
                     }
                 }
             } else if new_score < self.knobs.reject_floor {
-                if let Err(e) =
-                    self.write_terminal(proposal_id, proposal_status::REJECTED, new_score, now_ns)
-                {
+                if let Err(e) = self.write_terminal(
+                    metadata,
+                    proposal.scope(),
+                    proposal_id,
+                    proposal_status::REJECTED,
+                    new_score,
+                    now_ns,
+                ) {
                     if let Some(m) = &self.metrics {
                         m.inc_errors();
                     }
@@ -301,7 +370,9 @@ impl AmbiguityResolverWorker {
             } else {
                 // Still in the partial-match band — record the recheck
                 // score for operator observability and move on.
-                if let Err(e) = self.write_recheck(proposal_id, new_score, now_ns) {
+                if let Err(e) =
+                    self.write_recheck(metadata, proposal.scope(), proposal_id, new_score, now_ns)
+                {
                     if let Some(m) = &self.metrics {
                         m.inc_errors();
                     }
@@ -321,39 +392,53 @@ impl AmbiguityResolverWorker {
             m.add_promoted(promoted);
             m.add_rejected(rejected);
             m.add_expired(expired);
-            m.observe_sweep_duration(started.elapsed().as_secs_f64());
         }
 
-        Ok((promoted + rejected + expired + still_pending) as usize)
+        Ok((
+            (promoted + rejected + expired + still_pending) as usize,
+            depth,
+        ))
     }
 
-    /// Re-embed the source entity's canonical name and query the HNSW
-    /// for the cosine against the candidate. Returns `Ok(0.0)` when the
-    /// candidate is no longer in the HNSW (it was tombstoned / merged
-    /// away after the proposal was filed); `Err(reason)` for transient
-    /// embedder / HNSW failures.
+    /// Re-embed the source entity's canonical name and query the HNSW for the
+    /// cosine against the candidate.
+    ///
+    /// Refuses to dereference a missing endpoint: a proposal whose source or
+    /// candidate row is gone reports [`Recheck::EndpointGone`] without
+    /// embedding anything. A candidate that is still an entity but no longer
+    /// among the source's nearest neighbours scores `0.0`, which rejects the
+    /// proposal. `Err(reason)` is a transient embedder or HNSW failure, which
+    /// leaves the proposal pending for a later tick.
     async fn recheck_score(
         &self,
+        metadata: &SharedMetadataDb,
         ctx: &WorkerContext,
         source: EntityId,
         candidate: EntityId,
-    ) -> Result<f32, String> {
+    ) -> Result<Recheck, String> {
         // Load the source's canonical name to embed, and the scope that owns
         // it: a recheck is billed to the namespace whose entity it re-embeds,
         // never to whichever tenant's proposal the sweep reached first.
         let (source_name, source_namespace, source_space) = {
-            let db = self.metadata.as_ref();
+            let db = metadata.as_ref();
+            let keys = db.entity_keys().map_err(|e| format!("entity keys: {e}"))?;
             let rtxn = db.read_txn().map_err(|e| format!("read_txn: {e}"))?;
             let t = rtxn
                 .open_table(ENTITIES_TABLE)
                 .map_err(|e| format!("open_table: {e}"))?;
-            let row: Option<EntityMetadata> = t
+            let source_row: Option<EntityMetadata> = t
                 .get(&source.to_bytes())
                 .map_err(|e| format!("get source: {e}"))?
                 .map(|g| g.value());
-            let Some(r) = row else {
-                return Err("source entity missing".into());
+            let Some(r) = source_row else {
+                return Ok(Recheck::EndpointGone);
             };
+            if t.get(&candidate.to_bytes())
+                .map_err(|e| format!("get candidate: {e}"))?
+                .is_none()
+            {
+                return Ok(Recheck::EndpointGone);
+            }
             let namespace = brain_metadata::namespace::namespace_name(
                 &rtxn,
                 brain_core::NamespaceId::from(r.namespace_id),
@@ -361,7 +446,16 @@ impl AmbiguityResolverWorker {
             .ok()
             .flatten()
             .unwrap_or_else(|| brain_extractors::SYSTEM_NAMESPACE.to_string());
-            (r.canonical_name, namespace, r.space_id_bytes)
+            // The row carries no name: the source entity's name is what its
+            // earliest surviving mention spells, which is also what the
+            // recheck must embed. An entity with no readable mention has no
+            // surface to re-probe with, so the pair is left alone.
+            let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, source)
+                .map_err(|e| format!("source name: {e}"))?;
+            let Some(name) = rendered.filter(|n| !n.canonical_name.is_empty()) else {
+                return Ok(Recheck::EndpointGone);
+            };
+            (name.canonical_name, namespace, r.space_id_bytes)
         };
         let embedder = brain_ops::handlers::embed_credential::embedder_for(
             &ctx.ops,
@@ -374,7 +468,7 @@ impl AmbiguityResolverWorker {
         let hits = {
             let hnsw = self.entity_hnsw.read();
             if hnsw.is_empty() {
-                return Ok(0.0);
+                return Ok(Recheck::Score(0.0));
             }
             hnsw.search(&vector, RECHECK_TOP_K)
                 .map_err(|e| format!("hnsw search: {e}"))?
@@ -384,10 +478,10 @@ impl AmbiguityResolverWorker {
         // worker rejects the proposal.
         for (eid, score) in hits {
             if eid == candidate {
-                return Ok(score);
+                return Ok(Recheck::Score(score));
             }
         }
-        Ok(0.0)
+        Ok(Recheck::Score(0.0))
     }
 
     /// Execute `merge_entity` for the proposal and stamp the row
@@ -395,14 +489,15 @@ impl AmbiguityResolverWorker {
     /// row and the proposal terminal-stamp commit together.
     fn promote(
         &self,
+        metadata: &SharedMetadataDb,
+        scope: RowScope,
         proposal_id: MergeId,
         source: EntityId,
         candidate: EntityId,
         recheck_score: f32,
         now_ns: u64,
     ) -> Result<(), WorkerError> {
-        let wtxn = self
-            .metadata
+        let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
         match merge_entity(
@@ -422,6 +517,7 @@ impl AmbiguityResolverWorker {
                 // operator audit shows the resolution.
                 update_proposal_status(
                     &wtxn,
+                    scope,
                     proposal_id,
                     proposal_status::REJECTED,
                     recheck_score,
@@ -438,6 +534,7 @@ impl AmbiguityResolverWorker {
         }
         update_proposal_status(
             &wtxn,
+            scope,
             proposal_id,
             proposal_status::AUTO_APPLIED,
             recheck_score,
@@ -452,16 +549,17 @@ impl AmbiguityResolverWorker {
     /// Stamp a proposal terminal (Rejected or Expired).
     fn write_terminal(
         &self,
+        metadata: &SharedMetadataDb,
+        scope: RowScope,
         proposal_id: MergeId,
         new_status: u8,
         recheck_score: f32,
         now_ns: u64,
     ) -> Result<(), WorkerError> {
-        let wtxn = self
-            .metadata
+        let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
-        update_proposal_status(&wtxn, proposal_id, new_status, recheck_score, now_ns)
+        update_proposal_status(&wtxn, scope, proposal_id, new_status, recheck_score, now_ns)
             .map_err(|e| WorkerError::Internal(format!("update_proposal_status: {e}")))?;
         wtxn.commit()
             .map_err(|e| WorkerError::Internal(format!("commit: {e}")))?;
@@ -471,15 +569,16 @@ impl AmbiguityResolverWorker {
     /// Record a recheck score without changing the status.
     fn write_recheck(
         &self,
+        metadata: &SharedMetadataDb,
+        scope: RowScope,
         proposal_id: MergeId,
         recheck_score: f32,
         now_ns: u64,
     ) -> Result<(), WorkerError> {
-        let wtxn = self
-            .metadata
+        let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
-        update_proposal_recheck(&wtxn, proposal_id, recheck_score, now_ns)
+        update_proposal_recheck(&wtxn, scope, proposal_id, recheck_score, now_ns)
             .map_err(|e| WorkerError::Internal(format!("update_proposal_recheck: {e}")))?;
         wtxn.commit()
             .map_err(|e| WorkerError::Internal(format!("commit: {e}")))?;
@@ -540,13 +639,12 @@ mod tests {
     use brain_embed::Dispatcher;
     use brain_embed::VECTOR_DIM;
     use brain_index::entity_hnsw::EntityHnswParams;
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::entity::review::{enqueue_merge_proposal, proposal_get};
     use brain_metadata::tables::merge_review_queue::proposal_tier;
     use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, WriterHandle};
+
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex as StdMutex;
@@ -652,38 +750,67 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
+        /// The store the worker's sweep reaches. Every seed lands here.
         metadata: Arc<MetadataDb>,
+        /// The resolver the worker is constructed over — the same one the
+        /// context carries, so the worker's sweep reaches `metadata`.
+        stores: NamespaceStores,
         hnsw: Arc<RwLock<EntityHnswIndex>>,
         embedder: Arc<ScriptedEmbedder>,
         worker_ctx: WorkerContext,
     }
 
-    fn build_worker_ctx(metadata: Arc<MetadataDb>, embedder: Arc<dyn Dispatcher>) -> WorkerContext {
-        let (shared, hnsw_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(embedder, shared, metadata, writer);
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-        WorkerContext {
-            ops,
-            shutdown: Arc::new(AtomicBool::new(false)),
-        }
+    /// The worker context, plus the store the worker's sweep actually
+    /// reaches. The returned store is the caller namespace's own, keyed on
+    /// the chain from construction, and is where every seed must land.
+    fn build_worker_ctx(
+        shard_root: &std::path::Path,
+        embedder: Arc<dyn Dispatcher>,
+    ) -> (WorkerContext, Arc<MetadataDb>) {
+        let fx = crate::test_support::shard_fixture(shard_root, embedder);
+        let metadata = fx.tenant.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        (
+            WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+            metadata,
+        )
+    }
+
+    /// A worker context whose only job is to carry an embedder.
+    ///
+    /// The worker under test holds its own store handle, so nothing reads
+    /// this context's store — but it must still be a store of its own: redb
+    /// refuses a second open of a file another resolver already holds. The
+    /// shard root is leaked for the same reason
+    /// `ops_context_for_tests_owning_tempdir` leaks its tantivy directory.
+    fn ctx_carrying_embedder(embedder: Arc<dyn Dispatcher>) -> WorkerContext {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _tenant) = build_worker_ctx(dir.path(), embedder);
+        std::mem::forget(dir);
+        ctx
     }
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let metadata = MetadataDb::open(dir.path().join("test.redb")).expect("open metadata");
-        let metadata = Arc::new(metadata);
         let hnsw = Arc::new(RwLock::new(
             EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
         let embedder = Arc::new(ScriptedEmbedder::new());
-        let worker_ctx =
-            build_worker_ctx(metadata.clone(), embedder.clone() as Arc<dyn Dispatcher>);
+        // The store is keyed with the same fixture material every seed
+        // here passes explicitly, so a tag computed by a seed and a tag
+        // computed by the worker agree. Keyless, `recheck_score` refuses
+        // at the key boundary before it ever embeds.
+        let (worker_ctx, metadata) =
+            build_worker_ctx(dir.path(), embedder.clone() as Arc<dyn Dispatcher>);
+        let stores = worker_ctx.ops.executor.stores.clone();
         Fixture {
             _dir: dir,
             metadata,
+            stores,
             hnsw,
             embedder,
             worker_ctx,
@@ -707,7 +834,17 @@ mod tests {
             NOW,
         );
         let wtxn = d.write_txn().unwrap();
-        entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            &ent,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         hnsw.write().insert(id, &vector).unwrap();
         id
@@ -724,6 +861,7 @@ mod tests {
         let wtxn = d.write_txn().unwrap();
         enqueue_merge_proposal(
             &wtxn,
+            __ts(),
             pid,
             source,
             candidate,
@@ -788,14 +926,14 @@ mod tests {
             // close_v ⋅ acme_v = 0.98 ≥ 0.95.
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
                 .with_metrics(metrics.clone());
 
             let processed = worker.tick(&fx.worker_ctx).await.unwrap();
             assert_eq!(processed, 1, "exactly one proposal processed");
 
             let rtxn = fx.metadata.as_ref().read_txn().unwrap();
-            let updated = proposal_get(&rtxn, pid).unwrap().unwrap();
+            let updated = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
             assert_eq!(
                 updated.status,
                 proposal_status::AUTO_APPLIED,
@@ -843,12 +981,12 @@ mod tests {
             fx.embedder.set("Bitcoin", orthogonal);
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
                 .with_metrics(metrics.clone());
 
             worker.tick(&fx.worker_ctx).await.unwrap();
             let rtxn = fx.metadata.as_ref().read_txn().unwrap();
-            let updated = proposal_get(&rtxn, pid).unwrap().unwrap();
+            let updated = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
             assert_eq!(updated.status, proposal_status::REJECTED);
             let m = metrics.snapshot();
             assert_eq!(m.proposals_rejected_total, 1);
@@ -921,18 +1059,31 @@ mod tests {
             });
             // The recheck resolves its embedder from the operation context, so
             // the slow pass has to be the one that context carries.
-            let ctx = build_worker_ctx(fx.metadata.clone(), embedder);
-            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
-            let recheck = worker.recheck_score(&ctx, source, candidate);
+            let ctx = ctx_carrying_embedder(embedder);
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+            let recheck = worker.recheck_score(&fx.metadata, &ctx, source, candidate);
+            // Bounded: a recheck that refuses before it embeds never sets
+            // `started`, and an unbounded probe then waits for an event
+            // that cannot arrive — which hangs the whole suite instead of
+            // failing one test.
             let probe = async {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
                     glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
                 }
-                !finished.load(std::sync::atomic::Ordering::SeqCst)
+                Some(!finished.load(std::sync::atomic::Ordering::SeqCst))
             };
             let (score, progressed) = futures_lite::future::zip(recheck, probe).await;
-            assert!(score.is_ok());
-            assert!(progressed);
+            assert!(score.is_ok(), "recheck failed: {score:?}");
+            assert_eq!(
+                progressed,
+                Some(true),
+                "the embed must be in flight while a sibling task runs; `None` means it never \
+                 started, so the recheck refused before reaching the embedder",
+            );
         });
     }
 
@@ -997,11 +1148,10 @@ mod tests {
     /// A worker context whose operator embedder is `operator` and whose
     /// tenant resolver serves only `serves`.
     fn ctx_with_tenant_embedder(
-        metadata: Arc<MetadataDb>,
         operator: Arc<dyn Dispatcher>,
         resolver: Arc<TenantEmbedderDouble>,
     ) -> WorkerContext {
-        let base = build_worker_ctx(metadata, operator);
+        let base = ctx_carrying_embedder(operator);
         let ops = Arc::new(
             (*base.ops)
                 .clone()
@@ -1039,16 +1189,15 @@ mod tests {
                 asked: StdMutex::new(Vec::new()),
             });
             let ctx = ctx_with_tenant_embedder(
-                fx.metadata.clone(),
                 Arc::new(CountingEmbedder {
                     calls: operator_calls.clone(),
                 }),
                 resolver.clone(),
             );
-            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
 
             worker
-                .recheck_score(&ctx, source, candidate)
+                .recheck_score(&fx.metadata, &ctx, source, candidate)
                 .await
                 .expect("recheck must run");
 
@@ -1101,16 +1250,15 @@ mod tests {
                 asked: StdMutex::new(Vec::new()),
             });
             let ctx = ctx_with_tenant_embedder(
-                fx.metadata.clone(),
                 Arc::new(CountingEmbedder {
                     calls: operator_calls.clone(),
                 }),
                 resolver,
             );
-            let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
 
             worker
-                .recheck_score(&ctx, source, candidate)
+                .recheck_score(&fx.metadata, &ctx, source, candidate)
                 .await
                 .expect("a namespace with no credential must still get its recheck");
 
@@ -1148,12 +1296,12 @@ mod tests {
             real_now_unix_nanos().saturating_sub(31 * 24 * 60 * 60 * 1_000_000_000);
         let pid = enqueue(&fx.metadata, holdings, acme, 0.75, thirty_one_days_ago);
         let metrics = Arc::new(AmbiguityResolverMetrics::new());
-        let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
             .with_metrics(metrics.clone());
 
         futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         let rtxn = fx.metadata.as_ref().read_txn().unwrap();
-        let updated = proposal_get(&rtxn, pid).unwrap().unwrap();
+        let updated = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
         assert_eq!(updated.status, proposal_status::EXPIRED);
         let m = metrics.snapshot();
         assert_eq!(m.proposals_expired_total, 1);
@@ -1162,7 +1310,7 @@ mod tests {
     #[test]
     fn empty_queue_is_a_no_op() {
         let fx = fixture();
-        let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
         let processed = futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 0);
     }

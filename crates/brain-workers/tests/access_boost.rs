@@ -14,11 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{AccessBuffer, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{AccessBuffer, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     boosted_salience, AccessBoostWorker, Worker, WorkerConfig, WorkerContext, WorkerKind,
     WorkerScheduler, DEFAULT_BOOST_FACTOR, MAX_SALIENCE,
@@ -54,17 +52,13 @@ struct Fixture {
 
 fn build_fixture_with_buffer(buffer: Arc<AccessBuffer>) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor)
         .with_access_buffer(buffer);
     Fixture {
         ctx: Arc::new(ctx),
@@ -102,6 +96,8 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64, salience: f32) -> MemoryI
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             salience,
@@ -341,17 +337,12 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let db_path = tempdir.path().join("metadata.redb");
-        let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let fx = brain_workers::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
         );
-        let mut ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
+        let metadata = fx.tenant.clone();
+        let mut ctx = brain_ops::test_support::ops_context_for_tests(fx.executor, tempdir.path());
 
         // Encode two memories.
         let encode_req = |rid: [u8; 16], text: &str| EncodeRequest {
@@ -388,8 +379,9 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         // Populate the lexical lane from redb so recall sees a fully-indexed
         // corpus, the way a production shard does — without it the read path's
         // structural abstention drops the unanchored semantic-only hit.
-        ctx.lexical_retriever =
-            brain_ops::test_support::reindex_memory_lexical_for_tests(tempdir.path(), &metadata);
+        let lexical =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(tempdir.path(), &ctx);
+        ctx.lexical_retriever = lexical;
         let ctx = Arc::new(ctx);
 
         // RECALL fills the buffer.
@@ -411,6 +403,9 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             request_id: None,
             txn_id: None,
             act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
         };
         let outcome = dispatch(
             RequestBody::Recall(recall),

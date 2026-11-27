@@ -13,19 +13,20 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{
-    Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, PredicateId,
-    Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
-    TombstoneReason,
+    Currency, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    NamespaceId, PredicateId, Statement, StatementId, StatementKind, StatementObject,
+    StatementValue, SubjectRef, TombstoneReason,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{
     statement_create, statement_get, statement_retract, statement_tombstone,
 };
 use brain_metadata::MetadataDb;
 use brain_ops::{OpsContext, RealWriterHandle};
+use brain_planner::executor::context::FixtureKeySources;
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_workers::workers::statement_reclaim::StatementReclaimWorker;
 use brain_workers::{Worker, WorkerContext};
@@ -74,17 +75,15 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    // The store the sweep reaches. `sweep_targets()` visits one store per
+    // namespace directory and never the shard-level one, so a row seeded
+    // into the shard store is a row this worker never sees.
+    let metadata = fx.tenant.clone();
+    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
     Fixture {
         metadata,
         ops,
@@ -125,7 +124,17 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str, created: u64) -> EntityI
         created,
     );
     let wtxn = metadata.write_txn().unwrap();
-    entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &e).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        __ts(),
+        &e,
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -157,6 +166,7 @@ fn seed_statement(
     let id = StatementId::new();
     let entries = vec![EvidenceEntry::from_parts(
         MemoryId::pack(0, 1, 1),
+        brain_core::WriterIdentity::from_key_id(1),
         0.9,
         created,
         ExtractorId::from(0),
@@ -168,6 +178,9 @@ fn seed_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Value(StatementValue::Text("v".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         conf,
         EvidenceRef::Inline(Box::new(SmallVec::from_vec(entries))),
         ExtractorId::from(0),
@@ -251,6 +264,84 @@ fn reclaims_retracted_past_grace_keeps_recent_and_plain_tombstone() {
         assert!(!present(&fix.metadata, a), "A reclaimed");
         assert!(present(&fix.metadata, b), "B inside grace, kept");
         assert!(present(&fix.metadata, c), "C plain tombstone, kept");
+    });
+}
+
+/// A retroactively voided claim is not a retracted one, and the physical
+/// reclaim is a place the difference is actionable: a retract is a
+/// withdrawal, so the row goes once its grace closes, while a void says
+/// the interval was never true and a world-time read has to keep
+/// excluding it — which it can only do while the row is there.
+///
+/// The deciding input is the durable `Retract` tombstone marker, not the
+/// stored state: a void tombstones nothing, so the pass must not reach
+/// it however long ago it happened.
+#[test]
+fn a_voided_claim_outlives_the_grace_a_retracted_one_dies_on() {
+    glommio_run(|| async {
+        let fix = build_fixture();
+        let now = now_unix_nanos();
+        let subject = make_entity(&fix.metadata, "Dee", now - 40 * DAY_NS);
+        let predicate = intern_predicate(&fix.metadata, "lived_in", now - 40 * DAY_NS);
+
+        let retracted = seed_statement(&fix.metadata, predicate, subject, now - 40 * DAY_NS);
+        retract(&fix.metadata, retracted, now - 31 * DAY_NS);
+
+        let voided = seed_statement(&fix.metadata, predicate, subject, now - 40 * DAY_NS);
+        {
+            let wtxn = fix.metadata.write_txn().unwrap();
+            let outcome = brain_metadata::recovery::currency::void_statement(
+                &wtxn,
+                __ts(),
+                voided,
+                None,
+                &[],
+                now - 31 * DAY_NS,
+            )
+            .unwrap();
+            assert!(matches!(
+                outcome,
+                brain_metadata::recovery::currency::VoidOutcome::Voided { .. }
+            ));
+            wtxn.commit().unwrap();
+        }
+
+        // The two states are distinguishable on the row before the sweep
+        // runs, which is what makes the sweep's choice meaningful.
+        {
+            let rtxn = fix.metadata.read_txn().unwrap();
+            let r = statement_get(&rtxn, retracted).unwrap().unwrap();
+            let v = statement_get(&rtxn, voided).unwrap().unwrap();
+            assert_eq!(r.currency, Currency::Retracted);
+            assert_eq!(v.currency, Currency::Voided);
+            assert!(v.currency.is_void(), "a void is its own stored state");
+            assert!(!r.currency.is_void());
+            // The deciding input, asserted directly: only the retract
+            // carries the marker the reclaim selects on.
+            assert!(r.tombstoned, "a retract is a tombstone");
+            assert!(
+                !v.tombstoned,
+                "a void withdraws an interval, not the record of it",
+            );
+        }
+
+        let worker = StatementReclaimWorker::new()
+            .enabled()
+            .with_grace_seconds(GRACE_SECS);
+        let deleted = run_one(&worker, fix.ops.clone()).await.unwrap();
+
+        assert_eq!(deleted, 1, "only the retract is reclaimable");
+        assert!(!present(&fix.metadata, retracted), "the retract is gone");
+        assert!(
+            present(&fix.metadata, voided),
+            "a voided interval must stay excludable by a world-time read, so its row stays",
+        );
+        let rtxn = fix.metadata.read_txn().unwrap();
+        assert_eq!(
+            statement_get(&rtxn, voided).unwrap().unwrap().currency,
+            Currency::Voided,
+            "and it is still a void, not downgraded to a retract",
+        );
     });
 }
 

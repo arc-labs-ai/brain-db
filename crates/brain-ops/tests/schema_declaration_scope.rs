@@ -69,12 +69,12 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        dir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
     (dir, ctx, metadata)
@@ -94,7 +94,7 @@ fn caller_in(space: &str) -> RequestCaller {
     RequestCaller::from_scope(
         SpaceId::derive_from_string(NS, space),
         [0x6A; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         NS.into(),
         bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
     )
@@ -133,11 +133,17 @@ async fn upload(
 
 /// Does `name` resolve for a reader in `space`? Walks the real overlay chain,
 /// so this is the question a reader asks, not a scope-exact probe.
-fn resolves_in(metadata: &SharedMetadataDb, space: [u8; 16], name: &str) -> bool {
-    let rtxn = metadata.read_txn().unwrap();
-    let ns = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
-        .unwrap()
-        .expect("the upload interns its namespace");
+/// Two stores: the name→id registry is shard-level, the declared types are
+/// the tenant's own. A single handle answers one of the two questions.
+fn resolves_in(ctx: &OpsContext, space: [u8; 16], name: &str) -> bool {
+    let ns = {
+        let rtxn = ctx.executor.stores.shared().read_txn().unwrap();
+        brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
+            .unwrap()
+            .expect("the upload interns its namespace")
+    };
+    let store = brain_ops::test_support::tenant_store_for(ctx, ns);
+    let rtxn = store.read_txn().unwrap();
     entity_type_lookup_rtxn(
         &rtxn,
         brain_metadata::TypeScope::space(ns.raw(), space),
@@ -162,7 +168,7 @@ fn space_bytes(selector: &str) -> [u8; 16] {
 #[test]
 fn upload_without_a_scope_declares_at_the_namespace_base() {
     run_in_glommio(|| async {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, ctx, _metadata) = build_ctx();
 
         let v = upload(
             &ctx,
@@ -177,15 +183,15 @@ fn upload_without_a_scope_declares_at_the_namespace_base() {
         assert_eq!(v, 1);
 
         assert!(
-            resolves_in(&metadata, SPACE_BASE, "Invoice"),
+            resolves_in(&ctx, SPACE_BASE, "Invoice"),
             "the default scope is the namespace base"
         );
         assert!(
-            resolves_in(&metadata, space_bytes("gateway:user-a"), "Invoice"),
+            resolves_in(&ctx, space_bytes("gateway:user-a"), "Invoice"),
             "the uploading space still resolves it, through the base"
         );
         assert!(
-            resolves_in(&metadata, space_bytes("gateway:user-b"), "Invoice"),
+            resolves_in(&ctx, space_bytes("gateway:user-b"), "Invoice"),
             "and so does every sibling space — that is what a base declaration is"
         );
     })
@@ -195,7 +201,7 @@ fn upload_without_a_scope_declares_at_the_namespace_base() {
 #[test]
 fn upload_with_space_scope_is_invisible_to_a_sibling_space() {
     run_in_glommio(|| async {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, ctx, _metadata) = build_ctx();
 
         upload(
             &ctx,
@@ -209,15 +215,15 @@ fn upload_with_space_scope_is_invisible_to_a_sibling_space() {
         .expect("space-scoped upload");
 
         assert!(
-            resolves_in(&metadata, space_bytes("gateway:user-a"), "Ticket"),
+            resolves_in(&ctx, space_bytes("gateway:user-a"), "Ticket"),
             "the declaring space must resolve its own overlay"
         );
         assert!(
-            !resolves_in(&metadata, SPACE_BASE, "Ticket"),
+            !resolves_in(&ctx, SPACE_BASE, "Ticket"),
             "an overlay must not land at the namespace base"
         );
         assert!(
-            !resolves_in(&metadata, space_bytes("gateway:user-b"), "Ticket"),
+            !resolves_in(&ctx, space_bytes("gateway:user-b"), "Ticket"),
             "a sibling space must not see another space's overlay"
         );
     })
@@ -232,7 +238,7 @@ fn upload_with_space_scope_is_invisible_to_a_sibling_space() {
 #[test]
 fn a_base_declaration_and_a_space_overlay_coexist_at_their_own_scopes() {
     run_in_glommio(|| async {
-        let (_dir, ctx, metadata) = build_ctx();
+        let (_dir, ctx, _metadata) = build_ctx();
 
         upload(
             &ctx,
@@ -259,14 +265,14 @@ fn a_base_declaration_and_a_space_overlay_coexist_at_their_own_scopes() {
         let b = space_bytes("gateway:user-b");
 
         // The declaring space sees both.
-        assert!(resolves_in(&metadata, a, "Invoice"));
-        assert!(resolves_in(&metadata, a, "Ticket"));
+        assert!(resolves_in(&ctx, a, "Invoice"));
+        assert!(resolves_in(&ctx, a, "Ticket"));
         // A sibling space sees the base one only.
-        assert!(resolves_in(&metadata, b, "Invoice"));
-        assert!(!resolves_in(&metadata, b, "Ticket"));
+        assert!(resolves_in(&ctx, b, "Invoice"));
+        assert!(!resolves_in(&ctx, b, "Ticket"));
         // And the base itself carries only what was declared at it.
-        assert!(resolves_in(&metadata, SPACE_BASE, "Invoice"));
-        assert!(!resolves_in(&metadata, SPACE_BASE, "Ticket"));
+        assert!(resolves_in(&ctx, SPACE_BASE, "Invoice"));
+        assert!(!resolves_in(&ctx, SPACE_BASE, "Ticket"));
     })
 }
 

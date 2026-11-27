@@ -1,6 +1,6 @@
 //! Space & session registry operations.
 //!
-//! Both registries are **derived** view state: every row is reconstructable
+//! Session rows are derived view state: every row is reconstructable
 //! from the memory/graph data it summarizes, and recovery replays the write
 //! records cleanly. No worker reconciles the denormalized counts, so they
 //! drift: `memory_count` is only ever incremented. These helpers are the
@@ -12,14 +12,36 @@
 //!   helpers ([`space_create`] / [`session_create`], idempotent provision).
 //! - Isolation is the table key's leading `(namespace_id, space_id)` prefix —
 //!   a range scan for one scope can never traverse another's rows.
+//!
+//! ## A space comes into being with its key
+//!
+//! Both creation paths mint the space's key in the same step as the row
+//! ([`keys::SpaceKeys`]). Nothing in a space works before that key
+//! exists: no name tag is computable, and no subject data key can wrap
+//! because there is nothing to wrap it under. A space whose key cannot
+//! be minted is therefore **not provisioned at all** — the create and
+//! the first write are refused, rather than writing a registry row for a
+//! space the entity graph will refuse to serve. The rendering between a
+//! row's `(namespace_id, space_id)` and the keystore's two strings is
+//! [`keys::keystore_names`], decided here because this is where spaces
+//! are provisioned.
+//!
+//! A purge destroys the key **before** it releases anything
+//! ([`space_delete_registry`]): a purge that only unlinked rows would
+//! leave every backup of them decryptable.
+
+pub mod keys;
 
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::space::purge::{space_purge, SpacePurgeError};
+use crate::tables::scope::RowScope;
 use crate::tables::session::{
-    session_key, session_range_bounds, session_scope_key, session_scope_range_bounds,
-    SessionMetadata, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
+    session_key, session_scope_key, session_scope_range_bounds, SessionMetadata, SESSIONS_TABLE,
+    SESSION_BY_SCOPE_TABLE,
 };
 use crate::tables::space::{space_key, space_range_bounds, SpaceMetadata, SPACES_TABLE};
+use keys::{keystore_names, SpaceKeyError, SpaceKeys};
 
 /// Failure operating the space/session registry.
 #[derive(thiserror::Error, Debug)]
@@ -28,6 +50,10 @@ pub enum RegistryError {
     Storage(#[from] redb::StorageError),
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+    /// The space's key could not be minted, so the space is not
+    /// provisioned. A refusal, not a default: see the module docs.
+    #[error("space key: {0}")]
+    SpaceKey(#[from] SpaceKeyError),
 }
 
 /// One space in a [`space_list`] page.
@@ -52,8 +78,13 @@ pub struct SessionListEntry {
 /// wtxn as the memory. Creates rows on first sight (stamping `created_at`),
 /// otherwise bumps `last_active` and the denormalized memory count. Called by
 /// both the live apply path and WAL recovery so the registry survives a crash.
+///
+/// A write that brings a space into being mints that space's key. A
+/// write into a space whose key cannot be minted is **refused**, so no
+/// memory lands in a space the entity graph cannot serve.
 pub fn touch_on_write(
     wtxn: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
     space_string: &str,
@@ -64,12 +95,28 @@ pub fn touch_on_write(
         touch_session_row(wtxn, namespace_id, space_id, session_id, at_unix_nanos)?;
     touch_space_row(
         wtxn,
+        space_keys,
         namespace_id,
         space_id,
         space_string,
         at_unix_nanos,
         session_created,
     )?;
+    Ok(())
+}
+
+/// Mint the key of a space that has just come into being.
+///
+/// Called on the `created` branch of both creation paths, and on no
+/// other: a space that already has a row already has its key, and a
+/// second key for a live space would orphan every payload in it.
+fn mint_space_key(
+    space_keys: &dyn SpaceKeys,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), RegistryError> {
+    let (namespace, space) = keystore_names(RowScope::from_bytes(namespace_id, space_id));
+    space_keys.mint_space_key(&namespace, &space)?;
     Ok(())
 }
 
@@ -116,8 +163,10 @@ fn touch_session_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn touch_space_row(
     wtxn: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
     space_string: &str,
@@ -145,6 +194,11 @@ fn touch_space_row(
             spaces.insert(&key, &m)?;
         }
         None => {
+            // The implicit space: this write is what brings it into
+            // being, so this is where its key is minted. Minted before
+            // the row is written, so a refusal leaves no registry row
+            // for a space with no key.
+            mint_space_key(space_keys, namespace_id, space_id)?;
             let mut m = SpaceMetadata::new(at, space_string.to_string(), None);
             m.memory_count = 1;
             m.session_count = u32::from(session_created);
@@ -161,8 +215,13 @@ fn touch_space_row(
 /// Explicit space provision. Idempotent: a create for an existing
 /// `(namespace, space)` returns the existing row (not a conflict). Returns
 /// `(row, created)`.
+///
+/// A space that is created here gets its key here. A create whose key
+/// cannot be minted is refused and writes no row: there is no such thing
+/// as a provisioned space without a key.
 pub fn space_create(
     wtxn: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
     space_string: String,
@@ -178,6 +237,7 @@ pub fn space_create(
     if let Some(m) = existing {
         return Ok((m, false));
     }
+    mint_space_key(space_keys, namespace_id, space_id)?;
     let m = SpaceMetadata::new(at_unix_nanos, space_string, metadata);
     spaces.insert(&key, &m)?;
     Ok((m, true))
@@ -220,47 +280,24 @@ pub fn space_list(
     Ok(out)
 }
 
-/// Remove the space registry row plus every session row and scope-index row
-/// under `(namespace, space)`. Returns whether the space row existed. The
-/// underlying memory/graph data cascade is the handler's job (it reuses the
-/// FORGET machinery); this clears only the registry view.
+/// Physically erase every row owned by `(namespace, space)` in one transaction.
+///
+/// An absent space row is an idempotent no-op and returns `Ok(false)`. A
+/// present row is removed together with its memories, graph, declarations,
+/// indexes, vectors, audit rows, sessions, and registry data.
+///
+/// [`space_purge`] destroys the space key **before** it releases
+/// anything, and refuses the whole purge if it cannot: see its docs for
+/// why the ordering is the guarantee.
 pub fn space_delete_registry(
     wtxn: &WriteTransaction,
+    aids: Option<&crate::AidsCache>,
+    space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
-) -> Result<bool, RegistryError> {
-    // Collect the scope's session ids + their last_active so we can drop both
-    // the record and the scope-index rows.
-    let mut victims: Vec<(u64, u64)> = Vec::new();
-    {
-        let sessions = wtxn.open_table(SESSIONS_TABLE)?;
-        let (start, end) = session_range_bounds(namespace_id, space_id);
-        for entry in sessions.range(start..=end)? {
-            let (k, v) = entry?;
-            let session_id = u64::from_be_bytes(
-                k.value()[20..28]
-                    .try_into()
-                    .expect("invariant: 8-byte session_id slice from a fixed-width key"),
-            );
-            victims.push((session_id, v.value().last_active_unix_nanos));
-        }
-    }
-    {
-        let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
-        let mut scope = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
-        for (session_id, last_active) in &victims {
-            sessions.remove(&session_key(namespace_id, space_id, *session_id))?;
-            scope.remove(&session_scope_key(
-                namespace_id,
-                space_id,
-                *last_active,
-                *session_id,
-            ))?;
-        }
-    }
-    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let existed = spaces.remove(&space_key(namespace_id, space_id))?.is_some();
-    Ok(existed)
+    now_unix_ms: u64,
+) -> Result<bool, SpacePurgeError> {
+    Ok(space_purge(wtxn, aids, space_keys, namespace_id, space_id, now_unix_ms)?.existed)
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +308,10 @@ pub fn space_delete_registry(
 /// `(namespace, space, session_id)` returns the existing row. Ensures the
 /// owning space registry row exists (creating it on first sight). Returns
 /// `(row, created)`.
+#[allow(clippy::too_many_arguments)]
 pub fn session_create(
     wtxn: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
     session_id: u64,
@@ -304,7 +343,15 @@ pub fn session_create(
     // first sight so a session never dangles without its parent. A session
     // create carries no space string of its own; the owning space's string is
     // set by its own create / first string-bearing write.
-    touch_space_row(wtxn, namespace_id, space_id, "", at_unix_nanos, true)?;
+    touch_space_row(
+        wtxn,
+        space_keys,
+        namespace_id,
+        space_id,
+        "",
+        at_unix_nanos,
+        true,
+    )?;
     Ok((m, true))
 }
 
@@ -397,6 +444,7 @@ pub fn session_delete_registry(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::registry::keys::{InMemorySpaceKeys, RefuseSpaceKeys};
     use crate::MetadataDb;
 
     fn db() -> (tempfile::TempDir, MetadataDb) {
@@ -405,14 +453,20 @@ mod tests {
         (dir, db)
     }
 
+    /// The keystore names this `(namespace_id, space_id)` pair.
+    fn names(namespace_id: u32, space_id: [u8; 16]) -> (String, String) {
+        keystore_names(RowScope::from_bytes(namespace_id, space_id))
+    }
+
     #[test]
     fn implicit_touch_creates_then_bumps() {
         let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
         let w = db.write_txn().unwrap();
-        touch_on_write(&w, 3, space, "u:1", 0, 100).unwrap();
-        touch_on_write(&w, 3, space, "u:1", 0, 200).unwrap();
-        touch_on_write(&w, 3, space, "u:1", 5, 300).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 100).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 200).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 5, 300).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
@@ -433,17 +487,18 @@ mod tests {
     #[test]
     fn create_is_idempotent_then_delete() {
         let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
         let space = [0x22; 16];
         let w = db.write_txn().unwrap();
-        let (_m, created) = space_create(&w, 1, space, "u:22".into(), 10, None).unwrap();
+        let (_m, created) = space_create(&w, &keys, 1, space, "u:22".into(), 10, None).unwrap();
         assert!(created);
-        let (_m, created2) = space_create(&w, 1, space, "u:22".into(), 20, None).unwrap();
+        let (_m, created2) = space_create(&w, &keys, 1, space, "u:22".into(), 20, None).unwrap();
         assert!(!created2, "second create returns existing");
-        session_create(&w, 1, space, 7, 30, Some("t".into())).unwrap();
+        session_create(&w, &keys, 1, space, 7, 30, Some("t".into())).unwrap();
         w.commit().unwrap();
 
         let w = db.write_txn().unwrap();
-        assert!(space_delete_registry(&w, 1, space).unwrap());
+        assert!(space_delete_registry(&w, None, &keys, 1, space, 1_700_000_000_000).unwrap());
         w.commit().unwrap();
         let r = db.read_txn().unwrap();
         assert!(space_get(&r, 1, space).unwrap().is_none());
@@ -457,5 +512,252 @@ mod tests {
             error,
             RegistryError::Storage(inner) if matches!(inner, redb::StorageError::Corrupted(_))
         ));
+    }
+
+    // -----------------------------------------------------------------
+    // The space key is minted with the space.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn an_explicitly_created_space_and_an_implicit_one_both_get_a_space_key() {
+        // Both paths bring a space into being, so both mint. A space
+        // with no key computes no name tag and wraps no subject data
+        // key, so one that skipped the mint would be a space whose
+        // entity graph refuses every call.
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let explicit = [0xE1; 16];
+        let implicit = [0x1A; 16];
+
+        let w = db.write_txn().unwrap();
+        space_create(&w, &keys, 4, explicit, "u:explicit".into(), 10, None).unwrap();
+        touch_on_write(&w, &keys, 4, implicit, "u:implicit", 0, 20).unwrap();
+        w.commit().unwrap();
+
+        let (ns, explicit_name) = names(4, explicit);
+        let (_, implicit_name) = names(4, implicit);
+        assert!(
+            keys.holds_space_key(&ns, &explicit_name),
+            "an explicit provision mints the space key"
+        );
+        assert!(
+            keys.holds_space_key(&ns, &implicit_name),
+            "an implicit space on first write mints it too"
+        );
+        assert_eq!(keys.minted().len(), 2, "one key per space, and no more");
+    }
+
+    #[test]
+    fn a_session_create_that_brings_a_space_into_being_mints_its_key() {
+        // A session create creates the owning space row on first sight,
+        // so it is a third door into the same room.
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x5E; 16];
+        let w = db.write_txn().unwrap();
+        session_create(&w, &keys, 5, space, 9, 30, None).unwrap();
+        w.commit().unwrap();
+
+        let (ns, space_name) = names(5, space);
+        assert!(keys.holds_space_key(&ns, &space_name));
+    }
+
+    #[test]
+    fn a_second_create_of_one_space_does_not_mint_a_second_key() {
+        // A second key for a live space would orphan every payload
+        // written under the first.
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x77; 16];
+        let w = db.write_txn().unwrap();
+        space_create(&w, &keys, 6, space, "u:77".into(), 10, None).unwrap();
+        space_create(&w, &keys, 6, space, "u:77".into(), 20, None).unwrap();
+        touch_on_write(&w, &keys, 6, space, "u:77", 0, 30).unwrap();
+        w.commit().unwrap();
+        assert_eq!(keys.minted().len(), 1);
+    }
+
+    #[test]
+    fn a_write_into_a_space_with_no_space_key_is_refused_not_defaulted() {
+        // With no key material there is nothing to mint from, so the
+        // space is not provisioned and no row is written. A registry row
+        // for a keyless space would be a space whose every later entity
+        // write fails for a reason nobody connected to its creation.
+        let (_d, db) = db();
+        let refuse = RefuseSpaceKeys;
+        let space = [0x9F; 16];
+
+        let w = db.write_txn().unwrap();
+        let explicit = space_create(&w, &refuse, 7, space, "u:9f".into(), 10, None);
+        assert!(
+            matches!(
+                explicit,
+                Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+            ),
+            "an explicit provision with no key material is refused: {explicit:?}"
+        );
+        let implicit = touch_on_write(&w, &refuse, 7, space, "u:9f", 0, 20);
+        assert!(
+            matches!(
+                implicit,
+                Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+            ),
+            "a first write with no key material is refused: {implicit:?}"
+        );
+        let session = session_create(&w, &refuse, 7, space, 1, 30, None);
+        assert!(matches!(
+            session,
+            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+        ));
+        drop(w);
+
+        let r = db.read_txn().unwrap();
+        assert!(
+            space_get(&r, 7, space).unwrap().is_none(),
+            "a refused provision leaves no registry row behind"
+        );
+    }
+
+    #[test]
+    fn a_metadata_db_with_no_keystore_attached_refuses_every_mint() {
+        // The fail-closed default: a store nobody handed a keystore to
+        // provisions no space at all, rather than provisioning one that
+        // the entity graph will later refuse to serve.
+        let (_d, db) = db();
+        let w = db.write_txn().unwrap();
+        assert!(matches!(
+            space_create(&w, db.space_keys(), 8, [1; 16], "u:1".into(), 10, None),
+            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+        ));
+    }
+
+    // -----------------------------------------------------------------
+    // Purge order.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_purge_destroys_the_space_key_before_it_releases_anything() {
+        // The order is the guarantee: a purge that unlinked rows first
+        // would leave every backup of them decryptable, which would be
+        // strictly weaker on backups than the key destruction a purge is
+        // offered as an alternative to. The probe asserts the row is
+        // still there at the moment the key dies.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ProbeOrder<'a> {
+            inner: InMemorySpaceKeys,
+            db: &'a MetadataDb,
+            namespace_id: u32,
+            space_id: [u8; 16],
+            row_present_at_destruction: AtomicBool,
+        }
+
+        impl SpaceKeys for ProbeOrder<'_> {
+            fn mint_space_key(&self, namespace: &str, space: &str) -> Result<bool, SpaceKeyError> {
+                self.inner.mint_space_key(namespace, space)
+            }
+
+            fn holds_space_key(&self, namespace: &str, space: &str) -> bool {
+                self.inner.holds_space_key(namespace, space)
+            }
+
+            fn destroy_space_key(
+                &self,
+                namespace: &str,
+                space: &str,
+                now_unix_ms: u64,
+            ) -> Result<(), SpaceKeyError> {
+                // Read through a fresh snapshot: the purge has not
+                // committed, so a committed read still sees the row the
+                // purge is about to release.
+                let r = self.db.read_txn().unwrap();
+                let present = space_get(&r, self.namespace_id, self.space_id)
+                    .unwrap()
+                    .is_some();
+                self.row_present_at_destruction
+                    .store(present, Ordering::SeqCst);
+                self.inner.destroy_space_key(namespace, space, now_unix_ms)
+            }
+        }
+
+        let (_d, db) = db();
+        let space = [0xAA; 16];
+        let probe = ProbeOrder {
+            inner: InMemorySpaceKeys::new(),
+            db: &db,
+            namespace_id: 9,
+            space_id: space,
+            row_present_at_destruction: AtomicBool::new(false),
+        };
+
+        let w = db.write_txn().unwrap();
+        space_create(&w, &probe, 9, space, "u:aa".into(), 10, None).unwrap();
+        w.commit().unwrap();
+        let (ns, space_name) = names(9, space);
+        assert!(probe.holds_space_key(&ns, &space_name));
+
+        let w = db.write_txn().unwrap();
+        assert!(space_delete_registry(&w, None, &probe, 9, space, 1_700_000_000_000).unwrap());
+        w.commit().unwrap();
+
+        assert!(
+            probe.row_present_at_destruction.load(Ordering::SeqCst),
+            "the space key must die while the space's rows are still there"
+        );
+        assert!(
+            !probe.holds_space_key(&ns, &space_name),
+            "and it is gone afterwards, so no tag is computable and no payload readable"
+        );
+        assert!(
+            probe.inner.is_destroyed(&ns, &space_name),
+            "a purged space's key is destroyed, not merely dropped"
+        );
+        let r = db.read_txn().unwrap();
+        assert!(space_get(&r, 9, space).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_purge_whose_key_destruction_fails_releases_nothing() {
+        // A purge the engine cannot prove is a purge it must not
+        // perform: the rows stand, so a retry can still make the
+        // guarantee rather than unlinking rows whose backups decrypt.
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0xBB; 16];
+        let w = db.write_txn().unwrap();
+        space_create(&w, &keys, 10, space, "u:bb".into(), 10, None).unwrap();
+        w.commit().unwrap();
+
+        let w = db.write_txn().unwrap();
+        let out = space_delete_registry(&w, None, &RefuseSpaceKeys, 10, space, 1);
+        assert!(
+            matches!(
+                out,
+                Err(SpacePurgeError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+            ),
+            "{out:?}"
+        );
+        drop(w);
+
+        let r = db.read_txn().unwrap();
+        assert!(
+            space_get(&r, 10, space).unwrap().is_some(),
+            "the space is still there, so the purge can be retried"
+        );
+    }
+
+    #[test]
+    fn purging_a_space_that_was_never_provisioned_destroys_no_key() {
+        // An absent space row is an idempotent no-op, and a no-op must
+        // not append a destruction record for a key that never existed.
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0xCC; 16];
+        let w = db.write_txn().unwrap();
+        assert!(!space_delete_registry(&w, None, &keys, 11, space, 1).unwrap());
+        w.commit().unwrap();
+
+        let (ns, space_name) = names(11, space);
+        assert!(!keys.is_destroyed(&ns, &space_name));
     }
 }

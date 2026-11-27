@@ -941,13 +941,13 @@ mod tests {
         let (sid_inside, sid_outside) = {
             let wtxn = db.begin_write().unwrap();
             // Ensure the subject exists.
-            use crate::entity::ops::entity_put;
+            use crate::entity::ops::entity_put_named;
             use brain_core::Entity;
             let now = 0u64;
-            entity_put(
+            entity_put_named(
                 &wtxn,
+                &crate::tables::entity_mention::fixture_entity_keys(),
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     subject,
                     brain_core::EntityTypeId(1),
@@ -955,6 +955,10 @@ mod tests {
                     "anchor".into(),
                     now,
                 ),
+                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                now,
             )
             .unwrap();
 
@@ -966,6 +970,7 @@ mod tests {
                 let id = StatementId::new();
                 let evidence_entry = EvidenceEntry::from_parts(
                     MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                    brain_core::WriterIdentity::from_key_id(1),
                     1.0,
                     0,
                     ExtractorId::default(),
@@ -976,6 +981,9 @@ mod tests {
                     SubjectRef::Entity(subject),
                     pid,
                     StatementObject::Value(StatementValue::Text("x".into())),
+                    brain_core::Polarity::Affirmed,
+                    brain_core::TrustTier::Observed,
+                    brain_core::WriterChannel::first_party(1),
                     0.9,
                     EvidenceRef::inline_from_slice(&[evidence_entry]),
                     ExtractorId::default(),
@@ -1268,4 +1276,13 @@ mod additive_merge_tests {
             "acme's declarations must not be visible to crm"
         );
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

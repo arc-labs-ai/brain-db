@@ -8,11 +8,27 @@
 //! Encoding is little-endian for scalars; `MemoryId` keeps its big-endian
 //! wire layout so it round-trips through `to_be_bytes`.
 //!
-//! Two layout choices:
-//! - **`vector_dims` length prefix** in `Encode` / `Consolidate` /
-//!   `MigrateEmbedding`. We add a `u16` length prefix so the file format
-//!   is forward-compatible with larger embedding models. `0` means
-//!   "no vector".
+//! **Every record that carries a memory's text or a memory's embedding carries
+//! it SEALED, and this layer does not interpret it.** `Encode`, `Consolidate`
+//! and `MigrateEmbedding` are the three, and all three arrive as
+//! length-prefixed opaque blobs sealed by the producing path before the
+//! append; replay copies them into the row store rather than re-sealing. This
+//! crate therefore links no cryptographic implementation.
+//!
+//! Two things ride beside each blob because replay cannot read either off a
+//! ciphertext: the plaintext byte length, which the memory row carries in the
+//! clear anyway, and the embedding's element count. `vector_dims == 0` means
+//! the record carries no embedding, and it is legal only on `Encode`, whose
+//! optional-include mode excludes one.
+//!
+//! **The binding travels in the record**, because a seal is bound to
+//! `space : memory : subject` plus the payload class. So each of the three
+//! carries its namespace and its space in the clear — replay reads them to
+//! choose a key tree at all — and `MigrateEmbedding` carries the subject its
+//! target row named when the migration was written. A consolidated memory
+//! names no subject by construction, so `Consolidate` carries no subject
+//! field: its payloads are under the space-level payload key, which is cover
+//! and not erasure.
 
 use brain_core::{
     EdgeKindRef, EdgeKindRefError, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef,
@@ -40,9 +56,28 @@ pub struct EncodePayload {
     pub kind: MemoryKind,
     pub salience_initial: f32,
     pub embedding_model_fp: EmbeddingModelFp,
-    pub text: String,
-    /// Empty `Vec` means "vector excluded" (optional-include mode).
-    pub vector: Vec<f32>,
+    /// The memory's text, **sealed**. Opaque bytes to this crate: the encode
+    /// path seals the text under the key the memory's subject column names
+    /// before the record is appended, and replay copies these bytes into the
+    /// row store without re-sealing. The WAL layer has no crypto dependency
+    /// and never interprets this field.
+    ///
+    /// Never empty. A record that could not be sealed is not appended.
+    pub sealed_text: Vec<u8>,
+    /// Byte length of the plaintext behind `sealed_text`.
+    ///
+    /// A length and not content: the memory row carries it in the clear
+    /// already, and replay needs it to stamp the row it rebuilds. Carried
+    /// because replay cannot open the ciphertext to measure it.
+    pub text_len: u32,
+    /// The memory's embedding, **sealed**, as a flat little-endian `f32` run
+    /// before sealing. Empty means the vector was excluded
+    /// (optional-include mode), which is the only reason it is ever empty.
+    pub sealed_vector: Vec<u8>,
+    /// Element count of the plaintext behind `sealed_vector`; `0` exactly
+    /// when `sealed_vector` is empty. Replay stamps it on the write-artifact
+    /// bundle, which it cannot read off the ciphertext.
+    pub vector_dims: u16,
     pub edges: Vec<EdgePayload>,
     /// blake3 of the canonical request body. Recovery uses this to
     /// repopulate the idempotency cache so a retry after restart with
@@ -58,11 +93,34 @@ pub struct EncodePayload {
     /// FINGERPRINTS row (and stamp the memory's back-reference). False
     /// for ordinary ENCODE writes — the dedup index stays untouched.
     pub deduplicate: bool,
+    /// BLAKE3 of the canonical text, which the dedup index keys its own MAC
+    /// over. `Some` only for a write that opted into deduplication.
+    ///
+    /// Pinned because replay can no longer compute it: the text in this
+    /// record is sealed. A record that opted in and carries none rebuilds
+    /// its memory row with no dedup entry.
+    pub content_hash: Option<[u8; 32]>,
     /// Client-supplied event time (when the content actually happened),
     /// distinct from the server write time. Carried in the WAL so the
     /// field survives recovery — without it, replay would rebuild the
     /// row with `occurred_at = None` and silently lose the timeline.
     pub occurred_at_unix_nanos: Option<u64>,
+    /// The subject this memory is filed under (§3c). `None` names no
+    /// contributing end user, which is what a delegated write leaves.
+    ///
+    /// Part of the pinned context the post-append rules read (**I3**): the
+    /// extractor decides the subject every derived mention is sealed under
+    /// by reading it off this memory, so a record without it is one replay
+    /// cannot re-decide from. The all-zero id is not a value this field
+    /// takes — it names the knowledge base, and `MemorySubject` refuses it
+    /// at construction — so decode rejects it rather than storing a subject
+    /// no erasure reaches.
+    pub subject: Option<[u8; 16]>,
+    /// Provenance tier of this memory's content (§12a), as the stored tier
+    /// byte. Pinned because the inheritance rule takes the `MIN` over it:
+    /// a replay that re-decided the tier from the live credential would
+    /// re-tier every replayed memory to whatever key is connected now.
+    pub tier: u8,
 }
 
 /// Inline edge attached to an ENCODE payload.
@@ -80,6 +138,10 @@ pub struct EdgePayload {
     pub origin: EdgeOrigin,
 }
 
+/// FORGET WAL record.
+///
+/// `(namespace_id, space_id)` is the tenant the forget was issued by, and
+/// replay retires only a memory that same tenant owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForgetPayload {
     pub memory_id: MemoryId,
@@ -90,6 +152,12 @@ pub struct ForgetPayload {
     /// multi-tenant subscriber filtering by `spaces` would silently
     /// drop every replayed forget.
     pub space_id: SpaceId,
+    /// Namespace the FORGET ran under — the outer half of the scope key.
+    /// A space id is unique only inside its namespace (the `spaces`
+    /// registry is keyed on the pair, and the all-zero base space is
+    /// byte-identical in every namespace), so the namespace is what makes
+    /// the record's tenant nameable.
+    pub namespace_id: NamespaceId,
     pub mode: ForgetMode,
     pub reason: ForgetReason,
 }
@@ -110,6 +178,9 @@ pub struct RestorePayload {
     /// Space the restore ran under — the same tenant-routing role the
     /// field plays on [`ForgetPayload`].
     pub space_id: SpaceId,
+    /// Namespace the restore ran under — the outer half of the scope key,
+    /// with the same role it plays on [`ForgetPayload`].
+    pub namespace_id: NamespaceId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +217,14 @@ pub struct LinkPayload {
     pub edge_kind: EdgeKindRef,
     pub weight: f32,
     pub origin: EdgeOrigin,
+    /// Space the LINK ran under. Carried in the WAL so subscribe-replay
+    /// routes EdgeAdded events through the same per-space allowlist that
+    /// filters live publishes — without it, a multi-tenant subscriber
+    /// filtering by `spaces` would silently drop every replayed edge.
+    pub space_id: SpaceId,
+    /// Namespace the LINK ran under — the outer half of the scope key.
+    /// Replay joins two memory endpoints only when this tenant owns both.
+    pub namespace_id: NamespaceId,
 }
 
 /// UNLINK WAL record.
@@ -158,6 +237,13 @@ pub struct UnlinkPayload {
     pub target: NodeRef,
     pub edge_kind: EdgeKindRef,
     pub edge_seq: u32,
+    /// Space the UNLINK ran under — the same tenant-routing role the
+    /// field plays on [`LinkPayload`].
+    pub space_id: SpaceId,
+    /// Namespace the UNLINK ran under — the outer half of the scope key.
+    /// Replay removes an edge only when this tenant owns its memory
+    /// endpoints.
+    pub namespace_id: NamespaceId,
 }
 
 /// Reclaim payload.
@@ -180,10 +266,49 @@ pub struct ReclaimPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidatePayload {
     pub new_memory_id: MemoryId,
+    /// Owning tenant. Carried so replay rebuilds the summary under its real
+    /// namespace, and so the seal's binding can be rendered from the record.
+    /// Replay reads it in the clear because choosing a key tree requires it.
+    pub namespace_id: NamespaceId,
+    /// Space the consolidation ran under. A consolidation clusters within one
+    /// `(space, subject)`, so every source shares this space and the summary
+    /// belongs to it. Part of the sealed payloads' binding, and the scope the
+    /// space-membership index files the replayed row under — without it a
+    /// space purge, which is this class's only cover, would not reach the row.
+    pub space_id: SpaceId,
     pub source_memory_ids: Vec<MemoryId>,
-    pub text: String,
-    pub vector: Vec<f32>,
+    /// The summary's text, **sealed**. Opaque bytes to this crate: the
+    /// consolidation path seals it before the record is appended, under the
+    /// **space-level payload key**, and replay copies these bytes into the row
+    /// store without re-sealing.
+    ///
+    /// A summary names no contributing end user, so there is no subject data
+    /// key to seal under and no subject erasure reaches this ciphertext. A
+    /// space purge destroys the key it is under: cover, not erasure.
+    ///
+    /// Never empty. A record that could not be sealed is not appended.
+    pub sealed_text: Vec<u8>,
+    /// Byte length of the plaintext behind `sealed_text`, which replay stamps
+    /// on the row it rebuilds and cannot measure off a ciphertext.
+    pub text_len: u32,
+    /// The summary's embedding, **sealed**, as a flat little-endian `f32` run
+    /// before sealing. Never empty: a consolidation that produced no embedding
+    /// produces no record.
+    pub sealed_vector: Vec<u8>,
+    /// Element count of the plaintext behind `sealed_vector`. Never `0`.
+    pub vector_dims: u16,
     pub embedding_model_fp: EmbeddingModelFp,
+    /// Provenance tier of the summary, as the stored tier byte: the `MIN`
+    /// over the tier of every source it summarises (§12a).
+    ///
+    /// Pinned here rather than re-derived at replay, for **I3**'s reason. A
+    /// source may be forgotten or its slot reclaimed between the write and
+    /// the replay, and a `MIN` over the sources that happen to remain is
+    /// higher than the `MIN` over the sources the summary was actually drawn
+    /// from — a raise performed by whichever rows survived. The summary
+    /// carries no subject: it has no single contributing end user, and §3c's
+    /// shared-row mechanism is not built.
+    pub tier: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,9 +356,36 @@ pub struct TxnAbortPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MigrateEmbeddingPayload {
     pub memory_id: MemoryId,
+    /// Owning tenant. Replay reads it in the clear to choose a key tree, and
+    /// it bounds the record: a migration reaches only a row this scope owns.
+    pub namespace_id: NamespaceId,
+    /// Space the re-embedding ran under. Part of the sealed vector's binding,
+    /// and the second half of the tenant wall — a space id is unique only
+    /// inside its namespace.
+    pub space_id: SpaceId,
+    /// The subject the target row named when the migration was written.
+    ///
+    /// Pinned, never re-read at replay: the new vector is sealed under the key
+    /// this names, so a replay that took the subject off the live row would
+    /// check the ciphertext against a column erasure may since have
+    /// overwritten. `None` names no contributing end user, and the vector is
+    /// then under the space-level payload key. The all-zero id is the
+    /// knowledge base and is refused at decode.
+    pub subject: Option<[u8; 16]>,
     pub old_fingerprint: EmbeddingModelFp,
     pub new_fingerprint: EmbeddingModelFp,
-    pub new_vector: Vec<f32>,
+    /// The re-embedded vector, **sealed**, as a flat little-endian `f32` run
+    /// before sealing. Opaque bytes to this crate: the migration path seals it
+    /// before the append and replay copies it into the row store.
+    ///
+    /// Never empty. A migration with no new vector is not a migration, and
+    /// §14's physics is why it may not travel in the clear: a stored embedding
+    /// reconstructs an approximation of its source text, so a plaintext vector
+    /// in the log would outlive the destruction of the key every other copy of
+    /// that content is protected by.
+    pub sealed_vector: Vec<u8>,
+    /// Element count of the plaintext behind `sealed_vector`. Never `0`.
+    pub vector_dims: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +413,10 @@ pub struct RelationLinkPayload {
     pub evidence: Vec<MemoryId>,
     pub extractor_id: u32,
     pub is_symmetric: bool,
-    pub properties_blob: Vec<u8>,
+    /// Producer-sealed properties; empty when the relation has none.
+    pub sealed_properties: Vec<u8>,
+    pub subject: Option<[u8; 16]>,
+    pub extracted_at_unix_nanos: u64,
     /// Space the relation create ran under. Subscribe-replay routes the
     /// EdgeAdded event through the per-space allowlist using this id;
     /// without it, a multi-tenant subscriber would silently drop every
@@ -297,12 +452,18 @@ pub struct RelationSupersedePayload {
 
 /// Typed-relation tombstone. The edge row stays; the sidecar flips
 /// `tombstoned = 1`.
+///
+/// `(namespace_id, space_id)` is the tenant the tombstone was issued by.
+/// Replay retires the sidecar only when the row it names belongs to that
+/// scope, so a tombstone naming another tenant's relation is refused on
+/// replay exactly as the write path refused it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationTombstonePayload {
     pub relation_id: RelationId,
     pub reason: String,
     pub at_unix_nanos: u64,
     pub space_id: SpaceId,
+    pub namespace_id: NamespaceId,
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +503,7 @@ impl PhaseBodyRecord {
     pub fn new(kind: WalRecordKind, space_id: SpaceId, body: Vec<u8>) -> Self {
         debug_assert!(
             kind.has_opaque_body(),
-            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x50); got {kind:?}"
+            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x51, 0x60..=0x63); got {kind:?}"
         );
         Self {
             kind,
@@ -498,6 +659,9 @@ impl WalPayload {
             | WalRecordKind::StatementCreate
             | WalRecordKind::StatementSupersede
             | WalRecordKind::StatementTombstone
+            | WalRecordKind::StatementResolveConflict
+            | WalRecordKind::StatementVoid
+            | WalRecordKind::StatementRetier
             | WalRecordKind::SchemaUpdate
             | WalRecordKind::Audit
             | WalRecordKind::StageCompleted
@@ -521,6 +685,32 @@ impl WalPayload {
             return Err(WalPayloadError::TrailingBytes(r.remaining()));
         }
         Ok(payload)
+    }
+
+    /// Decode a change-feed record of the given `kind` from `bytes`.
+    ///
+    /// A change-feed record carries the published subscribe event, not the
+    /// state the mutation wrote, and shares its kind byte with the durable
+    /// write record of the same mutation. Every change-feed record is framed
+    /// `space_id (16 B) || opaque body`, including the relation kinds whose
+    /// durable write records carry a first-class typed payload instead — so
+    /// a change-feed body is never decodable by [`Self::decode`], and the
+    /// record's `FLAG_SUBSCRIBE_EVENT` is what tells the two apart.
+    ///
+    /// The body stays opaque to the framing layer; subscribe-replay decodes
+    /// it into the event the live publish delivered.
+    pub fn decode_change_feed(kind: WalRecordKind, bytes: &[u8]) -> Result<Self, WalPayloadError> {
+        if !kind.has_opaque_body() {
+            return Err(WalPayloadError::NotChangeFeedKind(kind.as_u8()));
+        }
+        let mut r = Reader::new(bytes);
+        let space_id: SpaceId = r.array16()?.into();
+        let body = bytes[r.cursor..].to_vec();
+        Ok(Self::PhaseBody(PhaseBodyRecord {
+            kind,
+            space_id,
+            body,
+        }))
     }
 }
 
@@ -554,6 +744,22 @@ pub enum WalPayloadError {
     #[error("Option<u64> tag byte {0} is not in {{0, 1}}")]
     BadOptionTag(u8),
 
+    /// The record named the all-zero subject, which is the knowledge base:
+    /// no contributing end user, and no erasure reaches it. A write cannot
+    /// produce one, so a record carrying one is corruption, and replaying
+    /// it would file a memory beyond the reach of every erasure.
+    #[error(
+        "the record names the all-zero knowledge-base subject, which no write produces and no \
+         erasure reaches"
+    )]
+    KnowledgeBaseSubject,
+
+    /// A tier byte this build cannot name. Never defaulted: a tier decides
+    /// resolutions and bounds every derived claim (§12a), so substituting
+    /// one would decide them from a value nobody wrote.
+    #[error("TrustTier byte {0} is not in {{0, 1, 2, 3}}")]
+    BadTrustTier(u8),
+
     #[error("ForgetMode byte {0} is not in {{0, 1}}")]
     BadForgetMode(u8),
 
@@ -577,11 +783,50 @@ pub enum WalPayloadError {
 
     #[error("blob_length {0} exceeds cap or remaining payload bytes")]
     BadBlobLength(u32),
+
+    #[error("record kind 0x{0:02X} carries no change-feed body")]
+    NotChangeFeedKind(u8),
+
+    #[error("sealed_length {0} exceeds cap or remaining payload bytes")]
+    BadSealedLength(u32),
+
+    #[error("relation properties need a contributing subject to seal them under")]
+    UnattributedRelationProperties,
+
+    /// The record declares a vector dimension with no sealed vector, or a
+    /// sealed vector with no dimension. Replay reads the dimension to stamp
+    /// the bundle it rebuilds, so neither half stands alone.
+    #[error("sealed vector and vector_dims ({0}) disagree about whether a vector is present")]
+    SealedVectorDimsMismatch(u16),
+
+    /// The record carries no sealed text. The encode path seals before it
+    /// appends and refuses a write it cannot seal, so an empty one is
+    /// corruption rather than a memory without text.
+    #[error("the record carries no sealed text")]
+    MissingSealedText,
+
+    /// The record carries no sealed embedding on a kind that always has one.
+    /// A consolidation with no summary vector and a re-embedding with no new
+    /// vector are both records no producer writes, so an empty one is
+    /// corruption. Separate from [`Self::SealedVectorDimsMismatch`], which is
+    /// the two halves of one vector disagreeing rather than the vector being
+    /// absent.
+    #[error("the record carries no sealed embedding")]
+    MissingSealedVector,
 }
 
 /// Cap on `response_payload` length (in bytes). 1 MiB is far past any
 /// rkyv-encoded substrate response; a larger value is corruption.
 pub const RESPONSE_BLOB_MAX: u32 = 1024 * 1024;
+
+/// Cap on one sealed per-memory payload (in bytes).
+///
+/// 16 MiB covers a memory's text, its embedding and the AEAD's own overhead
+/// with room to spare; a larger value is corruption rather than a long
+/// memory. Separate from [`RESPONSE_BLOB_MAX`] because the two bound
+/// different things, and a shared cap would tie a text limit to a response
+/// limit.
+pub const SEALED_PAYLOAD_MAX: u32 = 16 * 1024 * 1024;
 
 /// Cap on `vector_dims` (in f32 elements). 4096 dims = 16 KiB vector — well
 /// past the largest production embedding model we expect to encounter. A
@@ -714,33 +959,6 @@ fn put_f32_le(out: &mut Vec<u8>, v: f32) {
     put_u32_le(out, v.to_bits());
 }
 
-fn put_vector(out: &mut Vec<u8>, v: &[f32]) {
-    let dims = u16::try_from(v.len()).expect("invariant: vector len fits in u16");
-    put_u16_le(out, dims);
-    for &x in v {
-        put_f32_le(out, x);
-    }
-}
-
-fn read_vector(r: &mut Reader<'_>) -> Result<Vec<f32>, WalPayloadError> {
-    let dims = r.u16_le()?;
-    if dims > VECTOR_DIMS_MAX {
-        return Err(WalPayloadError::BadVectorDims(dims));
-    }
-    let needed = dims as usize * 4;
-    if r.remaining() < needed {
-        return Err(WalPayloadError::Underrun {
-            needed,
-            had: r.remaining(),
-        });
-    }
-    let mut v = Vec::with_capacity(dims as usize);
-    for _ in 0..dims {
-        v.push(r.f32_le()?);
-    }
-    Ok(v)
-}
-
 fn put_text(out: &mut Vec<u8>, text: &str) {
     let bytes = text.as_bytes();
     put_u32_le(
@@ -775,6 +993,50 @@ fn read_blob(r: &mut Reader<'_>) -> Result<Vec<u8>, WalPayloadError> {
         return Err(WalPayloadError::BadBlobLength(len));
     }
     Ok(r.take(len as usize)?.to_vec())
+}
+
+/// A sealed payload, length-prefixed and otherwise untouched.
+///
+/// Distinct from [`put_blob`] so the two caps are separate: a response blob is
+/// bounded by what a substrate response can be, while a sealed payload is
+/// bounded by what a memory's text can be.
+fn put_sealed(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32_le(
+        out,
+        u32::try_from(bytes.len()).expect("invariant: sealed payload fits in u32"),
+    );
+    out.extend_from_slice(bytes);
+}
+
+fn read_sealed(r: &mut Reader<'_>) -> Result<Vec<u8>, WalPayloadError> {
+    let len = r.u32_le()?;
+    if len > SEALED_PAYLOAD_MAX || len as usize > r.remaining() {
+        return Err(WalPayloadError::BadSealedLength(len));
+    }
+    Ok(r.take(len as usize)?.to_vec())
+}
+
+fn put_option_array32(out: &mut Vec<u8>, v: Option<[u8; 32]>) {
+    match v {
+        None => out.push(0),
+        Some(bytes) => {
+            out.push(1);
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn read_option_array32(r: &mut Reader<'_>) -> Result<Option<[u8; 32]>, WalPayloadError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let b = r.take(32)?;
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(b);
+            Ok(Some(arr))
+        }
+        other => Err(WalPayloadError::BadOptionTag(other)),
+    }
 }
 
 // MemoryKind <-> u8 mapping. Mirrors brain_protocol::MemoryKindWire so the
@@ -834,8 +1096,10 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     out.push(memory_kind_to_u8(p.kind));
     put_f32_le(out, p.salience_initial);
     out.extend_from_slice(&p.embedding_model_fp);
-    put_text(out, &p.text);
-    put_vector(out, &p.vector);
+    put_sealed(out, &p.sealed_text);
+    put_u32_le(out, p.text_len);
+    put_sealed(out, &p.sealed_vector);
+    put_u16_le(out, p.vector_dims);
     let edge_count = u16::try_from(p.edges.len()).expect("invariant: edges len fits in u16");
     put_u16_le(out, edge_count);
     for e in &p.edges {
@@ -852,6 +1116,9 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     put_blob(out, &p.response_payload);
     out.push(u8::from(p.deduplicate));
     put_option_u64(out, p.occurred_at_unix_nanos);
+    put_option_array16(out, p.subject);
+    out.push(p.tier);
+    put_option_array32(out, p.content_hash);
 }
 
 fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
@@ -863,8 +1130,25 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     let kind = memory_kind_from_u8(r.u8()?)?;
     let salience_initial = r.f32_le()?;
     let embedding_model_fp = r.array16()?;
-    let text = read_text(r)?;
-    let vector = read_vector(r)?;
+    let sealed_text = read_sealed(r)?;
+    let text_len = r.u32_le()?;
+    let sealed_vector = read_sealed(r)?;
+    let vector_dims = r.u16_le()?;
+    // The pair is read as a pair. A sealed vector with no declared dimension
+    // would leave replay unable to stamp the bundle it rebuilds, and a
+    // dimension with no ciphertext would claim an embedding this record does
+    // not carry. Neither is a state the encode path produces.
+    if sealed_vector.is_empty() != (vector_dims == 0) {
+        return Err(WalPayloadError::SealedVectorDimsMismatch(vector_dims));
+    }
+    if vector_dims > VECTOR_DIMS_MAX {
+        return Err(WalPayloadError::BadVectorDims(vector_dims));
+    }
+    // A record with no sealed text is one no encode path can write: the seal
+    // happens before the append, and a seal that fails refuses the write.
+    if sealed_text.is_empty() {
+        return Err(WalPayloadError::MissingSealedText);
+    }
     let edge_count = r.u16_le()?;
     // Edge size is variable now (40..56); the conservative lower bound
     // is 40 bytes. We only reject when there is no possible way the
@@ -897,6 +1181,20 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     let response_payload = read_blob(r)?;
     let deduplicate = r.u8()? != 0;
     let occurred_at_unix_nanos = read_option_u64(r)?;
+    // The subject and the tier are read, never defaulted. A record that
+    // does not carry them is short here and fails — which is the point: a
+    // replay that supplied its own subject would file one tenant's mentions
+    // under another's key, and a replay that supplied its own tier would
+    // perform exactly the raise §12a's inheritance rule exists to refuse.
+    let subject = read_option_array16(r)?;
+    if subject == Some([0u8; 16]) {
+        return Err(WalPayloadError::KnowledgeBaseSubject);
+    }
+    let tier = r.u8()?;
+    if tier > 3 {
+        return Err(WalPayloadError::BadTrustTier(tier));
+    }
+    let content_hash = read_option_array32(r)?;
     Ok(EncodePayload {
         memory_id,
         request_id,
@@ -906,20 +1204,28 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         kind,
         salience_initial,
         embedding_model_fp,
-        text,
-        vector,
+        sealed_text,
+        text_len,
+        sealed_vector,
+        vector_dims,
         edges,
         request_hash,
         response_payload,
         deduplicate,
         occurred_at_unix_nanos,
+        subject,
+        tier,
+        content_hash,
     })
 }
 
 fn encode_forget(p: &ForgetPayload, out: &mut Vec<u8>) {
+    // Layout: 16 (memory_id) + 16 (request_id) + 16 (space_id) + 4
+    // (namespace_id LE) + 1 (mode) + 1 (reason) = 54 bytes.
     put_memory_id(out, p.memory_id);
     put_uuid_bytes(out, p.request_id.into());
     put_uuid_bytes(out, p.space_id.into());
+    put_u32_le(out, p.namespace_id.raw());
     out.push(p.mode as u8);
     out.push(p.reason as u8);
 }
@@ -929,15 +1235,19 @@ fn decode_forget(r: &mut Reader<'_>) -> Result<ForgetPayload, WalPayloadError> {
         memory_id: r.memory_id()?,
         request_id: r.array16()?.into(),
         space_id: r.array16()?.into(),
+        namespace_id: NamespaceId::from(r.u32_le()?),
         mode: forget_mode_from_u8(r.u8()?)?,
         reason: forget_reason_from_u8(r.u8()?)?,
     })
 }
 
 fn encode_restore(p: &RestorePayload, out: &mut Vec<u8>) {
+    // Layout: 16 (memory_id) + 16 (request_id) + 16 (space_id) + 4
+    // (namespace_id LE) = 52 bytes.
     put_memory_id(out, p.memory_id);
     put_uuid_bytes(out, p.request_id.into());
     put_uuid_bytes(out, p.space_id.into());
+    put_u32_le(out, p.namespace_id.raw());
 }
 
 fn decode_restore(r: &mut Reader<'_>) -> Result<RestorePayload, WalPayloadError> {
@@ -945,17 +1255,21 @@ fn decode_restore(r: &mut Reader<'_>) -> Result<RestorePayload, WalPayloadError>
         memory_id: r.memory_id()?,
         request_id: r.array16()?.into(),
         space_id: r.array16()?.into(),
+        namespace_id: NamespaceId::from(r.u32_le()?),
     })
 }
 
 fn encode_link(p: &LinkPayload, out: &mut Vec<u8>) {
     // Layout: 17 (source NodeRef) + 17 (target NodeRef) + (1..17) (kind
-    // EdgeKindRef) + 4 (weight LE) + 1 (origin) = 40..56 bytes.
+    // EdgeKindRef) + 4 (weight LE) + 1 (origin) + 16 (space_id) + 4
+    // (namespace_id LE) = 60..76 bytes.
     put_node_ref(out, p.source);
     put_node_ref(out, p.target);
     put_edge_kind_ref(out, p.edge_kind);
     put_f32_le(out, p.weight);
     out.push(p.origin as u8);
+    put_uuid_bytes(out, p.space_id.into());
+    put_u32_le(out, p.namespace_id.raw());
 }
 
 fn decode_link(r: &mut Reader<'_>) -> Result<LinkPayload, WalPayloadError> {
@@ -965,16 +1279,21 @@ fn decode_link(r: &mut Reader<'_>) -> Result<LinkPayload, WalPayloadError> {
         edge_kind: r.edge_kind_ref()?,
         weight: r.f32_le()?,
         origin: edge_origin_from_u8(r.u8()?)?,
+        space_id: r.array16()?.into(),
+        namespace_id: NamespaceId::from(r.u32_le()?),
     })
 }
 
 fn encode_unlink(p: &UnlinkPayload, out: &mut Vec<u8>) {
     // Layout: 17 (source NodeRef) + 17 (target NodeRef) + (1..17) (kind
-    // EdgeKindRef) + 4 (edge_seq LE) = 39..55 bytes.
+    // EdgeKindRef) + 4 (edge_seq LE) + 16 (space_id) + 4 (namespace_id
+    // LE) = 59..75 bytes.
     put_node_ref(out, p.source);
     put_node_ref(out, p.target);
     put_edge_kind_ref(out, p.edge_kind);
     put_u32_le(out, p.edge_seq);
+    put_uuid_bytes(out, p.space_id.into());
+    put_u32_le(out, p.namespace_id.raw());
 }
 
 fn decode_unlink(r: &mut Reader<'_>) -> Result<UnlinkPayload, WalPayloadError> {
@@ -983,6 +1302,8 @@ fn decode_unlink(r: &mut Reader<'_>) -> Result<UnlinkPayload, WalPayloadError> {
         target: r.node_ref()?,
         edge_kind: r.edge_kind_ref()?,
         edge_seq: r.u32_le()?,
+        space_id: r.array16()?.into(),
+        namespace_id: NamespaceId::from(r.u32_le()?),
     })
 }
 
@@ -1004,19 +1325,26 @@ fn decode_reclaim(r: &mut Reader<'_>) -> Result<ReclaimPayload, WalPayloadError>
 
 fn encode_consolidate(p: &ConsolidatePayload, out: &mut Vec<u8>) {
     put_memory_id(out, p.new_memory_id);
+    put_u32_le(out, p.namespace_id.raw());
+    put_uuid_bytes(out, p.space_id.into());
     let src_count =
         u32::try_from(p.source_memory_ids.len()).expect("invariant: source_memory_ids fits in u32");
     put_u32_le(out, src_count);
     for id in &p.source_memory_ids {
         put_memory_id(out, *id);
     }
-    put_text(out, &p.text);
-    put_vector(out, &p.vector);
+    put_sealed(out, &p.sealed_text);
+    put_u32_le(out, p.text_len);
+    put_sealed(out, &p.sealed_vector);
+    put_u16_le(out, p.vector_dims);
     out.extend_from_slice(&p.embedding_model_fp);
+    out.push(p.tier);
 }
 
 fn decode_consolidate(r: &mut Reader<'_>) -> Result<ConsolidatePayload, WalPayloadError> {
     let new_memory_id = r.memory_id()?;
+    let namespace_id = NamespaceId::from(r.u32_le()?);
+    let space_id: SpaceId = r.array16()?.into();
     let src_count = r.u32_le()?;
     if (src_count as usize).saturating_mul(16) > r.remaining() {
         return Err(WalPayloadError::BadSourceCount(src_count));
@@ -1025,15 +1353,44 @@ fn decode_consolidate(r: &mut Reader<'_>) -> Result<ConsolidatePayload, WalPaylo
     for _ in 0..src_count {
         source_memory_ids.push(r.memory_id()?);
     }
-    let text = read_text(r)?;
-    let vector = read_vector(r)?;
+    let sealed_text = read_sealed(r)?;
+    let text_len = r.u32_le()?;
+    let sealed_vector = read_sealed(r)?;
+    let vector_dims = r.u16_le()?;
+    // A summary always carries both classes. The consolidation path seals
+    // before it appends and writes no record it could not seal, so an absent
+    // half is corruption and not a summary that happens to lack one.
+    if sealed_text.is_empty() {
+        return Err(WalPayloadError::MissingSealedText);
+    }
+    if sealed_vector.is_empty() {
+        return Err(WalPayloadError::MissingSealedVector);
+    }
+    // Read as a pair: a dimension with no ciphertext claims an embedding this
+    // record does not carry, and ciphertext with no dimension leaves replay
+    // unable to stamp the row it rebuilds.
+    if vector_dims == 0 {
+        return Err(WalPayloadError::SealedVectorDimsMismatch(vector_dims));
+    }
+    if vector_dims > VECTOR_DIMS_MAX {
+        return Err(WalPayloadError::BadVectorDims(vector_dims));
+    }
     let embedding_model_fp = r.array16()?;
+    let tier = r.u8()?;
+    if tier > 3 {
+        return Err(WalPayloadError::BadTrustTier(tier));
+    }
     Ok(ConsolidatePayload {
         new_memory_id,
+        namespace_id,
+        space_id,
         source_memory_ids,
-        text,
-        vector,
+        sealed_text,
+        text_len,
+        sealed_vector,
+        vector_dims,
         embedding_model_fp,
+        tier,
     })
 }
 
@@ -1123,19 +1480,49 @@ fn decode_txn_abort(r: &mut Reader<'_>) -> Result<TxnAbortPayload, WalPayloadErr
 
 fn encode_migrate_embedding(p: &MigrateEmbeddingPayload, out: &mut Vec<u8>) {
     put_memory_id(out, p.memory_id);
+    put_u32_le(out, p.namespace_id.raw());
+    put_uuid_bytes(out, p.space_id.into());
+    put_option_array16(out, p.subject);
     out.extend_from_slice(&p.old_fingerprint);
     out.extend_from_slice(&p.new_fingerprint);
-    put_vector(out, &p.new_vector);
+    put_sealed(out, &p.sealed_vector);
+    put_u16_le(out, p.vector_dims);
 }
 
 fn decode_migrate_embedding(
     r: &mut Reader<'_>,
 ) -> Result<MigrateEmbeddingPayload, WalPayloadError> {
+    let memory_id = r.memory_id()?;
+    let namespace_id = NamespaceId::from(r.u32_le()?);
+    let space_id: SpaceId = r.array16()?.into();
+    // The subject is read, never defaulted. It decides which key opened the
+    // ciphertext this record carries, so a replay that supplied its own would
+    // check the seal against an identity the write never named.
+    let subject = read_option_array16(r)?;
+    if subject == Some([0u8; 16]) {
+        return Err(WalPayloadError::KnowledgeBaseSubject);
+    }
+    let old_fingerprint = r.array16()?;
+    let new_fingerprint = r.array16()?;
+    let sealed_vector = read_sealed(r)?;
+    let vector_dims = r.u16_le()?;
+    // A migration is a new vector. There is no re-embedding without one, so an
+    // empty blob is corruption rather than a migration that moved no vector.
+    if sealed_vector.is_empty() || vector_dims == 0 {
+        return Err(WalPayloadError::MissingSealedVector);
+    }
+    if vector_dims > VECTOR_DIMS_MAX {
+        return Err(WalPayloadError::BadVectorDims(vector_dims));
+    }
     Ok(MigrateEmbeddingPayload {
-        memory_id: r.memory_id()?,
-        old_fingerprint: r.array16()?,
-        new_fingerprint: r.array16()?,
-        new_vector: read_vector(r)?,
+        memory_id,
+        namespace_id,
+        space_id,
+        subject,
+        old_fingerprint,
+        new_fingerprint,
+        sealed_vector,
+        vector_dims,
     })
 }
 
@@ -1159,6 +1546,26 @@ fn read_option_u64(r: &mut Reader<'_>) -> Result<Option<u64>, WalPayloadError> {
     Ok(match tag {
         0 => None,
         1 => Some(r.u64_le()?),
+        _ => return Err(WalPayloadError::BadOptionTag(tag)),
+    })
+}
+
+#[inline]
+fn put_option_array16(out: &mut Vec<u8>, v: Option<[u8; 16]>) {
+    match v {
+        None => out.push(0),
+        Some(b) => {
+            out.push(1);
+            out.extend_from_slice(&b);
+        }
+    }
+}
+
+fn read_option_array16(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, WalPayloadError> {
+    let tag = r.u8()?;
+    Ok(match tag {
+        0 => None,
+        1 => Some(r.array16()?),
         _ => return Err(WalPayloadError::BadOptionTag(tag)),
     })
 }
@@ -1191,7 +1598,8 @@ fn encode_relation_link(p: &RelationLinkPayload, out: &mut Vec<u8>) {
     //   supersedes Option<RelationId> (1 or 17) ||
     //   evidence_count (4 LE) + evidence_ids (16 * N) ||
     //   extractor_id (4 LE) || is_symmetric (1) ||
-    //   properties_blob (4 LE len + bytes) || space_id (16) ||
+    //   sealed_properties (4 LE len + bytes) || subject (1 or 17) ||
+    //   extracted_at_unix_nanos (8 LE) || space_id (16) ||
     //   namespace_id (4 LE) || session_id (8 LE).
     out.extend_from_slice(&p.relation_id.to_bytes());
     put_node_ref(out, p.from);
@@ -1209,7 +1617,9 @@ fn encode_relation_link(p: &RelationLinkPayload, out: &mut Vec<u8>) {
     }
     put_u32_le(out, p.extractor_id);
     out.push(u8::from(p.is_symmetric));
-    put_blob(out, &p.properties_blob);
+    put_sealed(out, &p.sealed_properties);
+    put_option_array16(out, p.subject);
+    put_u64_le(out, p.extracted_at_unix_nanos);
     put_uuid_bytes(out, p.space_id.into());
     put_u32_le(out, p.namespace_id.raw());
     put_u64_le(out, p.session_id.raw());
@@ -1244,7 +1654,12 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
     }
     let extractor_id = r.u32_le()?;
     let is_symmetric = r.u8()? != 0;
-    let properties_blob = read_blob(r)?;
+    let sealed_properties = read_sealed(r)?;
+    let subject = read_option_array16(r)?;
+    let extracted_at_unix_nanos = r.u64_le()?;
+    if !sealed_properties.is_empty() && subject.is_none() {
+        return Err(WalPayloadError::UnattributedRelationProperties);
+    }
     let space_id: SpaceId = r.array16()?.into();
     let namespace_id = NamespaceId::from(r.u32_le()?);
     let session_id = SessionId::from(r.u64_le()?);
@@ -1271,7 +1686,9 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
         evidence,
         extractor_id,
         is_symmetric,
-        properties_blob,
+        sealed_properties,
+        subject,
+        extracted_at_unix_nanos,
         space_id,
         namespace_id,
         session_id,
@@ -1298,11 +1715,12 @@ fn decode_relation_supersede(
 
 fn encode_relation_tombstone(p: &RelationTombstonePayload, out: &mut Vec<u8>) {
     // Layout: relation_id (16) || reason (text) || at_unix_nanos (8 LE)
-    //   || space_id (16).
+    //   || space_id (16) || namespace_id (4 LE).
     out.extend_from_slice(&p.relation_id.to_bytes());
     put_text(out, &p.reason);
     put_u64_le(out, p.at_unix_nanos);
     put_uuid_bytes(out, p.space_id.into());
+    put_u32_le(out, p.namespace_id.raw());
 }
 
 fn decode_relation_tombstone(
@@ -1313,6 +1731,7 @@ fn decode_relation_tombstone(
         reason: read_text(r)?,
         at_unix_nanos: r.u64_le()?,
         space_id: r.array16()?.into(),
+        namespace_id: NamespaceId::from(r.u32_le()?),
     })
 }
 
@@ -1390,8 +1809,10 @@ mod tests {
                 kind: MemoryKind::Episodic,
                 salience_initial: 0.5,
                 embedding_model_fp: fp(0xAA),
-                text: "hello world".into(),
-                vector: (0..8).map(|i| i as f32 * 0.25).collect(),
+                sealed_text: vec![0xAA; 48],
+                text_len: 5,
+                sealed_vector: vec![0xBB; 64],
+                vector_dims: 16,
                 edges: vec![EdgePayload {
                     source: mnode(7),
                     target: mnode(8),
@@ -1403,11 +1824,15 @@ mod tests {
                 response_payload: b"response-bytes".to_vec(),
                 deduplicate: true,
                 occurred_at_unix_nanos: None,
+                subject: None,
+                tier: brain_core::TrustTier::Observed as u8,
+                content_hash: None,
             }),
             WalPayload::Forget(ForgetPayload {
                 memory_id: mid(9),
                 request_id: rid(3),
                 space_id: aid(4),
+                namespace_id: NamespaceId::from(4),
                 mode: ForgetMode::Hard,
                 reason: ForgetReason::Eviction,
             }),
@@ -1417,12 +1842,16 @@ mod tests {
                 edge_kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
                 weight: 0.42,
                 origin: EdgeOrigin::AutoDerived,
+                space_id: aid(0x5A),
+                namespace_id: NamespaceId::from(0x5A),
             }),
             WalPayload::Unlink(UnlinkPayload {
                 source: mnode(12),
                 target: mnode(13),
                 edge_kind: EdgeKindRef::Builtin(EdgeKind::PartOf),
                 edge_seq: 7,
+                space_id: aid(0x5B),
+                namespace_id: NamespaceId::from(0x5B),
             }),
             WalPayload::Reclaim(ReclaimPayload {
                 slot_id: 0xDEAD_BEEF,
@@ -1432,10 +1861,17 @@ mod tests {
             }),
             WalPayload::Consolidate(ConsolidatePayload {
                 new_memory_id: mid(20),
+                namespace_id: NamespaceId::from(7),
+                space_id: aid(7),
                 source_memory_ids: vec![mid(1), mid(2), mid(3)],
-                text: "consolidated summary".into(),
-                vector: (0..4).map(|i| i as f32).collect(),
+                // Opaque to this layer. The byte values stand in for a seal
+                // the crypto crate produces; this crate never interprets them.
+                sealed_text: vec![0xC1; 48],
+                text_len: 20,
+                sealed_vector: vec![0xC2; 64],
+                vector_dims: 4,
                 embedding_model_fp: fp(0xBB),
+                tier: brain_core::TrustTier::Observed as u8,
             }),
             WalPayload::UpdateKind(UpdateKindPayload {
                 memory_id: mid(21),
@@ -1465,9 +1901,13 @@ mod tests {
             }),
             WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
                 memory_id: mid(30),
+                namespace_id: NamespaceId::from(8),
+                space_id: aid(8),
+                subject: Some([0x5C; 16]),
                 old_fingerprint: fp(0xCC),
                 new_fingerprint: fp(0xDD),
-                new_vector: (0..6).map(|i| (i as f32) * 1.5).collect(),
+                sealed_vector: vec![0xC3; 72],
+                vector_dims: 6,
             }),
             WalPayload::RelationLink(sample_relation_link()),
             WalPayload::RelationSupersede(RelationSupersedePayload {
@@ -1479,6 +1919,7 @@ mod tests {
                 reason: "duplicate".into(),
                 at_unix_nanos: 1_800_000_000_000_000_000,
                 space_id: aid(0xA3),
+                namespace_id: NamespaceId::from(11),
             }),
         ]
     }
@@ -1497,7 +1938,9 @@ mod tests {
             evidence: vec![mid(1), mid(2), mid(3)],
             extractor_id: 7,
             is_symmetric: false,
-            properties_blob: vec![1, 2, 3, 4, 5],
+            sealed_properties: vec![1, 2, 3, 4, 5],
+            subject: Some([7; 16]),
+            extracted_at_unix_nanos: 123,
             space_id: aid(0xC5),
             // Non-system namespace so the round-trip proves the field
             // survives the relation-link codec.
@@ -1516,6 +1959,17 @@ mod tests {
         let payloads = all_variants();
         let kinds: std::collections::HashSet<_> = payloads.iter().map(|p| p.kind()).collect();
         assert_eq!(kinds.len(), 17);
+    }
+
+    #[test]
+    fn relation_properties_without_a_subject_are_refused() {
+        let mut relation = sample_relation_link();
+        relation.subject = None;
+        let bytes = WalPayload::RelationLink(relation).encode_to_bytes();
+        assert!(matches!(
+            WalPayload::decode(WalRecordKind::RelationCreate, &bytes),
+            Err(WalPayloadError::UnattributedRelationProperties),
+        ));
     }
 
     #[test]
@@ -1594,6 +2048,8 @@ mod tests {
             edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
             weight: 1.0,
             origin: EdgeOrigin::Explicit,
+            space_id: aid(0x5A),
+            namespace_id: NamespaceId::from(0x5A),
         });
         let mut bytes = p.encode_to_bytes();
         // Offset 34 = EdgeKindRef tag (0 = Builtin). Offset 35 = kind.
@@ -1610,72 +2066,44 @@ mod tests {
     #[test]
     fn bad_edge_origin_rejected() {
         // Widened layout: 17 + 17 + 2 (Builtin EdgeKindRef) + 4 (weight)
-        // + 1 (origin) = 41 bytes. Origin is the last byte.
+        // + 1 (origin) + 16 (space_id) + 4 (namespace_id) = 61 bytes.
+        // Origin is the byte before the scope tail.
         let p = WalPayload::Link(LinkPayload {
             source: mnode(1),
             target: mnode(2),
             edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
             weight: 1.0,
             origin: EdgeOrigin::Explicit,
+            space_id: aid(0x5A),
+            namespace_id: NamespaceId::from(0x5A),
         });
         let mut bytes = p.encode_to_bytes();
-        let last = bytes.len() - 1;
-        bytes[last] = 99;
+        let origin_at = bytes.len() - 1 - 16 - 4;
+        bytes[origin_at] = 99;
         assert_eq!(
             WalPayload::decode(WalRecordKind::Link, &bytes),
             Err(WalPayloadError::BadEdgeOrigin(99))
         );
     }
 
+    /// `vector_dims` is the last field of a `MigrateEmbedding` record, so the
+    /// dimension can be corrupted without disturbing the ciphertext beside it.
+    /// It is rejected at decode rather than carried into replay, where a
+    /// dimension nothing wrote would be stamped on the row.
     #[test]
-    fn bad_utf8_text_rejected() {
-        // Encode produces a valid UTF-8 sequence; we substitute an invalid
-        // byte sequence in the text region of an Encode payload.
-        let p = WalPayload::Encode(EncodePayload {
-            memory_id: mid(1),
-            request_id: rid(0),
-            space_id: aid(0),
-            namespace_id: NamespaceId::SYSTEM,
-            session_id: SessionId(0),
-            kind: MemoryKind::Episodic,
-            salience_initial: 0.0,
-            embedding_model_fp: fp(0),
-            text: "ab".into(),
-            vector: vec![],
-            edges: vec![],
-            request_hash: [0; 32],
-            response_payload: vec![],
-            deduplicate: false,
-            occurred_at_unix_nanos: None,
-        });
-        let mut bytes = p.encode_to_bytes();
-        // Text starts after MemoryId(16) + RequestId(16) + SpaceId(16)
-        //   + NamespaceId(4) + SessionId(8) + kind(1) + salience(4) + fp(16)
-        //   + text_len(4) = 85. Replace the 2-byte text with an invalid
-        // UTF-8 lead byte.
-        let text_start = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16 + 4;
-        bytes[text_start] = 0xC0; // illegal UTF-8 lead
-        bytes[text_start + 1] = 0xC0;
-        assert_eq!(
-            WalPayload::decode(WalRecordKind::Encode, &bytes),
-            Err(WalPayloadError::BadUtf8)
-        );
-    }
-
-    #[test]
-    fn bad_vector_dims_rejected() {
-        // MigrateEmbedding carries a vector at the tail; an oversize dims
-        // value must be rejected even before the underrun check (so that
-        // recovery fails fast instead of allocating a giant Vec).
+    fn a_migrate_embeddings_oversize_vector_dims_is_refused_at_decode() {
         let p = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
             memory_id: mid(1),
+            namespace_id: NamespaceId::from(3),
+            space_id: aid(3),
+            subject: Some([0x5C; 16]),
             old_fingerprint: fp(0),
             new_fingerprint: fp(0),
-            new_vector: vec![0.0],
+            sealed_vector: vec![0xC3; 32],
+            vector_dims: 8,
         });
         let mut bytes = p.encode_to_bytes();
-        // vector_dims is at offset MemoryId(16) + old_fp(16) + new_fp(16) = 48.
-        let dims_off = 48;
+        let dims_off = bytes.len() - 2;
         let huge = (VECTOR_DIMS_MAX + 1).to_le_bytes();
         bytes[dims_off..dims_off + 2].copy_from_slice(&huge);
         match WalPayload::decode(WalRecordKind::MigrateEmbedding, &bytes) {
@@ -1683,6 +2111,147 @@ mod tests {
                 assert_eq!(d, VECTOR_DIMS_MAX + 1)
             }
             other => panic!("expected BadVectorDims, got {other:?}"),
+        }
+    }
+
+    /// The two kinds that always carry an embedding refuse a record that does
+    /// not. A consolidation that produced no vector and a re-embedding that
+    /// moved none are records no producer writes, so an empty blob is
+    /// corruption — and accepting one would let a replay rebuild a row whose
+    /// embedding is absent rather than unreadable, which is the weaker of the
+    /// two answers.
+    #[test]
+    fn a_consolidate_or_migrate_record_with_no_sealed_embedding_is_refused() {
+        let consolidate = WalPayload::Consolidate(ConsolidatePayload {
+            new_memory_id: mid(20),
+            namespace_id: NamespaceId::from(7),
+            space_id: aid(7),
+            source_memory_ids: vec![mid(1)],
+            sealed_text: vec![0xC1; 48],
+            text_len: 20,
+            sealed_vector: Vec::new(),
+            vector_dims: 0,
+            embedding_model_fp: fp(0xBB),
+            tier: brain_core::TrustTier::Observed as u8,
+        });
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::Consolidate, &consolidate.encode_to_bytes()),
+            Err(WalPayloadError::MissingSealedVector)
+        );
+
+        let migrate = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
+            memory_id: mid(30),
+            namespace_id: NamespaceId::from(8),
+            space_id: aid(8),
+            subject: None,
+            old_fingerprint: fp(0xCC),
+            new_fingerprint: fp(0xDD),
+            sealed_vector: Vec::new(),
+            vector_dims: 0,
+        });
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::MigrateEmbedding, &migrate.encode_to_bytes()),
+            Err(WalPayloadError::MissingSealedVector)
+        );
+    }
+
+    /// A consolidation's text is as load-bearing as an `Encode`'s: it is the
+    /// summary itself, and a record with none is one no producer writes.
+    #[test]
+    fn a_consolidate_record_with_no_sealed_text_is_refused() {
+        let p = WalPayload::Consolidate(ConsolidatePayload {
+            new_memory_id: mid(20),
+            namespace_id: NamespaceId::from(7),
+            space_id: aid(7),
+            source_memory_ids: vec![mid(1)],
+            sealed_text: Vec::new(),
+            text_len: 0,
+            sealed_vector: vec![0xC2; 64],
+            vector_dims: 4,
+            embedding_model_fp: fp(0xBB),
+            tier: brain_core::TrustTier::Observed as u8,
+        });
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::Consolidate, &p.encode_to_bytes()),
+            Err(WalPayloadError::MissingSealedText)
+        );
+    }
+
+    /// The all-zero subject is the knowledge base: no contributing end user,
+    /// and no erasure reaches it. No write produces one, so a record naming it
+    /// is corruption, and replaying it would re-seal a vector beyond the reach
+    /// of every erasure.
+    #[test]
+    fn a_migrate_embedding_naming_the_knowledge_base_subject_is_refused() {
+        let p = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
+            memory_id: mid(31),
+            namespace_id: NamespaceId::from(8),
+            space_id: aid(8),
+            subject: Some([0u8; 16]),
+            old_fingerprint: fp(0xCC),
+            new_fingerprint: fp(0xDD),
+            sealed_vector: vec![0xC3; 32],
+            vector_dims: 8,
+        });
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::MigrateEmbedding, &p.encode_to_bytes()),
+            Err(WalPayloadError::KnowledgeBaseSubject)
+        );
+    }
+
+    /// The plaintext a consolidation and a re-embedding carry must not appear
+    /// in the encoded record. This is the property the whole change exists for:
+    /// the log sits above the subject and space keys, so a plaintext payload
+    /// there would outlive the destruction of the key every other copy is
+    /// protected by.
+    #[test]
+    fn neither_kind_leaves_its_plaintext_in_the_encoded_record() {
+        const SUMMARY: &str = "a consolidated summary nobody may read from the log";
+        let sealed_text: Vec<u8> = (0..64u16).map(|i| (i ^ 0x5A) as u8).collect();
+        let sealed_vector: Vec<u8> = (0..64u16).map(|i| (i ^ 0x3C) as u8).collect();
+
+        let consolidate = WalPayload::Consolidate(ConsolidatePayload {
+            new_memory_id: mid(20),
+            namespace_id: NamespaceId::from(7),
+            space_id: aid(7),
+            source_memory_ids: vec![mid(1)],
+            sealed_text: sealed_text.clone(),
+            text_len: SUMMARY.len() as u32,
+            sealed_vector: sealed_vector.clone(),
+            vector_dims: 16,
+            embedding_model_fp: fp(0xBB),
+            tier: brain_core::TrustTier::Observed as u8,
+        })
+        .encode_to_bytes();
+        assert!(
+            !consolidate
+                .windows(SUMMARY.len())
+                .any(|w| w == SUMMARY.as_bytes()),
+            "a Consolidate record must carry no plaintext summary"
+        );
+
+        let migrate = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
+            memory_id: mid(30),
+            namespace_id: NamespaceId::from(8),
+            space_id: aid(8),
+            subject: Some([0x5C; 16]),
+            old_fingerprint: fp(0xCC),
+            new_fingerprint: fp(0xDD),
+            sealed_vector: sealed_vector.clone(),
+            vector_dims: 16,
+        })
+        .encode_to_bytes();
+        // A f32 run of 1.0 is the plaintext shape a vector seals from. Its
+        // little-endian bytes must not be findable in either record.
+        let one: [u8; 4] = 1.0f32.to_le_bytes();
+        let plaintext_run: Vec<u8> = (0..16).flat_map(|_| one).collect();
+        for record in [&consolidate, &migrate] {
+            assert!(
+                !record
+                    .windows(plaintext_run.len())
+                    .any(|w| w == plaintext_run.as_slice()),
+                "neither kind may carry a plaintext f32 run"
+            );
         }
     }
 
@@ -1698,13 +2267,18 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.0,
             embedding_model_fp: fp(0),
-            text: String::new(),
-            vector: vec![],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         });
         let bytes = p.encode_to_bytes();
         assert_eq!(WalPayload::decode(p.kind(), &bytes).unwrap(), p);
@@ -1725,13 +2299,18 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.0,
             embedding_model_fp: fp(0),
-            text: "hi".into(),
-            vector: vec![],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
             edges: vec![],
             request_hash: hash,
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         });
         let bytes = p.encode_to_bytes();
         match WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap() {
@@ -1754,13 +2333,18 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.0,
             embedding_model_fp: fp(0),
-            text: "hi".into(),
-            vector: vec![],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
             edges: vec![],
             request_hash: [0; 32],
             response_payload: body.clone(),
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         });
         let bytes = p.encode_to_bytes();
         match WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap() {
@@ -1784,13 +2368,18 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.0,
             embedding_model_fp: fp(0),
-            text: String::new(),
-            vector: vec![],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         });
         let full = p.encode_to_bytes();
         // Drop the 32-byte hash + 4-byte response_payload length + 1-byte
@@ -1916,10 +2505,12 @@ mod tests {
             edge_kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
             weight: 0.5,
             origin: EdgeOrigin::Explicit,
+            space_id: aid(0x5A),
+            namespace_id: NamespaceId::from(0x5A),
         });
         let bytes = p.encode_to_bytes();
-        // 17 + 17 + 2 + 4 + 1 = 41 bytes.
-        assert_eq!(bytes.len(), 41);
+        // 17 + 17 + 2 + 4 + 1 + 16 + 4 = 61 bytes.
+        assert_eq!(bytes.len(), 61);
         assert_eq!(WalPayload::decode(WalRecordKind::Link, &bytes).unwrap(), p);
     }
 
@@ -1931,10 +2522,13 @@ mod tests {
             edge_kind: EdgeKindRef::Mentions,
             weight: 1.0,
             origin: EdgeOrigin::AutoDerived,
+            space_id: aid(0x5A),
+            namespace_id: NamespaceId::from(0x5A),
         });
         let bytes = p.encode_to_bytes();
-        // 17 + 17 + 1 + 4 + 1 = 40 bytes (Mentions is the shortest kind).
-        assert_eq!(bytes.len(), 40);
+        // 17 + 17 + 1 + 4 + 1 + 16 + 4 = 60 bytes (Mentions is the
+        // shortest kind).
+        assert_eq!(bytes.len(), 60);
         assert_eq!(WalPayload::decode(WalRecordKind::Link, &bytes).unwrap(), p);
     }
 
@@ -1946,10 +2540,13 @@ mod tests {
             edge_kind: EdgeKindRef::Typed(rtype(0xCC)),
             weight: 0.42,
             origin: EdgeOrigin::Explicit,
+            space_id: aid(0x5A),
+            namespace_id: NamespaceId::from(0x5A),
         });
         let bytes = p.encode_to_bytes();
-        // 17 + 17 + 5 + 4 + 1 = 44 bytes (Typed kind = tag(1) + RelationTypeId(4)).
-        assert_eq!(bytes.len(), 44);
+        // 17 + 17 + 5 + 4 + 1 + 16 + 4 = 64 bytes (Typed kind = tag(1) +
+        // RelationTypeId(4)).
+        assert_eq!(bytes.len(), 64);
         assert_eq!(WalPayload::decode(WalRecordKind::Link, &bytes).unwrap(), p);
     }
 
@@ -1984,19 +2581,66 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: fp(0),
-            text: "ENCODE".into(),
-            vector: vec![],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
             edges,
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         });
         let bytes = p.encode_to_bytes();
         assert_eq!(
             WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap(),
             p
         );
+    }
+
+    #[test]
+    fn sealed_text_bytes_are_not_interpreted_as_utf8() {
+        let p = WalPayload::Encode(EncodePayload {
+            memory_id: mid(1),
+            request_id: rid(0),
+            space_id: aid(0),
+            namespace_id: NamespaceId::SYSTEM,
+            session_id: SessionId(0),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.0,
+            embedding_model_fp: fp(0),
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 64],
+            vector_dims: 16,
+            edges: vec![],
+            request_hash: [0; 32],
+            response_payload: vec![],
+            deduplicate: false,
+            occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
+        });
+        let mut bytes = p.encode_to_bytes();
+        // 81 bytes of fixed header, then the blob's own u32 length prefix, so
+        // the sealed text's first byte is at 85.
+        const SEALED_TEXT_START: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16 + 4;
+        bytes[SEALED_TEXT_START] = 0xC0;
+        let WalPayload::Encode(decoded) =
+            WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap()
+        else {
+            panic!("decoded a different kind");
+        };
+        assert_eq!(
+            decoded.sealed_text[0], 0xC0,
+            "an illegal UTF-8 lead byte inside a seal is just a byte: this \
+             layer no longer decodes the field as text",
+        );
+        assert_eq!(decoded.text_len, 5);
     }
 
     fn arb_node_ref() -> impl Strategy<Value = NodeRef> {
@@ -2042,8 +2686,10 @@ mod tests {
             edge_kind in arb_edge_kind_ref(),
             weight in proptest::num::f32::NORMAL | proptest::num::f32::ZERO,
             origin in arb_edge_origin(),
+            space_byte in any::<u8>(),
+            namespace in any::<u32>(),
         ) {
-            let p = WalPayload::Link(LinkPayload { source, target, edge_kind, weight, origin });
+            let p = WalPayload::Link(LinkPayload { source, target, edge_kind, weight, origin, space_id: aid(space_byte), namespace_id: NamespaceId::from(namespace) });
             let bytes = p.encode_to_bytes();
             prop_assert_eq!(WalPayload::decode(WalRecordKind::Link, &bytes).unwrap(), p);
         }
@@ -2054,8 +2700,10 @@ mod tests {
             target in arb_node_ref(),
             edge_kind in arb_edge_kind_ref(),
             edge_seq in any::<u32>(),
+            space_byte in any::<u8>(),
+            namespace in any::<u32>(),
         ) {
-            let p = WalPayload::Unlink(UnlinkPayload { source, target, edge_kind, edge_seq });
+            let p = WalPayload::Unlink(UnlinkPayload { source, target, edge_kind, edge_seq, space_id: aid(space_byte), namespace_id: NamespaceId::from(namespace) });
             let bytes = p.encode_to_bytes();
             prop_assert_eq!(WalPayload::decode(WalRecordKind::Unlink, &bytes).unwrap(), p);
         }
@@ -2083,13 +2731,18 @@ mod tests {
                 kind: MemoryKind::Episodic,
                 salience_initial: 0.0,
                 embedding_model_fp: fp(0),
-                text: String::new(),
-                vector: vec![],
+                sealed_text: vec![0xAA; 48],
+                text_len: 5,
+                sealed_vector: vec![0xBB; 64],
+                vector_dims: 16,
                 edges,
                 request_hash: [0; 32],
                 response_payload: vec![],
                 deduplicate: false,
                 occurred_at_unix_nanos: None,
+                subject: None,
+                tier: brain_core::TrustTier::Observed as u8,
+                content_hash: None,
             });
             let bytes = p.encode_to_bytes();
             prop_assert_eq!(WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap(), p);
@@ -2105,7 +2758,7 @@ mod tests {
             evidence_ids in proptest::collection::vec(any::<u64>(), 0..8),
             extractor_id in any::<u32>(),
             is_symmetric in any::<bool>(),
-            properties_blob in proptest::collection::vec(any::<u8>(), 0..32),
+            sealed_properties in proptest::collection::vec(any::<u8>(), 0..32),
             relation_type_id in any::<u32>(),
         ) {
             let evidence: Vec<MemoryId> = evidence_ids.into_iter().map(mid).collect();
@@ -2122,7 +2775,9 @@ mod tests {
                 evidence,
                 extractor_id,
                 is_symmetric,
-                properties_blob,
+                sealed_properties,
+                subject: Some([7; 16]),
+                extracted_at_unix_nanos: 123,
                 space_id: aid(0x09),
                 namespace_id: NamespaceId::from(3),
                 session_id: SessionId::from(u64::from(extractor_id)),
@@ -2142,7 +2797,7 @@ mod tests {
             from in arb_node_ref(),
             to in arb_node_ref(),
             evidence_ids in proptest::collection::vec(any::<u64>(), 0..4),
-            properties_blob in proptest::collection::vec(any::<u8>(), 0..16),
+            sealed_properties in proptest::collection::vec(any::<u8>(), 0..16),
             old_rid_byte in any::<u8>(),
             new_rid_byte in any::<u8>(),
         ) {
@@ -2150,7 +2805,7 @@ mod tests {
             new_link.from = from;
             new_link.to = to;
             new_link.evidence = evidence_ids.into_iter().map(mid).collect();
-            new_link.properties_blob = properties_blob;
+            new_link.sealed_properties = sealed_properties;
             new_link.relation_id = relid(new_rid_byte);
             let p = WalPayload::RelationSupersede(RelationSupersedePayload {
                 old_relation_id: relid(old_rid_byte),
@@ -2171,12 +2826,14 @@ mod tests {
             reason in ".*",
             at in any::<u64>(),
             space_byte in any::<u8>(),
+            namespace in any::<u32>(),
         ) {
             let p = WalPayload::RelationTombstone(RelationTombstonePayload {
                 relation_id: relid(rid_byte),
                 reason,
                 at_unix_nanos: at,
                 space_id: aid(space_byte),
+                namespace_id: NamespaceId::from(namespace),
             });
             let bytes = p.encode_to_bytes();
             prop_assert_eq!(
@@ -2187,7 +2844,113 @@ mod tests {
     }
 
     #[test]
-    fn forget_payload_space_id_round_trips() {
+    fn link_payload_scope_round_trips() {
+        // The `(namespace, space)` a LINK ran under must survive
+        // encode→decode: subscribe-replay routes the EdgeAdded event
+        // through the same per-space allowlist the live publish used, and
+        // recovery decides from the same pair whether the record's tenant
+        // owns the endpoints it names.
+        let space = aid(0x77);
+        let namespace = NamespaceId::from(0x9001);
+        let p = WalPayload::Link(LinkPayload {
+            source: mnode(1),
+            target: enode(0x22),
+            edge_kind: EdgeKindRef::Mentions,
+            weight: 0.25,
+            origin: EdgeOrigin::AutoDerived,
+            space_id: space,
+            namespace_id: namespace,
+        });
+        let bytes = p.encode_to_bytes();
+        match WalPayload::decode(WalRecordKind::Link, &bytes).unwrap() {
+            WalPayload::Link(got) => {
+                assert_eq!(got.space_id, space);
+                assert_eq!(got.namespace_id, namespace);
+                assert_ne!(
+                    got.space_id,
+                    SpaceId::default(),
+                    "the default space is a real space, not a wildcard"
+                );
+                assert_ne!(
+                    got.namespace_id,
+                    NamespaceId::SYSTEM,
+                    "the system namespace is a real owner, not a wildcard"
+                );
+            }
+            other => panic!("expected Link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unlink_payload_scope_round_trips() {
+        let space = aid(0x78);
+        let namespace = NamespaceId::from(0x9002);
+        let p = WalPayload::Unlink(UnlinkPayload {
+            source: mnode(3),
+            target: mnode(4),
+            edge_kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            edge_seq: 9,
+            space_id: space,
+            namespace_id: namespace,
+        });
+        let bytes = p.encode_to_bytes();
+        match WalPayload::decode(WalRecordKind::Unlink, &bytes).unwrap() {
+            WalPayload::Unlink(got) => {
+                assert_eq!(got.space_id, space);
+                assert_eq!(got.namespace_id, namespace);
+                assert_ne!(got.space_id, SpaceId::default());
+                assert_ne!(got.namespace_id, NamespaceId::SYSTEM);
+            }
+            other => panic!("expected Unlink, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn change_feed_frame_decodes_for_a_relation_kind() {
+        // A relation change-feed record shares kind 0x30 with the durable
+        // write record, so only the change-feed decoder can read it: the
+        // typed decoder reads the space prefix as a relation id and
+        // rejects the body.
+        let space = aid(0x91);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&<[u8; 16]>::from(space));
+        bytes.extend_from_slice(b"cbor-event-body");
+        match WalPayload::decode_change_feed(WalRecordKind::RelationCreate, &bytes).unwrap() {
+            WalPayload::PhaseBody(r) => {
+                assert_eq!(r.kind, WalRecordKind::RelationCreate);
+                assert_eq!(r.space_id, space);
+                assert_eq!(r.body, b"cbor-event-body".to_vec());
+            }
+            other => panic!("expected PhaseBody, got {other:?}"),
+        }
+        assert!(WalPayload::decode(WalRecordKind::RelationCreate, &bytes).is_err());
+    }
+
+    #[test]
+    fn change_feed_frame_rejects_a_substrate_kind() {
+        // Substrate records never carry a change-feed body — their durable
+        // record is the one subscribe-replay projects.
+        assert_eq!(
+            WalPayload::decode_change_feed(WalRecordKind::Link, &[0u8; 16]),
+            Err(WalPayloadError::NotChangeFeedKind(
+                WalRecordKind::Link.as_u8()
+            ))
+        );
+    }
+
+    #[test]
+    fn change_feed_frame_rejects_short_prefix() {
+        assert_eq!(
+            WalPayload::decode_change_feed(WalRecordKind::RelationSupersede, &[0u8; 15]),
+            Err(WalPayloadError::Underrun {
+                needed: 16,
+                had: 15
+            })
+        );
+    }
+
+    #[test]
+    fn forget_payload_scope_round_trips() {
         // The new `space_id` field on ForgetPayload must survive a
         // full encode_to_bytes → decode round-trip so subscribe-
         // replay can populate EventEnvelope.space_id from a
@@ -2196,10 +2959,12 @@ mod tests {
         // silently drop forgets for any `spaces`-filtered
         // subscriber).
         let space = aid(0x42);
+        let namespace = NamespaceId::from(0x9003);
         let payload = WalPayload::Forget(ForgetPayload {
             memory_id: mid(99),
             request_id: rid(7),
             space_id: space,
+            namespace_id: namespace,
             mode: ForgetMode::Hard,
             reason: ForgetReason::ClientRequest,
         });
@@ -2207,6 +2972,7 @@ mod tests {
         match WalPayload::decode(WalRecordKind::Forget, &bytes).unwrap() {
             WalPayload::Forget(p) => {
                 assert_eq!(p.space_id, space);
+                assert_eq!(p.namespace_id, namespace);
                 assert_eq!(p.memory_id, mid(99));
                 assert_eq!(p.mode, ForgetMode::Hard);
                 assert_eq!(p.reason, ForgetReason::ClientRequest);
@@ -2222,10 +2988,12 @@ mod tests {
         // idempotency replay off request_id and routes the re-activation
         // by space_id, so both must reproduce byte-for-byte.
         let space = aid(0x71);
+        let namespace = NamespaceId::from(0x9004);
         let payload = WalPayload::RestoreMemory(RestorePayload {
             memory_id: mid(123),
             request_id: rid(9),
             space_id: space,
+            namespace_id: namespace,
         });
         let bytes = payload.encode_to_bytes();
         match WalPayload::decode(WalRecordKind::RestoreMemory, &bytes).unwrap() {
@@ -2233,8 +3001,124 @@ mod tests {
                 assert_eq!(p.memory_id, mid(123));
                 assert_eq!(p.request_id, rid(9));
                 assert_eq!(p.space_id, space);
+                assert_eq!(p.namespace_id, namespace);
             }
             other => panic!("expected RestoreMemory, got {other:?}"),
         }
+    }
+
+    /// A minimal sealed ENCODE payload. The blobs are opaque to this layer, so
+    /// any bytes serve — what matters is that they survive the round trip.
+    fn encode_payload_fixture() -> EncodePayload {
+        EncodePayload {
+            memory_id: MemoryId::pack(1, 1, 1),
+            request_id: RequestId::from([1u8; 16]),
+            space_id: SpaceId::from([2u8; 16]),
+            namespace_id: NamespaceId::from(1u32),
+            session_id: SessionId(1),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.5,
+            embedding_model_fp: [0xAB; 16],
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; 4112],
+            vector_dims: 1024,
+            edges: Vec::new(),
+            request_hash: [0u8; 32],
+            response_payload: Vec::new(),
+            deduplicate: false,
+            occurred_at_unix_nanos: None,
+            subject: None,
+            tier: 1,
+            content_hash: None,
+        }
+    }
+
+    /// The framing layer carries the seal and does not look inside it: the
+    /// bytes that went in are the bytes that come out, to the byte.
+    #[test]
+    fn a_sealed_encode_payload_round_trips_byte_for_byte() {
+        let sealed_text = (0..200u16).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let sealed_vector = (0..4112u16).map(|i| (i % 253) as u8).collect::<Vec<u8>>();
+        let p = WalPayload::Encode(EncodePayload {
+            memory_id: MemoryId::pack(3, 9, 2),
+            request_id: RequestId::from([7u8; 16]),
+            space_id: SpaceId::from([8u8; 16]),
+            namespace_id: NamespaceId::from(3u32),
+            session_id: SessionId(11),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.25,
+            embedding_model_fp: [0xEF; 16],
+            sealed_text: sealed_text.clone(),
+            text_len: 137,
+            sealed_vector: sealed_vector.clone(),
+            vector_dims: 1024,
+            edges: Vec::new(),
+            request_hash: [1u8; 32],
+            response_payload: Vec::new(),
+            deduplicate: true,
+            occurred_at_unix_nanos: Some(42),
+            subject: Some([5u8; 16]),
+            tier: 2,
+            content_hash: Some([9u8; 32]),
+        });
+        let bytes = p.encode_to_bytes();
+        let WalPayload::Encode(back) = WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap()
+        else {
+            panic!("decoded a different kind");
+        };
+        assert_eq!(
+            back.sealed_text, sealed_text,
+            "the seal is carried verbatim"
+        );
+        assert_eq!(back.sealed_vector, sealed_vector);
+        assert_eq!(back.text_len, 137);
+        assert_eq!(back.vector_dims, 1024);
+        assert_eq!(back.content_hash, Some([9u8; 32]));
+    }
+
+    /// An excluded vector is the ONE reason `sealed_vector` is empty, and the
+    /// declared dimension has to say so too.
+    #[test]
+    fn an_excluded_vector_carries_no_ciphertext_and_no_dimension() {
+        let mut p = encode_payload_fixture();
+        p.sealed_vector = Vec::new();
+        p.vector_dims = 0;
+        let bytes = WalPayload::Encode(p).encode_to_bytes();
+        let WalPayload::Encode(back) = WalPayload::decode(WalRecordKind::Encode, &bytes).unwrap()
+        else {
+            panic!("decoded a different kind");
+        };
+        assert!(back.sealed_vector.is_empty());
+        assert_eq!(back.vector_dims, 0);
+    }
+
+    /// A dimension without a ciphertext is corruption, not an absent vector:
+    /// replay would stamp a bundle claiming an embedding the record does not
+    /// carry.
+    #[test]
+    fn a_dimension_without_a_sealed_vector_is_refused() {
+        let mut p = encode_payload_fixture();
+        p.sealed_vector = Vec::new();
+        p.vector_dims = 1024;
+        let bytes = WalPayload::Encode(p).encode_to_bytes();
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::Encode, &bytes),
+            Err(WalPayloadError::SealedVectorDimsMismatch(1024)),
+        );
+    }
+
+    /// A record with no sealed text cannot have come from the encode path,
+    /// which seals before it appends and refuses a write it cannot seal.
+    #[test]
+    fn a_record_with_no_sealed_text_is_refused() {
+        let mut p = encode_payload_fixture();
+        p.sealed_text = Vec::new();
+        p.text_len = 0;
+        let bytes = WalPayload::Encode(p).encode_to_bytes();
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::Encode, &bytes),
+            Err(WalPayloadError::MissingSealedText),
+        );
     }
 }

@@ -69,11 +69,14 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        embedder,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
@@ -81,7 +84,7 @@ fn build_fixture() -> Fixture {
     }
 }
 
-/// Build a unit-norm 384-d vector with a single 1.0 at the requested
+/// Build a unit-norm `VECTOR_DIM`-d vector with a single 1.0 at the requested
 /// index. Deterministic, trivially normalised, distinct per `slot`.
 fn unit_vector(slot: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; VECTOR_DIM];
@@ -201,7 +204,7 @@ fn vector_direct_wrong_dim_rejected() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let mut req = vector_direct_req([4; 16], 7);
-        req.vector = vec![1.0f32]; // length 1, not 384.
+        req.vector = vec![1.0f32]; // length 1, not VECTOR_DIM.
 
         let err = dispatch(
             RequestBody::EncodeVectorDirect(req),

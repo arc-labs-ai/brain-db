@@ -18,15 +18,16 @@
 //!   LLM bit additionally requires the row to be *wired*: a degraded
 //!   row (no API key, unknown model) stays registered for diagnostics
 //!   but reports `false`, which tells the client the tier is mute.
-//! * `schema_namespaces` — the namespaces with an active schema version
-//!   on the shard, filtered to the caller's OWN (effective) namespace, so
-//!   the result is `[]` or `[caller_namespace]`. A shared shard hosts many
-//!   tenants; listing every tenant that has declared schema would leak the
-//!   tenant roster to any authenticated caller. Under `act_as` the caller
-//!   is the effective (delegated) identity, so a gateway sees exactly the
-//!   tenant it is acting for. Excludes the always-on `brain` system
-//!   namespace and empty-string entries.
-//! * `vector_dim` — the embedder's output dimensionality, 384. Carried
+//! * `schema_namespaces` — the namespaces with an active schema version in
+//!   the CALLER'S OWN store, so the result is `[]` or
+//!   `[caller_namespace]`. A shared shard hosts many tenants, and listing
+//!   every tenant that has declared schema would leak the tenant roster to
+//!   any authenticated caller — which this cannot now do however the caller
+//!   is scoped, because a store holds one tenant's declarations. Under
+//!   `act_as` the caller is the effective (delegated) identity, so a gateway
+//!   sees exactly the tenant it is acting for. Excludes the always-on
+//!   `brain` system namespace and empty-string entries.
+//! * `vector_dim` — the embedder's output dimensionality. Carried
 //!   as a constant here so the wire response stays accurate even when
 //!   the dispatcher is a per-shard stub (tests).
 
@@ -43,18 +44,19 @@ use crate::error::OpError;
 /// Embedder output dimensionality, mirroring `brain_embed::VECTOR_DIM`.
 /// Part of Brain's substrate contract: a client reads it to size the
 /// vectors it sends on the `ENCODE_VECTOR_DIRECT` path.
-const VECTOR_DIM_U16: u16 = 384;
+const VECTOR_DIM_U16: u16 = brain_core::VECTOR_DIM as u16;
 
 /// `caller_namespace` is the AUTH-bound (or, under `act_as`, effective)
-/// namespace from the `RequestCaller`. An empty string is the test-only
-/// "no namespace lock" caller (`RequestCaller::for_tests`); it sees the
-/// unfiltered list, matching `RequestCaller::require_namespace`. Production
-/// callers always carry a non-empty namespace.
+/// namespace from the `RequestCaller`, carried for the log line only: the
+/// list is bounded by which STORE the caller resolves, not by a name
+/// comparison, so a caller that carries no namespace lock sees its own
+/// store's declarations and not an unfiltered roster.
 pub async fn handle_get_capabilities(
     _req: GetCapabilitiesRequest,
     ctx: &OpsContext,
     caller_namespace: &str,
 ) -> Result<GetCapabilitiesResponse, OpError> {
+    let _ = caller_namespace;
     let rerank = matches!(ctx.cross_encoder, CrossEncoderSlot::Enabled(_));
 
     // Snapshot the registry under one read lock — three booleans
@@ -84,20 +86,25 @@ pub async fn handle_get_capabilities(
         (pattern, classifier, llm)
     };
 
-    // Per-shard schema namespaces. A failure here downgrades to "no
-    // schemas" rather than killing the handler — capability discovery
-    // shouldn't poison a session when redb is briefly busy.
+    // The CALLER'S OWN schema namespaces, read from the caller's own store.
+    // A store holds one tenant's declarations, so this list cannot span
+    // namespaces however the caller is scoped — and a capability list that
+    // did would be a cross-tenant disclosure from a discovery call
+    // (I5: scope comes from the key, never from the request).
+    //
+    // A failure here downgrades to "no schemas" rather than killing the
+    // handler — capability discovery shouldn't poison a session when redb is
+    // briefly busy.
     let schema_namespaces: Vec<String> = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("metadata read_txn: {e}")))?;
         match schema_namespaces(&rtxn) {
             Ok(list) => list
                 .into_iter()
                 .filter(|n| !n.is_empty() && n != SYSTEM_SCHEMA_NAMESPACE)
-                .filter(|n| caller_namespace.is_empty() || n == caller_namespace)
                 .collect(),
             Err(err) => {
                 tracing::warn!(

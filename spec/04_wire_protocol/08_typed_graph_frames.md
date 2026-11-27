@@ -768,7 +768,7 @@ Same shape as `STATEMENT_HISTORY` — one `StatementView` per match, tail frame 
 
 ### Pending subjects on the wire
 
-A statement with `subject_pending_audit_id != [0;16]` indicates the subject is unresolved (an ambiguity audit is pending). Clients should treat such statements as **queryable but excluded from graph joins on subject** until the binding is decided. Deciding it was to be `ADMIN_RESOLVE_AMBIGUITY`: the handlers exist (`brain_ops::handlers::admin::merge_review` — list, approve, reject) and **nothing reaches them**, with no opcode and no admin route wired to any of the three. What resolves a pending subject today is the ambiguity-resolver worker, on its own cadence.
+A statement with `subject_pending_audit_id != [0;16]` indicates the subject is unresolved (an ambiguity audit is pending). Clients should treat such statements as **queryable but excluded from graph joins on subject** until the binding is decided. Deciding it is the merge-review trio: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`), `ADMIN_APPROVE_MERGE` (`0x0171`) and `ADMIN_REJECT_MERGE` (`0x0172`), dispatched and `ADMIN`-gated — body schemas in [`./09_typed_graph_admin.md`](./09_typed_graph_admin.md) §"Admin frames". There is no `ADMIN_RESOLVE_AMBIGUITY` opcode; these three are what the earlier single verb became, and a reader who remembers the handlers as unreachable should stop treating that surface as unbuilt. A pending subject also resolves without an operator: the ambiguity-resolver worker re-scores the queue on its own cadence.
 
 `STATEMENT_LIST` does not filter pending subjects by default; clients that want only resolved subjects filter client-side on `flags & 1 == 0`.
 

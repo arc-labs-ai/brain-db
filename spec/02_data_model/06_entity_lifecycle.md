@@ -121,7 +121,7 @@ When `actor = Actor::Agent(_)` — the merge came from `ENTITY_MERGE` over the w
 When `actor = Actor::System` — the merge came from an internal worker (the LLM-tier resolver):
 
 - `confidence >= 0.95`: **autonomous merge.** Audit row written; `MERGED` event emitted. Operators see the merge after the fact through the audit query on the admin listener.
-- Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is written and swept but never read back by a caller: three handlers exist for listing, approving and rejecting proposals, and **none of them is reachable** — there is no wire op and no admin route for any of the three. A proposal's only caller-visible trace is the audit log.
+- Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is read and decided over the wire by three `ADMIN`-gated verbs: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`) returns the caller's Pending proposals, `ADMIN_APPROVE_MERGE` (`0x0171`) applies one — the entity merge and the proposal's terminal stamp land in a single transaction, so a proposal is never marked decided without its merge — and `ADMIN_REJECT_MERGE` (`0x0172`) stamps it `Rejected` and leaves both entities separate. All three are scoped to the caller's `(namespace, space)`: a proposal is listable and decidable only inside the scope the resolver parked it under, and approve and reject each refuse a proposal unknown to that scope and one that is already terminal. **A reader who remembers this section calling the three review handlers unreachable — no wire op, no admin route, the audit log a proposal's only caller-visible trace — should stop treating the operator-facing half as unbuilt.** Body schemas are in [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §"Admin frames".
 - `confidence < 0.7`: not a merge candidate; the resolver does not surface it.
 
 The `0.78` floor is `[extractors.resolver] embed_threshold`; the band's lower edge is 0.7.
@@ -130,9 +130,11 @@ The `0.78` floor is `[extractors.resolver] embed_threshold`; the band's lower ed
 
 ```rust
 pub const MERGE_REVIEW_QUEUE_TABLE:
-    TableDefinition<'static, [u8; 16], MergeReviewProposal>;
+    TableDefinition<'static, (u32, [u8; 16], [u8; 16]), MergeReviewProposal>;
 
 pub struct MergeReviewProposal {
+    pub namespace_id: u32,            // owning namespace
+    pub space_id_bytes: [u8; 16],     // owning space
     pub proposal_id: [u8; 16],
     pub source_entity: [u8; 16],      // the freshly-written surface form
     pub candidate_entity: [u8; 16],   // the close existing entity
@@ -146,7 +148,7 @@ pub struct MergeReviewProposal {
 }
 ```
 
-The two endpoints are `source` and `candidate`, not survivor and merged: which would survive is decided if and when the proposal is promoted. The two `last_recheck_*` fields are what let an operator reading the audit log see *why* a proposal is sticking in `Pending` — the cosine the last sweep computed, and when. A companion `merge_review_by_status` index makes the pending set a prefix scan.
+The two endpoints are `source` and `candidate`, not survivor and merged: which would survive is decided if and when the proposal is promoted. The two `last_recheck_*` fields are what let an operator see *why* a proposal is sticking in `Pending` — the cosine the last sweep computed, and when; `ADMIN_LIST_MERGE_PROPOSALS` returns both on every row, and no audit table carries them. A companion `merge_review_by_status` index makes the pending set a prefix scan.
 
 There is no confidence band field and no priority bucketing.
 
@@ -162,7 +164,7 @@ A terminal proposal is **stamped, not deleted**; the status index keeps it out o
 
 Cadence default: hourly, in bounded batches (64 proposals per tick by default). Re-running is safe: an `AutoApplied` row is filtered out by the pending-status scan, and a promotion that crashed between the merge committing and the status update is retried — the merge refuses the double-merge, so the worker logs it and stamps the status alone.
 
-This worker is what lets a borderline pair resolve without an operator in the loop for every case. It is also, given the three unreachable review handlers, the **only** path by which a proposal is ever acted on.
+This worker is what lets a borderline pair resolve without an operator in the loop for every case: it is the path that needs none. The three admin review verbs — `ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE` and `ADMIN_REJECT_MERGE` — are the path that puts an operator there, and whichever of the two reaches a `Pending` proposal first is the one that decides it; the status index keeps the terminal row out of the other's scan.
 
 #### Operator-initiated implementation
 

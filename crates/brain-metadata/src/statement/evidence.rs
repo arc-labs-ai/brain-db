@@ -35,9 +35,31 @@
 //! [`read_evidence_ids_w`], appends, reclaims the old row with
 //! [`reclaim_evidence_overflow`], then calls
 //! [`pack_evidence_entries`] again with the merged list.
+//!
+//! ## Which id an overflow row is written under
+//!
+//! [`evidence_overflow_put`] is the only place an overflow row is
+//! inserted, and it takes the id from its caller. The two callers want
+//! opposite things from it, and the difference is what decides whether a
+//! restore keeps a statement's citations:
+//!
+//! - **A row the write RE-DERIVES mints its own id.**
+//!   [`pack_evidence_entries`] spills inside `statement_create` — on the
+//!   re-assertion fold, which replay re-executes — so the row and the only
+//!   reference to it are written in the same transaction. The id differs
+//!   between the live write and a replay of it, and that is correct: an
+//!   `EvidenceOverflowId` crosses no tenant surface, so nothing outside the
+//!   engine holds one to pass back.
+//!
+//! - **A row the write PINS is written under the pinned id.** A caller that
+//!   allocates an overflow row *before* the statement that cites it
+//!   ([`crate::statement::allocate_evidence_overflow`]) puts that id in the
+//!   statement row, which is what the WAL record carries. Replay must write
+//!   the row under that same id or the statement comes back citing nothing.
 
 use brain_core::{
-    EvidenceEntry, EvidenceOverflowId, EvidenceRef, ExtractorId, MemoryId, INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceOverflowId, EvidenceRef, ExtractorId, MemoryId, WriterIdentity,
+    INLINE_EVIDENCE_CAP,
 };
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
@@ -54,10 +76,15 @@ use super::StatementOpError;
 /// [`EVIDENCE_OVERFLOW_TABLE`] when the list exceeds
 /// [`INLINE_EVIDENCE_CAP`].
 ///
-/// `confidence`, `now_unix_nanos`, and `extractor_id` populate every
-/// resulting [`EvidenceEntry`] — the call site is responsible for
+/// `writer`, `confidence`, `now_unix_nanos`, and `extractor_id` populate
+/// every resulting [`EvidenceEntry`] — the call site is responsible for
 /// per-entry metadata when entries truly differ (use
 /// [`pack_evidence_entries`] in that case).
+///
+/// `writer` is the source citing these memories, which is the write's own
+/// writer: a citation arrives on a write and belongs to whoever made it. One
+/// write citing many memories is one writer over many sources, so a single
+/// parameter covers the list.
 ///
 /// Returns the prepared [`EvidenceRef`]; the caller stamps it onto a
 /// [`brain_core::Statement`] before passing the statement to
@@ -65,13 +92,14 @@ use super::StatementOpError;
 pub fn pack_evidence_ids(
     wtxn: &WriteTransaction,
     ids: Vec<MemoryId>,
+    writer: WriterIdentity,
     confidence: f32,
     now_unix_nanos: u64,
     extractor_id: ExtractorId,
 ) -> Result<EvidenceRef, StatementOpError> {
     let entries: Vec<EvidenceEntry> = ids
         .into_iter()
-        .map(|m| EvidenceEntry::from_parts(m, confidence, now_unix_nanos, extractor_id))
+        .map(|m| EvidenceEntry::from_parts(m, writer, confidence, now_unix_nanos, extractor_id))
         .collect();
     pack_evidence_entries(wtxn, entries, now_unix_nanos)
 }
@@ -100,10 +128,40 @@ pub fn pack_evidence_entries(
     }
 
     let overflow_id = EvidenceOverflowId::new();
-    let row = EvidenceOverflow::from_entries(overflow_id, &entries, now_unix_nanos);
+    evidence_overflow_put(wtxn, overflow_id, &entries, now_unix_nanos)?;
+    Ok(EvidenceRef::Overflow(overflow_id))
+}
+
+/// Write the overflow row `id` names, carrying `entries`.
+///
+/// The id comes from the caller, never from here. A statement row cites an
+/// overflow row by id, so a write that allocates the row before the
+/// statement has already fixed which id the statement will carry, and
+/// replay of that statement must land the row under it.
+///
+/// Writing the same id twice overwrites rather than duplicating, so
+/// replaying one record twice is indistinguishable from replaying it once.
+///
+/// # Errors
+///
+/// [`StatementOpError::InvalidArgument`] when `entries` is empty: an
+/// overflow row with no entries is a reference a reader resolves to no
+/// citations, which is the state an absent row already means.
+pub fn evidence_overflow_put(
+    wtxn: &WriteTransaction,
+    id: EvidenceOverflowId,
+    entries: &[EvidenceEntry],
+    created_at_unix_nanos: u64,
+) -> Result<(), StatementOpError> {
+    if entries.is_empty() {
+        return Err(StatementOpError::InvalidArgument(
+            "evidence overflow must have at least one entry",
+        ));
+    }
+    let row = EvidenceOverflow::from_entries(id, entries, created_at_unix_nanos);
     let mut t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
     t.insert(&row.overflow_id_bytes, &row)?;
-    Ok(EvidenceRef::Overflow(overflow_id))
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +291,11 @@ mod tests {
     use brain_core::SessionId;
     use redb::ReadableDatabase;
 
+    /// One writer for every entry these tests pack. Keying is covered in
+    /// brain-core and in the fold's own tests; here the writer is a value the
+    /// pack/read round trip has to carry.
+    const W: WriterIdentity = WriterIdentity::from_key_id(1);
+
     fn fresh_db() -> (tempfile::TempDir, redb::Database) {
         let dir = tempfile::tempdir().unwrap();
         let db = redb::Database::create(dir.path().join("ev.redb")).unwrap();
@@ -241,7 +304,7 @@ mod tests {
 
     fn ids(n: usize) -> Vec<MemoryId> {
         (0..n)
-            .map(|i| MemoryId::pack(i as u16, SessionId::DEFAULT.into(), 0))
+            .map(|i| MemoryId::pack((i as u16).into(), SessionId::DEFAULT.into(), 0))
             .collect()
     }
 
@@ -249,7 +312,8 @@ mod tests {
     fn pack_eight_or_fewer_stays_inline() {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
-        let r = pack_evidence_ids(&wtxn, ids(8), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+        let r =
+            pack_evidence_ids(&wtxn, ids(8), W, 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
         wtxn.commit().unwrap();
         match r {
             EvidenceRef::Inline(entries) => assert_eq!(entries.len(), 8),
@@ -261,7 +325,8 @@ mod tests {
     fn pack_nine_spills_to_overflow() {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
-        let r = pack_evidence_ids(&wtxn, ids(9), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+        let r =
+            pack_evidence_ids(&wtxn, ids(9), W, 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
         wtxn.commit().unwrap();
         let overflow_id = match r {
             EvidenceRef::Overflow(id) => id,
@@ -278,8 +343,15 @@ mod tests {
     fn pack_empty_stays_inline_empty() {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
-        let r =
-            pack_evidence_ids(&wtxn, Vec::new(), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+        let r = pack_evidence_ids(
+            &wtxn,
+            Vec::new(),
+            W,
+            0.9,
+            1_700_000_000,
+            ExtractorId::from(0),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         match r {
             EvidenceRef::Inline(entries) => assert!(entries.is_empty()),
@@ -295,6 +367,7 @@ mod tests {
         let r = pack_evidence_ids(
             &wtxn,
             want.clone(),
+            W,
             0.9,
             1_700_000_000,
             ExtractorId::from(0),
@@ -315,6 +388,7 @@ mod tests {
         let r = pack_evidence_ids(
             &wtxn,
             want.clone(),
+            W,
             0.75,
             1_700_000_000,
             ExtractorId::from(0),
@@ -332,7 +406,7 @@ mod tests {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
         let r =
-            pack_evidence_ids(&wtxn, ids(20), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+            pack_evidence_ids(&wtxn, ids(20), W, 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.begin_write().unwrap();
@@ -346,11 +420,75 @@ mod tests {
         assert!(matches!(err, StatementOpError::DecodeFailed));
     }
 
+    /// A row written under a caller-supplied id is readable under exactly
+    /// that id. This is what lets replay land the row a statement row
+    /// already cites, instead of minting an id the record disagrees with.
+    #[test]
+    fn put_writes_the_row_under_the_id_the_caller_pinned() {
+        let (_dir, db) = fresh_db();
+        let pinned = EvidenceOverflowId::new();
+        let want = ids(9);
+        let entries: Vec<EvidenceEntry> = want
+            .iter()
+            .map(|m| EvidenceEntry::from_parts(*m, W, 0.9, 1_700_000_000, ExtractorId::from(1)))
+            .collect();
+
+        let wtxn = db.begin_write().unwrap();
+        evidence_overflow_put(&wtxn, pinned, &entries, 1_700_000_000).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let got = read_evidence_ids(&rtxn, &EvidenceRef::Overflow(pinned)).unwrap();
+        assert_eq!(got, want);
+    }
+
+    /// Writing the same id twice overwrites rather than duplicating, which
+    /// is what makes replaying one record twice indistinguishable from
+    /// replaying it once.
+    #[test]
+    fn put_under_the_same_id_twice_leaves_one_row() {
+        let (_dir, db) = fresh_db();
+        let pinned = EvidenceOverflowId::new();
+        let entries: Vec<EvidenceEntry> = ids(12)
+            .into_iter()
+            .map(|m| EvidenceEntry::from_parts(m, W, 0.9, 1_700_000_000, ExtractorId::from(1)))
+            .collect();
+
+        for _ in 0..2 {
+            let wtxn = db.begin_write().unwrap();
+            evidence_overflow_put(&wtxn, pinned, &entries, 1_700_000_000).unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+        assert_eq!(t.iter().unwrap().count(), 1);
+        assert_eq!(
+            read_evidence_ids(&rtxn, &EvidenceRef::Overflow(pinned))
+                .unwrap()
+                .len(),
+            12
+        );
+    }
+
+    /// An empty entry list is refused: a row with no entries resolves to no
+    /// citations, which is what an absent row already means, so writing one
+    /// would hide a dangling reference behind a present row.
+    #[test]
+    fn put_refuses_an_empty_entry_list() {
+        let (_dir, db) = fresh_db();
+        let wtxn = db.begin_write().unwrap();
+        let err = evidence_overflow_put(&wtxn, EvidenceOverflowId::new(), &[], 1_700_000_000)
+            .unwrap_err();
+        assert!(matches!(err, StatementOpError::InvalidArgument(_)));
+    }
+
     #[test]
     fn reclaim_inline_is_noop() {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
-        let r = pack_evidence_ids(&wtxn, ids(3), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+        let r =
+            pack_evidence_ids(&wtxn, ids(3), W, 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
         let removed = reclaim_evidence_overflow(&wtxn, &r).unwrap();
         wtxn.commit().unwrap();
         assert!(!removed);
@@ -361,7 +499,7 @@ mod tests {
         let (_dir, db) = fresh_db();
         let wtxn = db.begin_write().unwrap();
         let r =
-            pack_evidence_ids(&wtxn, ids(20), 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
+            pack_evidence_ids(&wtxn, ids(20), W, 0.9, 1_700_000_000, ExtractorId::from(0)).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.begin_write().unwrap();
@@ -382,6 +520,7 @@ mod tests {
         let r = pack_evidence_ids(
             &wtxn,
             want.clone(),
+            W,
             0.9,
             1_700_000_000,
             ExtractorId::from(0),
@@ -399,9 +538,10 @@ mod tests {
             .map(|i| {
                 EvidenceEntry::from_parts(
                     MemoryId::pack(i, SessionId::DEFAULT.into(), 0),
+                    WriterIdentity::from_key_id(u64::from(i) + 100),
                     0.5 + (i as f32) * 0.01,
                     1_700_000_000 + i as u64,
-                    ExtractorId::from(i as u32),
+                    ExtractorId::from(i),
                 )
             })
             .collect();

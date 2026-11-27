@@ -47,7 +47,7 @@ use brain_protocol::{LlmCredentialGetRequest, LlmCredentialPutRequest};
 
 const NS: &str = "acme";
 const KEY: &str = "sk-embed-not-a-real-key";
-const HOUSE_SPACE: &str = "bge-small-en-v1.5/384";
+const HOUSE_SPACE: &str = "measured:00000000000000000000000000000001";
 const OTHER_SPACE: &str = "text-embedding-3-large/3072";
 
 // ---------------------------------------------------------------------------
@@ -100,7 +100,7 @@ impl EmbedProviderRegistry for TestRegistry {
                 name: "house-openai".into(),
                 base_url: "https://house.example/v1".into(),
                 model: "text-embedding-3-small".into(),
-                dimensions: 384,
+                dimensions: brain_embed::VECTOR_DIM,
             }),
             "wide-openai" => Some(EmbedProvider {
                 name: "wide-openai".into(),
@@ -218,17 +218,16 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let operator_embeds = Arc::new(AtomicUsize::new(0));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(TaggedDispatcher {
             tag: 0.0,
             calls: operator_embeds.clone(),
         }) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        dir.path(),
     );
 
     let ring = brain_crypto::load_or_create(dir.path()).expect("sealing key");
@@ -260,7 +259,7 @@ fn caller(namespace: &str, permissions: u32) -> RequestCaller {
     RequestCaller::from_scope(
         SpaceId::derive_from_string(namespace, "default"),
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.into(),
         permissions,
     )
@@ -333,7 +332,7 @@ fn a_plaintext_embedding_key_is_refused_over_a_cleartext_connection() {
         let cleartext = RequestCaller::from_scope(
             SpaceId::derive_from_string(NS, "default"),
             [0u8; 16],
-            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             NS.into(),
             bits::FULL,
         );
@@ -397,15 +396,15 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(TaggedDispatcher {
                 tag: 0.0,
                 calls: Arc::new(AtomicUsize::new(0)),
             }) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         );
         let ring = brain_crypto::load_or_create(dir.path()).unwrap();
         let store = LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).unwrap();
@@ -461,7 +460,7 @@ fn equal_width_does_not_make_one_vector_space() {
                 .provider("house-openai")
                 .expect("declared")
                 .dimensions,
-            384,
+            brain_embed::VECTOR_DIM,
             "the refused endpoint is the same width as the shard's",
         );
         assert!(err.to_string().contains(HOUSE_SPACE), "{err}");
@@ -1063,6 +1062,9 @@ fn recall_body(cue: &str) -> RequestBody {
         trace: false,
         act_as: None,
         scope: Default::default(),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     })
 }
 

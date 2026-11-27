@@ -53,28 +53,31 @@ impl StaleExtractionDetector {
     }
 
     async fn run_once(&self, ctx: &WorkerContext) -> Result<usize, WorkerError> {
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let rtxn = metadata
-            .read_txn()
-            .map_err(|e| WorkerError::Internal(format!("stale detector rtxn: {e}")))?;
-        // v1 max-across-namespaces approximation. The exact
-        // current_schema_version comes from
-        // `SCHEMA_ACTIVE_VERSIONS_TABLE`; for v1 we read the
-        // single-namespace value (matches the typical
-        // single-deployment-namespace case).
-        let current_version = current_schema_version(&rtxn).unwrap_or(0);
-        if current_version == 0 {
-            return Ok(0);
+        let mut total_stale = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Internal(format!("stale detector rtxn: {e}")))?;
+            // v1 max-across-namespaces approximation. The exact
+            // current_schema_version comes from
+            // `SCHEMA_ACTIVE_VERSIONS_TABLE`; for v1 we read the
+            // single-namespace value (matches the typical
+            // single-deployment-namespace case).
+            let current_version = current_schema_version(&rtxn).unwrap_or(0);
+            if current_version == 0 {
+                continue;
+            }
+            let summary = scan_stale_statements(&rtxn, current_version, self.config.batch_size)
+                .map_err(|e| WorkerError::Internal(format!("stale scan: {e}")))?;
+            tracing::debug!(
+                target: "brain_workers::stale_extraction_detector",
+                scanned = summary.scanned,
+                stale_count = summary.dry_run_would_delete,
+                "stale extraction scan complete",
+            );
+            total_stale = total_stale.saturating_add(summary.dry_run_would_delete as usize);
         }
-        let summary = scan_stale_statements(&rtxn, current_version, self.config.batch_size)
-            .map_err(|e| WorkerError::Internal(format!("stale scan: {e}")))?;
-        tracing::debug!(
-            target: "brain_workers::stale_extraction_detector",
-            scanned = summary.scanned,
-            stale_count = summary.dry_run_would_delete,
-            "stale extraction scan complete",
-        );
-        Ok(summary.dry_run_would_delete as usize)
+        Ok(total_stale)
     }
 }
 

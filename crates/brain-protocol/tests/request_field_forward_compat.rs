@@ -26,6 +26,7 @@ use std::path::Path;
 /// here.
 const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ActAs", &["namespace", "space"]),
+    ("AdminApproveMergeRequest", &["proposal_id", "request_id"]),
     ("AdminBackfillCancelRequest", &["backfill_id", "request_id"]),
     (
         "AdminBackfillRequest",
@@ -39,6 +40,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "AdminIntegrityCheckRequest",
         &["scope", "repair_if_possible"],
     ),
+    ("AdminListMergeProposalsRequest", &["limit"]),
     ("AdminListPendingContradictionsRequest", &["limit"]),
     (
         "AdminListTombstonedRequest",
@@ -50,6 +52,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     ("AdminMoveMemoryRequest", &["memory_id", "new_session_id"]),
     ("AdminReclassifyRequest", &["memory_id", "new_kind"]),
+    ("AdminRejectMergeRequest", &["proposal_id", "request_id"]),
     ("AdminRenameSessionRequest", &["session_id", "new_name"]),
     (
         "AdminRestoreRequest",
@@ -380,6 +383,12 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "request_id",
         ],
     ),
+    // Both halves are mandatory *inside* the struct, which is the argument
+    // the row needs: the struct is itself an optional, defaulted request
+    // field, so no client predating it sends one at all — and a cell is
+    // addressable by the pair alone, so half a declaration addresses
+    // nothing.
+    ("ResolvedCell", &["subject", "predicate"]),
     (
         "SchemaDropRequest",
         &[
@@ -461,6 +470,14 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "StatementResolveConflictRequest",
+        &["survivor_statement_id", "reason_message", "request_id"],
+    ),
+    (
+        "StatementRetierRequest",
+        &["statement_id", "new_tier", "reason_message", "request_id"],
+    ),
+    (
         "StatementRetractRequest",
         &["statement_id", "reason", "reason_message", "request_id"],
     ),
@@ -471,6 +488,10 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     (
         "StatementTombstoneRequest",
         &["statement_id", "reason", "reason_message", "request_id"],
+    ),
+    (
+        "StatementVoidRequest",
+        &["statement_id", "reason_message", "request_id"],
     ),
     (
         "SubscribeRequest",

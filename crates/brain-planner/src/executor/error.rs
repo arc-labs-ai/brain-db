@@ -53,3 +53,12 @@ pub enum ExecError {
     #[error("writer rejected: {0}")]
     WriterFailed(#[from] WriterError),
 }
+
+/// A namespace's store failing to open is a metadata access failure. It is
+/// never answered with another namespace's store, so this is the only way the
+/// condition can reach a caller.
+impl From<brain_metadata::MetadataDbError> for ExecError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::MetadataReadFailed(error.to_string())
+    }
+}

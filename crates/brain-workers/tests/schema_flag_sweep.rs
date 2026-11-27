@@ -22,16 +22,14 @@ use brain_core::{
 };
 use brain_core::{EntityId, ExtractorId, MemoryId, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::{
     Phase, RealWriterHandle, SchemaFlagSweepJob, SchemaMigrationMetrics, Write, WriteId,
 };
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_workers::workers::schema_migration::SchemaMigrationWorker;
 use brain_workers::WorkerContext;
 use tempfile::TempDir;
@@ -70,10 +68,8 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let mut writer_raw = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let mut writer_raw = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
 
     let (tx, rx) = flume::unbounded::<SchemaFlagSweepJob>();
     writer_raw.set_schema_flag_sweep_sender(tx);
@@ -83,12 +79,16 @@ fn build_fixture() -> Fixture {
 
     let worker = SchemaMigrationWorker::new(rx).with_metrics(metrics);
 
-    let executor = ExecutorContext::new(
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
         writer.clone() as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = brain_workers::test_support::tenant_store(&executor);
+
     let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let ctx = WorkerContext {
         ops,
@@ -106,10 +106,10 @@ fn build_fixture() -> Fixture {
 fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
     let id = EntityId::new();
     let wtxn = metadata.write_txn().unwrap();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         __ts(),
-        brain_core::SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -117,6 +117,10 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
             normalize_name("anchor"),
             NOW,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -134,6 +138,7 @@ fn write_statement(
         predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW).unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
         MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        brain_core::WriterIdentity::from_key_id(1),
         1.0,
         0,
         ExtractorId::default(),
@@ -144,6 +149,9 @@ fn write_statement(
         SubjectRef::Entity(subject),
         pid,
         StatementObject::Value(StatementValue::Text("v".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[evidence_entry]),
         ExtractorId::default(),

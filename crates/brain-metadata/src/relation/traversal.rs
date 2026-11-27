@@ -281,9 +281,10 @@ fn expand(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::relation::ops::relation_create;
     use crate::relation::types::relation_type_intern;
+    use crate::tables::relation::RelationAttribution;
     use brain_core::{Cardinality, ExtractorId};
     use brain_core::{Entity, EntityType, Relation};
     fn test_scope() -> RowScope {
@@ -307,7 +308,17 @@ mod tests {
             1_700_000_000_000_000_000,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -355,8 +366,15 @@ mod tests {
             symmetric,
         );
         let wtxn = db.write_txn().unwrap();
-        let id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, 0).unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -658,4 +676,13 @@ mod tests {
         assert_eq!(inc[0].steps[0].from, c);
         assert_eq!(both.len(), 2);
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

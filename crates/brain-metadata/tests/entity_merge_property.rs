@@ -48,8 +48,9 @@ use brain_core::{
 };
 use brain_metadata::entity::merge::{merge_entity, unmerge_entity, EntityMergeOpError, MergeActor};
 use brain_metadata::DeclScope;
+use brain_metadata::RelationAttribution;
 use brain_metadata::{
-    entity_get, entity_get_resolved, entity_lookup_by_canonical_name, entity_put,
+    entity_get, entity_get_resolved, entity_lookup_by_name_tag, entity_put_named,
     entity_type_intern, normalize_name, predicate_intern, relation_create, relation_get,
     relation_list_from, relation_list_to, relation_type_intern, statement_create, statement_get,
     statement_list, MetadataDb, RelationListFilter, RowScope, StatementListFilter,
@@ -60,6 +61,11 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 const MERGE_AT: u64 = NOW + 60_000_000_000; // +1 minute
 const UNMERGE_AT: u64 = MERGE_AT + 1_000_000_000; // well inside grace
 const GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The key source every fixture entity here is written and read through.
+fn keys() -> brain_metadata::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
 
 fn scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
@@ -217,7 +223,17 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             e.attributes = EntityAttributes::from(vec![es.attr; usize::from(es.attr)]);
         }
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope(), SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope(),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         entity_ids.push(e.id);
     }
@@ -251,6 +267,9 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             SubjectRef::Entity(entity_ids[subj_idx]),
             pred,
             StatementObject::Entity(entity_ids[obj_idx]),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -301,7 +320,15 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             symmetric,
         );
         let wtxn = db.write_txn().unwrap();
-        let id = relation_create(&wtxn, scope(), SessionId::DEFAULT, &r, NOW).unwrap();
+        let id = relation_create(
+            &wtxn,
+            scope(),
+            &RelationAttribution::Unattributed,
+            SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         rel_ids.push(id);
         rel_adj.push((from_idx, to_idx));
@@ -347,7 +374,7 @@ fn snapshot(db: &MetadataDb, built: &BuiltGraph) -> GraphSnap {
         .entity_ids
         .iter()
         .map(|id| {
-            let e = entity_get(&rtxn, *id).unwrap().unwrap();
+            let e = entity_get(&rtxn, &keys(), *id).unwrap().unwrap();
             let mut aliases: Vec<String> = e.aliases.iter().map(|a| normalize_name(a)).collect();
             aliases.sort();
             EntitySnap {
@@ -442,7 +469,7 @@ proptest! {
 
             // The merged id resolves to the survivor.
             prop_assert_eq!(
-                entity_get_resolved(&rtxn, merged).unwrap().unwrap().id,
+                entity_get_resolved(&rtxn, &keys(), merged).unwrap().unwrap().id,
                 survivor
             );
 
@@ -483,20 +510,29 @@ proptest! {
                 }
             }
 
-            // The merged entity is no longer resolver-reachable by name.
+            // The merged entity's name still resolves — to its own id,
+            // which redirects. A merge is a redirect, not a rewrite: it
+            // moves no mention, so it takes nothing out of the resolver
+            // either, and resolving through it lands on the survivor.
+            let merged_type = if spec.entities[spec.merged].is_org {
+                entity_get(&rtxn, &keys(), merged).unwrap().unwrap().entity_type
+            } else {
+                EntityType::PERSON_ID
+            };
             prop_assert_eq!(
-                entity_lookup_by_canonical_name(
+                entity_lookup_by_name_tag(
                     &rtxn,
+                    &keys(),
                     scope(),
-                    if spec.entities[spec.merged].is_org {
-                        entity_get(&rtxn, merged).unwrap().unwrap().entity_type
-                    } else {
-                        EntityType::PERSON_ID
-                    },
+                    merged_type,
                     &format!("Ent{}", spec.merged),
                 )
                 .unwrap(),
-                None
+                Some(merged)
+            );
+            prop_assert_eq!(
+                entity_get_resolved(&rtxn, &keys(), merged).unwrap().unwrap().id,
+                survivor
             );
 
             // Reported reroute counts equal the rows actually rerouted.
@@ -519,15 +555,18 @@ proptest! {
 
         // The merged entity is resolvable again and points nowhere.
         let rtxn = db.read_txn().unwrap();
-        let m = entity_get(&rtxn, merged).unwrap().unwrap();
+        let m = entity_get(&rtxn, &keys(), merged).unwrap().unwrap();
         prop_assert_eq!(m.merged_into, None);
         prop_assert!(!m.is_merged());
         prop_assert_eq!(
-            entity_get_resolved(&rtxn, merged).unwrap().unwrap().id,
+            entity_get_resolved(&rtxn, &keys(), merged).unwrap().unwrap().id,
             merged
         );
         prop_assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, scope(), m.entity_type, &format!("Ent{}", spec.merged))
+            entity_lookup_by_name_tag(
+                &rtxn,
+                &keys(),
+                scope(), m.entity_type, &format!("Ent{}", spec.merged))
                 .unwrap(),
             Some(merged)
         );
@@ -574,15 +613,25 @@ proptest! {
         }
         prop_assert_eq!(n_rel as usize, actual_rel, "reported == actual relation reroutes");
 
-        // Merged not resolver-reachable; survivor still is.
-        let m_type = entity_get(&rtxn, merged).unwrap().unwrap().entity_type;
+        // Both names still resolve; the merged one redirects.
+        let m_type = entity_get(&rtxn, &keys(), merged).unwrap().unwrap().entity_type;
         prop_assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, scope(), m_type, &format!("Ent{}", spec.merged)).unwrap(),
-            None
+            entity_lookup_by_name_tag(
+                &rtxn,
+                &keys(),
+                scope(), m_type, &format!("Ent{}", spec.merged)).unwrap(),
+            Some(merged)
         );
-        let s_type = entity_get(&rtxn, survivor).unwrap().unwrap().entity_type;
         prop_assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, scope(), s_type, &format!("Ent{}", spec.survivor)).unwrap(),
+            entity_get_resolved(&rtxn, &keys(), merged).unwrap().unwrap().id,
+            survivor
+        );
+        let s_type = entity_get(&rtxn, &keys(), survivor).unwrap().unwrap().entity_type;
+        prop_assert_eq!(
+            entity_lookup_by_name_tag(
+                &rtxn,
+                &keys(),
+                scope(), s_type, &format!("Ent{}", spec.survivor)).unwrap(),
             Some(survivor)
         );
     }
@@ -626,7 +675,7 @@ proptest! {
         // No redirect leaked, so there is nothing to unmerge — the
         // audit row rolled back with everything else.
         let rtxn = db.read_txn().unwrap();
-        prop_assert_eq!(entity_get(&rtxn, merged).unwrap().unwrap().merged_into, None);
+        prop_assert_eq!(entity_get(&rtxn, &keys(), merged).unwrap().unwrap().merged_into, None);
         drop(rtxn);
         let wtxn = db.write_txn().unwrap();
         let err = unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), UNMERGE_AT).unwrap_err();
@@ -702,11 +751,14 @@ fn committed_merge_survives_db_reopen_fully_applied() {
     let rtxn = db.read_txn().unwrap();
 
     // Redirect applied and durable.
-    let m = entity_get(&rtxn, merged).unwrap().unwrap();
+    let m = entity_get(&rtxn, &keys(), merged).unwrap().unwrap();
     assert_eq!(m.merged_into, Some(survivor));
     assert!(m.is_merged());
     assert_eq!(
-        entity_get_resolved(&rtxn, merged).unwrap().unwrap().id,
+        entity_get_resolved(&rtxn, &keys(), merged)
+            .unwrap()
+            .unwrap()
+            .id,
         survivor
     );
 
@@ -746,7 +798,10 @@ fn committed_merge_survives_db_reopen_fully_applied() {
     assert_eq!(restored, survivor);
     let rtxn = db.read_txn().unwrap();
     assert_eq!(
-        entity_get(&rtxn, merged).unwrap().unwrap().merged_into,
+        entity_get(&rtxn, &keys(), merged)
+            .unwrap()
+            .unwrap()
+            .merged_into,
         None
     );
 }
@@ -816,7 +871,10 @@ fn unmerge_dropped_before_commit_leaves_merged_state_intact() {
     // Merge is still in force; the merged id still redirects.
     let rtxn = db.read_txn().unwrap();
     assert_eq!(
-        entity_get(&rtxn, merged).unwrap().unwrap().merged_into,
+        entity_get(&rtxn, &keys(), merged)
+            .unwrap()
+            .unwrap()
+            .merged_into,
         Some(survivor)
     );
 

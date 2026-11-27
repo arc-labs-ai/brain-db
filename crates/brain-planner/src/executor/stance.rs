@@ -21,7 +21,7 @@
 //!    are evidence for, plus the current statements about those
 //!    statements' subject entities. Each claim carries its own evidence,
 //!    its own contradicting evidence (read-side Fact contradictions via
-//!    `brain_metadata::statement::statements_contradicting`, newer
+//!    `brain_metadata::statement::statements_contesting`, newer
 //!    opposite-polarity memories, closed `valid_to` / superseded rows) and
 //!    its own confidence.
 //!
@@ -39,12 +39,12 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{MemoryId, Statement, StatementId, StatementObject, SubjectRef};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
-    read_evidence_ids, statement_get, statement_list, statements_contradicting, StatementListFilter,
+    read_evidence_ids, statement_get, statement_list, statements_contesting, StatementListFilter,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::RowScope;
+use brain_metadata::{EntityKeys, RowScope};
+use brain_metadata::{MemoryPayloadError, TextReader};
 
 use super::analogical::{render_object, render_subject};
 
@@ -338,11 +338,17 @@ pub fn classify(observation: &Profile, candidate_text: &str, sim: f32) -> Stance
 // Store helpers (all read through the caller's one read txn).
 // ---------------------------------------------------------------------------
 
-pub(crate) fn memory_text(rtxn: &redb::ReadTransaction, id: MemoryId) -> Option<String> {
-    let table = rtxn.open_table(TEXTS_TABLE).ok()?;
-    let guard = table.get(id.to_be_bytes()).ok()??;
-    let s = std::str::from_utf8(guard.value()).ok()?;
-    (!s.is_empty()).then(|| s.to_owned())
+/// One memory's text, opened under its own subject's data key.
+///
+/// `Ok(None)` is a memory with no text, or with an empty one. A text that
+/// exists and does not open is an error: it used to be the same `None` a
+/// missing row gave, and a destroyed subject key reading as "no text" is how
+/// a sealed class comes to look like an absent one.
+pub(crate) fn memory_text(
+    texts: &TextReader<'_>,
+    id: MemoryId,
+) -> Result<Option<String>, MemoryPayloadError> {
+    Ok(texts.get_string(id)?.filter(|s| !s.is_empty()))
 }
 
 /// When the memory's event happened (`occurred_at`, falling back to the
@@ -416,7 +422,7 @@ fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
 
 /// Memories evidencing a live Fact that disagrees with `stmt` on the same
 /// `(subject, predicate)` — the read-side contradiction check
-/// (`statements_contradicting`). Empty for non-entity subjects.
+/// (`statements_contesting`). Empty for non-entity subjects.
 fn conflicting_fact_memories(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
@@ -425,7 +431,7 @@ fn conflicting_fact_memories(
     let SubjectRef::Entity(subject) = stmt.subject else {
         return Vec::new();
     };
-    let Ok(rivals) = statements_contradicting(rtxn, scope, subject, stmt.predicate) else {
+    let Ok(rivals) = statements_contesting(rtxn, scope, subject, stmt.predicate) else {
         return Vec::new();
     };
     rivals
@@ -486,17 +492,18 @@ pub struct StancePass {
 /// explained. A hit whose text or memory row cannot be read is in no
 /// population at all: nothing was read, so nothing was classified.
 /// `now` is the wall clock used for `valid_to` checks.
-#[must_use]
 pub fn stance_pass(
     rtxn: &redb::ReadTransaction,
+    keys: Option<&dyn brain_metadata::SubjectDataKeys>,
     scope: RowScope,
     observation: &Profile,
     base: &[(MemoryId, f32)],
     now: u64,
-) -> StancePass {
+) -> Result<StancePass, MemoryPayloadError> {
+    let texts = TextReader::open(rtxn, keys, scope)?;
     let mut items: Vec<StancedItem> = Vec::with_capacity(base.len());
     for &(id, sim) in base {
-        let Some(text) = memory_text(rtxn, id) else {
+        let Some(text) = memory_text(&texts, id)? else {
             continue;
         };
         let Some(time) = memory_time(rtxn, scope, id) else {
@@ -535,7 +542,7 @@ pub fn stance_pass(
                 }
                 stale = true;
                 if !known.contains(&rival) && !extra_contra.iter().any(|c| c.memory_id == rival) {
-                    let tokens = memory_text(rtxn, rival)
+                    let tokens = memory_text(&texts, rival)?
                         .map(|t| salient_tokens(&t))
                         .unwrap_or_default();
                     extra_contra.push(StancedItem {
@@ -582,12 +589,12 @@ pub fn stance_pass(
             c.score *= STALE_FACTOR;
         }
     }
-    StancePass {
+    Ok(StancePass {
         supporting,
         contradicting,
         undetermined,
         unrelated,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +621,11 @@ fn predicate_words(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<Str
     Some(p.name.replace(['_', '-'], " "))
 }
 
-fn render_claim(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<String> {
+fn render_claim(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    stmt: &Statement,
+) -> Option<String> {
     // Memory / statement objects render as opaque ids — not a claim a
     // reader can use.
     if matches!(
@@ -623,9 +634,9 @@ fn render_claim(rtxn: &redb::ReadTransaction, stmt: &Statement) -> Option<String
     ) {
         return None;
     }
-    let subject = render_subject(rtxn, &stmt.subject)?;
+    let subject = render_subject(rtxn, keys, &stmt.subject)?;
     let predicate = predicate_words(rtxn, stmt)?;
-    let object = render_object(rtxn, &stmt.object)?;
+    let object = render_object(rtxn, keys, &stmt.object)?;
     Some(format!("{subject} {predicate} {object}"))
 }
 
@@ -650,6 +661,7 @@ pub struct ClaimSources<'a> {
 #[must_use]
 pub fn derive_claims(
     rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     src: &ClaimSources<'_>,
 ) -> Vec<DerivedClaim> {
@@ -691,7 +703,7 @@ pub fn derive_claims(
     // 3. Render, score, merge duplicates.
     let mut by_claim: HashMap<String, DerivedClaim> = HashMap::new();
     for stmt in &statements {
-        let Some(claim) = render_claim(rtxn, stmt) else {
+        let Some(claim) = render_claim(rtxn, keys, stmt) else {
             continue;
         };
         let claim_profile = Profile::of(&claim);
@@ -947,10 +959,9 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let metadata = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
         let space = brain_core::SpaceId::new();
+        let keys = fixture_keys();
         let wtxn = metadata.write_txn().expect("wtxn");
         {
-            let mut rows = wtxn.open_table(MEMORIES_TABLE).expect("memories");
-            let mut bodies = wtxn.open_table(TEXTS_TABLE).expect("texts");
             for (i, (id, text)) in texts.iter().enumerate() {
                 let row = brain_metadata::tables::memory::MemoryMetadata::new_active(
                     *id,
@@ -959,21 +970,90 @@ mod tests {
                     brain_core::SessionId::from(0),
                     id.slot(),
                     id.version(),
+                    // Named, so the text goes in SEALED: the stance pass must
+                    // be exercised against the real payload class, not against
+                    // the unattributed one a subjectless row stores.
+                    Some(
+                        brain_metadata::tables::memory::MemorySubject::new(
+                            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                        )
+                        .expect("the fixture subject is not the knowledge base"),
+                    ),
+                    brain_core::TrustTier::Observed,
                     brain_core::MemoryKind::Episodic,
                     [0u8; 16],
                     0.5,
                     0,
                     1_000 + i as u64,
                 );
-                rows.insert(id.to_be_bytes(), row).expect("insert row");
-                bodies
-                    .insert(id.to_be_bytes(), text.as_bytes())
-                    .expect("insert text");
+                {
+                    let mut rows = wtxn.open_table(MEMORIES_TABLE).expect("memories");
+                    rows.insert(id.to_be_bytes(), row).expect("insert row");
+                }
+                brain_metadata::tables::memory_payload::put_text_self_scoped(
+                    &wtxn,
+                    Some(&keys),
+                    *id,
+                    text.as_bytes(),
+                )
+                .expect("seal text");
             }
         }
         wtxn.commit().expect("commit");
         let scope = RowScope::new(brain_core::NamespaceId::SYSTEM, space);
         (dir, metadata, scope)
+    }
+
+    /// The in-process key source every fixture row in this module seals under.
+    fn fixture_keys() -> brain_metadata::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
+
+    /// The fail-open audit, stance path.
+    ///
+    /// `memory_text` was `rtxn.open_table(TEXTS_TABLE).ok()?` — a missing
+    /// table, a missing row and a non-UTF-8 body all answered the same `None`.
+    /// With the text sealed, that same `None` would have meant "this memory
+    /// has no text" for every memory of an erased subject, and the stance pass
+    /// would have put it in no population at all without saying so.
+    #[test]
+    fn a_memory_text_that_does_not_open_refuses_instead_of_reading_as_absent() {
+        let a = MemoryId::pack(0, 1, 0);
+        let (_dir, metadata, _scope) = store_with(&[(a, "the deploy is blocked")]);
+        let rtxn = metadata.read_txn().expect("rtxn");
+
+        let mut keys = fixture_keys();
+        let reader =
+            TextReader::open(&rtxn, Some(&keys), _scope).expect("open texts under a live key");
+        assert_eq!(
+            memory_text(&reader, a).expect("a live key reads"),
+            Some("the deploy is blocked".to_string()),
+        );
+
+        keys.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+        let reader = TextReader::open(&rtxn, Some(&keys), _scope).expect("open texts");
+        assert_eq!(
+            memory_text(&reader, a),
+            Err(MemoryPayloadError::NoSubjectKey),
+            "an unreadable text must refuse, never read back as a memory that has none"
+        );
+    }
+
+    /// And the refusal travels: the whole stance pass fails rather than
+    /// silently classifying the erased subject's memory into no population.
+    #[test]
+    fn the_stance_pass_refuses_when_a_hits_text_does_not_open() {
+        let a = MemoryId::pack(0, 1, 0);
+        let (_dir, metadata, scope) = store_with(&[(a, "the deploy is blocked")]);
+        let rtxn = metadata.read_txn().expect("rtxn");
+        let mut keys = fixture_keys();
+        keys.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT);
+
+        let obs = Profile::of("the deploy is blocked");
+        assert_eq!(
+            stance_pass(&rtxn, Some(&keys), scope, &obs, &[(a, 0.9)], 2_000).err(),
+            Some(MemoryPayloadError::NoSubjectKey),
+        );
     }
 
     #[test]
@@ -989,7 +1069,15 @@ mod tests {
         let rtxn = metadata.read_txn().expect("rtxn");
 
         let obs = Profile::of("linear-sandbox uses Playwright");
-        let pass = stance_pass(&rtxn, scope, &obs, &[(a, 0.9), (b, 0.8)], 2_000);
+        let pass = stance_pass(
+            &rtxn,
+            Some(&fixture_keys()),
+            scope,
+            &obs,
+            &[(a, 0.9), (b, 0.8)],
+            2_000,
+        )
+        .expect("stance pass");
 
         assert!(pass.supporting.is_empty(), "no state was agreed with");
         assert!(pass.contradicting.is_empty(), "no state was opposed");
@@ -1017,7 +1105,15 @@ mod tests {
         let rtxn = metadata.read_txn().expect("rtxn");
 
         let obs = Profile::of(OBS);
-        let pass = stance_pass(&rtxn, scope, &obs, &[(a, 0.3)], 2_000);
+        let pass = stance_pass(
+            &rtxn,
+            Some(&fixture_keys()),
+            scope,
+            &obs,
+            &[(a, 0.3)],
+            2_000,
+        )
+        .expect("stance pass");
 
         assert!(pass.supporting.is_empty());
         assert!(pass.contradicting.is_empty());

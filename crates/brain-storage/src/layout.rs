@@ -12,11 +12,13 @@
 //!   arena.bin                  (substrate)
 //!   metadata.redb              (substrate + typed-graph tables)
 //!   wal/                       (substrate — directory)
-//!   statements.tantivy/        (typed-graph — directory)
-//!   memory_text.tantivy/       (typed-graph — directory)
 //!   entity.hnsw                (typed-graph — file)
 //!   statement.hnsw             (typed-graph — file)
 //!   llm_cache.redb             (typed-graph — file)
+//!   ns/<id>/metadata.redb      (typed-graph — file, per namespace)
+//!   ns/<id>/aids.cache         (typed-graph — file, per namespace)
+//!   ns/<id>/statements.tantivy/   (typed-graph — directory, per namespace)
+//!   ns/<id>/memory_text.tantivy/  (typed-graph — directory, per namespace)
 //! ```
 //!
 //! Files are created by their owning module on first use (HNSW on
@@ -47,6 +49,12 @@ pub const METADATA_DB_FILE: &str = "metadata.redb";
 /// number, zero-padded to ten digits: `0000000001.wal`.
 pub const WAL_DIR: &str = "wal";
 
+/// `ns/` — the parent of every namespace's store directory.
+pub const NS_DIR: &str = "ns";
+
+/// `namespaces.catalog` — the shard's record of which namespaces it holds.
+pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
+
 // ---------------------------------------------------------------------------
 // typed-graph names.
 // ---------------------------------------------------------------------------
@@ -57,14 +65,34 @@ pub const ENTITY_HNSW_FILE: &str = "entity.hnsw";
 /// `statement.hnsw` — HNSW index over statement embeddings.
 pub const STATEMENT_HNSW_FILE: &str = "statement.hnsw";
 
-/// `statements.tantivy/` — BM25 index over statement text.
+/// `statements.tantivy/` — BM25 index over one namespace's statement text.
+///
+/// Per namespace, and only per namespace: a shard-wide statement index puts
+/// every tenant's postings on every tenant's query path, where a space filter
+/// can only remove a neighbour's rows after they have already been walked.
+/// [`NamespacePaths::statements_tantivy`] is the single definition of this
+/// directory's location.
 pub const STATEMENTS_TANTIVY_DIR: &str = "statements.tantivy";
 
-/// `memory_text.tantivy/` — BM25 index over memory text.
+/// `memory_text.tantivy/` — BM25 index over one namespace's memory text.
+///
+/// Per namespace, for the same reason as [`STATEMENTS_TANTIVY_DIR`].
+/// [`NamespacePaths::memory_text_tantivy`] is the single definition of this
+/// directory's location.
 pub const MEMORY_TEXT_TANTIVY_DIR: &str = "memory_text.tantivy";
 
 /// `llm_cache.redb` — separate redb file for LLM extractor cache.
 pub const LLM_CACHE_DB_FILE: &str = "llm_cache.redb";
+
+/// `aids.cache` — the retrieval aids, beside the row store they were taken
+/// out of.
+///
+/// Derived and droppable: it is outside the snapshot set, carries no WAL
+/// record and no durability claim, and is dropped rather than migrated when
+/// its own format stamp is one this build does not write. The name lives here
+/// because this module is the single source of truth for every production
+/// path, and a path defined beside its own reader is a second source.
+pub const AIDS_CACHE_FILE: &str = "aids.cache";
 
 // ---------------------------------------------------------------------------
 // Typed view.
@@ -115,6 +143,24 @@ impl ShardPaths {
         self.root.join(WAL_DIR)
     }
 
+    #[must_use]
+    /// The parent directory containing every namespace store.
+    pub fn ns_root(&self) -> PathBuf {
+        self.root.join(NS_DIR)
+    }
+
+    #[must_use]
+    /// The shard-level namespace ownership catalog.
+    pub fn namespace_catalog(&self) -> PathBuf {
+        self.root.join(NAMESPACE_CATALOG_FILE)
+    }
+
+    #[must_use]
+    /// The typed paths owned by one namespace.
+    pub fn namespace(&self, namespace: brain_core::NamespaceId) -> NamespacePaths {
+        NamespacePaths::at(&self.root, namespace)
+    }
+
     // ---- typed-graph phases ----
 
     #[must_use]
@@ -128,18 +174,103 @@ impl ShardPaths {
     }
 
     #[must_use]
-    pub fn statements_tantivy(&self) -> PathBuf {
-        self.root.join(STATEMENTS_TANTIVY_DIR)
+    pub fn llm_cache_db(&self) -> PathBuf {
+        self.root.join(LLM_CACHE_DB_FILE)
+    }
+}
+
+/// The retrieval-aid cache belonging beside the row store at `metadata_db`.
+///
+/// The same path [`NamespacePaths::aids_cache`] returns, for the caller that
+/// holds a row store's path and not the namespace it belongs to — the aid
+/// cache is opened at the one moment a namespace's store comes into
+/// existence, which is the moment that path is what is in hand. A row store
+/// with no parent resolves against the working directory, as the opener
+/// already did.
+#[must_use]
+pub fn aids_cache_beside(metadata_db: &Path) -> PathBuf {
+    metadata_db
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(AIDS_CACHE_FILE)
+}
+
+/// Typed view of one namespace's store directory inside a shard.
+///
+/// Every store a namespace owns resolves through here, so no caller can
+/// address a store at the shard root and have two namespaces land on the
+/// same file. `metadata.redb` is the authoritative one; the arena, the two
+/// tantivy indexes and the HNSW files are derived from it.
+#[derive(Debug, Clone)]
+pub struct NamespacePaths {
+    /// The namespace's store directory.
+    pub root: PathBuf,
+}
+
+impl NamespacePaths {
+    /// The store directory a namespace owns inside `shard_root`.
+    #[must_use]
+    pub fn at(shard_root: impl AsRef<Path>, namespace: brain_core::NamespaceId) -> Self {
+        Self {
+            root: shard_root
+                .as_ref()
+                .join(NS_DIR)
+                .join(namespace.raw().to_string()),
+        }
+    }
+
+    /// The namespace's store directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     #[must_use]
+    /// The namespace's authoritative metadata database.
+    pub fn metadata_db(&self) -> PathBuf {
+        self.root.join(METADATA_DB_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's derived arena file.
+    pub fn arena(&self) -> PathBuf {
+        self.root.join(ARENA_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's derived memory-text index directory.
     pub fn memory_text_tantivy(&self) -> PathBuf {
         self.root.join(MEMORY_TEXT_TANTIVY_DIR)
     }
 
     #[must_use]
+    /// The namespace's derived statements index directory.
+    pub fn statements_tantivy(&self) -> PathBuf {
+        self.root.join(STATEMENTS_TANTIVY_DIR)
+    }
+
+    #[must_use]
+    /// The namespace's derived entity HNSW file.
+    pub fn entity_hnsw(&self) -> PathBuf {
+        self.root.join(ENTITY_HNSW_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's derived statement HNSW file.
+    pub fn statement_hnsw(&self) -> PathBuf {
+        self.root.join(STATEMENT_HNSW_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's derived LLM cache database.
     pub fn llm_cache_db(&self) -> PathBuf {
         self.root.join(LLM_CACHE_DB_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's retrieval-aid cache, beside its row store.
+    pub fn aids_cache(&self) -> PathBuf {
+        self.root.join(AIDS_CACHE_FILE)
     }
 }
 
@@ -193,7 +324,11 @@ pub fn wal_segment_stats(wal_dir: &Path) -> (u64, u64) {
 // ---------------------------------------------------------------------------
 
 /// Idempotent mkdir for every directory the shard layout requires:
-/// the root, `wal/`, and the two opaque-body tantivy directories.
+/// the root, `wal/`, and `ns/`.
+///
+/// No lexical index directory is created here, because none exists at the
+/// shard root: both belong to a namespace and are created by
+/// [`ensure_namespace_dirs`].
 ///
 /// Files (`arena.bin`, `metadata.redb`, `*.hnsw`, `llm_cache.redb`)
 /// are NOT created here — their owning modules open or create them on
@@ -204,8 +339,23 @@ pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
     let p = ShardPaths::at(root);
     std::fs::create_dir_all(p.root())?;
     std::fs::create_dir_all(p.wal_dir())?;
-    std::fs::create_dir_all(p.statements_tantivy())?;
+    std::fs::create_dir_all(p.ns_root())?;
+    Ok(())
+}
+
+/// Create the directories one namespace's stores need: its own directory
+/// and the two tantivy index directories inside it. Idempotent.
+///
+/// The files (`metadata.redb`, `arena.bin`, the HNSW snapshots,
+/// `llm_cache.redb`) are created by their owning module on first use.
+pub fn ensure_namespace_dirs(
+    shard_root: &Path,
+    namespace: brain_core::NamespaceId,
+) -> std::io::Result<()> {
+    let p = NamespacePaths::at(shard_root, namespace);
+    std::fs::create_dir_all(p.root())?;
     std::fs::create_dir_all(p.memory_text_tantivy())?;
+    std::fs::create_dir_all(p.statements_tantivy())?;
     Ok(())
 }
 
@@ -238,14 +388,6 @@ mod tests {
             PathBuf::from("/data/shard-007/statement.hnsw")
         );
         assert_eq!(
-            p.statements_tantivy(),
-            PathBuf::from("/data/shard-007/statements.tantivy")
-        );
-        assert_eq!(
-            p.memory_text_tantivy(),
-            PathBuf::from("/data/shard-007/memory_text.tantivy")
-        );
-        assert_eq!(
             p.llm_cache_db(),
             PathBuf::from("/data/shard-007/llm_cache.redb")
         );
@@ -260,13 +402,14 @@ mod tests {
         let p = ShardPaths::at(&root);
         assert!(p.root().is_dir(), "shard root should exist");
         assert!(p.wal_dir().is_dir(), "wal/ should exist");
+        assert!(p.ns_root().is_dir(), "ns/ should exist");
         assert!(
-            p.statements_tantivy().is_dir(),
-            "statements.tantivy/ should exist"
+            !root.join(STATEMENTS_TANTIVY_DIR).exists(),
+            "no lexical index directory exists at the shard root"
         );
         assert!(
-            p.memory_text_tantivy().is_dir(),
-            "memory_text.tantivy/ should exist"
+            !root.join(MEMORY_TEXT_TANTIVY_DIR).exists(),
+            "no lexical index directory exists at the shard root"
         );
 
         // Files are NOT created by ensure_dirs.
@@ -292,8 +435,7 @@ mod tests {
         ensure_dirs(&root).expect("second call must also succeed");
         let p = ShardPaths::at(&root);
         assert!(p.wal_dir().is_dir());
-        assert!(p.statements_tantivy().is_dir());
-        assert!(p.memory_text_tantivy().is_dir());
+        assert!(p.ns_root().is_dir());
     }
 
     #[test]
@@ -352,7 +494,233 @@ mod tests {
 
         // New dirs landed.
         let p = ShardPaths::at(&root);
-        assert!(p.statements_tantivy().is_dir());
+        assert!(p.wal_dir().is_dir());
+        assert!(p.ns_root().is_dir());
+    }
+
+    #[test]
+    fn namespace_paths_resolve_under_the_ns_directory() {
+        let p = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(42));
+        assert_eq!(
+            p.metadata_db(),
+            PathBuf::from("/data/shard-007/ns/42/metadata.redb")
+        );
+        assert_eq!(p.arena(), PathBuf::from("/data/shard-007/ns/42/arena.bin"));
+        assert_eq!(
+            p.memory_text_tantivy(),
+            PathBuf::from("/data/shard-007/ns/42/memory_text.tantivy")
+        );
+        assert_eq!(
+            p.statements_tantivy(),
+            PathBuf::from("/data/shard-007/ns/42/statements.tantivy")
+        );
+        assert_eq!(
+            p.entity_hnsw(),
+            PathBuf::from("/data/shard-007/ns/42/entity.hnsw")
+        );
+        assert_eq!(
+            p.statement_hnsw(),
+            PathBuf::from("/data/shard-007/ns/42/statement.hnsw")
+        );
+        assert_eq!(
+            p.llm_cache_db(),
+            PathBuf::from("/data/shard-007/ns/42/llm_cache.redb")
+        );
+        assert_ne!(
+            p.metadata_db(),
+            PathBuf::from("/data/shard-007/metadata.redb")
+        );
+    }
+
+    #[test]
+    fn the_system_namespace_resolves_to_directory_zero() {
+        assert_eq!(
+            NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::SYSTEM).root(),
+            Path::new("/data/shard-007/ns/0")
+        );
+    }
+
+    #[test]
+    fn two_namespaces_resolve_to_disjoint_store_directories() {
+        let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
+        let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
+        let one_paths = [
+            one.metadata_db(),
+            one.arena(),
+            one.memory_text_tantivy(),
+            one.statements_tantivy(),
+            one.entity_hnsw(),
+            one.statement_hnsw(),
+            one.llm_cache_db(),
+        ];
+        let two_paths = [
+            two.metadata_db(),
+            two.arena(),
+            two.memory_text_tantivy(),
+            two.statements_tantivy(),
+            two.entity_hnsw(),
+            two.statement_hnsw(),
+            two.llm_cache_db(),
+        ];
+        assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
+    }
+
+    #[test]
+    fn ensure_namespace_dirs_creates_the_namespace_and_its_tantivy_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_namespace_dirs(dir.path(), brain_core::NamespaceId::from(7)).unwrap();
+        let p = NamespacePaths::at(dir.path(), brain_core::NamespaceId::from(7));
+        assert!(p.root().is_dir());
         assert!(p.memory_text_tantivy().is_dir());
+        assert!(p.statements_tantivy().is_dir());
+        assert!(!p.metadata_db().exists());
+        assert!(!p.arena().exists());
+        assert!(!p.entity_hnsw().exists());
+        assert!(!p.statement_hnsw().exists());
+        assert!(!p.llm_cache_db().exists());
+    }
+
+    /// The aid-cache path has ONE definition, and both production routes to
+    /// it resolve through this module.
+    ///
+    /// A namespace's typed accessor and the beside-a-row-store form are the
+    /// only two ways the engine names this file, and they must name the same
+    /// one: the derivation workers fill the cache the store's opener created,
+    /// and a second spelling would leave a filled cache nothing reads.
+    #[test]
+    fn both_routes_to_the_aid_cache_resolve_through_this_module() {
+        let p = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(42));
+        assert_eq!(
+            p.aids_cache(),
+            PathBuf::from("/data/shard-007/ns/42/aids.cache")
+        );
+        assert_eq!(
+            aids_cache_beside(&p.metadata_db()),
+            p.aids_cache(),
+            "the opener's path and the namespace's typed path are one file"
+        );
+        assert_ne!(
+            p.aids_cache(),
+            p.llm_cache_db(),
+            "the aid cache and the LLM cache are different files"
+        );
+    }
+
+    /// The aid cache is created by its owning module on first use, not by the
+    /// directory bootstrap — the same rule every file in this layout follows,
+    /// and the one that lets an absent cache be a cold cache rather than a
+    /// missing dependency.
+    #[test]
+    fn ensure_namespace_dirs_does_not_create_the_aid_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = brain_core::NamespaceId::from(7);
+        ensure_namespace_dirs(dir.path(), id).unwrap();
+        assert!(!NamespacePaths::at(dir.path(), id).aids_cache().exists());
+    }
+
+    #[test]
+    fn ensure_namespace_dirs_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = brain_core::NamespaceId::from(7);
+        ensure_namespace_dirs(dir.path(), id).unwrap();
+        ensure_namespace_dirs(dir.path(), id).unwrap();
+        assert!(NamespacePaths::at(dir.path(), id).root().is_dir());
+    }
+
+    #[test]
+    fn ensure_dirs_creates_the_shared_wal_and_the_namespace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_dirs(dir.path()).unwrap();
+        let p = ShardPaths::at(dir.path());
+        assert!(p.wal_dir().is_dir());
+        assert!(p.ns_root().is_dir());
+        assert_eq!(std::fs::read_dir(p.ns_root()).unwrap().count(), 0);
+    }
+
+    /// The per-namespace path is the ONLY definition of each lexical index
+    /// directory's location.
+    ///
+    /// Asserted by searching every `.rs` file in the workspace for either
+    /// directory name written as a string literal: that is a definition of a
+    /// location, and it belongs to this module alone. A second definition
+    /// elsewhere is how a filled index comes to have no reader — and a
+    /// shard-root one in particular is how two tenants' postings end up in
+    /// one file. The names appearing in prose are not definitions and are not
+    /// checked.
+    #[test]
+    fn each_lexical_directory_location_is_defined_in_this_module_and_nowhere_else() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if path.is_dir() {
+                    if name == "target" || name == ".git" {
+                        continue;
+                    }
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        // `<repo>/crates/brain-storage` -> `<repo>/crates`
+        let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates root")
+            .to_path_buf();
+        let this_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/layout.rs");
+
+        let mut sources = Vec::new();
+        walk(&crates_root, &mut sources);
+        assert!(
+            sources.len() > 50,
+            "the walk found {} source files, which is too few to be the workspace",
+            sources.len()
+        );
+
+        let quoted_memory_text = format!("\"{MEMORY_TEXT_TANTIVY_DIR}\"");
+        let quoted_statements = format!("\"{STATEMENTS_TANTIVY_DIR}\"");
+        let mut offenders: Vec<String> = Vec::new();
+        for source in sources {
+            if source == this_file {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&source) else {
+                continue;
+            };
+            if text.contains(&quoted_memory_text) || text.contains(&quoted_statements) {
+                offenders.push(source.display().to_string());
+            }
+        }
+        offenders.sort();
+        assert!(
+            offenders.is_empty(),
+            "a lexical directory location is defined outside this module: {offenders:#?}",
+        );
+    }
+
+    /// A namespace's lexical directories sit inside its own store directory,
+    /// so one namespace's index can never be the file another namespace opens.
+    #[test]
+    fn each_namespace_owns_its_own_lexical_directories() {
+        let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
+        let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
+        assert_eq!(
+            one.memory_text_tantivy(),
+            PathBuf::from("/data/shard-007/ns/1/memory_text.tantivy")
+        );
+        assert_eq!(
+            one.statements_tantivy(),
+            PathBuf::from("/data/shard-007/ns/1/statements.tantivy")
+        );
+        assert_ne!(one.memory_text_tantivy(), two.memory_text_tantivy());
+        assert_ne!(one.statements_tantivy(), two.statements_tantivy());
+        assert!(one.memory_text_tantivy().starts_with(one.root()));
+        assert!(one.statements_tantivy().starts_with(one.root()));
     }
 }

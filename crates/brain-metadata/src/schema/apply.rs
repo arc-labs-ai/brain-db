@@ -17,10 +17,11 @@ use brain_protocol::schema::{
 };
 use redb::{ReadableTable, WriteTransaction};
 
+use super::hierarchy::{relation_type_set_hierarchy, HierarchyError};
 use super::kind::{kind_intern, KindOpError};
 use super::predicate::{
-    predicate_intern_with_subject, predicate_set_retention, ObjectConstraint, PredicateOpError,
-    PredicateRedeclaration,
+    predicate_intern_with_subject, predicate_set_retention, predicate_set_volatile,
+    ObjectConstraint, PredicateOpError, PredicateRedeclaration,
 };
 use crate::entity::types::{entity_type_intern, entity_type_lookup, EntityTypeOpError};
 use crate::extractor::ops::{extractor_intern, ExtractorOpError};
@@ -43,6 +44,8 @@ pub enum SchemaApplyError {
     Extractor(#[from] ExtractorOpError),
     #[error("kind: {0}")]
     Kind(#[from] KindOpError),
+    #[error("hierarchy: {0}")]
+    Hierarchy(#[from] HierarchyError),
     #[error("extractor encode: {0}")]
     ExtractorEncode(String),
     #[error("redb storage: {0}")]
@@ -209,10 +212,15 @@ pub fn apply_schema_definitions(
                 // Stamp the declared retention TTL (or clear it, with 0, when the
                 // re-declaration drops `retention:`) onto the interned row.
                 predicate_set_retention(wtxn, pred_id, p.retention.map_or(0, |d| d.to_seconds()))?;
+                // Stamp declared volatility (or clear it, when the
+                // re-declaration drops `volatile:`). Read by the resolution
+                // ladder's world-time rung; false means a disagreement on this
+                // predicate is a conflict, not an update.
+                predicate_set_volatile(wtxn, pred_id, p.volatile)?;
             }
             SchemaItem::RelationType(r) => {
                 let declaration = resolve_relation_type_declaration(wtxn, type_scope, r)?;
-                relation_type_intern(
+                let rt_id = relation_type_intern(
                     wtxn,
                     DeclScope::space(namespace, space),
                     &declaration.name,
@@ -224,6 +232,12 @@ pub fn apply_schema_definitions(
                     &declaration.description,
                     now_unix_nanos,
                 )?;
+                // Stamp (or clear) the hierarchy flag. This is the point §6a's
+                // tier rule and acyclicity rule bind: flagging a type admits
+                // every edge it already has into the hierarchy at once, so a
+                // cycle built before the flag is refused here rather than
+                // slipping past the per-edge check that never ran.
+                relation_type_set_hierarchy(wtxn, rt_id, map_hierarchy_tier(r.hierarchy))?;
             }
             SchemaItem::Extractor(e) => {
                 let kind = map_extractor_kind(e.kind);
@@ -255,6 +269,23 @@ pub fn apply_schema_definitions(
         }
     }
     Ok(())
+}
+
+/// A declared hierarchy tier, mapped to the engine's `TrustTier`. `None` means
+/// the type is not a hierarchy. The validator already refuses the tiers below
+/// `Asserted`; the storage gate refuses them again, because
+/// `relation_type_set_hierarchy` is reachable without a validated document.
+fn map_hierarchy_tier(
+    h: Option<brain_protocol::schema::HierarchyTierAst>,
+) -> Option<brain_core::TrustTier> {
+    use brain_core::TrustTier as T;
+    use brain_protocol::schema::HierarchyTierAst as A;
+    h.map(|t| match t {
+        A::Reported => T::Reported,
+        A::Observed => T::Observed,
+        A::Asserted => T::Asserted,
+        A::Curated => T::Curated,
+    })
 }
 
 fn map_kind_cardinality(c: brain_protocol::schema::KindCardinalityAst) -> KindCardinality {

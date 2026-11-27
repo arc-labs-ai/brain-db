@@ -9,14 +9,15 @@ use redb::{ReadableTable, WriteTransaction};
 use brain_core::{StatementId, StatementKind, StatementObject, TombstoneReason};
 
 use crate::statement::evidence::reclaim_evidence_overflow;
+use crate::statement::remove_from_session_index;
 use crate::statement::statement_tombstone;
 use crate::statement::StatementOpError;
-use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::audit::{
     ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
     EXTRACTOR_AUDIT_BY_MEMORY_TABLE, EXTRACTOR_AUDIT_BY_TIME_TABLE, EXTRACTOR_AUDIT_TABLE,
 };
 use crate::tables::predicate::PREDICATES_TABLE;
+use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     confidence_bucket, statement_from_metadata, tombstone_reason, StatementMetadata,
     STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
@@ -105,7 +106,8 @@ pub fn sweep_superseded_statements(
     // Phase 2: re-read each victim under the same write txn and tear it
     // down through `reclaim_one`, which strips EVERY secondary index
     // (by_subject both bits + the id-ordered twin, by_predicate + its
-    // id-ordered twin, by_object_entity, by_evidence, evidence_overflow)
+    // id-ordered twin, by_session, by_object_entity, by_evidence,
+    // evidence_overflow)
     // and honours the dense-chain invariant. A superseded victim always
     // carries `superseded_by_bytes`, so it is mid-chain by definition and
     // `reclaim_one` correctly KEEPS its chain entry (removing it would
@@ -145,7 +147,8 @@ pub fn sweep_superseded_statements(
 /// On reclaim the row is removed from every table it touches:
 /// `STATEMENTS_TABLE`, both `STATEMENTS_BY_SUBJECT_TABLE` current-bit
 /// keys, `STATEMENTS_BY_PREDICATE_TABLE`, `STATEMENTS_BY_OBJECT_ENTITY_TABLE`
-/// (object-Entity only), `STATEMENTS_BY_EVENT_TIME_TABLE` (Event only),
+/// (object-Entity only), `STATEMENTS_BY_SESSION_TABLE`,
+/// `STATEMENTS_BY_EVENT_TIME_TABLE` (Event only),
 /// `STATEMENTS_BY_EVIDENCE_TABLE` (every evidence memory), and the
 /// `EVIDENCE_OVERFLOW_TABLE` row when evidence overflowed inline, and the
 /// statement question-vector table.
@@ -348,8 +351,8 @@ fn is_reclaimable(row: &StatementMetadata, cutoff_ns: u64) -> bool {
 }
 
 /// Remove one retracted row from `STATEMENTS_TABLE`, its secondary indexes,
-/// evidence tables, and the statement question-vector table, honouring the
-/// dense-chain invariant for mid-chain rows.
+/// including the session index, evidence tables, and the statement
+/// question-vector table, honouring the dense-chain invariant for mid-chain rows.
 fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), StatementOpError> {
     let id_bytes = row.statement_id_bytes;
     // Strip the SAME scoped index keys the row was written under.
@@ -391,6 +394,17 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
         // Immutable id-ordered pagination twin.
         let mut t = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
         t.remove(&(ns, ag, row.subject_entity_bytes, id_bytes))?;
+        // The cell index. A reclaimed claim leaves its `(subject,
+        // predicate)` cell; a cell naming a statement with no primary row
+        // reads as a cell that exists and holds nothing, which is a
+        // different answer from the cell it should have become.
+        crate::statement::crud::cell_index_remove(
+            wtxn,
+            crate::tables::scope::RowScope::from_bytes(ns, ag),
+            row.subject_entity_bytes,
+            row.predicate_id,
+            &id_bytes,
+        )?;
     }
 
     // 3. by_predicate.
@@ -408,6 +422,14 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
         let mut t = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
         t.remove(&(ns, ag, row.predicate_id, id_bytes))?;
     }
+
+    // 3b. by_session — every statement carries an entry, session 0 included.
+    remove_from_session_index(
+        wtxn,
+        RowScope::from_bytes(ns, ag),
+        row.session_id,
+        &id_bytes,
+    )?;
 
     // 4. by_object_entity — only when the object is an Entity.
     // 6. by_evidence — one row per evidence memory (inline + overflow).
@@ -456,17 +478,14 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
         t.remove(&(ns, ag, row.chain_root_bytes, row.version))?;
     }
 
-    // 9. Statement question vectors. Tombstoning already removed these rows;
-    // re-running the delete keeps physical reclamation from leaving an orphan
-    // question vector whose statement row is gone, which the boot rebuild
-    // would re-insert as a probe target. Removes 0 when the statement owns
-    // none.
-    statement_question_delete(wtxn, StatementId::from_bytes(id_bytes)).map_err(
-        |err| match err {
-            StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
-            StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
-        },
-    )?;
+    // 9. Statement question vectors are NOT reclaimed here, and cannot be:
+    // they are rows in `aids.cache` (`crate::aids`) and this transaction is
+    // the row store's. Physical reclamation therefore leaves an aid row whose
+    // statement row is gone — which the boot rebuild drops rather than
+    // inserting as a probe target, and which a read filters out against the
+    // absent statement row. An orphan in a cache is an eviction candidate,
+    // not a residue: the vectors are plaintext, so the copy a purge must
+    // reach is reached by `AidsCache::clear`, which `space_purge` calls.
 
     Ok(())
 }
@@ -546,9 +565,9 @@ pub fn sweep_audit_log(
         out
     };
 
-    // Phase 1b — collect expired resolution-audit victims (primary-only table;
-    // keyed by created_at).
-    let resolution_victims: Vec<[u8; 16]> = {
+    // Phase 1b — collect expired resolution-audit victims from the
+    // scope-addressable primary table.
+    let resolution_victims: Vec<(u32, [u8; 16], [u8; 16])> = {
         let table = wtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE)?;
         let mut out = Vec::new();
         for entry in table.iter()? {
@@ -643,12 +662,13 @@ pub fn scan_stale_statements(
 #[cfg(all(test, not(miri)))]
 mod reclaim_tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::aids::question::statement_question_put;
+    use crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE;
+    use crate::aids::AidsCache;
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::{predicate_intern, predicate_set_retention};
     use crate::statement::crud::{statement_create, statement_get};
     use crate::statement::tombstone::{statement_retract, statement_tombstone};
-    use crate::statement_question::ops::statement_question_put;
-    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
         PredicateId, Slot, Statement, StatementObject, SubjectRef, TombstoneReason,
@@ -679,7 +699,17 @@ mod reclaim_tests {
             T0,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -709,6 +739,9 @@ mod reclaim_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Entity(object),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -732,9 +765,12 @@ mod reclaim_tests {
         s.id
     }
 
-    fn question_rows(db: &crate::MetadataDb, id: brain_core::StatementId) -> usize {
-        let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+    fn question_rows(aids: &AidsCache, id: brain_core::StatementId) -> usize {
+        let rtxn = aids.read_txn().unwrap();
+        let table = rtxn
+            .inner()
+            .open_table(STATEMENT_QUESTION_VECTORS_TABLE)
+            .unwrap();
         let prefix = id.to_bytes();
         table
             .iter()
@@ -773,23 +809,36 @@ mod reclaim_tests {
         assert!(statement_get(&rtxn, id).unwrap().is_none());
     }
 
+    /// Physical reclamation does NOT reach the question vectors, and that is
+    /// structural rather than an omission: they are rows in `aids.cache`, a
+    /// separate file, and this sweep holds the row store's transaction only.
+    ///
+    /// What makes the surviving row harmless is named in the two places that
+    /// must hold it: a bridge hit is validated against the statement row
+    /// before it reaches a reader, and the boot rebuild drops a row whose
+    /// statement is gone instead of inserting it as a probe target. Pinning
+    /// the absence here is what stops the next reader "fixing" the sweep by
+    /// reaching into a file it cannot see.
     #[test]
-    fn reclaim_removes_question_vectors_as_a_backstop() {
-        let (_dir, mut db) = open_db();
+    fn reclamation_leaves_the_aid_cache_alone_because_it_is_another_file() {
+        let (dir, mut db) = open_db();
+        let aids = AidsCache::open(dir.path().join(crate::AIDS_CACHE_FILE)).unwrap();
         let id = create_and_retract(&mut db, "p_question_backstop");
-        let wtxn = db.write_txn().unwrap();
-        statement_question_put(&wtxn, id, 0, Slot::Object, &[0.0; 384]).unwrap();
-        statement_question_put(&wtxn, id, 1, Slot::Subject, &[0.0; 384]).unwrap();
+        let wtxn = aids.write_txn().unwrap();
+        statement_question_put(&wtxn, id, 0, Slot::Object, &[0.0; brain_core::VECTOR_DIM]).unwrap();
+        statement_question_put(&wtxn, id, 1, Slot::Subject, &[0.0; brain_core::VECTOR_DIM])
+            .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
         let summary = reclaim_retracted_statements(&wtxn, GRACE, T0 + GRACE, 256, false).unwrap();
         wtxn.commit().unwrap();
-        // Physical reclamation leaves no orphan question vector behind: the
-        // boot rebuild reads this table as truth and would re-insert a probe
-        // target for a statement row that is gone.
-        assert_eq!(summary.deleted, 1);
-        assert_eq!(question_rows(&db, id), 0);
+        assert_eq!(summary.deleted, 1, "the statement row is physically gone");
+        assert_eq!(
+            question_rows(&aids, id),
+            2,
+            "the row store's sweep cannot reach the aid cache, and does not pretend to",
+        );
     }
 
     const TEN_DAYS_SECS: u64 = 10 * 24 * 60 * 60;
@@ -967,6 +1016,7 @@ mod reclaim_tests {
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         sv.push(EvidenceEntry::from_parts(
             mem,
+            brain_core::WriterIdentity::from_key_id(1),
             0.8,
             T0,
             ExtractorId::from(0),
@@ -1060,14 +1110,26 @@ mod reclaim_tests {
         let o1 = make_entity(&mut db, "o1-chain");
         let o2 = make_entity(&mut db, "o2-chain");
         let p = intern_fact(&mut db, "p_chain", true);
-        let f1 = fresh_fact(subj, p, o1);
-        let f2 = fresh_fact(subj, p, o2);
+        // One writer channel declaring when each value became true, which is
+        // rung 3's channel-identity trigger: f2 supersedes f1, leaving f1
+        // mid-chain and f2 the tail. A kind or a `stateful` flag no longer
+        // supersedes on its own.
+        let mut f1 = fresh_fact(subj, p, o1);
+        f1.valid_from_unix_nanos = Some(T0);
+        let mut f2 = fresh_fact(subj, p, o2);
+        f2.valid_from_unix_nanos = Some(T0 + 1);
         let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
-        // f2 auto-supersedes f1 → f1 mid-chain, f2 tail.
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
+        statement_create(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &f2,
+            T0 + 1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // Confirm chain shape before retract.
@@ -1143,10 +1205,11 @@ mod reclaim_tests {
 #[cfg(all(test, not(miri)))]
 mod supersession_sweep_tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
     use crate::tables::scope::RowScope;
+    use crate::tables::statement::STATEMENTS_BY_SESSION_TABLE;
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
         PredicateId, Statement, StatementObject, SubjectRef, INLINE_EVIDENCE_CAP,
@@ -1177,7 +1240,17 @@ mod supersession_sweep_tests {
             T0,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1212,6 +1285,9 @@ mod supersession_sweep_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Entity(object),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -1221,6 +1297,7 @@ mod supersession_sweep_tests {
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         sv.push(EvidenceEntry::from_parts(
             mem,
+            brain_core::WriterIdentity::from_key_id(1),
             0.8,
             T0,
             ExtractorId::from(0),
@@ -1229,28 +1306,30 @@ mod supersession_sweep_tests {
         s
     }
 
-    /// Regression: sweeping a superseded statement must strip every
-    /// secondary index, not just the primary row. Before the fix the bare
-    /// primary `remove` orphaned by_subject (both bits + id-twin),
-    /// by_predicate id-twin, by_object_entity, and by_evidence.
+    /// A superseded statement sweep strips every secondary index, including
+    /// the session index, while preserving the surviving statement's entries.
     #[test]
     fn sweep_strips_all_secondary_indexes_no_orphans() {
+        const SESSION: brain_core::SessionId = brain_core::SessionId(4242);
         let (_d, mut db) = open_db();
         let subj = make_entity(&mut db, "subj-sweep");
         let o1 = make_entity(&mut db, "o1-sweep");
         let o2 = make_entity(&mut db, "o2-sweep");
         let p = intern_stateful_fact(&mut db, "p_sweep");
         let mem = MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0);
-        let f1 = fact_with_evidence(subj, p, o1, mem);
-        let f2 = fact_with_evidence(subj, p, o2, mem);
+        // One writer channel declaring world time on both claims is rung 3's
+        // channel-identity trigger, so f2 supersedes f1: f1 gets
+        // superseded_by set and valid_to = f2's valid_from (T0).
+        let mut f1 = fact_with_evidence(subj, p, o1, mem);
+        f1.valid_from_unix_nanos = Some(T0 - 1);
+        let mut f2 = fact_with_evidence(subj, p, o2, mem);
+        f2.valid_from_unix_nanos = Some(T0);
 
         let wtxn = db.write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), SESSION, &f1, T0).unwrap();
         wtxn.commit().unwrap();
-        // f2 auto-supersedes f1 (stateful predicate): f1 gets
-        // superseded_by set and valid_to = f2.extracted_at (T0).
         let wtxn = db.write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
+        statement_create(&wtxn, test_scope(), SESSION, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         // Sweep past retention: cutoff = now - retention = T0, so f1's
@@ -1328,6 +1407,27 @@ mod supersession_sweep_tests {
                 .is_none(),
             "by_evidence orphan for swept id"
         );
+        // by_session: the swept statement has no orphan, and the live tail remains listed.
+        let by_session = rtxn.open_table(STATEMENTS_BY_SESSION_TABLE).unwrap();
+        assert!(
+            by_session
+                .get(&(sc.namespace_id, sc.space_id_bytes, SESSION.raw(), f1_id))
+                .unwrap()
+                .is_none(),
+            "by_session orphan for swept id"
+        );
+        assert!(
+            by_session
+                .get(&(
+                    sc.namespace_id,
+                    sc.space_id_bytes,
+                    SESSION.raw(),
+                    f2.id.to_bytes(),
+                ))
+                .unwrap()
+                .is_some(),
+            "by_session entry missing for surviving id"
+        );
         // Dense-chain invariant: f1 is mid-chain (superseded), so its
         // chain entry (version 1) is KEPT as a tombstone.
         let chain = rtxn.open_table(STATEMENT_CHAIN_TABLE).unwrap();
@@ -1382,8 +1482,12 @@ mod supersession_sweep_tests {
         let o2 = make_entity(&mut db, "o2-dry");
         let p = intern_stateful_fact(&mut db, "p_dry");
         let mem = MemoryId::pack(11, brain_core::SessionId::DEFAULT.into(), 0);
-        let f1 = fact_with_evidence(subj, p, o1, mem);
-        let f2 = fact_with_evidence(subj, p, o2, mem);
+        // World time on one channel, so f2 supersedes f1 and leaves a victim
+        // for the sweep to count.
+        let mut f1 = fact_with_evidence(subj, p, o1, mem);
+        f1.valid_from_unix_nanos = Some(T0 - 1);
+        let mut f2 = fact_with_evidence(subj, p, o2, mem);
+        f2.valid_from_unix_nanos = Some(T0);
         let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
@@ -1527,8 +1631,18 @@ mod audit_sweep_tests {
 
         {
             let wtxn = db.write_txn().unwrap();
-            resolution_audit_write(&wtxn, &old).unwrap();
-            resolution_audit_write(&wtxn, &fresh).unwrap();
+            resolution_audit_write(
+                &wtxn,
+                crate::tables::scope::RowScope::from_bytes(0, [0u8; 16]),
+                &old,
+            )
+            .unwrap();
+            resolution_audit_write(
+                &wtxn,
+                crate::tables::scope::RowScope::from_bytes(0, [0u8; 16]),
+                &fresh,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         {
@@ -1540,8 +1654,8 @@ mod audit_sweep_tests {
 
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
-        assert!(t.get(&old_id).unwrap().is_none());
-        assert!(t.get(&fresh_id).unwrap().is_some());
+        assert!(t.get(&(0u32, [0u8; 16], old_id)).unwrap().is_none());
+        assert!(t.get(&(0u32, [0u8; 16], fresh_id)).unwrap().is_some());
     }
 
     /// A dry run counts victims across both tables without mutating either.
@@ -1561,7 +1675,12 @@ mod audit_sweep_tests {
         {
             let wtxn = db.write_txn().unwrap();
             audit_write(&wtxn, &old_ext).unwrap();
-            resolution_audit_write(&wtxn, &old_res).unwrap();
+            resolution_audit_write(
+                &wtxn,
+                crate::tables::scope::RowScope::from_bytes(0, [0u8; 16]),
+                &old_res,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         let wtxn = db.write_txn().unwrap();
@@ -1597,4 +1716,13 @@ mod audit_sweep_tests {
         let primary = rtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
         assert!(primary.get(&id).unwrap().is_some());
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

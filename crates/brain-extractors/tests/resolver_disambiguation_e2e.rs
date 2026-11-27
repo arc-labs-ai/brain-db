@@ -44,6 +44,28 @@ fn test_scope() -> RowScope {
 use parking_lot::RwLock;
 use tempfile::TempDir;
 
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        session: brain_core::SessionId::DEFAULT,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
+
 const NOW: u64 = 1_700_000_000_000_000_000;
 
 // ---------------------------------------------------------------------------
@@ -224,7 +246,17 @@ fn seed_entity(
         NOW,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &keys(),
+        test_scope(),
+        &ent,
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     hnsw.write().insert(id, &vector).unwrap();
     id
@@ -297,6 +329,7 @@ fn two_phase_resolve(
             let mut plan_staged = StagedEntityVectors::new();
             resolve_or_create_with_deps(
                 &plan_txn,
+                &mctx(&keys()),
                 test_scope(),
                 surface,
                 "brain:Person",
@@ -330,6 +363,7 @@ fn two_phase_resolve(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         &wtxn,
+        &mctx(&keys()),
         test_scope(),
         surface,
         "brain:Person",
@@ -385,7 +419,7 @@ fn auto_alias_rejected_by_disambiguator_creates_distinct_entity() {
 
     // The seed must NOT have picked up the surface form as an alias.
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         !seed.aliases.iter().any(|a| a == "Japan"),
         "distinct entity wrongly aliased onto seed; got {:?}",
@@ -429,7 +463,7 @@ fn auto_alias_confirmed_by_disambiguator_still_merges() {
     assert_eq!(backend.call_count(), 1);
 
     let rtxn = db.read_txn().unwrap();
-    let seed = entity_get(&rtxn, seed_id).unwrap().unwrap();
+    let seed = entity_get(&rtxn, &keys(), seed_id).unwrap().unwrap();
     assert!(
         seed.aliases.iter().any(|a| a == "Japan"),
         "confirmed match must alias onto seed; got {:?}",
@@ -480,7 +514,7 @@ fn confirmed_verdict_aliases_onto_existing_entity() {
 
     // Alias landed on the existing entity.
     let rtxn = db.read_txn().unwrap();
-    let got = entity_get(&rtxn, closer_id).unwrap().unwrap();
+    let got = entity_get(&rtxn, &keys(), closer_id).unwrap().unwrap();
     assert!(
         got.aliases.iter().any(|a| a == "Acme Holdings"),
         "alias not written; got {:?}",

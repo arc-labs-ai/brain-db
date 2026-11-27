@@ -440,3 +440,87 @@ pub struct ContradictionAuditView {
 pub struct AdminListPendingContradictionsResponse {
     pub contradictions: Vec<ContradictionAuditView>,
 }
+
+/// `ADMIN_LIST_MERGE_PROPOSALS` (0x0170) request — list the caller's
+/// Pending entity-merge proposals. A `limit` of 0 means the server
+/// default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminListMergeProposalsRequest {
+    pub limit: u32,
+}
+
+/// One queued entity-merge proposal: a candidate pair the resolver scored
+/// in the review band — close enough not to discard, not close enough to
+/// merge. `source` and `candidate` are not survivor and merged; which
+/// survives is decided only if the proposal is approved.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MergeProposalView {
+    #[serde(with = "serde_bytes")]
+    pub proposal_id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub source_entity: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub candidate_entity: WireUuid,
+    /// Resolver score at the time the proposal was parked.
+    pub confidence: f32,
+    pub tier_that_proposed: u8,
+    /// Proposal status byte; the listing returns Pending rows only.
+    pub status: u8,
+    pub proposed_at_unix_nanos: u64,
+    /// Score the last resolver sweep computed, and when. Zero when no
+    /// sweep has visited the proposal yet — together they are what shows
+    /// an operator why a proposal is sticking in Pending.
+    pub last_recheck_confidence: f32,
+    pub last_recheck_unix_nanos: u64,
+    /// Zero while the proposal is Pending.
+    pub resolved_at_unix_nanos: u64,
+}
+
+/// `ADMIN_LIST_MERGE_PROPOSALS` (0x01F0) response — the caller's Pending
+/// set, bounded by the request `limit`. One frame: the review queue is
+/// small, so it is not streamed.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AdminListMergeProposalsResponse {
+    pub proposals: Vec<MergeProposalView>,
+}
+
+/// `ADMIN_APPROVE_MERGE` (0x0171) request — apply a Pending proposal.
+/// The underlying entity merge and the proposal's terminal stamp land in
+/// one transaction. Refused when the proposal is unknown to the caller's
+/// scope or already terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminApproveMergeRequest {
+    #[serde(with = "serde_bytes")]
+    pub proposal_id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub request_id: WireUuid,
+}
+
+/// `ADMIN_APPROVE_MERGE` (0x01F1) response — the proposal decided and the
+/// merge-log row the merge wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminApproveMergeResponse {
+    #[serde(with = "serde_bytes")]
+    pub proposal_id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub audit_id: WireUuid,
+}
+
+/// `ADMIN_REJECT_MERGE` (0x0172) request — stamp a Pending proposal
+/// Rejected. The source and candidate entities are left untouched.
+/// Refused when the proposal is unknown to the caller's scope or already
+/// terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminRejectMergeRequest {
+    #[serde(with = "serde_bytes")]
+    pub proposal_id: WireUuid,
+    #[serde(with = "serde_bytes")]
+    pub request_id: WireUuid,
+}
+
+/// `ADMIN_REJECT_MERGE` (0x01F2) response — the proposal stamped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminRejectMergeResponse {
+    #[serde(with = "serde_bytes")]
+    pub proposal_id: WireUuid,
+}

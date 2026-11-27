@@ -49,55 +49,58 @@ use brain_protocol::ops::query::{
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
 };
 use brain_protocol::{
-    ActAs, AnswerKindWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
-    ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EncodeGraphEdge, EncodeGraphNode,
-    EncodeRequest, EncodeResponse, EncodeStageArtifact, EncodeStageGraph, EncodeStageKeywordField,
-    EncodeStageRecord, EncodeTrace, EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceEntity,
-    EncodeTraceIndex, EncodeTraceRelation, EncodeTraceStage, EncodeTraceStageStatus,
-    EncodeTraceStatement, EncodeVectorDirectRequest, EntityCreateRequest, EntityCreateResponse,
-    EntityGetRequest, EntityGetResponse, EntityListItem, EntityListRequest,
-    EntityListResponseFrame, EntityMergeRequest, EntityMergeResponse, EntityRenameRequest,
-    EntityRenameResponse, EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest,
-    EntityTombstoneResponse, EntityTypeListItem, EntityTypeListRequest,
-    EntityTypeListResponseFrame, EntityUnmergeRequest, EntityUnmergeResponse, EntityUpdateRequest,
-    EntityUpdateResponse, EntityView, EventType, EvidenceRefWire, ExtractorListItem,
-    ExtractorListRequest, ExtractorListResponseFrame, ForgetMode, ForgetRequest, ForgetResponse,
-    Frame, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode, InferenceKind,
-    InferenceStep, LinkRequest, LinkResponse, LlmCredentialDeleteRequest,
-    LlmCredentialDeleteResponse, LlmCredentialGetRequest, LlmCredentialGetResponse,
-    LlmCredentialPutRequest, LlmCredentialPutResponse, LlmCredentialVerifyRequest,
-    LlmCredentialVerifyResponse, LlmCredentialView, MaterializeProceduralRequest,
-    MaterializeProceduralResponse, MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse,
-    MemoryKindWire, MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
-    MemoryListSortWire, MemoryListTimeAxisWire, ObservationInput, Opcode, PingRequest, PlanBudget,
-    PlanRequest, PlanResponseFrame, PlanState, PlanStatus, PlanStep, PlanTrace, PlanTraceDirection,
-    PlanTraceMeetingPoint, PlanTraceNode, PongResponse, RankedItemKindWire, ReasonRequest,
-    ReasonResponseFrame, ReasonStatus, ReasonTrace, ReasonTraceBase, ReasonTraceCandidate,
-    ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceIdWithText,
-    ReasonTraceScoreBreakdown, ReasonTraceScoredId, ReasonTraceWalk, RecallRequest,
-    RecallResponseFrame, RecallTrace, RecallTraceDroppedId, RecallTraceFilterChain,
-    RecallTraceRerank, RecallTraceRetriever, RecallTraceRetrieverStatus, RelationCreateRequest,
-    RelationCreateResponse, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
-    RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
-    RelationSupersedeRequest, RelationSupersedeResponse, RelationTombstoneRequest,
-    RelationTombstoneResponse, RelationTraverseRequest, RelationTraverseResponseFrame,
-    RelationView, RequestBody, ResolutionOutcomeWire, ResponseBody, RetrieverNameWire,
-    SchemaDropRequest, SchemaDropResponse, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire,
-    SchemaListRequest, SchemaListResponseFrame, SchemaReplaceRequest, SchemaReplaceResponse,
-    SchemaScope, SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest,
-    SchemaValidateResponse, SchemaValidationErrorWire, ServerPingResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse, SessionListRequest,
-    SessionListResponse, SessionView, SimilarityFilter, SpaceCreateRequest, SpaceCreateResponse,
+    ActAs, AnswerShapeWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
+    ClaimStateWire, ClaimView, ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EmptyReasonWire,
+    EncodeGraphEdge, EncodeGraphNode, EncodeRequest, EncodeResponse, EncodeStageArtifact,
+    EncodeStageGraph, EncodeStageKeywordField, EncodeStageRecord, EncodeTrace,
+    EncodeTraceArtifacts, EncodeTraceDedup, EncodeTraceEntity, EncodeTraceIndex,
+    EncodeTraceRelation, EncodeTraceStage, EncodeTraceStageStatus, EncodeTraceStatement,
+    EncodeVectorDirectRequest, EntityCreateRequest, EntityCreateResponse, EntityGetRequest,
+    EntityGetResponse, EntityListItem, EntityListRequest, EntityListResponseFrame,
+    EntityMergeRequest, EntityMergeResponse, EntityRenameRequest, EntityRenameResponse,
+    EntityResolveRequest, EntityResolveResponse, EntityTombstoneRequest, EntityTombstoneResponse,
+    EntityTypeListItem, EntityTypeListRequest, EntityTypeListResponseFrame, EntityUnmergeRequest,
+    EntityUnmergeResponse, EntityUpdateRequest, EntityUpdateResponse, EntityView, EventType,
+    EvidenceRefWire, ExtractorListItem, ExtractorListRequest, ExtractorListResponseFrame,
+    ForgetMode, ForgetRequest, ForgetResponse, Frame, GraphEdge, GraphFetchRequest,
+    GraphFetchResponseFrame, GraphNode, InferenceKind, InferenceStep, LinkRequest, LinkResponse,
+    LlmCredentialDeleteRequest, LlmCredentialDeleteResponse, LlmCredentialGetRequest,
+    LlmCredentialGetResponse, LlmCredentialPutRequest, LlmCredentialPutResponse,
+    LlmCredentialVerifyRequest, LlmCredentialVerifyResponse, LlmCredentialView,
+    MaterializeProceduralRequest, MaterializeProceduralResponse, MemoryEdgeWire,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKindWire, MemoryListDirWire, MemoryListItem,
+    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
+    ObservationInput, Opcode, PingRequest, PlanBudget, PlanRequest, PlanResponseFrame, PlanState,
+    PlanStatus, PlanStep, PlanTrace, PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode,
+    PongResponse, RankedItemKindWire, ReasonRequest, ReasonResponseFrame, ReasonStatus,
+    ReasonTrace, ReasonTraceBase, ReasonTraceCandidate, ReasonTraceCentroid,
+    ReasonTraceEdgeCandidate, ReasonTraceIdWithText, ReasonTraceScoreBreakdown,
+    ReasonTraceScoredId, ReasonTraceWalk, RecallRequest, RecallResponseFrame, RecallTrace,
+    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceRerank, RecallTraceRetriever,
+    RecallTraceRetrieverStatus, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
+    RelationGetResponse, RelationListFromRequest, RelationListFromResponseFrame,
+    RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
+    RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse,
+    RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, RequestBody,
+    ResolutionOutcomeWire, ResolvedCell, ResponseBody, RetrieverNameWire, SchemaDropRequest,
+    SchemaDropResponse, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire, SchemaListRequest,
+    SchemaListResponseFrame, SchemaReplaceRequest, SchemaReplaceResponse, SchemaScope,
+    SchemaUploadRequest, SchemaUploadResponse, SchemaValidateRequest, SchemaValidateResponse,
+    SchemaValidationErrorWire, ServerPingResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDeleteRequest, SessionDeleteResponse, SessionListRequest, SessionListResponse,
+    SessionView, ShapeDispositionWire, SimilarityFilter, SpaceCreateRequest, SpaceCreateResponse,
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, SpaceView,
     StageKind, StatementCreateRequest, StatementCreateResponse, StatementGetRequest,
     StatementGetResponse, StatementHistoryRequest, StatementHistoryResponseFrame,
     StatementKindWire, StatementListRequest, StatementListResponseFrame, StatementObjectWire,
-    StatementRetractRequest, StatementRetractResponse, StatementSupersedeRequest,
-    StatementSupersedeResponse, StatementTombstoneRequest, StatementTombstoneResponse,
-    StatementValueWire, StatementView, SubscribeRequest, SubscriptionEvent, SubscriptionFilter,
-    TransitionKind, TraversalPathWire, TraversalStepWire, TxnAbortRequest, TxnAbortResponse,
-    TxnBeginRequest, TxnBeginResponse, TxnCommitRequest, TxnCommitResponse, UnlinkRequest,
-    UnlinkResponse, UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome,
+    StatementResolveConflictRequest, StatementResolveConflictResponse, StatementRetierRequest,
+    StatementRetierResponse, StatementRetractRequest, StatementRetractResponse,
+    StatementSupersedeRequest, StatementSupersedeResponse, StatementTombstoneRequest,
+    StatementTombstoneResponse, StatementValueWire, StatementView, StatementVoidRequest,
+    StatementVoidResponse, SubscribeRequest, SubscriptionEvent, SubscriptionFilter, TransitionKind,
+    TraversalPathWire, TraversalStepWire, TxnAbortRequest, TxnAbortResponse, TxnBeginRequest,
+    TxnBeginResponse, TxnCommitRequest, TxnCommitResponse, UnlinkRequest, UnlinkResponse,
+    UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WantWire,
 };
 
 // Fixed byte patterns. No clock, no randomness — fixtures are reproducible.
@@ -627,6 +630,7 @@ fn sample_statement_view() -> StatementView {
         tombstone_reason: 0,
         flags: 0,
         is_stateful: false,
+        state: ClaimStateWire::Current,
     }
 }
 
@@ -1210,6 +1214,12 @@ fn corpus() -> Vec<Case> {
         request_id: Some(RID),
         txn_id: None,
         act_as: None,
+        want: Some(WantWire::Singular),
+        resolved_cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims_cursor: Vec::new(),
     };
     cases.push(req_case(
         "req_recall",
@@ -1238,6 +1248,9 @@ fn corpus() -> Vec<Case> {
             space: SPACE_STR.into(),
             grant: 0,
         }),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     cases.push(req_case(
         "req_recall_act_as",
@@ -1497,6 +1510,7 @@ fn corpus() -> Vec<Case> {
             can_forget: true,
             can_admin: false,
             can_act_as: false,
+            can_resolve: false,
         },
         namespace: "acme".to_string(),
         server_time_unix_nanos: 1_700_000_000_000_000_000,
@@ -1519,6 +1533,7 @@ fn corpus() -> Vec<Case> {
             can_forget: true,
             can_admin: false,
             can_act_as: true,
+            can_resolve: true,
         },
         namespace: "acme".to_string(),
         server_time_unix_nanos: 1_700_000_000_000_000_000,
@@ -1542,9 +1557,19 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Encode(sample_encode_response_trace()),
         &sample_encode_response_trace(),
     ));
+    // A caller that declared no `want`: the shape is PASSAGES by the
+    // omission rule, reported as not-declared, and the empty memory list is
+    // a question the engine could not locate — NOT the explicit EMPTY below.
     let recall_resp = RecallResponseFrame {
         trace: None,
-        answer_kind: AnswerKindWire::None,
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
@@ -1555,10 +1580,92 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Recall(recall_resp.clone()),
         &recall_resp,
     ));
+    // The explicit "nothing": a declared cell whose last current claim was
+    // superseded. Read from the cell index, so it is never a retrieval
+    // shortfall, and it does not encode as the empty PASSAGES above.
+    let recall_empty = RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Empty,
+        shape_disposition: ShapeDispositionWire::Honoured,
+        empty_reason: Some(EmptyReasonWire::NoCurrentClaim),
+        emptied_by_state: Some(ClaimStateWire::Superseded),
+        cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+    };
+    cases.push(resp_case(
+        "resp_recall_empty",
+        ResponseBody::Recall(recall_empty.clone()),
+        &recall_empty,
+    ));
+    // Asked SINGULAR, state CONTESTED: the truth state displaces the want,
+    // every contesting claim is returned marked contested, and each carries
+    // the statement id STATEMENT_RESOLVE_CONFLICT names.
+    let recall_contested = RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Contested,
+        shape_disposition: ShapeDispositionWire::Displaced,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: Some(ResolvedCell {
+            subject: EID,
+            predicate: "acme:sky_color".into(),
+        }),
+        claims: vec![
+            ClaimView {
+                statement_id: SID,
+                object_label: "blue".into(),
+                object_entity_id: None,
+                state: ClaimStateWire::Contested,
+                tier: 1,
+                confidence: 0.8,
+                valid_from_unix_nanos: 1_710_000_000_000_000_000,
+                valid_to_unix_nanos: 0,
+                evidence: vec![mid()],
+            },
+            ClaimView {
+                statement_id: FP,
+                object_label: "grey".into(),
+                object_entity_id: None,
+                state: ClaimStateWire::Contested,
+                tier: 3,
+                confidence: 0.6,
+                valid_from_unix_nanos: 1_710_000_000_000_000_000,
+                valid_to_unix_nanos: 0,
+                evidence: vec![mid()],
+            },
+        ],
+        claims_next_cursor: Vec::new(),
+        evidence_complete: false,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+    };
+    cases.push(resp_case(
+        "resp_recall_contested",
+        ResponseBody::Recall(recall_contested.clone()),
+        &recall_contested,
+    ));
     // Final frame of a `trace = true` recall: carries a populated
     // `RecallTrace` mirroring the read pipeline's per-stage observability.
     let recall_trace_resp = RecallResponseFrame {
-        answer_kind: AnswerKindWire::None,
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
@@ -2282,7 +2389,14 @@ fn corpus() -> Vec<Case> {
         2,
         ResponseBody::Recall(RecallResponseFrame {
             trace: None,
-            answer_kind: AnswerKindWire::None,
+            shape: AnswerShapeWire::Passages,
+            shape_disposition: ShapeDispositionWire::NotDeclared,
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete: true,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,
@@ -2635,7 +2749,6 @@ fn corpus() -> Vec<Case> {
     const REL_OLD_ID: [u8; 16] = [0x71; 16];
     const REL_NEW_ID: [u8; 16] = [0x72; 16];
     const REL_TO_EID: [u8; 16] = [0x73; 16];
-    const REL_EVIDENCE_OVERFLOW_ID: [u8; 16] = [0x74; 16];
     const STMT_ID: [u8; 16] = [
         0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
         0x8f,
@@ -2643,7 +2756,6 @@ fn corpus() -> Vec<Case> {
     const STMT_OLD_ID: [u8; 16] = [0x91; 16];
     const STMT_NEW_ID: [u8; 16] = [0x92; 16];
     const STMT_AUDIT_ID: [u8; 16] = [0x93; 16];
-    const STMT_EVIDENCE_OVERFLOW_ID: [u8; 16] = [0x94; 16];
     // Shared `act_as` for the relation/statement ops that route it.
     let graph_act_as = ActAs {
         namespace: "tenant-acme".into(),
@@ -2810,10 +2922,13 @@ fn corpus() -> Vec<Case> {
         from_entity: EID,
         to_entity: REL_TO_EID,
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
-        // Only place in the corpus that pins the second `EvidenceRefWire`
-        // variant. `Inline` is variant 0, so an SDK that hardcodes the tag
-        // round-trips the existing cases fine and fails here.
-        evidence: EvidenceRefWire::Overflow(REL_EVIDENCE_OVERFLOW_ID),
+        // Only place in the corpus that pins an EMPTY evidence list on a
+        // relation view. An SDK that treats the list as non-optional, or that
+        // elides an empty array, round-trips every populated case fine and
+        // fails here. `Inline` is the only variant: an overflow pointer is an
+        // engine id space with no wire form (**I1**), so there is no second
+        // tag for a client to encounter.
+        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 3,
         extracted_at_unix_nanos: EVENT_AT,
         confidence: 0.72,
@@ -3053,6 +3168,50 @@ fn corpus() -> Vec<Case> {
         &statement_retract,
     ));
 
+    // The three currency-moving requests (0x0147-0x0149). All three carry a
+    // statement id plus an audit message, so the hazard is the same as the
+    // retract/tombstone pair: an SDK can route one opcode's payload through
+    // another's encoder. Every value differs between them, and RETIER's
+    // `new_tier` is the only field in the corpus that pins a `TrustTier`
+    // discriminant on the wire.
+    let statement_resolve_conflict = StatementResolveConflictRequest {
+        survivor_statement_id: STMT_NEW_ID,
+        reason_message: "the curated claim stands; the extraction was wrong".into(),
+        request_id: RID,
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_resolve_conflict",
+        RequestBody::StatementResolveConflict(statement_resolve_conflict.clone()),
+        &statement_resolve_conflict,
+    ));
+
+    let statement_void = StatementVoidRequest {
+        statement_id: STMT_OLD_ID,
+        reason_message: "the interval was never valid: the import double-counted".into(),
+        request_id: RID,
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_void",
+        RequestBody::StatementVoid(statement_void.clone()),
+        &statement_void,
+    ));
+
+    let statement_retier = StatementRetierRequest {
+        // `3` is `TrustTier::Curated` — the discriminant, not a bitmask.
+        new_tier: 3,
+        statement_id: STMT_NEW_ID,
+        reason_message: "a curator vouched for it after review".into(),
+        request_id: RID,
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_statement_retier",
+        RequestBody::StatementRetier(statement_retier.clone()),
+        &statement_retier,
+    ));
+
     // STATEMENT_HISTORY (0x0145). The smallest request in the family — two
     // fields, no `request_id` and no `act_as`. Pins exactly that: an SDK that
     // assumes every typed-graph request carries a `request_id` emits a
@@ -3139,6 +3298,42 @@ fn corpus() -> Vec<Case> {
         &statement_retract_resp,
     ));
 
+    // The three currency-moving replies (0x01C7-0x01C9). Each pairs a u64
+    // nanos stamp with one count or tier byte, so a transposition of the two
+    // is visible in the bytes. `reverted_valid_to_count` is non-zero on
+    // purpose: the void's revert of the `valid_to` it caused is the half of
+    // the operation most likely to be dropped, and a corpus of zero would not
+    // notice.
+    let statement_resolve_conflict_resp = StatementResolveConflictResponse {
+        resolved_at_unix_nanos: EVENT_AT + 7_200_000_000_000,
+        superseded_count: 2,
+    };
+    cases.push(resp_case(
+        "resp_statement_resolve_conflict",
+        ResponseBody::StatementResolveConflict(statement_resolve_conflict_resp),
+        &statement_resolve_conflict_resp,
+    ));
+
+    let statement_void_resp = StatementVoidResponse {
+        voided_at_unix_nanos: EVENT_AT + 10_800_000_000_000,
+        reverted_valid_to_count: 1,
+    };
+    cases.push(resp_case(
+        "resp_statement_void",
+        ResponseBody::StatementVoid(statement_void_resp),
+        &statement_void_resp,
+    ));
+
+    let statement_retier_resp = StatementRetierResponse {
+        retiered_at_unix_nanos: EVENT_AT + 14_400_000_000_000,
+        previous_tier: 1,
+    };
+    cases.push(resp_case(
+        "resp_statement_retier",
+        ResponseBody::StatementRetier(statement_retier_resp),
+        &statement_retier_resp,
+    ));
+
     // Three `StatementView`s forming one supersession chain, used by the
     // STATEMENT_HISTORY frame below. The existing `sample_statement_view()`
     // pins only the "resolved entity subject / Fact / Value(Text) / not
@@ -3151,6 +3346,7 @@ fn corpus() -> Vec<Case> {
     //   object:         Value(UnixNanos)   |  StatementRef      |  MemoryRef
     //   evidence:       Overflow           |  Inline(2)         |  Inline(1)
     //   is_stateful:    true               |  false             |  true
+    //   state:          Superseded         |  Contested         |  Current
     //
     // v1 — chain root. Pending subject: `subject` is the `[0;16]` sentinel and
     // the audit id lives in `subject_pending_audit_id`, with `flags & 1` set.
@@ -3168,7 +3364,11 @@ fn corpus() -> Vec<Case> {
         // the two numeric variants is caught here and nowhere else.
         object: StatementObjectWire::Value(StatementValueWire::UnixNanos(EVENT_AT)),
         confidence: 0.55,
-        evidence: EvidenceRefWire::Overflow(STMT_EVIDENCE_OVERFLOW_ID),
+        // Only place in the corpus that pins an EMPTY evidence list on a
+        // statement view — what a claim cites when its evidence could not be
+        // resolved, which the read path reports as a degraded row rather than
+        // as a failure. `Inline` is the only variant (**I1**).
+        evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 5,
         extracted_at_unix_nanos: EVENT_AT - 86_400_000_000_000,
         schema_version: 3,
@@ -3186,6 +3386,7 @@ fn corpus() -> Vec<Case> {
         // bit 0 = pending subject.
         flags: 1,
         is_stateful: true,
+        state: ClaimStateWire::Superseded,
     };
     // v2 — middle of the chain. Memory subject (`flags & 2`), so the 16 bytes
     // in `subject` are a packed `MemoryId`, not an `EntityId`. Kind is `Event`
@@ -3217,6 +3418,11 @@ fn corpus() -> Vec<Case> {
         // bit 1 = memory subject.
         flags: 2,
         is_stateful: false,
+        // Contested alongside `flags: 2`: the subject discriminator and the
+        // claim's currency are different columns, and a reader that treats
+        // `flags` as a currency bitfield reports this memory subject as a
+        // contested claim.
+        state: ClaimStateWire::Contested,
     };
     // v3 — current tip. Resolved entity subject (`flags == 0`). Kind is
     // `Custom(9)`: the only NEWTYPE variant of `StatementKindWire`, which
@@ -3248,6 +3454,7 @@ fn corpus() -> Vec<Case> {
         tombstone_reason: 0,
         flags: 0,
         is_stateful: true,
+        state: ClaimStateWire::Current,
     };
 
     // STATEMENT_HISTORY reply (0x01C5). Pins the one response frame that

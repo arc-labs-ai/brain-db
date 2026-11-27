@@ -102,7 +102,7 @@ pub async fn handle_schema_drop(
     let (current_version, mut schema, prior_text): (u32, Schema, Option<String>) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let Some(active_row) = schema_active_row(&rtxn, DeclScope::space(&namespace, space))
@@ -142,7 +142,7 @@ pub async fn handle_schema_drop(
     let referencing_rows = {
         let wtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let n = match target_kind {
@@ -263,8 +263,9 @@ pub async fn handle_schema_drop(
         replace_all: false,
         drops: vec![(target_kind, req.target_name.clone())],
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer
         .submit(write)
         .await
@@ -529,18 +530,23 @@ mod tests {
             id
         };
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(crate::writer::RealWriterHandle::new(
-            metadata.clone(),
-            hnsw_writer,
-        ));
-        let executor = ExecutorContext::new(
+        let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         )
         .with_caller_namespace(ns_id);
         let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+        // The declarations these tests seed and assert belong to the caller's
+        // namespace, so the handle returned is that namespace's own store —
+        // not the shard store, which holds the registry and nothing a tenant
+        // owns.
+        let metadata = ctx
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
 
@@ -860,7 +866,17 @@ mod tests {
             normalize_name("Priya"),
             1_700_000_000_000_000_000,
         );
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &entity).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         let pred = predicate_id_by_qname(&wtxn, DeclScope::base("acme"), "prefers")
             .unwrap()
             .expect("prefers declared by seed");
@@ -870,6 +886,9 @@ mod tests {
             SubjectRef::Entity(subject),
             pred,
             StatementObject::Value(StatementValue::Text("tea".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),

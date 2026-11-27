@@ -308,7 +308,14 @@ impl RealWriterHandle {
         //    WriteId is a conflict — the caller re-used a request_id
         //    with different params. Same hash → cached ack.
         let cache = self.write_idempotency_cache();
-        match cache.lookup_with_hash(self.metadata(), write.write_id, write.request_hash) {
+        let store = match self.store_for(write.namespace) {
+            Ok(store) => store,
+            Err(e) => {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(WriterError::Internal(format!("namespace store: {e:?}")));
+            }
+        };
+        match cache.lookup_with_hash(&store, write.write_id, write.request_hash) {
             CacheLookup::Hit(cached) => {
                 metrics.record_idempotency(IdempotencyOutcome::Hit);
                 // Hand the cached Arc straight back to the caller — no
@@ -334,8 +341,25 @@ impl RealWriterHandle {
         // when the write mapped no WAL payloads. The WAL drain reserves
         // this range, and the reservation is committed or abandoned when
         // the redb transaction resolves.
+        // The entity key source for this namespace's store, resolved only
+        // when a phase needs it. An entity write into a space with no key
+        // source is refused here rather than half-logged: a create's WAL body
+        // carries the name tag, which only the space key computes, and the
+        // mention is sealed under the writing subject's data key. A write
+        // that names no entity needs neither and proceeds without one.
+        let entity_keys = if write.phases.iter().any(Phase::needs_entity_keys) {
+            match store.entity_keys() {
+                Ok(k) => Some(k as &dyn brain_metadata::tables::entity_mention::EntityKeys),
+                Err(e) => {
+                    record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                    return Err(WriterError::Internal(format!("entity keys: {e}")));
+                }
+            }
+        } else {
+            None
+        };
         let wal_lsns = match tracing::Instrument::instrument(
-            wal_append_for_write(self, &write, started_at),
+            wal_append_for_write(self, &write, started_at, entity_keys),
             wal_span,
         )
         .await
@@ -382,7 +406,7 @@ impl RealWriterHandle {
             // safe — nothing interleaves to steal the span.
             let _md_span =
                 tracing::info_span!("brain.metadata.write", phases = write.phases.len()).entered();
-            let wtxn = match self.metadata().write_txn() {
+            let wtxn = match store.write_txn() {
                 Ok(w) => w,
                 Err(e) => {
                     record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
@@ -400,7 +424,7 @@ impl RealWriterHandle {
             let apply_timer = metrics.stages().start(WriteStage::RedbApply);
             let mut acks = Vec::with_capacity(write.phases.len());
             for phase in &write.phases {
-                match dispatch(&wtxn, phase, &write) {
+                match dispatch(&wtxn, &store, phase, &write) {
                     Ok(ack) => acks.push(ack),
                     Err(apply_err) => {
                         metrics.record_apply_error(phase.tag(), apply_err.tag());
@@ -723,6 +747,7 @@ async fn wal_append_for_write(
     writer: &RealWriterHandle,
     write: &Write,
     started_at_unix_nanos: u64,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
 ) -> Result<Option<(Lsn, Lsn)>, WriterError> {
     let Some(sink) = writer.wal_sink_ref() else {
         return Ok(None);
@@ -737,7 +762,11 @@ async fn wal_append_for_write(
     let metrics = writer.writer_metrics();
     let mut mapped: Vec<WalPayload> = Vec::with_capacity(write.phases.len());
     for phase in &write.phases {
-        match phase_to_wal_payload(phase, write) {
+        match phase_to_wal_payload(phase, write, keys).map_err(|e| {
+            WriterError::InvalidRequest(format!(
+                "relation properties cannot be sealed and the relation is not written: {e}"
+            ))
+        })? {
             Some(payload) => mapped.push(payload),
             None => {
                 metrics.record_wal_skip(phase.tag());
@@ -926,6 +955,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 if let Some(index) = &writer.statement_question_index {
                     index.write().mark_statement_tombstoned(*id);
                 }
+                retire_question_aids(writer, write.namespace, *id);
             }
             Phase::Supersede {
                 target: SupersedeTarget::Statement(old),
@@ -938,6 +968,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 if let Some(index) = &writer.statement_question_index {
                     index.write().mark_statement_tombstoned(*old);
                 }
+                retire_question_aids(writer, write.namespace, *old);
             }
             _ => {}
         }
@@ -945,12 +976,65 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
     Ok(())
 }
 
+/// Drop a retired statement's question-bridge aid rows from `aids.cache`.
+///
+/// Here, and not in `brain_metadata`'s tombstone and supersede functions,
+/// because the aid vectors are rows in a SEPARATE FILE (§2) and those
+/// functions hold the row store's transaction only. This is the one site that
+/// already enumerates every tombstoned and superseded statement and holds the
+/// store the aid cache hangs off, so the durable retirement lands beside the
+/// in-RAM retirement of the same points instead of in another crate.
+///
+/// Best-effort and post-commit, deliberately. A failure here leaves an aid for
+/// a statement that is no longer current, and two things downstream make that a
+/// cache miss rather than a wrong answer: the semantic retriever validates
+/// every bridge hit against the statement row before returning it, and the boot
+/// rebuild drops an aid whose statement is gone or retired instead of inserting
+/// it as a probe target. The reverse order — dropping the aid before the row
+/// store commits — would lose aids for statements that survive, which costs
+/// ranking for no gain.
+fn retire_question_aids(
+    writer: &RealWriterHandle,
+    namespace: brain_core::NamespaceId,
+    statement: brain_core::StatementId,
+) {
+    let Ok(store) = writer.store_for(namespace) else {
+        return;
+    };
+    let Some(aids) = store.aids() else {
+        return;
+    };
+    let outcome = (|| -> Result<usize, String> {
+        let wtxn = aids.write_txn().map_err(|e| e.to_string())?;
+        let removed = brain_metadata::statement_question_delete(&wtxn, statement)
+            .map_err(|e| e.to_string())?;
+        wtxn.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    })();
+    match outcome {
+        Ok(removed) if removed > 0 => tracing::debug!(
+            target: "brain_ops::writer",
+            statement = ?statement,
+            removed,
+            "retired a statement's question-bridge aid rows",
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            target: "brain_ops::writer",
+            statement = ?statement,
+            error,
+            "a retired statement's aid rows could not be dropped; the read path \
+             filters them and the next boot rebuild drops them",
+        ),
+    }
+}
+
 /// Publish one event per phase that has a wire-side counterpart.
 ///
 /// Memory phases (UpsertMemory, Tombstone(Memory), Link, Unlink) and
 /// typed-graph phases (UpsertEntity, ...) publish their corresponding
 /// event types. Phases without a wire surface (UpdateKind,
-/// ReclaimSlots, …) don't publish — they affect observability through
+/// UpdateEmbedding, …) don't publish — they affect observability through
 /// metrics, not subscribers.
 fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_unix_nanos: u64) {
     let Some(bus) = writer.event_bus() else {
@@ -972,7 +1056,7 @@ fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_uni
             ..
         } = phase
         {
-            if let Some((ctx, kind)) = read_memory_session_and_kind(writer, *id) {
+            if let Some((ctx, kind)) = read_memory_session_and_kind(writer, write.namespace, *id) {
                 env.session_id = ctx;
                 env.kind = kind;
             }
@@ -988,9 +1072,10 @@ fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_uni
 /// happen — single-writer-per-shard — but defensive).
 fn read_memory_session_and_kind(
     writer: &RealWriterHandle,
+    namespace: brain_core::NamespaceId,
     id: brain_core::MemoryId,
 ) -> Option<(SessionId, MemoryKind)> {
-    let rtxn = writer.metadata().read_txn().ok()?;
+    let rtxn = writer.store_for(namespace).ok()?.read_txn().ok()?;
     let t = rtxn
         .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
         .ok()?;
@@ -1145,25 +1230,29 @@ fn phase_to_envelope(
         // Substrate phases without a subscribe-feed surface — their
         // observability is metrics-only. KindUpdated /
         // ContextUpdated / EmbeddingUpdated don't trigger a wire event
-        // because subscribers don't filter on them; ReclaimSlots is an
-        // internal-ish maintenance op.
+        // because subscribers don't filter on them.
         // RestoreMemory publishes no memory-subscribe event — it is an
         // admin-plane lifecycle op, not a client write with a wire surface.
         Phase::RestoreMemory { .. }
         | Phase::UpdateKind { .. }
         | Phase::UpdateSession { .. }
         | Phase::UpdateEmbedding { .. }
-        | Phase::ReclaimSlots { .. }
         // Registry phases publish no memory-subscribe event; their wire
         // response comes straight from the handler's WriteAck.
         | Phase::SpaceCreate { .. }
         | Phase::SpaceDelete { .. }
         | Phase::SessionCreate { .. }
-        | Phase::SessionDelete { .. } => None,
+        | Phase::SessionDelete { .. }
+        // The currency-moving phases publish no memory-subscribe event; the
+        // graph-event fan-out for a void runs on the handler path and the
+        // other two surface through their WriteAck.
+        | Phase::ResolveConflict { .. }
+        | Phase::VoidStatement { .. }
+        | Phase::RetierStatement { .. } => None,
     }
 }
 
-fn memory_id_from_node_ref(n: NodeRef) -> MemoryId {
+pub(crate) fn memory_id_from_node_ref(n: NodeRef) -> MemoryId {
     match n {
         NodeRef::Memory(m) => m,
         // For edges between non-memory nodes (entity↔entity, etc.)
@@ -1323,7 +1412,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = RealWriterHandle::new(metadata, hnsw_writer);
+        let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         (dir, writer, shared)
     }
 
@@ -1339,7 +1428,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let mut writer = RealWriterHandle::new(metadata, hnsw_writer);
+        let mut writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
@@ -1363,14 +1452,19 @@ mod tests {
             subject: SubjectRef::Memory(MemoryId::pack(0, 1, 0)),
             predicate: PredicateId::default(),
             object: StatementObject::Value(StatementValue::Text(object_text.into())),
+            polarity: brain_core::Polarity::Affirmed,
+            tier: brain_core::TrustTier::Asserted,
+            writer: brain_core::WriterChannel::first_party(1),
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(vec![EvidenceEntry::from_parts(
                 MemoryId::pack(0, 1, 0),
+                brain_core::WriterIdentity::from_key_id(1),
                 0.9,
                 1_700_000_000_000,
                 ExtractorId::default(),
             )]),
             valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
             extractor: ExtractorId::default(),
             extracted_at_unix_nanos: 1_700_000_000_000,
             schema_version: 1,
@@ -1526,7 +1620,13 @@ mod tests {
         new_object_text: &str,
     ) -> (Phase, StatementId) {
         let old_row = {
-            let rtxn = writer.metadata().read_txn().expect("read_txn");
+            // The row the submit wrote lives in the namespace's own store.
+            // `shared_store()` is the shard store — the namespace registry
+            // and nothing a tenant owns — so it holds no statement at all.
+            let store = writer
+                .store_for(brain_core::NamespaceId::SYSTEM)
+                .expect("caller namespace store must open");
+            let rtxn = store.read_txn().expect("read_txn");
             brain_metadata::statement::statement_get(&rtxn, old)
                 .expect("statement_get")
                 .expect("old statement row must exist")
@@ -1538,6 +1638,7 @@ mod tests {
         let phase = Phase::Supersede {
             target: SupersedeTarget::Statement(old),
             replacement: SupersedeReplacement::Statement(Box::new(replacement)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             at_unix_nanos: 1_700_000_003_000,
         };
         (phase, new_id)
@@ -1755,6 +1856,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let link = Phase::Link {
             from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
@@ -1827,6 +1930,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let write = Write::single(WriteId::new(), SpaceId::new(), phase);
         writer.submit(write).await.expect("submit");
@@ -1858,6 +1963,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let write = Write::single(WriteId::new(), SpaceId::new(), phase);
         writer.submit(write).await.expect("submit");
@@ -1882,6 +1989,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         }
     }
 
@@ -1913,7 +2022,7 @@ mod tests {
     #[tokio::test]
     async fn submit_refuses_a_vector_from_another_model() {
         let (_dir, mut writer, shared) = build_writer_with_shared();
-        let metadata = writer.metadata().clone();
+        let metadata = writer.shared_store().clone();
         writer.seed_embedding_model([0xAA; 16]);
         let id = MemoryId::pack(0, 1, 0);
         let write = Write::single(
@@ -1976,6 +2085,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         writer
             .submit(Write::single(WriteId::new(), space, upsert))
@@ -2026,6 +2137,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         writer
             .submit(Write::single(WriteId::new(), space, upsert))
@@ -2085,7 +2198,7 @@ mod tests {
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let _writer = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+        let _writer = RealWriterHandle::for_tests(metadata.clone(), hnsw_writer);
 
         // After construction, every table that op handlers read from
         // pre-submit must be openable in a fresh read txn — proving
@@ -2278,11 +2391,15 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
-        // ReclaimSlots has no WAL mapping (it's derivable from
-        // MEMORIES_TABLE state on recovery) — it must be skipped, not
-        // poison the whole append.
-        let reclaim = Phase::ReclaimSlots { slots: vec![1, 2] };
+        // UpdateEmbedding has no WAL mapping: the HNSW already absorbed
+        // the vector pre-commit, so WAL append skips this phase.
+        let update_embedding = Phase::UpdateEmbedding {
+            id: MemoryId::pack(0, 1, 0),
+            new_vector: Box::new([0.0_f32; VECTOR_DIM]),
+        };
         let link = Phase::Link {
             from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
             to: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
@@ -2297,9 +2414,9 @@ mod tests {
         let write = Write::from_phases(
             WriteId::new(),
             SpaceId::default(),
-            vec![upsert, reclaim, link],
+            vec![upsert, update_embedding, link],
         );
-        // The unmapped ReclaimSlots phase is skipped at the WAL layer;
+        // The unmapped UpdateEmbedding phase is skipped at the WAL layer;
         // WAL append runs before apply opens its wtxn, so the recording
         // sink sees the durable framing we're asserting on regardless of
         // apply's outcome.
@@ -2330,10 +2447,13 @@ mod tests {
         let sink = Arc::new(RecordingWalSink::new());
         writer = writer.with_wal_sink(sink.clone());
 
-        // Two phases with no WAL mapping: ReclaimSlots is derivable from
-        // MEMORIES_TABLE on recovery, and UpdateEmbedding rewrites a
-        // vector the HNSW already absorbed pre-commit.
-        let reclaim = Phase::ReclaimSlots { slots: vec![3, 4] };
+        // Two phases with no WAL mapping: UpdateEmbedding rewrites a vector
+        // the HNSW already absorbed pre-commit; RejectMerge resolves a merge
+        // proposal at apply time, so it has no replayable body.
+        let reject_merge = Phase::RejectMerge {
+            proposal_id: brain_core::MergeId::new(),
+            at_unix_nanos: 1_700_000_000_000,
+        };
         let update_embedding = Phase::UpdateEmbedding {
             id: MemoryId::pack(0, 1, 0),
             new_vector: Box::new([0.0_f32; VECTOR_DIM]),
@@ -2342,7 +2462,7 @@ mod tests {
         let write = Write::from_phases(
             WriteId::new(),
             SpaceId::default(),
-            vec![reclaim, update_embedding],
+            vec![reject_merge, update_embedding],
         );
         // The phases will fail in apply (no rows to update), but the WAL
         // append happens before apply — we only care that nothing reached
@@ -2385,6 +2505,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let mk_link = |from_slot: u64, to_slot: u64| Phase::Link {
             from: NodeRef::Memory(MemoryId::pack(0, from_slot, 0)),
@@ -2480,7 +2602,7 @@ mod tests {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        RealWriterHandle::new(metadata, hnsw_writer)
+        RealWriterHandle::for_tests(metadata, hnsw_writer)
     }
 
     fn build_writer_with_clock(
@@ -2490,7 +2612,7 @@ mod tests {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = RealWriterHandle::new(metadata, hnsw_writer);
+        let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         // Swap the default clock for the test-driven one.
         let c = clock.clone();
         let cache =
@@ -2723,6 +2845,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         writer
             .submit(Write::single(WriteId::new(), SpaceId::default(), upsert))
@@ -2811,6 +2935,8 @@ mod tests {
             content_hash: None,
             occurred_at_unix_nanos: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         }
     }
 
@@ -3024,6 +3150,8 @@ mod tests {
                 content_hash: None,
                 occurred_at_unix_nanos: None,
                 deduplicate: false,
+                subject: None,
+                tier: brain_core::TrustTier::Observed,
             };
             writer
                 .submit(Write::single(WriteId::new(), SpaceId::default(), upsert))

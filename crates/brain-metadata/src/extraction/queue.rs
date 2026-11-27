@@ -182,7 +182,7 @@ mod tests {
     use redb::ReadableDatabase;
 
     fn mem(byte: u16) -> MemoryId {
-        MemoryId::pack(byte, SessionId::DEFAULT.into(), 0)
+        MemoryId::pack(byte.into(), SessionId::DEFAULT.into(), 0)
     }
 
     #[test]

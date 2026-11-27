@@ -1,0 +1,34 @@
+{
+  "shape": 4,
+  "shape_disposition": 1,
+  "empty_reason": 1,
+  "emptied_by_state": 1,
+  "cell": {
+    "subject": [
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68
+    ],
+    "predicate": "acme:sky_color"
+  },
+  "claims": [],
+  "claims_next_cursor": [],
+  "evidence_complete": true,
+  "memories": [],
+  "is_final": true,
+  "cumulative_count": 0,
+  "estimated_remaining": 0
+}

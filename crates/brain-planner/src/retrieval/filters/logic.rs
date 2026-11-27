@@ -6,8 +6,7 @@
 //!
 //! Filter order (binding):
 //!
-//! 1. Type — kind_filter (statement) + memory_kind_filter +
-//!    predicate_filter.
+//! 1. Type — kind_filter (statement) + predicate_filter.
 //! 2. Temporal — time_filter against created_at (memory),
 //!    event_at / valid_from..valid_to (statement, relation).
 //! 3. Confidence — `confidence ≥ threshold` on Statement +
@@ -31,7 +30,7 @@
 //!
 //! Limit applied after all six.
 
-use brain_core::{MemoryKind, PredicateId};
+use brain_core::PredicateId;
 use brain_core::{Statement, StatementKind};
 use brain_index::RankedItemId;
 use brain_metadata::statement::statement_get;
@@ -52,10 +51,6 @@ pub struct FilterChain {
     /// Statement-kind filter (Fact / Preference / Event).
     /// Empty = pass all.
     pub kind_filter: Vec<StatementKind>,
-    /// Memory-kind filter (Episodic / Semantic / Consolidated).
-    /// Empty = pass all. v1 splits this from `kind_filter`
-    /// because the two enums are distinct.
-    pub memory_kind_filter: Vec<MemoryKind>,
     /// Statement predicate filter. Empty = pass all.
     pub predicate_filter: Vec<PredicateId>,
     pub time_filter: Option<TimeRange>,
@@ -99,7 +94,7 @@ pub struct FilterChainStats {
     pub after_supersession: u32,
     pub after_as_of: u32,
     pub after_limit: u32,
-    /// Ids the type filter (kind / memory_kind / predicate) dropped.
+    /// Ids the type filter (kind / predicate) dropped.
     /// Full-detail trace only; empty otherwise.
     pub dropped_by_type: Vec<RankedItemId>,
     /// Ids the temporal filter dropped. Full-detail trace only.
@@ -197,23 +192,13 @@ fn filter_type(
     rtxn: &ReadTransaction,
     trace_detail: bool,
 ) -> FilterStepResult {
-    if chain.kind_filter.is_empty()
-        && chain.memory_kind_filter.is_empty()
-        && chain.predicate_filter.is_empty()
-    {
+    if chain.kind_filter.is_empty() && chain.predicate_filter.is_empty() {
         return Ok((items, Vec::new()));
     }
     let mut out = Vec::with_capacity(items.len());
     let mut dropped = Vec::new();
     for item in items {
         let keep = match item.id {
-            RankedItemId::Memory(id) => {
-                if chain.memory_kind_filter.is_empty() {
-                    true
-                } else {
-                    memory_kind(rtxn, id)?.is_some_and(|k| chain.memory_kind_filter.contains(&k))
-                }
-            }
             RankedItemId::Statement(id) => {
                 let Some(stmt) = statement_get(rtxn, id)
                     .map_err(|e| FilterError::Metadata(format!("statement_get: {e}")))?
@@ -229,7 +214,9 @@ fn filter_type(
                     || chain.predicate_filter.contains(&stmt.predicate);
                 kind_ok && pred_ok
             }
-            RankedItemId::Entity(_) | RankedItemId::Relation(_) => true,
+            // Kind and predicate are statement axes; a memory, an entity
+            // and a relation carry neither and pass this step untouched.
+            RankedItemId::Memory(_) | RankedItemId::Entity(_) | RankedItemId::Relation(_) => true,
         };
         if keep {
             out.push(item);
@@ -512,19 +499,6 @@ pub fn as_of_matches(stmt: &Statement, record_time_unix_nanos: u64) -> bool {
 // ---------------------------------------------------------------------------
 // Redb readers.
 // ---------------------------------------------------------------------------
-
-fn memory_kind(
-    rtxn: &ReadTransaction,
-    id: brain_core::MemoryId,
-) -> Result<Option<MemoryKind>, FilterError> {
-    let row = open_memory_row(rtxn, id)?;
-    Ok(row.and_then(|m| match m.kind {
-        0 => Some(MemoryKind::Episodic),
-        1 => Some(MemoryKind::Semantic),
-        2 => Some(MemoryKind::Consolidated),
-        _ => None,
-    }))
-}
 
 fn memory_created_at_ms(
     rtxn: &ReadTransaction,

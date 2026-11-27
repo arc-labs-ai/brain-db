@@ -9,6 +9,10 @@
 //!   4. Publishes the new epoch via `SharedHnsw::flush_with_rebuild`,
 //!      which atomically swaps main and drains pending in one step.
 //!
+//! Per-space graph construction is not here: it is bursty and finite where a
+//! rebuild decision is periodic, so it runs on its own cadence in
+//! [`crate::workers::space_graph_warm`].
+//!
 //! ## What the decision does not use
 //!
 //! - **`recall_estimate` is always `1.0`.** Nothing samples queries to
@@ -22,7 +26,7 @@
 //! - **Rebuilds are whole-index.** There is no partial rebuild and no
 //!   memory cap on one.
 //!
-//! A shard injects a real [`RebuildSource`] — `ArenaRebuildSource` over
+//! A shard injects a real [`RebuildSource`] — `RedbRebuildSource` over
 //! the per-shard arena, falling back to a redb-backed source. With the
 //! default [`DisabledRebuildSource`] the worker collects stats and logs
 //! a decision but never rebuilds.
@@ -117,7 +121,7 @@ pub enum RebuildSourceError {
 
 /// Future returned by [`RebuildSource::snapshot_vectors`].
 ///
-/// `!Send` because real adapters (`ArenaRebuildSource`) hold
+/// `!Send` because real adapters (`RedbRebuildSource`) hold
 /// `Rc<RefCell<ArenaFile>>` and run on the per-shard Glommio executor.
 pub type SnapshotFuture<'a, const D: usize> =
     Pin<Box<dyn Future<Output = Result<Vec<(MemoryId, [f32; D])>, RebuildSourceError>> + 'a>>;
@@ -190,11 +194,11 @@ impl Worker for HnswMaintenanceWorker {
         &'a self,
         ctx: &'a WorkerContext,
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
-        Box::pin(do_maintenance_cycle(self, ctx))
+        Box::pin(do_rebuild_cycle(self, ctx))
     }
 }
 
-async fn do_maintenance_cycle(
+async fn do_rebuild_cycle(
     worker: &HnswMaintenanceWorker,
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {

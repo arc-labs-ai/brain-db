@@ -25,7 +25,6 @@ pub mod edge;
 pub mod encode_helpers;
 pub mod entity;
 pub mod memory;
-pub mod reclaim;
 pub mod registry;
 pub mod relation;
 pub mod schema;
@@ -337,16 +336,57 @@ impl From<redb::CommitError> for ApplyError {
 ///
 /// The match is exhaustive — adding a `Phase` variant fails to compile
 /// here until a matching apply function is wired.
+/// `store` is the namespace store this write lands in, handed in so an
+/// apply function can reach the key sources the row it writes needs: the
+/// entity key source for anything that touches a name (the row holds none),
+/// and the space key source for a registry row that provisions a space.
 pub fn dispatch(
     wtxn: &WriteTransaction,
+    store: &brain_metadata::MetadataDb,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
+    /// The entity key source a name-touching phase needs. A space with none
+    /// is in the same state a purged space is in, and refuses the write.
+    fn required<'s>(
+        store: &'s brain_metadata::MetadataDb,
+        phase: &Phase,
+    ) -> Result<&'s dyn brain_metadata::tables::entity_mention::EntityKeys, ApplyError> {
+        store.entity_keys().map(|k| k as _).map_err(|e| {
+            ApplyError::Metadata(format!(
+                "phase {} needs the entity key source: {e}",
+                phase.tag()
+            ))
+        })
+    }
     match phase {
-        Phase::UpsertMemory { .. } => memory::apply_upsert_memory(wtxn, phase, write),
-        Phase::UpsertEntity { .. } => entity::apply_upsert_entity(wtxn, phase, write),
+        Phase::UpsertMemory { .. } => memory::apply_upsert_memory(
+            wtxn,
+            store.space_keys(),
+            // A memory's text seals under the subject the row names, so the
+            // write needs the subject key source exactly as a name-touching
+            // phase does. A space with none refuses the write rather than
+            // storing the text in the clear.
+            required(store, phase)?,
+            phase,
+            write,
+        ),
+        Phase::UpsertEntity { .. } => {
+            entity::apply_upsert_entity(wtxn, required(store, phase)?, phase, write)
+        }
         Phase::UpsertStatement { .. } => statement::apply_upsert_statement(wtxn, phase, write),
-        Phase::UpsertRelation { .. } => relation::apply_upsert_relation(wtxn, phase, write),
+        Phase::UpsertRelation { .. } => {
+            // A relation's properties seal under the asserting subject's data
+            // key. A space with no key source attributes nothing, which the
+            // apply path turns into an unattributed row — the edge is written
+            // and its properties are refused.
+            relation::apply_upsert_relation(
+                wtxn,
+                store.entity_keys().ok().map(|k| k as _),
+                phase,
+                write,
+            )
+        }
         Phase::UpsertSchema { .. } => schema::apply_upsert_schema(wtxn, phase, write),
         Phase::Link { .. } => edge::apply_link(wtxn, phase, write),
         Phase::Unlink { .. } => edge::apply_unlink(wtxn, phase, write),
@@ -355,7 +395,7 @@ pub fn dispatch(
                 memory::apply_tombstone_memory(wtxn, phase, write)
             }
             crate::write::TombstoneTarget::Entity(_) => {
-                entity::apply_tombstone_entity(wtxn, phase, write)
+                entity::apply_tombstone_entity(wtxn, required(store, phase)?, phase, write)
             }
             crate::write::TombstoneTarget::Statement(_) => {
                 statement::apply_tombstone_statement(wtxn, phase, write)
@@ -369,23 +409,38 @@ pub fn dispatch(
             crate::write::SupersedeTarget::Statement(_) => {
                 statement::apply_supersede_statement(wtxn, phase, write)
             }
-            crate::write::SupersedeTarget::Relation(_) => {
-                relation::apply_supersede_relation(wtxn, phase, write)
-            }
+            crate::write::SupersedeTarget::Relation(_) => relation::apply_supersede_relation(
+                wtxn,
+                store.entity_keys().ok().map(|k| k as _),
+                phase,
+                write,
+            ),
         },
+        Phase::ResolveConflict { .. } => statement::apply_resolve_conflict(wtxn, phase, write),
+        Phase::VoidStatement { .. } => statement::apply_void_statement(wtxn, phase, write),
+        Phase::RetierStatement { .. } => statement::apply_retier_statement(wtxn, phase, write),
         Phase::UpdateKind { .. } => memory::apply_update_kind(wtxn, phase, write),
         Phase::UpdateSession { .. } => memory::apply_update_session(wtxn, phase, write),
         Phase::UpdateEmbedding { .. } => memory::apply_update_embedding(wtxn, phase, write),
-        Phase::UpdateEntity { .. } => entity::apply_update_entity(wtxn, phase, write),
-        Phase::RenameEntity { .. } => entity::apply_rename_entity(wtxn, phase, write),
+        Phase::UpdateEntity { .. } => {
+            entity::apply_update_entity(wtxn, required(store, phase)?, phase, write)
+        }
+        Phase::RenameEntity { .. } => {
+            entity::apply_rename_entity(wtxn, required(store, phase)?, phase, write)
+        }
         Phase::UnmergeEntities { .. } => entity::apply_unmerge_entities(wtxn, phase, write),
         Phase::MergeEntities { .. } => entity::apply_merge_entities(wtxn, phase, write),
         Phase::ApproveMerge { .. } => entity::apply_approve_merge(wtxn, phase, write),
         Phase::RejectMerge { .. } => entity::apply_reject_merge(wtxn, phase, write),
-        Phase::ReclaimSlots { .. } => reclaim::apply_reclaim_slots(wtxn, phase, write),
-        Phase::SpaceCreate { .. } => registry::apply_space_create(wtxn, phase, write),
-        Phase::SpaceDelete { .. } => registry::apply_space_delete(wtxn, phase, write),
-        Phase::SessionCreate { .. } => registry::apply_session_create(wtxn, phase, write),
+        Phase::SpaceCreate { .. } => {
+            registry::apply_space_create(wtxn, store.space_keys(), phase, write)
+        }
+        Phase::SpaceDelete { .. } => {
+            registry::apply_space_delete(wtxn, store.aids(), store.space_keys(), phase, write)
+        }
+        Phase::SessionCreate { .. } => {
+            registry::apply_session_create(wtxn, store.space_keys(), phase, write)
+        }
         Phase::SessionDelete { .. } => registry::apply_session_delete(wtxn, phase, write),
     }
 }

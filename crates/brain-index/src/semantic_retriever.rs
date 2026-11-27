@@ -53,16 +53,51 @@ pub trait SemanticRetriever: Send + Sync {
         arena: Option<&dyn crate::SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError>;
 
-    /// Return a memory's stored embedding by id, if obtainable. Used to
-    /// cue-condition graph-walk candidates — a structurally-walked node's
-    /// score is multiplied by its cosine to the query — so the always-on
-    /// entity-graph lane surfaces relationship-connected memories that are
-    /// ALSO on-topic, never flooding the top-K with the anchor's whole
-    /// neighbourhood. Default `None`: retrievers without a by-id vector
-    /// source (mocks, test doubles) contribute no relevance signal and the
-    /// caller leaves such a candidate's graph score unchanged.
-    fn vector_for(&self, _id: brain_core::MemoryId) -> Option<[f32; VECTOR_DIM]> {
-        None
+    /// Fold vectors into the per-space graphs the read path asked for, and
+    /// report how many were folded. Called by a background driver until it
+    /// reports `0`, which means nothing is left to fold.
+    ///
+    /// A space's own graph holds only that space's vectors, so a read scoped
+    /// to one large tenant walks its own graph instead of a shared one. No
+    /// query builds that graph: a query over a space whose graph does not yet
+    /// cover it is served by the shared path and marks the space for this
+    /// pass, so index construction never costs a caller latency. `budget`
+    /// bounds the vectors one call folds, so the driver can hand the
+    /// executor back between chunks.
+    ///
+    /// Default `0`: a retriever with no per-space graphs has nothing to fold.
+    fn warm_space_graphs(&self, _budget: usize) -> usize {
+        0
+    }
+
+    /// Return a memory's stored embedding by id. Used to cue-condition
+    /// graph-walk candidates — a structurally-walked node's score is
+    /// multiplied by its cosine to the query — so the always-on entity-graph
+    /// lane surfaces relationship-connected memories that are ALSO on-topic,
+    /// never flooding the top-K with the anchor's whole neighbourhood.
+    ///
+    /// **Three answers, not two.** `Ok(Some(v))` is the embedding.
+    /// `Ok(None)` means this memory has none and none can be reconstructed:
+    /// nothing is there. `Err` means a stored payload IS there and did not
+    /// open, which is what a destroyed subject key looks like from a reader.
+    /// A row with no content and content that will not open are different
+    /// answers, and a caller that maps the second onto the first demotes the
+    /// candidate on evidence it cannot see.
+    ///
+    /// Default `Ok(None)`: a retriever with no by-id vector source (mocks,
+    /// test doubles) holds no embedding, which is an absence and never a
+    /// refusal — so it contributes no relevance signal and the caller decides
+    /// what an unscored candidate is worth.
+    ///
+    /// # Errors
+    /// [`SemanticError::PayloadUnreadable`] when a stored vector, or the text
+    /// an embedding would be reconstructed from, is present and will not
+    /// open.
+    fn vector_for(
+        &self,
+        _id: brain_core::MemoryId,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+        Ok(None)
     }
 
     /// Best HyPE (hypothetical-question) cosine per memory for `query`.
@@ -112,11 +147,11 @@ pub trait SemanticRetriever: Send + Sync {
     }
 }
 
-/// Query input — either a pre-embedded 384-d vector or raw
+/// Query input — either a pre-embedded 1024-d vector or raw
 /// text that the retriever embeds on demand.
 #[derive(Debug, Clone)]
 pub enum SemanticQuery {
-    /// Caller-provided 384-d L2-normalised vector.
+    /// Caller-provided 1024-d L2-normalised vector.
     Vector(Box<[f32; VECTOR_DIM]>),
     /// Text input; the retriever calls into `brain-embed`'s
     /// `Dispatcher` to encode it before searching.
@@ -219,6 +254,17 @@ pub enum SemanticError {
     },
     #[error("embedder failure: {0}")]
     EmbedderFailure(String),
+    /// A stored payload this lane needed is present and will not open.
+    ///
+    /// Coarse, exactly as the sealing stores' own open failures are: a wrong
+    /// key, a destroyed key, a tampered row and a seal made for another row
+    /// are one value, because distinguishing them answers questions about
+    /// data the caller is not entitled to. What a caller learns is that the
+    /// content exists and did not open — which is a different answer from
+    /// its being absent, and the only one that lets a downgrade be seen
+    /// rather than inferred from a missing value.
+    #[error("a stored payload did not open")]
+    PayloadUnreadable,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -390,6 +436,78 @@ mod tests {
 
     fn err_display(e: &SemanticError) -> String {
         e.to_string()
+    }
+
+    /// The default `vector_for` answers ABSENT, never REFUSED.
+    ///
+    /// A retriever with no by-id vector source holds no embedding. That is a
+    /// row with no content, which is a different answer from content that
+    /// will not open — and the default must be the first, or every mock would
+    /// read as a destroyed key.
+    #[test]
+    fn a_retriever_with_no_vector_source_answers_absent_not_refused() {
+        struct NoVectors;
+        impl SemanticRetriever for NoVectors {
+            fn retrieve(
+                &self,
+                _query: &SemanticQuery,
+                _scope: SemanticScope,
+                _config: &SemanticRetrieverConfig,
+                _arena: Option<&dyn crate::SpaceVectorSource>,
+            ) -> Result<Vec<RankedItem>, SemanticError> {
+                Ok(Vec::new())
+            }
+        }
+        assert!(
+            matches!(
+                NoVectors.vector_for(brain_core::MemoryId::pack(0, 1, 0)),
+                Ok(None)
+            ),
+            "no vector source is an absence, not a refusal",
+        );
+    }
+
+    /// An unopenable payload is a refusal the caller can see, and an absent
+    /// one still answers absent.
+    ///
+    /// The two are asserted together because the property is the
+    /// DISTINCTION, not either answer alone: a retriever that returned the
+    /// same value for both would satisfy each half separately.
+    #[test]
+    fn an_unopenable_vector_refuses_while_an_absent_one_answers_absent() {
+        struct SealedThenGone;
+        impl SemanticRetriever for SealedThenGone {
+            fn retrieve(
+                &self,
+                _query: &SemanticQuery,
+                _scope: SemanticScope,
+                _config: &SemanticRetrieverConfig,
+                _arena: Option<&dyn crate::SpaceVectorSource>,
+            ) -> Result<Vec<RankedItem>, SemanticError> {
+                Ok(Vec::new())
+            }
+            fn vector_for(
+                &self,
+                id: brain_core::MemoryId,
+            ) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+                if id.slot() == 1 {
+                    return Err(SemanticError::PayloadUnreadable);
+                }
+                Ok(None)
+            }
+        }
+        let sealed = SealedThenGone.vector_for(brain_core::MemoryId::pack(0, 1, 0));
+        let absent = SealedThenGone.vector_for(brain_core::MemoryId::pack(0, 2, 0));
+        assert!(
+            matches!(sealed, Err(SemanticError::PayloadUnreadable)),
+            "a payload that is there and will not open is a refusal",
+        );
+        assert!(matches!(absent, Ok(None)), "nothing there is an absence");
+        // And the refusal names nothing about why, which is the coarse rule.
+        assert_eq!(
+            SemanticError::PayloadUnreadable.to_string(),
+            "a stored payload did not open",
+        );
     }
 
     #[test]

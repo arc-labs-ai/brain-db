@@ -117,10 +117,25 @@ async fn do_stats_cycle(
 ) -> Result<usize, WorkerError> {
     let started = Instant::now();
     let now_nanos = now_unix_nanos();
-    let metadata = ctx.ops.executor.metadata.clone();
     let index = ctx.ops.executor.index.clone();
 
-    let (memory_count, oldest_created, newest_created) = scan_memories(&metadata)?;
+    let mut memory_count = 0;
+    let mut oldest_created: Option<u64> = None;
+    let mut newest_created: Option<u64> = None;
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
+        let (count, oldest, newest) = scan_memories(&metadata)?;
+        memory_count += count;
+        if let Some(value) = oldest {
+            oldest_created = Some(oldest_created.map_or(value, |prior| prior.min(value)));
+        }
+        if let Some(value) = newest {
+            newest_created = Some(newest_created.map_or(value, |prior| prior.max(value)));
+        }
+    }
+    if memory_count == 0 {
+        oldest_created = None;
+        newest_created = None;
+    }
     let total_hnsw = index.len() as u64;
     let tombstone_count = index.tombstone_count() as u64;
     let tombstone_ratio = if total_hnsw == 0 {
@@ -184,4 +199,103 @@ fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+    use brain_embed::{Dispatcher, VECTOR_DIM};
+    use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::MetadataDb;
+
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    struct NoopDispatcher;
+    impl Dispatcher for NoopDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0_f32; VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        metadata: Arc<MetadataDb>,
+        ctx: WorkerContext,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+
+        let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
+
+        let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
+        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        Fixture {
+            _dir: dir,
+            metadata,
+            ctx: WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+        }
+    }
+
+    fn seed_memory(
+        metadata: &MetadataDb,
+        slot: u64,
+        namespace: brain_core::NamespaceId,
+        created: u64,
+    ) {
+        let id = MemoryId::pack(namespace.raw(), slot, 0);
+        let row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            SpaceId::default(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            1,
+            created,
+        );
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), row)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn aggregates_memories_in_two_namespaces_and_keeps_age_extrema() {
+        let fx = fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.metadata);
+        seed_memory(&fx.metadata, 100, namespace_a, 1_700_000_000_000_000_000);
+        seed_memory(&fx.metadata, 101, namespace_b, 1_750_000_000_000_000_000);
+
+        let worker = StatisticsUpdateWorker::new();
+        futures_lite::future::block_on(do_stats_cycle(&worker, &fx.ctx)).unwrap();
+        let stats = worker.snapshot();
+        assert_eq!(stats.memory_count, 2);
+        assert!(stats.oldest_memory_age_nanos.unwrap() > stats.newest_memory_age_nanos.unwrap());
+    }
 }

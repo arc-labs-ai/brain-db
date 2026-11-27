@@ -35,8 +35,8 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `llm_spend` | `(namespace, stage)` | `u64` micro-USD | Running spend for model-backed stages that write no audit row ([`05_failure_and_audit.md`](05_failure_and_audit.md) §3a) |
 | `merge_log` | `(timestamp_unix_nanos, MergeId)` (24 B) | `MergeRecord` | Entity-merge history; the per-row diff unmerge replays ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5) |
 | `entity_merge_audit_overflow` | `(MergeId, chunk)` (20 B) | `MergeAuditOverflow` | Re-routed id lists for merges too large to carry inline ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5.1) |
-| `merge_review_queue` | proposal id (16 B) | `MergeReviewProposal` | Merge proposals in the `[0.7, 0.95)` band, awaiting re-check ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5a) |
-| `merge_review_by_status` | `(status_byte, proposal_id)` (17 B) | `()` | Scan-by-status index over the review queue |
+| `merge_review_queue` | `(namespace_id, space_id, proposal_id)` (36 B) | `MergeReviewProposal` | Merge proposals in the `[0.7, 0.95)` band, awaiting re-check ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5a) |
+| `merge_review_by_status` | `(status_byte, namespace_id, space_id, proposal_id)` (37 B) | `()` | Scan-by-status index over the review queue; each status holds one space's proposals contiguously, so an operator listing by status scans only rows it owns |
 | `__schema_meta` | `&str` (`"schema_version"`) | `u32` | On-disk format version; refuses a database written by any other version (§6) |
 
 The typed-graph tables (entities, statements, relations, predicates, entity types, relation types, extractors, schema versions and their secondary indexes and audit tables) are catalogued in §15 and in [`03_substrate_tables.md`](03_substrate_tables.md).
