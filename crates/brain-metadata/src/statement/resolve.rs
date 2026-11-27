@@ -1154,13 +1154,11 @@ fn restore_current(
     Ok(())
 }
 
-/// Open contests, up to `limit`, across every scope in the file.
+/// Open contests in one scope, up to `limit`.
 ///
-/// The operator plane's listing: it takes no scope and is therefore
-/// deployment-wide, and the rows it returns carry a subject id and a
-/// predicate id without the `(namespace, space)` their key holds. A
-/// tenant-facing listing ranges
-/// [`crate::tables::contradiction::contest_index_scope_bounds`] instead.
+/// Reads the contest rows of `scope` and no other: the key's leading
+/// `(namespace, space)` prefix is the tenant wall, so a caller never receives
+/// another tenant's subject or predicate ids.
 ///
 /// Each row's claim list is pruned to the claims that still exist and are not
 /// tombstoned, and a row left with fewer than two is closed. That is a
@@ -1169,6 +1167,7 @@ fn restore_current(
 /// left by an operation.
 pub fn contest_list_open(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     limit: usize,
     now_unix_nanos: u64,
 ) -> Result<Vec<ContradictionAudit>, StatementOpError> {
@@ -1177,7 +1176,8 @@ pub fn contest_list_open(
     {
         let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
         let st = wtxn.open_table(STATEMENTS_TABLE)?;
-        for entry in t.iter()? {
+        let (lo, hi) = crate::tables::contradiction::contest_index_scope_bounds(scope);
+        for entry in t.range(lo..=hi)? {
             let (k, v) = entry?;
             let key = k.value();
             let mut row = v.value();
@@ -2114,7 +2114,7 @@ mod tests {
         assert_eq!(load(&db, a.id).currency, Currency::Contested);
 
         let wtxn = db.write_txn().unwrap();
-        let open = contest_list_open(&wtxn, 16, T0 + 2).unwrap();
+        let open = contest_list_open(&wtxn, test_scope(), 16, T0 + 2).unwrap();
         assert_eq!(open.len(), 1, "the contest is listed while it is open");
         contest_resolve(&wtxn, test_scope(), subj, pred, b.id, T0 + 3).unwrap();
         wtxn.commit().unwrap();
@@ -2128,7 +2128,7 @@ mod tests {
         assert_eq!(a_row.state_since_unix_nanos, T0 + 3);
 
         let wtxn = db.write_txn().unwrap();
-        let open = contest_list_open(&wtxn, 16, T0 + 4).unwrap();
+        let open = contest_list_open(&wtxn, test_scope(), 16, T0 + 4).unwrap();
         wtxn.commit().unwrap();
         assert!(open.is_empty(), "a resolved contest is no longer open");
     }
