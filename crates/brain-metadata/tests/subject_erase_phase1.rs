@@ -599,7 +599,7 @@ fn phase_1_names_the_citations_on_a_row_that_survives_it() {
 
     let row = stored_relation(&db, relation_id).expect("Bob still asserts the edge");
     assert_eq!(
-        row.subject(),
+        row.asserted_by(),
         None,
         "the surviving row names no erased subject in the clear",
     );

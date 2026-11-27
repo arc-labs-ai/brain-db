@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::ids::AuditId;
-use crate::ids::{EntityId, EvidenceOverflowId, ExtractorId, PredicateId, StatementId};
+use crate::ids::{EntityId, EvidenceOverflowId, ExtractorId, PredicateId, StatementId, SubjectId};
 use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
@@ -478,6 +478,10 @@ pub struct Statement {
     /// The channel that wrote this claim. A claim from a subject's own
     /// delegated channel is never defeated silently by a tier comparison.
     pub writer: WriterChannel,
+    /// The end user whose memory asserted this claim — not the claim's own
+    /// `subject`, which is the S of its triple. `None` is a permitted state: a
+    /// claim with no contributing end user is still a claim.
+    pub asserted_by: Option<SubjectId>,
 
     pub confidence: f32,
     pub evidence: EvidenceRef,
@@ -568,6 +572,7 @@ impl Statement {
             polarity,
             tier,
             writer,
+            asserted_by: None,
             confidence,
             evidence,
             extractor_id,

@@ -812,6 +812,7 @@ mod tests {
             writer_key_id: 0,
             writer_acts_as: None,
             writer_acts_as_kind: 0,
+            asserted_by_bytes: None,
             flags: 0,
             is_stateful: 0,
         };

@@ -512,11 +512,11 @@ fn unname_surviving_relation(
     let Some(mut row) = row else {
         return Ok((false, false));
     };
-    if row.subject() != Some(subject) {
+    if row.asserted_by() != Some(subject) {
         return Ok((false, false));
     }
     let properties = row.sealed_properties.take().is_some();
-    row.subject_bytes = None;
+    row.asserted_by_bytes = None;
     let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
     t.insert(&relation.to_bytes(), &row)?;
     Ok((true, properties))

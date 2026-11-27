@@ -5155,6 +5155,9 @@ fn run_apply_body(
                         // row, stamped by the write path and read here,
                         // alongside the subject and tier columns.
                         polarity: brain_core::Polarity::Affirmed,
+                        // The claim belongs to the subject whose memory
+                        // asserted it.
+                        asserted_by: Some(mention.subject),
                         tier: derived_tier,
                         writer: brain_core::WriterChannel::first_party(0),
                     };
@@ -10214,6 +10217,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(zuo.len(), 1, "non-ASCII predicate fact must persist");
+        // The claim belongs to the subject whose memory asserted it: the one
+        // the seeded memory row names.
+        assert_eq!(
+            zuo[0].asserted_by,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            "an extracted claim must carry its source memory's subject"
+        );
 
         // Event-with-no-timestamp persisted AS an Event, event_at = None.
         let trav = statement_list(

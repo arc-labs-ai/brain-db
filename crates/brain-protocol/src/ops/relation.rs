@@ -300,7 +300,7 @@ impl RelationView {
             // something a read response discloses — so none is recoverable
             // here. Nothing writes this projection back; a caller that did
             // would store an unattributed relation.
-            subject: None,
+            asserted_by: None,
             valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             version: self.version,

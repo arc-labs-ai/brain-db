@@ -147,6 +147,9 @@ pub enum Phase {
         /// The channel the claim was written through. Rung 3 asks only
         /// whether two claims in one cell share it.
         writer: brain_core::WriterChannel,
+        /// The end user whose memory asserted the claim. `None` when the
+        /// write names no contributing end user.
+        asserted_by: Option<brain_core::SubjectId>,
         confidence: f32,
         evidence: EvidenceRefPhase,
         /// Validity window start (inclusive). `None` = no lower bound, which

@@ -1957,7 +1957,7 @@ mod tests {
                     to_bytes: [0u8; 16],
                     relation_type_id: 9,
                     chain_root_bytes: [0u8; 16],
-                    subject_bytes: None,
+                    asserted_by_bytes: None,
                     sealed_properties: None,
                     version: 0,
                     confidence: 0.0,

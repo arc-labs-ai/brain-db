@@ -75,12 +75,36 @@ use crate::apply::entity::mention_from_upsert_phase;
 use crate::apply::statement::statement_from_upsert_phase;
 use crate::write::{Phase, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write};
 
+/// Why a phase was refused before any WAL record was built for it.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum WalMapError {
+    /// A relation's properties could not be sealed, so the relation is not
+    /// written.
+    #[error("{0}")]
+    RelationProperties(#[from] brain_metadata::tables::relation::RelationPropertyError),
+
+    /// A supersede whose target and replacement are different kinds of row.
+    /// The valid pairs are relation with relation and statement with
+    /// statement; a caller that built any other pair has a bug, and the write
+    /// is refused rather than logged as redb-only.
+    #[error("supersede pairs a {target} target with a {replacement} replacement")]
+    MismatchedSupersede {
+        target: &'static str,
+        replacement: &'static str,
+    },
+}
+
 /// Seal relation properties before the caller appends any records in the write.
+///
+/// # Errors
+/// [`WalMapError::RelationProperties`] when a relation's properties cannot be
+/// sealed; [`WalMapError::MismatchedSupersede`] for a supersede whose target
+/// and replacement are different kinds of row.
 pub fn phase_to_wal_payload(
     phase: &Phase,
     write: &Write,
     keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
-) -> Result<Option<WalPayload>, brain_metadata::tables::relation::RelationPropertyError> {
+) -> Result<Option<WalPayload>, WalMapError> {
     use brain_metadata::recovery::relation::encode_properties;
     use brain_metadata::tables::relation::{
         seal_relation_properties, RelationAttribution, RelationPropertyError,
@@ -102,7 +126,8 @@ pub fn phase_to_wal_payload(
                 (Some(_), None) if !new_rel.properties_blob.is_empty() => {
                     return Err(RelationPropertyError::Key(
                         brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
-                    ));
+                    )
+                    .into());
                 }
                 _ => RelationAttribution::Unattributed,
             };
@@ -144,6 +169,27 @@ pub fn phase_to_wal_payload(
             }))
         }
 
+        Phase::Supersede {
+            target: SupersedeTarget::Relation(_),
+            replacement: SupersedeReplacement::Statement(_),
+            ..
+        } => {
+            return Err(WalMapError::MismatchedSupersede {
+                target: "relation",
+                replacement: "statement",
+            })
+        }
+        Phase::Supersede {
+            target: SupersedeTarget::Statement(_),
+            replacement: SupersedeReplacement::Relation(_),
+            ..
+        } => {
+            return Err(WalMapError::MismatchedSupersede {
+                target: "statement",
+                replacement: "relation",
+            })
+        }
+
         // Relation create rides the first-class RelationLink payload (the
         // edge row + sidecar + evidence index rebuild atomically on
         // recovery). `relation_type_id` is the placeholder on the
@@ -174,7 +220,8 @@ pub fn phase_to_wal_payload(
                 (Some(_), None) if !properties_blob.is_empty() => {
                     return Err(RelationPropertyError::Key(
                         brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
-                    ));
+                    )
+                    .into());
                 }
                 _ => RelationAttribution::Unattributed,
             };
@@ -751,22 +798,17 @@ fn non_relation_phase_to_wal_payload(
             )))
         }
 
-        // No WAL record from this function, for three different reasons:
+        // No WAL record from this function.
         //
-        // - `UpsertRelation` is mapped by `phase_to_wal_payload`, which
-        //   handles it before delegating here, so this alternative never
-        //   runs. It is listed only because this `match` must be exhaustive.
-        // - `Supersede` lands here only for a MISMATCHED pair (target
-        //   `Relation` with replacement `Statement`, or the reverse): the
-        //   matched pairs have their own arms (relation in
-        //   `phase_to_wal_payload`, statement above). Such a pair maps to no
-        //   record, silently, instead of being refused. The in-tree handlers
-        //   always pair them and `apply` refuses a mismatch with
-        //   `PhaseMisShape`; only this mapper swallows it. Whether it should
-        //   refuse too is a behaviour question, left open here.
+        // - `UpsertRelation` and `Supersede` are never reached here:
+        //   `phase_to_wal_payload` maps a relation upsert and a relation
+        //   supersede itself and refuses a mismatched supersede, and the
+        //   statement supersede has its own arm above. They are listed only
+        //   because this `match` must be exhaustive.
         // - `ApproveMerge` / `RejectMerge` resolve a merge proposal at apply
         //   time, so they need a handler-side pre-resolution before they can
-        //   be WAL-mapped — durability still rides the redb commit for now.
+        //   be WAL-mapped — durability rides the redb commit alone. These are
+        //   the phases the writer counts as redb-only.
         Phase::UpsertRelation { .. }
         | Phase::Supersede { .. }
         | Phase::ApproveMerge { .. }
@@ -1141,6 +1183,69 @@ mod tests {
     }
 
     #[test]
+    fn a_supersede_pairing_a_relation_with_a_statement_is_refused() {
+        use brain_core::{
+            ExtractorId, PredicateId, Relation, RelationId, RelationTypeId, Statement, StatementId,
+            StatementKind, StatementObject, StatementValue, SubjectRef,
+        };
+        let relation = Relation::new_root(
+            RelationId::new(),
+            RelationTypeId::from(7),
+            EntityId::new(),
+            EntityId::new(),
+            0.9,
+            vec![],
+            ExtractorId::from(0),
+            1_700_000_000_000,
+            false,
+        );
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(EntityId::new()),
+            PredicateId::from(0),
+            StatementObject::Value(StatementValue::Text("blue".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            brain_core::EvidenceRef::Inline(Box::default()),
+            ExtractorId::from(0),
+            1_700_000_000_000,
+            1,
+        );
+        let relation_over_statement = Phase::Supersede {
+            target: SupersedeTarget::Relation(RelationId::new()),
+            replacement: SupersedeReplacement::Statement(Box::new(statement)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            at_unix_nanos: 1_700_000_000_001,
+        };
+        let statement_over_relation = Phase::Supersede {
+            target: SupersedeTarget::Statement(StatementId::new()),
+            replacement: SupersedeReplacement::Relation(Box::new(relation)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            at_unix_nanos: 1_700_000_000_001,
+        };
+
+        let w = write_for(relation_over_statement.clone());
+        assert_eq!(
+            phase_to_wal_payload(&relation_over_statement, &w, Some(&test_keys())),
+            Err(WalMapError::MismatchedSupersede {
+                target: "relation",
+                replacement: "statement",
+            })
+        );
+        let w = write_for(statement_over_relation.clone());
+        assert_eq!(
+            phase_to_wal_payload(&statement_over_relation, &w, Some(&test_keys())),
+            Err(WalMapError::MismatchedSupersede {
+                target: "statement",
+                replacement: "relation",
+            })
+        );
+    }
+
+    #[test]
     fn upsert_statement_maps_to_graph_statement_create() {
         use brain_core::{
             ExtractorId, PredicateId, StatementId, StatementKind, StatementObject, StatementValue,
@@ -1156,6 +1261,7 @@ mod tests {
             polarity: brain_core::Polarity::Affirmed,
             tier: brain_core::TrustTier::Asserted,
             writer: brain_core::WriterChannel::first_party(1),
+            asserted_by: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             confidence: 0.9,
             evidence: crate::write::EvidenceRefPhase::Inline(vec![]),
             valid_from_unix_nanos: None,
@@ -1174,6 +1280,14 @@ mod tests {
         };
         assert_eq!(rec.kind, WalRecordKind::StatementCreate);
         assert!(!rec.body.is_empty());
+        // Recovery rebuilds the row from this body, so the asserting subject
+        // has to be in it.
+        let body = brain_metadata::recovery::phase_bodies::decode_statement_create(&rec.body)
+            .expect("the body decodes");
+        assert_eq!(
+            body.meta.asserted_by_bytes,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes())
+        );
     }
 
     #[test]
@@ -1238,7 +1352,9 @@ mod tests {
         }
         assert_eq!(
             phase_to_wal_payload(&unattributed, &w, Some(&test_keys())),
-            Err(brain_metadata::tables::relation::RelationPropertyError::Unattributed)
+            Err(WalMapError::RelationProperties(
+                brain_metadata::tables::relation::RelationPropertyError::Unattributed
+            ))
         );
         assert!(phase_to_wal_payload(&phase, &w, None).is_err());
         let mut destroyed = test_keys();
@@ -1292,7 +1408,7 @@ mod tests {
             evidence: vec![],
             extractor_id: ExtractorId::from(0),
             extracted_at_unix_nanos: 1_700_000_000_000,
-            subject: None,
+            asserted_by: None,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             version: 2,
@@ -1348,11 +1464,11 @@ mod tests {
             .any(|w| w == b"since=2024-03-01"));
         assert_eq!(
             phase_to_wal_payload(&with_properties, &w, None),
-            Err(
+            Err(WalMapError::RelationProperties(
                 brain_metadata::tables::relation::RelationPropertyError::Key(
                     brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
                 )
-            )
+            ))
         );
         let mut destroyed = test_keys();
         assert!(destroyed.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT));
@@ -1364,7 +1480,9 @@ mod tests {
         assert!(!unattributed.needs_entity_keys());
         assert_eq!(
             phase_to_wal_payload(&unattributed, &w, Some(&test_keys())),
-            Err(brain_metadata::tables::relation::RelationPropertyError::Unattributed)
+            Err(WalMapError::RelationProperties(
+                brain_metadata::tables::relation::RelationPropertyError::Unattributed
+            ))
         );
         if let Phase::Supersede {
             replacement: SupersedeReplacement::Relation(r),

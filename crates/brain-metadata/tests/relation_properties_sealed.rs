@@ -185,7 +185,11 @@ fn a_committed_relations_properties_are_ciphertext_under_the_asserting_subjects_
     let w = world();
     let row = stored(&w.db, w.relation_id);
 
-    assert_eq!(row.subject(), Some(alice()), "the row names its asserter");
+    assert_eq!(
+        row.asserted_by(),
+        Some(alice()),
+        "the row names its asserter"
+    );
     assert!(row.has_properties());
     let encoded = <RelationMetadata as redb::Value>::as_bytes(&row);
     assert!(
@@ -214,7 +218,7 @@ fn a_relations_properties_do_not_open_under_another_subjects_key() {
     let w = world();
     let row = stored(&w.db, w.relation_id);
     let mut moved = row.clone();
-    moved.subject_bytes = Some(bob().to_bytes());
+    moved.asserted_by_bytes = Some(bob().to_bytes());
     assert_eq!(
         relation_properties(&w.keys, scope(), w.relation_id, &moved).err(),
         Some(MentionKeyError::Unreadable),
@@ -246,7 +250,7 @@ fn a_relations_properties_do_not_open_against_another_row_space_or_instant() {
     // And the AAD of a row that names no subject does not exist at all,
     // because there is no key the properties could be under.
     let mut unattributed = row.clone();
-    unattributed.subject_bytes = None;
+    unattributed.asserted_by_bytes = None;
     assert!(RelationAad::of_row(scope(), w.relation_id, &unattributed).is_none());
 }
 
@@ -269,7 +273,7 @@ fn erasing_the_asserting_subject_hides_the_properties_and_keeps_the_shape_enumer
     );
 
     // Everything an erasure needs to find this row is intact.
-    assert_eq!(row.subject(), Some(alice()));
+    assert_eq!(row.asserted_by(), Some(alice()));
     assert!(row.has_properties(), "the row still says it holds payload");
     assert_eq!(row.scope(), scope());
     assert_eq!(row.session(), SessionId::from(31));
@@ -352,7 +356,7 @@ fn an_edge_with_no_properties_needs_no_subject_and_joins_no_enumeration() {
     wtxn.commit().unwrap();
 
     let row = stored(&db, id);
-    assert_eq!(row.subject(), None);
+    assert_eq!(row.asserted_by(), None);
     assert!(!row.has_properties());
     assert!(
         relation_properties(&keys, scope(), id, &row)
@@ -443,7 +447,7 @@ fn a_second_subject_asserting_the_same_edge_joins_the_existing_rows_enumeration(
 
     let row = stored(&w.db, w.relation_id);
     assert_eq!(
-        row.subject(),
+        row.asserted_by(),
         Some(alice()),
         "the row's properties stay under the subject that wrote them"
     );

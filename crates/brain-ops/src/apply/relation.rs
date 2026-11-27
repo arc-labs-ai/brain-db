@@ -192,7 +192,7 @@ pub fn apply_upsert_relation(
     // The domain value mirrors what the row will store, which is the
     // attribution's subject: with no key source the write is unattributed
     // whatever the phase named.
-    r.subject = attribution.subject();
+    r.asserted_by = attribution.subject();
     let stored_id = relation_create(
         wtxn,
         scope,
@@ -270,7 +270,7 @@ pub fn apply_supersede_relation(
     // The replacement is stored under this attribution, so it carries this
     // subject — not whatever the handler left on the phase's relation.
     let mut replacement_row = new_relation.as_ref().clone();
-    replacement_row.subject = attribution.subject();
+    replacement_row.asserted_by = attribution.subject();
     relation_supersede(
         wtxn,
         scope,
@@ -946,7 +946,7 @@ mod subject_tests {
         };
 
         let got = stored(&f, id);
-        assert_eq!(got.subject, Some(FIXTURE_SUBJECT));
+        assert_eq!(got.asserted_by, Some(FIXTURE_SUBJECT));
     }
 
     #[test]
@@ -962,7 +962,7 @@ mod subject_tests {
 
         // The edge is written, and the domain value agrees with the row: the
         // row names no subject, so neither does the relation.
-        assert_eq!(stored(&f, id).subject, None);
+        assert_eq!(stored(&f, id).asserted_by, None);
     }
 
     #[test]
@@ -1044,7 +1044,7 @@ mod subject_tests {
         .expect("a supersede of a relation with properties must not be refused");
         wtxn.commit().unwrap();
 
-        assert_eq!(stored(&f, new_id).subject, Some(FIXTURE_SUBJECT));
-        assert_eq!(stored(&f, old_id).subject, Some(FIXTURE_SUBJECT));
+        assert_eq!(stored(&f, new_id).asserted_by, Some(FIXTURE_SUBJECT));
+        assert_eq!(stored(&f, old_id).asserted_by, Some(FIXTURE_SUBJECT));
     }
 }

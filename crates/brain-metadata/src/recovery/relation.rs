@@ -433,7 +433,7 @@ fn relation_from_payload(
         evidence: p.evidence.clone(),
         extractor_id: ExtractorId::from(p.extractor_id),
         extracted_at_unix_nanos: p.extracted_at_unix_nanos,
-        subject: p
+        asserted_by: p
             .subject
             .map(crate::tables::entity_mention::SubjectId::from_bytes),
         valid_from_unix_nanos: p.valid_from_unix_nanos,
@@ -553,7 +553,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .value();
-        assert_eq!(row.subject(), None);
+        assert_eq!(row.asserted_by(), None);
         assert!(!row.has_properties());
     }
 
@@ -614,7 +614,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .value();
-        assert_eq!(row.subject(), Some(subject));
+        assert_eq!(row.asserted_by(), Some(subject));
         assert_eq!(row.sealed_properties, Some(sealed));
         assert_eq!(row.extracted_at_unix_nanos, TS);
         assert_eq!(
@@ -636,7 +636,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .value();
-        assert_eq!(row.subject(), Some(subject));
+        assert_eq!(row.asserted_by(), Some(subject));
         assert_eq!(row.sealed_properties, Some(replacement_sealed));
         assert_eq!(row.extracted_at_unix_nanos, TS + 10);
         assert_eq!(

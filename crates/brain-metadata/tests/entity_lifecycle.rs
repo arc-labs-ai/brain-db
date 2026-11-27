@@ -1013,7 +1013,7 @@ fn edge(
         evidence: vec![evidence],
         extractor_id: ExtractorId::from(1),
         extracted_at_unix_nanos: NOW,
-        subject: None,
+        asserted_by: None,
         valid_from_unix_nanos: None,
         valid_to_unix_nanos: None,
         superseded_by: None,
