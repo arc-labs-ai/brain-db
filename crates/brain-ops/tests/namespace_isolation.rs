@@ -54,7 +54,7 @@ use brain_ops::handlers::admin::merge_review::{
     handle_admin_approve_merge, handle_admin_reject_merge,
 };
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
+use brain_ops::{dispatch, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     AdminApproveMergeRequest, AdminListMergeProposalsRequest, AdminRejectMergeRequest,

@@ -27,7 +27,7 @@ use brain_ops::{
     dispatch, ErrorCode, EventBus, EventEnvelope, OpError, OpsContext, ParsedFilter,
     RealWriterHandle,
 };
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::{
     EncodeRequest, ForgetMode, ForgetRequest, MemoryKindWire, RequestBody, SimilarityFilter,
     SubscribeRequest, SubscriptionFilter, TxnBeginRequest, TxnCommitRequest, UnsubscribeRequest,

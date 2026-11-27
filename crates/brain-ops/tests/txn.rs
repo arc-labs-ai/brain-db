@@ -13,8 +13,8 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{
     EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, ObservationInput,
     PlanBudget, PlanRequest, PlanState, ReasonRequest, RecallRequest, RequestBody, TxnAbortRequest,
@@ -66,7 +66,6 @@ impl Dispatcher for MockDispatcher {
 struct Fixture {
     ctx: OpsContext,
     tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
 }
 
 impl Fixture {
@@ -95,15 +94,7 @@ fn build_fixture() -> Fixture {
         tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
-    // The store the writes land in. Rebuilding the lexical lane from the
-    // shard store would index an empty file and every lexical lane would
-    // stay dark.
-    let metadata = brain_ops::test_support::default_tenant_store(&ctx);
-    Fixture {
-        ctx,
-        tempdir,
-        metadata,
-    }
+    Fixture { ctx, tempdir }
 }
 
 // ---------------------------------------------------------------------------

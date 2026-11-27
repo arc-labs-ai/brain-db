@@ -35,8 +35,8 @@ use brain_ops::embed_credential::{
     NoEmbedCredentialPolicy, ProbeFuture, TenantEmbedderResolver,
 };
 use brain_ops::handlers::embed_credential::{embed_billing_for_write, embedder_for};
-use brain_ops::{dispatch, OpError, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::ops::embed_credential::{
