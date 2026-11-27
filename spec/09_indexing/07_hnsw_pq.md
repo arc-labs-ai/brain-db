@@ -48,8 +48,9 @@ file, because each item is somewhere PQ would have to appear and does not:
   detect PQ recall loss or revert a corpus on it.
 
 **Consequence for capacity planning.** Per-vector residency is the
-full-precision figure: redb's `memory_vectors` row, the arena slot, and
-`hnsw_rs`'s own per-node `Vec<f32>` copy. PQ reduces none of them today.
+full-precision figure: a sealed redb `memory_vectors` row and `hnsw_rs`'s
+per-node `Vec<f32>` copy. Arena capacity adds 64 metadata bytes per slot,
+not another vector. PQ reduces none of these allocations today.
 
 ## 2. What exists
 

@@ -55,6 +55,12 @@ separate checkpoint worker to initiate one.
 3. **Read the watermark.** `durable_lsn = min(published_watermark, target_lsn_hint)`.
 4. **End.** Write a `CHECKPOINT_END` WAL record carrying `durable_lsn` and the arena capacity observed at step 2. Recovery picks the new checkpoint up via `apply(CheckpointEnd)` rather than having it pushed at runtime, which avoids a window in which the sink and the WAL disagree.
 
+A Reclaim LSN remains outstanding until the shared primary teardown and the
+separate aid-cache cleanup both succeed. A cancelled submit or failed apply
+MUST NOT abandon a durable Reclaim reservation. Later commits cannot move the
+checkpoint across that gap; restart/replay completes the decision. A snapshot
+with a lower watermark remains valid, but recovery must replay that tail.
+
 Metadata needs no separate sync step: redb flushes on commit, so every write that the watermark counts is already durable in the metadata file.
 
 The HNSW index is in-memory and is not dumped as part of this sequence — the `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair carries no index step at all. The dump happens after `CHECKPOINT_END`, as part of the same snapshot bundle; see [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md).
@@ -240,7 +246,7 @@ What the storage layer does expose per shard on `GET /metrics`:
 
 - `brain_wal_size_bytes` — total size of the shard's WAL segments.
 - `brain_wal_segments` — segment count.
-- `brain_arena_capacity_bytes` — `capacity_slots × 1600`.
+- `brain_arena_capacity_bytes` — `capacity_slots × 64`.
 - `brain_arena_used_bytes`, `brain_arena_slots_used`, `brain_arena_slots_free` — derived from the **metadata store's memory-row count**, not from the arena header's `slot_count_in_use` (always 0) and not from the slot allocator (which never advances in production).
 
 The same figures appear per shard in `GET /v1/diagnostics/debug-snapshot`.

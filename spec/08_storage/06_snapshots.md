@@ -81,7 +81,7 @@ The directory name is the snapshot ID, zero-padded to 20 digits. The timestamp l
     "shard_uuid": "<32 lowercase hex chars>",
     "taken_at_unix_nanos": 1705321800000000000,
     "files": {
-        "arena.bin":          { "size": 1642496, "blake3": "<64 hex>" },
+        "arena.bin":          { "size": 69632, "blake3": "<64 hex>" },
         "metadata.redb":      { "size": 8388608, "blake3": "<64 hex>" },
         "wal/0000000005.wal": { "size": 4096,    "blake3": "<64 hex>" }
     }
@@ -109,7 +109,7 @@ The route works by **placing files and then letting normal recovery run.** It ne
 
 1. **Verify, always.** The bundle's `shard_uuid` must equal the target shard's — a snapshot restores only onto the shard it came from — and every file listed in `manifest.json` must match its recorded size and BLAKE3. Verification touches nothing in the data directory, so a corrupt or foreign bundle is rejected before anything is overwritten.
 2. **Place**, only when the shard is confirmed not serving. While it is live the route answers `409 Conflict` with the offline-restore instruction, so a bundle is never swapped out from under a running mapping.
-3. **Recover.** The next shard spawn replays the bundled WAL and rebuilds the HNSW from the restored arena.
+3. **Recover.** The next shard spawn replays the bundled WAL and restores or rebuilds the HNSW from the restored redb vectors. Arena header validation requires format v1, dimension 1024 and stride 64; legacy development snapshots are not converted.
 
 The one error that can leave the data directory inconsistent is a failure *during* placement; it is reported distinctly, and the shard must not be re-spawned until the directory is repaired. Every other failure is pre-swap.
 

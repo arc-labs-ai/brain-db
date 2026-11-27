@@ -41,12 +41,19 @@ Requests do not take these steps one at a time. A shard dispatches a bounded num
 
 There are two slot structures, used by different phases.
 
-**On the live path**, a slot index is reserved from a monotonic in-process counter — a single `fetch_add`, no free-list consultation and no arena access. The counter is seeded at boot by `fetch_max` from the persisted high-water mark in `SLOT_VERSIONS_TABLE`, so a restart on a non-empty shard never re-issues a live slot index. (Without that seed the counter would restart at 1 and collide `memory_id`s, silently overwriting rows and tripping the extractor's `has_extracted` gate so new writes never extract.) `fetch_max` keeps it monotonic: it only ever moves forward, never below 1.
+**On the live path**, `RealWriterHandle` reserves a run of 1024 slot indices
+from the shard-level `ARENA_SLOT_CURSOR_TABLE`. The transaction advances the
+cursor to the end of the run and creates its persistent witness before any
+index is handed out. Restart skips unused run tails. A cursor missing under
+a surviving witness is refused; surviving memory rows are not used to lower
+or reseed the cursor. Reclamation never deletes this allocation authority.
 
-The slot's version comes from a read of `SLOT_VERSIONS_TABLE`: a fresh index has no row and mints version 1, while an index whose prior occupant was reclaimed carries the post-reclaim bumped version, so stale references to that occupant mismatch on every read path.
+The version is read from the namespace-local `SLOT_VERSIONS_TABLE`; a fresh
+slot mints version 1, and an occupied slot is refused. Reclamation commits a
+monotonic retirement version with deletion in that same namespace store.
 
 ```
-MemoryId = pack(shard_id_runtime, slot_id, slot_version)
+MemoryId = pack(namespace_id, slot_id, slot_version)
 ```
 
 **The arena's `SlotAllocator`** — the free list plus next-fresh counter, whose `alloc` stamps `PENDING_WRITE` and bumps the slot version, and whose `free` clears flags and pushes the index back — is rebuilt from the post-replay arena at the end of recovery and then **consulted by nothing**. Replay does not allocate from it either: a WAL record names the slot index it belongs to, so replay writes that index directly. The only path that calls `alloc` is a shard request whose sole callers are tests.
@@ -75,8 +82,10 @@ WalRecord {
         kind: request.kind,
         salience_initial: computed_initial_salience,
         embedding_model_fp: current_fingerprint,
-        text: request.text,
-        vector: embedded_vector,
+        sealed_text: sealed.text,
+        text_len: request.text.len() as u32,
+        sealed_vector: sealed.vector,
+        vector_dims: sealed.vector_dims,
         edges: inline_edges,
         request_hash,                    // repopulates the idempotency cache on replay
         response_payload,                // replayed verbatim on an idempotency hit
@@ -106,20 +115,19 @@ If Brain crashes between the append and step 4, the operation is lost. A client 
 
 ## 5. The arena on the live path
 
-**The live ENCODE path never touches the arena.** Not to write the vector, and not to allocate: the slot *index* comes from an in-process counter (§2) and no arena slot is stamped, no `PENDING_WRITE` is set, no CRC is refreshed. The arena's involvement in a successful write is nil.
+**Live ENCODE does not materialize arena metadata.** It reserves a slot ID
+from the persisted cursor, writes sealed text and vector payloads to redb,
+and updates the derived indexes through the writer. It does not stamp an
+arena slot, set PENDING_WRITE or refresh a slot CRC.
 
-The at-rest homes of a memory encoded in the current run are **redb** — whose `memory_vectors` table holds the durable full-precision embedding for the complete live set, and is the only durable home a live vector has — and, for its text, the lexical index. The arena is filled by WAL replay: `write_encoded_slot` copies the vector out of the `EncodePayload`, sets `OCCUPIED`, stamps the slot version, the model fingerprint and the record's timestamps, and refreshes the slot CRC.
+Replay materializes slot metadata only: `write_encoded_slot` sets OCCUPIED,
+version, fingerprint and timestamps, then refreshes the CRC over the first
+40 bytes. The 64-byte slot has no plaintext or ciphertext embedding region.
+Boot and runtime HNSW rebuilds resolve vectors from redb.
 
-So the arena is the **boot-time image** of every durable memory, not a live mirror. Two consequences follow, and both are load-bearing:
-
-- A rebuild of the ANN index at runtime must read redb, not the arena. A runtime rebuild from the arena would silently drop every memory encoded in the current run. Only the boot-recovery rebuild may use the arena, because at that moment the arena has just been replayed and *is* the durable image. In production the arena is read **exactly once per restart**, for that rebuild.
-- A hard FORGET of a same-run memory is a no-op against the arena: there is no slot to zero, and the data's at-rest homes are purged elsewhere. `hard_forget_slot` therefore checks occupancy and slot version, and leaves a slot alone if it is free or has been reclaimed by a newer memory.
-
-A hard FORGET of a **prior-run** memory is the one live write the arena ever takes: it zeroes the slot's 384 floats so the plaintext-derived embedding stops being recoverable from the file without waiting for a restart that may never come ([`01_arena.md`](01_arena.md) §8a).
-
-The arena is not fsync'd on the write path either — including by that zeroing. Its pages go to the page cache and the kernel writes them back lazily; `msync(MS_SYNC)` happens only inside the checkpoint sequence. Durability belongs to the WAL.
-
-This is the "log is truth" invariant in action: the WAL record carries the vector, so the arena is always reconstructible and never has to be correct ahead of recovery.
+A live hard FORGET marks a matching occupied arena slot TOMBSTONED and
+HARD_FORGOTTEN, refreshing its CRC. It skips absent/free/stale slots; sealed
+payload deletion is performed in redb. See [`01_arena.md`](01_arena.md) §8a.
 
 ## 6. Metadata update
 
@@ -192,7 +200,7 @@ The ack is sent after the redb commit, not after the WAL fsync. The client's suc
 
 | Step | Failure modes | Response |
 |---|---|---|
-| 1. Slot reservation | None. A `fetch_add` on an in-process counter cannot fail, and no arena growth is involved | — |
+| 1. Slot reservation | Cursor transaction, missing witnessed cursor, occupied slot, storage error or slot-space exhaustion | Refuse without handing out the ID |
 | 2. WAL append | Channel full, transient failure | Await channel capacity; if persistent, return a WAL-sink error |
 | 3. WAL durability | Disk error | Latch the shard's `WalFault` (terminal for the process); the write fails non-retryably with `ShardStorageFaulted` |
 | 4. HNSW insertion | OOM | Abandon the write before the transaction opens; the reserved LSN range is abandoned by its `Drop` guard |
@@ -212,13 +220,16 @@ Analogous to ENCODE:
 4. Mark the memory tombstoned in HNSW.
 5. Commit metadata (mark memory as tombstoned, set forgot_at).
 6. Publish.
-7. For hard mode on a memory that has an arena slot: zero the slot's vector and set `HARD_FORGOTTEN`.
+7. For hard mode on a memory that has an arena slot: mark an occupied matching-version slot `TOMBSTONED | HARD_FORGOTTEN` and refresh its metadata CRC.
 
 For soft mode, steps 4–5 are sufficient; the data is preserved until reclamation.
 
 Hard mode promises the plaintext-derived embedding is no longer recoverable from the file. Step 7 runs at the shard boundary rather than inside the apply, because the apply layer holds only the redb transaction while the arena lives on the shard. It is guarded on occupancy and slot version: a memory encoded in the current run has no arena slot to zero (its at-rest homes are redb and the lexical index, purged in step 5), and if a newer memory has reclaimed the slot index, the version mismatch leaves that memory's vector alone.
 
-A hard FORGET inside a transaction is buffered until `COMMIT_TXN`, and a rollback must not leave a zeroed slot, so transactional hard forgets are covered by recovery's replay — which re-zeroes hard-forgotten slots — rather than at the shard boundary.
+A hard FORGET inside a transaction is buffered until `COMMIT_TXN`; rollback
+must not publish its marker. Recovery applies the hard-forgotten metadata
+flags after replaying a committed record. Payload removal is in the sealed
+row store; no arena vector exists to zero.
 
 ## 12. The LINK write path
 

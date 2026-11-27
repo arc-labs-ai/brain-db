@@ -271,7 +271,7 @@ A cluster is a group of memories that:
 
 The algorithm is **single-linkage over cosine similarity** (`cluster_by_similarity`), dropping any group below `DEFAULT_MIN_CLUSTER_SIZE = 5`. Each surviving cluster is consolidated independently. All three constants are compiled in; there is no `[workers.consolidation]` section and the only operator knob is the cadence.
 
-Clustering needs vectors, so it is not metadata-only. Each candidate's write-time vector is resolved by id from the **live redb artifact store** — the authoritative in-run vector source. The memory-mapped arena is not used here: it is populated only by WAL recovery, so it is empty for everything encoded in the current run. A candidate whose stored vector cannot be read (stale, tombstoned, hard-forgotten, never produced) is dropped fail-soft rather than mis-clustered.
+Clustering needs vectors, so it is not metadata-only. Each candidate's write-time vector is resolved by id from the **live redb artifact store** — the authoritative in-run vector source. The memory-mapped arena is not used here: it contains metadata only, with no embedding region. A candidate whose stored vector cannot be read (stale, tombstoned, hard-forgotten, never produced) is dropped fail-soft rather than mis-clustered.
 
 ### 22. No threshold trigger
 
@@ -464,7 +464,7 @@ A rebuild sources its vectors from a pluggable `RebuildSource`, and **which sour
 | Boot recovery | `ArenaRebuildSource` | right after WAL replay the arena *is* the image of every durable memory, so it is authoritative here |
 | Runtime — this worker, and `POST /v1/rebuild-ann` | `RedbRebuildSource` | redb holds the durable write-time vector for the complete live set |
 
-**A runtime rebuild must read redb, not the arena.** The live encode path never writes a vector into an arena slot; the arena is filled only by replay. Rebuilding from it mid-run would silently publish a graph missing every memory encoded in the current run.
+**A runtime rebuild must read redb, not the arena.** Both boot and runtime rebuilds resolve sealed vectors from redb. The arena contains 64-byte slot metadata and cannot supply an embedding.
 
 The worker then folds the index's pending buffer into the snapshot and publishes both in one step:
 

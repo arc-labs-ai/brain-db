@@ -45,33 +45,34 @@ What can go wrong in the storage layer and Brain's response. Failures that span 
 
 **Implication.** None for the operator. This is expected behavior.
 
-## 5. Arena bit flip
+## 5. Arena metadata bit flip
 
-**Failure mode.** A vector in the arena has a bit flipped (cosmic ray, RAM error, disk error).
+A flipped slot bit can alter flags, versions, fingerprints or timestamps.
+Production reads do not verify slot CRCs; header CRC validation covers only
+the header. The resulting risk is incorrect allocator bookkeeping or a wrong
+version-checked hard-forget marker, not a corrupt HNSW embedding: the arena
+has no embedding region, and index rebuilds resolve sealed vectors from redb.
 
-**Detection. None.**
-
-- **Not on read.** No read path recomputes a vector's norm or checks it for finiteness. The boot rebuild inserts the slot's bytes as they stand.
-- **Not in the background.** There is no scrubbing worker. None of the 29 `WorkerKind` variants walks arena slots; `EdgeScrub` walks the edge tables. The per-slot `metadata_crc32c` is refreshed on every slot write and **verified by nothing**.
-- **Not at startup.** The arena *header's* CRC is checked at open, over bytes `[0..80]`. No slot is.
-
-**Response. None, and none is needed.** The arena is derived state: a corrupt slot produces a wrong HNSW edge for one memory, not a wrong stored memory. The durable full-precision vector lives in redb's `memory_vectors`, untouched, and the next restart's replay overwrites the slot from the same WAL record. There is no repair path because there is nothing to repair — the damage is confined to one boot's index.
-
-**What this does cost.** Until that restart, searches may rank that one memory wrongly, silently. Nothing tells an operator it happened, and nothing can.
-
-**Operator implication.** If a shard is on hardware you suspect, the cheap mitigation is a restart: it rebuilds the whole arena from the WAL. Use ECC memory and a checksumming filesystem if the content matters.
+Replay overwrites metadata only for records above the durable watermark.
+Restart does not scrub untouched slots and MUST NOT be prescribed as a
+complete rebuild after checkpointed WAL has been pruned. Preserve the file
+for investigation; restore a compatible verified checkpoint/snapshot with
+its metadata and WAL when needed. No automatic arena repair tool ships.
 
 ## 6. Slot version overflow
 
-**Failure mode.** A slot's `slot_version` reaches `u32::MAX` after many reclamation cycles.
+**Failure mode.** The current or departing slot version is `u32::MAX`.
 
-**Detection.** `retire_slot` reads the slot's current version and refuses to write when it is already `u32::MAX`, returning `Exhausted { slot_id }`. The check is before the write, so no wrap ever reaches disk.
+**Detection and response.** Live reclaim computes
+`max(stored_version, departing_version).checked_add(1)` before WAL append.
+On overflow it skips that candidate, leaving the row occupied and writing no
+Reclaim record. The payload validator also rejects a record that cannot
+advance the old version. Replay takes a monotonic maximum rather than
+incrementing again. No path wraps the generation to zero.
 
-**Response.** The write is refused and the caller decides. **Brain does not auto-retire**: the storage layer surfaces the error and nothing above it implements a retirement strategy, so a reclaim of that slot fails rather than completing silently. Nothing counts exhausted slots.
+Slot indices are never recycled by the live allocator, so this guards future
+reuse and inconsistent stored state rather than limiting ordinary churn.
 
-Why refusing rather than wrapping: a wrapped version would let one `MemoryId` identify two different memories, which breaks the single identifier guarantee the engine makes — that an id which once named memory M never names a different one.
-
-**Operator implication.** Unreachable in practice, and not for the reason it looks. Slot indexes are **retired, not recycled**: the live path mints each index from a monotonic counter and reclamation never hands one back, so a given index's version is bumped once, not four billion times. The guard is correctness insurance against a future recycling path, not a capacity limit.
 
 ## 7. Segment file deleted externally
 
@@ -166,7 +167,7 @@ The next restart finds it: the reader reports a durability hole, and §10.3 of [
 
 **Detection.** An explicit bounds check. `slot` and `slot_mut` assert `idx < capacity_slots` and **panic** with the index and the capacity before computing any pointer, so an out-of-range index never reaches the mapping. `hard_forget_slot` returns `false` instead of panicking, since a stale index there is an expected condition rather than a bug.
 
-A SIGBUS would require a read inside `capacity_slots` but outside the file, which the `FileSizeInconsistent` check at open rules out: the file is exactly `4096 + capacity × 1600` bytes or the shard does not start. **There is no SIGBUS handler** — nothing installs one, and nothing needs to.
+A SIGBUS would require a read inside `capacity_slots` but outside the file, which the `FileSizeInconsistent` check at open rules out: the file is exactly `4096 + capacity × 64` bytes or the shard does not start. **There is no SIGBUS handler** — nothing installs one, and nothing needs to.
 
 **Response.** The panic aborts the shard's task with a message naming the index.
 

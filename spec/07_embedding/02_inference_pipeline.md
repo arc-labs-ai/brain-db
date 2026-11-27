@@ -386,7 +386,7 @@ Client vectors are **not** auto-normalized, where an endpoint's rows are. The as
 
 ### 31. There is no validation on read
 
-A vector read from the arena or from redb is used as it stands. Nothing recomputes its norm, nothing recomputes its slot CRC, and nothing re-embeds it:
+A vector opened from its sealed redb row is used as it stands. The arena stores no vectors; slot CRCs are not part of vector reads. Nothing here re-embeds it:
 
 - **On the search path**, by design — a norm check per candidate would cost more than the distance computation it guards.
 - **In the background**, because no worker does it. None of the 29 `WorkerKind` variants scans arena slots or vectors; `EdgeScrub` walks the edge tables, not the arena. A slot's `metadata_crc32c` is written on every slot write and verified by nothing on a running server.

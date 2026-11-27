@@ -1,0 +1,391 @@
+//! WAL-first grace-expiry reclamation and exclusion against Restore/Forget.
+
+use brain_core::MemoryId;
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
+use brain_planner::WriterError;
+use brain_storage::wal::payload::{ReclaimPayload, WalPayload};
+use brain_storage::wal::record::{Lsn, WalRecord};
+
+use super::RealWriterHandle;
+
+/// A logical reservation, not a mutex guard. Cancellation after a reclaim
+/// starts its WAL append leaves the memory excluded until restart: the record
+/// may already be durable and must not race a Restore before recovery.
+pub(super) struct MemoryLifecycleReservation<'a> {
+    writer: &'a RealWriterHandle,
+    ids: Vec<MemoryId>,
+    release_on_drop: bool,
+}
+
+impl Drop for MemoryLifecycleReservation<'_> {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            let mut reserved = self.writer.memory_lifecycle.lock();
+            for id in &self.ids {
+                reserved.remove(id);
+            }
+        }
+    }
+}
+
+impl RealWriterHandle {
+    pub(super) fn reserve_memory_lifecycle(
+        &self,
+        ids: impl Iterator<Item = MemoryId>,
+    ) -> Result<MemoryLifecycleReservation<'_>, WriterError> {
+        let ids: Vec<_> = ids.collect();
+        let mut reserved = self.memory_lifecycle.lock();
+        if ids.iter().any(|id| reserved.contains(id)) {
+            return Err(WriterError::Conflict(
+                "memory lifecycle operation pending; retry after completion or recovery".into(),
+            ));
+        }
+        reserved.extend(ids.iter().copied());
+        Ok(MemoryLifecycleReservation {
+            writer: self,
+            ids,
+            release_on_drop: true,
+        })
+    }
+
+    /// Reclaim an eligible tombstone after its decision is WAL-durable.
+    ///
+    /// Returns false when absent, restored, within grace, exhausted, or busy.
+    /// The production WAL drain reserves the LSN before returning it. Failed
+    /// apply leaves that reservation outstanding so checkpoints cannot erase
+    /// the decision; recovery completes it on restart. Writers without a WAL
+    /// sink retain the same in-process fixture behavior as `submit`.
+    pub async fn reclaim_memory(
+        &self,
+        id: MemoryId,
+        cutoff_nanos: u64,
+    ) -> Result<bool, WriterError> {
+        let mut reservation = match self.reserve_memory_lifecycle(std::iter::once(id)) {
+            Ok(reservation) => reservation,
+            Err(WriterError::Conflict(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let metadata = self
+            .store_for(id.namespace())
+            .map_err(|e| WriterError::Internal(format!("reclaim namespace: {e}")))?;
+        let decision = {
+            let txn = metadata.read_txn().map_err(internal)?;
+            let memories = txn.open_table(MEMORIES_TABLE).map_err(internal)?;
+            let Some(row) = memories.get(id.to_be_bytes()).map_err(internal)? else {
+                return Ok(false);
+            };
+            let row = row.value();
+            if !row
+                .tombstoned_at_unix_nanos
+                .is_some_and(|ts| ts < cutoff_nanos)
+            {
+                return Ok(false);
+            }
+            let versions = txn.open_table(SLOT_VERSIONS_TABLE).map_err(internal)?;
+            let current = versions
+                .get(id.slot())
+                .map_err(internal)?
+                .map_or(0, |v| v.value());
+            let Some(new_version) = current.max(id.version()).checked_add(1) else {
+                return Ok(false);
+            };
+            (
+                ReclaimPayload {
+                    memory_id: id,
+                    slot_id: id.slot(),
+                    old_version: id.version(),
+                    new_version,
+                },
+                row.space_id_bytes,
+            )
+        };
+        let (payload, space) = decision;
+        let lsn = if let Some(sink) = self.wal_sink_ref() {
+            // From this point cancellation or apply failure requires replay.
+            reservation.release_on_drop = false;
+            let record = WalRecord::from_typed(
+                Lsn(0),
+                0,
+                crate::clock::now_unix_nanos(),
+                u64::from_be_bytes(space[8..].try_into().expect("space low half is 8 bytes")),
+                &WalPayload::Reclaim(payload),
+            );
+            sink.append(record).await.map_err(|error| match error {
+                super::WalSinkError::StorageFaulted { detail } => {
+                    WriterError::StorageFaulted { detail }
+                }
+                other => internal(other),
+            })?
+        } else {
+            Lsn(0)
+        };
+        metadata
+            .apply_reclaim(lsn.raw(), &payload)
+            .map_err(internal)?;
+        if lsn != Lsn(0) {
+            self.redb_committed_watermark().commit(lsn.raw(), lsn.raw());
+        }
+        reservation.release_on_drop = true;
+        Ok(true)
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> WriterError {
+    WriterError::Internal(format!("reclaim: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Exercise the WAL barrier, lifecycle races, interrupted apply and replay.
+    use super::*;
+    use crate::write::{Phase, Write, WriteId};
+    use crate::writer::{channel_wal_sink, FailingWalSink, RecordingWalSink};
+    use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+    use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
+    use brain_storage::recovery::MetadataSink;
+    use std::sync::Arc;
+
+    fn writer(dir: &tempfile::TempDir) -> RealWriterHandle {
+        let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let (_, hnsw) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        RealWriterHandle::for_tests(db, hnsw)
+    }
+
+    fn seed(writer: &RealWriterHandle, id: MemoryId) -> brain_planner::SharedMetadataDb {
+        let db = writer.store_for(id.namespace()).unwrap();
+        let mut row = MemoryMetadata::new_active(
+            id,
+            id.namespace(),
+            SpaceId::NIL,
+            SessionId(0),
+            id.slot(),
+            id.version(),
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0xAB; 16],
+            0.5,
+            0,
+            1,
+        );
+        row.flags = 0;
+        row.tombstoned_at_unix_nanos = Some(10);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), &row)
+            .unwrap();
+        txn.commit().unwrap();
+        db
+    }
+
+    fn exists(db: &MetadataDb, id: MemoryId) -> bool {
+        db.read_txn()
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id.to_be_bytes())
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn reclaim_waits_for_durability_and_excludes_restore_before_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, drain) = channel_wal_sink();
+        let writer = writer(&dir).with_wal_sink(sink);
+        let id = MemoryId::pack(NamespaceId::SYSTEM.raw(), 7, 3);
+        let db = seed(&writer, id);
+        let barrier = async {
+            let msg = drain.recv_async().await.unwrap();
+            assert!(exists(&db, id), "teardown must wait for the WAL reply");
+            let restore = Write::single(
+                WriteId::new(),
+                SpaceId::NIL,
+                Phase::RestoreMemory {
+                    id,
+                    at_unix_nanos: 30,
+                },
+            );
+            assert!(matches!(
+                writer.submit(restore).await,
+                Err(WriterError::Conflict(_))
+            ));
+            let payload = WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap();
+            assert!(matches!(payload, WalPayload::Reclaim(p) if p.memory_id == id));
+            writer.redb_committed_watermark().reserve(1, 1);
+            writer.redb_committed_watermark().reserve(2, 2);
+            writer.redb_committed_watermark().commit(2, 2);
+            assert_eq!(writer.redb_committed_watermark().load(), 0);
+            msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
+        };
+        let (result, ()) = futures_lite::future::zip(writer.reclaim_memory(id, 20), barrier).await;
+        assert!(result.unwrap());
+        assert!(!exists(&db, id));
+        assert_eq!(writer.redb_committed_watermark().load(), 2);
+        assert!(!writer.reclaim_memory(id, 20).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_wal_append_preserves_the_entire_memory_and_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = writer(&dir).with_wal_sink(Arc::new(FailingWalSink::new("disk failure")));
+        let id = MemoryId::pack(0, 9, 1);
+        let db = seed(&writer, id);
+        assert!(writer.reclaim_memory(id, 20).await.is_err());
+        assert!(exists(&db, id));
+        let txn = db.read_txn().unwrap();
+        assert!(txn
+            .open_table(SLOT_VERSIONS_TABLE)
+            .unwrap()
+            .get(id.slot())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn reclaim_does_not_log_ineligible_or_exhausted_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = writer(&dir).with_wal_sink(sink.clone());
+        let id = MemoryId::pack(0, 9, 1);
+        seed(&writer, id);
+        assert!(!writer.reclaim_memory(id, 10).await.unwrap());
+        let exhausted = MemoryId::pack(0, 10, u32::MAX);
+        seed(&writer, exhausted);
+        assert!(!writer.reclaim_memory(exhausted, 20).await.unwrap());
+        assert!(sink.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_restore_retry_returns_its_cached_ack_during_lifecycle_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = writer(&dir);
+        let id = MemoryId::pack(0, 11, 1);
+        seed(&writer, id);
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::NIL,
+            Phase::RestoreMemory {
+                id,
+                at_unix_nanos: 30,
+            },
+        );
+        let first = writer.submit(write.clone()).await.unwrap();
+        let _reserved = writer
+            .reserve_memory_lifecycle(std::iter::once(id))
+            .unwrap();
+        let repeated = writer.submit(write).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &repeated));
+    }
+
+    #[tokio::test]
+    async fn a_worker_decision_replays_after_crash_and_duplicate_replay_keeps_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(RecordingWalSink::new());
+        let writer = writer(&dir).with_wal_sink(sink.clone());
+        let id = MemoryId::pack(0, 12, 7);
+        let db = seed(&writer, id);
+        // An older snapshot still has the pre-reclaim row.
+        let restore_dir = tempfile::tempdir().unwrap();
+        let restored_writer = self::writer(&restore_dir);
+        let restored = seed(&restored_writer, id);
+        assert!(writer.reclaim_memory(id, 20).await.unwrap());
+        assert!(!exists(&db, id));
+        let record = &sink.appended()[0];
+        let payload = WalPayload::decode(record.kind, &record.payload).unwrap();
+        restored
+            .apply(record.lsn.raw(), record.timestamp_ns, &payload)
+            .unwrap();
+        restored
+            .apply(record.lsn.raw(), record.timestamp_ns, &payload)
+            .unwrap();
+        assert!(!exists(&restored, id));
+        assert_eq!(
+            restored
+                .read_txn()
+                .unwrap()
+                .open_table(SLOT_VERSIONS_TABLE)
+                .unwrap()
+                .get(id.slot())
+                .unwrap()
+                .unwrap()
+                .value(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_append_keeps_the_memory_excluded_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, drain) = channel_wal_sink();
+        let writer = writer(&dir).with_wal_sink(sink);
+        let id = MemoryId::pack(0, 15, 1);
+        let db = seed(&writer, id);
+        let mut future = Box::pin(writer.reclaim_memory(id, 20));
+        assert!(futures_lite::future::poll_once(&mut future).await.is_none());
+        let msg = drain.recv_async().await.unwrap();
+        writer.redb_committed_watermark().reserve(1, 1);
+        drop(future);
+        assert!(exists(&db, id));
+        assert!(msg.reply.send(Ok(vec![Lsn(1)])).is_err());
+        assert!(writer
+            .reserve_memory_lifecycle(std::iter::once(id))
+            .is_err());
+        assert_eq!(writer.redb_committed_watermark().load(), 0);
+        let payload = WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap();
+        db.apply(1, 30, &payload).unwrap();
+        assert!(!exists(&db, id));
+    }
+
+    #[tokio::test]
+    async fn apply_failure_after_durability_blocks_checkpoint_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, drain) = channel_wal_sink();
+        let writer = writer(&dir).with_wal_sink(sink);
+        let id = MemoryId::pack(0, 19, 1);
+        let db = seed(&writer, id);
+        // Inject an apply failure late in the primary transaction, after the
+        // code has attempted row deletion, by damaging the text table schema.
+        let wrong_texts = redb::TableDefinition::<u64, u64>::new("texts");
+        {
+            let txn = db.write_txn().unwrap();
+            txn.delete_table(brain_metadata::tables::text::TEXTS_TABLE)
+                .unwrap();
+            txn.open_table(wrong_texts).unwrap().insert(1, 1).unwrap();
+            txn.commit().unwrap();
+        }
+        let barrier = async {
+            let msg = drain.recv_async().await.unwrap();
+            writer.redb_committed_watermark().reserve(1, 1);
+            msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
+            WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap()
+        };
+        let (result, payload) =
+            futures_lite::future::zip(writer.reclaim_memory(id, 20), barrier).await;
+        assert!(result.is_err());
+        assert!(
+            exists(&db, id),
+            "primary transaction must roll back all deletions"
+        );
+        writer.redb_committed_watermark().reserve(2, 2);
+        writer.redb_committed_watermark().commit(2, 2);
+        assert_eq!(writer.redb_committed_watermark().load(), 0);
+        assert!(writer
+            .reserve_memory_lifecycle(std::iter::once(id))
+            .is_err());
+        // Repair the injected schema failure and replay the already durable
+        // decision, as recovery would do after restart.
+        {
+            let txn = db.write_txn().unwrap();
+            txn.delete_table(wrong_texts).unwrap();
+            txn.open_table(brain_metadata::tables::text::TEXTS_TABLE)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        db.apply(1, 30, &payload).unwrap();
+        assert!(!exists(&db, id));
+    }
+}

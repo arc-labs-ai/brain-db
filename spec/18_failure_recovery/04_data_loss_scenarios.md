@@ -73,9 +73,9 @@ Brain's safeguards here are thin and should not be over-read: there is no confir
 
 A soft FORGET is reversible during the grace window — 7 days at the shipped default (`DEFAULT_FORGET_GRACE`, `crates/brain-workers/src/workers/slot_reclaim.rs:64-66`) — through the admin route `POST /v1/memories/{id}/restore?namespace=<name>`. There is no `UNFORGET` wire verb.
 
-After the window, the slot-reclamation worker deletes the memory's redb rows: the `MEMORIES` row, its adjacent edges, the plaintext in `TEXTS`, and the write-artifact bundle holding the embedding and derived graph, one write transaction per memory.
+After the window, the slot-reclamation worker logs a Reclaim decision before deleting the memory's redb rows: the `MEMORIES` row, its adjacent edges, the plaintext in `TEXTS`, and the write-artifact bundle holding the embedding and derived graph, one write transaction per memory.
 
-**It is not an arena GC.** Reclamation never touches the arena and never frees a slot for reuse: slot ids are **retired, not recycled**, and what it writes instead is the slot's next version into `SLOT_VERSIONS`, so a restart cannot hand the next ENCODE the id of the reclaimed memory (`crates/brain-workers/src/workers/slot_reclaim.rs:11-27`).
+**It is not an arena GC.** Reclamation never touches the arena and never frees a slot for reuse: slot ids are **retired, not recycled**, and what it writes instead is the slot's next version into `SLOT_VERSIONS`, while the independent persisted cursor prevents slot reissue (`crates/brain-workers/src/workers/slot_reclaim.rs:11-27`).
 
 Loss: as intended; the FORGET was a delete.
 
@@ -83,7 +83,7 @@ Recovery: not possible after the window, unless a snapshot predating reclamation
 
 ## 7. Scenario 6: Hard FORGET
 
-Hard FORGET acts immediately on the two at-rest copies of the plaintext-derived data: it drops the `TEXTS` row and the artifact bundle in the same transaction as the tombstone, and zeroes the arena slot's floats at the shard/storage boundary (`crates/brain-ops/src/apply/memory.rs:305-334`, `crates/brain-storage/src/arena/file.rs:504-515`). The arena write is the one live write that reaches the arena at all, and it exists precisely so the embedding is not recoverable from the file while waiting for a restart.
+Hard FORGET atomically removes sealed text, embedding and artifact rows with its hard tombstone, and marks matching occupied arena metadata. The arena has no embedding copy. Replay repeats these logical effects; historical file-copy erasure is a separate contract.
 
 **There is no `force_reclaim_now` field.** `ForgetRequest` carries `memory_id`, `mode`, `request_id`, `txn_id` and `act_as`, and nothing else (`crates/brain-protocol/src/ops/memory.rs:365-379`). So a hard FORGET does not shorten the grace window: the remaining rows go when reclamation reaches them, and the only control over that is the worker's interval.
 

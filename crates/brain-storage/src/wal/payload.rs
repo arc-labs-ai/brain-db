@@ -263,6 +263,23 @@ pub struct ReclaimPayload {
     pub memory_id: MemoryId,
 }
 
+impl ReclaimPayload {
+    /// Validate that this retirement identifies one exact departing occupant.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.slot_id != self.memory_id.slot() || self.old_version != self.memory_id.version() {
+            return Err("Reclaim slot/version does not match its MemoryId");
+        }
+        if self
+            .old_version
+            .checked_add(1)
+            .is_none_or(|next| self.new_version < next)
+        {
+            return Err("Reclaim must advance the departing occupant's version without overflow");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidatePayload {
     pub new_memory_id: MemoryId,

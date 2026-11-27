@@ -2,11 +2,13 @@
 
 How Brain handles data corruption — detection, mitigation, and recovery.
 
-> **Which store is authoritative decides every procedure here.** redb holds the authoritative state: memory rows, texts, the graph, and the durable full-precision embedding in `memory_vectors`. The arena is **not** a second copy of that: the live encode path never writes it, so it holds only what a previous startup's WAL replay put there, and it is read once per restart to rebuild the memory HNSW. A recovery plan that treats the arena as the source of truth for vectors will come up missing every memory written since the last restart.
+> **redb holds authoritative memory rows and sealed payloads.** The arena
+> contains 64-byte metadata slots and cannot recover text, vectors or graph
+> content. Both boot and runtime memory-index rebuilds read redb.
 
 ## 1. The corruption types
 
-- **Arena corruption**: a slot's vector or metadata bytes are wrong. **Not detected** — see §2.
+- **Arena corruption**: a slot's metadata bytes are wrong. **Not detected** — see §2.
 - **WAL corruption**: a record's CRC fails. Detected on decode.
 - **Arena header corruption**: the file header's CRC fails. Detected on open.
 - **Metadata corruption**: redb's internal checks fail on open, or rkyv validation fails on a row read — which **panics**.
@@ -16,13 +18,17 @@ How Brain handles data corruption — detection, mitigation, and recovery.
 
 ### Arena
 
-Each slot carries a `metadata_crc32c` at byte offset 40, covering the 1536 vector bytes plus the metadata that precedes the field — not the field itself and not the reserved tail. Every write refreshes it (`crates/brain-storage/src/arena/slot.rs:14-22,175-196`).
+Each 64-byte slot carries CRC32C at offset 40, computed over bytes `[0..40]`.
+The CRC field and 20-byte reserved tail are excluded. Writes refresh it,
+but `Slot::is_valid` has no production caller. Allocator reads of flags and
+versions do not validate it. No HNSW rebuild or by-slot lookup reads vectors
+from the arena.
 
-**Nothing verifies it.** `Slot::is_valid` exists and is correct, and has **no production call site**: every arena read path — the startup HNSW rebuild scan and the by-slot vector lookup — skips verification, so a corrupt slot is **served, not rejected** (`crates/brain-storage/src/arena/slot.rs:198-206`). Only tests call it.
-
-So a flipped bit inside an arena slot surfaces as a wrong vector in the memory HNSW after the next restart, with nothing logged and no error returned. The detection that *is* live one level up is the file **header** CRC, checked on open, which covers the geometry fields and refuses the file on a mismatch (`crates/brain-storage/src/arena/file.rs:347-372`).
-
-The blast radius is bounded by what the arena is for: it is read once per restart to rebuild the memory HNSW, and the full-precision embedding's durable home is redb. So a corrupt slot costs one memory's ranking quality until the next rebuild from redb, and costs nothing stored.
+Header CRC verification is separate and mandatory at open. It protects the
+format, dimension, stride and capacity fields. Slot corruption may affect
+bookkeeping or the hard-forget marker's version guard; it does not become
+an index embedding. Restart replays only the uncheckpointed tail and is not
+a complete arena verification or repair pass.
 
 ### WAL
 
@@ -44,17 +50,11 @@ So a structurally corrupt HNSW is detected by its symptoms — implausible resul
 
 ## 3. Response: arena slot corruption
 
-**Brain does nothing, because nothing notices** (§2). There is no corrupt-slot flag in metadata, no `SlotCorruption` error, no log line and no alert: the slot is read and used.
-
-What recovers from it is the ordinary rebuild path rather than a corruption response. A runtime rebuild of the memory HNSW reads **redb**, not the arena, so it replaces a graph built from a corrupt slot with one built from the durable vector:
-
-```bash
-curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild-ann?shard=0'
-```
-
-The operator's judgement is therefore about the cause, not about the data: a slot corrupting in the arena is a hardware signal worth chasing, and the memory itself was never at risk.
-
-The property worth wanting here — verify the slot CRC on the read paths, treat a mismatch as a missing slot, and log it — is a gap, not a behaviour to document as present.
+No automatic slot scrub or repair is implemented. Preserve the damaged file
+for investigation and use a compatible verified snapshot when restoration is
+necessary. An ANN rebuild reads redb and cannot repair arena metadata.
+Deleting the arena and running ordinary recovery is insufficient when the
+checkpoint skips older records or retention has pruned them.
 
 ## 4. Response: WAL corruption
 
@@ -148,15 +148,13 @@ That is the source of the RPO. Everything written after N is gone, including the
 
 So recovering *past* a snapshot means not restoring it. Keeping the corrupt shard's own WAL and replaying it up to a chosen LSN — stopping short of the bad record — is offline data-file surgery against a stopped shard, outside the admin HTTP surface. **No tool ships for it.** Until one does, it is a manual, engineering-supervised procedure, and the trade it makes is explicit: everything from the bad record onward is lost.
 
-## 10. The "rebuild from arena" fallback
+## 10. The arena cannot rebuild the metadata store
 
-If metadata is corrupt but the arena is intact, the arena holds vectors with embedded slot metadata, and in principle a procedure could scan it and reconstruct redb rows from them.
-
-**No tool ships for this.** It would be offline data-file surgery against a stopped shard, outside the admin HTTP surface, bounded by arena scan time.
-
-Before planning around it, know what the arena actually contains. **The live encode path never writes it.** It is populated by WAL recovery at startup, so it holds exactly the memories some previous startup replayed — and **nothing written since that startup**. A from-arena reconstruction on a shard that has been up for a week recovers the state it booted with, not the week's writes. Those live in redb (the corrupt store) and in the WAL, which is why §11 is the better of the two bad options whenever the WAL is readable.
-
-What is reconstructable from the arena at all: vectors and slot metadata, for memories it holds. Text, edges, statements, entities and relations are redb-only and are not in the arena in any form.
+The arena contains slot flags, versions, fingerprints and timestamps only.
+It holds no plaintext or ciphertext embeddings, text, edges, statements,
+entities or relations. An intact arena is not a recovery copy of redb and
+cannot reconstruct its memory payloads. There is no from-arena recovery tool.
+Use a verified compatible snapshot and available WAL history instead.
 
 ## 11. The "rebuild from WAL"
 
@@ -167,7 +165,7 @@ If both metadata and arena are damaged but WAL is intact:
 
 This is the more complete of the two, because the WAL records every write rather than the subset a past startup materialized — and it is what ordinary startup recovery already does, which is why the apply path for it exists and is tested. What does not ship is a tool to drive it against a damaged data directory with a chosen stopping point.
 
-So, like §10, it is offline data-file surgery against a stopped shard, outside the admin HTTP surface: a manual, engineering-supervised operation, slower than from-arena and bounded by WAL size. Its reach is limited to the segments still on disk. The WAL has a compiled total-bytes checkpoint threshold of **1 GiB per shard**: `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with a hardcoded `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are hardcoded and the threshold is not configurable today. The live `[shard] wal_segment_size_bytes` setting controls rollover size independently. Rollover above the threshold forces a checkpoint; it is not a strict disk ceiling, and a failed checkpoint leaves the WAL over the threshold until a later retry succeeds. Retention deletes non-active segments whose last LSN is below `durable_lsn`, with `retention_extra_lsns = 0` in every deployment. The highest-sequence active segment is never deleted and remains indefinitely if no rollover occurs. This provides no guaranteed time window of recovery history.
+So, like §10, it is offline data-file surgery against a stopped shard, outside the admin HTTP surface: a manual, engineering-supervised operation, bounded by available WAL size. Its reach is limited to the segments still on disk. The WAL has a compiled total-bytes checkpoint threshold of **1 GiB per shard**: `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with a hardcoded `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are hardcoded and the threshold is not configurable today. The live `[shard] wal_segment_size_bytes` setting controls rollover size independently. Rollover above the threshold forces a checkpoint; it is not a strict disk ceiling, and a failed checkpoint leaves the WAL over the threshold until a later retry succeeds. Retention deletes non-active segments whose last LSN is below `durable_lsn`, with `retention_extra_lsns = 0` in every deployment. The highest-sequence active segment is never deleted and remains indefinitely if no rollover occurs. This provides no guaranteed time window of recovery history.
 
 ## 12. The "no recovery" worst case
 

@@ -70,13 +70,25 @@ struct Fixture {
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
 
-    let fx = brain_workers::test_support::shard_fixture(
-        tempdir.path(),
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
+    build_fixture_at(tempdir, None)
+}
+
+fn build_fixture_at(
+    tempdir: tempfile::TempDir,
+    sink: Option<Arc<dyn brain_ops::writer::WalSink>>,
+) -> Fixture {
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let mut writer = brain_ops::RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
+    if let Some(sink) = sink {
+        writer = writer.with_wal_sink(sink);
+    }
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
+        Arc::new(MockDispatcher),
+        Arc::new(writer),
     );
-    // The store the sweep reaches, not the shard store.
-    let metadata = fx.tenant.clone();
-    let executor = fx.executor;
+    let metadata = brain_workers::test_support::tenant_store(&executor);
 
     Fixture {
         ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
@@ -93,9 +105,7 @@ fn now_unix_nanos() -> u64 {
 }
 
 fn make_id(slot: u64) -> MemoryId {
-    let mut b = [0u8; 16];
-    b[8..16].copy_from_slice(&slot.to_be_bytes());
-    MemoryId::from_be_bytes(b)
+    MemoryId::pack(brain_core::NamespaceId::SYSTEM.raw(), slot, 1)
 }
 
 fn seed_memory(
@@ -224,6 +234,107 @@ fn tombstoned_past_grace_is_reclaimed() {
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, id));
+    });
+}
+
+#[test]
+fn worker_reclaim_survives_real_wal_recovery_over_an_older_snapshot() {
+    glommio_run(|| async {
+        use brain_core::NamespaceId;
+        use brain_storage::recovery::{MetadataSink, RecoverySinks, SinkRouteError};
+        use brain_storage::wal::payload::PhaseBodyRecord;
+        use brain_storage::wal::wal::Wal;
+
+        struct Snapshot(SharedMetadataDb);
+        impl RecoverySinks for Snapshot {
+            fn durable_lsn(&self) -> u64 {
+                0
+            }
+            fn namespace_sink(
+                &self,
+                namespace: NamespaceId,
+            ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+                assert_eq!(namespace, NamespaceId::SYSTEM);
+                Ok(self.0.clone())
+            }
+            fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+                self.0.clone()
+            }
+            fn phase_body_namespace(
+                &self,
+                _: &PhaseBodyRecord,
+            ) -> Result<NamespaceId, SinkRouteError> {
+                panic!("reclaim test emits no opaque phase bodies")
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let wal_dir = tempdir.path().join("wal");
+        let uuid = [0xC3; 16];
+        let wal = Wal::create(&wal_dir, uuid).await.unwrap();
+        let (sink, drain) = brain_ops::writer::channel_wal_sink();
+        let fix = build_fixture_at(tempdir, Some(sink));
+        let ts = now_unix_nanos() - 8 * DAY_NS;
+        let id = seed_memory(&fix.metadata, 17, Some(ts));
+
+        // A checkpoint predating reclaim still holds the row and cache aids.
+        let snapshot = build_fixture();
+        assert_eq!(seed_memory(&snapshot.metadata, 17, Some(ts)), id);
+        seed_hype_vectors(&snapshot.metadata, id, 1);
+        let writer = fix
+            .ctx
+            .executor
+            .writer
+            .as_any()
+            .downcast_ref::<brain_ops::RealWriterHandle>()
+            .unwrap();
+        let barrier = async {
+            let msg = drain.recv_async().await.unwrap();
+            assert!(memory_exists(&fix.metadata, id));
+            assert_eq!(
+                msg.records[0].kind,
+                brain_storage::wal::kinds::WalRecordKind::Reclaim
+            );
+            let lsns = wal.append_many(msg.records).await.unwrap();
+            writer
+                .redb_committed_watermark()
+                .reserve(lsns[0].raw(), lsns[0].raw());
+            msg.reply.send(Ok(lsns)).unwrap();
+        };
+        let worker = SlotReclamationWorker::new();
+        let (processed, ()) =
+            futures_lite::future::zip(run_one(&worker, fix.ctx.clone()), barrier).await;
+        assert_eq!(processed.unwrap(), 1);
+        assert!(!memory_exists(&fix.metadata, id));
+        wal.shutdown().await.unwrap();
+
+        let mut arena = brain_storage::arena::file::ArenaFile::open(
+            snapshot._tempdir.path().join("arena.bin"),
+            uuid,
+            32,
+        )
+        .unwrap();
+        let sinks = Snapshot(snapshot.metadata.clone());
+        for _ in 0..2 {
+            brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sinks).unwrap();
+            assert!(!memory_exists(&snapshot.metadata, id));
+            assert!(!has_hype_vectors(&snapshot.metadata, id));
+            assert_eq!(
+                arena.slot(id.slot()).metadata.slot_version,
+                id.version() + 1
+            );
+            assert!(!arena.slot(id.slot()).is_occupied());
+            let txn = snapshot.metadata.read_txn().unwrap();
+            assert_eq!(
+                txn.open_table(brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE)
+                    .unwrap()
+                    .get(id.slot())
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                id.version() + 1
+            );
+        }
     });
 }
 

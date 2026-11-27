@@ -86,20 +86,21 @@ The arena is mmap'd; resident memory tracks the working set, not the total store
 
 ### 3.1 Sizing exercise
 
-A typical sizing exercise for a single shard:
+A one-million-slot arena is exactly `4096 + 1_000_000*64 = 64,004,096`
+bytes. Its 64-byte records contain metadata only. For one million active
+1024-dimensional memories, embeddings add 4,096,000,000 plaintext bytes
+before redb sealing/row overhead, plus HNSW's own resident vector copies and
+graph. Text, edges, lexical indexes, WAL and snapshots add separate costs.
 
-- 1 million memories per shard at 1600 bytes per slot (vector + flags + padding) = ~1.5 GiB on disk.
-- HNSW index overhead ≈ 30% of arena size = ~500 MiB on disk.
-- Working set, with ~10% of memories hot, ≈ 200 MiB resident per shard.
-- Per-connection state ≈ 2–4 KiB (one Glommio task plus session buffers).
-
-For a node serving 100 shards (100M total memories), expect ~20 GiB resident memory at warm steady state. This sizing puts a solid commodity server (64 GiB RAM, 32 cores) in the comfortable zone for ~100 shards with substantial headroom.
+Arena size is therefore not a proxy for corpus size or HNSW RAM. Provision
+against measured active-set residency, payload sizes and retained snapshots;
+no node-wide resident-memory target follows from the arena arithmetic alone.
 
 ### 3.2 The page cache is your friend
 
 mmap delegates working-set management to the OS page cache. This works well for our access pattern:
 
-- HNSW search jumps to candidate slots, which are read into the page cache on first access.
+- HNSW search accesses index-owned vectors in RAM. The page cache backs redb reads and the metadata arena; queries do not fetch arena vectors.
 - Repeated accesses (hot memories) stay resident.
 - Cold memories age out under memory pressure.
 
@@ -188,18 +189,17 @@ Per shard, disk usage is approximately:
 ```
 disk = arena_size + active_wal_size + checkpointed_wal_size + snapshots
 
-For 1M memories at 1600 bytes/slot:
-arena_size              ≈ 1.6 GiB
-active_wal_size         ≈ 256 MiB (default segment size)
-HNSW index              ≈ 0.5 GiB
-metadata (redb)         ≈ 0.1 GiB
-snapshots (configurable retention) ≈ 1× current state per snapshot generation
-
-Total per shard, working: ~2.5 GiB
-With 7 daily snapshots:    ~20 GiB
+For 1M capacity slots:
+arena_size = 64,004,096 bytes exactly
+sealed vectors, text, graph rows, indexes = workload-dependent
+WAL and snapshots = retained-log and snapshot policy dependent
 ```
 
-For sizing: budget 20 GiB per million memories at production retention.
+Arena stride is independent of embedding width and text length. At 1024 f32
+lanes, each embedding has 4096 plaintext bytes before sealing; count this in
+redb and count the HNSW-owned vector copies separately for RAM. The arena is
+not another embedding copy. Budget snapshot headroom according to actual
+retained bundles and filesystem sharing, not a presumed retention policy.
 
 ---
 

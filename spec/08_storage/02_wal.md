@@ -308,13 +308,18 @@ struct EncodePayload {
     kind: MemoryKind,                // Episodic / Semantic / Consolidated
     salience_initial: f32,
     embedding_model_fp: [u8; 16],
-    text: String,                    // length-prefixed UTF-8
-    vector: Vec<f32>,                // u16 dim prefix, then the floats; empty = excluded
+    sealed_text: Vec<u8>,            // u32 byte length + opaque sealed payload
+    text_len: u32,                   // plaintext length, without opening the seal
+    sealed_vector: Vec<u8>,          // u32 byte length + opaque sealed payload
+    vector_dims: u16,                // plaintext element count; zero when absent
     edges: Vec<EdgePayload>,         // always count-prefixed
     request_hash: [u8; 32],          // BLAKE3 of the canonical request body
     response_payload: Vec<u8>,       // rkyv of the original EncodeResponse
     deduplicate: bool,
     occurred_at_unix_nanos: Option<u64>,
+    subject: Option<[u8; 16]>,
+    tier: u8,
+    content_hash: Option<[u8; 32]>,
 }
 ```
 
@@ -325,9 +330,18 @@ Four of those fields exist because recovery would otherwise silently lose someth
 - **`deduplicate`.** Tells replay whether to reinsert the `fingerprints` row and stamp the memory's back-reference. False for an ordinary ENCODE, so the dedup index stays untouched.
 - **`occurred_at_unix_nanos`.** Client event time. Without it replay would rebuild the row with `None` and lose the caller's timeline.
 
-The vector is carried by a `u16` dimension prefix followed by the floats, capped at `VECTOR_DIMS_MAX = 4096` elements. The prefix is what makes the file format forward-compatible with a larger model; a prefix of `0` means "no vector". `Consolidate` and `MigrateEmbedding` use the same encoding.
+Text and embedding payloads are sealed before WAL append. Each travels as
+a `u32` byte length followed by opaque sealed bytes; replay copies them to
+redb without opening or re-sealing them. The embedding is a little-endian
+f32 run before sealing, with its plaintext element count carried separately
+as `vector_dims`. An absent vector has zero dimensions. Replay validates a
+present vector against `brain_core::VECTOR_DIM` (1024); slot width is always
+64 bytes and does not depend on that count.
 
-**Nothing excludes the vector.** There is no `FLAG_INCLUDE_VECTOR`, no `FLAG_INCLUDE_EDGES` and no configuration option: the writer always encodes the vector, and the empty-`Vec` case is a decode-side possibility rather than a mode a deployment can select. The ~1.5 KB per encode it costs is what makes the WAL self-sufficient — and since the arena is filled *only* by replay, a WAL without the vector would leave the arena permanently empty.
+The source text length, subject, trust tier and optional dedup hash are pinned
+in the record because replay cannot infer them from ciphertext or current
+credentials. Consolidate and MigrateEmbedding use the same sealed-payload
+framing. No record kind may materialize its embedding in the arena.
 
 ### 6. FORGET record payload
 
@@ -403,18 +417,62 @@ struct ReclaimPayload {
 
 `memory_id` is carried so the metadata sink can delete the reclaimed memory's row by primary key in O(1) instead of scanning the `memories` table.
 
-A RECLAIM record says the slot's **occupant is gone and its version has moved past the departed one**, not that the slot was reused. Slot indexes are retired rather than recycled, so no later memory takes that index while the process is up ([`01_arena.md`](01_arena.md) §10 under Overview). What the record guarantees is that the old `MemoryId` can never identify anything again.
+The grace-expiry worker produces RECLAIM through the shard writer before
+teardown. The payload is exactly 32 bytes; framing adds a 32-byte header and
+8-byte footer, for a 72-byte logical record before batching or I/O overhead.
+
+The apply contract is:
+
+- `slot_id == memory_id.slot()` and `old_version == memory_id.version()`.
+- `old_version + 1` must be representable and `new_version` must be at least
+  that value. Live admission selects `max(stored_version, old_version) + 1`
+  before append; exhausted candidates are skipped without a record.
+- The full MemoryId supplies namespace routing and the exact primary key.
+  No vector, text, key or edge list is included. The accepted decision is
+  replayed without recalculating grace from recovery wall-clock time.
+- Primary row, scope membership, sealed payload, adjacent-edge, evidence and
+  undo cleanup commits atomically with `max(stored_version, new_version)` in
+  the owning namespace store. Repeating apply does not increment again.
+  An absent primary row still receives idempotent by-ID cleanup and monotonic
+  retirement; scoped cleanup uses the row when it exists.
+- Derived HyPE aids are deleted in their separate cache transaction after
+  primary commit, on live apply and replay. The writer marks the LSN committed
+  only after both phases succeed.
+- Arena replay MUST preserve an occupied slot above `old_version`, and any
+  slot above `new_version`. Otherwise it raises the version monotonically,
+  clears flags, stamps the record time and refreshes the metadata-only CRC.
+
+Restore and Forget contend with reclamation through a per-memory lifecycle
+reservation acquired before WAL append. Cached successful retries remain
+available before contention checks. Reclaim skips a busy memory; a new
+Restore/Forget submission for it returns Conflict without appending.
+
+Once reclaim starts its append, cancellation or failure conservatively keeps
+the memory reserved until restart, even when durability is uncertain. A
+WAL-durable but unapplied record remains outstanding in the committed
+watermark; the drain MUST NOT abandon it because the reply receiver vanished.
+Recovery completes the decision before the shard serves again. There is no
+in-process retry promise for an interrupted accepted reclaim.
+
+RECLAIM retires an occupant; it does not authorize slot recycling. The
+persistent shard-wide slot cursor and witness survive deletion. This
+contract assumes the primary teardown remains one transaction: splitting it
+would require storing scope independently of the deleted row.
 
 ### 11. CONSOLIDATE record payload
 
 ```
-struct ConsolidateRecord {
-    new_memory_id: MemoryId,         // The new Consolidated memory
-    source_memory_ids: Vec<MemoryId>, // The episodic memories consolidated
-    text_length: u32,
-    text: [u8; text_length],
-    vector: [f32; 384],
+struct ConsolidatePayload {
+    new_memory_id: MemoryId,
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    source_memory_ids: Vec<MemoryId>,
+    sealed_text: Vec<u8>,
+    text_len: u32,
+    sealed_vector: Vec<u8>,
+    vector_dims: u16,
     embedding_model_fp: [u8; 16],
+    tier: u8,
 }
 ```
 
@@ -485,13 +543,17 @@ struct CheckpointEndRecord {
 ```
 struct MigrateEmbeddingPayload {
     memory_id: MemoryId,
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    subject: Option<[u8; 16]>,
     old_fingerprint: [u8; 16],
     new_fingerprint: [u8; 16],
-    new_vector: Vec<f32>,            // u16 dim prefix, as in ENCODE
+    sealed_vector: Vec<u8>,
+    vector_dims: u16,
 }
 ```
 
-The record kind, its payload type and its decoder all exist, and **no producer writes one.** There is no migration worker ([`../07_embedding/06_migration.md`](../07_embedding/06_migration.md)); the only live code that touches the shape is recovery's apply for it, which clears the memory row's `STALE` flag — a flag nothing sets. The frame is reserved capacity, not a path.
+The record kind, its payload type and its decoder all exist, and **no producer writes one.** There is no migration worker ([`../07_embedding/06_migration.md`](../07_embedding/06_migration.md)); recovery copies its sealed vector to redb, updates model provenance and clears the row's `STALE` flag. The arena helper `update_slot_embedding_fingerprint` changes only fingerprint, timestamp and CRC; it writes no vector. The frame is reserved capacity, not a path.
 
 ### 17. Record alignment
 
@@ -517,7 +579,7 @@ The cap is enforced as a fail-stop, not as a graceful rejection: `WalRecord::enc
 
 In practice:
 
-- ENCODE records are a few KiB, dominated by the 1536-byte vector plus the text and the stored response payload.
+- ENCODE records are a few KiB, including the sealed 4096-byte plaintext embedding plus the text and the stored response payload.
 - CONSOLIDATE records are larger: several source ids, the summary text, and a vector.
 - Other kinds are much smaller.
 

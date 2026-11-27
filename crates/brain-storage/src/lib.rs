@@ -3,7 +3,7 @@
 //! The durable storage layer: a memory-mapped vector arena and a
 //! write-ahead log (WAL).
 //!
-//! - **Arena**: 4160-byte slots (4096 vector + 64 metadata), 64-byte
+//! - **Arena**: 64-byte metadata-only slots, 64-byte
 //!   aligned, behind a 4096-byte header. Per-slot CRC32C, refreshed on
 //!   every write and never verified on read. The arena is populated only
 //!   by WAL recovery — the live write path keeps a memory's vector in the
@@ -80,6 +80,6 @@ mod tests {
     #[test]
     fn reported_slot_size_is_the_arena_layout() {
         assert_eq!(SLOT_SIZE_BYTES, crate::arena::slot::SLOT_SIZE);
-        assert_eq!(SLOT_SIZE_BYTES, 4160);
+        assert_eq!(SLOT_SIZE_BYTES, 64);
     }
 }

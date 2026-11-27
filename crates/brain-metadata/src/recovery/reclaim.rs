@@ -55,11 +55,11 @@ use super::memory::copy_sealed_into;
 use super::transient;
 
 impl MetadataDb {
-    pub(super) fn apply_reclaim(
-        &self,
-        lsn: u64,
-        p: &ReclaimPayload,
-    ) -> Result<(), MetadataSinkError> {
+    /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
+    /// The row removal and retirement commit together; repeated application is safe.
+    pub fn apply_reclaim(&self, lsn: u64, p: &ReclaimPayload) -> Result<(), MetadataSinkError> {
+        p.validate()
+            .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
             // O(1) delete: `ReclaimPayload.memory_id` carries the row's
@@ -81,19 +81,13 @@ impl MetadataDb {
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
 
-                // The write-artifact bundle and the embedding leave with the
-                // row. Both are keyed on the full MemoryId, version included,
-                // so a row left here is addressable by nothing and collected
-                // by nothing: reclamation enumerates memory rows, a space
-                // purge proves ownership from the memory row, and erasure
-                // destroys keys rather than rows. Neither removal needs a
-                // key — an absence is not a read.
-                memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
-                memory_payload::remove_vector(&wtxn, p.memory_id).map_err(transient)?;
-                purge_adjacent_edges(&wtxn, p.memory_id)?;
                 strip_evidence_rows(&wtxn, namespace_id, space_id_bytes, p.memory_id)?;
-                strip_undo_rows(&wtxn, p.memory_id)?;
             }
+            // By-id cleanup is safe even if a prior apply already removed the row.
+            memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
+            memory_payload::remove_vector(&wtxn, p.memory_id).map_err(transient)?;
+            purge_adjacent_edges(&wtxn, p.memory_id)?;
+            strip_undo_rows(&wtxn, p.memory_id)?;
             {
                 let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
                 texts.remove(&key).map_err(transient)?;
@@ -114,6 +108,13 @@ impl MetadataDb {
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
+        // Aids are derived, but replay also completes the post-commit cleanup.
+        // On failure the caller must not publish this record as applied.
+        if let Some(aids) = self.aids() {
+            let txn = aids.write_txn().map_err(transient)?;
+            crate::hype_vectors_delete_memory(&txn, p.memory_id).map_err(transient)?;
+            txn.commit().map_err(transient)?;
+        }
         Ok(())
     }
 

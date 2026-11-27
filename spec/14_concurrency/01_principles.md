@@ -41,7 +41,7 @@ Readers operate on stable views:
 - redb read transactions: a consistent snapshot. The decode is a deserialization, not a zero-copy view.
 - `ArcSwap.load()` on the index: a stable reference to one published generation; it is immutable for as long as the reader holds it.
 
-The arena is not on this list, because it is not on the read path: in production it is read exactly once per restart, to rebuild the index. The one live write that reaches it is a hard `forget` zeroing a slot's floats.
+The arena is not a vector read source: it holds 64-byte slot metadata only. Allocator bookkeeping reads flags and versions; live hard FORGET can mark an occupied matching-version slot. Boot and runtime index rebuilds resolve sealed vectors from redb.
 
 The writer may be modifying things, but the reader's specific view is frozen.
 

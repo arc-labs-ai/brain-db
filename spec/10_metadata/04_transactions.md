@@ -113,7 +113,7 @@ An ENCODE goes through four synchronous phases before the ack — validate, embe
 
 The idempotency stamp sharing the wtxn is the other half of that: a crash between "phases applied" and "idempotency stamped" is impossible, because either both commit or neither does.
 
-**There is no arena write on this path.** The live encode path never touches the arena; the arena's only vector writer is WAL replay during recovery, which is what makes it the boot-time image of the durable set and stale by this run's writes thereafter ([09.06](../09_indexing/06_persistence.md) §2a). The one live write that does reach the arena is a **hard** FORGET, which zeroes the slot's 384 floats so a plaintext-derived embedding is not recoverable from the file without waiting for a restart.
+**Live ENCODE does not write the arena.** It persists sealed payloads in redb and obtains the slot ID from a durably reserved cursor run. Recovery writes arena metadata only. Hard FORGET marks an occupied matching-version slot; neither path copies or zeroes an arena vector because no such region exists.
 
 Steps 4–5 happen after the durability barrier. A crash between them loses the redb commit, and recovery replays the WAL record to redo it — and to populate the arena.
 

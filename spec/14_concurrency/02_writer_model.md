@@ -92,7 +92,10 @@ The writer handle is the single source of truth for shard state. Other tasks obs
 
 Nothing modifies the canonical state except through the writer handle. There are caches and derived structures, but they all derive from what it has produced.
 
-Note which store is canonical for a memory's vector while the process is up: redb, not the arena. The live write path puts the write-time vector in redb and never writes it into an arena slot; the arena is filled by replay ([`../08_storage/03_write_path.md`](../08_storage/03_write_path.md) §5). A runtime index rebuild must therefore read redb — rebuilding from the arena would silently drop every memory encoded in the current run.
+Memory vectors are sealed in redb throughout live writes and replay. Both
+boot and runtime HNSW rebuilds read the complete active set through the keyed
+redb adapters. The arena carries 64-byte metadata slots only; it cannot
+supply vectors to an index rebuild.
 
 ## 8. The cross-task communication
 
@@ -177,14 +180,33 @@ The mechanism:
 
 - The WAL drain **reserves** each writer batch's inclusive LSN range as the LSNs are assigned. The drain is sequential, so reservations arrive in ascending order and the queue's front is the minimum outstanding LSN.
 - After a successful `commit()`, the write **commits** its range: the range leaves the outstanding queue and raises the highest-committed mark.
-- A write that fails anywhere after its records are durable **abandons** its range, released by a `Drop` guard so a cancelled or early-returning future cannot pin the frontier forever.
+- An ordinary submitted Write that fails after its records are durable **abandons** its range, released by a `Drop` guard so a cancelled or early-returning future cannot pin the frontier forever.
 - The published frontier is `min(highest_committed, front.first - 1)`, or `highest_committed` when nothing is outstanding.
 
 Three sources of LSNs never reach a redb commit, and none of them may be left holding a reservation — a reservation that nothing resolves would hold the frontier down for the life of the shard:
 
 - **Checkpoint records.** `CHECKPOINT_BEGIN` / `CHECKPOINT_END` are appended directly by the checkpoint path and mutate no redb state, so they are never reserved at all.
 - **Subscribe-event records.** Change-feed events ride the WAL under the same record kinds as durable writes, distinguished by a flag. The drain reserves a batch only when every record in it is unflagged, so these are never reserved either. Recovery skips them on the same flag.
-- **Writes that fail before commit.** These *are* reserved — the failure happens after the LSNs are assigned — and are then abandoned by the `Drop` guard. A later real commit closes the prefix across the gap, which matches recovery's treatment of the failed write. The drain abandons the range itself if the submitting task has disappeared before it could be handed the LSNs, since nothing would otherwise resolve it.
+- **Ordinary Writes that fail before commit.** These *are* reserved — the failure happens after the LSNs are assigned — and are then abandoned by the `Drop` guard. A later real commit closes the prefix across the gap, which matches recovery's treatment of the failed write. The drain abandons an ordinary Write range when its reply receiver disappears. Reclaim ranges are explicitly excluded from that abandonment.
+
+### Reclamation and memory lifecycle ordering
+
+Background slot reclamation uses `RealWriterHandle::reclaim_memory`, not the
+ordinary Write failure guard. A durable Reclaim MUST remain outstanding after
+apply failure or submit cancellation; later commits cannot advance the
+watermark past it. The server drain keeps the reservation when its reply
+receiver disappears. Successful primary teardown and aid-cache cleanup commit
+the LSN together from the writer's perspective; recovery finishes interrupted
+decisions on restart.
+
+Reclaim, RestoreMemory and memory Tombstone submissions share a per-memory
+lifecycle set. The reservation is acquired before WAL append, after cached
+successful retry lookup. New Restore/Forget contention returns Conflict
+without appending; reclaim contention skips the candidate. A reclaim retains
+its lifecycle entry conservatively from the start of append on cancellation
+or failure, even if WAL durability is uncertain. No database transaction or
+mutex guard spans the append await. No in-process completion is promised for
+such an interrupted reclaim; restart/replay is required.
 
 Snapshot code reads the frontier between awaits while the writer and the drain are updating range state. The frontier is therefore an atomic, published beside a mutex-guarded reservation queue: the queue is protected, and the read never waits on an in-flight write.
 

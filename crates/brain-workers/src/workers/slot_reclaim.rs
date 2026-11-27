@@ -4,7 +4,8 @@
 //! is past, and reclaims them: delete the MEMORIES row + adjacent
 //! edges + the plaintext (TEXTS) + the write-artifact bundle (embedding
 //! vector + derived graph) that a soft FORGET deferred to grace expiry —
-//! one wtxn per memory keeps lock duration small.
+//! one wtxn per memory keeps lock duration small. The shard writer appends
+//! Reclaim before deletion and shares the teardown with WAL recovery.
 //!
 //! The reclaimed memory also leaves its space's membership index, so no
 //! index entry outlives the row it addresses: a tombstone keeps a memory
@@ -13,10 +14,8 @@
 //!
 //! ## v1 deviations (documented)
 //!
-//! - **No arena / free-list push.** Reclamation wants the slot id
-//!   pushed back onto the arena free list. v1 has no arena and never
-//!   reuses slots (each ENCODE mints a fresh slot from a monotonic
-//!   counter), so the push is a no-op for now.
+//! - **No free-list push.** Slots are assigned from a persisted monotonic
+//!   cursor and are never recycled. Arena metadata is updated by replay.
 //! - **The vacated slot is retired, not freed.** Reclamation records the
 //!   slot's next version in SLOT_VERSIONS, in the same transaction that
 //!   removes the memory row. That row is what forces a version above the one
@@ -54,14 +53,9 @@ use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::MemoryId;
-use brain_metadata::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
-use brain_metadata::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
-use brain_metadata::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
-use brain_metadata::tables::slot_version::{retire_slot, SLOT_VERSIONS_TABLE};
-use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::tables::memory::MEMORIES_TABLE;
 use redb::ReadableTable;
-use tracing::{trace, warn};
+use tracing::trace;
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -186,7 +180,20 @@ async fn do_reclaim_cycle(
             if ctx.is_shutdown() {
                 break;
             }
-            if reclaim_one(&metadata, id, cutoff_nanos)? {
+            let writer = ctx
+                .ops
+                .executor
+                .writer
+                .as_any()
+                .downcast_ref::<brain_ops::RealWriterHandle>()
+                .ok_or_else(|| {
+                    WorkerError::Ops("slot reclaim requires the durable shard writer".into())
+                })?;
+            if writer
+                .reclaim_memory(id, cutoff_nanos)
+                .await
+                .map_err(|e| WorkerError::Ops(format!("slot reclaim: {e}")))?
+            {
                 reclaimed += 1;
             }
             // Yield between reclamations so we don't monopolise the mutex.
@@ -203,283 +210,47 @@ async fn do_reclaim_cycle(
     Ok(total_reclaimed)
 }
 
-/// Atomically delete one tombstoned memory + its adjacent edges.
-/// Returns `true` if the row was reclaimed; `false` if the race-guard
-/// rejected it (row gone, no longer tombstoned, or no longer past
-/// cutoff). All in one wtxn.
+// Unit fixtures drive the same shared apply without a running WAL task.
+#[cfg(test)]
 fn reclaim_one(
     metadata: &brain_planner::SharedMetadataDb,
     id: MemoryId,
     cutoff_nanos: u64,
 ) -> Result<bool, WorkerError> {
-    // A slot whose version field is already at its ceiling can name no
-    // further distinct memory. Freeing it would hand the next ENCODE an
-    // identifier this memory already used, so the slot stays occupied: the
-    // memory row is left in place and the slot is retired for good.
-    if id.version() == u32::MAX {
-        warn!(
-            slot = id.slot(),
-            "slot version exhausted; the memory row stays in place to keep the slot occupied"
-        );
+    let Some(new_version) = id.version().checked_add(1) else {
+        return Ok(false);
+    };
+    let eligible = {
+        let txn = metadata
+            .read_txn()
+            .map_err(|e| WorkerError::Ops(e.to_string()))?;
+        let table = txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|e| WorkerError::Ops(e.to_string()))?;
+        table
+            .get(id.to_be_bytes())
+            .map_err(|e| WorkerError::Ops(e.to_string()))?
+            .is_some_and(|row| {
+                row.value()
+                    .tombstoned_at_unix_nanos
+                    .is_some_and(|ts| ts < cutoff_nanos)
+            })
+    };
+    if !eligible {
         return Ok(false);
     }
-
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|e| WorkerError::Ops(format!("reclaim_one write_txn: {e:?}")))?;
-    // Scope of the reclaimed memory, captured before the row is
-    // removed so the residual reverse-index sweep can range-scan the
-    // memory's `(namespace, space)` prefix. `Some` iff the row was
-    // reclaimed.
-    let reclaimed_scope = {
-        let mut memories = wtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
-        let key = id.to_be_bytes();
-        let row = memories
-            .get(key)
-            .map_err(|e| WorkerError::Ops(format!("memories get: {e:?}")))?
-            .map(|a| a.value());
-        // Race guards:
-        //   - row gone (vanished between scan and reclaim) → false.
-        //   - tombstoned_at unset (defensive; covers a future
-        //     ADMIN_RESTORE) → false.
-        //   - tombstoned_at >= cutoff (set-once but defensive) → false.
-        let scope = row.as_ref().and_then(|m| {
-            (matches!(m.tombstoned_at_unix_nanos, Some(ts) if ts < cutoff_nanos))
-                .then_some((m.namespace_id, m.space_id_bytes))
-        });
-        if scope.is_some() {
-            memories
-                .remove(key)
-                .map_err(|e| WorkerError::Ops(format!("memories remove: {e:?}")))?;
-        }
-        scope
-    };
-    let did_remove = reclaimed_scope.is_some();
-
-    if let Some((namespace_id, space_id_bytes)) = reclaimed_scope {
-        // The space holds a memory until the memory's row is gone, so the
-        // membership entry is dropped in the same transaction that removes
-        // the row: no index entry outlives the row it addresses, and the
-        // space erase enumerates exactly the memories whose rows it can
-        // still reach.
-        memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, id.to_be_bytes())
-            .map_err(|e| WorkerError::Ops(format!("memory scope index remove: {e}")))?;
-
-        // The slot is retired in the same transaction that removes the row,
-        // and in the same store: this is where the memory row lived and where
-        // the id minter reads a slot's version. The stored version is what the
-        // next memory minted here carries, and it sits above the version just
-        // reclaimed, so the two can never share a `MemoryId`.
-        {
-            let mut versions = wtxn
-                .open_table(SLOT_VERSIONS_TABLE)
-                .map_err(|e| WorkerError::Ops(format!("open SLOT_VERSIONS: {e:?}")))?;
-            retire_slot(&mut versions, id.slot(), id.version())
-                .map_err(|e| WorkerError::Ops(format!("retire slot {}: {e}", id.slot())))?;
-        }
-
-        purge_adjacent_edges(&wtxn, id)?;
-
-        // Defensive backstop for the STATEMENTS_BY_EVIDENCE reverse
-        // index. FORGET's cascade strips a soft-forgotten memory's rows
-        // at tombstone time, but a hard FORGET (immediate reclaim) and
-        // any pre-existing orphan can leave rows whose primary memory is
-        // now gone. Range-scan the memory's `(scope, memory)` prefix and
-        // delete every residual row so a dangling reverse-index entry
-        // can never point at a reclaimed memory.
-        strip_evidence_rows(&wtxn, namespace_id, space_id_bytes, id)?;
-
-        // Soft FORGET deliberately keeps the plaintext + write-artifact
-        // bundle recoverable during the grace window (only a hard FORGET
-        // purges them at tombstone time). Reclamation is the grace-expiry
-        // path, so it must purge that recoverable data now — otherwise a
-        // default (soft) FORGET would leave plaintext in TEXTS_TABLE and the
-        // embedding + derived graph in MEMORY_ARTIFACTS/MEMORY_VECTORS
-        // forever (breaks invariant #6, grows unbounded, and keeps the
-        // vector resolvable via get_artifact_vector). All in this same wtxn
-        // as the row + edge deletes so the memory disappears atomically.
-        {
-            let mut texts = wtxn
-                .open_table(TEXTS_TABLE)
-                .map_err(|e| WorkerError::Ops(format!("open TEXTS: {e:?}")))?;
-            let _ = texts
-                .remove(&id.to_be_bytes())
-                .map_err(|e| WorkerError::Ops(format!("TEXTS remove: {e:?}")))?;
-        }
-        // Removes the MEMORY_ARTIFACTS bundle AND the raw MEMORY_VECTORS row,
-        // so get_artifact_vector returns None after reclamation.
-        brain_ops::memory_artifact::delete_memory_artifact(&wtxn, id.to_be_bytes())
-            .map_err(|e| WorkerError::Ops(format!("reclaim artifact delete: {e}")))?;
-
-        // The HyPE rows are NOT reclaimed inside this transaction, because
-        // they are not in this file: they are rows in §2's `aids.cache`, and
-        // the backstop runs against it below, after this transaction commits.
-
-        // Grace has expired for this memory, so its soft-FORGET cascade is
-        // now irreversible: drop every undo-log row keyed on it. This is the
-        // one place the undo journal is reaped, so a memory that is never
-        // restored can't leak undo rows, and a restore attempted after grace
-        // finds nothing to replay. Idempotent (removes 0) for a hard FORGET,
-        // which wrote no undo rows.
-        strip_undo_rows(&wtxn, id)?;
-    }
-
-    wtxn.commit()
-        .map_err(|e| WorkerError::Ops(format!("reclaim commit: {e:?}")))?;
-
-    // Idempotent backstop against the AID CACHE, after the row store's commit:
-    // FORGET already dropped these at tombstone time, but re-run the delete so
-    // a memory tombstoned before that path existed cannot leave an orphan HyPE
-    // row past grace. Removes 0 when the memory owns none, and does nothing at
-    // all when the cache is cold.
-    //
-    // After the commit rather than before it, and that ordering is the safe
-    // one: a crash in between leaves an aid for a reclaimed memory, which the
-    // read path filters against the absent row and the boot rebuild drops. The
-    // other order would drop an aid for a memory that is still there, which
-    // costs ranking until the worker regenerates it.
-    if did_remove {
-        if let Some(aids) = metadata.aids() {
-            let aid_wtxn = aids
-                .write_txn()
-                .map_err(|e| WorkerError::Ops(format!("reclaim aid write_txn: {e}")))?;
-            brain_metadata::hype_vectors_delete_memory(&aid_wtxn, id)
-                .map_err(|e| WorkerError::Ops(format!("reclaim hype delete: {e:?}")))?;
-            aid_wtxn
-                .commit()
-                .map_err(|e| WorkerError::Ops(format!("reclaim aid commit: {e}")))?;
-        }
-    }
-    Ok(did_remove)
-}
-
-/// Remove all rows from `EDGES_OUT` keyed by `(id, *, *)` and from
-/// `EDGES_IN` keyed by `(id, *, *)` — "adjacent" edges only;
-/// dangling edges from other memories pointing to `id` are left for
-/// the edge-scrub worker.
-fn purge_adjacent_edges(wtxn: &redb::WriteTransaction, id: MemoryId) -> Result<(), WorkerError> {
-    let prefix = brain_core::NodeRef::Memory(id).to_bytes();
-    // Range upper bound: prefix + saturated 0xFF tail covering every
-    // possible (kind, to, disambiguator) suffix.
-    let mut hi = prefix.to_vec();
-    hi.extend_from_slice(&[0xFFu8; brain_core::EdgeKindRef::MAX_BYTES + 17 + 16]);
-
-    // Forward edges anchored at `id`.
-    {
-        let mut out = wtxn
-            .open_table(EDGES_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("open EDGES: {e:?}")))?;
-        let victims: Vec<Vec<u8>> = out
-            .range::<&[u8]>(prefix.as_slice()..=hi.as_slice())
-            .map_err(|e| WorkerError::Ops(format!("EDGES range: {e:?}")))?
-            .map(|entry| match entry {
-                Ok((k, _)) => Ok(k.value().to_vec()),
-                Err(e) => Err(WorkerError::Ops(format!("EDGES row: {e:?}"))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for k in victims {
-            out.remove(k.as_slice())
-                .map_err(|e| WorkerError::Ops(format!("EDGES remove: {e:?}")))?;
-        }
-    }
-
-    // Reverse rows anchored at `id`. The forward-table mirror lives
-    // on the OTHER memory's `(from=other, kind, to=id)` row — that
-    // row points AT the reclaimed slot but is keyed at `other`, not
-    // `id`. Leaving the forward mirror dangling is intentional:
-    // slot reclamation only purges rows adjacent to the slot; the
-    // edge-scrub worker reaps dangling forward rows on its own
-    // schedule.
-    {
-        let mut rev = wtxn
-            .open_table(EDGES_REVERSE_TABLE)
-            .map_err(|e| WorkerError::Ops(format!("open EDGES_REVERSE: {e:?}")))?;
-        let victims: Vec<Vec<u8>> = rev
-            .range::<&[u8]>(prefix.as_slice()..=hi.as_slice())
-            .map_err(|e| WorkerError::Ops(format!("EDGES_REVERSE range: {e:?}")))?
-            .map(|entry| match entry {
-                Ok((k, _)) => Ok(k.value().to_vec()),
-                Err(e) => Err(WorkerError::Ops(format!("EDGES_REVERSE row: {e:?}"))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for k_bytes in victims {
-            rev.remove(k_bytes.as_slice())
-                .map_err(|e| WorkerError::Ops(format!("EDGES_REVERSE remove: {e:?}")))?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Remove every residual `STATEMENTS_BY_EVIDENCE` row keyed on the
-/// reclaimed memory — `(namespace_id, space_id_bytes, memory, *)`.
-///
-/// The FORGET cascade already strips these when a soft-forgotten
-/// memory's statements are updated, so this is a defensive backstop: it
-/// covers a hard FORGET (which reclaims immediately, bypassing the
-/// grace-window cascade for orphaning) and any pre-existing orphan rows
-/// left by earlier code paths. `remove` on the collected keys is a
-/// no-op if the row is already gone, so it never double-errors.
-fn strip_evidence_rows(
-    wtxn: &redb::WriteTransaction,
-    namespace_id: u32,
-    space_id_bytes: [u8; 16],
-    id: MemoryId,
-) -> Result<(), WorkerError> {
-    let mem = id.to_be_bytes();
-    let lo = (namespace_id, space_id_bytes, mem, [0u8; 16]);
-    let hi = (namespace_id, space_id_bytes, mem, [0xFFu8; 16]);
-    let mut by_evidence = wtxn
-        .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open STATEMENTS_BY_EVIDENCE: {e:?}")))?;
-    // Only the trailing statement-id varies across the prefix; collect
-    // it and rebuild the full key on removal.
-    let victims: Vec<[u8; 16]> = by_evidence
-        .range(lo..=hi)
-        .map_err(|e| WorkerError::Ops(format!("STATEMENTS_BY_EVIDENCE range: {e:?}")))?
-        .map(|entry| match entry {
-            Ok((k, _)) => Ok(k.value().3),
-            Err(e) => Err(WorkerError::Ops(format!(
-                "STATEMENTS_BY_EVIDENCE row: {e:?}"
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for stmt in victims {
-        by_evidence
-            .remove(&(namespace_id, space_id_bytes, mem, stmt))
-            .map_err(|e| WorkerError::Ops(format!("STATEMENTS_BY_EVIDENCE remove: {e:?}")))?;
-    }
-    Ok(())
-}
-
-/// Remove every `FORGET_UNDO_LOG` row keyed on the reclaimed memory —
-/// `(memory, *)`. Called at grace expiry so a soft FORGET becomes
-/// irreversible and its undo journal can't leak. Idempotent (removes 0)
-/// for a hard FORGET, which wrote no undo rows.
-fn strip_undo_rows(wtxn: &redb::WriteTransaction, id: MemoryId) -> Result<(), WorkerError> {
-    let mem = id.to_be_bytes();
-    let lo = (mem, [0u8; 16]);
-    let hi = (mem, [0xFFu8; 16]);
-    let mut undo = wtxn
-        .open_table(FORGET_UNDO_LOG_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open FORGET_UNDO_LOG: {e:?}")))?;
-    // Only the trailing dependent-id varies across the prefix; collect it
-    // and rebuild the full key on removal.
-    let victims: Vec<[u8; 16]> = undo
-        .range(lo..=hi)
-        .map_err(|e| WorkerError::Ops(format!("FORGET_UNDO_LOG range: {e:?}")))?
-        .map(|entry| match entry {
-            Ok((k, _)) => Ok(k.value().1),
-            Err(e) => Err(WorkerError::Ops(format!("FORGET_UNDO_LOG row: {e:?}"))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for dep in victims {
-        undo.remove(&(mem, dep))
-            .map_err(|e| WorkerError::Ops(format!("FORGET_UNDO_LOG remove: {e:?}")))?;
-    }
-    Ok(())
+    metadata
+        .apply_reclaim(
+            0,
+            &brain_storage::wal::payload::ReclaimPayload {
+                memory_id: id,
+                slot_id: id.slot(),
+                old_version: id.version(),
+                new_version,
+            },
+        )
+        .map_err(|e| WorkerError::Ops(e.to_string()))?;
+    Ok(true)
 }
 
 fn now_unix_nanos() -> u64 {
@@ -492,6 +263,8 @@ fn now_unix_nanos() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+    use brain_metadata::tables::text::TEXTS_TABLE;
     use std::sync::Arc;
 
     use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId};

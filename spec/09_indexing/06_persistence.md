@@ -2,9 +2,8 @@
 
 The five per-shard HNSW indexes — memory, entity, statement, HyPE question and
 statement-question — hold **derived** state: every vector in them is
-reconstructable from durable source-of-truth — redb for the live set, with the
-arena as the boot-time image of it (§2a) — and the shard is always able to
-rebuild one from scratch. What differs is whether it has to.
+reconstructable from durable redb payloads and metadata (§2a), so the shard
+can rebuild an index from its source rows. What differs is whether it has to.
 
 The memory index has a graph snapshot, so its restart is a load plus a tail
 (§7). The entity index and the two question pools load stored vectors and
@@ -30,7 +29,7 @@ if there is a valid one, and derive the rest. See
 
 | Index | Source of truth | Restore path | Trigger |
 |---|---|---|---|
-| Memory HNSW | snapshot (preferred) + arena (boot fallback) | `SharedHnsw::load_snapshot` from the latest snapshot bundle; replay arena entries past `taken_at_lsn` into pending; re-tombstone ids redb now marks inactive. On any snapshot failure, full rebuild from the arena. | startup, synchronous, before serving |
+| Memory HNSW | Sealed vectors and membership in redb; graph snapshot is derived | Load a valid graph snapshot, add active redb entries past `taken_at_lsn`, and reconcile absent/inactive snapshot IDs. On snapshot failure, rebuild the full active set from redb. | startup, synchronous, before serving |
 | Entity HNSW | `ENTITY_VECTORS_TABLE` (preferred) + `ENTITIES_TABLE.canonical_name` (fallback) | read stored vector for each live entity; re-embed canonical name when the row is absent | startup, synchronous, before serving |
 | HyPE question pool | `hype_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no LLM call | startup, synchronous, before serving |
 | Statement-question pool | `statement_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no templating | startup, synchronous, before serving |
@@ -50,22 +49,18 @@ only for an entity whose vector row is absent. The statement embedder builds `su
 existing worker reproduce those vectors without duplicating its text-assembly
 logic.
 
-### 2a. A runtime rebuild must read redb, not the arena
+### 2a. Boot and runtime vector sources
 
-The two memory-HNSW rebuild sources are **not** interchangeable, and picking the
-wrong one is silent data loss rather than an error.
+`RedbRebuildSource` resolves the active memory set and its sealed stored
+vectors through the namespace stores, for both boot and runtime rebuilds.
+There is no embedding in an arena slot: its 64 bytes contain only flags,
+version, provenance, timestamps and CRC. `ArenaSpaceVectorSource` returns
+`None`, and MUST NOT be used as a vector reconstruction source.
 
-The arena is a **boot-time image**: the live write path writes no vector into it
-at all, and its sole vector writer is WAL replay during recovery. So at the
-moment recovery runs, the arena is the freshly-replayed image of every durable
-memory and is authoritative — which is why the boot fallback reads it.
-
-From the first served encode onward it is stale by exactly the writes taken
-since. A rebuild that read it at runtime would therefore publish a graph missing
-**every memory written during this run**, with nothing failing to say so. Every
-runtime rebuild — the maintenance worker's and the admin rebuild route's — reads
-redb instead, which holds the durable write-time vector for the complete live
-set.
+A snapshot is a graph acceleration artifact, not a substitute for current
+membership. Tail insertion uses redb `encoded_at_lsn`; reconciliation removes
+snapshot IDs now absent or inactive, including memories reclaimed since the
+snapshot. A full rebuild uses the complete active redb set.
 
 ## 3. Liveness & idempotency
 
@@ -123,10 +118,10 @@ basename:
   wrapper-self; the wrapper body carries BLAKE3 hashes of both sibling files
   for cross-file integrity, and the id map and tombstone bitmap that
   interpret the graph. Any verification failure on load returns a clear error
-  and the caller (recovery) falls back to the full arena rebuild from §2.
+  and the caller (recovery) falls back to the full redb rebuild from §2.
 
 The snapshot binds a `taken_at_lsn` — the checkpoint's durable LSN — so recovery
-knows the WAL position past which arena entries must be replayed into the
+knows the WAL position past which redb entries must be replayed into the
 pending buffer to bring the loaded main forward.
 
 **When the dump happens.** The snapshot worker takes one snapshot per cycle, on

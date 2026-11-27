@@ -9,7 +9,7 @@ ultimately `brain-server`. Apache-2.0.
 ## What it does
 
 The durable storage layer for a shard. It owns a memory-mapped **vector arena**
-(4160-byte slots = 4096 vector + 64 metadata, 64-byte aligned, per-slot CRC32C,
+(64-byte metadata-only slots, 64-byte aligned, per-slot CRC32C,
 free-list allocator with version bumping on reclamation) and a per-shard
 **write-ahead log** (256 MiB segments, group commit, CRC32C + LSN per record).
 It also provides the **crash-recovery** replay engine that re-applies the WAL

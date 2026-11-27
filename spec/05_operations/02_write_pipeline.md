@@ -178,7 +178,7 @@ Full design: [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substra
 
 After ENCODE, Brain has:
 
-- The vector (in the arena).
+- The sealed vector row in redb.
 - The text (in the `texts` table).
 - The metadata (in the `memories` table).
 - Edges (in the edge tables).
@@ -608,7 +608,7 @@ admin `DELETE /v1/spaces/{id}` (cascades a whole space).
 Brain:
 
 1. Marks the memory as tombstoned, and marks its id in the index's tombstone set so the very next search filters it.
-2. In `Hard` mode, deletes the text row, the write-artifact bundle and the durable embedding row, and zeroes the arena slot's floats.
+2. In `Hard` mode, deletes the text row, the write-artifact bundle and the durable embedding row, and marks matching arena metadata.
 3. After the grace window, the slot-reclamation worker deletes the row, its adjacent edges, its text and its write-artifact bundle, and retires the slot.
 
 After FORGET succeeds, the memory is invisible to future RECALL, PLAN, and REASON.
@@ -826,26 +826,15 @@ another client's transaction.
 
 ### 15. The privacy guarantee
 
-Hard FORGET does two different things to two different stores, and the
-distinction matters:
+Hard FORGET deletes the sealed TEXTS, artifact and MEMORY_VECTORS rows in
+the same transaction as its hard tombstone. Soft FORGET retains those rows
+during grace. After commit, a matching occupied arena slot is marked
+TOMBSTONED and HARD_FORGOTTEN; the arena holds metadata only.
 
-- **In redb it deletes rows, in the same write transaction as the tombstone**: the `TEXTS` row, the write-artifact bundle (the derived graph and the analyzed keyword terms) and the by-id `memory_vectors` row. A soft forget keeps all three for the grace window; a hard forget purges them now. Nothing is overwritten in place here — the rows are removed.
-- **In the arena it zeroes the slot's 384 floats.** That one *is* an overwrite.
-
-The arena zeroing is a **live** write — the one write the live path makes to the
-arena file — because the arena is otherwise populated only by WAL recovery at
-startup, and a memory encoded in a prior run would otherwise keep its 384 floats
-in the mmap'd file until a restart that may never come
-(`crates/brain-storage/src/arena/file.rs:504-515`).
-
-What zeroing does **not** do is release the underlying blocks. The
-zero-then-delete pattern would need `FALLOC_FL_PUNCH_HOLE` on the redb file to
-evict pages, which sits below redb's API; Brain does not call it
-(`crates/brain-metadata/src/tables/text.rs:18-21`). Filesystem-level recovery
-tools may therefore still find fragments in unallocated blocks.
-
-For a stronger guarantee, encrypt the underlying disk and rotate keys after
-FORGET. Brain doesn't manage encryption keys — that's deployment-level.
+Row deletion is not an in-place overwrite or a guarantee of physical erasure
+from old snapshots, WAL segments or database pages. Encryption-key erasure
+and snapshot retention have their own contracts. Replay copies or removes
+sealed payloads and never writes a plaintext embedding into the arena.
 
 ### 16. The reclamation timing
 

@@ -62,7 +62,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 08. Storage: Arena & WAL
 
-**Summary.** The vector arena (mmap'd, MAP_SHARED, 1600-byte slots behind a 4 KiB header), written by log replay at startup rather than by the live write path. The per-shard WAL (append-only, 256 MiB segments, io_uring `write_at` + `fdatasync`, group commit). Durability barrier sequence, recovery, retention.
+**Summary.** The metadata arena (mmap'd, MAP_SHARED, 64-byte v1 slots behind a 4 KiB header), materialized by replay. Sealed vectors remain in redb; reclamation is logged before teardown. The per-shard WAL (append-only, 256 MiB segments, io_uring `write_at` + `fdatasync`, group commit). Durability barrier sequence, recovery, retention.
 
 **Depends on.** [01](../01_architecture/00_purpose.md), [02](../02_data_model/00_purpose.md). **Depended on by.** [09](../09_indexing/00_purpose.md), [14](../14_concurrency/00_purpose.md), [18](../18_failure_recovery/00_purpose.md).
 

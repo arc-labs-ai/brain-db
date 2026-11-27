@@ -333,6 +333,18 @@ impl RealWriterHandle {
             CacheLookup::Miss => metrics.record_idempotency(IdempotencyOutcome::Miss),
         }
 
+        // Restore and Forget must not pass an accepted reclaim while its WAL
+        // append is awaiting durability. Reject contention before appending.
+        let _lifecycle =
+            self.reserve_memory_lifecycle(write.phases.iter().filter_map(|phase| match phase {
+                Phase::RestoreMemory { id, .. }
+                | Phase::Tombstone {
+                    target: TombstoneTarget::Memory { id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            }))?;
+
         // 2. WAL append. Single-phase writes get one typed payload;
         // multi-phase writes get TxnBegin + N × payloads + TxnCommit.
         let started_at = self.now_unix_nanos_or_zero(write.started_at_unix_nanos);

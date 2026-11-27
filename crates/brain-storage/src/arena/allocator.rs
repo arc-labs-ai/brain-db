@@ -169,7 +169,7 @@ impl SlotAllocator {
     ///
     /// Returns `(slot_idx, new_version)` and marks the slot
     /// `PENDING_WRITE`. The caller writes `slot.metadata.slot_version =
-    /// new_version` along with the vector, sets `OCCUPIED`, clears
+    /// new_version`, sets `OCCUPIED`, clears
     /// `PENDING_WRITE`, and refreshes the CRC.
     ///
     /// The returned pair names arena space, never a memory. A claim whose
@@ -218,9 +218,8 @@ impl SlotAllocator {
     /// reclaim, both bits become 0) and pushes the slot onto the free
     /// list. Does *not* bump the version — alloc does that.
     ///
-    /// The vector bytes are *not* zeroed here. Hard-forget (which zeros
-    /// the vector and sets the HARD_FORGOTTEN flag) is the caller's
-    /// concern; this method only reclaims the slot for reuse.
+    /// Hard-forget and sealed payload removal are the caller's concern;
+    /// this method only reclaims arena bookkeeping space for reuse.
     pub fn free(&mut self, arena: &mut ArenaFile, idx: u64) -> Result<(), FreeError> {
         if idx >= self.capacity {
             return Err(FreeError::OutOfRange {

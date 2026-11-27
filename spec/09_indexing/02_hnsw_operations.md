@@ -152,7 +152,7 @@ Modifying hnsw_rs to reference the arena directly was considered and rejected:
 
 - Significant fork of hnsw_rs.
 - The arena's mmap pages may be evicted under memory pressure; HNSW search would then take page faults during distance computations, hurting tail latency.
-- The duplicate is only ~10% of total RAM at typical sizes (HNSW graph + duplicate vectors + arena mmap).
+- The duplicate is only ~10% of total RAM at typical sizes (HNSW graph + index-owned vectors + metadata arena mapping).
 
 The duplication is accepted. It's the simpler choice that gives more predictable performance.
 
@@ -386,7 +386,7 @@ For a small fraction of tombstones (< 5%), the overhead is negligible. For large
 From the data model ([02.02 Memory](../02_data_model/02_memory.md)):
 
 - **Soft FORGET** marks tombstone, retains data for grace period. Default grace: 7 days.
-- **Hard FORGET** zeros the slot's vector and text immediately, then tombstones.
+- **Hard FORGET** tombstones and removes sealed text/vector payloads in one redb transaction, then marks matching arena metadata.
 
 Both result in the same HNSW state: the node remains in the graph, marked tombstoned in metadata.
 

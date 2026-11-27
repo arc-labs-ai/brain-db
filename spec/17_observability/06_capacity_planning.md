@@ -68,48 +68,25 @@ Estimates for planning, not measured figures:
 
 ## 4. Storage sizing
 
-The arena's geometry is exact, not an estimate
-(`crates/brain-storage/src/arena/file.rs:42,54,398`):
+Arena capacity is independent of embedding width and text length:
 
 ```
-HEADER_LEN    = 4096 bytes          once per arena file
-SLOT_SIZE_V1  = 1600 bytes/slot     = 1536 B vector + 64 B metadata
-SLOT_ALIGN    = 64
-
-arena file size = 4096 + capacity_slots × 1600
+HEADER_LEN = 4096 bytes
+SLOT_SIZE  = 64 bytes of metadata
+SLOT_ALIGN = 64 bytes
+file size  = 4096 + capacity_slots * 64
 ```
 
-The vector is 1536 bytes because the embedding is **384 dimensions** at `f32`
-(`crates/brain-embed/src/model/forward.rs:24`). The 1536 is easy to mistake for
-a dimension count — the widely-quoted 1536 **dimensions** belongs to other
-providers' models, and assuming it here overstates the vector's footprint
-fourfold.
+One million slots require 64,004,096 bytes; ten million require 640,004,096
+bytes. A 1 GiB file could address 16,777,152 slots after the header, but
+`[shard] arena_capacity_bytes` does not size the arena: creation starts at
+1024 slots and replay grows on demand. Format v1 requires the 64-byte stride.
 
-So a 1 GiB arena (`config/dev.toml`'s default
-`[shard] arena_capacity_bytes = "1GiB"`) holds
-`(1073741824 − 4096) / 1600 = 671,086` slots, and 10M slots need
-`4096 + 10e6 × 1600 ≈ 16.0 GB` of arena per shard.
-
-Per memory, across all the stores:
-
-```
-Arena slot (fixed):                   1,600 bytes
-Metadata in redb:                     ~200-500 bytes      (estimate)
-redb memory_vectors (the durable
-  full-precision embedding — its
-  only durable home):                 ~1,536 bytes + overhead
-Edges (avg 5 × ~50 bytes):            ~250 bytes          (estimate)
-Text (variable; avg 2 KB):            ~2 KB               (estimate)
-Lexical postings (tantivy):           text-dependent      (estimate)
-WAL:                                  compiled checkpoint threshold: 1 GiB per shard
-                                        (WAL_MAX_TOTAL_BYTES = 4 × 256 MiB)
-
-Total per memory: ~6 KB, of which 3.1 KB is the two exact vector copies
-```
-
-The vector is stored **twice**: once in the arena slot and once in redb
-`memory_vectors`, which is its durable home and the source every runtime
-rebuild reads. Budget both.
+Per-memory storage also includes the sealed redb embedding (4096 plaintext
+bytes for 1024 f32 values, plus sealing and row overhead), text, metadata,
+edges, lexical postings and retained WAL. The arena does not duplicate that
+embedding. The HNSW owns a separate resident vector copy. Whole-corpus disk
+budgets below are rough workload estimates, not consequences of arena size.
 
 For 1M memories: ~6 GB. For 10M: ~60 GB. Plus disk headroom for:
 - WAL has a compiled total-bytes threshold of **1 GiB per shard**:
@@ -141,9 +118,8 @@ HNSW index: ~150 MB per million memories (384-dim vectors plus neighbour lists).
 Embedder + classifier models: two model directories, loaded once per process
   and shared by every shard — BGE (bge-small-en-v1.5) and GLiNER
   (gliner_small-v2.1). No cross-encoder is in the image.
-Arena mmap: 4096 + capacity_slots × 1600 per shard, exact. Page-cache backed,
-  so it is resident in proportion to what is touched — and in production the
-  arena is read once per restart, to rebuild the HNSW.
+Arena mmap: 4096 + capacity_slots × 64 per shard, exact. Page-cache backed
+  metadata for allocator bookkeeping and recovery, with no embedding region.
 Caches: 100 MB - 1 GB ([embedder] cache_size is the main knob).
 Per-connection state: ~100 KB.
 Tasks and overhead: ~500 MB.
@@ -385,8 +361,8 @@ For each metric:
 - What if request rate doubles? (More CPU. **Not more shards**, unless you are
   willing to re-ingest into a new data directory.)
 - What if average text size doubles? (More disk and more network, but **not a
-  larger arena slot**: `SLOT_SIZE_V1` is fixed at 1600 bytes regardless of text
-  length, since the slot holds the 384-dim vector and nothing else.)
+  larger arena slot**: `SLOT_SIZE` is fixed at 64 bytes regardless of text length or embedding
+  dimension, since the slot holds metadata only.)
 
 Knowing the answer ahead of time prevents surprises.
 

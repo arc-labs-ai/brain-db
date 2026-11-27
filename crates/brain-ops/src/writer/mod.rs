@@ -30,7 +30,7 @@
 //!   (`removed=false`), not an error. Successful unlink decrements
 //!   both counts.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +55,9 @@ pub struct RealWriterHandle {
     /// tenant's database.
     stores: brain_planner::executor::context::NamespaceStores,
     hnsw_writer: Mutex<HnswWriter>,
+    /// Per-memory lifecycle exclusion. The short mutex protects the set only;
+    /// an owned reservation spans WAL awaits without holding a mutex guard.
+    memory_lifecycle: Mutex<HashSet<MemoryId>>,
     /// The run of arena slots this writer may still hand out, as a half-open
     /// `[next, end)` of slot indices reserved from the store's persisted cursor.
     /// A slot is never handed out before the cursor has already moved past it, so
@@ -631,6 +634,7 @@ impl RealWriterHandle {
         Self {
             stores,
             hnsw_writer: Mutex::new(hnsw_writer),
+            memory_lifecycle: Mutex::new(HashSet::new()),
             slots: Mutex::new(SlotRun { next: 1, end: 1 }),
             embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
@@ -1142,6 +1146,7 @@ impl WriterHandle for RealWriterHandle {
 // ---------------------------------------------------------------------------
 
 pub mod extractor_writes;
+mod reclaim;
 pub mod submit;
 pub mod wal_map;
 pub mod wal_sink;

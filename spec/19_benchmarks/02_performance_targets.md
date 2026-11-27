@@ -766,13 +766,16 @@ For 1M memories. The arena row is exact arithmetic; the rest are budgets, not me
 
 | Component | Disk |
 |---|---|
-| Arena | ~1.6 GB (1600 B per slot × 1M, plus a 4 KiB header) |
+| Arena | 64,004,096 bytes (64 B per capacity slot × 1M, plus a 4 KiB header) |
 | Metadata | ~1 GB |
 | WAL (active + retained) | ~500 MB - 1 GB |
 | HNSW snapshot (if kept) | ~200 MB |
 | Total per shard | ~3.5-4 GB |
 
-The arena figure is exact rather than estimated: the file is `4096 + capacity_slots × 1600` bytes, with `SLOT_SIZE_V1 = 1600` (`crates/brain-storage/src/arena/file.rs:54,159`). Of those 1600 bytes the 384-float vector is 1536, so the arena's size is set by vector width and is independent of how long the memory text is.
+The arena is exactly `4096 + capacity_slots * 64` bytes under format v1.
+Slots contain metadata only; vector width and text length do not affect its
+stride. The other rows and whole-shard totals remain workload budgets, not a
+complete accounting of sealed payloads and all index artifacts.
 
 For 16 shards: ~55-65 GB. Comfortable on 1 TB NVMe, and the storage-acceptance budget of ~10 GB per shard in [`06_complete_acceptance.md`](06_complete_acceptance.md) therefore has substantial headroom rather than being a tight fit.
 

@@ -73,7 +73,7 @@ For 1M memories: ~150 MB.
 - `session_id` — bucket the memory belongs to (one of an space's sessions).
 
 The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)` owner scope lives on the row value and is the leading prefix of the per-tenant `memories_by_space_timeline` index ([`02_table_layout.md`](02_table_layout.md) §4), so a timeline scan for one `(namespace, space)` can never traverse another tenant's rows.
-- `slot_id` and `slot_version` — locate the vector in the arena. Version disambiguates reused slots.
+- `slot_id` and `slot_version` — identify the slot and generation encoded in the MemoryId; the sealed vector is a by-ID redb row.
 
 #### 2.2 Kind
 

@@ -2,7 +2,7 @@
 //!
 //! `ArenaFile` owns one `arena.bin` and the mmap'd view of it. The file
 //! has a 4096-byte header followed by a contiguous array of fixed-size
-//! `Slot` (4160 bytes each).
+//! `Slot` (64 bytes each).
 //!
 //! ## Why hand-rolled libc instead of `memmap2`
 //!
@@ -33,7 +33,7 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_BYTES, VECTOR_DIM};
+use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_DIM};
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -45,7 +45,9 @@ pub const HEADER_LEN: usize = 4096;
 /// Magic bytes at offset 0 of the header.
 pub const HEADER_MAGIC: [u8; 4] = *b"BARN";
 
-/// Format version written into new arenas.
+/// Pre-production format version written into new metadata-only arenas.
+/// Older development files with vector-bearing slots are rejected by stride;
+/// no backward reader or migration is supported.
 pub const FORMAT_VERSION_V1: u32 = 1;
 
 /// End of the CRC-covered region within the header.
@@ -79,6 +81,7 @@ struct HeaderRaw {
     magic: [u8; 4],
     format_version: u32,
     shard_uuid: [u8; 16],
+    // Embedding compatibility assertion, independent of metadata-only slot size.
     vector_dim: u32,
     slot_size: u32,
     slot_count_capacity: u64,
@@ -146,9 +149,7 @@ pub enum ArenaOpenError {
     UnsupportedFormatVersion(u32),
 
     #[error(
-        "arena declares {found}-element vectors; this build addresses {expected}, \
-         and a slot's vector occupies a width-derived stride that cannot be \
-         reinterpreted"
+        "embedding dimension mismatch: arena header declares {found}, build expects {expected}"
     )]
     BadVectorDim { expected: u32, found: u32 },
 
@@ -230,7 +231,7 @@ impl ArenaFile {
     /// stored one; mismatch → `ShardUuidMismatch`.
     ///
     /// On create: the file is `fallocate`'d to `4096 + initial_capacity_slots
-    /// * 4160` bytes, the header is initialized, the header page is
+    /// * 64` bytes, the header is initialized, the header page is
     /// `msync`'d, and madvise hints are applied.
     pub fn open(
         path: impl AsRef<Path>,
@@ -443,10 +444,9 @@ impl ArenaFile {
         self.shard_uuid
     }
 
-    /// The vector width every slot in this arena was written at, as the
-    /// file's header declares it. Validated against the width this build
-    /// addresses at open, so an arena that reaches a caller is one whose
-    /// slots can be read at this build's stride.
+    /// Embedding dimension this shard is compatible with, as declared in the
+    /// header. This assertion is independent of the 64-byte slot stride;
+    /// embeddings themselves live sealed in redb.
     #[must_use]
     pub fn vector_dim(&self) -> u32 {
         // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
@@ -456,8 +456,7 @@ impl ArenaFile {
         unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).vector_dim }
     }
 
-    /// The embedding model this arena's vectors were produced by, or
-    /// `None` while the arena carries none.
+    /// The shard's bound embedding model, or `None` before binding.
     #[must_use]
     pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
         // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
@@ -471,15 +470,12 @@ impl ArenaFile {
         Some(fp)
     }
 
-    /// Record the embedding model this arena's vectors belong to, and
-    /// report the model it holds.
+    /// Bind the shard's embedding model and report the binding.
     ///
-    /// An arena holding no model takes `fp` as its own: it holds no
-    /// vector yet, so the model offered is the one every vector in it
-    /// will have come from. An arena that already holds a model keeps
-    /// it and ignores `fp` — the held model is what its vectors were
-    /// produced by. The caller decides what to do about an offer that
-    /// differs from what is returned.
+    /// An unbound arena records the first real model offered. A bound arena
+    /// keeps its model; the caller enforces compatibility for the shard's
+    /// sealed vectors in redb. This header is provenance and a compatibility
+    /// guard, independent of the metadata-only slot layout.
     ///
     /// Returns the model the arena holds, or `None` when it holds none
     /// and `fp` is the [`NO_MODEL_BOUND`] sentinel, which cannot be
@@ -556,9 +552,9 @@ impl ArenaFile {
         );
         let off = HEADER_LEN + (idx as usize) * SLOT_SIZE;
         // SAFETY: idx is bounds-checked, so off + SLOT_SIZE ≤ file_size.
-        // SLOT_SIZE (4160) and SLOT_ALIGN (64) are the layout values
+        // SLOT_SIZE (64) and SLOT_ALIGN (64) are the layout values
         // matching the file format. The pointer at this offset is 64-byte
-        // aligned because HEADER_LEN (4096) and SLOT_SIZE (4160) are both
+        // aligned because HEADER_LEN (4096) and SLOT_SIZE (64) are both
         // multiples of 64.
         unsafe {
             let ptr = self.base.as_ptr().add(off) as *const Slot;
@@ -585,32 +581,11 @@ impl ArenaFile {
         }
     }
 
-    /// Zero a hard-forgotten memory's vector-at-rest, live (no restart).
+    /// Mark an occupied slot hard-forgotten when its version matches.
     ///
-    /// Hard FORGET promises the plaintext-derived embedding is "no longer
-    /// recoverable from the file". Because the arena is populated only by
-    /// WAL recovery — the live encode path never writes it — a memory that
-    /// was encoded in a *prior* run and re-materialized into the arena on
-    /// this run's startup keeps its embedding in the mmap'd file
-    /// until the next restart, which may never come. Zeroing it here closes
-    /// that gap immediately rather than deferring to the recovery replay
-    /// (which mirrors this in `recovery::mark_slot_tombstoned`).
-    ///
-    /// Two guards matter on the live path and are absent from the recovery
-    /// path:
-    ///
-    /// - **Occupancy.** A memory encoded in the *current* run has no arena
-    ///   slot yet, so its `slot()` index is either out of range or points
-    ///   at an unrelated slot. Only an occupied slot is touched — a same-run
-    ///   hard forget is a no-op here (its at-rest homes are redb + tantivy,
-    ///   purged elsewhere).
-    /// - **Slot version (invariant #4).** If a newer memory has reclaimed
-    ///   this slot index, its `slot_version` won't match `expected_version`;
-    ///   zeroing would destroy live data, so the mismatch is a no-op.
-    ///
-    /// Returns `true` if the slot was actually zeroed, `false` for any
-    /// no-op (out of range, free, or version mismatch). Idempotent: a
-    /// second call on an already-zeroed slot re-zeros (still `true`).
+    /// The arena holds metadata only. Sealed payload deletion happens in redb.
+    /// Returns false for an out-of-range, free or stale slot; repeating the
+    /// marker at the same version is idempotent.
     pub fn hard_forget_slot(&mut self, slot_idx: u64, expected_version: u32) -> bool {
         if slot_idx >= self.capacity_slots {
             return false;
@@ -619,7 +594,6 @@ impl ArenaFile {
         if !slot.is_occupied() || slot.metadata.slot_version != expected_version {
             return false;
         }
-        bytemuck::bytes_of_mut(slot)[..VECTOR_BYTES].fill(0);
         slot.set_flag(
             crate::arena::slot::flags::TOMBSTONED | crate::arena::slot::flags::HARD_FORGOTTEN,
             true,
@@ -909,14 +883,9 @@ mod tests {
             let slot = arena.slot_mut(0);
             slot.metadata.slot_version = 1;
             slot.metadata.flags = flags::OCCUPIED;
-            for (idx, value) in slot.vector.iter_mut().enumerate() {
-                *value = idx as f32;
-            }
             slot.refresh_crc();
         }
-        // A width that divides the build's width is the case a stride
-        // reinterpretation would survive: every offset would still land
-        // inside the file, and every vector would be read misaligned.
+        // Dimension is a compatibility assertion even without a vector region.
         patch_field_and_refresh_crc(&path, 24, &(192u32).to_le_bytes());
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
@@ -928,13 +897,9 @@ mod tests {
             other => panic!("expected BadVectorDim, got {other:?}"),
         }
 
-        // The refusal leaves the vectors where the build's stride put them.
+        // Refusal preserves the metadata bytes at the current stride.
         let raw = std::fs::read(&path).unwrap();
-        let first_vector: &[f32] =
-            bytemuck::cast_slice(&raw[HEADER_LEN..HEADER_LEN + VECTOR_BYTES]);
-        for (idx, value) in first_vector.iter().enumerate() {
-            assert_eq!(*value, idx as f32, "vector element {idx} moved");
-        }
+        assert_eq!(&raw[HEADER_LEN..HEADER_LEN + 4], &1u32.to_le_bytes());
     }
 
     #[test]
@@ -994,16 +959,16 @@ mod tests {
     }
 
     #[test]
-    fn open_with_wrong_slot_size_rejected() {
+    fn old_vector_bearing_stride_is_rejected_even_with_format_version_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        patch_field_and_refresh_crc(&path, 28, &(1664u32).to_le_bytes());
+        patch_field_and_refresh_crc(&path, 28, &(4160u32).to_le_bytes());
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
         match err {
             ArenaOpenError::BadSlotSize { expected, found } => {
-                assert_eq!(found, 1664);
+                assert_eq!(found, 4160);
                 assert_eq!(expected, SLOT_SIZE as u32);
             }
             other => panic!("expected BadSlotSize, got {other:?}"),
@@ -1062,11 +1027,6 @@ mod tests {
             s.metadata.created_at_unix_nanos = 1_700_000_000_000_000_000;
             s.metadata.last_modified_at_unix_nanos = 1_700_000_000_000_000_001;
             s.metadata.embedding_model_fp_short = [0xAB; 16];
-            // Use exact-representable f32 values so round-trip checks
-            // can use `==` without floating-point fuzz.
-            for (i, x) in s.vector.iter_mut().enumerate() {
-                *x = (i as f32) * 0.5;
-            }
             s.refresh_crc();
         }
         // Reopen; verify the slot survived across the unmap+remap.
@@ -1075,8 +1035,7 @@ mod tests {
         assert!(s.is_valid(), "CRC must verify after reopen");
         assert!(s.is_occupied());
         assert_eq!(s.metadata.slot_version, 42);
-        assert_eq!(s.vector[10], 5.0);
-        assert_eq!(s.vector[100], 50.0);
+        assert_eq!(s.metadata.embedding_model_fp_short, [0xAB; 16]);
     }
 
     #[test]
@@ -1100,36 +1059,31 @@ mod tests {
         let _ = arena.slot(16);
     }
 
-    // ---- Live hard-forget zeroing ----------------------------------------
+    // ---- Live hard-forget markers ----------------------------------------
 
     /// Populate slot `idx` as an occupied memory at `version` with a
-    /// recognizable non-zero embedding, mirroring what WAL recovery lays
-    /// down for a prior-run memory.
+    /// model fingerprint, mirroring metadata written by WAL recovery.
     fn occupy_slot(arena: &mut ArenaFile, idx: u64, version: u32) {
         let s = arena.slot_mut(idx);
         s.metadata.slot_version = version;
         s.metadata.flags = flags::OCCUPIED;
         s.metadata.embedding_model_fp_short = [0xCD; 16];
-        for (i, x) in s.vector.iter_mut().enumerate() {
-            *x = (i as f32) * 0.25 + 1.0; // all non-zero
-        }
         s.refresh_crc();
     }
 
     #[test]
-    fn hard_forget_zeroes_occupied_matching_slot() {
+    fn hard_forget_marks_occupied_matching_slot() {
         let dir = tempfile::tempdir().unwrap();
         let mut arena = open_fresh(&dir, 16);
         occupy_slot(&mut arena, 5, 3);
 
         let zeroed = arena.hard_forget_slot(5, 3);
-        assert!(zeroed, "occupied slot at matching version must be zeroed");
+        assert!(zeroed, "occupied slot at matching version must be marked");
 
         let s = arena.slot(5);
-        assert!(s.vector.iter().all(|&x| x == 0.0), "vector must be zeroed");
         assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
         assert!(s.is_tombstoned(), "TOMBSTONED flag must be set");
-        assert!(s.is_valid(), "CRC must be refreshed after zeroing");
+        assert!(s.is_valid(), "CRC must be refreshed after marking");
     }
 
     #[test]
@@ -1141,11 +1095,9 @@ mod tests {
             occupy_slot(&mut arena, 2, 9);
             assert!(arena.hard_forget_slot(2, 9));
         }
-        // The zeroing must be durable across unmap + remap — not merely a
-        // live in-memory scrub.
+        // The marker survives unmap and remap.
         let arena = ArenaFile::open(&path, uuid(1), 16).unwrap();
         let s = arena.slot(2);
-        assert!(s.vector.iter().all(|&x| x == 0.0));
         assert!(s.is_hard_forgotten());
         assert!(s.is_valid());
     }
@@ -1164,10 +1116,9 @@ mod tests {
         let s = arena.slot(5);
         assert!(s.is_occupied());
         assert!(!s.is_hard_forgotten());
-        assert!(
-            s.vector.iter().any(|&x| x != 0.0),
-            "live vector must be untouched on version mismatch"
-        );
+        assert_eq!(s.metadata.embedding_model_fp_short, [0xCD; 16]);
+        assert_eq!(s.metadata.slot_version, 7);
+        assert!(s.is_valid());
     }
 
     #[test]
