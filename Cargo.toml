@@ -166,7 +166,6 @@ candle-transformers = "0.11"
 tokenizers = "0.21"
 
 # Math / SIMD
-matrixmultiply = "0.3"
 wide = "0.7"
 # Holographic Reduced Representations (brain-planner::vsa) bind/unbind
 # are circular convolutions; we lean on rustfft's well-tuned radix-N
