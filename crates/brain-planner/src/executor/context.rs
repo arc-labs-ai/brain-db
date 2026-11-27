@@ -532,7 +532,7 @@ pub struct ExecutorContext {
     /// not provisioned" error rather than panicking in that case. Held
     /// as `Arc<dyn BackfillControl>` (not the concrete type) to avoid a
     /// back-dependency on `brain-workers`.
-    pub backfill_handle: Option<Arc<dyn BackfillControl>>,
+    pub backfill_handle: Option<Rc<dyn BackfillControl>>,
 }
 
 impl ExecutorContext {
@@ -600,7 +600,7 @@ impl ExecutorContext {
     /// Wire the per-shard backfill worker handle. Called once at shard
     /// construction with the same `Arc` registered in the scheduler.
     #[must_use]
-    pub fn with_backfill_handle(mut self, handle: Arc<dyn BackfillControl>) -> Self {
+    pub fn with_backfill_handle(mut self, handle: Rc<dyn BackfillControl>) -> Self {
         self.backfill_handle = Some(handle);
         self
     }

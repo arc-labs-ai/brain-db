@@ -109,7 +109,7 @@ fn cand(i: usize, v: [f32; VECTOR_DIM]) -> ClusterCandidate {
     }
 }
 
-fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
+fn pct(v: &mut [f64], p: f64) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
     v[((p * v.len() as f64) as usize).min(v.len() - 1)]
 }

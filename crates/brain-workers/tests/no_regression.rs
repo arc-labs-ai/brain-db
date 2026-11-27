@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! No-regression smoke gate.
 //!
 //! Goal: catch a worker implementation that catastrophically starves
@@ -8,6 +7,7 @@
 //! workers-on run and assert the workers-on path is within a generous
 //! 5× multiplier.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -74,7 +74,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         _tempdir: tempdir,
     }
 }
@@ -175,22 +175,22 @@ fn fast_worker_cfg() -> WorkerConfig {
 /// Register every worker on `sched`. Pluggable workers get
 /// `Disabled*Source` so they tick (stressing the scheduler) but do
 /// no real work.
-fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
+fn register_all_workers(sched: &mut WorkerScheduler, ctx: Rc<OpsContext>) {
     sched
         .register(
-            Arc::new(DecayWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(DecayWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(AccessBoostWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(AccessBoostWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(
+            Rc::new(
                 ConsolidationWorker::new(Arc::new(DisabledSummarizer))
                     .with_config(fast_worker_cfg()),
             ),
@@ -199,7 +199,7 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
         .unwrap();
     sched
         .register(
-            Arc::new(
+            Rc::new(
                 HnswMaintenanceWorker::new(Arc::new(DisabledRebuildSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -208,19 +208,19 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
         .unwrap();
     sched
         .register(
-            Arc::new(IdempotencyCleanupWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(IdempotencyCleanupWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(SlotReclamationWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(SlotReclamationWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(
+            Rc::new(
                 WalRetentionWorker::new(Arc::new(DisabledWalRetentionSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -229,25 +229,25 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
         .unwrap();
     sched
         .register(
-            Arc::new(EdgeScrubWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(EdgeScrubWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(CounterReconcileWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(CounterReconcileWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(StatisticsUpdateWorker::new().with_config(fast_worker_cfg())),
+            Rc::new(StatisticsUpdateWorker::new().with_config(fast_worker_cfg())),
             ctx.clone(),
         )
         .unwrap();
     sched
         .register(
-            Arc::new(
+            Rc::new(
                 CacheEvictionWorker::new(Arc::new(DisabledCacheEvictionSource))
                     .with_config(fast_worker_cfg()),
             ),
@@ -258,9 +258,8 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Arc<OpsContext>) {
     // stress test.
     sched
         .register(
-            Arc::new(
-                SnapshotWorker::new(Arc::new(DisabledSnapshotSource))
-                    .with_config(fast_worker_cfg()),
+            Rc::new(
+                SnapshotWorker::new(Rc::new(DisabledSnapshotSource)).with_config(fast_worker_cfg()),
             ),
             ctx,
         )

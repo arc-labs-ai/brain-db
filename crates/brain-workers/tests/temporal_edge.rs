@@ -1,9 +1,8 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! TemporalEdgeWorker integration tests — verify the worker emits one
 //! `Phase::Link` per derived `FollowedBy` edge via `submit(Write)`, with
 //! WAL coverage + subscribe events.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,7 +34,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
     sink: Arc<RecordingWalSink>,
@@ -68,7 +67,7 @@ fn build_fixture() -> Fixture {
     // The store the sweep reaches, not the shard store.
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
-    let ctx = Arc::new(
+    let ctx = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_event_bus(bus.clone()),
     );

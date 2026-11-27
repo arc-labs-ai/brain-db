@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Entity-HNSW population on the extractor apply path.
 //!
 //! The resolver's embedding tier (3b) is only reachable when the entity
@@ -15,6 +14,7 @@
 //! * a plan pass that gets rolled back contributes NO points (the index
 //!   has no removal, so a leaked point would be permanent).
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -312,7 +312,7 @@ struct Fixture {
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
     ctx: WorkerContext,
-    _ops: Arc<OpsContext>,
+    _ops: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -444,7 +444,7 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
 
     let mut registry = ExtractorRegistry::new();
     registry.register(extractor);
-    let ops = Arc::new(
+    let ops = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_extractor_registry(registry),
     );

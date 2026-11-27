@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)]
 //! The confidence sweep must not recompute a statement whose evidence
 //! carries no per-entry metadata.
 //!
@@ -12,6 +11,7 @@
 //! noisy-OR over zero-confidence evidence is `0`, so the sweep walks
 //! every wire-written statement's confidence to the floor.
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -62,7 +62,7 @@ fn fixture() -> Fixture {
     let metadata = fx.tenant.clone();
     let executor = fx.executor;
 
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let stores = ops.executor.stores.clone();
     Fixture {
         _dir: dir,

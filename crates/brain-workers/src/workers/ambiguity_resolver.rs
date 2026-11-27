@@ -340,15 +340,7 @@ impl AmbiguityResolverWorker {
             };
 
             if new_score >= self.knobs.auto_apply_threshold {
-                match self.promote(
-                    metadata,
-                    proposal.scope(),
-                    proposal_id,
-                    source,
-                    candidate,
-                    new_score,
-                    now_ns,
-                ) {
+                match self.promote(metadata, &proposal, new_score, now_ns) {
                     Ok(()) => promoted += 1,
                     Err(e) => {
                         if let Some(m) = &self.metrics {
@@ -512,16 +504,20 @@ impl AmbiguityResolverWorker {
     /// Execute `merge_entity` for the proposal and stamp the row
     /// `AutoApplied`. Both happen inside one wtxn so the merge audit
     /// row and the proposal terminal-stamp commit together.
+    ///
+    /// The scope, the id and the pair are the proposal's own: what is merged
+    /// and what is stamped are read off one row, so they cannot disagree.
     fn promote(
         &self,
         metadata: &SharedMetadataDb,
-        scope: RowScope,
-        proposal_id: MergeId,
-        source: EntityId,
-        candidate: EntityId,
+        proposal: &MergeReviewProposal,
         recheck_score: f32,
         now_ns: u64,
     ) -> Result<(), WorkerError> {
+        let scope = proposal.scope();
+        let proposal_id = MergeId::from_bytes(proposal.proposal_id);
+        let source = EntityId::from(proposal.source_entity);
+        let candidate = EntityId::from(proposal.candidate_entity);
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
@@ -653,8 +649,8 @@ fn now_unix_nanos() -> u64 {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
+    use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -795,7 +791,7 @@ mod tests {
         let fx = crate::test_support::shard_fixture(shard_root, embedder);
         let metadata = fx.tenant.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         (
             WorkerContext {
                 ops,
@@ -1177,7 +1173,7 @@ mod tests {
         resolver: Arc<TenantEmbedderDouble>,
     ) -> WorkerContext {
         let base = ctx_carrying_embedder(operator);
-        let ops = Arc::new(
+        let ops = Rc::new(
             (*base.ops)
                 .clone()
                 .with_tenant_embedder_resolver(Some(resolver)),

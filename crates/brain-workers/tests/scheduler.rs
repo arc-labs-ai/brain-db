@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Scheduler integration tests.
 //!
 //! Drives the trait + scheduler with a `TestWorker` fixture that
@@ -9,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +41,7 @@ impl Dispatcher for NopDispatcher {
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
 
     let fx = brain_workers::test_support::shard_fixture(
@@ -53,7 +53,7 @@ fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     let executor = fx.executor;
 
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
@@ -139,7 +139,7 @@ fn worker_runs_at_least_once() {
         let body: CycleBody = Arc::new(|_ctx| Box::pin(async { Ok(1) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "decay",
                     WorkerKind::Decay,
                     fast_config(),
@@ -167,7 +167,7 @@ fn worker_processed_count_feeds_processed_total() {
         let body: CycleBody = Arc::new(|_ctx| Box::pin(async { Ok(7) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "access_boost",
                     WorkerKind::AccessBoost,
                     fast_config(),
@@ -205,7 +205,7 @@ fn disabled_worker_never_executes() {
         };
         sched
             .register(
-                Arc::new(TestWorker::new("snapshot", WorkerKind::Snapshot, cfg, body)),
+                Rc::new(TestWorker::new("snapshot", WorkerKind::Snapshot, cfg, body)),
                 ops,
             )
             .unwrap();
@@ -363,7 +363,7 @@ fn shutdown_waits_for_in_progress_cycle() {
         });
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "consolidation",
                     WorkerKind::Consolidation,
                     WorkerConfig {
@@ -408,7 +408,7 @@ fn errors_increment_errors_total_and_loop_continues() {
         });
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "edge_scrub",
                     WorkerKind::EdgeScrub,
                     fast_config(),
@@ -441,7 +441,7 @@ fn scheduler_rejects_duplicate_worker_names() {
         let body: CycleBody = Arc::new(|_| Box::pin(async { Ok(0) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "decay",
                     WorkerKind::Decay,
                     fast_config(),
@@ -451,7 +451,7 @@ fn scheduler_rejects_duplicate_worker_names() {
             )
             .unwrap();
         let dup = sched.register(
-            Arc::new(TestWorker::new(
+            Rc::new(TestWorker::new(
                 "decay",
                 WorkerKind::Decay,
                 fast_config(),
@@ -493,7 +493,7 @@ fn panic_in_run_cycle_is_isolated_and_shutdown_stays_clean() {
         });
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "forget_cascade",
                     WorkerKind::ForgetCascade,
                     fast_config(),
@@ -507,7 +507,7 @@ fn panic_in_run_cycle_is_isolated_and_shutdown_stays_clean() {
         let healthy_body: CycleBody = Arc::new(|_ctx| Box::pin(async { Ok(1) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "decay",
                     WorkerKind::Decay,
                     fast_config(),
@@ -578,7 +578,7 @@ fn erroring_worker_advances_last_run() {
             Arc::new(|_ctx| Box::pin(async { Err(WorkerError::Ops("always fails".into())) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "edge_scrub",
                     WorkerKind::EdgeScrub,
                     fast_config(),
@@ -615,7 +615,7 @@ fn metrics_snapshot_reports_paused_state() {
         let body: CycleBody = Arc::new(|_| Box::pin(async { Ok(1) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "decay",
                     WorkerKind::Decay,
                     fast_config(),
@@ -659,7 +659,7 @@ fn multiple_workers_run_independently() {
         let body2: CycleBody = Arc::new(|_| Box::pin(async { Ok(5) }));
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "decay",
                     WorkerKind::Decay,
                     WorkerConfig {
@@ -675,7 +675,7 @@ fn multiple_workers_run_independently() {
             .unwrap();
         sched
             .register(
-                Arc::new(TestWorker::new(
+                Rc::new(TestWorker::new(
                     "wal_retention",
                     WorkerKind::WalRetention,
                     WorkerConfig {

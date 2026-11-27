@@ -896,7 +896,6 @@ mod tests {
     use brain_llm::{FixedResolver, LlmClient};
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_metadata::LlmCacheDb;
     use brain_metadata::{
         hype_generation_get, hype_generation_put, HypeGeneration, MetadataDb,

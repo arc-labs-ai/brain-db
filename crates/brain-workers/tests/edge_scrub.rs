@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Edge scrub worker tests.
 //!
 //! Guards removal of orphaned edges whose endpoints no longer live:
@@ -6,6 +5,7 @@
 //! and reverse tables, while live-to-live edges are kept. Pins per-cycle
 //! batch caps, cursor advance, and the metric the scheduler reads.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
@@ -62,7 +62,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -143,7 +143,7 @@ fn count_edges_in(metadata: &SharedMetadataDb) -> usize {
 
 async fn run_one(
     worker: &EdgeScrubWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -368,7 +368,7 @@ fn cycle_processed_count_feeds_metrics() {
         };
         let mut sched = WorkerScheduler::new();
         sched
-            .register(Arc::new(EdgeScrubWorker::new().with_config(cfg)), fix.ctx)
+            .register(Rc::new(EdgeScrubWorker::new().with_config(cfg)), fix.ctx)
             .unwrap();
         let metrics = sched.metrics(WorkerKind::EdgeScrub.name()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(500);

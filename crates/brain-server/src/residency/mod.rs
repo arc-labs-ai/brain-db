@@ -10,7 +10,7 @@ pub mod policy;
 use brain_metadata::legal_hold::{LegalHoldRow, LEGAL_HOLDS_TABLE};
 use brain_metadata::tables::residency::{
     budget_get, budget_get_in_write, budget_provision, budget_write, residency_get_in_write,
-    residency_view_in_write, residency_write, ResidencyError, ResidencyRow, ResidentBudget,
+    residency_view_in_write, residency_write, ResidencyError, ResidencyRow,
 };
 use brain_metadata::tables::space::{space_range_bounds, SpaceActivity, SPACES_TABLE};
 use redb::{ReadableTable, TableError};
@@ -198,10 +198,8 @@ pub fn plan_activation(
         if id == space_id || metadata.activity != SpaceActivity::Active {
             continue;
         }
-        let row = match brain_metadata::tables::residency::residency_get(&rtxn, namespace_id, id)? {
-            Some(row) => row,
-            None => ResidencyRow::default(),
-        };
+        let row = brain_metadata::tables::residency::residency_get(&rtxn, namespace_id, id)?
+            .unwrap_or_default();
         let excluded = if has_hold_read(&rtxn, namespace_id, id)? {
             Some(policy::Exclusion::LegalHold)
         } else {
@@ -257,10 +255,7 @@ pub fn commit_activation(
         });
     }
     brain_metadata::space_set_activity(&wtxn, namespace_id, space_id, SpaceActivity::Active)?;
-    let old = match view.accounting {
-        Some(row) => row,
-        None => ResidencyRow::default(),
-    };
+    let old = view.accounting.unwrap_or_default();
     let row = ResidencyRow {
         charged_bytes: estimate.bytes,
         cost_model: cost::COST_MODEL,
@@ -318,10 +313,7 @@ pub fn evict(
     if let Some(exclusion) = runtime_exclusion {
         return Err(refused(space_id, format!("{exclusion:?}")));
     }
-    let old = match view.accounting {
-        Some(row) => row,
-        None => ResidencyRow::default(),
-    };
+    let old = view.accounting.unwrap_or_default();
     let candidate = policy::Candidate {
         space_id,
         charged_bytes: old.charged_bytes,

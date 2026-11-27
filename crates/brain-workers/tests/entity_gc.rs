@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! End-to-end tests for the entity-GC background worker.
 //!
 //! The inbound-reference counting is unit-tested in brain-metadata
@@ -8,6 +7,7 @@
 //! off-by-default safety.
 
 use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,7 +65,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     metadata: SharedMetadataDb,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -80,7 +80,7 @@ fn build_fixture() -> Fixture {
     let metadata = fx.tenant.clone();
     let executor = fx.executor;
 
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     Fixture {
         metadata,
         ops,
@@ -90,7 +90,7 @@ fn build_fixture() -> Fixture {
 
 async fn run_one(
     worker: &EntityGcWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let wctx = WorkerContext {
         ops,

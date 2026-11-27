@@ -295,7 +295,7 @@ impl BackfillWorker {
                 let (k, _) =
                     entry.map_err(|e| WorkerError::Internal(format!("backfill iter: {e}")))?;
                 let candidate = MemoryId::from_raw(u128::from_be_bytes(k.value()));
-                if next.map_or(true, |current| candidate < current) {
+                if next.is_none_or(|current| candidate < current) {
                     next = Some(candidate);
                 }
             }
@@ -527,6 +527,7 @@ mod tests {
     use super::*;
     use brain_core::{ExtractorId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
+    use std::rc::Rc;
 
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 
@@ -581,7 +582,7 @@ mod tests {
         let stores = fx.executor.stores.clone();
         let shard = fx.shard.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         Fixture {
             _dir: dir,
             stores,

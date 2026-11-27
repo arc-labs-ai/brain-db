@@ -28,7 +28,6 @@ use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
 use brain_planner::executor::analogical::{ANALOGICAL_FIT_MAX, ANALOGICAL_FIT_MIN};
 use brain_planner::executor::context::FixtureKeySources;

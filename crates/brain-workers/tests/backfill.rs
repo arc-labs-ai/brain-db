@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Backfill worker integration tests.
 //!
 //! Guards the resumable/cancelable backfill machinery now wired to the
@@ -11,6 +10,7 @@
 //! pair processed (bug #6); and a pair past the per-item attempt cap is
 //! reported `failed`, not `skipped` (bug #8).
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,16 +59,14 @@ impl Dispatcher for NopDispatcher {
 ///
 /// The stores are re-openable, so a resume test can drop the worker + ctx and
 /// reopen the same root to prove the checkpoints survived.
-fn build_ctx(
-    shard_root: &std::path::Path,
-) -> (Arc<OpsContext>, SharedMetadataDb, SharedMetadataDb) {
+fn build_ctx(shard_root: &std::path::Path) -> (Rc<OpsContext>, SharedMetadataDb, SharedMetadataDb) {
     let fx = brain_workers::test_support::shard_fixture(
         shard_root,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
     );
     let tenant = fx.tenant.clone();
     let shard = fx.shard.clone();
-    let ctx = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+    let ctx = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
     (ctx, tenant, shard)
 }
 
@@ -138,7 +136,7 @@ fn small_batch_config(batch_size: usize) -> WorkerConfig {
     }
 }
 
-async fn run_cycle(worker: &BackfillWorker, ctx: Arc<OpsContext>) -> usize {
+async fn run_cycle(worker: &BackfillWorker, ctx: Rc<OpsContext>) -> usize {
     let wctx = WorkerContext {
         ops: ctx,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -148,7 +146,7 @@ async fn run_cycle(worker: &BackfillWorker, ctx: Arc<OpsContext>) -> usize {
 
 /// Drive `run_cycle` until the worker reports it is no longer running,
 /// bounded by `max_cycles` so a bug can't hang the suite.
-async fn drive_to_completion(worker: &BackfillWorker, ctx: &Arc<OpsContext>, max_cycles: usize) {
+async fn drive_to_completion(worker: &BackfillWorker, ctx: &Rc<OpsContext>, max_cycles: usize) {
     for _ in 0..max_cycles {
         run_cycle(worker, ctx.clone()).await;
         if !worker.progress().running {

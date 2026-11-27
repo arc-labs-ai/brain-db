@@ -49,9 +49,8 @@
 
 #![cfg(target_os = "linux")]
 // OpsContext is intentionally `!Send + !Sync`. The
-// per-shard Glommio executor is the containment boundary; `Arc<OpsContext>`
+// per-shard Glommio executor is the containment boundary; `Rc<OpsContext>`
 // is used in the shard's main loop without crossing threads.
-#![allow(clippy::arc_with_non_send_sync)]
 // `shard.wal` is `Rc<RefCell<Option<Wal>>>`. The main loop's
 // `AppendWalRecord` handler takes an *immutable* `borrow()` on the
 // outer cell across `Wal::append(...).await`. The snapshot
@@ -2009,12 +2008,12 @@ struct Shard {
     wal: Rc<RefCell<Option<Wal>>>,
     /// Per-shard OpsContext — embedder, index, metadata, writer.
     /// Constructed inside the executor.
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
     /// Snapshot source for the admin HTTP routes.
     /// Cloned from the same `Arc` the `SnapshotWorker` holds.
-    snapshot_source: Arc<dyn SnapshotSource>,
+    snapshot_source: Rc<dyn SnapshotSource>,
     /// Rebuild source for the admin `rebuild-ann` route.
     /// Same `Arc` the `HnswMaintenanceWorker` holds.
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
@@ -2956,11 +2955,11 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
 #[allow(clippy::too_many_arguments)]
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 12],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
-    snapshot_source: Arc<dyn SnapshotSource>,
+    snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     summarizer: Arc<dyn Summarizer>,
 ) -> Result<(), brain_workers::WorkerError> {
@@ -2980,7 +2979,7 @@ fn register_phase8_workers(
                 // `access_boost` has no cadence key; it keeps its built-in tick.
                 None => w,
             };
-            scheduler.register(Arc::new(w), ops.clone())?;
+            scheduler.register(Rc::new(w), ops.clone())?;
         }};
     }
 
@@ -4391,7 +4390,7 @@ pub fn spawn_shard(
             // worker — `run_cycle` no-ops when no run is active — and not
             // in the C0 always-on set, so it stays controllable.
             let backfill_worker =
-                Arc::new(brain_workers::workers::backfill::BackfillWorker::new());
+                Rc::new(brain_workers::workers::backfill::BackfillWorker::new());
 
             let mut executor_ctx = ExecutorContext::new(
                 dispatcher.clone(),
@@ -4443,7 +4442,7 @@ pub fn spawn_shard(
                 });
 
             let memory_text_dispatcher_for_hype = memory_text_dispatcher_for_ops.clone();
-            let ops = Arc::new(
+            let ops = Rc::new(
                 OpsContext::new(
                     executor_ctx,
                     lexical_retriever_for_ops,
@@ -4869,7 +4868,7 @@ pub fn spawn_shard(
                     shard_uuid,
                     metadata.clone(),
                 ));
-            let snapshot_source: Arc<dyn SnapshotSource> = Arc::new(ShardSnapshotSource::new(
+            let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 shard_uuid,
                 snapshots_root_for_executor,
                 arena_path_for_executor,
@@ -4937,7 +4936,7 @@ pub fn spawn_shard(
                     .with_interval_secs(llm_cache_sweep_spawn_cfg.interval_secs)
                     .with_metrics(llm_cache_sweep_metrics_for_closure.clone());
                 scheduler
-                    .register(Arc::new(sweeper), ops.clone())
+                    .register(Rc::new(sweeper), ops.clone())
                     .expect("register LlmCacheSweeper");
             }
 
@@ -4961,7 +4960,7 @@ pub fn spawn_shard(
                 .with_metrics(statement_embed_metrics_for_closure.clone())
                 .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register StatementEmbedWorker");
             }
 
@@ -4980,7 +4979,7 @@ pub fn spawn_shard(
                     .with_interval_secs(confidence_sweep_spawn_cfg.interval_secs)
                     .with_metrics(confidence_sweep_metrics_for_closure.clone());
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register ConfidenceSweepWorker");
             }
 
@@ -4999,7 +4998,7 @@ pub fn spawn_shard(
                     .with_grace_seconds(statement_reclaim_spawn_cfg.grace_seconds)
                     .with_period_seconds(statement_reclaim_spawn_cfg.period_seconds);
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register StatementReclaimWorker");
             }
 
@@ -5017,7 +5016,7 @@ pub fn spawn_shard(
                     .with_period_seconds(predicate_gc_spawn_cfg.period_seconds)
                     .with_dry_run(predicate_gc_spawn_cfg.dry_run);
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register PredicateGcWorker");
             }
 
@@ -5039,7 +5038,7 @@ pub fn spawn_shard(
                     worker = worker.dry_run();
                 }
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register SupersessionSweeper");
             }
 
@@ -5069,7 +5068,7 @@ pub fn spawn_shard(
                     auto_edge_worker = auto_edge_worker.with_metrics(m);
                 }
                 scheduler
-                    .register(Arc::new(auto_edge_worker), ops.clone())
+                    .register(Rc::new(auto_edge_worker), ops.clone())
                     .expect("register AutoEdgeWorker");
             }
 
@@ -5099,7 +5098,7 @@ pub fn spawn_shard(
                     temporal_edge_worker = temporal_edge_worker.with_metrics(m);
                 }
                 scheduler
-                    .register(Arc::new(temporal_edge_worker), ops.clone())
+                    .register(Rc::new(temporal_edge_worker), ops.clone())
                     .expect("register TemporalEdgeWorker");
             }
 
@@ -5118,7 +5117,7 @@ pub fn spawn_shard(
                 .with_metrics(forget_cascade_metrics.clone())
                 .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register ForgetCascadeWorker");
             }
 
@@ -5143,7 +5142,7 @@ pub fn spawn_shard(
                     extractor_spawn_cfg.reextract_on_schema_change,
                 );
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register SchemaMigrationWorker");
             }
 
@@ -5153,7 +5152,7 @@ pub fn spawn_shard(
             {
                 let worker = brain_workers::workers::audit_log_sweeper::AuditLogSweeper::new();
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register AuditLogSweeper");
             }
 
@@ -5168,7 +5167,7 @@ pub fn spawn_shard(
                 let worker =
                     brain_workers::workers::stale_extraction_detector::StaleExtractionDetector::new();
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register StaleExtractionDetector");
             }
 
@@ -5181,7 +5180,7 @@ pub fn spawn_shard(
             {
                 let worker = brain_workers::workers::entity_gc::EntityGcWorker::new();
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register EntityGcWorker");
             }
 
@@ -5196,7 +5195,7 @@ pub fn spawn_shard(
             {
                 let worker = brain_workers::workers::entity_collect::EntityCollectWorker::new();
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register EntityCollectWorker");
             }
 
@@ -5216,7 +5215,7 @@ pub fn spawn_shard(
                 )
                 .with_interval_secs(ambiguity_resolver_spawn_cfg.interval_secs);
                 scheduler
-                    .register(Arc::new(worker), ops.clone())
+                    .register(Rc::new(worker), ops.clone())
                     .expect("register AmbiguityResolverWorker");
             }
 
@@ -5330,7 +5329,7 @@ pub fn spawn_shard(
                     ),
                 }
                 scheduler
-                    .register(Arc::new(extractor_worker), ops.clone())
+                    .register(Rc::new(extractor_worker), ops.clone())
                     .expect("register ExtractorWorker");
             }
 
@@ -5364,7 +5363,7 @@ pub fn spawn_shard(
                     causal_edge_worker = causal_edge_worker.with_metrics(m);
                 }
                 scheduler
-                    .register(Arc::new(causal_edge_worker), ops.clone())
+                    .register(Rc::new(causal_edge_worker), ops.clone())
                     .expect("register CausalEdgeWorker");
             }
 
@@ -6527,7 +6526,7 @@ mod tests {
                     writer as Arc<dyn WriterHandle>,
                 );
                 executor.stores = stores;
-                let ops = Arc::new(brain_ops::test_support::ops_context_for_tests(
+                let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
                     executor,
                     tempdir.path(),
                 ));
@@ -6538,7 +6537,7 @@ mod tests {
                     &crate::config::WorkersConfig::default().maintenance_worker_configs(),
                     Arc::new(brain_workers::DisabledRebuildSource),
                     Arc::new(brain_workers::DisabledWalRetentionSource),
-                    Arc::new(brain_workers::DisabledSnapshotSource),
+                    Rc::new(brain_workers::DisabledSnapshotSource),
                     Arc::new(DisabledCacheEvictionSource),
                     Arc::new(DisabledSummarizer),
                 )

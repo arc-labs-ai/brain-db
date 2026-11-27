@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! HNSW maintenance worker integration tests.
 //!
 //! Guards the rebuild-decision policy and its execution: `decide_action`
@@ -8,6 +7,7 @@
 //! index. Pins that a disabled source skips the swap and that a failing
 //! source surfaces as a `WorkerError`.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use brain_core::MemoryId;
@@ -54,7 +54,7 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     index: SharedHnsw,
     _tempdir: tempfile::TempDir,
 }
@@ -70,7 +70,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         index,
         _tempdir: tempdir,
     }
@@ -90,7 +90,7 @@ fn make_vector(seed: u64) -> [f32; VECTOR_DIM] {
 
 async fn run_one(
     worker: &HnswMaintenanceWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {

@@ -1,10 +1,9 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! AutoEdgeWorker integration tests — exercise the unified
 //! `submit(Write)` path. Each cycle should emit a Phase::Link per
 //! derived edge, WAL each one, commit the redb rows, and publish
 //! EdgeAdded envelopes on the subscribe bus.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,7 +40,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
     sink: Arc<RecordingWalSink>,
@@ -74,7 +73,7 @@ fn build_fixture() -> Fixture {
     // The store the sweep reaches, not the shard store.
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
-    let ctx = Arc::new(
+    let ctx = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_event_bus(bus.clone()),
     );
@@ -385,7 +384,7 @@ fn worker_drains_within_100ms_despite_5s_interval() {
             });
 
         let mut sched = WorkerScheduler::new();
-        sched.register(Arc::new(worker), fix.ctx.clone()).unwrap();
+        sched.register(Rc::new(worker), fix.ctx.clone()).unwrap();
 
         // Enqueue AFTER the scheduler is running. The fix means the
         // worker is currently parked inside `recv_async`; the send

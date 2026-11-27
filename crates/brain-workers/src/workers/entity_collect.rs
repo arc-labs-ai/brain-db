@@ -108,7 +108,7 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::worker_checkpoints;
 use brain_metadata::{
     entity_collect_orphaned, entity_forget_grace_expire, subject_erase_phase1_live_store,
-    MetadataDb, RowScope, SubjectDataKeys, SubjectId, SubjectKeyState,
+    MetadataDb, RowScope, SubjectId, SubjectKeyState,
 };
 use parking_lot::Mutex;
 use redb::ReadableTable;

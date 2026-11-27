@@ -9,6 +9,7 @@
 //! citing statement's currency, and the durable checkpoint row a missed
 //! deadline writes.
 
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -30,7 +31,6 @@ use brain_metadata::{
     InMemoryEntityKeys, MentionWrite, MetadataDb, RowScope, SubjectId,
 };
 use brain_ops::RealWriterHandle;
-use brain_planner::executor::context::FixtureKeySources;
 use brain_planner::{ExecutorContext, WriterHandle};
 use brain_workers::workers::entity_collect::{
     erasure_phase1_resume_pass, erasure_phase2_pass, forget_grace_expire_pass, EntityCollectWorker,
@@ -770,7 +770,7 @@ fn keyed_shard(root: &std::path::Path) -> (ExecutorContext, Arc<MetadataDb>) {
 
 fn worker_ctx(executor: ExecutorContext) -> WorkerContext {
     WorkerContext {
-        ops: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ops: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         shutdown: Arc::new(AtomicBool::new(false)),
     }
 }

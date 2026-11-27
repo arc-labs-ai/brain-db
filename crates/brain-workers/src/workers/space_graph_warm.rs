@@ -120,6 +120,8 @@ mod tests {
     //! semantic retriever, folds the space the read path marked, and reports
     //! what it folded.
 
+    use std::rc::Rc;
+
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -132,7 +134,6 @@ mod tests {
     use brain_metadata::tables::memory::{
         space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
-    use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::MetadataDb;
     use brain_ops::index::semantic_retriever::{SPACE_BRUTEFORCE_MAX, SPACE_GRAPH_WARM_BUDGET};
@@ -282,7 +283,7 @@ mod tests {
 
     struct Fixture {
         metadata: Arc<MetadataDb>,
-        ops: Arc<OpsContext>,
+        ops: Rc<OpsContext>,
         _tempdir: tempfile::TempDir,
     }
 
@@ -297,7 +298,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests(
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
             executor,
             tempdir.path(),
         ));

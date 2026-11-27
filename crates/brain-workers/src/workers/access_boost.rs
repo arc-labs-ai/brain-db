@@ -209,7 +209,6 @@ async fn run_boost_cycle(
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
@@ -217,6 +216,7 @@ mod tests {
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::MetadataDb;
     use brain_planner::executor::context::NamespaceStores;
+    use std::rc::Rc;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -265,7 +265,7 @@ mod tests {
         let shard = fx.shard.clone();
         let stores = fx.executor.stores.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),

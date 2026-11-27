@@ -34,7 +34,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
@@ -935,7 +934,7 @@ impl SnapshotSource for ShardSnapshotSource {
 /// whose state a restart finds in metadata without replay — so retention never
 /// retires a segment holding a record redb has not committed.
 pub(crate) struct ShardCheckpointBarrier {
-    snapshot: Arc<dyn SnapshotSource>,
+    snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 }
 
@@ -957,7 +956,7 @@ impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
 /// single LSN rather than on whichever namespace checkpointed last.
 pub(crate) fn install_wal_checkpoint_barrier(
     wal: &Wal,
-    snapshot: Arc<dyn SnapshotSource>,
+    snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 ) {
     wal.install_checkpoint_barrier(Rc::new(ShardCheckpointBarrier {
@@ -1004,6 +1003,7 @@ mod tests {
     use brain_storage::arena::ArenaFile;
     use brain_storage::wal::{Wal, WalConfig};
     use glommio::LocalExecutorBuilder;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     /// A namespace resolver over the same shard root the snapshot bundle uses.
@@ -1992,7 +1992,7 @@ mod tests {
             let watermark = RedbCommittedWatermark::sealed_through(2);
             let (hnsw, _writer) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-            let snapshot: Arc<dyn SnapshotSource> = Arc::new(ShardSnapshotSource::new(
+            let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 snapshot_root_for_executor,
                 arena_path,
@@ -2060,7 +2060,7 @@ mod tests {
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let (hnsw, _writer) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-            let snapshot: Arc<dyn SnapshotSource> = Arc::new(ShardSnapshotSource::new(
+            let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 base.join("snapshots"),
                 arena_path,
