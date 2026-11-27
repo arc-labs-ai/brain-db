@@ -66,6 +66,9 @@ pub struct StatementCreatePayload {
     pub session_id: SessionId,
     /// Whether the extracted claim affirms its object or denies it.
     pub polarity: brain_core::Polarity,
+    /// The end user whose memory asserted this claim, read off the source
+    /// memory row. `None` stores the claim with no contributing end user.
+    pub asserted_by: Option<brain_metadata::tables::entity_mention::SubjectId>,
     /// The tier of the write this extraction read. An extractor's output
     /// can never exceed it (§12a), so the caller states the source tier
     /// rather than the extractor claiming one of its own.
@@ -134,6 +137,7 @@ pub fn statement_create_internal(
         payload.schema_version.max(1),
     );
     s.is_stateful = payload.is_stateful;
+    s.asserted_by = payload.asserted_by;
     // An Event is point-in-time: it carries event_at, never a validity range.
     // The shape validator rejects an Event with valid_from/valid_to, so only a
     // non-Event gets the valid_from default (= extracted_at). Event time is set
@@ -271,6 +275,7 @@ mod tests {
                 polarity: brain_core::Polarity::Affirmed,
                 tier: brain_core::TrustTier::Observed,
                 writer: brain_core::WriterChannel::first_party(1),
+                asserted_by: None,
             };
             let sid = statement_create_internal(&wtxn, test_scope(), &payload).unwrap();
             wtxn.commit().unwrap();

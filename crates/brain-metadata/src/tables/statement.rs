@@ -607,6 +607,11 @@ pub struct StatementMetadata {
     /// Which kind of subject `writer_acts_as` holds — the same encoding as
     /// `subject_kind`. Carries no meaning when `writer_acts_as` is `None`.
     pub writer_acts_as_kind: u8,
+    /// The end user whose memory asserted this claim — not
+    /// `subject_entity_bytes`, which is the S of the triple. Plaintext beside
+    /// the other scope columns, so the claims an erasure would have to find
+    /// can be found. `None` on a claim with no contributing end user.
+    pub asserted_by_bytes: Option<[u8; 16]>,
 }
 
 /// Bit flags written to [`StatementMetadata::flags`].
@@ -944,6 +949,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         writer_key_id: s.writer.key_id,
         writer_acts_as,
         writer_acts_as_kind,
+        asserted_by_bytes: s.asserted_by.map(brain_core::SubjectId::to_bytes),
     }
 }
 
@@ -1008,6 +1014,7 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         polarity: crate::statement::resolve::polarity_from_byte(m.polarity)?,
         tier: crate::statement::resolve::tier_from_byte(m.tier)?,
         writer,
+        asserted_by: m.asserted_by_bytes.map(brain_core::SubjectId::from_bytes),
         currency: crate::statement::resolve::currency_from_byte(m.currency)?,
         state_since_unix_nanos: m.state_since_unix_nanos,
     })

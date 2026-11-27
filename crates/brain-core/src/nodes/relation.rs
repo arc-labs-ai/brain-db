@@ -98,7 +98,7 @@ pub struct Relation {
     /// `metadata_from_relation`, which also holds the key the properties seal
     /// under, so a caller that sets this field without that attribution
     /// stores nothing.
-    pub subject: Option<SubjectId>,
+    pub asserted_by: Option<SubjectId>,
 
     /// Open-ended if `None`.
     pub valid_from_unix_nanos: Option<u64>,
@@ -151,7 +151,7 @@ impl Relation {
             extracted_at_unix_nanos,
             // A new root names no subject; the write path that knows one
             // sets it (see `apply_upsert_relation`).
-            subject: None,
+            asserted_by: None,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             version: 1,

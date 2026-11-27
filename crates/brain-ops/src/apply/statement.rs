@@ -296,6 +296,7 @@ pub(crate) fn statement_from_upsert_phase(
         polarity,
         tier,
         writer,
+        asserted_by,
         confidence,
         evidence,
         valid_from_unix_nanos,
@@ -326,6 +327,7 @@ pub(crate) fn statement_from_upsert_phase(
     );
     s.valid_from_unix_nanos = *valid_from_unix_nanos;
     s.valid_to_unix_nanos = *valid_to_unix_nanos;
+    s.asserted_by = *asserted_by;
     Some(s)
 }
 
@@ -725,6 +727,7 @@ mod content_dedup_tests {
             polarity: brain_core::Polarity::Affirmed,
             tier: brain_core::TrustTier::Asserted,
             writer: brain_core::WriterChannel::first_party(1),
+            asserted_by: None,
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(Vec::new()),
             valid_from_unix_nanos: None,
@@ -1041,4 +1044,168 @@ fn load_statement_row_opt(
         .get(&id_bytes)
         .map_err(|e| ApplyError::storage("statement lookup", &e))?;
     Ok(got.map(|g| g.value()))
+}
+
+#[cfg(all(test, not(miri)))]
+mod asserted_by_tests {
+    //! A claim belongs to the end user whose memory asserted it. The domain
+    //! `Statement.asserted_by` and the stored row must agree in both
+    //! directions through the apply path, on a create and on a supersede.
+    use super::*;
+    use brain_core::{
+        Entity, EntityId, EntityType, ExtractorId, PredicateId, SessionId, StatementId,
+        StatementKind, StatementObject, StatementValue, SubjectRef,
+    };
+    use brain_metadata::entity::ops::normalize_name;
+    use brain_metadata::schema::predicate::predicate_intern;
+    use brain_metadata::statement::statement_get;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::{MetadataDb, RowScope};
+    use tempfile::TempDir;
+
+    use crate::write::{
+        EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, Write, WriteId,
+    };
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    fn scope() -> RowScope {
+        RowScope::from_bytes(1, [0xC4; 16])
+    }
+
+    fn write_for(phase: &Phase) -> Write {
+        Write::single(WriteId::new(), scope().space(), phase.clone())
+            .with_namespace(scope().namespace())
+    }
+
+    fn fixture() -> (TempDir, MetadataDb, EntityId, PredicateId) {
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        let subject = EntityId::new();
+        let e = Entity::new_active(
+            subject,
+            EntityType::PERSON_ID,
+            "ada".into(),
+            normalize_name("ada"),
+            NOW,
+        );
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &fixture_entity_keys(),
+            scope(),
+            &e,
+            FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
+        let predicate = predicate_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            "knows",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        (dir, db, subject, predicate)
+    }
+
+    fn upsert(
+        subject: EntityId,
+        predicate: PredicateId,
+        asserted_by: Option<brain_core::SubjectId>,
+    ) -> Phase {
+        Phase::UpsertStatement {
+            id: StatementId::new(),
+            kind: StatementKind::Fact,
+            session: SessionId::DEFAULT,
+            subject: SubjectRef::Entity(subject),
+            predicate,
+            object: StatementObject::Value(StatementValue::Text("lovelace".into())),
+            polarity: brain_core::Polarity::Affirmed,
+            tier: brain_core::TrustTier::Asserted,
+            writer: brain_core::WriterChannel::first_party(1),
+            asserted_by,
+            confidence: 0.9,
+            evidence: EvidenceRefPhase::Inline(Vec::new()),
+            valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
+            extractor: ExtractorId::from(0),
+            extracted_at_unix_nanos: NOW,
+            schema_version: 1,
+            predicate_intern_hint: None,
+        }
+    }
+
+    fn apply_create(db: &MetadataDb, phase: &Phase) -> StatementId {
+        let wtxn = db.write_txn().unwrap();
+        let ack = apply_upsert_statement(&wtxn, phase, &write_for(phase)).unwrap();
+        wtxn.commit().unwrap();
+        let PhaseAck::UpsertedStatement(id, _) = ack else {
+            panic!("expected UpsertedStatement")
+        };
+        id
+    }
+
+    fn stored(db: &MetadataDb, id: StatementId) -> brain_core::Statement {
+        let rtxn = db.read_txn().unwrap();
+        statement_get(&rtxn, id).unwrap().expect("row stored")
+    }
+
+    #[test]
+    fn a_claim_asserted_by_a_subject_reads_back_with_that_subject() {
+        let (_dir, db, subject, predicate) = fixture();
+        let id = apply_create(&db, &upsert(subject, predicate, Some(FIXTURE_SUBJECT)));
+        assert_eq!(stored(&db, id).asserted_by, Some(FIXTURE_SUBJECT));
+    }
+
+    #[test]
+    fn a_claim_with_no_contributing_subject_is_stored_with_none() {
+        let (_dir, db, subject, predicate) = fixture();
+        let id = apply_create(&db, &upsert(subject, predicate, None));
+        assert_eq!(stored(&db, id).asserted_by, None);
+    }
+
+    #[test]
+    fn a_superseding_claim_keeps_the_subject_it_carries() {
+        let (_dir, db, subject, predicate) = fixture();
+        let old = apply_create(&db, &upsert(subject, predicate, Some(FIXTURE_SUBJECT)));
+
+        let mut replacement = brain_core::Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text("byron".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            brain_core::EvidenceRef::Inline(Box::default()),
+            ExtractorId::from(0),
+            NOW + 1,
+            1,
+        );
+        replacement.asserted_by = Some(FIXTURE_SUBJECT);
+        let new_id = replacement.id;
+        let phase = Phase::Supersede {
+            target: SupersedeTarget::Statement(old),
+            replacement: SupersedeReplacement::Statement(Box::new(replacement)),
+            subject: Some(FIXTURE_SUBJECT),
+            at_unix_nanos: NOW + 2,
+        };
+        let wtxn = db.write_txn().unwrap();
+        apply_supersede_statement(&wtxn, &phase, &write_for(&phase)).unwrap();
+        wtxn.commit().unwrap();
+
+        assert_eq!(stored(&db, new_id).asserted_by, Some(FIXTURE_SUBJECT));
+        assert_eq!(stored(&db, old).asserted_by, Some(FIXTURE_SUBJECT));
+    }
 }

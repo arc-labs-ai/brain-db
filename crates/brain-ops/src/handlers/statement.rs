@@ -196,7 +196,7 @@ pub async fn handle_statement_create(
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_statement_create_request(&req);
 
-    let statement_value = build_statement_from_create(
+    let mut statement_value = build_statement_from_create(
         &req,
         predicate_id,
         now,
@@ -204,6 +204,7 @@ pub async fn handle_statement_create(
         ctx.caller_trust_tier,
         ctx.caller_writer_channel,
     )?;
+    statement_value.asserted_by = ctx.caller_subject;
     let phase = build_upsert_statement_phase(
         &statement_value,
         intern_hint,
@@ -454,7 +455,7 @@ pub async fn handle_statement_supersede(
     // Step B — submit the Supersede phase. SupersedeReplacement
     // carries the full new statement so apply_supersede_statement can
     // call statement_supersede inside one wtxn.
-    let new_statement = build_statement_from_create(
+    let mut new_statement = build_statement_from_create(
         &req.new_statement,
         predicate_id,
         now,
@@ -462,6 +463,7 @@ pub async fn handle_statement_supersede(
         ctx.caller_trust_tier,
         ctx.caller_writer_channel,
     )?;
+    new_statement.asserted_by = ctx.caller_subject;
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -1671,6 +1673,7 @@ fn build_upsert_statement_phase(
         polarity: s.polarity,
         tier: s.tier,
         writer: s.writer,
+        asserted_by: s.asserted_by,
         confidence: s.confidence,
         evidence,
         valid_from_unix_nanos: s.valid_from_unix_nanos,
@@ -2666,6 +2669,7 @@ mod auto_supersede_question_bridge_tests {
             polarity: brain_core::Polarity::Affirmed,
             tier: brain_core::TrustTier::Asserted,
             writer: brain_core::WriterChannel::first_party(1),
+            asserted_by: None,
             confidence: s.confidence,
             evidence: EvidenceRefPhase::Inline(Vec::new()),
             valid_from_unix_nanos: s.valid_from_unix_nanos,

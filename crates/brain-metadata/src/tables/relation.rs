@@ -233,7 +233,7 @@ impl RelationAad {
         Some(Self::new(
             scope,
             id,
-            m.subject()?,
+            m.asserted_by()?,
             m.extracted_at_unix_nanos,
         ))
     }
@@ -304,7 +304,7 @@ pub fn relation_properties(
     let Some(sealed) = m.sealed_properties.as_ref() else {
         return Ok(None);
     };
-    let subject = m.subject().ok_or(MentionKeyError::NoSubjectKey)?;
+    let subject = m.asserted_by().ok_or(MentionKeyError::NoSubjectKey)?;
     let aad = RelationAad::new(scope, id, subject, m.extracted_at_unix_nanos);
     keys.open_mention(subject, &aad.0, sealed).map(Some)
 }
@@ -373,7 +373,7 @@ pub struct RelationMetadata {
     ///
     /// `None` on a row written by a path that cannot name a contributing
     /// subject. Such a row carries no properties at all.
-    pub subject_bytes: Option<[u8; 16]>,
+    pub asserted_by_bytes: Option<[u8; 16]>,
     /// The properties, sealed under the contributing subject's data key
     /// and bound to this row's scope-qualified id. `None` when the row
     /// has no properties.
@@ -457,8 +457,8 @@ impl RelationMetadata {
     /// The subject whose memory asserted this relation, or `None` on a
     /// row written with no attribution.
     #[must_use]
-    pub fn subject(&self) -> Option<SubjectId> {
-        self.subject_bytes.map(SubjectId::from_bytes)
+    pub fn asserted_by(&self) -> Option<SubjectId> {
+        self.asserted_by_bytes.map(SubjectId::from_bytes)
     }
 
     /// Whether this row carries sealed properties. A predicate over the
@@ -541,7 +541,7 @@ pub fn metadata_from_relation(
         to_bytes: r.to_entity.to_bytes(),
         relation_type_id: r.relation_type.raw(),
         chain_root_bytes: r.chain_root.to_bytes(),
-        subject_bytes: attribution.subject().map(SubjectId::to_bytes),
+        asserted_by_bytes: attribution.subject().map(SubjectId::to_bytes),
         sealed_properties,
         version: r.version,
         confidence: r.confidence,
@@ -591,7 +591,7 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
         evidence,
         extractor_id: ExtractorId::from(m.extractor_id),
         extracted_at_unix_nanos: m.extracted_at_unix_nanos,
-        subject: m.subject(),
+        asserted_by: m.asserted_by(),
         valid_from_unix_nanos: m.valid_from_unix_nanos,
         valid_to_unix_nanos: m.valid_to_unix_nanos,
         version: m.version,
@@ -733,7 +733,7 @@ mod tests {
             "the properties plaintext is present in the encoded row"
         );
         assert!(row.has_properties());
-        assert_eq!(row.subject(), Some(subject()));
+        assert_eq!(row.asserted_by(), Some(subject()));
         assert_eq!(
             relation_properties(&k, test_scope(), r.id, &row)
                 .unwrap()
@@ -795,7 +795,7 @@ mod tests {
         ];
         for (what, scope, id, subj, at) in cases {
             let mut moved = row.clone();
-            moved.subject_bytes = Some(subj.to_bytes());
+            moved.asserted_by_bytes = Some(subj.to_bytes());
             moved.extracted_at_unix_nanos = at;
             moved.sealed_properties = Some(sealed.clone());
             assert_eq!(
@@ -835,7 +835,7 @@ mod tests {
         );
 
         // The shape is still there, and still says which subject held it.
-        assert_eq!(row.subject(), Some(subject()));
+        assert_eq!(row.asserted_by(), Some(subject()));
         assert!(row.has_properties());
         assert_eq!(row.scope(), test_scope());
         assert_eq!(row.entity_endpoints(), Some((r.from_entity, r.to_entity)));
@@ -862,7 +862,7 @@ mod tests {
         let bare = sample_relation();
         let row = metadata_from_relation(&bare, test_scope(), &RelationAttribution::Unattributed)
             .unwrap();
-        assert!(!row.has_properties() && row.subject().is_none());
+        assert!(!row.has_properties() && row.asserted_by().is_none());
     }
 
     #[test]

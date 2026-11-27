@@ -44,7 +44,7 @@ use crate::state::ack_codec;
 use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
 use brain_metadata::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 
-use super::wal_map::phase_to_wal_payload;
+use super::wal_map::{phase_to_wal_payload, WalMapError};
 use super::{RealWriterHandle, RedbCommittedWatermark};
 use crate::writer::wal_sink::WalSinkError;
 
@@ -774,10 +774,15 @@ async fn wal_append_for_write(
     let metrics = writer.writer_metrics();
     let mut mapped: Vec<WalPayload> = Vec::with_capacity(write.phases.len());
     for phase in &write.phases {
-        match phase_to_wal_payload(phase, write, keys).map_err(|e| {
-            WriterError::InvalidRequest(format!(
+        match phase_to_wal_payload(phase, write, keys).map_err(|e| match e {
+            WalMapError::RelationProperties(e) => WriterError::InvalidRequest(format!(
                 "relation properties cannot be sealed and the relation is not written: {e}"
-            ))
+            )),
+            // The apply path refuses the same pair as `PhaseMisShape`, and
+            // that is surfaced as `Internal`; this keeps the two in step.
+            e @ WalMapError::MismatchedSupersede { .. } => {
+                WriterError::Internal(format!("phase mis-shape: {e}"))
+            }
         })? {
             Some(payload) => mapped.push(payload),
             None => {
@@ -1467,6 +1472,7 @@ mod tests {
             polarity: brain_core::Polarity::Affirmed,
             tier: brain_core::TrustTier::Asserted,
             writer: brain_core::WriterChannel::first_party(1),
+            asserted_by: None,
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(vec![EvidenceEntry::from_parts(
                 MemoryId::pack(0, 1, 0),
