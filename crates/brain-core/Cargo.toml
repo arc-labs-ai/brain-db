@@ -12,9 +12,6 @@ description = "Shared types for the Brain cognitive substrate."
 thiserror.workspace = true
 uuid.workspace = true
 serde.workspace = true
-# Resolver emits a warn-level log when the tier-4 LLM stub is
-# enabled-but-skipped.
-tracing.workspace = true
 # SmallVec for inline evidence storage (≤ 8 entries) on Statement.
 smallvec.workspace = true
 
