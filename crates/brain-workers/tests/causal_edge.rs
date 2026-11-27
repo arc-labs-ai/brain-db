@@ -1,5 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! CausalEdgeWorker integration test — drives the worker through the
 //! `StatementObject::Memory` short-circuit branch (one causal statement
 //! whose object directly references a cause memory). Verifies the
@@ -7,6 +5,7 @@
 //! with WAL coverage + bus events.
 
 use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,7 +45,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     writer: Arc<RealWriterHandle>,
     metadata: SharedMetadataDb,
     sink: Arc<RecordingWalSink>,
@@ -79,7 +78,7 @@ fn build_fixture() -> Fixture {
     // The store the sweep reaches, not the shard store.
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
-    let ctx = Arc::new(
+    let ctx = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_event_bus(bus.clone()),
     );

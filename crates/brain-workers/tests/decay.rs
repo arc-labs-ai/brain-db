@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Decay worker integration tests.
 //!
 //! Guards salience time-decay: salience follows an exponential half-life
@@ -8,6 +7,7 @@
 //! cap, the sub-threshold skip (no write for negligible change), and
 //! cursor advance/wrap so every row is eventually visited.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,7 +48,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
@@ -65,7 +65,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -125,7 +125,7 @@ fn read_salience(metadata: &SharedMetadataDb, id: MemoryId) -> f32 {
 
 async fn run_one_cycle(
     worker: &DecayWorker,
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -384,7 +384,7 @@ fn cycle_processed_count_feeds_scheduler_metrics() {
             max_runtime: Duration::from_secs(60),
         };
         sched
-            .register(Arc::new(DecayWorker::new().with_config(cfg)), fix.ctx)
+            .register(Rc::new(DecayWorker::new().with_config(cfg)), fix.ctx)
             .unwrap();
         let metrics = sched.metrics(WorkerKind::Decay.name()).unwrap();
         // Wait for the worker's first cycle to run.

@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -149,8 +150,8 @@ impl WorkerScheduler {
     /// **Must be called from inside a Glommio executor.**
     pub fn register(
         &mut self,
-        worker: Arc<dyn Worker>,
-        ops: Arc<OpsContext>,
+        worker: Rc<dyn Worker>,
+        ops: Rc<OpsContext>,
     ) -> Result<(), WorkerError> {
         let name = worker.name();
         let kind = worker.kind();
@@ -376,7 +377,7 @@ impl Default for WorkerScheduler {
 /// cycles; once the next cycle starts, the queue's own wake fires
 /// instantly — no per-interval latency floor inside the active cycle.
 async fn worker_loop(
-    worker: Arc<dyn Worker>,
+    worker: Rc<dyn Worker>,
     ctx: WorkerContext,
     metrics: Arc<WorkerMetrics>,
     controls: Arc<WorkerControls>,

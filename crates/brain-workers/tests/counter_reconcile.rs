@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Counter reconciliation worker tests.
 //!
 //! Guards repair of drifted per-memory edge counters: the worker
@@ -7,6 +6,7 @@
 //! cycle. Pins the no-op case (already correct), per-cycle batch caps,
 //! and cursor advance across cycles so the full table is swept.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +42,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
@@ -59,7 +59,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -144,7 +144,7 @@ fn read_counts(metadata: &SharedMetadataDb, id: MemoryId) -> (u32, u32) {
 
 async fn run_one(
     worker: &CounterReconcileWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {

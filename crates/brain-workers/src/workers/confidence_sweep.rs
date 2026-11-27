@@ -685,8 +685,8 @@ struct PendingUpdate {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
+    use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -864,7 +864,7 @@ mod tests {
         // The store the sweep reaches, not the shard store.
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),

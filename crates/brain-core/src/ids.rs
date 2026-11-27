@@ -711,7 +711,6 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    #[test]
     /// The knowledge base is not a subject with an empty id: it names content
     /// with no contributing end user, which no erasure reaches.
     #[test]
@@ -742,6 +741,7 @@ mod tests {
         assert_eq!(v[2], SubjectId::from_bytes([3; 16]));
     }
 
+    #[test]
     fn graph_default_u32_ids_are_zero() {
         assert_eq!(PredicateId::default().raw(), 0);
         assert_eq!(ExtractorId::default().raw(), 0);

@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Embedder cache eviction worker tests.
 //!
 //! Guards the worker's contract with its pluggable eviction source: an
@@ -7,6 +6,7 @@
 //! failing source surfaces as a `WorkerError`. Source behaviour is
 //! faked so the test pins the worker's wiring, not the prune logic.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,7 +40,7 @@ impl Dispatcher for NopDispatcher {
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
 
     let fx = brain_workers::test_support::shard_fixture(
@@ -52,14 +52,14 @@ fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     let executor = fx.executor;
 
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
 
 async fn run_one(
     worker: &CacheEvictionWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {

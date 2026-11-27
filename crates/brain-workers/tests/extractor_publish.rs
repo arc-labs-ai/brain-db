@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Extractor worker — `StageCompleted` publish guarantees.
 //!
 //! Pins the wait-for-extraction contract: for every memory that
@@ -10,6 +9,7 @@
 //! apply-failure branch; this test file freezes the corrected
 //! behavior.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
@@ -140,7 +140,7 @@ fn build_fixture_with_registry_and_hype(
     let metadata = fx.tenant.clone();
     let ops = brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor)
         .with_extractor_registry(registry);
-    let ops = Arc::new(ops);
+    let ops = Rc::new(ops);
 
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(64);
     let mut worker = ExtractorWorker::new(rx);

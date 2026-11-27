@@ -16,7 +16,7 @@ use brain_extractors::resolver::{
 };
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::VECTOR_DIM;
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use parking_lot::RwLock;
 use tempfile::TempDir;

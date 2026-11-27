@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Where one derivation cycle's wall clock goes.
 //!
 //! This harness is paired with `brain_workers::derivation_probe`.
@@ -18,6 +17,7 @@
 //! Run with:
 //!   cargo nextest run -p brain-workers --run-ignored all derivation_attribution
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -316,7 +316,7 @@ fn response_schema() -> serde_json::Value {
 }
 
 struct Fixture {
-    _ops: Arc<OpsContext>,
+    _ops: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
@@ -395,7 +395,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         None,
     )));
 
-    let ops = Arc::new(
+    let ops = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_extractor_registry(registry),
     );
@@ -539,7 +539,6 @@ mod classifier {
 fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
     use brain_core::{MemoryKind, NamespaceId, SessionId};
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-    use brain_metadata::tables::text::TEXTS_TABLE;
 
     let space = SpaceId::derive_from_string("acme", "derivation-attribution");
     let row = MemoryMetadata::new_active(

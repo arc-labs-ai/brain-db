@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Snapshot worker tests.
 //!
 //! Guards the retention policy (`decide_retention`: drop oldest past
@@ -7,6 +6,7 @@
 //! the count, and deletes expired snapshots via its source. Pins the
 //! failing-source -> `WorkerError` path and the skip-first-tick default.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,7 +44,7 @@ impl Dispatcher for NopDispatcher {
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
 
     let mut parts = brain_workers::test_support::shard_parts(tempdir.path());
@@ -71,14 +71,14 @@ fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     );
 
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
 
 async fn run_one(
     worker: &SnapshotWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -224,8 +224,8 @@ struct StubSource {
 }
 
 impl StubSource {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
             next_id: AtomicU64::new(1),
             snapshots: Mutex::new(Vec::new()),
             deleted: Arc::new(Mutex::new(Vec::new())),
@@ -279,7 +279,7 @@ fn failed_source_propagates_as_worker_error() {
         let (ops, _td) = make_ops_context();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(Arc::new(FailingSource)).with_config(cfg);
+        let worker = SnapshotWorker::new(Rc::new(FailingSource)).with_config(cfg);
         let r = run_one(&worker, ops).await;
         assert!(
             matches!(r, Err(brain_workers::WorkerError::Ops(_))),
@@ -300,7 +300,7 @@ fn enabled_worker_takes_snapshot_and_reports_count() {
         let snaps = stub.clone();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(snaps as Arc<dyn SnapshotSource>).with_config(cfg);
+        let worker = SnapshotWorker::new(snaps as Rc<dyn SnapshotSource>).with_config(cfg);
         let processed = run_one(&worker, ops).await.unwrap();
         assert_eq!(processed, 1, "took 1 new snapshot, no retention deletions");
         assert_eq!(stub.snapshots.lock().len(), 1);
@@ -328,7 +328,7 @@ fn enabled_worker_deletes_old_snapshots_per_retention() {
         let snaps = stub.clone();
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         cfg.enabled = true;
-        let worker = SnapshotWorker::new(snaps as Arc<dyn SnapshotSource>)
+        let worker = SnapshotWorker::new(snaps as Rc<dyn SnapshotSource>)
             .with_config(cfg)
             .with_retention(RetentionPolicy {
                 max_count: 7,
@@ -352,7 +352,7 @@ fn default_config_enabled_and_worker_skips_first_tick() {
         let cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
         assert!(cfg.enabled, "Snapshot enabled by default post-Task-3");
         // skip-first-tick is a Worker trait method, not a config knob.
-        let worker = SnapshotWorker::new(Arc::new(DisabledSnapshotSource));
+        let worker = SnapshotWorker::new(Rc::new(DisabledSnapshotSource));
         assert!(
             brain_workers::Worker::skip_first_tick(&worker),
             "Snapshot worker skips its first tick"

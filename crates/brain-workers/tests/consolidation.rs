@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Consolidation worker integration tests.
 //!
 //! Guards episodic-memory consolidation: similar episodics in the same
@@ -10,6 +9,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,7 +60,7 @@ impl Dispatcher for MockDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     /// The caller namespace's own store — the one the sweep reaches for a
     /// memory written under `NamespaceId::SYSTEM`.
     metadata: SharedMetadataDb,
@@ -92,7 +92,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         stores,
         _tempdir: tempdir,
@@ -171,7 +171,7 @@ fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata
 
 async fn run_cycle(
     worker: &ConsolidationWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {

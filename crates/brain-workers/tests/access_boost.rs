@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Access-boost worker integration tests.
 //!
 //! Guards the recall-to-salience feedback loop: RECALL records each
@@ -8,6 +7,7 @@
 //! per-cycle caps, requeue-on-undersized-batch, and the missing-memory
 //! skip. The Glommio executor is required because OpsContext is `!Send`.
 
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
@@ -61,7 +61,7 @@ fn build_fixture_with_buffer(buffer: Arc<AccessBuffer>) -> Fixture {
     let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor)
         .with_access_buffer(buffer);
     Fixture {
-        ctx: Arc::new(ctx),
+        ctx: Rc::new(ctx),
         metadata,
         _tempdir: tempdir,
     }
@@ -118,7 +118,7 @@ fn read_meta(metadata: &SharedMetadataDb, id: MemoryId) -> Option<MemoryMetadata
 
 async fn run_cycle(
     worker: &AccessBoostWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -382,7 +382,7 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         let lexical =
             brain_ops::test_support::reindex_memory_lexical_for_tests(tempdir.path(), &ctx);
         ctx.lexical_retriever = lexical;
-        let ctx = Arc::new(ctx);
+        let ctx = Rc::new(ctx);
 
         // RECALL fills the buffer.
         let recall = RecallRequest {
@@ -434,7 +434,7 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         let mut sched = WorkerScheduler::new();
         sched
             .register(
-                Arc::new(AccessBoostWorker::new().with_config(WorkerConfig {
+                Rc::new(AccessBoostWorker::new().with_config(WorkerConfig {
                     enabled: true,
                     interval: Duration::from_millis(20),
                     batch_size: 100,

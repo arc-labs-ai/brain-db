@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -166,12 +166,12 @@ impl SnapshotSource for DisabledSnapshotSource {
 pub struct SnapshotWorker {
     config: WorkerConfig,
     retention: RetentionPolicy,
-    source: Arc<dyn SnapshotSource>,
+    source: Rc<dyn SnapshotSource>,
 }
 
 impl SnapshotWorker {
     #[must_use]
-    pub fn new(source: Arc<dyn SnapshotSource>) -> Self {
+    pub fn new(source: Rc<dyn SnapshotSource>) -> Self {
         Self {
             // WorkerKind::Snapshot defaults enabled=true (hourly).
             config: WorkerConfig::defaults_for(WorkerKind::Snapshot),

@@ -33,7 +33,7 @@ use brain_index::VECTOR_DIM;
 use brain_llm::client::LlmFuture;
 use brain_llm::types::{LlmRequest, LlmResponse};
 use brain_llm::LlmClient;
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
 

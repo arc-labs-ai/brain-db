@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Statistics update worker tests.
 //!
 //! Guards the per-shard stats snapshot the worker recomputes each cycle:
@@ -7,6 +6,7 @@
 //! that the cached handle observes the same data as the fresh snapshot
 //! and that an empty shard yields zero counts rather than erroring.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,7 +40,7 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     index: SharedHnsw,
     _tempdir: tempfile::TempDir,
@@ -59,7 +59,7 @@ fn build_fixture() -> Fixture {
     let executor = fx.executor;
 
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         index,
         _tempdir: tempdir,
@@ -107,7 +107,7 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64, created_at: u64) -> Memor
 
 async fn run_one(
     worker: &StatisticsUpdateWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {

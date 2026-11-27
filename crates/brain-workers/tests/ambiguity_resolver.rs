@@ -1,5 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
-
 //! AmbiguityResolverWorker integration test — drives the worker
 //! end-to-end against a real MetadataDb + EntityHnswIndex. Verifies
 //! the three terminal paths (promote / reject / expire) flip the
@@ -7,6 +5,7 @@
 //! promotion path lands the underlying `merge_entity` audit.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,7 +125,7 @@ fn fixture() -> Fixture {
     let metadata = fx.tenant.clone();
     let executor = fx.executor;
 
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let worker_ctx = WorkerContext {
         ops,
         shutdown: Arc::new(AtomicBool::new(false)),

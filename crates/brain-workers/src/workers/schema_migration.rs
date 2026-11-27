@@ -510,8 +510,8 @@ impl Worker for SchemaMigrationWorker {
 }
 
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
+    use std::rc::Rc;
     fn __ts() -> brain_metadata::RowScope {
         brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
     }
@@ -581,7 +581,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -631,7 +631,7 @@ mod tests {
             &Entity::new_active(
                 id,
                 EntityType::PERSON_ID,
-                name.clone().into(),
+                name.clone(),
                 normalize_name(&name),
                 NOW,
             ),
@@ -1093,7 +1093,6 @@ mod tests {
     /// requires, for the id `write_statement` stamps into evidence.
     fn put_memory_with_text(metadata: &SharedMetadataDb, id: MemoryId, text: &str) {
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_metadata::tables::text::TEXTS_TABLE;
         let wtxn = metadata.write_txn().unwrap();
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -1152,7 +1151,7 @@ mod tests {
         // The store the sweep reaches, not the shard store.
         let metadata = crate::test_support::tenant_store(&executor);
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),

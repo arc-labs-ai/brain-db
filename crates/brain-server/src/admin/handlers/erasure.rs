@@ -799,10 +799,14 @@ mod tests {
     #[test]
     fn a_folded_report_sums_the_memory_rows_it_unnamed() {
         let mut c = ErasureCounts::default();
-        let mut a = LiveStoreReport::default();
-        a.memories_unnamed = 2;
-        let mut b = LiveStoreReport::default();
-        b.memories_unnamed = 3;
+        let a = LiveStoreReport {
+            memories_unnamed: 2,
+            ..LiveStoreReport::default()
+        };
+        let b = LiveStoreReport {
+            memories_unnamed: 3,
+            ..LiveStoreReport::default()
+        };
         fold(&mut c, &a);
         fold(&mut c, &b);
         assert_eq!(c.memory_rows_unnamed, 5);

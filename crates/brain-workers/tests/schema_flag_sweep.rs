@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)]
 //! End-to-end test for the SCHEMA_UPLOAD → flag-sweep pipeline.
 //!
 //! Verifies that `Phase::UpsertSchema` submitted through the unified
@@ -13,6 +12,7 @@
 //! worker drains the post-commit enqueue.
 
 use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -89,7 +89,7 @@ fn build_fixture() -> Fixture {
     // The store the sweep reaches, not the shard store.
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let ctx = WorkerContext {
         ops,
         shutdown: Arc::new(AtomicBool::new(false)),

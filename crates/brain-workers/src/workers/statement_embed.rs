@@ -676,8 +676,8 @@ fn render_object_text(
 // ---------------------------------------------------------------------------
 
 #[cfg(all(test, not(miri)))]
-#[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 mod tests {
+    use std::rc::Rc;
     /// Drive a cycle the way the shard does — inside a glommio executor.
     ///
     /// The worker is a `spawn_local` task in production, and its embed
@@ -941,7 +941,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let shard = fx.shard.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         (
             WorkerContext {
                 ops,

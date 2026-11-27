@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! End-to-end tests for the statement-reclaim background worker.
 //!
 //! The reclamation sweep itself is unit-tested in brain-metadata
@@ -8,26 +7,24 @@
 //! off-by-default safety, and re-run idempotency.
 
 use brain_metadata::DeclScope;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{
     Currency, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-    NamespaceId, PredicateId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, TombstoneReason,
+    PredicateId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
+    SubjectRef, TombstoneReason,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{
     statement_create, statement_get, statement_retract, statement_tombstone,
 };
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::executor::context::FixtureKeySources;
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::workers::statement_reclaim::StatementReclaimWorker;
 use brain_workers::{Worker, WorkerContext};
 use smallvec::SmallVec;
@@ -69,7 +66,7 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     metadata: SharedMetadataDb,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -83,7 +80,7 @@ fn build_fixture() -> Fixture {
     // namespace directory and never the shard-level one, so a row seeded
     // into the shard store is a row this worker never sees.
     let metadata = fx.tenant.clone();
-    let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+    let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
     Fixture {
         metadata,
         ops,
@@ -93,7 +90,7 @@ fn build_fixture() -> Fixture {
 
 async fn run_one(
     worker: &StatementReclaimWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let wctx = WorkerContext {
         ops,

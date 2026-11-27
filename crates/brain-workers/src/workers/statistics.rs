@@ -208,6 +208,7 @@ mod tests {
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::MetadataDb;
+    use std::rc::Rc;
 
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -244,7 +245,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         Fixture {
             _dir: dir,
             metadata,

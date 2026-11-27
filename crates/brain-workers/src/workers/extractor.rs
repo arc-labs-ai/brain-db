@@ -897,32 +897,10 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
     );
 }
 
-/// The store a bare wrapper resolves to: the authenticated caller's own, the
-/// same one production reaches by iterating `sweep_targets()`.
-///
-/// These wrappers have no production caller — the cycle passes a per-namespace
-/// store into each `*_in_store` function directly. They existed passing
-/// `stores.shared()`, which is the one store a tenant row never lives in, so
-/// every test driving a wrapper wrote and read different files.
-fn wrapper_store(ctx: &WorkerContext) -> MetadataStore {
-    ctx.ops
-        .executor
-        .tenant_store()
-        .expect("caller namespace store must open")
-}
-
 /// Read up to `limit` pending memory ids from the durable extraction
 /// queue. The queue is the source of truth for "needs extraction";
 /// draining it each cycle is what makes the worker resumable across
 /// restarts.
-fn load_pending_batch(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    limit: usize,
-) -> Result<Vec<MemoryId>, String> {
-    load_pending_batch_in_store(worker, &wrapper_store(ctx), limit)
-}
-
 fn load_pending_batch_in_store(
     worker: &ExtractorWorker,
     store: &MetadataStore,
@@ -1335,13 +1313,6 @@ fn namespace_name_for(store: &MetadataStore, memory_id: MemoryId) -> String {
         .unwrap_or_else(fallback)
 }
 
-fn load_row_facts(
-    ctx: &WorkerContext,
-    live: &[(usize, MemoryId, Arc<str>)],
-) -> HashMap<MemoryId, RowFacts> {
-    load_row_facts_in_store(&wrapper_store(ctx), live)
-}
-
 fn load_row_facts_in_store(
     store: &MetadataStore,
     live: &[(usize, MemoryId, Arc<str>)],
@@ -1402,14 +1373,6 @@ fn build_extraction_core_memories(
             }
         })
         .collect()
-}
-
-async fn drain_batch(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    items: &[ExtractorEnqueue],
-) -> Vec<StageDecision> {
-    drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items).await
 }
 
 async fn drain_batch_in_store(
@@ -3735,15 +3698,6 @@ fn emit_per_call_extraction_audit(
     }
 }
 
-async fn apply_outcome(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    memory_id: MemoryId,
-    outcome: &PipelineOutcome,
-) -> Result<ApplyOutcome, ApplyError> {
-    apply_outcome_in_store(worker, ctx, &wrapper_store(ctx), memory_id, outcome).await
-}
-
 async fn apply_outcome_in_store(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -3754,6 +3708,14 @@ async fn apply_outcome_in_store(
     // One clock for every pass, so a plan pass and its apply pass write
     // byte-identical timestamps.
     let now = now_unix_nanos();
+    let apply = MemoryApply {
+        worker,
+        ctx,
+        store,
+        memory_id,
+        outcome,
+        now,
+    };
     let db_guard = store;
 
     // Two-phase entity disambiguation keeps the LLM OFF the shard reactor.
@@ -3775,16 +3737,8 @@ async fn apply_outcome_in_store(
         let plan_txn = db_guard
             .write_txn()
             .map_err(|e| ApplyError::storage("write_txn", &e))?;
-        let (plan_txn, plan_body) = run_apply_body(
-            worker,
-            ctx,
-            store,
-            memory_id,
-            outcome,
-            now,
-            plan_txn,
-            &mut Disambiguation::Collect(&mut pending),
-        )?;
+        let (plan_txn, plan_body) =
+            run_apply_body(apply, plan_txn, &mut Disambiguation::Collect(&mut pending))?;
         if pending.is_empty() {
             // No ambiguous candidate surfaced: the plan pass IS the
             // correct result (Collect == no-disambiguator when it collects
@@ -3833,16 +3787,7 @@ async fn apply_outcome_in_store(
             let wtxn = db_guard
                 .write_txn()
                 .map_err(|e| ApplyError::storage("write_txn", &e))?;
-            let (wtxn, body) = run_apply_body(
-                worker,
-                ctx,
-                store,
-                memory_id,
-                outcome,
-                now,
-                wtxn,
-                &mut Disambiguation::Replay(&verdicts),
-            )?;
+            let (wtxn, body) = run_apply_body(apply, wtxn, &mut Disambiguation::Replay(&verdicts))?;
             wtxn.commit()
                 .map_err(|e| ApplyError::storage("commit", &e))?;
             body
@@ -3851,16 +3796,7 @@ async fn apply_outcome_in_store(
         let wtxn = db_guard
             .write_txn()
             .map_err(|e| ApplyError::storage("write_txn", &e))?;
-        let (wtxn, body) = run_apply_body(
-            worker,
-            ctx,
-            store,
-            memory_id,
-            outcome,
-            now,
-            wtxn,
-            &mut Disambiguation::Off,
-        )?;
+        let (wtxn, body) = run_apply_body(apply, wtxn, &mut Disambiguation::Off)?;
         wtxn.commit()
             .map_err(|e| ApplyError::storage("commit", &e))?;
         body
@@ -4067,16 +4003,35 @@ fn memory_mention_subject(
     row.value().subject()
 }
 
-fn run_apply_body(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    store: &MetadataStore,
+/// One memory's apply: the memory, the pipeline outcome being applied to it,
+/// the store it lives in and the instant the apply is stamped with.
+///
+/// A disambiguated apply runs the body twice — a plan pass that is rolled
+/// back, then the pass that commits — and both are made from one value, so
+/// they read the same memory and outcome and stamp the same instant.
+#[derive(Clone, Copy)]
+struct MemoryApply<'a> {
+    worker: &'a ExtractorWorker,
+    ctx: &'a WorkerContext,
+    store: &'a MetadataStore,
     memory_id: MemoryId,
-    outcome: &PipelineOutcome,
+    outcome: &'a PipelineOutcome,
     now: u64,
+}
+
+fn run_apply_body(
+    apply: MemoryApply<'_>,
     wtxn: redb::WriteTransaction,
     disambiguation: &mut Disambiguation<'_>,
 ) -> Result<(redb::WriteTransaction, ApplyBody), ApplyError> {
+    let MemoryApply {
+        worker,
+        ctx,
+        store,
+        memory_id,
+        outcome,
+        now,
+    } = apply;
     let mut counts = ExtractorItemCounts::zero();
     let mut entity_map: HashMap<String, EntityId> = HashMap::new();
     // Every entity this memory already has a `Mentions` edge to, written by
@@ -4420,16 +4375,21 @@ fn run_apply_body(
     }
     for key in &surface_order {
         let em = best_by_surface[key];
-        let (entity_id, tier, confidence) = resolve_entity_mention(
+        let resolved = resolve_or_create_with_deps(
             &wtxn,
             &mention,
             source_scope,
-            em,
+            &em.text,
+            &em.entity_type_qname,
+            em.confidence,
             now,
             embed_deps,
             &mut staged,
             disambiguation,
-        )?;
+        )
+        .map_err(ApplyError::from)?;
+        let (entity_id, tier, confidence) =
+            (resolved.entity_id, resolved.tier, resolved.confidence);
         // Log this mention→entity resolution as a derivation. Emitted here,
         // after per-surface dedup, so a surface that several tiers proposed is
         // resolved — and audited — exactly once. The entity_type_id is read
@@ -5723,32 +5683,6 @@ fn decide_status(outcome: &PipelineOutcome, counts: ExtractorItemCounts) -> (u8,
     (pipeline_status::SUCCESS, String::new())
 }
 
-fn resolve_entity_mention(
-    wtxn: &redb::WriteTransaction,
-    mention: &brain_extractors::resolver::MentionContext<'_>,
-    scope: brain_metadata::RowScope,
-    em: &EntityMention,
-    now: u64,
-    embed_deps: Option<&EmbeddingDeps>,
-    staged: &mut StagedEntityVectors,
-    disambiguation: &mut Disambiguation<'_>,
-) -> Result<(EntityId, ResolutionTier, f32), ApplyError> {
-    let res = resolve_or_create_with_deps(
-        wtxn,
-        mention,
-        scope,
-        &em.text,
-        &em.entity_type_qname,
-        em.confidence,
-        now,
-        embed_deps,
-        staged,
-        disambiguation,
-    )
-    .map_err(ApplyError::from)?;
-    Ok((res.entity_id, res.tier, res.confidence))
-}
-
 fn resolution_tier_to_metric(tier: ResolutionTier) -> ResolverOutcome {
     match tier {
         ResolutionTier::Exact => ResolverOutcome::Exact,
@@ -6120,14 +6054,6 @@ fn select_candidate_predicates(
 /// Best-effort throughout — a candidate-scan error yields no blocks and a
 /// per-memory embed failure simply omits that memory, so extraction proceeds
 /// with an empty `{CANDIDATE_PREDICATES}` rather than failing.
-async fn build_candidate_predicate_map(
-    ctx: &WorkerContext,
-    mems: &[CoreMemory],
-    mem_namespaces: &[String],
-) -> HashMap<MemoryId, String> {
-    build_candidate_predicate_map_in_store(&wrapper_store(ctx), ctx, mems, mem_namespaces).await
-}
-
 async fn build_candidate_predicate_map_in_store(
     store: &MetadataStore,
     ctx: &WorkerContext,
@@ -7870,6 +7796,7 @@ fn classify_apply_failures(
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
     /// The fail-open audit, extractor.
     ///
     /// `load_memory_text` read the bytes with `String::from_utf8_lossy` and
@@ -8128,9 +8055,8 @@ mod tests {
                 wtxn.commit().unwrap();
             }
             let executor = fx.executor;
-            #[allow(clippy::arc_with_non_send_sync)]
             let ops =
-                Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+                Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
             let ctx = crate::context::WorkerContext {
                 ops,
                 shutdown: Arc::new(AtomicBool::new(false)),
@@ -8265,8 +8191,7 @@ mod tests {
                 wtxn.commit().unwrap();
             }
             let executor = fx.executor;
-            #[allow(clippy::arc_with_non_send_sync)]
-            let ops = Arc::new(
+            let ops = Rc::new(
                 brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
                     .with_tenant_embedder_resolver(Some(resolver.clone())),
             );
@@ -8403,6 +8328,57 @@ mod tests {
     }
 
     use super::*;
+
+    /// The store the test-only wrappers below pass to their `*_in_store`
+    /// function: the caller's own tenant store, which is where a test seeds and
+    /// one of the stores production reaches through `sweep_targets()`. Never
+    /// `stores.shared()` — a tenant row never lives there.
+    fn wrapper_store(ctx: &WorkerContext) -> MetadataStore {
+        ctx.ops
+            .executor
+            .tenant_store()
+            .expect("caller namespace store must open")
+    }
+
+    fn load_pending_batch(
+        worker: &ExtractorWorker,
+        ctx: &WorkerContext,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, String> {
+        load_pending_batch_in_store(worker, &wrapper_store(ctx), limit)
+    }
+
+    fn load_row_facts(
+        ctx: &WorkerContext,
+        live: &[(usize, MemoryId, Arc<str>)],
+    ) -> HashMap<MemoryId, RowFacts> {
+        load_row_facts_in_store(&wrapper_store(ctx), live)
+    }
+
+    async fn drain_batch(
+        worker: &ExtractorWorker,
+        ctx: &WorkerContext,
+        items: &[ExtractorEnqueue],
+    ) -> Vec<StageDecision> {
+        drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items).await
+    }
+
+    async fn apply_outcome(
+        worker: &ExtractorWorker,
+        ctx: &WorkerContext,
+        memory_id: MemoryId,
+        outcome: &PipelineOutcome,
+    ) -> Result<ApplyOutcome, ApplyError> {
+        apply_outcome_in_store(worker, ctx, &wrapper_store(ctx), memory_id, outcome).await
+    }
+
+    async fn build_candidate_predicate_map(
+        ctx: &WorkerContext,
+        mems: &[CoreMemory],
+        mem_namespaces: &[String],
+    ) -> HashMap<MemoryId, String> {
+        build_candidate_predicate_map_in_store(&wrapper_store(ctx), ctx, mems, mem_namespaces).await
+    }
 
     // ----- Predicate consolidation selection (pure logic). -----
 
@@ -9355,7 +9331,6 @@ mod tests {
     /// distinguish the rule from a new constant: the statement's tier has to
     /// track the memory it was extracted from.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn a_memory_written_reported_yields_reported_statements() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -9373,7 +9348,7 @@ mod tests {
         );
         let metadata = fx.tenant.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -9454,7 +9429,6 @@ mod tests {
     /// row there was nothing to file a mention under, so the extractor wrote
     /// none at all.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn a_first_party_mention_is_filed_under_that_writers_own_subject() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -9476,7 +9450,7 @@ mod tests {
         );
         let metadata = fx.tenant.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -9555,7 +9529,6 @@ mod tests {
     /// The refusal says so: the audit row carries the reason, so a skipped
     /// extraction is a stated fact rather than a silent absence.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn a_write_naming_no_subject_is_refused_and_the_refusal_says_so() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -9572,7 +9545,7 @@ mod tests {
         );
         let metadata = fx.tenant.clone();
         let ops =
-            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -9657,7 +9630,6 @@ mod tests {
     /// reconciles related concepts semantically at query time. Verified
     /// end-to-end through `apply_outcome`, reading the rows back.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn apply_writes_extracted_items_on_their_emitted_axis() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -9704,7 +9676,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -10029,7 +10001,6 @@ mod tests {
     /// - a relation whose object endpoint wasn't separately surfaced is minted
     ///   best-effort and persists (A5).
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn apply_is_domain_agnostic_and_lossless() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -10073,7 +10044,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -10298,7 +10269,6 @@ mod tests {
     ///   carrying `event_at`; one WITHOUT a time stays an Event with
     ///   `event_at = None` (answered via the read-path memory-time fallback).
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn apply_object_axis_and_event_time() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -10340,7 +10310,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -10588,7 +10558,6 @@ mod tests {
     /// date->fact join stamping it on the entity statement that carries no
     /// per-statement time of its own.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn apply_stamps_pattern_resolved_month_year_on_entity_statement() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -10689,7 +10658,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -10812,7 +10781,6 @@ mod tests {
     /// mention) alongside the real temporal mention, and requires both
     /// properties to hold simultaneously.
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn apply_date_is_stamped_as_event_time_and_never_minted_as_an_entity() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -10896,7 +10864,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -11044,7 +11012,6 @@ mod tests {
     /// backstop for exactly this case (core invariant: never persist data
     /// that wasn't actually captured).
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn apply_object_missing_drops_not_fabricates() {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -11086,7 +11053,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -11525,7 +11492,6 @@ mod tests {
     /// Build an isolated apply environment (worker + ctx + metadata) with a
     /// zero-vector embedder. Returns the pieces the join tests drive.
     #[cfg(test)]
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn __join_env() -> (
         ExtractorWorker,
         crate::context::WorkerContext,
@@ -11564,7 +11530,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -12363,7 +12329,6 @@ mod tests {
     /// Minimal worker fixture: a temp metadata db (seeds the brain: system
     /// schema) wired into an ops context, plus the metadata handle and the
     /// tempdir the metadata db lives in (kept alive by the caller).
-    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
     fn __worker_fixture() -> (
         crate::context::WorkerContext,
         brain_planner::SharedMetadataDb,
@@ -12402,7 +12367,7 @@ mod tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -13251,8 +13216,7 @@ mod tests {
             asked: std::sync::Mutex::new(Vec::new()),
         });
         let ctx = crate::context::WorkerContext {
-            #[allow(clippy::arc_with_non_send_sync)]
-            ops: Arc::new(
+            ops: Rc::new(
                 (*ctx.ops)
                     .clone()
                     .with_tenant_embedder_resolver(Some(resolver.clone())),
@@ -14158,6 +14122,7 @@ define kind audit_entry {
 /// dirty flag — without a shard restart.
 #[cfg(test)]
 mod registry_refresh_tests {
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -14188,7 +14153,6 @@ mod registry_refresh_tests {
     }
 
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn schema_upload_refreshes_registry_without_restart() {
         let tempdir = tempfile::tempdir().unwrap();
 
@@ -14200,7 +14164,7 @@ mod registry_refresh_tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops: ops.clone(),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -14272,7 +14236,6 @@ mod registry_refresh_tests {
     }
 
     #[test]
-    #[allow(clippy::arc_with_non_send_sync)]
     fn rebuild_is_noop_when_flag_unset() {
         let tempdir = tempfile::tempdir().unwrap();
 
@@ -14284,7 +14247,7 @@ mod registry_refresh_tests {
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
 
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),

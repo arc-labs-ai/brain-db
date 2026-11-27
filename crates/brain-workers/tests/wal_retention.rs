@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! WAL retention worker tests.
 //!
 //! Guards which WAL segments may be deleted: `decide_deletions` keeps any
@@ -8,6 +7,7 @@
 //! rejecting source skips deletion, and a failing list surfaces as a
 //! `WorkerError`. Source behaviour is faked to isolate the policy wiring.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -39,7 +39,7 @@ impl Dispatcher for NopDispatcher {
     }
 }
 
-fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
+fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
 
     let fx = brain_workers::test_support::shard_fixture(
@@ -51,14 +51,14 @@ fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     let executor = fx.executor;
 
     (
-        Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,
     )
 }
 
 async fn run_one(
     worker: &WalRetentionWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
