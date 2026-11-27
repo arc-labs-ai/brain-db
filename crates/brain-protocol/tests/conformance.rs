@@ -449,13 +449,13 @@ fn sample_encode_response_trace() -> EncodeResponse {
                         nodes: vec![
                             EncodeGraphNode {
                                 id: EID,
-                                name: "niraj".into(),
+                                name: Some("niraj".into()),
                                 kind: "entity".into(),
                                 type_qname: "org:person".into(),
                             },
                             EncodeGraphNode {
                                 id: mid().to_be_bytes(),
-                                name: "brain".into(),
+                                name: Some("brain".into()),
                                 kind: "entity".into(),
                                 type_qname: "org:project".into(),
                             },
@@ -483,21 +483,21 @@ fn sample_encode_response_trace() -> EncodeResponse {
         artifacts: EncodeTraceArtifacts {
             entities: vec![EncodeTraceEntity {
                 id: EID,
-                name: "brain".into(),
+                name: Some("brain".into()),
                 type_qname: "org:project".into(),
             }],
             statements: vec![EncodeTraceStatement {
                 id: mid().to_be_bytes(),
-                subject_name: "niraj".into(),
+                subject_name: Some("niraj".into()),
                 predicate: "org:works_on".into(),
-                object_name: "brain".into(),
+                object_name: Some("brain".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: Some(EVENT_AT),
             }],
             relations: vec![EncodeTraceRelation {
-                source_name: "niraj".into(),
+                source_name: Some("niraj".into()),
                 predicate: "org:member_of".into(),
-                target_name: "arc-labs".into(),
+                target_name: Some("arc-labs".into()),
             }],
             indexes: vec![
                 EncodeTraceIndex {
@@ -563,13 +563,13 @@ fn sample_entity_view() -> EntityView {
     EntityView {
         entity_id: EID,
         entity_type_id: 1,
-        canonical_name: "Ada".into(),
-        normalized_name: "ada".into(),
+        canonical_name: Some("Ada".into()),
+        normalized_name: Some("ada".into()),
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         mention_count: 3,
-        created_at_unix_nanos: 1_700_000_000_000_000_000,
-        updated_at_unix_nanos: 1_700_000_001_000_000_000,
+        created_at_unix_nanos: Some(1_700_000_000_000_000_000),
+        updated_at_unix_nanos: Some(1_700_000_001_000_000_000),
         merged_into: [0u8; 16],
         embedding_version: 1,
         flags: 0,
@@ -904,7 +904,7 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
             graph: Some(EncodeStageGraph {
                 nodes: vec![EncodeGraphNode {
                     id: EID,
-                    name: "niraj".into(),
+                    name: Some("niraj".into()),
                     kind: "entity".into(),
                     type_qname: "org:person".into(),
                 }],
@@ -2597,8 +2597,8 @@ fn corpus() -> Vec<Case> {
     let entity_after_update = EntityView {
         entity_id: EID,
         entity_type_id: 4,
-        canonical_name: "Ada Lovelace".into(),
-        normalized_name: "ada lovelace".into(),
+        canonical_name: Some("Ada Lovelace".into()),
+        normalized_name: Some("ada lovelace".into()),
         aliases: vec![
             "Ada L.".into(),
             "A. Lovelace".into(),
@@ -2606,8 +2606,8 @@ fn corpus() -> Vec<Case> {
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
         mention_count: 17,
-        created_at_unix_nanos: 1_759_000_000_000_000_000,
-        updated_at_unix_nanos: EVENT_AT,
+        created_at_unix_nanos: Some(1_759_000_000_000_000_000),
+        updated_at_unix_nanos: Some(EVENT_AT),
         merged_into: [0u8; 16],
         embedding_version: 5,
         flags: 0,
@@ -2630,8 +2630,8 @@ fn corpus() -> Vec<Case> {
     let entity_after_rename = EntityView {
         entity_id: EID,
         entity_type_id: 4,
-        canonical_name: "Augusta Ada King".into(),
-        normalized_name: "augusta ada king".into(),
+        canonical_name: Some("Augusta Ada King".into()),
+        normalized_name: Some("augusta ada king".into()),
         aliases: vec![
             "Ada L.".into(),
             "A. Lovelace".into(),
@@ -2641,8 +2641,8 @@ fn corpus() -> Vec<Case> {
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
         mention_count: 17,
-        created_at_unix_nanos: 1_759_000_000_000_000_000,
-        updated_at_unix_nanos: 1_767_312_000_000_000_000,
+        created_at_unix_nanos: Some(1_759_000_000_000_000_000),
+        updated_at_unix_nanos: Some(1_767_312_000_000_000_000),
         merged_into: [0u8; 16],
         embedding_version: 6,
         flags: 0,
@@ -2716,13 +2716,13 @@ fn corpus() -> Vec<Case> {
     let entity_merged_away = EntityView {
         entity_id: ENT_DUP,
         entity_type_id: 4,
-        canonical_name: "A. Lovelace".into(),
-        normalized_name: "a. lovelace".into(),
+        canonical_name: Some("A. Lovelace".into()),
+        normalized_name: Some("a. lovelace".into()),
         aliases: vec!["Lovelace, A.".into()],
         attributes_blob: b"role=mathematician".to_vec(),
         mention_count: 2,
-        created_at_unix_nanos: 1_759_500_000_000_000_000,
-        updated_at_unix_nanos: 1_767_312_000_000_000_000,
+        created_at_unix_nanos: Some(1_759_500_000_000_000_000),
+        updated_at_unix_nanos: Some(1_767_312_000_000_000_000),
         // Non-zero: this record redirects to EID.
         merged_into: EID,
         embedding_version: 3,

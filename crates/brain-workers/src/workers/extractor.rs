@@ -2263,9 +2263,8 @@ fn build_neighborhood(
     text: &str,
 ) -> String {
     use brain_metadata::{
-        entity_get, entity_resolve_canonical_all_types, predicate_get, relation_list_from,
-        relation_list_to, relation_type_get, statement_list, RelationListFilter,
-        StatementListFilter,
+        entity_resolve_canonical_all_types, predicate_get, relation_list_from, relation_list_to,
+        relation_type_get, statement_list, RelationListFilter, StatementListFilter,
     };
 
     const MAX_ENTITIES: usize = 6;
@@ -2317,14 +2316,9 @@ fn build_neighborhood(
 
     let mut lines: Vec<String> = Vec::new();
     'entities: for eid in entities {
-        let subj = entity_get(&rtxn, keys, eid)
-            .ok()
-            .flatten()
-            .map(|e| e.canonical_name)
-            .unwrap_or_default();
-        if subj.trim().is_empty() {
+        let Some(subj) = prompt_surface_name(&rtxn, keys, eid) else {
             continue;
-        }
+        };
 
         // Predicate-keyed statements (value or entity objects).
         if let Ok(stmts) = statement_list(
@@ -2374,12 +2368,10 @@ fn build_neighborhood(
                     .flatten()
                     .map(|t| humanize_qname(&t.canonical()))
                     .unwrap_or_default();
-                let other = entity_get(&rtxn, keys, r.to_entity)
-                    .ok()
-                    .flatten()
-                    .map(|e| e.canonical_name)
-                    .unwrap_or_default();
-                if rt.is_empty() || other.trim().is_empty() {
+                let Some(other) = prompt_surface_name(&rtxn, keys, r.to_entity) else {
+                    continue;
+                };
+                if rt.is_empty() {
                     continue;
                 }
                 lines.push(format!("{subj} {rt} {other}"));
@@ -2395,12 +2387,10 @@ fn build_neighborhood(
                     .flatten()
                     .map(|t| humanize_qname(&t.canonical()))
                     .unwrap_or_default();
-                let other = entity_get(&rtxn, keys, r.from_entity)
-                    .ok()
-                    .flatten()
-                    .map(|e| e.canonical_name)
-                    .unwrap_or_default();
-                if rt.is_empty() || other.trim().is_empty() {
+                let Some(other) = prompt_surface_name(&rtxn, keys, r.from_entity) else {
+                    continue;
+                };
+                if rt.is_empty() {
                     continue;
                 }
                 lines.push(format!("{other} {rt} {subj}"));
@@ -2434,21 +2424,32 @@ fn humanize_qname(qname: &str) -> String {
     name.replace('_', " ")
 }
 
+/// An entity's name as a surface for the neighborhood prompt: `None` when the
+/// entity is gone, unnamed, or named only with whitespace — the line it would
+/// head says nothing, so the caller drops it.
+fn prompt_surface_name(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    id: brain_core::EntityId,
+) -> Option<String> {
+    brain_metadata::entity_get(rtxn, keys, id)
+        .ok()
+        .flatten()
+        .and_then(|e| e.canonical_name)
+        .filter(|name| !name.trim().is_empty())
+}
+
 /// Render a statement object as a short surface for the neighborhood prompt: an
 /// entity object resolves to its canonical name, a text/number/bool value
-/// renders directly, and a blank or non-surfaceable object yields the empty
-/// string (the caller drops the line).
+/// renders directly, and a blank or non-surfaceable object — an unnamed entity
+/// among them — yields the empty string (the caller drops the line).
 fn render_object(
     rtxn: &redb::ReadTransaction,
     keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
     obj: &StatementObject,
 ) -> String {
     match obj {
-        StatementObject::Entity(id) => brain_metadata::entity_get(rtxn, keys, *id)
-            .ok()
-            .flatten()
-            .map(|e| e.canonical_name)
-            .unwrap_or_default(),
+        StatementObject::Entity(id) => prompt_surface_name(rtxn, keys, *id).unwrap_or_default(),
         StatementObject::Value(v) => match v {
             StatementValue::Text(t) => t.trim().to_string(),
             StatementValue::Integer(n) => n.to_string(),
@@ -4442,6 +4443,7 @@ fn run_apply_body(
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             &wtxn,
+            &mention,
             source_scope,
             &em.text,
             resolved_type_id,
@@ -4468,7 +4470,7 @@ fn run_apply_body(
             .metrics
             .inc_resolver_outcome(resolution_tier_to_metric(tier));
         entity_map.insert(em.text.clone(), entity_id);
-        write_mention_edge(&wtxn, memory_id, entity_id, &em.text, em.confidence, now)?;
+        write_mention_edge(&wtxn, memory_id, entity_id, em.confidence, now)?;
         mentioned.insert(entity_id);
         // One entity + one mention edge per distinct surface. A
         // `Created` tier means a genuinely new entity row landed; the
@@ -5782,9 +5784,15 @@ fn resolution_tier_to_outcome(tier: ResolutionTier) -> u8 {
 /// post-commit fan-outs. The row is append-only (a fresh `AuditId` per call),
 /// so re-extracting the same memory adds rows rather than overwriting, which
 /// preserves the resolution history.
+///
+/// The surface is sealed under the mentioning subject's data key, as the
+/// mention's own spelling is, so erasing that subject leaves no readable copy
+/// here. A surface that cannot be sealed is left out of the row rather than
+/// stored in the clear; the resolution itself is still logged.
 #[allow(clippy::too_many_arguments)]
 fn emit_resolution_audit(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     candidate_name: &str,
     entity_type_id: u32,
@@ -5795,17 +5803,24 @@ fn emit_resolution_audit(
 ) {
     let mut audit = ResolutionAudit::new(
         AuditId::new(),
-        candidate_name.to_string(),
         entity_type_id,
         resolution_tier_to_outcome(tier),
         confidence,
         now,
     );
     audit.resolved_entity_bytes = Some(resolved.to_bytes());
-    if let Err(e) = resolution_audit_write(wtxn, scope, &audit) {
+    if let Err(e) = audit.seal_candidate(mention.keys, scope, mention.subject, candidate_name) {
         warn!(
             target: "brain_workers::extractor",
-            surface = %candidate_name,
+            error = %e,
+            "resolution audit surface did not seal; the row records no surface",
+        );
+    }
+    if let Err(e) = resolution_audit_write(wtxn, scope, &audit) {
+        // No surface in the log line: it is the subject's words, and a log is
+        // a copy no erasure reaches.
+        warn!(
+            target: "brain_workers::extractor",
             error = %e,
             "resolution audit write failed; skipping (extraction unaffected)",
         );
@@ -5836,6 +5851,7 @@ fn emit_cross_type_reuse_audit(
         .map_or(0, |e| e.entity_type.raw());
     emit_resolution_audit(
         wtxn,
+        mention,
         scope,
         candidate_name,
         resolved_type_id,
@@ -5846,14 +5862,18 @@ fn emit_cross_type_reuse_audit(
     );
 }
 
-/// Link `memory_id --Mentions--> entity_id`, annotated with the surface form
-/// that produced the entity. Keyed by `(memory, Mentions, entity)`, so a
-/// repeat call for the same pair upserts rather than duplicating.
+/// Link `memory_id --Mentions--> entity_id`. Keyed by `(memory, Mentions,
+/// entity)`, so a repeat call for the same pair upserts rather than
+/// duplicating.
+///
+/// The edge carries no annotation. The surface form that produced it is the
+/// subject's words, and it already lives in the entity mention sealed under
+/// their key; an edge is not sealed, so a copy here would survive their
+/// erasure in the clear.
 fn write_mention_edge(
     wtxn: &redb::WriteTransaction,
     memory_id: MemoryId,
     entity_id: EntityId,
-    surface: &str,
     confidence: f32,
     now: u64,
 ) -> Result<(), ApplyError> {
@@ -5869,7 +5889,7 @@ fn write_mention_edge(
         origin: origin::AUTO_DERIVED,
         derived_by: derived_by::EXTRACTOR_WORKER,
         created_at_unix_nanos: now,
-        annotation: Some(surface.to_string()),
+        annotation: None,
     };
     edge::link(
         &mut edges_t,
@@ -7462,6 +7482,7 @@ fn resolve_statement_subject(
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             wtxn,
+            mention,
             scope,
             text,
             resolved_type_id,
@@ -7474,7 +7495,7 @@ fn resolve_statement_subject(
         res.entity_id
     };
     if mentioned.insert(entity_id) {
-        write_mention_edge(wtxn, memory_id, entity_id, text, sm.confidence, now)?;
+        write_mention_edge(wtxn, memory_id, entity_id, sm.confidence, now)?;
     }
     Ok(Some(entity_id))
 }
@@ -7607,6 +7628,7 @@ fn resolve_relation_endpoint(
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             wtxn,
+            mention,
             scope,
             text,
             resolved_type_id,
@@ -7619,7 +7641,7 @@ fn resolve_relation_endpoint(
         res.entity_id
     };
     if mentioned.insert(entity_id) {
-        write_mention_edge(wtxn, memory_id, entity_id, text, confidence, now)?;
+        write_mention_edge(wtxn, memory_id, entity_id, confidence, now)?;
     }
     Ok(Some(entity_id))
 }

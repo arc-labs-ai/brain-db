@@ -261,8 +261,9 @@ fn destroying_the_space_key_makes_every_tag_incomputable_and_every_mention_unrea
             entity_get(&rtxn, keys.as_ref(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Acme Corp"
+                .canonical_name
+                .as_deref(),
+            Some("Acme Corp")
         );
     }
 
@@ -284,7 +285,7 @@ fn destroying_the_space_key_makes_every_tag_incomputable_and_every_mention_unrea
             .unwrap()
             .unwrap()
             .canonical_name,
-        "",
+        None,
         "the row survives the purge as an unnamed row; the name does not"
     );
 }
@@ -349,8 +350,9 @@ fn a_rotation_reindexes_the_tags_and_the_same_name_resolves_to_the_same_id() {
         entity_get(&rtxn, keys.as_ref(), acme)
             .unwrap()
             .unwrap()
-            .canonical_name,
-        "Acme Corp",
+            .canonical_name
+            .as_deref(),
+        Some("Acme Corp"),
         "a rotation rewrites no payload, so the rendered name is untouched"
     );
 }

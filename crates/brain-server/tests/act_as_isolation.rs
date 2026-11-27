@@ -1494,7 +1494,8 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
         ResponseBody::EntityGet(r) if op == Opcode::EntityGetResp.as_u16() => {
             assert_eq!(r.entity.entity_id, entity_id);
             assert_eq!(
-                r.entity.canonical_name, "Alice",
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
                 "the name comes back from the mention the first-party write sealed, \
                  and no delegated attempt displaced it"
             );

@@ -297,8 +297,7 @@ pub fn apply_rename_entity(
     entity_scope_guard(wtxn, *id, write)?;
     // The name the ack reports as the old one is what a read rendered
     // before this write: the earliest surviving mention. An entity nobody's
-    // surviving mention names renames from the empty string, because it had
-    // no name to report.
+    // surviving mention names reports `None`: it had no name to report.
     let old_canonical_name = entity_get_inside_wtxn(wtxn, keys, *id)
         .map_err(|e| ApplyError::Metadata(format!("entity_get: {e}")))?
         .ok_or_else(|| ApplyError::NotFound {
@@ -593,7 +592,8 @@ mod tests {
         );
         let unnamed = entity_get(&rtxn, &tag_only, id).unwrap().unwrap();
         assert_eq!(unnamed.id, id);
-        assert!(unnamed.canonical_name.is_empty());
+        assert_eq!(unnamed.canonical_name, None);
+        assert_eq!(unnamed.created_at_unix_nanos, None);
     }
 
     /// An update is one more mention, and a read still renders the EARLIEST
@@ -618,7 +618,7 @@ mod tests {
         let PhaseAck::EntityUpdated { snapshot, .. } = ack else {
             panic!("expected EntityUpdated");
         };
-        assert_eq!(snapshot.canonical_name, "Alice");
+        assert_eq!(snapshot.canonical_name.as_deref(), Some("Alice"));
         assert!(
             snapshot.aliases.iter().any(|a| a == "Alice Liddell"),
             "the later spelling is an alias, not an overwrite: {:?}",
@@ -649,7 +649,7 @@ mod tests {
         else {
             panic!("expected EntityRenamed");
         };
-        assert_eq!(old_canonical_name, "Alice");
+        assert_eq!(old_canonical_name.as_deref(), Some("Alice"));
     }
 
     #[test]
@@ -724,7 +724,11 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Alice", "A's name must be unchanged");
+        assert_eq!(
+            got.canonical_name.as_deref(),
+            Some("Alice"),
+            "A's name must be unchanged"
+        );
         assert!(
             !got.aliases.iter().any(|a| a == "Mallory"),
             "B's spelling must not have become an alias of A's entity"
@@ -750,7 +754,7 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Alice");
+        assert_eq!(got.canonical_name.as_deref(), Some("Alice"));
     }
 
     #[test]

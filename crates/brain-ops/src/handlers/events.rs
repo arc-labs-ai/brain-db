@@ -202,7 +202,7 @@ mod tests {
             P::EntityUpdated(EntityUpdatedEvent {
                 entity_id: id,
                 entity_type_id: 1,
-                canonical_name: "Priya".into(),
+                canonical_name: Some("Priya".into()),
                 embedding_version_changed: false,
             }),
             // Both names a rename reports are names a read renders, so an
@@ -210,8 +210,8 @@ mod tests {
             // promoted spelling is not one of them.
             P::EntityRenamed(EntityRenamedEvent {
                 entity_id: id,
-                old_canonical_name: "Priya".into(),
-                new_canonical_name: "Priya".into(),
+                old_canonical_name: Some("Priya".into()),
+                new_canonical_name: Some("Priya".into()),
                 old_moved_to_alias: true,
             }),
             P::EntityMerged(EntityMergedEvent {

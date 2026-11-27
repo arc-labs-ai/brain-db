@@ -680,28 +680,40 @@ fn encode_artifacts_to_graph(artifacts: &EncodeTraceArtifacts) -> EncodeStageGra
         })
         .collect();
 
+    // Only named entities are keyed: an unnamed one has no name to be found
+    // by, and keying it under a stand-in would wire every unnamed endpoint
+    // to it.
     let id_by_name: std::collections::HashMap<&str, [u8; 16]> = artifacts
         .entities
         .iter()
-        .map(|e| (e.name.as_str(), e.id))
+        .filter_map(|e| e.name.as_deref().map(|name| (name, e.id)))
         .collect();
-    let lookup = |name: &str| id_by_name.get(name).copied();
+    let lookup = |name: Option<&str>| id_by_name.get(name?).copied();
 
     let mut seen_literals: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut edges: Vec<EncodeGraphEdge> = Vec::new();
     for s in &artifacts.statements {
-        let Some(source) = lookup(&s.subject_name) else {
+        let Some(source) = lookup(s.subject_name.as_deref()) else {
             tracing::debug!(
-                subject = %s.subject_name,
+                subject = ?s.subject_name,
                 predicate = %s.predicate,
                 "encode trace: statement subject not among this write's entities; edge skipped",
             );
             continue;
         };
-        let target = match lookup(&s.object_name) {
+        let target = match lookup(s.object_name.as_deref()) {
             Some(id) => id,
             None => {
-                let lit_id = literal_node_id(&source, &s.predicate, &s.object_name);
+                // No label means an entity object that is unnamed: there is
+                // neither a node to find nor a literal to mint.
+                let Some(label) = s.object_name.as_deref() else {
+                    tracing::debug!(
+                        predicate = %s.predicate,
+                        "encode trace: statement object is an unnamed entity; edge skipped",
+                    );
+                    continue;
+                };
+                let lit_id = literal_node_id(&source, &s.predicate, label);
                 if seen_literals.insert(lit_id) {
                     nodes.push(EncodeGraphNode {
                         id: lit_id,
@@ -723,11 +735,14 @@ fn encode_artifacts_to_graph(artifacts: &EncodeTraceArtifacts) -> EncodeStageGra
         });
     }
     for r in &artifacts.relations {
-        let (Some(source), Some(target)) = (lookup(&r.source_name), lookup(&r.target_name)) else {
+        let (Some(source), Some(target)) = (
+            lookup(r.source_name.as_deref()),
+            lookup(r.target_name.as_deref()),
+        ) else {
             tracing::debug!(
-                source = %r.source_name,
+                source = ?r.source_name,
                 predicate = %r.predicate,
-                target = %r.target_name,
+                target = ?r.target_name,
                 "encode trace: relation endpoint not among this write's entities; edge skipped",
             );
             continue;
@@ -1243,14 +1258,14 @@ mod tests {
         EncodeTraceArtifacts {
             entities: vec![EncodeTraceEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EncodeTraceStatement {
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "manages".into(),
-                object_name: "the billing platform team".into(),
+                object_name: Some("the billing platform team".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
@@ -1268,14 +1283,14 @@ mod tests {
         let mut artifacts = literal_object_artifacts();
         artifacts.relations = vec![
             brain_protocol::envelope::response::EncodeTraceRelation {
-                source_name: "space:da6ce18abcb75e7bacc022e44956b287".into(),
+                source_name: Some("space:da6ce18abcb75e7bacc022e44956b287".into()),
                 predicate: "brain:works_at".into(),
-                target_name: "Priya".into(),
+                target_name: Some("Priya".into()),
             },
             brain_protocol::envelope::response::EncodeTraceRelation {
-                source_name: "Priya".into(),
+                source_name: Some("Priya".into()),
                 predicate: "brain:knows".into(),
-                target_name: "Priya".into(),
+                target_name: Some("Priya".into()),
             },
         ];
         let graph = encode_artifacts_to_graph(&artifacts);
@@ -1309,7 +1324,10 @@ mod tests {
             .iter()
             .find(|n| n.kind == "literal")
             .expect("a literal node must be synthesized for the literal-object statement");
-        assert_eq!(literal_node.name, "the billing platform team");
+        assert_eq!(
+            literal_node.name.as_deref(),
+            Some("the billing platform team")
+        );
         assert_eq!(literal_node.type_qname, "");
         assert_ne!(
             literal_node.id, [0u8; 16],
@@ -1431,20 +1449,20 @@ mod tests {
             entities: vec![
                 EncodeTraceEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EncodeTraceEntity {
                     id: [3u8; 16],
-                    name: "Stripe".into(),
+                    name: Some("Stripe".into()),
                     type_qname: "brain:org".into(),
                 },
             ],
             statements: vec![EncodeTraceStatement {
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_name: "Stripe".into(),
+                object_name: Some("Stripe".into()),
                 confidence: 0.95,
                 event_at_unix_nanos: None,
             }],

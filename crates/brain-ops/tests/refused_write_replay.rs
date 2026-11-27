@@ -848,7 +848,8 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
     .unwrap()
     .expect("the other tenant's row replayed under its own owner");
     assert_eq!(
-        defended_row.canonical_name, "Owned By Tenant A",
+        defended_row.canonical_name.as_deref(),
+        Some("Owned By Tenant A"),
         "replay must not rewrite a row the record's tenant does not own",
     );
     assert!(
@@ -868,7 +869,8 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
     // identity tag. So what replay owes the owner's update is the alias, and
     // asserting the canonical name would be asserting a rename.
     assert_eq!(
-        updated_row.canonical_name, "Updated By Owner",
+        updated_row.canonical_name.as_deref(),
+        Some("Updated By Owner"),
         "an update adds a spelling; it does not overwrite the identity tag",
     );
     assert!(
@@ -939,7 +941,8 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
     .unwrap()
     .expect("the other space's row replayed under its own owner");
     assert_eq!(
-        defended_row.canonical_name, "Owned By Tenant A",
+        defended_row.canonical_name.as_deref(),
+        Some("Owned By Tenant A"),
         "replay must not rename a row the record's tenant does not own",
     );
     assert!(
@@ -961,7 +964,8 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
         .unwrap()
         .expect("the owner's row replayed");
     assert_eq!(
-        owner_row.canonical_name, "Renamed By Owner",
+        owner_row.canonical_name.as_deref(),
+        Some("Renamed By Owner"),
         "a read renders the earliest surviving mention, which a rename does not displace",
     );
     assert!(

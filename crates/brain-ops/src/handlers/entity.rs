@@ -27,7 +27,7 @@ use brain_metadata::entity::ops::{
     entity_lookup_by_name_tag, EntityListFilter,
 };
 use brain_metadata::entity::trigram::{
-    candidates_for_query, extract_trigrams, jaccard, trigrams_of_components,
+    candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
 use brain_metadata::tables::entity_mention::SubjectId;
 use brain_planner::WriterError;
@@ -462,7 +462,7 @@ pub async fn handle_entity_rename(
         GraphEventPayload::EntityRenamed(entity_renamed_event(
             id,
             rendered_before,
-            &after.canonical_name,
+            after.canonical_name.clone(),
             req.move_to_alias,
         )),
         now,
@@ -493,16 +493,18 @@ pub async fn handle_entity_rename(
 /// The promoted spelling is not reported here. No read renders it as a
 /// canonical name, so a subscriber that treated it as one would display a name
 /// the engine never returns.
+///
+/// `None` on either side is an unnamed render, passed through as such.
 fn entity_renamed_event(
     entity_id: EntityId,
-    rendered_before: String,
-    rendered_after: &str,
+    rendered_before: Option<String>,
+    rendered_after: Option<String>,
     old_moved_to_alias: bool,
 ) -> EntityRenamedEvent {
     EntityRenamedEvent {
         entity_id: entity_id.to_bytes(),
         old_canonical_name: rendered_before,
-        new_canonical_name: rendered_after.to_owned(),
+        new_canonical_name: rendered_after,
         old_moved_to_alias,
     }
 }
@@ -521,15 +523,17 @@ mod rename_event_tests {
         // The earliest surviving mention still says "Alice", so that is what
         // a read renders before and after the rename.
         let rendered = "Alice";
-        let event = entity_renamed_event(id, rendered.to_owned(), rendered, true);
+        let event = entity_renamed_event(id, Some(rendered.into()), Some(rendered.into()), true);
         assert_eq!(event.entity_id, id.to_bytes());
-        assert_eq!(event.old_canonical_name, rendered);
+        assert_eq!(event.old_canonical_name.as_deref(), Some(rendered));
         assert_eq!(
-            event.new_canonical_name, rendered,
+            event.new_canonical_name.as_deref(),
+            Some(rendered),
             "the event reports what a read renders, which the rename left alone",
         );
         assert_ne!(
-            event.new_canonical_name, promoted,
+            event.new_canonical_name.as_deref(),
+            Some(promoted),
             "the promoted spelling is not a canonical name: no read renders it",
         );
     }
@@ -540,10 +544,14 @@ mod rename_event_tests {
     fn a_rename_that_moves_the_rendered_name_reports_both_names() {
         let id = EntityId::from([4u8; 16]);
         // No earlier mention is readable, so the entity rendered unnamed.
-        let event = entity_renamed_event(id, String::new(), "Alice Cooper", true);
-        assert_eq!(event.old_canonical_name, "");
+        let event = entity_renamed_event(id, None, Some("Alice Cooper".into()), true);
         assert_eq!(
-            event.new_canonical_name, "Alice Cooper",
+            event.old_canonical_name, None,
+            "an unnamed render is reported absent, not as an empty name",
+        );
+        assert_eq!(
+            event.new_canonical_name.as_deref(),
+            Some("Alice Cooper"),
             "the rename's mention is now the earliest surviving one, so a read \
              renders it",
         );
@@ -1088,8 +1096,7 @@ pub async fn handle_entity_resolve(
     let mut scored: Vec<(EntityId, f32)> = Vec::new();
     for cand_id in trigram_candidates {
         if let Some(cand_entity) = entity_get(&rtxn, keys, cand_id).map_err(OpError::from)? {
-            let cand_trigrams =
-                trigrams_of_components(&cand_entity.canonical_name, &cand_entity.aliases);
+            let cand_trigrams = trigrams_of_entity(&cand_entity);
             let score = jaccard(&candidate_trigrams, &cand_trigrams);
             if score >= 0.85 {
                 scored.push((cand_id, score));
@@ -1284,8 +1291,7 @@ async fn resolve_via_embedding(
         let Some(cand_entity) = entity_get(&rtxn, keys, id).map_err(OpError::from)? else {
             continue;
         };
-        let cand_trigrams =
-            trigrams_of_components(&cand_entity.canonical_name, &cand_entity.aliases);
+        let cand_trigrams = trigrams_of_entity(&cand_entity);
         if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
             continue;
         }

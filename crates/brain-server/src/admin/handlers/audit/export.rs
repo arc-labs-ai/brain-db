@@ -174,7 +174,7 @@ async fn deployment_wide(
 fn assemble(
     is_resolution: bool,
     ext_rows: Vec<brain_metadata::tables::audit::ExtractionAudit>,
-    res_rows: Vec<brain_metadata::tables::audit::ResolutionAudit>,
+    res_rows: Vec<crate::shard::ResolutionAuditView>,
 ) -> AuditPage {
     if is_resolution {
         AuditPage::Resolution {

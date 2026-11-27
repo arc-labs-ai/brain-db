@@ -592,10 +592,10 @@ fn trigram_set_for_entity(
     let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, entity_id)? else {
         return Ok(HashSet::new());
     };
-    if e.canonical_name.is_empty() {
+    let Some(name) = e.canonical_name.as_deref() else {
         return Ok(HashSet::new());
-    }
-    let mut out = trigrams::extract_trigrams(&normalize_name(&e.canonical_name));
+    };
+    let mut out = trigrams::extract_trigrams(&normalize_name(name));
     for alias in &e.aliases {
         out.extend(trigrams::extract_trigrams(&normalize_name(alias)));
     }
@@ -1300,8 +1300,7 @@ pub fn resolve_or_create_with_deps(
     // string tier below may merge across differing digit runs.
     let mut kept = HashSet::with_capacity(candidate_ids.len());
     for cid in candidate_ids {
-        let rendered = read_entity_rendered_name(wtxn, ctx, cid)?.unwrap_or_default();
-        if digit_runs_compatible(&normalized, &normalize_name(&rendered)) {
+        if rendered_digit_runs_compatible(wtxn, ctx, cid, &normalized)? {
             kept.insert(cid);
         }
     }
@@ -1550,12 +1549,7 @@ pub fn resolve_or_create_with_deps(
     if let Some(deps) = embed_deps {
         match tier_embedding(deps, staged, scope, type_id, surface_form, wtxn) {
             Ok(EmbeddingProbe::AutoAlias { entity_id, .. })
-                if !digit_runs_compatible(
-                    &normalized,
-                    &normalize_name(
-                        &read_entity_rendered_name(wtxn, ctx, entity_id)?.unwrap_or_default(),
-                    ),
-                ) =>
+                if !rendered_digit_runs_compatible(wtxn, ctx, entity_id, &normalized)? =>
             {
                 // A close vector across differing identifiers ("run 41" vs
                 // "run 42") is not the same entity — mint a distinct one.
@@ -1935,15 +1929,29 @@ fn digit_runs_compatible(a: &str, b: &str) -> bool {
 }
 
 /// The name a read would render `id` as: its earliest surviving mention.
-/// `Ok(None)` means there is no row; `Ok(Some(""))` means the row is
-/// **unnamed** — every mention is archived or sealed under a destroyed
-/// key — which every string tier treats as no name at all.
+/// `Ok(None)` when there is no row, and when the row is **unnamed** — every
+/// mention archived or sealed under a destroyed key. No string tier
+/// distinguishes the two: either way there is no spelling to compare.
 fn read_entity_rendered_name(
     wtxn: &WriteTransaction,
     ctx: &MentionContext<'_>,
     id: EntityId,
 ) -> Result<Option<String>, ResolverError> {
-    Ok(entity_get_inside_wtxn(wtxn, ctx.keys, id)?.map(|e| e.canonical_name))
+    Ok(entity_get_inside_wtxn(wtxn, ctx.keys, id)?.and_then(|e| e.canonical_name))
+}
+
+/// Whether `id`'s rendered name carries the same digit runs as `normalized`.
+/// An unnamed candidate is **not** compatible: with no spelling there is
+/// nothing to show its identifiers agree, and a false merge is the
+/// unrecoverable direction (see [`digit_runs_compatible`]).
+fn rendered_digit_runs_compatible(
+    wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
+    id: EntityId,
+    normalized: &str,
+) -> Result<bool, ResolverError> {
+    Ok(read_entity_rendered_name(wtxn, ctx, id)?
+        .is_some_and(|name| digit_runs_compatible(normalized, &normalize_name(&name))))
 }
 
 /// True when the single-token nickname entity `cid` is still FREE to bind
@@ -1967,7 +1975,7 @@ fn nickname_entity_free_for_fuller(
         return Ok(true);
     };
     let mut names = Vec::with_capacity(1 + e.aliases.len());
-    names.push(e.canonical_name);
+    names.extend(e.canonical_name);
     names.extend(e.aliases);
     for name in names {
         let norm = normalize_name(&name);
@@ -2162,12 +2170,12 @@ fn read_candidate_view(
     let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, id)? else {
         return Ok(None);
     };
-    if e.canonical_name.is_empty() {
+    let Some(canonical_name) = e.canonical_name else {
         return Ok(None);
-    }
+    };
     Ok(Some(LlmCandidateView {
         entity_id: id,
-        canonical_name: e.canonical_name,
+        canonical_name,
         aliases: e.aliases,
         entity_type_name: qname_to_type_name(entity_type_qname).to_string(),
     }))
@@ -2932,7 +2940,7 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = d.read_txn().unwrap();
         let got = entity_get(&rtxn, &tkeys(), res.entity_id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Hello Fresh");
+        assert_eq!(got.canonical_name.as_deref(), Some("Hello Fresh"));
     }
 
     // ----- Pure-logic surface normalization -------------------------------
@@ -3158,7 +3166,7 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = d.read_txn().unwrap();
         let got = entity_get(&rtxn, &tkeys(), res.entity_id).unwrap().unwrap();
-        assert_eq!(got.canonical_name, "Brand New Name");
+        assert_eq!(got.canonical_name.as_deref(), Some("Brand New Name"));
         assert_eq!(got.entity_type, EntityType::PERSON_ID);
         // A second resolve on the same surface form should hit tier 1
         // (deterministic re-resolve).

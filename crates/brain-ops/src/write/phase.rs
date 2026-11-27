@@ -633,7 +633,9 @@ pub enum PhaseAck {
     },
     EntityRenamed {
         id: EntityId,
-        old_canonical_name: String,
+        /// What a read rendered before the rename; `None` when the entity
+        /// was unnamed.
+        old_canonical_name: Option<String>,
         snapshot: Box<Entity>,
     },
     EntitiesUnmerged {

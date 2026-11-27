@@ -531,6 +531,10 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             E::MergeRedirectCycle(id) => {
                 OpError::PermanentFault(format!("entity {id:?} merge-redirect chain is a cycle"))
             }
+            // No request path builds an unnamed entity for a write: every
+            // write carries the spelling it files. Meeting one is an engine
+            // bug, not a malformed request.
+            E::Unnamed(id) => OpError::Internal(format!("entity {id:?} reached a write unnamed")),
         }
     }
 }

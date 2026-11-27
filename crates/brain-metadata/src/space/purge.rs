@@ -1852,7 +1852,6 @@ mod tests {
         let resolution_audit_id = AuditId::from_bytes([0xFFu8; 16]);
         let mut resolution = crate::tables::audit::ResolutionAudit::new(
             resolution_audit_id,
-            format!("{space_string} surface form"),
             brain_core::EntityType::PERSON_ID.raw(),
             resolution_outcome::CREATED,
             1.0,
@@ -2566,15 +2565,13 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let table = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
         for entry in table.iter().unwrap() {
-            let (key, value) = entry.unwrap();
+            let (key, _) = entry.unwrap();
+            // A row's surface is sealed, never plaintext, so the row itself
+            // is what must be gone.
             assert_ne!(
                 key.value().1,
                 doomed.space,
                 "a resolution audit row of the erased space survived"
-            );
-            assert!(
-                !value.value().candidate_name.contains("u:1 surface form"),
-                "the erased space's surface form survived in a resolution audit"
             );
         }
         assert!(

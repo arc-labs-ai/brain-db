@@ -1506,9 +1506,12 @@ fn maybe_apply_graph_expansion(
                 if !visited.insert(other) {
                     continue;
                 }
+                // An unnamed entity contributes no expansion term; a named
+                // one whose spelling is only whitespace contributes none
+                // either.
                 if let Ok(Some(e)) = brain_metadata::entity_get(&rtxn, keys, other) {
-                    if !e.canonical_name.trim().is_empty() {
-                        names.push(e.canonical_name);
+                    if let Some(name) = e.canonical_name.filter(|n| !n.trim().is_empty()) {
+                        names.push(name);
                     }
                 }
                 next.push(other);

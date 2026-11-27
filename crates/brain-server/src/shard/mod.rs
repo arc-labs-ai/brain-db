@@ -483,9 +483,35 @@ pub enum AuditPage {
         next: Option<AuditCursor>,
     },
     Resolution {
-        rows: Vec<brain_metadata::tables::audit::ResolutionAudit>,
+        rows: Vec<ResolutionAuditView>,
         next: Option<AuditCursor>,
     },
+}
+
+/// A resolution audit row as the admin surface returns it: the stored row,
+/// and its candidate surface opened with the owning tenant's keys.
+///
+/// The surface is opened here, in the shard, because this is where the
+/// tenant's store and the row's scope are both in hand; nothing past this
+/// point holds a key.
+#[derive(Clone)]
+pub struct ResolutionAuditView {
+    pub audit: brain_metadata::tables::audit::ResolutionAudit,
+    /// `None` when the row records no surface, when its subject has been
+    /// erased, or when the tenant's keys are not loaded — the admin surface
+    /// does not say which, as a read of an erased mention does not.
+    pub candidate_name: Option<String>,
+}
+
+/// Prints shape only: the surface is a subject's words, and a `Debug` that
+/// rendered it would put them in a log line no erasure reaches.
+impl std::fmt::Debug for ResolutionAuditView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolutionAuditView")
+            .field("audit_id", &self.audit.audit_id_bytes)
+            .field("has_candidate_name", &self.candidate_name.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2357,12 +2383,16 @@ impl Shard {
                 let hi = Bound::Included((u32::MAX, [0xffu8; 16], [0xffu8; 16]));
                 let mut ordered = Vec::new();
                 for store in rebuild::TenantStores::tenant_stores(&stores) {
+                    // A store without its keys answers every surface `None`:
+                    // the rows are still listed, their words are not.
+                    let keys = store.entity_keys().ok();
                     let rtxn = store.read_txn().map_err(|e| format!("read txn: {e}"))?;
                     let table = rtxn
                         .open_table(ENTITY_RESOLUTION_AUDIT_TABLE)
                         .map_err(|e| format!("open resolution table: {e}"))?;
                     for entry in table.range((lo, hi)).map_err(|e| format!("range: {e}"))? {
-                        let (_k, v) = entry.map_err(|e| format!("row: {e}"))?;
+                        let (k, v) = entry.map_err(|e| format!("row: {e}"))?;
+                        let (namespace_id, space_id_bytes, _) = k.value();
                         let row = v.value();
                         if row.created_at_unix_nanos < since || row.created_at_unix_nanos > until {
                             continue;
@@ -2373,12 +2403,22 @@ impl Shard {
                                 continue;
                             }
                         }
-                        ordered.push(row);
+                        let scope =
+                            brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
+                        // An unopenable surface — the subject erased — is
+                        // `None`, the same answer as a row that has none.
+                        let candidate_name = keys
+                            .and_then(|k| row.open_candidate(k, scope).ok().flatten())
+                            .map(|name| name.to_string());
+                        ordered.push(ResolutionAuditView {
+                            audit: row,
+                            candidate_name,
+                        });
                     }
                 }
-                ordered.sort_by_key(|row| (row.created_at_unix_nanos, row.audit_id_bytes));
+                ordered.sort_by_key(|v| (v.audit.created_at_unix_nanos, v.audit.audit_id_bytes));
                 let next = if ordered.len() > limit {
-                    let last = &ordered[limit - 1];
+                    let last = &ordered[limit - 1].audit;
                     Some(AuditCursor {
                         ts: last.created_at_unix_nanos,
                         audit_id: last.audit_id_bytes,

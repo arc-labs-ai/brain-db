@@ -95,7 +95,7 @@ impl EntityGcWorker {
                     .map_err(|e| WorkerError::Internal(format!("entity gc scan: {e}")))?;
                 let mut out = Vec::new();
                 for (id, scope, created_at) in live {
-                    if now_ns.saturating_sub(created_at) < grace_ns {
+                    if !past_grace(now_ns, created_at, grace_ns) {
                         continue;
                     }
                     let count = entity_inbound_reference_count(&rtxn, scope, id).map_err(|e| {
@@ -139,8 +139,9 @@ impl EntityGcWorker {
                 if entity.flags & entity_flags::TOMBSTONED != 0 {
                     continue; // concurrently tombstoned.
                 }
-                if now_ns.saturating_sub(entity.created_at_unix_nanos) < grace_ns {
-                    continue; // defensive — created_at is immutable.
+                // Re-read: a mention recorded since phase 1 moves the age.
+                if !past_grace(now_ns, entity.created_at_unix_nanos, grace_ns) {
+                    continue;
                 }
                 let count = entity_inbound_reference_count(&recheck, scope, id)
                     .map_err(|e| WorkerError::Internal(format!("entity gc recheck count: {e}")))?;
@@ -154,9 +155,11 @@ impl EntityGcWorker {
                 // One audit row per swept entity: outcome TOMBSTONED_ENTITY_GC
                 // (reason: no inbound references past grace — EntityGcEligible),
                 // committed in the same wtxn as the tombstone.
+                // No surface: no resolution produced this row, and the entity
+                // id below names what was swept. Copying the rendered name in
+                // would put a subject's spelling outside their key.
                 let mut audit = ResolutionAudit::new(
                     AuditId::new(),
-                    entity.canonical_name.clone(),
                     entity.entity_type.raw(),
                     resolution_outcome::TOMBSTONED_ENTITY_GC,
                     1.0,
@@ -212,6 +215,14 @@ impl Worker for EntityGcWorker {
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
         Box::pin(self.run_once(ctx))
     }
+}
+
+/// Whether an entity whose earliest readable mention is `first_mention` is past
+/// the grace window. An entity with **no** readable mention is past it: the
+/// window protects a fresh create from a sweep racing the write that will
+/// reference it, and a fresh create always has a readable mention.
+fn past_grace(now_ns: u64, first_mention: Option<u64>, grace_ns: u64) -> bool {
+    first_mention.is_none_or(|at| now_ns.saturating_sub(at) >= grace_ns)
 }
 
 #[cfg(test)]

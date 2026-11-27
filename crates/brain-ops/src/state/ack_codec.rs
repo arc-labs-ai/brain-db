@@ -34,7 +34,10 @@ use crate::write::{WriteAck, WriteId};
 /// an incompatible way; a mismatched version on decode triggers an
 /// `UnsupportedVersion` error and the writer treats the row as a miss
 /// (the GC worker will reclaim it).
-const FORMAT_VERSION: u8 = 1;
+///
+/// Version 2: an entity's names and timestamps carry a presence byte, because
+/// an unnamed entity has none of them and an empty value would claim one.
+const FORMAT_VERSION: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -54,6 +57,8 @@ pub enum CodecError {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("length prefix overflow: {0}")]
     LengthOverflow(u32),
+    #[error("presence byte must be 0 or 1, got {0}")]
+    BadPresence(u8),
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +228,7 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
         } => {
             out.push(tag::ENTITY_RENAMED);
             out.extend_from_slice(&id.to_bytes());
-            write_string(out, old_canonical_name);
+            write_opt_string(out, old_canonical_name.as_deref());
             write_entity(out, snapshot);
         }
         PhaseAck::EntitiesUnmerged { restored, survivor } => {
@@ -370,7 +375,7 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
         }
         tag::ENTITY_RENAMED => {
             let id = EntityId::from_bytes(c.bytes16()?);
-            let old_canonical_name = c.string()?;
+            let old_canonical_name = c.opt_string()?;
             let snapshot = read_entity(c)?;
             PhaseAck::EntityRenamed {
                 id,
@@ -547,8 +552,8 @@ fn read_supersede_replacement_id(c: &mut Cursor<'_>) -> Result<SupersedeReplacem
 fn write_entity(out: &mut Vec<u8>, e: &Entity) {
     out.extend_from_slice(&e.id.to_bytes());
     write_u32(out, e.entity_type.raw());
-    write_string(out, &e.canonical_name);
-    write_string(out, &e.normalized_name);
+    write_opt_string(out, e.canonical_name.as_deref());
+    write_opt_string(out, e.normalized_name.as_deref());
     write_len(out, e.aliases.len());
     for a in &e.aliases {
         write_string(out, a);
@@ -557,8 +562,8 @@ fn write_entity(out: &mut Vec<u8>, e: &Entity) {
     write_len(out, attr_bytes.len());
     out.extend_from_slice(attr_bytes);
     write_u32(out, e.mention_count);
-    write_u64(out, e.created_at_unix_nanos);
-    write_u64(out, e.updated_at_unix_nanos);
+    write_opt_u64(out, e.created_at_unix_nanos);
+    write_opt_u64(out, e.updated_at_unix_nanos);
     match &e.merged_into {
         Some(id) => {
             out.push(1);
@@ -573,8 +578,8 @@ fn write_entity(out: &mut Vec<u8>, e: &Entity) {
 fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     let id = EntityId::from_bytes(c.bytes16()?);
     let entity_type = EntityTypeId::from(c.u32()?);
-    let canonical_name = c.string()?;
-    let normalized_name = c.string()?;
+    let canonical_name = c.opt_string()?;
+    let normalized_name = c.opt_string()?;
     let alias_count = c.len()?;
     let mut aliases = Vec::with_capacity(alias_count);
     for _ in 0..alias_count {
@@ -584,8 +589,8 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     let attr_bytes = c.take(attr_len)?.to_vec();
     let attributes = EntityAttributes::from(attr_bytes);
     let mention_count = c.u32()?;
-    let created_at_unix_nanos = c.u64()?;
-    let updated_at_unix_nanos = c.u64()?;
+    let created_at_unix_nanos = c.opt_u64()?;
+    let updated_at_unix_nanos = c.opt_u64()?;
     let merged_into = match c.u8()? {
         0 => None,
         _ => Some(EntityId::from_bytes(c.bytes16()?)),
@@ -636,6 +641,22 @@ fn write_len(out: &mut Vec<u8>, n: usize) {
 fn write_string(out: &mut Vec<u8>, s: &str) {
     write_len(out, s.len());
     out.extend_from_slice(s.as_bytes());
+}
+
+/// A presence byte (`0` absent, `1` present), then the value when present.
+fn write_opt_string(out: &mut Vec<u8>, s: Option<&str>) {
+    out.push(u8::from(s.is_some()));
+    if let Some(s) = s {
+        write_string(out, s);
+    }
+}
+
+/// As [`write_opt_string`].
+fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    out.push(u8::from(v.is_some()));
+    if let Some(v) = v {
+        write_u64(out, v);
+    }
 }
 
 struct Cursor<'a> {
@@ -693,6 +714,32 @@ impl<'a> Cursor<'a> {
         let n = self.len()?;
         let s = self.take(n)?.to_vec();
         Ok(String::from_utf8(s)?)
+    }
+
+    /// A presence byte, strictly `0` or `1`: any other value is corruption,
+    /// not a present value.
+    fn present(&mut self) -> Result<bool, CodecError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(CodecError::BadPresence(other)),
+        }
+    }
+
+    fn opt_string(&mut self) -> Result<Option<String>, CodecError> {
+        if self.present()? {
+            self.string().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn opt_u64(&mut self) -> Result<Option<u64>, CodecError> {
+        if self.present()? {
+            self.u64().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -787,11 +834,38 @@ mod tests {
         ));
         let pa = PhaseAck::EntityRenamed {
             id,
-            old_canonical_name: "Old Name".into(),
+            old_canonical_name: Some("Old Name".into()),
             snapshot,
         };
         let decoded = round_trip(ack_with(vec![pa.clone()]));
         assert_eq!(decoded.phase_acks, vec![pa]);
+    }
+
+    /// An unnamed snapshot and one named `""` must survive the codec as two
+    /// different values: absence is a presence byte, not an empty string.
+    #[test]
+    fn round_trip_keeps_unnamed_apart_from_empty_named() {
+        let id = EntityId::new();
+        let named_empty =
+            Entity::new_active(id, EntityTypeId::from(1), String::new(), String::new(), 7);
+        let unnamed = Entity {
+            canonical_name: None,
+            normalized_name: None,
+            created_at_unix_nanos: None,
+            updated_at_unix_nanos: None,
+            ..named_empty.clone()
+        };
+        let acks: Vec<PhaseAck> = [unnamed, named_empty]
+            .into_iter()
+            .map(|e| PhaseAck::EntityRenamed {
+                id,
+                old_canonical_name: Some("Old Name".into()),
+                snapshot: Box::new(e),
+            })
+            .collect();
+        let decoded = round_trip(ack_with(acks.clone()));
+        assert_eq!(decoded.phase_acks, acks);
+        assert_ne!(decoded.phase_acks[0], decoded.phase_acks[1]);
     }
 
     #[test]

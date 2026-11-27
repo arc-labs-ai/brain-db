@@ -183,8 +183,8 @@ async fn entity_create_get_update_rename_lifecycle() {
     match body {
         ResponseBody::EntityGet(r) => {
             assert_eq!(r.entity.entity_id, entity_id);
-            assert_eq!(r.entity.canonical_name, "Alice");
-            assert_eq!(r.entity.normalized_name, "alice");
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
+            assert_eq!(r.entity.normalized_name.as_deref(), Some("alice"));
             assert_eq!(r.entity.entity_type_id, PERSON_TYPE_ID);
             assert!(r.entity.aliases.is_empty());
             assert_eq!(r.entity.embedding_version, 0);
@@ -241,7 +241,8 @@ async fn entity_create_get_update_rename_lifecycle() {
     match body {
         ResponseBody::EntityUpdate(r) => {
             assert_eq!(
-                r.entity.canonical_name, "Alice",
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
                 "the earliest mention still names the entity"
             );
             assert_eq!(r.entity.aliases, vec!["A.".to_string()]);
@@ -281,7 +282,8 @@ async fn entity_create_get_update_rename_lifecycle() {
             // canonical name a read reports, which is a gap between the verb's
             // name and its effect rather than a defect in either half.
             assert_eq!(
-                r.entity.canonical_name, "Alice",
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
                 "the earliest mention still names the entity"
             );
             assert!(
@@ -306,7 +308,7 @@ async fn entity_create_get_update_rename_lifecycle() {
     .await;
     match body {
         ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice");
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
             assert!(r.entity.aliases.iter().any(|a| a == "Alice Cooper"));
         }
         other => panic!("expected EntityGetResp after rename, got {other:?}"),

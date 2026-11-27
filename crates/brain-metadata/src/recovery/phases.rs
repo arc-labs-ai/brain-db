@@ -1171,6 +1171,9 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         // key source is absent, and replaying entity writes without it
         // would silently produce unnamed rows.
         EntityOpError::Key(_)
+        // Replay files the spelling its WAL body carried; it never hands
+        // an unnamed entity to a write. Meeting one says the record is wrong.
+        | EntityOpError::Unnamed(_)
         | EntityOpError::Storage(_)
         | EntityOpError::Table(_)
         | EntityOpError::TrigramOp(_)
@@ -1421,14 +1424,21 @@ mod tests {
         }
     }
 
+    /// The spelling of a fixture entity. Every fixture here is built named.
+    fn fixture_name(e: &Entity) -> &str {
+        e.canonical_name
+            .as_deref()
+            .expect("a fixture entity is named")
+    }
+
     /// An entity-create body for `e`, named by the fixture subject.
     fn create_body(e: &Entity, scope: RowScope) -> Vec<u8> {
         let tag = keys()
-            .name_tag(e.entity_type, &normalize_name(&e.canonical_name))
+            .name_tag(e.entity_type, &normalize_name(fixture_name(e)))
             .expect("fixture keys hold a tag key");
         encode_entity_create(&crate::recovery::phase_bodies::EntityCreateBody {
             row: EntityMetadata::new_identity(e.id, scope, e.entity_type, tag),
-            mention: mention_body(&e.canonical_name, NOW),
+            mention: mention_body(fixture_name(e), NOW),
         })
     }
 
@@ -1661,7 +1671,8 @@ mod tests {
             .unwrap()
             .expect("entity present");
         assert_eq!(
-            got.canonical_name, "Priya Patel",
+            got.canonical_name.as_deref(),
+            Some("Priya Patel"),
             "the replay re-sealed the mention, so the entity is named again"
         );
         assert_eq!(got.entity_type, EntityType::PERSON_ID);
@@ -1722,7 +1733,7 @@ mod tests {
         let kept = entity_get(&rtxn, &keys(), winner_id)
             .unwrap()
             .expect("the legitimate owner survives");
-        assert_eq!(kept.canonical_name, "Priya Patel");
+        assert_eq!(kept.canonical_name.as_deref(), Some("Priya Patel"));
     }
 
     #[test]
@@ -1743,7 +1754,7 @@ mod tests {
         let got = entity_get(&rtxn, &keys(), id)
             .unwrap()
             .expect("entity present");
-        assert_eq!(got.canonical_name, "Priya Patel");
+        assert_eq!(got.canonical_name.as_deref(), Some("Priya Patel"));
         assert_eq!(
             crate::entity::ops::entity_mentions(&rtxn, id)
                 .unwrap()
@@ -2172,16 +2183,18 @@ mod tests {
             entity_get(&rtxn, &keys(), mover_id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Ravi Shah",
+                .canonical_name
+                .as_deref(),
+            Some("Ravi Shah"),
             "the refused rename leaves the mover's name alone",
         );
         assert_eq!(
             entity_get(&rtxn, &keys(), holder.id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Priya Patel",
+                .canonical_name
+                .as_deref(),
+            Some("Priya Patel"),
         );
     }
 
@@ -2225,7 +2238,8 @@ mod tests {
             .unwrap()
             .expect("entity present");
         assert_eq!(
-            got.canonical_name, "Priya Patel",
+            got.canonical_name.as_deref(),
+            Some("Priya Patel"),
             "an update adds a spelling; the displayed name stays with the \
              earliest surviving mention"
         );
@@ -2285,7 +2299,7 @@ mod tests {
             id: target_id.to_bytes(),
             namespace_id: test_scope().namespace_id,
             space_id: test_scope().space_id_bytes,
-            mention: mention_body(&winner.canonical_name, NOW + 60),
+            mention: mention_body(fixture_name(&winner), NOW + 60),
         });
         db.apply_entity_update(42, &body)
             .expect("a refused update must be skipped on replay, not abort the shard");
@@ -2294,11 +2308,11 @@ mod tests {
         let kept_winner = entity_get(&rtxn, &keys(), winner_id)
             .unwrap()
             .expect("winner present");
-        assert_eq!(kept_winner.canonical_name, "Priya Patel");
+        assert_eq!(kept_winner.canonical_name.as_deref(), Some("Priya Patel"));
         let kept_target = entity_get(&rtxn, &keys(), target_id)
             .unwrap()
             .expect("target present");
-        assert_eq!(kept_target.canonical_name, "Other Person");
+        assert_eq!(kept_target.canonical_name.as_deref(), Some("Other Person"));
         let next_lsn = rtxn
             .open_table(NEXT_LSN_TABLE)
             .unwrap()
@@ -2351,7 +2365,7 @@ mod tests {
             id: target_id.to_bytes(),
             namespace_id: test_scope().namespace_id,
             space_id: test_scope().space_id_bytes,
-            mention: mention_body(&winner.canonical_name, NOW + 60),
+            mention: mention_body(fixture_name(&winner), NOW + 60),
         });
         db.apply_entity_rename(42, &body)
             .expect("a refused rename must be skipped on replay, not abort the shard");
@@ -2360,11 +2374,11 @@ mod tests {
         let kept_winner = entity_get(&rtxn, &keys(), winner_id)
             .unwrap()
             .expect("winner present");
-        assert_eq!(kept_winner.canonical_name, "Priya Patel");
+        assert_eq!(kept_winner.canonical_name.as_deref(), Some("Priya Patel"));
         let kept_target = entity_get(&rtxn, &keys(), target_id)
             .unwrap()
             .expect("target present");
-        assert_eq!(kept_target.canonical_name, "Other Person");
+        assert_eq!(kept_target.canonical_name.as_deref(), Some("Other Person"));
         let next_lsn = rtxn
             .open_table(NEXT_LSN_TABLE)
             .unwrap()
@@ -2441,7 +2455,7 @@ mod tests {
         let got = entity_get(&rtxn, &keys(), id)
             .unwrap()
             .expect("entity present");
-        assert_eq!(got.canonical_name, "Priya Patel");
+        assert_eq!(got.canonical_name.as_deref(), Some("Priya Patel"));
     }
 
     #[test]
@@ -2830,8 +2844,9 @@ mod tests {
             entity_get(&rtxn, &keys(), defended_id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Defended Row",
+                .canonical_name
+                .as_deref(),
+            Some("Defended Row"),
             "replay must not rewrite a row the record's tenant does not own",
         );
         // The owner's own update applied: it added a mention, which a
@@ -2906,8 +2921,9 @@ mod tests {
             entity_get(&rtxn, &keys(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Defended Row",
+                .canonical_name
+                .as_deref(),
+            Some("Defended Row"),
             "the namespace is the tenant wall and is never relaxed",
         );
     }
@@ -2952,8 +2968,9 @@ mod tests {
             entity_get(&rtxn, &keys(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Defended Row",
+                .canonical_name
+                .as_deref(),
+            Some("Defended Row"),
             "a default scope owns the rows it owns, and no others",
         );
     }
@@ -3002,7 +3019,8 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let kept = entity_get(&rtxn, &keys(), defended_id).unwrap().unwrap();
         assert_eq!(
-            kept.canonical_name, "Defended Row",
+            kept.canonical_name.as_deref(),
+            Some("Defended Row"),
             "replay must not rename a row the record's tenant does not own",
         );
         assert!(
@@ -3081,8 +3099,9 @@ mod tests {
             entity_get(&rtxn, &keys(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Defended Row",
+                .canonical_name
+                .as_deref(),
+            Some("Defended Row"),
             "the namespace is the tenant wall and is never relaxed",
         );
     }
@@ -3125,8 +3144,9 @@ mod tests {
             entity_get(&rtxn, &keys(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Defended Row",
+                .canonical_name
+                .as_deref(),
+            Some("Defended Row"),
             "a default scope owns the rows it owns, and no others",
         );
     }

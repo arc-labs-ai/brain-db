@@ -384,6 +384,76 @@ fn a_proposal_whose_candidate_entity_is_gone_is_rejected() {
     assert_eq!(metrics.snapshot().proposals_rejected_total, 1);
 }
 
+/// A source with no surface to re-embed is not a verdict. Neither an unnamed
+/// source (its only namer's key is gone) nor one named with the empty string
+/// can be re-checked, so both proposals stay `Pending` for the age rule to
+/// retire — neither is stamped `Rejected`, which would claim the pair diverged.
+#[test]
+fn a_proposal_whose_source_has_no_readable_name_stays_pending() {
+    use brain_metadata::tables::entity_mention::{InMemoryEntityKeys, SubjectId, KEY_LEN};
+
+    let fx = fixture();
+    let candidate = seed_entity(&fx, "Candidate", unit_vec(1, 2, 1.0, 0.0));
+
+    // Unnamed: written under a subject whose data key the store does not
+    // hold, which is exactly what the store sees once that subject is erased.
+    let erased_subject = SubjectId::from_bytes([0x77; 16]);
+    let mut writer_keys = InMemoryEntityKeys::new([0x5A; KEY_LEN]);
+    writer_keys.admit_subject(erased_subject, [0x77; KEY_LEN]);
+    let unnamed = EntityId::new();
+    {
+        let ent = Entity::new_active(
+            unnamed,
+            EntityType::PERSON_ID,
+            "Erased Person".into(),
+            normalize_name("Erased Person"),
+            real_now(),
+        );
+        let wtxn = fx.metadata.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &writer_keys,
+            __ts(),
+            &ent,
+            erased_subject,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(2),
+            1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+    fx.hnsw
+        .write()
+        .insert(unnamed, &unit_vec(3, 4, 1.0, 0.0))
+        .unwrap();
+
+    // Named with the empty string: a real name, and no surface to embed.
+    let empty_named = seed_entity(&fx, "", unit_vec(5, 6, 1.0, 0.0));
+
+    let unnamed_pid = enqueue(&fx, unnamed, candidate, 0.75, real_now());
+    let empty_pid = enqueue(&fx, empty_named, candidate, 0.75, real_now());
+
+    let metrics = Arc::new(AmbiguityResolverMetrics::new());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+        .with_metrics(metrics.clone());
+    glommio::LocalExecutor::default()
+        .run(worker.tick(&fx.worker_ctx))
+        .expect("tick must not fail on a source with no readable name");
+
+    let rtxn = fx.metadata.read_txn().unwrap();
+    for (pid, what) in [(unnamed_pid, "unnamed"), (empty_pid, "empty-named")] {
+        assert_eq!(
+            proposal_get(&rtxn, __ts(), pid).unwrap().unwrap().status,
+            proposal_status::PENDING,
+            "an {what} source was not measured, so its proposal stays pending",
+        );
+    }
+    let m = metrics.snapshot();
+    assert_eq!(m.proposals_rejected_total, 0);
+    assert_eq!(m.proposals_promoted_to_merge_total, 0);
+}
+
 fn __ts() -> brain_metadata::RowScope {
     brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
 }

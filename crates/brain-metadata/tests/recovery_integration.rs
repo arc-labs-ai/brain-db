@@ -1478,7 +1478,8 @@ fn scenario_i_entity_create_phase_body_replays() {
         .unwrap()
         .expect("entity present after recovery");
     assert_eq!(
-        got.canonical_name, "Priya Patel",
+        got.canonical_name.as_deref(),
+        Some("Priya Patel"),
         "the replay re-sealed the mention, so the entity is named again"
     );
     assert_eq!(got.attributes.as_bytes(), &[1, 2, 3, 4]);

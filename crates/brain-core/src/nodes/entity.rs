@@ -114,20 +114,35 @@ impl EntityType {
 
 /// A canonical reference to a noun in the typed graph.
 ///
+/// An `Entity` is a **projection**, not a stored row: the identity row
+/// holds no spelling and no time (§6b), so everything that describes a
+/// name comes from the entity's readable mentions. When none is readable —
+/// every subject who named it was erased, or its mentions are archived —
+/// the entity is *unnamed*, and the fields that only a mention can supply
+/// are `None`. `None` is the absence; `Some("")` is a name that is empty.
+/// A caller that displays an entity chooses its own placeholder for
+/// `None`; the projection never invents one.
+///
 /// Field semantics:
 ///
 /// - `id` — immutable; survives renames.
 /// - `entity_type` — the registry entry this entity instantiates. Fixed
 ///   at create: no wire op changes it.
-/// - `canonical_name` — primary display name. Mutable; old values
-///   move into `aliases` on rename.
-/// - `normalized_name` — lowercased + whitespace-collapsed form for
-///   exact-match lookup (`entity_by_canonical_name` index).
-/// - `aliases` — alternative names that resolve to this entity. Deduped
-///   on normalized form; the count is not capped.
+/// - `canonical_name` — the spelling of the earliest readable mention;
+///   `None` when the entity is unnamed.
+/// - `normalized_name` — `canonical_name` lowercased and
+///   whitespace-collapsed, for exact-match lookup. `None` exactly when
+///   `canonical_name` is.
+/// - `aliases` — every other distinct readable spelling. Empty for an
+///   unnamed entity, truthfully: it has no readable spelling.
 /// - `attributes` — opaque blob; typed accessors come with the schema DSL.
-/// - `mention_count` — denormalized count of memories referencing
-///   this entity; maintained by the `entity_put` paths.
+/// - `mention_count` — how many readable mentions this entity has; `0`
+///   for an unnamed entity, truthfully.
+/// - `created_at_unix_nanos` / `updated_at_unix_nanos` — the `recorded_at`
+///   of the earliest and latest readable mention. They are `Option`
+///   rather than removed because callers sort and display by them, and
+///   they are `None` for an unnamed entity because the identity row
+///   records no time: a `0` would claim the entity was made at the epoch.
 /// - `merged_into` — `Some` if this entity has been merged into
 ///   another. Queries follow the redirect via the merge path.
 /// - `embedding_version` — bumped on canonical_name change so the
@@ -137,20 +152,20 @@ impl EntityType {
 pub struct Entity {
     pub id: EntityId,
     pub entity_type: EntityTypeId,
-    pub canonical_name: String,
-    pub normalized_name: String,
+    pub canonical_name: Option<String>,
+    pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
     pub attributes: EntityAttributes,
     pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    pub created_at_unix_nanos: Option<u64>,
+    pub updated_at_unix_nanos: Option<u64>,
     pub merged_into: Option<EntityId>,
     pub embedding_version: u32,
     pub flags: u32,
 }
 
 impl Entity {
-    /// Construct a fresh active entity. Sets `mention_count = 0`,
+    /// Construct a fresh, named, active entity. Sets `mention_count = 0`,
     /// `merged_into = None`, `embedding_version = 0`, empty aliases
     /// and attributes; `updated_at_unix_nanos == created_at_unix_nanos`.
     #[must_use]
@@ -164,13 +179,13 @@ impl Entity {
         Self {
             id,
             entity_type,
-            canonical_name,
-            normalized_name,
+            canonical_name: Some(canonical_name),
+            normalized_name: Some(normalized_name),
             aliases: Vec::new(),
             attributes: EntityAttributes::empty(),
             mention_count: 0,
-            created_at_unix_nanos,
-            updated_at_unix_nanos: created_at_unix_nanos,
+            created_at_unix_nanos: Some(created_at_unix_nanos),
+            updated_at_unix_nanos: Some(created_at_unix_nanos),
             merged_into: None,
             embedding_version: 0,
             flags: 0,

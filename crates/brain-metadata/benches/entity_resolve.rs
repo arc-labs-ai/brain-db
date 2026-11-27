@@ -18,7 +18,7 @@ use brain_metadata::entity::ops::{
     entity_lookup_by_alias, entity_lookup_by_name_tag, entity_put_named, normalize_name,
 };
 use brain_metadata::entity::trigram::{
-    candidates_for_query, extract_trigrams, jaccard, trigrams_of_components,
+    candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::MetadataDb;
@@ -197,7 +197,7 @@ fn bench_tier2_full_resolve(c: &mut Criterion) {
                     brain_metadata::entity::ops::entity_get(&rtxn, &fixture_entity_keys(), cand)
                         .expect("entity_get");
                 if let Some(e) = cand_entity {
-                    let cand_trigrams = trigrams_of_components(&e.canonical_name, &e.aliases);
+                    let cand_trigrams = trigrams_of_entity(&e);
                     let score = jaccard(&q_trigrams, &cand_trigrams);
                     if score >= FUZZY_THRESHOLD {
                         scored.push((cand, score));

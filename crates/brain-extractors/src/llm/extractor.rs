@@ -677,7 +677,10 @@ fn render_statement_human_readable(
 ) -> Result<String, String> {
     let subject = match s.subject {
         SubjectRef::Entity(eid) => match entity_get(rtxn, keys, eid) {
-            Ok(Some(e)) if !e.canonical_name.is_empty() => e.canonical_name,
+            Ok(Some(brain_core::Entity {
+                canonical_name: Some(name),
+                ..
+            })) => name,
             Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get: {e}")),
         },
@@ -691,7 +694,10 @@ fn render_statement_human_readable(
     };
     let object = match &s.object {
         StatementObject::Entity(eid) => match entity_get(rtxn, keys, *eid) {
-            Ok(Some(e)) if !e.canonical_name.is_empty() => e.canonical_name,
+            Ok(Some(brain_core::Entity {
+                canonical_name: Some(name),
+                ..
+            })) => name,
             Ok(Some(_) | None) => format!("entity:{eid:?}"),
             Err(e) => return Err(format!("entity_get(object): {e}")),
         },

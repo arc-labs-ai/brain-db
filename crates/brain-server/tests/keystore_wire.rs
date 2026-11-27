@@ -191,7 +191,8 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     .await;
     match resp {
         ResponseBody::EntityGet(r) if op == Opcode::EntityGetResp.as_u16() => assert_eq!(
-            r.entity.canonical_name, "Priya Raman",
+            r.entity.canonical_name.as_deref(),
+            Some("Priya Raman"),
             "the spelling comes back from a mention sealed under a subject data key \
              wrapped under this namespace's own scope key"
         ),

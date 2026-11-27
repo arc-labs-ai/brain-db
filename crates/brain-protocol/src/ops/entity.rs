@@ -255,13 +255,13 @@ mod tests {
         let view = EntityView {
             entity_id: sample_uuid(1),
             entity_type_id: 1,
-            canonical_name: "Alice".to_owned(),
-            normalized_name: "alice".to_owned(),
+            canonical_name: Some("Alice".to_owned()),
+            normalized_name: Some("alice".to_owned()),
             aliases: vec!["Alyss".to_owned()],
             attributes_blob: Vec::new(),
             mention_count: 3,
-            created_at_unix_nanos: 1,
-            updated_at_unix_nanos: 2,
+            created_at_unix_nanos: Some(1),
+            updated_at_unix_nanos: Some(2),
             merged_into: [0; 16],
             embedding_version: 1,
             flags: 0,
@@ -292,13 +292,19 @@ pub struct EntityView {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
-    pub normalized_name: String,
+    /// The earliest readable mention's spelling. `None` when the entity is
+    /// unnamed — every subject who named it was erased, or its mentions are
+    /// archived. `Some("")` is a name that is empty; the two never coincide.
+    pub canonical_name: Option<String>,
+    /// `canonical_name` normalized; `None` exactly when it is.
+    pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
     pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    /// The earliest and latest readable mention's `recorded_at`. `None` for
+    /// an unnamed entity: the identity row records no time.
+    pub created_at_unix_nanos: Option<u64>,
+    pub updated_at_unix_nanos: Option<u64>,
     /// `[0; 16]` when not merged (the wire form avoids `Option<[u8; 16]>`;
     /// consumers treat all-zero as None).
     #[serde(with = "serde_bytes")]
