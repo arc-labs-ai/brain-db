@@ -256,6 +256,24 @@ fn two_aligned_memories_form_one_cluster() {
     assert_eq!(clusters[0].len(), 2);
 }
 
+/// Exact duplicates tie on every similarity. Breaking those ties by index
+/// would cap the group at mutual-k + 1 and orphan the rest; the whole group
+/// must cluster however large it is.
+#[test]
+fn a_group_of_exact_duplicates_clusters_whole() {
+    let dupes: Vec<ClusterCandidate> = (1..=8)
+        .map(|slot| ClusterCandidate {
+            memory_id: make_id(slot),
+            vector: unit_vec(0),
+            created_at_unix_nanos: 0,
+            subject: None,
+        })
+        .collect();
+    let clusters = cluster_by_similarity(&dupes, 0.86, 2);
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].len(), 8);
+}
+
 #[test]
 fn orthogonal_memories_do_not_cluster() {
     let mut v_a = [0.0f32; VECTOR_DIM];
@@ -716,21 +734,30 @@ fn unit_vec(dim: usize) -> [f32; VECTOR_DIM] {
     v
 }
 
-/// Seed an Episodic memory as id `MemoryId::pack(0, slot, version)`.
+/// Seed an Episodic memory under an id the writer's allocator reserved — the
+/// same source a real encode takes its id from. A fixture that packed its own
+/// ids would occupy slots the allocator still considers free, and the worker's
+/// own `reserve_memory_id` for the summary would then be refused as re-issuing
+/// a live identifier.
+///
 /// When `vector` is `Some`, its write-time embedding is written into the
-/// redb artifact bundle — the LIVE by-id vector store consolidation
-/// resolves from (the arena is recovery-only and empty in-run). `None`
-/// leaves the artifact absent, so `get_artifact_vector` returns `None`
-/// and the worker drops the candidate fail-soft.
-fn seed_packed(
-    metadata: &SharedMetadataDb,
-    slot: u64,
-    version: u32,
+/// by-id vector store consolidation resolves from. `None` leaves it absent, so
+/// `get_artifact_vector` returns `None` and the worker drops the candidate
+/// fail-soft.
+async fn seed_packed(
+    fix: &Fixture,
     session_id: u64,
     created_at_unix_nanos: u64,
     vector: Option<[f32; VECTOR_DIM]>,
 ) -> MemoryId {
-    let id = MemoryId::pack(0, slot, version);
+    let metadata = &fix.metadata;
+    let id = fix
+        .ctx
+        .executor
+        .writer
+        .reserve_memory_id(brain_core::NamespaceId::SYSTEM)
+        .await
+        .unwrap();
     let wtxn = metadata.write_txn().unwrap();
     {
         let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -739,8 +766,8 @@ fn seed_packed(
             brain_core::NamespaceId::SYSTEM,
             SpaceId(Uuid::nil()),
             SessionId(session_id),
-            slot,
-            version,
+            id.slot(),
+            id.version(),
             None,
             brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
@@ -765,20 +792,27 @@ fn seed_packed(
     id
 }
 
-/// Seed an Episodic memory in an explicit `(namespace, space)`. Used by
-/// the tenant-isolation test: two spaces that share a `SessionId` and an
-/// identical vector must still land in separate clusters.
-#[allow(clippy::too_many_arguments)]
-fn seed_scoped(
-    metadata: &SharedMetadataDb,
-    slot: u64,
+/// Seed an Episodic memory in an explicit `(namespace, space)`, under an id
+/// the allocator reserved in that namespace — so the id's namespace field and
+/// the row's agree, as they do for every real write. Used by the
+/// tenant-isolation test: two spaces that share a `SessionId` and an identical
+/// vector must still land in separate clusters.
+async fn seed_scoped(
+    fix: &Fixture,
     namespace: brain_core::NamespaceId,
     space: SpaceId,
     session_id: u64,
     created_at_unix_nanos: u64,
     vector: [f32; VECTOR_DIM],
 ) -> MemoryId {
-    let id = MemoryId::pack(0, slot, 1);
+    let metadata = &fix.store(namespace);
+    let id = fix
+        .ctx
+        .executor
+        .writer
+        .reserve_memory_id(namespace)
+        .await
+        .unwrap();
     let wtxn = metadata.write_txn().unwrap();
     {
         let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
@@ -787,8 +821,8 @@ fn seed_scoped(
             namespace,
             space,
             SessionId(session_id),
-            slot,
-            1,
+            id.slot(),
+            id.version(),
             None,
             brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
@@ -830,13 +864,13 @@ fn two_dissimilar_subgroups_produce_two_consolidated() {
         let fix = build_fixture();
         let now = now_unix_nanos();
         // Sub-group A: slots 1..=5 all point at dim 0.
-        for slot in 1..=5 {
-            seed_packed(&fix.metadata, slot, 1, 1, now, Some(unit_vec(0)));
+        for _ in 1..=5 {
+            seed_packed(&fix, 1, now, Some(unit_vec(0))).await;
         }
         // Sub-group B: slots 6..=10 all point at dim 100 (orthogonal
         // to A → cross-group cosine 0.0 < 0.6).
-        for slot in 6..=10 {
-            seed_packed(&fix.metadata, slot, 1, 1, now, Some(unit_vec(100)));
+        for _ in 6..=10 {
+            seed_packed(&fix, 1, now, Some(unit_vec(100))).await;
         }
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
             .with_min_cluster_size(5)
@@ -854,18 +888,11 @@ fn singleton_below_threshold_is_not_consolidated() {
         let now = now_unix_nanos();
         // A cluster of 5 aligned memories (dim 0)…
         let mut cluster_ids = Vec::new();
-        for slot in 1..=5 {
-            cluster_ids.push(seed_packed(
-                &fix.metadata,
-                slot,
-                1,
-                1,
-                now,
-                Some(unit_vec(0)),
-            ));
+        for _ in 1..=5 {
+            cluster_ids.push(seed_packed(&fix, 1, now, Some(unit_vec(0))).await);
         }
         // …plus one orthogonal singleton (dim 200) that clears no pair.
-        let singleton = seed_packed(&fix.metadata, 6, 1, 1, now, Some(unit_vec(200)));
+        let singleton = seed_packed(&fix, 1, now, Some(unit_vec(200))).await;
 
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
             .with_min_cluster_size(5)
@@ -900,7 +927,7 @@ fn missing_artifact_vector_candidates_are_dropped() {
         let mut ids = Vec::new();
         for slot in 1..=6 {
             let v = if slot != 6 { Some(unit_vec(0)) } else { None };
-            ids.push(seed_packed(&fix.metadata, slot, 1, 1, now, v));
+            ids.push(seed_packed(&fix, 1, now, v).await);
         }
         let missing = ids[5];
 
@@ -941,11 +968,11 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         // reachable from there, and the summary the worker writes back lands
         // there too.
         let store = fix.store(ns);
-        for slot in 1..=5 {
-            seed_scoped(&store, slot, ns, space_a, 1, now, unit_vec(0));
+        for _ in 1..=5 {
+            seed_scoped(&fix, ns, space_a, 1, now, unit_vec(0)).await;
         }
-        for slot in 6..=10 {
-            seed_scoped(&store, slot, ns, space_b, 1, now, unit_vec(0));
+        for _ in 6..=10 {
+            seed_scoped(&fix, ns, space_b, 1, now, unit_vec(0)).await;
         }
 
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
