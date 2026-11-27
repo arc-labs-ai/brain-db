@@ -1005,7 +1005,6 @@ pub fn sync_record(
 mod tests {
     use super::*;
     use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_protocol::envelope::response::{
         EncodeStageArtifact, EnrichedEntity, EnrichedRelation, EnrichedStatement, GraphEnrichment,
     };
