@@ -26,6 +26,22 @@ use brain_workers::{
     DEFAULT_MIN_CLUSTER_SIZE,
 };
 
+/// Run the shipped clustering on a glommio executor, which it yields to.
+fn cluster(
+    candidates: &[ClusterCandidate],
+    threshold: f32,
+    min_cluster_size: usize,
+) -> Vec<Vec<brain_core::MemoryId>> {
+    let candidates = candidates.to_vec();
+    glommio::LocalExecutorBuilder::default()
+        .spawn(move || async move {
+            cluster_by_similarity(&candidates, threshold, min_cluster_size).await
+        })
+        .expect("spawn executor")
+        .join()
+        .expect("join executor")
+}
+
 /// Deterministic xorshift, so a run is reproducible without a dependency.
 struct Rng(u64);
 impl Rng {
@@ -149,7 +165,7 @@ fn homogeneous_corpus_at_the_measured_real_pair_cosine() {
         }
         print!("  median pair {:.4}: ", pct(&mut ps, 0.5));
         for t in [0.60f32, 0.75, 0.85, 0.92] {
-            let c5 = cluster_by_similarity(&cands, t, 5);
+            let c5 = cluster(&cands, t, 5);
             print!(
                 "T={t:.2} largest={:<4} nclus={:<3}| ",
                 c5.iter().map(Vec::len).max().unwrap_or(0),
@@ -181,7 +197,7 @@ fn min_cluster_size_vs_natural_group_size() {
         let tot = cands.len();
         let mut o = Vec::new();
         for k in [2usize, 3, 5] {
-            let cs = cluster_by_similarity(&cands, 0.85, k);
+            let cs = cluster(&cands, 0.85, k);
             o.push((cs.len(), cs.iter().map(Vec::len).sum::<usize>()));
         }
         println!(
@@ -221,7 +237,7 @@ fn t_cluster_sweep_on_spread_structure() {
     for t in [0.60f32, 0.70, 0.75, 0.80, 0.85, 0.88, 0.90, 0.92, 0.94] {
         let mut o = Vec::new();
         for k in [2usize, 3, 5] {
-            let cs = cluster_by_similarity(&cands, t, k);
+            let cs = cluster(&cands, t, k);
             o.push((
                 cs.len(),
                 cs.iter().map(Vec::len).sum::<usize>(),
