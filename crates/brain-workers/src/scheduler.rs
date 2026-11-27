@@ -108,6 +108,16 @@ pub struct WorkerScheduler {
 /// because shares only bind when something else wants to run.
 const WORKER_QUEUE_SHARES: usize = 250;
 
+/// The longest a worker task holds the shard's thread before a foreground
+/// request is served.
+///
+/// A queue's latency requirement sets the executor's preemption timer while
+/// that queue is active. `Latency::NotImportant` leaves it at the executor
+/// default, 100 ms, and every yield a worker makes is then no more frequent
+/// than that. This is what makes shares and yields take effect, and it is a
+/// bound on foreground delay, not a deadline on worker progress.
+const WORKER_QUEUE_LATENCY: Duration = Duration::from_millis(2);
+
 impl WorkerScheduler {
     #[must_use]
     pub fn new() -> Self {
@@ -126,9 +136,7 @@ impl WorkerScheduler {
         *self.background.get_or_insert_with(|| {
             glommio::executor().create_task_queue(
                 Shares::Static(WORKER_QUEUE_SHARES),
-                // Background work: no deadline to honour, so the scheduler is
-                // free to batch it behind latency-sensitive work.
-                Latency::NotImportant,
+                Latency::Matters(WORKER_QUEUE_LATENCY),
                 "brain-workers",
             )
         })

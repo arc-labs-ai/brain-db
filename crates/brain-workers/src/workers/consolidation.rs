@@ -158,14 +158,43 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     (dot / (na.sqrt() * nb.sqrt())) as f32
 }
 
+/// The longest [`cluster_by_similarity`] runs before handing the thread back.
+///
+/// Glommio's own preemption (`yield_if_needed`) fires on the executor's
+/// preempt timer, which is 100 ms unless a queue asks for less — so it bounds
+/// a foreground stall at the timer, not at the work. A fixed slice bounds it
+/// at the slice.
+const CLUSTER_SLICE: Duration = Duration::from_millis(2);
+
+/// Time spent on the current slice of a long synchronous computation.
+struct Slice(Instant);
+
+impl Slice {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Yield this task's queue if the slice is spent, then start a new one.
+    async fn tick(&mut self) {
+        if self.0.elapsed() >= CLUSTER_SLICE {
+            glommio::executor().yield_task_queue_now().await;
+            self.0 = Instant::now();
+        }
+    }
+}
+
 /// Cluster memories linked by mutual top-k cosine neighbours within one
 /// subject, with every link clearing the similarity threshold. A cluster
 /// can never contain two subjects or mix named and subjectless memories.
 /// Clusters smaller than `min_cluster_size` are dropped. Order within / across
 /// returned clusters is unspecified.
+///
+/// Hands the thread back to the shard's other task queues every
+/// [`CLUSTER_SLICE`] of work, so a bucket of any size delays a foreground
+/// request by at most one slice. Must run on a glommio executor.
 #[allow(clippy::needless_range_loop)] // i + j indexing is clearer here than enumerate
 #[must_use]
-pub fn cluster_by_similarity(
+pub async fn cluster_by_similarity(
     candidates: &[ClusterCandidate],
     similarity_threshold: f32,
     min_cluster_size: usize,
@@ -193,8 +222,10 @@ pub fn cluster_by_similarity(
         }
     }
 
+    let mut slice = Slice::start();
     let mut neighbours: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
     for i in 0..n {
+        slice.tick().await;
         for j in (i + 1)..n {
             // Subject identity is a hard boundary, including named versus
             // subjectless claims; similarity can never override attribution.
@@ -209,6 +240,7 @@ pub fn cluster_by_similarity(
         }
     }
     for nearest in &mut neighbours {
+        slice.tick().await;
         nearest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         // Keep every neighbour tied with the k-th, not the first k by index.
         // Truncating a tie is arbitrary: in a group of exact duplicates every
@@ -220,6 +252,7 @@ pub fn cluster_by_similarity(
         }
     }
     for i in 0..n {
+        slice.tick().await;
         for &(j, _) in &neighbours[i] {
             if i < j && neighbours[j].iter().any(|&(other, _)| other == i) {
                 union(&mut parent, i, j);
@@ -408,6 +441,7 @@ async fn do_consolidation_cycle(
                 worker.similarity_threshold,
                 worker.min_cluster_size,
             )
+            .await
         };
 
         for cluster in clusters {

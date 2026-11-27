@@ -251,7 +251,7 @@ fn cosine_basic_identities() {
 fn two_aligned_memories_form_one_cluster() {
     let c1 = make_candidate(10, 1.0);
     let c2 = make_candidate(10, 0.9); // same dim → cosine = 1.0
-    let clusters = cluster_by_similarity(&[c1.clone(), c2.clone()], 0.6, 2);
+    let clusters = cluster(&[c1.clone(), c2.clone()], 0.6, 2);
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].len(), 2);
 }
@@ -269,7 +269,7 @@ fn a_group_of_exact_duplicates_clusters_whole() {
             subject: None,
         })
         .collect();
-    let clusters = cluster_by_similarity(&dupes, 0.86, 2);
+    let clusters = cluster(&dupes, 0.86, 2);
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].len(), 8);
 }
@@ -292,7 +292,7 @@ fn orthogonal_memories_do_not_cluster() {
         created_at_unix_nanos: 0,
         subject: None,
     };
-    let clusters = cluster_by_similarity(&[a, b], 0.6, 2);
+    let clusters = cluster(&[a, b], 0.6, 2);
     assert!(clusters.is_empty(), "orthogonal vectors must not cluster");
 }
 
@@ -302,7 +302,7 @@ fn transitive_chain_merges_into_one_cluster() {
     let a = make_candidate(10, 1.0);
     let b = make_candidate(10, 0.8);
     let c = make_candidate(10, 0.6);
-    let clusters = cluster_by_similarity(&[a, b, c], 0.6, 3);
+    let clusters = cluster(&[a, b, c], 0.6, 3);
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].len(), 3);
 }
@@ -311,7 +311,7 @@ fn transitive_chain_merges_into_one_cluster() {
 fn cluster_below_min_size_is_dropped() {
     let c1 = make_candidate(10, 1.0);
     let c2 = make_candidate(10, 0.9);
-    let clusters = cluster_by_similarity(&[c1, c2], 0.6, 5);
+    let clusters = cluster(&[c1, c2], 0.6, 5);
     assert!(clusters.is_empty());
 }
 
@@ -343,7 +343,7 @@ fn isolated_memory_is_dropped() {
             subject: None,
         },
     ];
-    let clusters = cluster_by_similarity(&cs, 0.6, 2);
+    let clusters = cluster(&cs, 0.6, 2);
     assert!(clusters.is_empty(), "no pair clears the threshold");
 }
 
@@ -354,7 +354,7 @@ fn two_subjects_never_merge_however_similar() {
     a.subject = Some([1u8; 16]);
     b.subject = Some([2u8; 16]);
     assert!(
-        cluster_by_similarity(&[a, b], 0.6, 2).is_empty(),
+        cluster(&[a, b], 0.6, 2).is_empty(),
         "a cluster spanning two subjects attributes one subject's claim to another"
     );
 }
@@ -365,7 +365,7 @@ fn a_named_memory_never_merges_with_a_subjectless_one() {
     let subjectless = make_candidate(10, 1.0);
     named.subject = Some([1u8; 16]);
     assert!(
-        cluster_by_similarity(&[named, subjectless], 0.6, 2).is_empty(),
+        cluster(&[named, subjectless], 0.6, 2).is_empty(),
         "merging an unattributed claim into a named one attributes it to that subject"
     );
 }
@@ -376,7 +376,7 @@ fn memories_of_one_subject_still_cluster() {
     let mut b = make_candidate(10, 0.9);
     a.subject = Some([7u8; 16]);
     b.subject = Some([7u8; 16]);
-    let clusters = cluster_by_similarity(&[a, b], 0.6, 2);
+    let clusters = cluster(&[a, b], 0.6, 2);
     assert_eq!(
         clusters.len(),
         1,
@@ -1011,6 +1011,18 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
             "each summary must land in its own source space, never mixed or NIL"
         );
     });
+}
+
+/// Cluster on a glommio executor, which `cluster_by_similarity` yields to.
+fn cluster(
+    candidates: &[ClusterCandidate],
+    threshold: f32,
+    min_cluster_size: usize,
+) -> Vec<Vec<MemoryId>> {
+    let candidates = candidates.to_vec();
+    glommio_run(move || async move {
+        cluster_by_similarity(&candidates, threshold, min_cluster_size).await
+    })
 }
 
 fn glommio_run<F, Fut, T>(f: F) -> T
