@@ -184,9 +184,10 @@ mod tests {
             embedding_model_fp: [0; 16],
             // Opaque bytes, deliberately not ciphertext: brain-metadata holds
             // the seal and is DOWNSTREAM of this crate, so sealing here would
-            // need a dev-dep cycle. This fixture only counts applied LSNs.
-            sealed_text: Vec::new(),
-            text_len: 0,
+            // need a dev-dep cycle. Non-empty because decode refuses a record
+            // with no sealed text — no encode path can write one.
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
             sealed_vector: vec![0u8; brain_core::VECTOR_DIM * 4 + 28],
             vector_dims: brain_core::VECTOR_DIM as u16,
             edges: vec![],

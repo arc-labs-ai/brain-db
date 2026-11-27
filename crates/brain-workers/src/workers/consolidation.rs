@@ -210,7 +210,14 @@ pub fn cluster_by_similarity(
     }
     for nearest in &mut neighbours {
         nearest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        nearest.truncate(CLUSTER_MUTUAL_K);
+        // Keep every neighbour tied with the k-th, not the first k by index.
+        // Truncating a tie is arbitrary: in a group of exact duplicates every
+        // member would list the lowest k indices, the rest would be listed by
+        // nobody, and the group would cap at k + 1 with its tail orphaned.
+        // Ties only arise between duplicates, so this bounds no less bridging.
+        if let Some(&(_, kth)) = nearest.get(CLUSTER_MUTUAL_K - 1) {
+            nearest.retain(|&(_, similarity)| similarity >= kth);
+        }
     }
     for i in 0..n {
         for &(j, _) in &neighbours[i] {
