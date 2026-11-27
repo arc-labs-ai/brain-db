@@ -296,6 +296,11 @@ impl RelationView {
             evidence,
             extractor_id: ExtractorId::from(self.extractor_id),
             extracted_at_unix_nanos: self.extracted_at_unix_nanos,
+            // The wire view carries no subject — an end user's id is not
+            // something a read response discloses — so none is recoverable
+            // here. Nothing writes this projection back; a caller that did
+            // would store an unattributed relation.
+            subject: None,
             valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             version: self.version,

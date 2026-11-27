@@ -1292,6 +1292,7 @@ mod tests {
             evidence: vec![],
             extractor_id: ExtractorId::from(0),
             extracted_at_unix_nanos: 1_700_000_000_000,
+            subject: None,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             version: 2,
