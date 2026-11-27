@@ -22,7 +22,7 @@ After recovery, the shard's state satisfies:
    c. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
    d. For each applied record, write the slot into the arena and call sink.apply.
 5. Rebuild the SlotAllocator from the post-replay arena.
-6. Restore the vector indexes per [09.06 §2 + §6](../09_indexing/06_persistence.md). There are **five** HNSW corpora per shard and they do not recover alike (§8). The memory HNSW tries the most-recent snapshot first and replays only the WAL tail past `taken_at_lsn`; on any snapshot failure it falls through to a full rebuild from the arena.
+6. Restore the vector indexes per [09.06 §2 + §6](../09_indexing/06_persistence.md). There are **five** HNSW corpora per shard and they do not recover alike (§8). The memory HNSW tries the most-recent snapshot first and inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb.
 7. Open the WAL for new appends at next_lsn.
 8. Mark the shard ready.
 ```
@@ -43,6 +43,12 @@ Brain starts replay from the `durable_lsn` of the most recent valid checkpoint. 
 Recovery skips every record whose `lsn <= durable_lsn` and replays everything above it. That skip is unconditional, which is the whole reason `durable_lsn` must be a contiguous prefix and not merely the highest LSN seen to commit.
 
 A shard's writes do not commit in LSN order: several requests are in flight at once, and one that appended earlier may commit later ([14.02 §13a](../14_concurrency/02_writer_model.md)). A watermark defined as "the maximum committed LSN" would therefore sit *above* records whose redb transaction had not run. Recovery would skip them, and the write would be silently lost on restart despite having been acknowledged. Defining it as the contiguous prefix makes the skip safe: a record at or below `durable_lsn` either committed, or was never reserved because it mutates no metadata (a checkpoint or subscribe-event record), or belongs to a write that failed and was abandoned beneath a later real commit.
+
+Reclaim is stricter than abandoned ordinary writes: after its WAL decision
+is durable, a cancelled submit or failed teardown leaves the LSN outstanding
+until recovery. The WAL drain must not abandon a Reclaim reservation merely
+because its reply receiver disappeared. This prevents checkpoint/pruning
+from losing an irreversible grace-expiry deletion.
 
 The complement holds too. A record that is WAL-durable but whose redb commit has not run sits strictly *above* `durable_lsn`, so it is replayed rather than skipped.
 
@@ -67,16 +73,16 @@ For each valid record, recovery applies its effect:
 
 | Record type | Recovery action |
 |---|---|
-| ENCODE | Grow the arena if the record's slot index is beyond capacity, write the vector and slot metadata at that index, insert the memory row, and restore the idempotency and (if opted in) dedup rows |
-| FORGET | Mark the slot tombstoned — re-zeroing its vector for a hard forget — update metadata, set forgot_at |
+| ENCODE | Grow the arena if the record's slot index is beyond capacity, write slot metadata at that index, insert the memory row, and restore the idempotency and (if opted in) dedup rows |
+| FORGET | Mark the slot tombstoned and hard-forgotten when applicable, update metadata, set forgot_at |
 | LINK | Insert edge into metadata's edge table |
 | UNLINK | Delete edge from metadata |
 | UPDATE_SALIENCE | Update memory's salience in metadata |
-| RECLAIM | Delete the memory row by id, and record the slot's next version so the index is retired rather than freed |
-| CONSOLIDATE | Allocate slot for new memory, write vector and metadata, add DERIVED_FROM edges |
+| RECLAIM | Delete the exact memory and scoped/by-id residue atomically with monotonic version retirement; complete aid-cache cleanup; preserve a newer arena version |
+| CONSOLIDATE | Materialize metadata for the recorded slot, copy sealed payloads to redb, add DERIVED_FROM edges |
 | UPDATE_KIND | Update kind field in metadata |
 | UPDATE_SESSION | Update session_id in metadata |
-| MIGRATE_EMBEDDING | Clear the memory row's `STALE` flag. No producer writes this record ([`02_wal.md`](02_wal.md) §16 under Record Formats) |
+| MIGRATE_EMBEDDING | Copy the sealed vector to redb, update fingerprint provenance and clear STALE; arena changes fingerprint, timestamp and CRC only. No producer writes this record ([`02_wal.md`](02_wal.md) §16 under Record Formats) |
 | RESTORE_MEMORY | Re-activate a soft-tombstoned row, clear `tombstoned_at`, re-insert the timeline entry, restore the dedup fingerprint — idempotently. A hard-forgotten row is a defensive no-op |
 | TXN_BEGIN | Note the txn_id; queue subsequent records |
 | TXN_COMMIT | Apply queued records atomically |
@@ -152,7 +158,7 @@ A partial transaction at the end of the WAL is treated as TXN_ABORT — the oper
 **Brain runs no post-replay integrity checks.** There is no verification pass, no configuration to enable one, and no "fast checks only" default. Specifically, none of these happens:
 
 - No cross-check of a slot's `slot_version` against the metadata store's row.
-- No norm or finiteness check on any slot's vector.
+- No slot CRC verification; slots contain metadata only.
 - No check that each memory row references an addressable arena slot.
 - No check that each edge's endpoints still exist — the `EdgeScrub` worker cleans dangling edges on its own cadence while the server runs, which is a different thing from a recovery-time check.
 
@@ -163,14 +169,24 @@ What recovery *does* validate is structural, and refuses rather than logs:
 - Every **record's CRC**, with truncation and corruption distinguished (§4, §10.3).
 - Every ENCODE payload's **vector dimension**, which must be `VECTOR_DIM` or empty.
 
-A slot whose bytes are wrong but structurally plausible passes all of that and is inserted into the HNSW as-is. The reason this is survivable: the arena is derived state, and the next replay overwrites the slot from the same WAL record ([`01_arena.md`](01_arena.md) §11 under Overview).
+A structurally plausible corrupt slot can affect allocator bookkeeping or the
+version-checked hard-forget marker without being detected. It cannot supply
+a corrupt vector to HNSW: both boot and runtime rebuilds resolve vectors from
+redb. Replay repairs only slots touched by the replay tail; records at or
+below the checkpoint are skipped, so restart is not a complete arena scrub.
 
 ## 8. Restoring the HNSW indexes
 
 A shard carries **five** HNSW corpora, all derived state. See [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md) for the per-index model. They recover by three different routes, and the difference is operationally visible:
 
-- **Memory HNSW** — try snapshot-load first (`SharedHnsw::load_snapshot` against the most-recent checkpoint directory). On success, replay any arena entries whose `encoded_at_lsn > snapshot.taken_at_lsn` into the pending buffer, so writes between the snapshot and the crash are not lost. On any snapshot failure (missing, CRC / version / shard_uuid mismatch), fall through to a **full rebuild** from the arena: iterate occupied, non-tombstoned slots and insert each `(MemoryId, vector)`. This is the one and only production read of the arena.
-  On the snapshot-load path a final **FORGET reconciliation** pass re-applies every delete that landed after `snapshot.taken_at_lsn`: the arena-tail replay above carries only active memories, so a memory forgotten after the snapshot is invisible to it and would survive as a ghost node. Reconciliation re-tombstones those ids so the index's active set converges on the metadata store's. A reconciliation failure is logged as a warning and does not fail the restore.
+- **Memory HNSW** — prefer a valid graph snapshot, then replay live redb
+  entries whose `encoded_at_lsn > snapshot.taken_at_lsn` into the pending
+  buffer. Reconcile snapshot IDs against current metadata and tombstone those
+  now absent or inactive. On snapshot failure, rebuild the complete active
+  set from the sealed redb vectors through `RedbRebuildSource`. The arena is
+  not a vector source on either path. Reconciliation failure is logged as a
+  warning under the current implementation.
+
 - **Entity HNSW** — rebuild from `ENTITIES_TABLE`, preferring each row's durable per-entity vector and re-embedding `canonical_name` only as a fallback.
 - **HyPE pool** — rebuild from the durable `hype_question_vectors` rows.
 - **Statement-question bridge** — rebuild from the durable `statement_question_vectors` rows.
@@ -223,9 +239,17 @@ redb has its own corruption detection. If redb fails to open the metadata store,
 
 ### 10.5 Arena corruption
 
-The arena's **header** CRC is verified at open, over bytes `[0..80]`, and a mismatch refuses shard spawn — along with a wrong magic, a format version other than 1, a dimension other than 384, a slot size other than 1600, a foreign shard UUID, and a file size inconsistent with the header's capacity.
+The arena's **header** CRC is verified at open, over bytes `[0..80]`, and a mismatch refuses shard spawn — along with a wrong magic, a format version other than 1, an embedding compatibility dimension other than 1024, a slot size other than 64, a foreign shard UUID, and a file size inconsistent with the header's capacity.
 
-**Slot-level corruption is not detected at all.** Not at startup, not on access, and not in the background: there is no scrubber and the per-slot `metadata_crc32c` is written by every slot write and verified by nothing ([`01_arena.md`](01_arena.md) §11 under Overview). Replay overwrites a slot from its WAL record rather than checking the bytes already there, which is what makes this survivable: the damage is confined to one boot's HNSW, and the vector redb holds is untouched.
+**Slot CRCs are not verified in production.** Header validation does not
+verify slot metadata. A malformed slot can affect allocator bookkeeping or
+a hard-forget version guard; HNSW vectors are read from redb. Replay may
+replace metadata for records above the checkpoint, but MUST NOT be described
+as reconstructing all slots when older records are skipped or pruned.
+
+An old development arena or snapshot with the vector-bearing stride is
+unsupported even if its format version is 1. Open rejects its slot size;
+there is no automatic conversion or silent deletion of the file.
 
 ## 11. Recovery and snapshot restore
 
@@ -257,7 +281,7 @@ When recovery completes, Brain is in a state equivalent to one that:
 
 The shard is ready to accept new operations. The next LSN is the last good record's plus one — and "last good" is the last record applied at a **clean boundary**, never inside an open transaction, so a dangling `TXN_BEGIN` and its members at the end of the WAL leave the resumption point *before* the begin. A flagged subscribe event advances the boundary only when no transaction is open.
 
-The arena, metadata and HNSW are consistent with the WAL. The arena has also just been read for the last time this process will read it: after the HNSW rebuild, nothing touches it again except a hard forget.
+The replay tail has been applied to metadata and arena slot metadata, and the derived indexes have been restored from their documented sources. The arena allocator is rebuilt; live hard FORGET may subsequently update matching slot metadata. No recovery or request path reads an embedding from the arena.
 
 ---
 

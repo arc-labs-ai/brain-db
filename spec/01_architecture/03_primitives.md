@@ -37,7 +37,7 @@ The agent commits a piece of content to memory.
 6. Stores the memory row, its text, its vector and the idempotency stamp in one redb transaction, and commits — the acknowledgement barrier.
 7. Returns the `memory_id`.
 
-The vector's durable home on this path is redb, not the vector arena; see [`04_layers.md`](04_layers.md) §L5 for why the arena is a boot-time image rather than a live mirror.
+The vector's durable home is sealed redb; the arena carries slot metadata only. Boot and runtime HNSW rebuilds read redb ([`04_layers.md`](04_layers.md) §L5).
 
 ### 1.2 Idempotency
 
@@ -254,7 +254,7 @@ For both modes:
 
 The slot itself is not reclaimed at this point: reclamation is a later, separate step that runs once the grace period passes.
 
-Hard forget adds the irreversibility and the purge. It sets a hard-forgotten flag on the row — which is what lets a restore refuse to resurrect the memory — and, in the same transaction, drops the memory's stored text, its derived-graph artifacts and its stored embedding. Once the write commits, the arena slot holding that memory's at-rest vector copy is zeroed, under a slot-version check so a slot already reclaimed by a newer memory is left untouched; WAL replay re-zeroes it, so the guarantee survives a crash before writeback.
+Hard forget adds the irreversibility and the purge. It sets a hard-forgotten flag on the row — which is what lets a restore refuse to resurrect the memory — and, in the same transaction, drops the memory's stored text, its derived-graph artifacts and its stored embedding. Once the write commits, a matching occupied arena slot is marked hard-forgotten under a version check. Replay applies the same flags; there is no arena embedding to zero.
 
 ### 5.3 Idempotency
 

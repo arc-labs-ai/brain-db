@@ -1,6 +1,6 @@
 # 08. Storage: Arena & WAL
 
-> **TL;DR.** Per-shard durable storage. The arena is a memory-mapped flat file of fixed-size 1600-byte slots holding vectors, read zero-copy through a `MAP_SHARED` mapping, and filled by **WAL replay at startup** rather than by the live write path — it is the boot-time image of the durable set, read once per restart to rebuild the HNSW. The WAL is a **buffered** append-only log; durability is `write_at` + `fdatasync`, both through io_uring, group-committed. No operation acks until its record is durable *and* its metadata has committed. After a crash, the WAL is replayed from the shard's contiguous durable watermark to rebuild arena and metadata. The WAL is the source of truth; everything else is derived. Reflink-based snapshots provide point-in-time backups without pausing writes.
+> **TL;DR.** Per-shard durable storage combines a WAL, sealed redb payloads and a memory-mapped metadata arena. Arena format v1 uses 64-byte slots and a 4096-byte header; no embedding is stored in it. The WAL durability barrier is buffered `write_at` plus `fdatasync`, group-committed through io_uring. Recovery applies the tail above the contiguous durable watermark to metadata and arena state. Boot and runtime memory-index rebuilds read sealed vectors from redb. Snapshots retain the arena and metadata files alongside the bundled WAL.
 
 ## Status
 
@@ -16,21 +16,21 @@
 
 Layer L5 of the architecture — the storage layer. It defines:
 
-- The **vector arena**: a memory-mapped flat file holding the vector of every memory that survived a restart. Slot-based, fixed-size, cache-line-aligned.
+- The **metadata arena**: a memory-mapped file of 64-byte slots carrying replayed flags, versions, model fingerprints and timestamps.
 - The **write-ahead log (WAL)**: an append-only durable log of every state-mutating operation. Brain's source of truth for crash recovery.
 - The coordination between arena and WAL during writes — which, for the arena, is almost none.
 - The recovery procedure on startup.
 - The retention and checkpointing policies.
 
-The metadata store (redb-backed B-tree) is a separate spec ([10. Metadata + Graph Store](../10_metadata/00_purpose.md)), and it is where a live vector actually lives. This spec covers the durability log and the boot-time vector image.
+The metadata store (redb-backed B-tree) is a separate spec ([10. Metadata + Graph Store](../10_metadata/00_purpose.md)), and it is where a live vector actually lives. This spec covers the durability log and the replayed arena metadata.
 
 **redb reads are not zero-copy.** `MemoryMetadata`'s `redb::Value::from_bytes` returns an owned value — a full rkyv deserialize — rather than an `&Archived…` view into redb's mapped page, and there is no `rkyv::access` on any redb read path. rkyv is the on-disk encoding here; a read is a deserialization. The zero-copy reads in this chapter are the arena's, and only the arena's.
 
-This document specifies the storage layer's vector arena and write-ahead log. Together they implement durable storage for memory vectors and the durability barrier for all state-mutating operations.
+This document specifies the metadata arena, WAL and their recovery contract. Sealed vector rows are specified by the metadata layer.
 
 ## What this document covers
 
-- The vector arena: a memory-mapped flat file holding a vector per fixed-size slot, filled by replay.
+- The metadata arena: a memory-mapped flat file holding fixed-size slot metadata, materialized by replay.
 - The WAL: a per-shard append-only log of every state-mutating operation.
 - The interaction between arena and WAL during writes.
 - The recovery procedure on crash.
@@ -48,12 +48,12 @@ This document specifies the storage layer's vector arena and write-ahead log. To
 Three responsibilities:
 
 1. **Persist mutations** durably before acknowledging operations. The WAL provides this barrier; once an operation's WAL record is `fdatasync`'d, the operation is durable.
-2. **Hold the boot-time vector image.** The arena is a slot-addressed mmap'd file of every durable memory's vector, written by replay and read once per restart to rebuild the HNSW. Reads from it are zero-copy `&[f32]` borrows into the mapping.
+2. **Materialize slot metadata.** The arena provides borrowed `&Slot` views of replayed versions, flags and model provenance; the allocator rebuild reads this metadata.
 3. **Coordinate consistency** across the arena and metadata store. After a crash, the WAL is the source of truth; arena and metadata are reconstructed from it.
 
-**The durable home of a live vector is redb, not the arena.** The `memory_vectors` table holds the full-precision embedding for the complete live set, and it is the only such home — the live write path never writes a vector into an arena slot. A runtime rebuild of the vector index must therefore read redb; a rebuild from the arena is correct only at boot, immediately after replay. See [`03_write_path.md`](03_write_path.md) §5.
+**The durable home of a live vector is redb, not the arena.** The `memory_vectors` table holds the full-precision embedding for the complete live set, and it is the only such home — the live write path never writes a vector into an arena slot. A runtime rebuild of the vector index must therefore read redb; boot rebuilds use the same redb source; the arena cannot supply vectors. See [`03_write_path.md`](03_write_path.md) §5.
 
-One exception reaches the arena live: a **hard `forget`** zeroes the slot's floats, so the plaintext-derived embedding is not recoverable from the file without waiting for a restart ([`01_arena.md`](01_arena.md) §8a).
+One operation updates arena metadata live: a **hard `forget`** marks an occupied slot only when its version matches ([`01_arena.md`](01_arena.md) §8a).
 
 ## 2. Per-shard isolation
 
@@ -76,7 +76,7 @@ data/
 ├── llm_credential_kek         # Generated sealing key, unless [llm.credentials] kek is set
 └── <shard_uuid>/
     ├── shard.uuid             # 16 bytes; the shard's stable UUIDv7
-    ├── arena.bin              # Vector arena, mmap'd; its first page is the arena header
+    ├── arena.bin              # Metadata arena, mmap'd; its first page is the arena header
     ├── wal/
     │   ├── 0000000000.wal     # WAL segment 0
     │   ├── 0000000001.wal     # WAL segment 1
@@ -168,7 +168,7 @@ Recovery throughput **target**: at least 100K records/second sustained, which wo
 
 The arena could have used direct I/O reads. Brain uses mmap because:
 
-- **Zero-copy reads.** The index rebuild reads vectors as `&[f32]` slices directly from the mapping. No copy from kernel buffers.
+- **Borrowed metadata reads.** The allocator reads `&Slot` directly from the mapping. Embeddings are never read from this file.
 - **OS-managed working set.** The kernel's page cache decides what's hot and what's cold.
 - **Simple growth.** Extend the file with `fallocate`; resize the mapping with `mremap(MREMAP_MAYMOVE)`.
 - **Snapshot-friendly.** A point-in-time view of the arena is just the bytes of the file at that instant. Reflink-based snapshots are a single ioctl.

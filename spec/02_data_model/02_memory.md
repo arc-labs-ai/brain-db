@@ -62,9 +62,9 @@ A typical memory's storage footprint:
 
 | Component | Size |
 |---|---|
-| `vector` (384 × `f32`) | 1536 bytes |
+| Sealed redb vector (1024 × `f32` before sealing) | 4096 bytes + sealing overhead |
 | `slot_metadata` (flags, version, padding) | 64 bytes |
-| **Arena slot total** | **1600 bytes** |
+| **Arena slot total (metadata only)** | **64 bytes** |
 | `text` | varies; typical 100–2000 bytes |
 | Metadata in redb (excl. text and edges) | ~150 bytes |
 | Edge entries (avg 5 edges × ~30 bytes) | ~150 bytes |
@@ -94,7 +94,7 @@ The text is the human-readable content the agent encoded. It is:
 - **Content:** opaque to Brain. Brain does not parse, validate, or rewrite the text.
 - **Persisted:** always. The text is stored verbatim; it is the input to embedding and the output of `RECALL`.
 
-The text and the vector are separate rows. Both have their durable home in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §3): the text in the texts table, the vector in the memory-vectors table as a flat little-endian `f32` run. Very large texts spill to a separate text blob store. The vector arena is a parallel at-rest copy rebuilt from the log at startup, not the write-time destination — see §13.
+The text and the vector are separate rows. Both have their durable home in the metadata store ([10. Metadata + Graph Store](../10_metadata/00_purpose.md) §3): the text in the texts table, the vector in the memory-vectors table as a flat little-endian `f32` run. Very large texts spill to a separate text blob store. The arena holds 64-byte slot metadata only and has no plaintext or ciphertext vector copy — see §13.
 
 ## 6. Identity (overview)
 
@@ -543,13 +543,24 @@ For **hard forget**, the same transaction additionally:
 - Sets a hard-forgotten flag on the row. This is what makes the state irreversible and self-describing: the restore path reads this bit and refuses.
 - Deletes the text, the stored embedding, and the derived-graph artifacts.
 
-It writes no undo journal — irreversibility is the point. Once the write commits, the at-rest arena copy of the vector is zeroed under a slot-version check, and WAL replay re-zeroes it so the guarantee survives a crash before writeback. Hard forget makes the memory's content unrecoverable even via filesystem-level inspection. It's the right choice for compliance-driven removals (GDPR right-to-erasure, accidental encoding of secrets).
+Hard forget writes no undo journal. After commit, a matching occupied arena
+slot is marked hard-forgotten under a version check; replay applies the same
+metadata flags. No arena vector exists to erase. Sealed payload removal and
+encryption-key erasure have separate contracts; deleting a row MUST NOT be
+described as guaranteed physical erasure of every historical file copy.
 
 **Tombstoned → Reclaimed (grace expiry).** Triggered by the reclamation worker, not by a new write.
 
 1. The worker finds memories whose tombstone timestamp plus the grace window is in the past.
-2. For each, in its own transaction: delete the memory row, the text, the write-artifact bundle, the adjacent edge-index rows, and the undo journal.
-3. The slot id is retired rather than freed — nothing is pushed back for reuse.
+2. For each eligible memory, reserve its lifecycle, recheck grace and version
+   exhaustion, append Reclaim and await WAL durability.
+3. In one primary transaction, delete the memory row, scope membership, text,
+   write-artifact/vector bundle, adjacent edge-index rows, evidence entries
+   and undo journal while recording monotonic slot retirement. Then delete
+   its aids in the separate derived-cache transaction. Publish the applied
+   watermark only after both phases succeed; interrupted accepted decisions
+   complete through restart/replay. See [slot reclamation](../15_background_workers/03_substrate_sweepers.md) §20.
+4. The slot id is retired rather than freed — nothing is pushed back for reuse.
 
 After this, the memory is gone and its `MemoryId` resolves to `MemoryNotFound`. Nothing later occupies the slot, so there is no window in which a stale handle could resolve to a different memory.
 

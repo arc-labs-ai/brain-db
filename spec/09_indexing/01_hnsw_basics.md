@@ -116,7 +116,7 @@ The bottom layer is the "ground truth"; upper layers exist only to find a good e
 
 Each HNSW node holds:
 
-- A reference to the vector (in this case, a slot ID into the arena).
+- An index-owned vector copy associated with the node; no pointer into the metadata arena.
 - For each layer the node is in, a list of edges (neighbor node IDs).
 
 The hnsw_rs implementation stores:

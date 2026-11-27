@@ -1449,7 +1449,7 @@ mod tests {
                     let s = arena.slot_mut(0);
                     s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
                     s.metadata.slot_version = 1;
-                    s.vector[0] = 0.25;
+                    s.refresh_crc();
                 }
                 arena.msync_all().expect("arena msync");
                 let arena_cell = Rc::new(RefCell::new(arena));
@@ -2260,11 +2260,7 @@ mod tests {
 
     /// The arena source answers "no vector", whatever the slot says.
     ///
-    /// Asserted against an arena slot deliberately made to look live —
-    /// occupied, right version, non-zero bytes in its vector field. A reader
-    /// that went to the mapping would return those bytes; this one must not,
-    /// because the arena is no longer where an embedding lives and a slot's
-    /// bytes are whatever the file was created with.
+    /// Even an occupied metadata slot has no vector region to read.
     #[test]
     fn the_arena_vector_source_returns_no_vector_for_a_live_slot() {
         let tmp = TempDir::new().unwrap();
@@ -2275,7 +2271,6 @@ mod tests {
             let s = arena.slot_mut(3);
             s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
             s.metadata.slot_version = 1;
-            s.vector[0] = 0.25;
             s.refresh_crc();
         }
         let source = ArenaSpaceVectorSource::new(Rc::new(RefCell::new(arena)));

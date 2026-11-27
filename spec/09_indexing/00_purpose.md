@@ -39,7 +39,7 @@ This document specifies the vector index — the data structure that makes simil
 
 - **The HNSW algorithm itself** is summarized in [`01_hnsw_basics.md`](01_hnsw_basics.md) but the original paper ([Malkov & Yashunin, "Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs"](https://arxiv.org/abs/1603.09320)) is the authoritative source for the algorithm.
 
-- **Vector storage** — a memory's durable vector lives in redb's `memory_vectors`, with the arena as the boot-time image of it; this spec assumes they're available. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) and [`06_persistence.md`](06_persistence.md) §2a.
+- **Vector storage** — a memory's durable vector lives in redb's `memory_vectors`, sealed at rest; this spec assumes they're available. See [08. Storage: Arena & WAL](../08_storage/00_purpose.md) and [`06_persistence.md`](06_persistence.md) §2a.
 
 - **The operations that use ANN search** — defined in [05. Operations](../05_operations/00_purpose.md). This spec specifies the search primitive; how RECALL/PLAN/REASON use it is over there.
 
@@ -114,14 +114,14 @@ Operators who don't want to pay the disk + RAM cost of tantivy on a particular d
 
 ## 5. Index size
 
-For a shard with N memories at 384-dim vectors:
+For a shard with N memories at 1024-dimension vectors:
 
 - HNSW graph nodes: N entries, each with a small list of edges.
 - Default `M = 16` edges per layer, plus higher layers (typically <10% of N is in higher layers).
 - Memory overhead: ~150 bytes per memory of graph structure (edges + id-map entry).
 - Total: ~150 MB of graph for 1M memories.
 
-The graph is **in addition** to a second full-precision copy of every vector: `hnsw_rs` stores its own `Vec<f32>` per node, so the index also holds 1.5 KB per memory (§02 §12). That is on top of redb's `memory_vectors` row and the arena slot.
+The graph is **in addition** to a second full-precision copy of every vector: `hnsw_rs` stores its own `Vec<f32>` per node, so the index also holds 4096 raw vector bytes per memory (§02 §12). That is in addition to the sealed redb vector row; the arena contributes only 64 metadata bytes per capacity slot.
 
 ## 6. Latency targets
 
@@ -134,7 +134,7 @@ These targets assume:
 
 - Memories range from 100K to 10M.
 - ef_search = 64 (default).
-- Vectors fit in memory (page cache hit on the arena).
+- Index-owned vector copies fit in memory; arena residency does not supply query vectors.
 
 For very large shards (10M+) or cold caches, latency grows. Brain's targets in [01.05 Hardware and Targets](../01_architecture/05_hardware_and_targets.md) are calibrated against the typical case.
 
@@ -204,10 +204,10 @@ ANN Index (HNSW)  ── holds its own copy of every vector it searches
      │
      │  rebuilt from
      ▼
-redb `memory_vectors`  (the arena, at boot only)
+redb sealed `memory_vectors` + active memory membership
 ```
 
-The index holds the graph structure **and its own full-precision copy** of each vector; it does not reference arena slots. What a rebuild reads depends on when it runs: the boot rebuild reads the freshly-replayed arena, every runtime rebuild reads redb ([`06_persistence.md`](06_persistence.md) §2a).
+The index owns its graph and full-precision vector copies. Boot and runtime rebuilds both resolve the active sealed vectors from redb; they do not reference arena slots ([`06_persistence.md`](06_persistence.md) §2a).
 
 ---
 

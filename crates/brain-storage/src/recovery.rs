@@ -1013,7 +1013,7 @@ fn apply_to_arena(
         WalPayload::Forget(p) => mark_slot_tombstoned(arena, record, p),
         WalPayload::Reclaim(p) => reclaim_slot(arena, record, p),
         WalPayload::Consolidate(p) => write_consolidated_slot(arena, record, p),
-        WalPayload::MigrateEmbedding(p) => migrate_slot_vector(arena, record, p),
+        WalPayload::MigrateEmbedding(p) => update_slot_embedding_fingerprint(arena, record, p),
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
         | WalPayload::Unlink(_)
@@ -1027,8 +1027,8 @@ fn apply_to_arena(
         | WalPayload::RelationLink(_)
         | WalPayload::RelationSupersede(_)
         | WalPayload::RelationTombstone(_)
-        // A soft FORGET never zeroed the arena slot (soft keeps the
-        // vector until grace), so un-tombstoning it touches redb only.
+        // Restore updates the authoritative row in redb. The arena contains
+        // no embedding; allocator bookkeeping does not consume tombstones.
         | WalPayload::RestoreMemory(_) => Ok(()),
         // Typed-graph records: the substrate apply-paths ignore these, because
         // typed-graph state is hydrated by its own dedicated sinks.
@@ -1095,10 +1095,21 @@ fn reclaim_slot(
     record: &WalRecord,
     p: &ReclaimPayload,
 ) -> Result<(), RecoveryError> {
+    p.validate().map_err(|reason| RecoveryError::SinkError {
+        lsn: record.lsn.raw(),
+        source: MetadataSinkError::Corruption(reason.into()),
+    })?;
     let lsn = record.lsn.raw();
     ensure_slot_capacity(arena, p.slot_id, lsn)?;
     let slot = arena.slot_mut(p.slot_id);
-    slot.metadata.slot_version = p.new_version;
+    // A duplicate/older retirement must not clear a later occupant or regress
+    // its version, including when replay starts over an existing arena.
+    if slot.metadata.slot_version > p.new_version
+        || (slot.is_occupied() && slot.metadata.slot_version > p.old_version)
+    {
+        return Ok(());
+    }
+    slot.metadata.slot_version = slot.metadata.slot_version.max(p.new_version);
     slot.metadata.flags = 0;
     slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
     slot.refresh_crc();
@@ -1114,9 +1125,8 @@ fn write_consolidated_slot(
     let slot_idx = p.new_memory_id.slot();
     ensure_slot_capacity(arena, slot_idx, lsn)?;
 
-    // Metadata only. This record still carries a plaintext vector, and the
-    // arena is the one place it must not land: one plaintext vector from any
-    // record kind puts a payload back inside the snapshot set.
+    // Metadata only. The record's vector stays sealed in redb; there is no
+    // embedding region in an arena slot.
     let slot = arena.slot_mut(slot_idx);
     slot.metadata.slot_version = p.new_memory_id.version();
     slot.metadata.flags = flags::OCCUPIED;
@@ -1130,7 +1140,7 @@ fn write_consolidated_slot(
 /// A re-embedding changes which model's vector space the slot names, and that
 /// fingerprint is metadata. The new vector itself is not copied here, for the
 /// same reason an ENCODE's is not.
-fn migrate_slot_vector(
+fn update_slot_embedding_fingerprint(
     arena: &mut ArenaFile,
     record: &WalRecord,
     p: &MigrateEmbeddingPayload,
@@ -1147,9 +1157,9 @@ fn migrate_slot_vector(
 
 /// Ensure the arena can address `slot_idx`, growing it on demand if not.
 ///
-/// The arena is populated only during recovery (live writes keep vectors in
-/// redb), so on the first restart it opens at its small initial capacity and
-/// this is where it must expand to fit the whole replayed dataset. Without
+/// The arena is populated only during recovery (vectors remain sealed in
+/// redb during live writes and replay). On the first restart it opens at its
+/// small initial capacity and must expand to fit the replayed metadata. Without
 /// this a shard that ever wrote more memories than the initial slot count
 /// could never recover. Capacity is doubled until `slot_idx` is addressable
 /// (amortized: `O(log n)` grows over the run, each an `mremap`), matching the
@@ -1615,11 +1625,7 @@ mod tests {
         let s = arena.slot(0);
         assert!(s.is_tombstoned(), "hard forget tombstones the slot");
         assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
-        assert!(
-            s.vector.iter().all(|&x| x == 0.0),
-            "no replay path writes an arena vector, so the slot's vector bytes \
-             are the ones the file was created with",
-        );
+        assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
         assert!(s.is_valid(), "CRC must be refreshed after the flag write");
     }
 
@@ -1641,11 +1647,7 @@ mod tests {
             !s.is_hard_forgotten(),
             "soft forget must not set HARD_FORGOTTEN"
         );
-        assert!(
-            s.vector.iter().all(|&x| x == 0.0),
-            "the grace window is a property of the sealed by-id row, not of an \
-             arena copy there is no longer any of",
-        );
+        assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
     }
 
     #[test]
@@ -1724,20 +1726,13 @@ mod tests {
         assert!(s.is_occupied());
         assert_eq!(s.metadata.slot_version, 1);
         assert_eq!(s.metadata.embedding_model_fp_short, [0xAB; 16]);
-        assert!(
-            s.vector.iter().all(|&x| x == 0.0),
-            "recovery copies no embedding into the mapping, so the arena holds \
-             neither the plaintext it used to nor a ciphertext in its place",
-        );
+        assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
     }
 
     /// The sealed bytes a record carries do not reach the arena in ANY form.
     ///
-    /// The sharper half of the test above: it is not enough that the vector is
-    /// no longer plaintext. A slot is a fixed-width `f32` run, and writing
-    /// ciphertext into it would put the payload back in the snapshot set in a
-    /// shape nothing could read. So the assertion is on the bytes, against
-    /// the ciphertext the record actually carried.
+    /// A slot is only metadata. Check its bytes against the fixture's sealed
+    /// payload marker so replay cannot hide a payload in its metadata fields.
     #[test]
     fn a_replayed_slot_holds_none_of_the_records_sealed_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1749,10 +1744,11 @@ mod tests {
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         let s = arena.slot(2);
-        let as_bytes: Vec<u8> = s.vector.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let as_bytes = bytemuck::bytes_of(s);
+        assert_eq!(as_bytes.len(), 64);
         assert!(
-            as_bytes.iter().all(|&b| b == 0),
-            "the fixture's seal is a run of 0xBB; the slot must hold none of it",
+            !as_bytes.windows(16).any(|bytes| bytes == [0xBB; 16]),
+            "the fixture's sealed payload must not appear in the metadata slot",
         );
     }
 
@@ -1793,6 +1789,46 @@ mod tests {
         assert!(!s.is_tombstoned());
         assert_eq!(s.metadata.slot_version, 2);
         assert!(s.is_valid());
+    }
+
+    #[test]
+    fn replayed_reclaim_preserves_a_newer_occupant_and_never_lowers_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = fresh_arena(&dir, 16);
+        let slot = arena.slot_mut(5);
+        slot.metadata.slot_version = 9;
+        slot.metadata.flags = flags::OCCUPIED;
+        slot.refresh_crc();
+        let record = reclaim_record(5, 1, 2);
+        let payload = ReclaimPayload {
+            slot_id: 5,
+            old_version: 1,
+            new_version: 2,
+            memory_id: MemoryId::pack(1, 5, 1),
+        };
+        reclaim_slot(&mut arena, &record, &payload).unwrap();
+        assert!(arena.slot(5).is_occupied());
+        assert_eq!(arena.slot(5).metadata.slot_version, 9);
+        assert!(arena.slot(5).is_valid());
+    }
+
+    #[test]
+    fn malformed_reclaim_is_rejected_before_changing_the_arena() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = fresh_arena(&dir, 16);
+        let record = reclaim_record(5, 1, 2);
+        let mut payload = ReclaimPayload {
+            slot_id: 5,
+            old_version: 1,
+            new_version: 2,
+            memory_id: MemoryId::pack(1, 6, 1),
+        };
+        assert!(reclaim_slot(&mut arena, &record, &payload).is_err());
+        payload.memory_id = MemoryId::pack(1, 5, 1);
+        payload.new_version = 1;
+        assert!(reclaim_slot(&mut arena, &record, &payload).is_err());
+        assert_eq!(arena.slot(5).metadata.slot_version, 0);
+        assert!(!arena.slot(5).is_occupied());
     }
 
     // ----- TXN ----------------------------------------------------------

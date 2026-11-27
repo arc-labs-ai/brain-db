@@ -225,7 +225,7 @@ Per-shard sustained, distinguishing CPU vs GPU embedding paths (matching [`../01
 
 The first and third items are *performance* items and carry the advisory status of the section above; the second and fourth are functional and lock.
 
-- [ ] *(advisory)* 1M memories + 500K statements + 10K entities + 5K relations fits in ~10 GB. The arena's share is exact arithmetic — `4096 + capacity_slots × 1600` bytes, so ~1.6 GB at 1M slots — and is set by vector width, not by text length.
+- [ ] *(advisory)* 1M memories + 500K statements + 10K entities + 5K relations fits in ~10 GB. The arena's share is exact arithmetic — `4096 + capacity_slots × 64` bytes, so 64,004,096 bytes at 1M slots — and is independent of vector width and text length.
 - [ ] Tantivy index commits and reopens cleanly across restarts.
 - [ ] *(advisory, target)* Entity HNSW search returns correct top-K within 5 ms for 100K entities.
 - [ ] LLM cache eviction works without serving stale data.

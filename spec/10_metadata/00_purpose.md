@@ -18,7 +18,7 @@ The metadata store: the persistent home for everything that isn't a vector. Memo
 
 The store is built on **redb**, a pure-Rust embedded ACID key-value store.
 
-This document specifies the metadata + graph store. Together with the vector arena ([08. Storage](../08_storage/00_purpose.md)) and the WAL, these comprise Brain's persistent state.
+This document specifies the metadata + graph store. Together with the metadata arena ([08. Storage](../08_storage/00_purpose.md)) and the WAL, these comprise Brain's persistent state.
 
 ## What this document covers
 
@@ -136,7 +136,11 @@ For a typical 1M-memory shard:
 | idempotency | ~50 MB (50 bytes × 1M, with TTL) |
 | **Total** | **~1.4 GB per 1M memories** |
 
-Beyond the redb file: the vector arena is ~1.5 GB on disk, and `memory_vectors` holds the same 1M embeddings again as the durable copy (already counted in the text/metadata figures above as a separate table). The memory HNSW is resident rather than on disk, and it costs ~150 MB of graph **plus** its own 1.5 KB-per-memory `Vec<f32>` copy — so ~1.65 GB resident, not ~150 MB ([09.00](../09_indexing/00_purpose.md) §5).
+Arena capacity contributes `4096 + 64*N` file bytes for N slots: at one
+million slots this is 64,004,096 bytes, with no embedding copy. A 1024-element
+f32 vector uses 4096 plaintext bytes before sealing in redb; HNSW holds its
+own resident vector copy in addition to graph storage. The rough metadata
+figures above do not include these vector costs or encryption overhead.
 
 The typed-graph tables are always present, so this is the same deployment once it is actually being written to: ~1 statement per 2 memories, ~10K entities, ~500 relations.
 
@@ -191,7 +195,7 @@ If the WAL is corrupted, recovery is more difficult (the metadata may not be con
 
 ## 10. The text storage decision
 
-Memory text is stored in the metadata store (in a dedicated table) rather than alongside the vector in the arena. This is because:
+Memory text is stored in a dedicated sealed redb table; the arena carries no payload. This is because:
 
 - Text is variable-length; the arena's fixed-size slots aren't a good fit.
 - Text isn't read on every search; metadata-store random access is fine.

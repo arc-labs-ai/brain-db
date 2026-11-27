@@ -83,7 +83,10 @@ Memories:
 - Salience: distributed [0.1, 1.0].
 - Edges: average 5 per memory, distributed (some have 0, some 50).
 
-This matches realistic data. The dimension matters to every downstream budget in this section: an arena slot is 4160 bytes (`crates/brain-storage/src/arena/slot.rs:56`), of which the 1024-lane vector is 4096 — so vector width, not text, sets the storage floor.
+Dimension affects sealed redb payload size and HNSW vector residency: 1024
+f32 lanes use 4096 plaintext bytes before sealing. Arena slots remain exactly
+64 metadata bytes regardless of vector width or text length; include its
+4096-byte header when reporting file size.
 
 **Brain embeds server-side, through one configured endpoint.** It does not take vectors from the client on the default path, so a benchmark's write latency includes an HTTP round trip it does not control and its write throughput is bounded by that endpoint's rate limit as much as by the engine. A benchmark that wants to measure the engine rather than the endpoint supplies its own `Dispatcher`, as the harnesses do; a benchmark that reports end-to-end write latency must say which endpoint it measured.
 

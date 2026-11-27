@@ -52,14 +52,9 @@ first:
    its id, and the id is what clients hold, what edges reference, and what
    evidence lists cite. A split is therefore an id rewrite across the whole
    typed graph, not a file copy.
-3. **The arena is a boot-time image, not a live mirror.** Copying "the arena
-   entry" would silently drop every memory written since the process started.
-   The live encode path writes no vector to the arena at all — the arena's only
-   writer is WAL recovery (`crates/brain-storage/src/recovery.rs:18-22,635`),
-   which is why *runtime* rebuilds read redb instead
-   (`crates/brain-server/src/shard/mod.rs:3926-3940`). redb holds the durable
-   write-time vector for the complete live set; the arena holds the set as of
-   the last recovery.
+3. **The arena has no payloads.** Copying its 64-byte metadata slots cannot
+   move text or embeddings. Sealed memory payloads and active membership live
+   in the namespace's redb store; both boot and runtime index rebuilds read it.
 4. **Edges would span the split.** Memory A on the old shard with an edge to
    memory B that lands elsewhere leaves a cross-shard edge, which the
    single-node architecture does not support.

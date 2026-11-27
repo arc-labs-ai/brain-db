@@ -4526,6 +4526,11 @@ pub fn spawn_shard(
             let redb_committed_watermark_for_drain = redb_committed_watermark.clone();
             let __wal_drain_task = glommio::spawn_local(async move {
                 while let Ok(msg) = wal_drain_rx.recv_async().await {
+                    // Reclaim is an irreversible decision: losing its submitting
+                    // future must not let a checkpoint skip unapplied teardown.
+                    let contains_reclaim = msg.records.iter().any(|record| {
+                        record.kind == brain_storage::wal::kinds::WalRecordKind::Reclaim
+                    });
                     let writer_batch = !msg.records.is_empty()
                         && msg.records.iter().all(|record| {
                             record.flags & brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT == 0
@@ -4563,7 +4568,7 @@ pub fn spawn_shard(
                     };
                     if let Some((first, last)) = reservation {
                         redb_committed_watermark_for_drain.reserve(first, last);
-                        if msg.reply.send(outcome).is_err() {
+                        if msg.reply.send(outcome).is_err() && !contains_reclaim {
                             // The submitting task is gone, so nothing will ever commit
                             // or abandon this range; leaving it reserved would hold the
                             // contiguous frontier below it for the life of the shard.

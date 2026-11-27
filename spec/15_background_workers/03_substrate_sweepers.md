@@ -186,14 +186,14 @@ The arena GC worker reclaims arena slots from memories that have been forgotten 
 
 From [02. Data Model — Memory lifecycle](../02_data_model/02_memory.md):
 
-1. Memory is encoded → a slot index is minted from a monotonic in-process counter.
-2. Memory is forgotten (FORGET) → tombstoned. The slot stays allocated. A **hard** forget additionally zeroes the slot's 384 floats at FORGET time, so the plaintext-derived embedding is not recoverable from the arena file.
+1. Memory is encoded → a slot index is handed out from a durably reserved run in the shard-wide cursor.
+2. Memory is forgotten (FORGET) → tombstoned. The slot stays allocated. A **hard** forget additionally purges sealed payloads and marks matching arena metadata; the arena contains no vector.
 3. The grace window elapses (`DEFAULT_FORGET_GRACE`, 7 days).
 4. The slot is **retired**: the metadata row, the text, the adjacent edges and the write-artifact bundle are deleted, and `SLOT_VERSIONS` records the slot's next version.
 
 Step 4 is this worker's job.
 
-**Slot indexes are retired, not recycled.** Nothing reuses a reclaimed index while the process is up — the encode path mints from the monotonic counter and never pops a free list — and the `SLOT_VERSIONS` row exists so that if the index were ever minted again after a restart it would carry a version above the one just reclaimed. See §21.
+**Slot indexes are retired, not recycled.** Nothing reuses a reclaimed index while the process is up — the encode path uses the persisted reservation cursor and never pops a free list — and the `SLOT_VERSIONS` row exists so that if the index were ever minted again after a restart it would carry a version above the one just reclaimed. See §21.
 
 ### 19. The cycle
 
@@ -205,34 +205,52 @@ Every 10 minutes (configurable):
 
 ### 20. Reclamation procedure
 
-One write transaction per memory keeps the lock duration small:
+The worker scans namespace-local tombstones past grace, then asks the shard
+writer to reclaim each ID. The writer reserves that memory's lifecycle so
+Restore and Forget cannot interleave while the WAL append awaits durability.
+It rechecks eligibility and version exhaustion before logging. Contending
+reclaims skip; contending Restore/Forget writes return Conflict before WAL.
 
-1. Re-check that the memory is still tombstoned and past the cutoff (§27).
-2. Remove the `MEMORIES_TABLE` row.
-3. Remove the plaintext (`TEXTS`).
-4. Remove the adjacent edges: `EDGES_OUT` where `source = id`, and `EDGES_IN` where `target = id`. Rows in the other direction survive and are the edge scrub worker's job (§23).
-5. Remove the write-artifact bundle — the embedding vector and derived graph that a soft FORGET deferred to grace expiry.
-6. Remove the memory's durable HyPE question-vector rows. FORGET already does this promptly; the reclaim repeats the idempotent delete as a backstop, and it is a no-op when the memory owns none. The tiny `(memory_id → neighborhood hash)` gate row is deliberately left behind, since only the HyPE refresh sweep reads it and that never runs on a gone memory.
-7. Record the slot's next version in `SLOT_VERSIONS`.
+A 32-byte `ReclaimPayload` names the full MemoryId, slot, old version and
+monotonic new retirement version. Its framed WAL record is 72 bytes. Only
+after WAL durability does the shared live/replay apply open one redb
+transaction and remove the memory, scope membership, text, sealed artifact
+and vector, adjacent edges, evidence reverse-index rows and forget undo
+rows; it records the retirement in the same transaction. Repeating the
+record uses `max(stored, new_version)` rather than incrementing again.
 
-Then commit. **There is no step after the commit.** Nothing is pushed to a free list — see §28.
+HyPE aids are deleted in their separate derived-cache transaction after the
+row commit, on both live apply and replay. The record's committed watermark
+advances after both succeed. A failed apply leaves the WAL reservation
+outstanding; cancellation after append also keeps it outstanding, and the
+memory's lifecycle stays blocked until restart/recovery completes teardown.
+No transaction or mutex guard is held across a WAL await.
+
+Nothing is pushed to an arena free list. Recovery applies the recorded arena
+retirement unless a newer slot version already exists.
 
 ### 21. The slot_version increment
 
-Removing the memory row takes the slot out of the high-water scan that seeds the writer's slot counter at boot. **That is the reason the `SLOT_VERSIONS` row is written**: it holds a high-water mark above the freed slot, so that if the index is ever minted again it is forced to a version above the one just reclaimed.
+Slot allocation uses a persisted shard-wide high-water cursor and witness,
+reserving runs before use. Deleting the highest memory does not lower that
+cursor. The namespace-local version retirement remains atomic with deletion
+and preserves stale-reference safety if reuse is ever introduced.
 
 ```
 Before: slot 1234 at version 5; MemoryId M = (slot=1234, version=5).
 After reclaim: SLOT_VERSIONS[1234] = 6; M still names version 5.
 ```
 
-Without the row, a restart would hand the next ENCODE the exact `MemoryId` of the reclaimed memory — and the references reclamation deliberately leaves behind would then resolve to a *different* memory: the dangling forward edges of §23, the tombstoned HNSW node of §24, and any id a client still holds.
+Deleting a memory MUST NOT lower or reset the shard cursor or its witness.
+The retirement row separately preserves a version above the departed occupant
+if reuse is ever introduced. A stale full MemoryId no longer resolves because
+its primary row is absent.
 
-A version mismatch resolves as not-found, which is why those leftovers are safe rather than merely tolerated.
+Lookups use the full MemoryId primary key; no arena vector or separate arena version lookup participates.
 
 ### 22. The hard-forget special case
 
-A hard forget zeroes the slot's vector and removes the text at FORGET time — a live write that does reach the arena, precisely so the plaintext-derived embedding is not recoverable from the file without waiting for a restart.
+A hard forget removes sealed payloads at FORGET time and stamps a matching occupied arena slot. The arena has no vector region.
 
 Reclamation then runs the normal procedure of §20 and records the slot's next version. The data is already gone; reclamation retires the slot's identity.
 
@@ -264,11 +282,19 @@ The tombstoned node itself is dropped from the graph at the next HNSW maintenanc
 
 Per cycle the worker reclaims up to `batch_size` (1 000) memories, bounded also by `max_runtime` (5 s). Both are code defaults; the only operator knob is `[workers] slot_reclamation_interval_sec`. Multiple cycles cover a larger eligible set.
 
-Each reclaim is its own transaction, one memory at a time. Batching them would cut per-transaction overhead at the cost of holding the write transaction longer, which is the trade this worker deliberately declines.
+Each accepted reclaim appends one WAL record and awaits durability, then
+commits one primary redb transaction and, when a cache is attached, one aid
+cache transaction. The runtime cap is checked between candidates; it does
+not cancel an accepted reclaim midway through its durability wait.
 
 ### 26. The cost
 
-Per memory the cost is one small write transaction covering the deletions of §20. The cycle is bounded by `batch_size` and `max_runtime`; neither the per-memory cost nor the per-cycle cost has been measured.
+Each accepted memory adds a 32-byte payload and 40 bytes of framing to the
+WAL, plus the WAL durability wait, primary teardown transaction and optional
+separate aid-cache transaction. At the default 1000-candidate cap, record
+bytes total at most 72,000 per fully reclaimed batch before I/O amplification.
+Serial per-row waits are not guaranteed to share a group commit. Neither
+latency nor backlog-clearing throughput has been measured.
 
 ### 27. The "active" check
 
@@ -279,7 +305,12 @@ Before reclaiming, the worker re-checks that the memory is still tombstoned. A r
 - The worker schedules reclamation.
 - Meanwhile, an operator calls `POST /v1/memories/{id}/restore` to undo the FORGET.
 
-The check ensures the system does not reclaim something that was un-tombstoned. If un-tombstoned, the worker skips it.
+The writer reserves the memory lifecycle and rechecks its row before append.
+If Restore completed first, the memory is no longer tombstoned and reclaim
+skips it. If reclamation was admitted first, a new Restore/Forget submission
+returns Conflict before WAL append until reclamation completes. Cached
+successful retries can still return their earlier acknowledgement. The
+reservation is a logical entry, not a mutex guard held across an await.
 
 (That route exists, so this ordering is reachable rather than hypothetical.)
 
@@ -287,7 +318,7 @@ The check ensures the system does not reclaim something that was un-tombstoned. 
 
 The free list (in the arena layer, see [08. Storage — Arena](../08_storage/01_arena.md) §10) is a per-shard `Vec` of slot indexes owned outright by the slot allocator. Both `alloc` and `free` take the allocator by exclusive reference, so there is no concurrent structure, no shared version for a reader to be holding, and nothing for a reclamation protocol to protect.
 
-**This worker does not push to it.** Reclamation retires a slot rather than freeing it; there is no free-list push in the reclaim path at all. The list is rebuilt by scanning the arena's slot flags at startup and serves the replay path (see [08. Storage — Write path](../08_storage/03_write_path.md) §2); the live encode path never pops from it either, reserving from a monotonic in-process counter instead.
+**This worker does not push to it.** Reclamation retires a slot rather than freeing it; there is no free-list push in the reclaim path at all. The list is rebuilt by scanning the arena's slot flags at startup for bookkeeping after replay (see [08. Storage — Write path](../08_storage/03_write_path.md) §2); the live encode path never pops from it either, using the persisted shard-wide cursor instead.
 
 So a reclaimed index is not reissued — not because the free list is managed carefully, but because nothing adds to it and nothing reads from it on the write path.
 
@@ -321,7 +352,7 @@ What an operator can do is pause the worker (`POST /v1/workers/slot_reclamation/
 
 No request field and no config key skips the grace window. `force_reclaim_now` does not exist on any surface.
 
-A hard FORGET gets its immediacy a different way: it zeroes the slot's vector and removes the text at FORGET time (§22), and the text indexer commits and force-merges any segment carrying the delete so the stored text is physically gone from the on-disk segments. The row and the slot identity still wait out the grace window — but what a bypass would have been *for* has already happened.
+A hard FORGET gets its immediacy a different way: it deletes sealed vector/text payloads and marks matching arena metadata at FORGET time (§22), and the text indexer commits and force-merges any segment carrying the delete so the stored text is physically gone from the on-disk segments. The row and the slot identity still wait out the grace window — but what a bypass would have been *for* has already happened.
 
 `POST /v1/workers/slot_reclamation/run-now` runs one ordinary cycle, which respects the cutoff like any other.
 

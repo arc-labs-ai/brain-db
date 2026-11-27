@@ -570,21 +570,15 @@ fn the_arena_copy_of_a_replayed_embedding_is_absent() {
     assert_eq!(slot.metadata.slot_version, id.version());
     assert_eq!(slot.metadata.embedding_model_fp_short, [0xEF; 16]);
 
-    let expected = fixture_vector();
-    assert!(
-        !slot
-            .vector
-            .iter()
-            .zip(&expected)
-            .all(|(a, b)| (a - b).abs() < 1e-6),
-        "the arena must not hold the embedding in the clear",
+    // A slot has exactly the metadata width: neither a plaintext vector nor
+    // its sealed payload has a storage region in this snapshot member.
+    assert_eq!(core::mem::size_of_val(slot), 64);
+    assert_eq!(
+        core::mem::size_of_val(slot),
+        core::mem::size_of_val(&slot.metadata)
     );
-    assert!(
-        slot.vector.iter().all(|&x| x == 0.0),
-        "and it must not hold a ciphertext either: recovery copies no \
-         embedding into the mapping at all, so the slot's vector bytes are \
-         the ones the file was created with",
-    );
+    let vector_bytes = brain_metadata::recovery::memory::vector_to_plaintext(&fixture_vector());
+    assert!(vector_bytes.len() > core::mem::size_of_val(slot));
 }
 
 /// The WAL segment on disk does not contain the memory's text.

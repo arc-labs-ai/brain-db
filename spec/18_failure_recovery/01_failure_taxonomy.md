@@ -84,7 +84,7 @@ The HNSW index is inconsistent (e.g., dangling references).
 
 - Detection: search returns implausible results. There is no periodic integrity checker — the maintenance worker decides on tombstone ratio, not on graph validity (see [`../19_benchmarks/03_recall_quality.md`](../19_benchmarks/03_recall_quality.md) §8).
 - Response: rebuild, via `POST /v1/rebuild?index=<target>` or the `rebuild-ann` alias for the memory HNSW.
-- Recovery: **rebuild from redb**, which is the authoritative state. A runtime rebuild joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable write-time vector (`crates/brain-server/src/shard/adapters.rs:179-193`). It is **not** a rebuild from the arena: the arena is written only by WAL recovery at startup, so a live encode never reaches it and an arena rebuild would silently drop every memory written since the last restart. The arena is the substrate for exactly one rebuild, the memory HNSW's at boot, where it is the freshly-replayed image of every durable memory.
+- Recovery: **rebuild from redb**, which is the authoritative state. A runtime rebuild joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable write-time vector (`crates/brain-server/src/shard/adapters.rs:179-193`). The arena has no vectors to rebuild from. Boot rebuilds also read redb; arena slots hold metadata only.
 
 ### Metadata corruption
 
@@ -92,7 +92,7 @@ The redb file is corrupt (very rare given redb's design).
 
 - Detection: redb's checksums fail.
 - Response: refuse to open; alert.
-- Recovery: restore from a snapshot, or reconstruct from the WAL offline. This is the one corruption with no cheap fallback, because redb holds the authoritative state — the memory rows, the texts, the graph, and the durable embedding in `memory_vectors`. The arena cannot stand in for it: it carries vectors and slot metadata only, and only for memories a previous startup replayed into it.
+- Recovery: restore from a snapshot, or reconstruct from the WAL offline. This is the one corruption with no cheap fallback, because redb holds the authoritative state — the memory rows, the texts, the graph, and the durable embedding in `memory_vectors`. The arena cannot stand in for it: it carries only replayed slot metadata, without any memory payload.
 
 ## 3. Operational failures
 
@@ -207,9 +207,13 @@ A recall issued immediately after a successful ENCODE does not return the memory
 
 A stale MemoryId names a slot that has been retired.
 
-Slot ids are **retired, not recycled**: each ENCODE mints a fresh slot from a monotonic counter, and reclamation pushes nothing onto a free list because there is none. What the version guards is the boot path: removing a reclaimed memory's row takes its slot out of the high-water scan that seeds the writer's counter, so reclamation records the slot's next version in `SLOT_VERSIONS` to hold the mark above it (`crates/brain-workers/src/workers/slot_reclaim.rs:11-27`).
+Slot IDs are retired rather than recycled. The writer reserves runs from a
+persisted shard-wide cursor before use; deleting the highest memory cannot
+lower it. Reclaim logs an irreversible WAL decision, then atomically removes
+the row and records a monotonic retirement version in the namespace store.
+Full MemoryId lookups miss the deleted row without consulting the arena.
 
-- Detection: slot version check on the read.
+- Detection: lookup by the full MemoryId primary key returns no row.
 - Response: the operation returns NotFound.
 - Recovery: the application uses a fresh reference.
 

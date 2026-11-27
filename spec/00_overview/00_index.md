@@ -26,7 +26,7 @@ Brain is a server, self-hosted. There is no embedded mode and no cluster mode: a
 | **05** | [Operations](../05_operations/00_purpose.md) | Write pipeline (`ENCODE`, `FORGET`, `LINK/UNLINK`, `MATERIALIZE_PROCEDURAL`) and read pipeline (`RECALL`, `PLAN`, `REASON`). `SUBSCRIBE`, `TXN_*`, `ADMIN_*` semantics. |
 | **06** | [Client Interface](../06_sdk/00_purpose.md) | This engine ships no SDK of its own; a client speaks the §04 wire protocol directly (CBOR payloads, documented field schemas). The client SDKs and the HTTP edge are their own repositories and their own contracts. |
 | **07** | [Embedding Layer](../07_embedding/00_purpose.md) | BGE-small via candle. Inference pipeline, caching, model fingerprinting. |
-| **08** | [Storage: Arena & WAL](../08_storage/00_purpose.md) | Mmap'd vector arena (1600-byte slots), written by log replay at startup rather than by the live write path. Per-shard WAL (io_uring `write_at` + `fdatasync`, group commit). Recovery, retention. |
+| **08** | [Storage: Arena & WAL](../08_storage/00_purpose.md) | Mmap'd metadata arena (64-byte v1 slots); sealed vectors remain in redb. WAL-first slot reclamation with replayable teardown. Per-shard WAL (io_uring `write_at` + `fdatasync`, group commit). Recovery, retention. |
 | **09** | [Indexing (HNSW)](../09_indexing/00_purpose.md) | Five HNSW corpora per shard — memory, entity, statement, HyPE question, statement question. Parameters, operations, lifecycle. |
 | **10** | [Metadata + Graph Store](../10_metadata/00_purpose.md) | All per-shard durable state: redb tables, tantivy indexes, audit tables. |
 | **11** | [Extractors](../11_extractors/00_purpose.md) | Three-tier pipeline (pattern → GLiNER classifier → LLM). Triggers, resolver gauntlet, audit, materialize. |

@@ -8,7 +8,7 @@ The HNSW index is never a primary on-disk structure. A graph dump is written on 
 
 ### 1. Why no primary persistence
 
-The HNSW graph is derived state — given the vectors (in the arena) and which memories are active (in the metadata), the graph can be rebuilt deterministically.
+The HNSW graph is derived state — given the sealed vectors in redb and which memories are active (in the metadata), the graph can be rebuilt deterministically.
 
 The graph is never the primary copy of anything, and the rebuild path is always
 available:
@@ -16,7 +16,7 @@ available:
 - **The graph is large** — ~150 MB per million memories.
 - **The graph is fragile** — a partial write or corruption corrupts the entire structure; partial recovery is hard.
 - **The rebuild is affordable** — ~30 seconds for 1M memories.
-- **redb and the arena are the source of truth** — the graph is derived state, so a dump is an optimisation and never an authority.
+- **redb payloads and metadata are the source of truth** — the graph is derived state, so a dump is an optimisation and never an authority.
 
 That is why a dump is refused rather than trusted whenever anything about it
 fails to verify (§5.2), and why a restored backup rebuilds instead of loading
@@ -29,9 +29,8 @@ At startup, after WAL replay completes ([08.04 Recovery](../08_storage/04_recove
 
 ```
 1. Initialize an empty HNSW with configured parameters.
-2. Snapshot every occupied, non-tombstoned arena slot as (MemoryId, vector).
-   At this point the arena is the freshly-replayed image of every durable
-   memory, which is what makes it authoritative here — and only here
+2. Enumerate active memory rows and resolve their sealed vectors from redb
+   through RedbRebuildSource, using the same source as runtime rebuilds
    ([06_persistence.md](06_persistence.md) §2a).
 3. For each pair, in order:
    a. Insert into HNSW.
@@ -144,17 +143,13 @@ snapshot_interval_sec = 3600   # compiled default, and the value both shipped co
 
 Lengthening it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
 
-### 7. The metadata-only rebuild
+### 7. Rebuild after restoring durable state
 
-A subtle case: what if the arena is fine but the metadata store is restored from an older backup?
-
-- The metadata says memory M exists.
-- The arena slot for M is the right vector (assuming arena wasn't restored).
-- HNSW rebuild finds M in metadata, reads its vector from the arena, inserts it.
-
-Result: the rebuilt HNSW is consistent with both the arena and metadata. No issue.
-
-The opposite case (arena restored but metadata current) is more problematic — the metadata might reference vectors that aren't in the older arena. This is detected during rebuild and logged as warnings. Affected memories are skipped.
+The memory HNSW reads active membership and sealed vectors from redb at boot
+and runtime. An arena image cannot substitute for missing or damaged payload
+rows: it contains only 64-byte slot metadata. Restore a verified coherent
+snapshot and its WAL rather than mixing independently dated arena and redb
+files. Ordinary replay skips through the snapshot's durable watermark.
 
 ### 8. Recovery integration
 
@@ -262,7 +257,7 @@ A recall evaluation is a design goal, not shipped. It would need a retrieval-onl
 
 Procedure:
 
-1. **Read the live set.** Ask redb for every active memory's write-time vector. Not the arena — at runtime the arena is stale by this run's writes ([06_persistence.md](06_persistence.md) §2a).
+1. **Read the live set.** Ask redb for every active memory's write-time vector. The arena has no embeddings at boot or runtime ([06_persistence.md](06_persistence.md) §2a).
 2. **Build.** Allocate a new HNSW and insert each vector sequentially, with no lock held.
 3. **Fold and publish, as one step.** `flush_with_rebuild` takes the pending buffer's entries, lets them shadow the redb snapshot for any id in both (the buffered vector is the later write), builds the graph from the union, then stores the new epoch and drains the folded entries under the same guard.
 

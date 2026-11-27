@@ -29,7 +29,7 @@ What persists across crash:
 
 ```
 data/<shard>/
-├── arena.bin                # Slot vectors + slot metadata, mmap'd
+├── arena.bin                # 64-byte slot metadata, mmap'd
 ├── shard.uuid               # 16 raw bytes, generated once on first open
 ├── wal/
 │   ├── segment-N.bin        # WAL records, durable per write_at + fdatasync
@@ -40,7 +40,11 @@ data/<shard>/
 
 `llm_credentials.redb` and `llm_credential_kek` sit at the **data-directory root**, not under a shard, because there is one answer per scope and every shard resolves the same one. No shard snapshot contains either; see [`06_disaster_recovery.md`](06_disaster_recovery.md) §3a.
 
-Where the authority lies matters for every procedure below. **redb holds the authoritative state** — the memory rows, the texts, the graph, and the durable full-precision embedding in `memory_vectors`. The arena holds vectors and slot metadata, but **the live encode path never writes it**: it is populated by WAL recovery at startup and read once per restart, to rebuild the memory HNSW (`crates/brain-ops/src/apply/memory.rs:305-314`, `crates/brain-storage/src/arena/file.rs:504-515`). The one live write that does reach it is a hard FORGET, which zeroes the slot's floats so a plaintext-derived embedding is not recoverable from the file without waiting for a restart.
+**redb holds authoritative memory rows and sealed payloads.** The arena
+contains only slot flags, versions, model fingerprints, timestamps and CRCs.
+Replay updates that metadata; live hard FORGET can mark an occupied matching
+slot. Neither operation writes an embedding there. Boot and runtime memory
+HNSW rebuilds resolve sealed vectors through redb.
 
 A snapshot bundle may or may not exist; it is an optimization, and `[workers] snapshot_interval_sec` decides whether one is taken.
 
@@ -60,7 +64,7 @@ A snapshot bundle may or may not exist; it is an optimization, and `[workers] sn
    b. The arena is consistent.
    c. The next_lsn is set to last_replayed_lsn + 1.
 7. Build the derived indexes: the memory HNSW from its snapshot plus an
-   arena tail-replay, or from the arena outright; the entity, HyPE and
+   redb tail insertion and reconciliation, or a full redb rebuild; the entity, HyPE and
    statement-question indexes from redb.
 8. Start workers and request handlers.
 ```
@@ -177,7 +181,7 @@ Brain prefers Path A when a snapshot loads; falls back to Path B otherwise. Eith
 
 ### 10a. The other indexes, and every runtime rebuild
 
-The entity, HyPE and statement-question HNSW indexes are in-RAM only and are rebuilt from the authoritative redb tables, at boot and on demand through the same implementation (`crates/brain-server/src/shard/rebuild.rs:1-21`). So is every **runtime** rebuild of the memory HNSW, whether the maintenance worker or `POST /v1/rebuild` triggers it: it joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable vector (`crates/brain-server/src/shard/adapters.rs:179-193`). Rebuilding from the arena at runtime would silently drop every memory encoded since the last restart.
+The entity, HyPE and statement-question HNSW indexes are in-RAM only and are rebuilt from the authoritative redb tables, at boot and on demand through the same implementation (`crates/brain-server/src/shard/rebuild.rs:1-21`). So is every **runtime** rebuild of the memory HNSW, whether the maintenance worker or `POST /v1/rebuild` triggers it: it joins `MEMORIES_TABLE` for membership and tombstone state with the per-memory artifact bundle for the durable vector (`crates/brain-server/src/shard/adapters.rs:179-193`). The arena is not a vector source at boot or runtime.
 
 ## 11. The startup time bound
 

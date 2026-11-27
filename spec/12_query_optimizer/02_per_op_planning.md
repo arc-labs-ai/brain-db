@@ -963,12 +963,9 @@ call sites and discards it on the other
 
 ### 3. Hard forget specifics
 
-A hard forget zeroes the slot's 384 floats in the arena and the memory's text,
-**in addition to** tombstoning. This is the one live write that reaches the
-arena: the plaintext-derived embedding must not be recoverable from the file by
-reading it, and waiting for a restart to overwrite it is not an answer.
+A hard forget tombstones the memory and removes its sealed text, vector and artifact rows in the same redb transaction. It also marks a matching occupied arena slot. The arena contains metadata only.
 
-The WAL record carries the mode, so recovery applies the zeroing too.
+The WAL record carries the mode, so recovery repeats payload deletion and metadata marking.
 
 ### 4. The idempotency check
 

@@ -251,13 +251,14 @@ Normative text, including the permit derivation and the yield-point rules the se
 
 ### Three coordinated stores per shard
 
-#### Vector arena
+#### Metadata arena
 
-A memory-mapped flat file (`mmap` with `MAP_SHARED`), one slot per memory at fixed alignment. A slot read is a cast over the mapped bytes rather than a parse. In production the arena is read exactly once per restart, to rebuild the vector index: the live write path never writes it, and a memory's write-time vector lives in the metadata store, which is its durable home.
-
-Slot size for our 1024-lane `f32` vectors is 4160 bytes (4096 vector + 64 metadata), 64-byte aligned, behind a 4096-byte file header.
-
-The arena is a **boot-time image, not a live mirror**. Exactly one path puts a vector into a slot: WAL replay during recovery. A live `ENCODE` writes no vector into the arena — the write-time vector's durable home is the `memory_vectors` table in redb. So the arena is authoritative for the set of memories that were durable at the last start, and stale for everything written since. Any consumer that needs the complete live set — the HNSW maintenance worker, the admin index-rebuild route — reads redb; only boot recovery's own rebuild may read the arena, because at that instant the arena is the freshly-replayed image of every durable memory. The one live mutation is in the other direction: a hard `FORGET` zeroes the slot at rest once its write commits, guarded by a slot-version check so a slot already reclaimed by a newer memory is left alone.
+A memory-mapped `MAP_SHARED` file with a 4096-byte header and fixed 64-byte
+slots. Each slot holds flags, version, model fingerprint, timestamps and CRC;
+no plaintext or sealed embedding is stored there. Format remains v1, with
+legacy development strides rejected. Replay materializes metadata and the
+allocator rebuild scans it. Both boot and runtime HNSW rebuilds read redb.
+A live hard FORGET marks only an occupied slot at the expected version.
 
 #### Episodic WAL
 
@@ -279,7 +280,7 @@ redb gives us:
 
 The stores are coordinated through the WAL. The sequence on `ENCODE`:
 
-1. Reserve a fresh `MemoryId` from the shard's monotonic slot counter. Nothing is written yet; an id that is never committed is simply skipped.
+1. Reserve a fresh slot from a persisted run in the shard-wide cursor; combine it with the namespace-local version. Run reservation commits before any slot is handed out.
 2. Write the WAL record(s) describing the encode (slot_id, vector, metadata) and fsync them via group commit.
 3. Insert the vector into the memory HNSW. This runs before the redb transaction opens, so a failed insert abandons the encode before any metadata commits.
 4. Open **one** redb write transaction, apply every phase of the write into it (the memory row, its text, its vector), and stamp the idempotency row inside the same transaction.
@@ -295,7 +296,7 @@ A reader that sees the new memory_id sees all of: the vector in redb, the metada
 The storage layer is fast on the warm path:
 
 - WAL group commit: ~50–500 µs (dominated by NVMe fsync latency).
-- Arena slot read: ~50 ns (page cache hit) to ~10–100 µs (page cache miss, NVMe read) — paid during recovery and by the boot rebuild, not by a live `ENCODE`.
+- Arena slot read: ~50 ns (page cache hit) to ~10–100 µs (page cache miss, NVMe read) — paid by allocator bookkeeping and recovery, not by a live `ENCODE`.
 - Arena slot write: <1 µs (memcpy into mmap'd region) — paid once per record by WAL replay.
 - Metadata read: <10 µs (redb point lookup, copy-on-write B-tree).
 - Metadata write: 5–20 µs (redb transaction). The write-time vector lands here, so this is the per-encode vector-persistence cost.
