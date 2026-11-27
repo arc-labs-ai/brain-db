@@ -471,7 +471,7 @@ async fn flush_namespace(
             );
             return true;
         }
-        super::Checkout::Ready(open) => open,
+        super::Checkout::Ready(open) => *open,
     };
 
     let ops = pending.remove(&namespace).unwrap_or_default();

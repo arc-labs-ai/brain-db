@@ -198,7 +198,6 @@ mod tests {
     use super::*;
     use brain_core::EntityType;
     use brain_core::SubjectRef;
-    use brain_metadata::entity::ops::entity_put;
     use brain_metadata::entity::types::entity_type_intern;
     use brain_metadata::relation::ops::relation_get;
     use brain_metadata::relation::types::relation_type_intern_or_get;

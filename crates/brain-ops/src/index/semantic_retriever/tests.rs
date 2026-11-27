@@ -388,7 +388,7 @@ fn plant_ns(
 fn plant_bare_row(wtxn: &redb::WriteTransaction, id: MemoryId) {
     let mem = MemoryMetadata::new_active(
         id,
-        brain_core::NamespaceId::from(id.namespace()),
+        id.namespace(),
         SpaceId::from([0u8; 16]),
         SessionId::from(0),
         id.slot(),
@@ -558,7 +558,7 @@ fn space_config(space: SpaceId) -> SemanticRetrieverConfig {
 
 #[test]
 fn a_cue_from_another_model_is_refused() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever_with_models(stores, [0xAB; 16], [0xCD; 16]);
 
     let err = retriever
@@ -577,7 +577,7 @@ fn a_cue_from_another_model_is_refused() {
 
 #[test]
 fn a_cue_from_the_indexed_model_is_served() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever_with_models(stores, [0xAB; 16], [0xAB; 16]);
 
     retriever
@@ -596,7 +596,7 @@ fn a_cue_from_the_indexed_model_is_served() {
 
 #[test]
 fn statement_scope_without_handle_returns_empty() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever(stores);
 
     let result = retriever
@@ -612,7 +612,7 @@ fn statement_scope_without_handle_returns_empty() {
 
 #[test]
 fn ef_search_above_max_errors() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever(stores);
 
     let cfg = SemanticRetrieverConfig {
@@ -632,7 +632,7 @@ fn ef_search_above_max_errors() {
 
 #[test]
 fn wrong_scope_filter_errors() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever(stores);
 
     let cfg = SemanticRetrieverConfig {
@@ -656,7 +656,7 @@ fn wrong_scope_filter_errors() {
 
 #[test]
 fn empty_memory_corpus_returns_no_hits() {
-    let (_dir, stores, metadata) = fresh_metadata();
+    let (_dir, stores, _metadata) = fresh_metadata();
     let retriever = build_retriever(stores);
 
     let result = retriever
@@ -1743,7 +1743,6 @@ fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
 
 #[test]
 fn vector_for_falls_back_to_embedding_when_artifact_absent() {
-    use brain_metadata::tables::text::TEXTS_TABLE;
     let (_dir, stores, metadata) = fresh_metadata();
     let id = MemoryId::pack(0, 2, 0);
     // No artifact vector for this id — only a memory row and its text. This

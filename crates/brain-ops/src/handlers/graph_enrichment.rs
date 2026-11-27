@@ -317,7 +317,6 @@ pub(crate) fn fetch_enrichment_for(
 mod tests {
     use super::*;
     use brain_core::{Entity, EntityId, EntityType, NodeRef, SessionId};
-    use brain_metadata::entity::ops::entity_put;
     use brain_metadata::tables::edge::{
         link, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
     };

@@ -454,9 +454,12 @@ pub async fn dispatch(
 
         // -----------------------------------------------------------
         // Typed-graph admin ops — per-shard reconciliation, served here.
-        // Each reads or decides rows this shard owns in the caller's own
-        // `(namespace, space)`, so it answers inline rather than on the
-        // HTTP admin listener the substrate admin range is routed to.
+        // All four read or decide rows this shard owns, so each answers
+        // inline rather than on the HTTP admin listener the substrate admin
+        // range is routed to. Three of them (merge list / approve / reject)
+        // are scoped to the caller's own `(namespace, space)`. The
+        // contradiction listing is NOT: it is deployment-wide, on purpose —
+        // see `handle_list_pending_contradictions`.
         // -----------------------------------------------------------
         RequestBody::AdminListMergeProposals(r) => {
             handle_list_merge_proposals(r, ctx).await.map(single)

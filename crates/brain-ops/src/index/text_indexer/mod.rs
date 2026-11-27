@@ -169,8 +169,9 @@ pub(crate) struct OpenWriter<F> {
 #[cfg(target_os = "linux")]
 pub(crate) enum Checkout<F> {
     /// The namespace's writer, removed from the pool. The caller must return
-    /// it with `give_back` or drop it with `discard`.
-    Ready(OpenWriter<F>),
+    /// it with `give_back` or drop it with `discard`. Boxed so the three
+    /// payload-free variants don't each carry the writer's footprint.
+    Ready(Box<OpenWriter<F>>),
     /// This namespace is quiesced for a rebuild. Its ops stay batched.
     Quiesced,
     /// Every writer permit is held and no open writer could be closed to free
@@ -196,14 +197,6 @@ impl<F> NamespaceWriters<F> {
         }
     }
 
-    pub(crate) fn open_count(&self) -> usize {
-        self.open.len()
-    }
-
-    pub(crate) fn is_quiesced(&self, namespace: brain_core::NamespaceId) -> bool {
-        self.quiesced.contains(&namespace)
-    }
-
     pub(crate) fn quiesce(&mut self, namespace: brain_core::NamespaceId) -> bool {
         let was_open = self.open.remove(&namespace).is_some();
         self.quiesced.insert(namespace);
@@ -226,7 +219,7 @@ impl<F> NamespaceWriters<F> {
             return Checkout::Quiesced;
         }
         if let Some(open) = self.open.remove(&namespace) {
-            return Checkout::Ready(open);
+            return Checkout::Ready(Box::new(open));
         }
 
         let lexical = match self.indexes.get(namespace) {
@@ -265,13 +258,13 @@ impl<F> NamespaceWriters<F> {
             Ok(writer) => writer,
             Err(error) => return Checkout::Failed(error.to_string()),
         };
-        Checkout::Ready(OpenWriter {
+        Checkout::Ready(Box::new(OpenWriter {
             writer,
             fields,
             commit_gen: handle.commit_generation_counter(),
             last_used: self.tick(),
             _permit: permit,
-        })
+        }))
     }
 
     pub(crate) fn give_back(
@@ -289,10 +282,6 @@ impl<F> NamespaceWriters<F> {
     #[allow(clippy::unused_self)]
     pub(crate) fn discard(&mut self, open: OpenWriter<F>) {
         drop(open);
-    }
-
-    pub(crate) fn drain(&mut self) -> Vec<(brain_core::NamespaceId, OpenWriter<F>)> {
-        self.open.drain().collect()
     }
 
     fn tick(&mut self) -> u64 {

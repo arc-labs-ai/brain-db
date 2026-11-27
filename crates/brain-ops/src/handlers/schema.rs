@@ -923,7 +923,7 @@ mod tests {
         use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::schema::store::schema_upload;
         use brain_metadata::MetadataDb;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+        use brain_planner::SharedMetadataDb;
         use brain_protocol::{
             SchemaGetRequest, SchemaListRequest, SchemaScope, SchemaUploadRequest,
             SchemaValidateRequest,

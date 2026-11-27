@@ -176,7 +176,7 @@ mod tests {
     };
     use brain_metadata::tables::space::{space_key, SPACES_TABLE};
     use brain_metadata::MetadataDb;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::SharedMetadataDb;
     use std::sync::Arc;
 
     struct MockDispatcher;
@@ -511,7 +511,7 @@ mod tests {
             Entity, EntityId, EntityType, EvidenceRef, ExtractorId, SessionId, Statement,
             StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
         };
-        use brain_metadata::entity::ops::{entity_put, normalize_name};
+        use brain_metadata::entity::ops::normalize_name;
         use brain_metadata::schema::predicate::predicate_intern;
         use brain_metadata::statement::crud::statement_create;
         use brain_metadata::tables::entity::ENTITIES_TABLE;

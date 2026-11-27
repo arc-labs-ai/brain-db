@@ -307,7 +307,7 @@ mod tests {
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::store::{schema_active, schema_upload};
     use brain_metadata::MetadataDb;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::{SharedMetadataDb, WriterHandle};
     use std::sync::Arc;
 
     struct MockDispatcher;

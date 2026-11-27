@@ -80,6 +80,12 @@ pub enum ExtractorContextError {
     Semantic(String),
 }
 
+impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::Metadata(error.to_string())
+    }
+}
+
 /// Build the bounded LLM extractor context for `memory_id`.
 ///
 /// Steps:
@@ -251,11 +257,10 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
+    use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
     use brain_metadata::tables::memory::MemoryMetadata;
-    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
 
     // ---------- mocks ----------
@@ -532,11 +537,5 @@ mod tests {
         // 10 source chars + ellipsis.
         assert_eq!(out.chars().count(), 11);
         assert!(out.ends_with('…'));
-    }
-}
-
-impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
-    fn from(error: brain_metadata::MetadataDbError) -> Self {
-        Self::Metadata(error.to_string())
     }
 }
