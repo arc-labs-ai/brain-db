@@ -456,11 +456,8 @@ pub async fn dispatch(
         // Typed-graph admin ops — per-shard reconciliation, served here.
         // All four read or decide rows this shard owns, so each answers
         // inline rather than on the HTTP admin listener the substrate admin
-        // range is routed to. Three of them (merge list / approve / reject)
-        // are scoped to the caller's own `(namespace, space)`. The
-        // contradiction listing is NOT: it takes no scope, and as wired it
-        // reads only the shard store, which holds no tenant rows — see
-        // `handle_list_pending_contradictions`.
+        // range is routed to. Each is scoped to the caller's own
+        // `(namespace, space)`.
         // -----------------------------------------------------------
         RequestBody::AdminListMergeProposals(r) => {
             handle_list_merge_proposals(r, ctx).await.map(single)
@@ -1009,7 +1006,7 @@ async fn handle_reject_merge(
     }))
 }
 
-/// `ADMIN_LIST_PENDING_CONTRADICTIONS` — return open Fact-vs-Fact
+/// `ADMIN_LIST_PENDING_CONTRADICTIONS` — return the caller's own open Fact-vs-Fact
 /// contradictions. Opens one metadata write txn: the lister prunes
 /// no-longer-live ids and lazily resolves rows that no longer
 /// contradict, so the audit index self-heals on each call.
@@ -1028,21 +1025,16 @@ fn handle_list_pending_contradictions(
     };
     let now = crate::clock::now_unix_nanos();
 
-    // `contest_list_open` takes no scope, so it lists every contest in the
-    // file it is given — and this is the shard store, which holds the
-    // namespace registry and none of a tenant's rows. Contests are recorded in
-    // the namespace stores (the apply path opens its transaction there), so
-    // as wired this returns nothing for any tenant's contest: a contest row
-    // recorded in a namespace store reads 1 straight from that store and 0
-    // through this handler. It is not the deployment-wide listing it reads as.
-    // Whether an operator listing SHOULD span tenants is a separate, product
-    // question — the same shape was a cross-tenant leak in the merge-review
-    // listing, which now has a scoped variant. Flagged, not changed here.
-    let metadata = &ctx.executor.stores.shared();
+    // The caller's own namespace store, ranged to the caller's own space:
+    // contests are recorded in the namespace stores, and the shard store holds
+    // none of a tenant's rows.
+    let metadata = ctx.executor.tenant_store()?;
+    let scope =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let wtxn = metadata
         .write_txn()
         .map_err(|e| OpError::Internal(format!("contradiction list wtxn: {e}")))?;
-    let rows = brain_metadata::statement::contest_list_open(&wtxn, limit, now)
+    let rows = brain_metadata::statement::contest_list_open(&wtxn, scope, limit, now)
         .map_err(|e| OpError::Internal(format!("contradiction list: {e}")))?;
     wtxn.commit()
         .map_err(|e| OpError::Internal(format!("contradiction list commit: {e}")))?;
