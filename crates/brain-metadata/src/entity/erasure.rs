@@ -166,6 +166,7 @@ use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
+use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 use brain_core::{MemoryId, RelationId};
 use redb::ReadableTable;
 
@@ -245,6 +246,13 @@ pub struct LiveStoreReport {
     /// payload is under a destroyed key, so it reads as a refusal, and a
     /// row with no payload would read as nothing stored.
     pub memories_unnamed: usize,
+    /// Statement rows whose plaintext `asserted_by` column named the erased
+    /// subject and now names nobody.
+    ///
+    /// A claim is not sealed, so the row, its object and its place in the
+    /// cell stay; what goes is the one column that tied the claim to an
+    /// erased person.
+    pub statements_unnamed: usize,
     /// Sealed property blobs dropped from those surviving rows. The key
     /// that opened them is destroyed, so the bytes are a payload nothing
     /// can read on a row that outlives their subject.
@@ -429,6 +437,7 @@ pub fn subject_erase_phase1_live_store(
     }
     report.dedup_entries_dropped += drop_dedup_entries(wtxn, scope, subject)?;
     report.memories_unnamed += unname_subject_memory_rows(wtxn, scope, subject)?;
+    report.statements_unnamed += unname_subject_statements(wtxn, scope, subject)?;
     report.aids_dropped += drop_aids(aids, &erased)?;
     Ok(report)
 }
@@ -582,6 +591,52 @@ fn unname_subject_memory_rows(
     for (id, mut row) in doomed {
         row.subject_bytes = None;
         row.content_hash = None;
+        t.insert(&id, &row)?;
+        unnamed += 1;
+    }
+    Ok(unnamed)
+}
+
+/// Overwrite the plaintext `asserted_by` column of every statement row this
+/// subject asserted, in this scope.
+///
+/// A statement row carries one such column and nothing sealed under the
+/// subject's key, so erasure cannot make the claim unreadable; it can only
+/// stop the row naming the erased person. The column goes to `None`, the state
+/// the write path gives a claim with no contributing end user. The row, its
+/// object, its cell and its history stay.
+///
+/// Scans the namespace store's statement rows and filters on the row's own
+/// `(namespace, space)` and column, because no index lists every statement of
+/// a space regardless of its currency: the cost is this namespace's
+/// statements per call. Idempotent — a second pass finds no row naming the
+/// subject.
+fn unname_subject_statements(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: SubjectId,
+) -> Result<usize, EntityOpError> {
+    let held = subject.to_bytes();
+    let doomed: Vec<([u8; 16], StatementMetadata)> = {
+        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let mut found = Vec::new();
+        for entry in t.iter()? {
+            let (k, v) = entry?;
+            let row = v.value();
+            if row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+                && row.asserted_by_bytes == Some(held)
+            {
+                found.push((k.value(), row));
+            }
+        }
+        found
+    };
+
+    let mut unnamed = 0usize;
+    let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
+    for (id, mut row) in doomed {
+        row.asserted_by_bytes = None;
         t.insert(&id, &row)?;
         unnamed += 1;
     }
