@@ -55,39 +55,14 @@ use crate::tables::scope::RowScope;
 
 /// A subject — the end user, agent or service account a row belongs to.
 ///
-/// Namespace-scoped: one human is one subject id across every space in
-/// the namespace, and the id comes from the application, because the
-/// application is the only party that knows `user_42` in one app and
-/// `u-42` in another are one person.
+/// The one definition lives in `brain_core`, because the domain types
+/// (`Relation`) carry it and `brain-core` cannot depend on this crate. It is
+/// re-exported here so this module's path stays the one the entity graph
+/// imports it from.
 ///
 /// A mention, and the relation rows a subject's memory asserted, are the
 /// two row classes the entity graph keys on a subject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SubjectId([u8; 16]);
-
-impl SubjectId {
-    /// The knowledge-base subject: no contributing end user. A KB entity
-    /// has no erasable contributor and keeps its name in the clear,
-    /// because every key in the namespace reads it.
-    pub const KNOWLEDGE_BASE: Self = Self([0u8; 16]);
-
-    #[must_use]
-    pub const fn from_bytes(b: [u8; 16]) -> Self {
-        Self(b)
-    }
-
-    #[must_use]
-    pub const fn to_bytes(self) -> [u8; 16] {
-        self.0
-    }
-
-    /// Whether this is the knowledge-base subject, which no erasure
-    /// reaches.
-    #[must_use]
-    pub fn is_knowledge_base(self) -> bool {
-        self.0 == [0u8; 16]
-    }
-}
+pub use brain_core::SubjectId;
 
 // ---------------------------------------------------------------------------
 // Name tags.

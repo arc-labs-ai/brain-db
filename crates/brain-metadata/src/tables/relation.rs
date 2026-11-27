@@ -591,6 +591,7 @@ pub fn relation_from_metadata(id: RelationId, m: &RelationMetadata) -> Relation 
         evidence,
         extractor_id: ExtractorId::from(m.extractor_id),
         extracted_at_unix_nanos: m.extracted_at_unix_nanos,
+        subject: m.subject(),
         valid_from_unix_nanos: m.valid_from_unix_nanos,
         valid_to_unix_nanos: m.valid_to_unix_nanos,
         version: m.version,

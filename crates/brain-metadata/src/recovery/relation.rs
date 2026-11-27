@@ -433,6 +433,9 @@ fn relation_from_payload(
         evidence: p.evidence.clone(),
         extractor_id: ExtractorId::from(p.extractor_id),
         extracted_at_unix_nanos: p.extracted_at_unix_nanos,
+        subject: p
+            .subject
+            .map(crate::tables::entity_mention::SubjectId::from_bytes),
         valid_from_unix_nanos: p.valid_from_unix_nanos,
         valid_to_unix_nanos: p.valid_to_unix_nanos,
         version,

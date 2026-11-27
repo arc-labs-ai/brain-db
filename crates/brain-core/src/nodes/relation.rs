@@ -7,7 +7,7 @@
 use crate::truth::claim::TrustTier;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId};
+use crate::ids::{EntityId, EntityTypeId, ExtractorId, RelationId, RelationTypeId, SubjectId};
 use crate::nodes::kinds::Cardinality;
 use crate::MemoryId;
 
@@ -87,6 +87,19 @@ pub struct Relation {
     pub extractor_id: ExtractorId,
     pub extracted_at_unix_nanos: u64,
 
+    /// The subject whose memory asserted this relation: a relation row
+    /// belongs to its asserting subject, and an erasure of that subject
+    /// reaches it. `None` is a permitted state, not a gap: a graph edge with
+    /// no contributing subject is still an edge, and only its properties are
+    /// refused.
+    ///
+    /// This is the read-back of what the row stores. On write the row's
+    /// subject is decided by the `RelationAttribution` passed to
+    /// `metadata_from_relation`, which also holds the key the properties seal
+    /// under, so a caller that sets this field without that attribution
+    /// stores nothing.
+    pub subject: Option<SubjectId>,
+
     /// Open-ended if `None`.
     pub valid_from_unix_nanos: Option<u64>,
     /// Open-ended if `None`. Set on supersession.
@@ -136,6 +149,9 @@ impl Relation {
             evidence,
             extractor_id,
             extracted_at_unix_nanos,
+            // A new root names no subject; the write path that knows one
+            // sets it (see `apply_upsert_relation`).
+            subject: None,
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             version: 1,
