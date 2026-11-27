@@ -17,9 +17,10 @@ use crate::tables::entity_mention::EntityKeys;
 /// cannot produce a useful embedding (subject entity missing,
 /// predicate gone, etc.). Caller drops the queue row in that case.
 ///
-/// The entity names come from the mentions the keys can open, so an
-/// entity whose contributors have been erased renders as an empty
-/// name — the same thing a read of it returns.
+/// The entity names come from the mentions the keys can open. An entity
+/// whose contributors have been erased is unnamed, and this text renders
+/// it as an empty string: the embedding keeps the predicate and the other
+/// side, and no spelling the engine cannot read is invented for it.
 pub fn render_embed_text(
     rtxn: &redb::ReadTransaction,
     keys: &dyn EntityKeys,
@@ -45,7 +46,7 @@ pub fn render_embed_text(
             let entity = entity_get(rtxn, keys, *eid)
                 .map_err(|_| "object entity lookup failed")?
                 .ok_or("object entity missing")?;
-            entity.canonical_name
+            unnamed_as_empty(entity.canonical_name)
         }
         StatementObject::Value(v) => render_statement_value(v),
         StatementObject::Memory(m) => format!("memory:{}", m.raw()),
@@ -54,8 +55,15 @@ pub fn render_embed_text(
 
     Ok(format!(
         "{} {} {}",
-        subject_entity.canonical_name, predicate_text, object_text
+        unnamed_as_empty(subject_entity.canonical_name),
+        predicate_text,
+        object_text
     ))
+}
+
+/// This text's placeholder for an unnamed entity: nothing.
+fn unnamed_as_empty(name: Option<String>) -> String {
+    name.unwrap_or_default()
 }
 
 /// Render a statement value to the canonical text used by Statement HNSW

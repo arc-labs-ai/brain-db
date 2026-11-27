@@ -842,14 +842,27 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
             let mut res = wtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
             for (i, space, audit_byte) in [(0u8, [0x11u8; 16], 0xB9u8), (1u8, [0x22u8; 16], 0xB0u8)]
             {
-                let row = ResolutionAudit::new(
+                let mut row = ResolutionAudit::new(
                     brain_core::AuditId::from_bytes([audit_byte; 16]),
-                    format!("cand{i}"),
                     1,
                     resolution_outcome::TIER_1_EXACT,
                     0.9,
                     now_nanos + 1_000 + i as u64,
                 );
+                // Sealed under the fixture subject, whose key the shard's
+                // fixture key source also holds — so the admin read below
+                // proves the shard opens a sealed surface with the row's own
+                // scope.
+                row.seal_candidate(
+                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                    brain_metadata::RowScope::from_bytes(
+                        brain_core::NamespaceId::SYSTEM.raw(),
+                        space,
+                    ),
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                    &format!("cand{i}"),
+                )
+                .unwrap();
                 res.insert(
                     &(
                         brain_core::NamespaceId::SYSTEM.raw(),
@@ -1201,7 +1214,6 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
             let audit_id = brain_core::AuditId::from_bytes([0xB0 + s as u8; 16]);
             let row = ResolutionAudit::new(
                 audit_id,
-                format!("cand-shard{s}"),
                 1,
                 resolution_outcome::TIER_1_EXACT,
                 0.9,

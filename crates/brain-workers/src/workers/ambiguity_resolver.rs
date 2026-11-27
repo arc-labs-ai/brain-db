@@ -20,6 +20,12 @@
 //!   plausible.
 //! - **Expire**: any proposal that has sat `Pending` past
 //!   `expire_after_secs` (default 30 days) is stamped `Expired`.
+//! - **Wait**: if the new entity has no readable name — every subject who
+//!   named it was erased — or its name is the empty string, there is nothing
+//!   to re-embed, so nothing is checked and the proposal stays `Pending`. It
+//!   is re-checked if a readable name appears, and expires by age otherwise.
+//!   It is never `Rejected` for it: a rejection says the pair diverged, which
+//!   no one measured.
 //!
 //! ## Idempotency
 //!
@@ -132,6 +138,10 @@ enum Recheck {
     /// One of the pair is no longer an entity, so the proposal has nothing
     /// left to merge and is resolved rather than re-checked again.
     EndpointGone,
+    /// Both entities exist, but the source has no surface to re-embed: it is
+    /// unnamed, or named with the empty string. Nothing was measured, so the
+    /// proposal is left `Pending` rather than given a verdict.
+    NoSurface,
 }
 
 pub struct AmbiguityResolverWorker {
@@ -309,6 +319,12 @@ impl AmbiguityResolverWorker {
                     rejected += 1;
                     continue;
                 }
+                Ok(Recheck::NoSurface) => {
+                    // Not an error and not a verdict: the age rule above
+                    // retires it if the name never becomes readable.
+                    still_pending += 1;
+                    continue;
+                }
                 Err(reason) => {
                     if let Some(m) = &self.metrics {
                         m.inc_errors();
@@ -405,7 +421,8 @@ impl AmbiguityResolverWorker {
     ///
     /// Refuses to dereference a missing endpoint: a proposal whose source or
     /// candidate row is gone reports [`Recheck::EndpointGone`] without
-    /// embedding anything. A candidate that is still an entity but no longer
+    /// embedding anything. A source that exists but has no readable,
+    /// non-empty name reports [`Recheck::NoSurface`]. A candidate that is still an entity but no longer
     /// among the source's nearest neighbours scores `0.0`, which rejects the
     /// proposal. `Err(reason)` is a transient embedder or HNSW failure, which
     /// leaves the proposal pending for a later tick.
@@ -449,13 +466,21 @@ impl AmbiguityResolverWorker {
             // The row carries no name: the source entity's name is what its
             // earliest surviving mention spells, which is also what the
             // recheck must embed. An entity with no readable mention has no
-            // surface to re-probe with, so the pair is left alone.
+            // surface to re-probe with, so the pair is left alone — pending,
+            // not rejected.
             let rendered = brain_metadata::entity::ops::entity_rendered_name(&rtxn, keys, source)
                 .map_err(|e| format!("source name: {e}"))?;
-            let Some(name) = rendered.filter(|n| !n.canonical_name.is_empty()) else {
-                return Ok(Recheck::EndpointGone);
+            // Unnamed: `None` is the absence, decided by the render.
+            let Some(name) = rendered else {
+                return Ok(Recheck::NoSurface);
             };
-            (name.canonical_name, namespace, r.space_id_bytes)
+            // Named, but with the empty string: a real name, and still no
+            // surface an embedding can be taken of.
+            let surface = name.canonical_name;
+            if surface.is_empty() {
+                return Ok(Recheck::NoSurface);
+            }
+            (surface, namespace, r.space_id_bytes)
         };
         let embedder = brain_ops::handlers::embed_credential::embedder_for(
             &ctx.ops,

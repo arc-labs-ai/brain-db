@@ -948,8 +948,9 @@ pub struct EncodeGraphNode {
     /// literal value node.
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    /// Display name / value.
-    pub name: String,
+    /// Display name / value. `None` for an entity node that is unnamed: a
+    /// renderer chooses its own placeholder rather than reading one here.
+    pub name: Option<String>,
     /// `"entity"`, `"memory"`, or `"literal"`.
     pub kind: String,
     /// For entity nodes, the `"namespace:typename"` (empty otherwise).
@@ -1047,7 +1048,10 @@ pub struct EncodeTraceArtifacts {
 pub struct EncodeTraceEntity {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub name: String,
+    /// The entity's rendered name; `None` when it is unnamed (no readable
+    /// mention). A renderer that must print something chooses its own
+    /// placeholder.
+    pub name: Option<String>,
     /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
     /// built-in, `"acme:Cart"` for a type the tenant declared.
     ///
@@ -1065,11 +1069,14 @@ pub struct EncodeTraceEntity {
 pub struct EncodeTraceStatement {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub subject_name: String,
+    /// As [`EnrichedStatement::subject_name`]: `None` when the subject is not
+    /// an entity, or is one that is unnamed or gone.
+    pub subject_name: Option<String>,
     pub predicate: String,
     /// Stringified object — entity canonical name for entity objects,
-    /// formatted scalar for literal objects.
-    pub object_name: String,
+    /// formatted scalar for literal objects. `None` only for an entity object
+    /// that is unnamed or gone.
+    pub object_name: Option<String>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
     /// Time slot of an Event-kind statement. `None` for a statement with
@@ -1085,9 +1092,11 @@ pub struct EncodeTraceStatement {
 /// One relation artifact in an `EncodeTrace`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeTraceRelation {
-    pub source_name: String,
+    /// Each endpoint's rendered name; `None` when that entity is unnamed or
+    /// gone.
+    pub source_name: Option<String>,
     pub predicate: String,
-    pub target_name: String,
+    pub target_name: Option<String>,
 }
 
 /// One index the write landed in.
@@ -1729,7 +1738,10 @@ pub struct GraphEnrichment {
 pub struct EnrichedEntity {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub name: String,
+    /// The entity's rendered name; `None` when it is unnamed (no readable
+    /// mention). A renderer that must print something chooses its own
+    /// placeholder.
+    pub name: Option<String>,
     /// Human-readable `"namespace:typename"` — `"brain:Person"` for a
     /// built-in, `"acme:Cart"` for a type the tenant declared. The renderer
     /// prints this inline beside the entity name.
@@ -1750,11 +1762,14 @@ pub struct EnrichedEntity {
 pub struct EnrichedStatement {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
-    pub subject_name: String,
+    /// The subject entity's rendered name. `None` when the subject is not an
+    /// entity, or is an entity that is unnamed or gone.
+    pub subject_name: Option<String>,
     pub predicate: String,
     /// Stringified object — entity canonical name for entity objects,
-    /// formatted scalar for literal objects.
-    pub object_label: String,
+    /// formatted scalar for literal objects. `None` only for an entity object
+    /// that is unnamed or gone.
+    pub object_label: Option<String>,
     /// The object's entity id when the object IS an entity; `None` for a
     /// literal value.
     ///
@@ -1785,9 +1800,11 @@ pub struct EnrichedStatement {
 /// relation type (e.g. `"works_at"`, `"lives_in"`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnrichedRelation {
-    pub from_name: String,
+    /// Each endpoint's rendered name; `None` when that entity is unnamed or
+    /// gone.
+    pub from_name: Option<String>,
     pub predicate: String,
-    pub to_name: String,
+    pub to_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2384,21 +2401,21 @@ mod serde_smoke {
             artifacts: EncodeTraceArtifacts {
                 entities: vec![EncodeTraceEntity {
                     id: [1u8; 16],
-                    name: "brain".into(),
+                    name: Some("brain".into()),
                     type_qname: "org:project".into(),
                 }],
                 statements: vec![EncodeTraceStatement {
                     id: [2u8; 16],
-                    subject_name: "niraj".into(),
+                    subject_name: Some("niraj".into()),
                     predicate: "org:works_on".into(),
-                    object_name: "brain".into(),
+                    object_name: Some("brain".into()),
                     confidence: 0.9,
                     event_at_unix_nanos: Some(1_767_225_600_000_000_000),
                 }],
                 relations: vec![EncodeTraceRelation {
-                    source_name: "niraj".into(),
+                    source_name: Some("niraj".into()),
                     predicate: "org:member_of".into(),
-                    target_name: "arc-labs".into(),
+                    target_name: Some("arc-labs".into()),
                 }],
                 indexes: vec![EncodeTraceIndex {
                     name: "memory_hnsw".into(),

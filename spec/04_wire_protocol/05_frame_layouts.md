@@ -1167,8 +1167,8 @@ For typed-graph events, the standard fields are zero-filled where they don't app
 ```rust
 enum GraphEventPayload {
     EntityCreated(EntityCreatedEvent),       // { entity_id, entity_type_id, canonical_name }
-    EntityUpdated(EntityUpdatedEvent),       // + embedding_version_changed
-    EntityRenamed(EntityRenamedEvent),       // { entity_id, old_canonical_name, new_canonical_name, old_moved_to_alias }
+    EntityUpdated(EntityUpdatedEvent),       // { entity_id, entity_type_id, canonical_name: Option, embedding_version_changed }
+    EntityRenamed(EntityRenamedEvent),       // { entity_id, old_canonical_name: Option, new_canonical_name: Option, old_moved_to_alias }
     EntityMerged(EntityMergedEvent),         // { survivor, merged, audit_id, confidence, statements_rerouted, relations_rerouted }
     EntityUnmerged(EntityUnmergedEvent),     // { restored_entity_id, from_survivor, audit_id }
     EntityTombstoned(EntityTombstonedEvent), // { entity_id, reason }

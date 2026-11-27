@@ -122,9 +122,10 @@ pub(crate) fn render_subject(
         SubjectRef::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name),
+            .and_then(|e| e.canonical_name),
         // No stable label for a memory-as-subject or a pending
-        // resolver audit; the triple stays unresolved for these.
+        // resolver audit, nor for an unnamed entity; the triple stays
+        // unresolved for these.
         SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
     }
 }
@@ -138,7 +139,7 @@ pub(crate) fn render_object(
         StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name),
+            .and_then(|e| e.canonical_name),
         StatementObject::Value(v) => Some(render_value(v)),
         StatementObject::Memory(mid) => Some(format!("memory:{:x?}", mid.to_be_bytes())),
         StatementObject::Statement(sid) => Some(format!("statement:{:x?}", sid.to_bytes())),

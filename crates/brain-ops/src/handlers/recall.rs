@@ -1423,7 +1423,7 @@ fn candidate_from_ranked(
                 .filter(|r| entity_in_caller_scope(r, *eid, caller_scope))
                 .zip(typed_keys)
                 .and_then(|(r, k)| brain_metadata::entity_get(r, k, *eid).ok().flatten())
-                .map(|e| e.canonical_name)
+                .map(|e| entity_display_name(e.canonical_name))
                 .unwrap_or_default(),
             score,
         },
@@ -1527,7 +1527,7 @@ fn render_relation_label(
         brain_metadata::entity_get(rtxn, keys, eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name)
+            .map(|e| entity_display_name(e.canonical_name))
             .unwrap_or_default()
     };
     let pred = brain_metadata::relation_type_get(rtxn, rel.relation_type)
@@ -1541,6 +1541,15 @@ fn render_relation_label(
         pred,
         name(rel.to_entity)
     )
+}
+
+/// How these trace labels show an entity's rendered name. An unnamed entity
+/// (`None`) shows as `(unnamed)`: a placeholder chosen here, at the display
+/// boundary, in the style of this file's `(memory)` and `(blob)`. The
+/// projection itself carries the absence, never a stand-in. A missing row is
+/// a different case, and each label below keeps it as an empty part.
+fn entity_display_name(name: Option<String>) -> String {
+    name.unwrap_or_else(|| "(unnamed)".to_owned())
 }
 
 /// "Subject predicate Object" for a statement candidate; partial when a lookup
@@ -1558,7 +1567,7 @@ fn render_statement_label(
         brain_metadata::entity_get(rtxn, keys, eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name)
+            .map(|e| entity_display_name(e.canonical_name))
             .unwrap_or_default()
     };
     let subject = match st.subject {

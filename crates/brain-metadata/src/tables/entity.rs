@@ -282,27 +282,32 @@ impl EntityMetadata {
     /// Project this row to a [`brain_core::Entity`] for a read.
     ///
     /// `name` is what the entity's **earliest surviving mention** says.
-    /// `None` renders the entity **unnamed**: that is what a read returns
-    /// for an entity whose mentions are all archived or unrecoverable,
-    /// and it is why the displayed name of an entity changes when the
-    /// subject who first named it is erased.
+    /// `None` renders the entity **unnamed**: `canonical_name`,
+    /// `normalized_name` and both timestamps are `None`, `aliases` is empty
+    /// and `mention_count` is `0`. That is what a read returns for an entity
+    /// whose mentions are all archived or unrecoverable, and it is why the
+    /// displayed name of an entity changes when the subject who first named
+    /// it is erased. The row itself supplies neither a spelling nor a time,
+    /// so nothing here stands in for them.
     #[must_use]
     pub fn render(&self, name: Option<&RenderedName>) -> Entity {
         let (canonical_name, aliases, attributes, mention_count, created, updated) = match name {
             Some(n) => (
-                n.canonical_name.clone(),
+                Some(n.canonical_name.clone()),
                 n.aliases.clone(),
                 n.attributes.clone(),
                 n.mention_count,
-                n.first_recorded_at_unix_nanos,
-                n.last_recorded_at_unix_nanos,
+                Some(n.first_recorded_at_unix_nanos),
+                Some(n.last_recorded_at_unix_nanos),
             ),
-            None => (String::new(), Vec::new(), Vec::new(), 0, 0, 0),
+            None => (None, Vec::new(), Vec::new(), 0, None, None),
         };
         Entity {
             id: self.entity_id(),
             entity_type: self.entity_type(),
-            normalized_name: crate::entity::ops::normalize_name(&canonical_name),
+            normalized_name: canonical_name
+                .as_deref()
+                .map(crate::entity::ops::normalize_name),
             canonical_name,
             aliases,
             attributes: EntityAttributes(attributes),
@@ -410,10 +415,43 @@ mod tests {
             tag("acme corp"),
         );
         let e = row.render(None);
-        assert_eq!(e.canonical_name, "");
+        assert_eq!(e.canonical_name, None);
+        assert_eq!(e.normalized_name, None);
+        // Truthful zeros: an unnamed entity has no readable spelling.
         assert!(e.aliases.is_empty());
         assert_eq!(e.mention_count, 0);
-        assert_eq!(e.created_at_unix_nanos, 0);
+        // The identity row records no time, so neither timestamp is claimed.
+        assert_eq!(e.created_at_unix_nanos, None);
+        assert_eq!(e.updated_at_unix_nanos, None);
+    }
+
+    #[test]
+    fn an_empty_name_renders_apart_from_no_name() {
+        // A mention that spells `""` is a name, and must not read as the
+        // absence of one.
+        let row = EntityMetadata::new_identity(
+            EntityId::new(),
+            test_scope(),
+            EntityTypeId::from(1),
+            tag(""),
+        );
+        let empty = RenderedName {
+            canonical_name: String::new(),
+            aliases: Vec::new(),
+            attributes: Vec::new(),
+            mention_count: 1,
+            first_recorded_at_unix_nanos: 100,
+            last_recorded_at_unix_nanos: 100,
+        };
+        let named_empty = row.render(Some(&empty));
+        let unnamed = row.render(None);
+        assert_eq!(named_empty.canonical_name.as_deref(), Some(""));
+        assert_eq!(named_empty.created_at_unix_nanos, Some(100));
+        assert_ne!(named_empty.canonical_name, unnamed.canonical_name);
+        assert_ne!(
+            named_empty.created_at_unix_nanos,
+            unnamed.created_at_unix_nanos
+        );
     }
 
     #[test]
@@ -433,13 +471,13 @@ mod tests {
             last_recorded_at_unix_nanos: 200,
         };
         let e = row.render(Some(&name));
-        assert_eq!(e.canonical_name, "Acme Corp");
-        assert_eq!(e.normalized_name, "acme corp");
+        assert_eq!(e.canonical_name.as_deref(), Some("Acme Corp"));
+        assert_eq!(e.normalized_name.as_deref(), Some("acme corp"));
         assert_eq!(e.aliases, vec!["ACME".to_string()]);
         assert_eq!(e.attributes.as_bytes(), &[1, 2]);
         assert_eq!(e.mention_count, 2);
-        assert_eq!(e.created_at_unix_nanos, 100);
-        assert_eq!(e.updated_at_unix_nanos, 200);
+        assert_eq!(e.created_at_unix_nanos, Some(100));
+        assert_eq!(e.updated_at_unix_nanos, Some(200));
     }
 
     #[test]

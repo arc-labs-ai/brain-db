@@ -48,25 +48,15 @@ pub enum TrigramOpError {
 pub use brain_core::resolution::trigrams::{extract_trigrams, jaccard};
 
 /// Union of trigrams across an entity's `canonical_name` and every
-/// alias. Normalizes each component internally.
+/// alias. Normalizes each component internally. An unnamed entity
+/// contributes only its aliases.
 #[must_use]
 pub fn trigrams_of_entity(entity: &Entity) -> HashSet<[u8; 3]> {
     let mut out = HashSet::new();
-    out.extend(extract_trigrams(&normalize_name(&entity.canonical_name)));
-    for alias in &entity.aliases {
-        out.extend(extract_trigrams(&normalize_name(alias)));
+    if let Some(name) = entity.canonical_name.as_deref() {
+        out.extend(extract_trigrams(&normalize_name(name)));
     }
-    out
-}
-
-/// Convenience: extract trigrams for an entity assembled from raw
-/// strings (canonical_name + aliases). Used by `entity_ops`'s
-/// integration helpers where we don't have a full `Entity` value.
-#[must_use]
-pub fn trigrams_of_components(canonical_name: &str, aliases: &[String]) -> HashSet<[u8; 3]> {
-    let mut out = HashSet::new();
-    out.extend(extract_trigrams(&normalize_name(canonical_name)));
-    for alias in aliases {
+    for alias in &entity.aliases {
         out.extend(extract_trigrams(&normalize_name(alias)));
     }
     out

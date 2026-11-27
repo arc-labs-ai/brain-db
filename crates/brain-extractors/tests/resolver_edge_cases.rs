@@ -60,7 +60,10 @@ fn create_and_fetch(sf: &str, qname: &str) -> (EntityId, String) {
     let row = entity_get(&rtxn, &keys(), res.entity_id)
         .unwrap()
         .expect("row");
-    (res.entity_id, row.canonical_name)
+    let name = row
+        .canonical_name
+        .expect("a just-created entity is named by its own mention");
+    (res.entity_id, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -141,8 +144,12 @@ fn very_long_surface_form_does_not_panic_or_truncate() {
     wtxn.commit().unwrap();
     let rtxn = db.read_txn().unwrap();
     let row = entity_get(&rtxn, &keys(), res.entity_id).unwrap().unwrap();
-    assert_eq!(row.canonical_name.len(), 10_000, "no silent truncation");
-    assert_eq!(row.normalized_name, normalize_name(&long));
+    assert_eq!(
+        row.canonical_name.as_deref().map(str::len),
+        Some(10_000),
+        "no silent truncation"
+    );
+    assert_eq!(row.normalized_name, Some(normalize_name(&long)));
 }
 
 // ---------------------------------------------------------------------------

@@ -489,8 +489,7 @@ pub fn merge_edge_links(
                     let name = texts
                         .get_string(id)
                         .map_err(|e| ArtifactError::Payload(e.to_string()))?
-                        .map(|s| memory_text_preview(&s))
-                        .unwrap_or_default();
+                        .map(|s| memory_text_preview(&s));
                     nodes.push(EncodeGraphNode {
                         id: key,
                         name,
@@ -885,20 +884,22 @@ pub(crate) fn enrichment_to_graph_counted(
         })
         .collect();
 
-    // Canonical-name → node id, for wiring edge endpoints back to nodes.
+    // Canonical-name → node id, for wiring edge endpoints back to nodes. Only
+    // named entities are keyed: an unnamed one has no name to be found by, and
+    // keying it under a stand-in would wire every unnamed endpoint to it.
     let id_by_name: std::collections::HashMap<&str, [u8; 16]> = enr
         .entities
         .iter()
-        .map(|e| (e.name.as_str(), e.id))
+        .filter_map(|e| e.name.as_deref().map(|name| (name, e.id)))
         .collect();
-    let lookup = |name: &str| -> Option<[u8; 16]> { id_by_name.get(name).copied() };
+    let lookup = |name: Option<&str>| -> Option<[u8; 16]> { id_by_name.get(name?).copied() };
 
     let mut seen_literals: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut edges: Vec<EncodeGraphEdge> = Vec::new();
     // Statements (subject → object via predicate); a non-entity object is a
     // literal value and gets its own synthetic node.
     for s in &enr.statements {
-        let Some(source) = lookup(&s.subject_name) else {
+        let Some(source) = lookup(s.subject_name.as_deref()) else {
             unresolved += 1;
             continue;
         };
@@ -932,7 +933,13 @@ pub(crate) fn enrichment_to_graph_counted(
         let target = match entity_target {
             Some(id) => id,
             None => {
-                let lit_id = literal_node_id(&source, &s.predicate, &s.object_label);
+                // A literal always carries its label; one without is a
+                // statement this enrichment cannot render.
+                let Some(label) = s.object_label.as_deref() else {
+                    unresolved += 1;
+                    continue;
+                };
+                let lit_id = literal_node_id(&source, &s.predicate, label);
                 if seen_literals.insert(lit_id) {
                     nodes.push(EncodeGraphNode {
                         id: lit_id,
@@ -955,7 +962,9 @@ pub(crate) fn enrichment_to_graph_counted(
     }
     // Typed relations (from → to via relation-type predicate).
     for r in &enr.relations {
-        let (Some(source), Some(target)) = (lookup(&r.from_name), lookup(&r.to_name)) else {
+        let (Some(source), Some(target)) =
+            (lookup(r.from_name.as_deref()), lookup(r.to_name.as_deref()))
+        else {
             unresolved += 1;
             continue;
         };
@@ -1566,7 +1575,10 @@ mod tests {
             .find(|n| n.id == target)
             .expect("target node present");
         assert_eq!(target_node.kind, "memory");
-        assert_eq!(target_node.name, "Priya joined Stripe last year.");
+        assert_eq!(
+            target_node.name.as_deref(),
+            Some("Priya joined Stripe last year.")
+        );
 
         assert_eq!(graph.edges.len(), 1);
         let edge = &graph.edges[0];
@@ -1633,13 +1645,13 @@ mod tests {
                 vec![
                     EncodeGraphNode {
                         id: mid,
-                        name: "m".to_string(),
+                        name: Some("m".to_string()),
                         kind: "memory".to_string(),
                         type_qname: String::new(),
                     },
                     EncodeGraphNode {
                         id: other,
-                        name: "Acme Corp".to_string(),
+                        name: Some("Acme Corp".to_string()),
                         kind: "entity".to_string(),
                         type_qname: "brain:Org".to_string(),
                     },
@@ -1695,7 +1707,7 @@ mod tests {
                 &EXTRACTOR_EDGE_KINDS,
                 vec![EncodeGraphNode {
                     id: other,
-                    name: "Acme Corp".to_string(),
+                    name: Some("Acme Corp".to_string()),
                     kind: "entity".to_string(),
                     type_qname: "brain:Org".to_string(),
                 }],
@@ -1733,15 +1745,15 @@ mod tests {
         GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EnrichedStatement {
                 object_entity_id: None,
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "favorite_color".into(),
-                object_label: "blue".into(),
+                object_label: Some("blue".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
@@ -1755,15 +1767,15 @@ mod tests {
         GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "trello-clone-v7".into(),
+                name: Some("trello-clone-v7".into()),
                 type_qname: "CloneEnv".into(),
             }],
             statements: vec![EnrichedStatement {
                 id: [3u8; 16],
-                subject_name: "trello-clone-v7".into(),
+                subject_name: Some("trello-clone-v7".into()),
                 predicate: "mirror:clone_status".into(),
                 // Stored as Value(Text(...)) — hence no entity id.
-                object_label: "trello-clone-v7".into(),
+                object_label: Some("trello-clone-v7".into()),
                 object_entity_id: None,
                 confidence: 0.92,
                 event_at_unix_nanos: None,
@@ -1790,7 +1802,7 @@ mod tests {
             .find(|n| n.id == edge.target)
             .expect("target node present");
         assert_eq!(target.kind, "literal");
-        assert_eq!(target.name, "trello-clone-v7");
+        assert_eq!(target.name.as_deref(), Some("trello-clone-v7"));
     }
 
     #[test]
@@ -1803,20 +1815,20 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: other,
-                    name: "Acme".into(),
+                    name: Some("Acme".into()),
                     type_qname: "brain:organization".into(),
                 },
             ],
             statements: vec![EnrichedStatement {
                 id: [4u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_label: "Acme".into(),
+                object_label: Some("Acme".into()),
                 object_entity_id: Some(other),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
@@ -1839,14 +1851,14 @@ mod tests {
         let enr = GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: priya_id(),
-                name: "Priya".into(),
+                name: Some("Priya".into()),
                 type_qname: "brain:person".into(),
             }],
             statements: vec![EnrichedStatement {
                 id: [5u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "works_at".into(),
-                object_label: "Offstage Ltd".into(),
+                object_label: Some("Offstage Ltd".into()),
                 object_entity_id: Some(absent),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
@@ -1861,7 +1873,7 @@ mod tests {
             .find(|n| n.id == absent)
             .expect("a node must be minted for the off-enrichment entity");
         assert_eq!(target.kind, "entity");
-        assert_eq!(target.name, "Offstage Ltd");
+        assert_eq!(target.name.as_deref(), Some("Offstage Ltd"));
     }
 
     #[test]
@@ -1873,7 +1885,7 @@ mod tests {
             .iter()
             .find(|n| n.kind == "literal")
             .expect("a literal node must be synthesized for the literal-object statement");
-        assert_eq!(literal_node.name, "blue");
+        assert_eq!(literal_node.name.as_deref(), Some("blue"));
         assert_eq!(literal_node.type_qname, "");
         assert_ne!(
             literal_node.id, [0u8; 16],
@@ -1940,12 +1952,12 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: [3u8; 16],
-                    name: "senior engineer".into(),
+                    name: Some("senior engineer".into()),
                     type_qname: "brain:role".into(),
                 },
             ],
@@ -1954,9 +1966,9 @@ mod tests {
                 // object's id. Leaving it `None` would describe a literal.
                 object_entity_id: Some([3u8; 16]),
                 id: [2u8; 16],
-                subject_name: "Priya".into(),
+                subject_name: Some("Priya".into()),
                 predicate: "role".into(),
-                object_label: "senior engineer".into(),
+                object_label: Some("senior engineer".into()),
                 confidence: 0.95,
                 event_at_unix_nanos: None,
             }],
@@ -1979,28 +1991,28 @@ mod tests {
         let enr = GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: [4u8; 16],
-                name: "Northwind".into(),
+                name: Some("Northwind".into()),
                 type_qname: "Organization".into(),
             }],
             statements: vec![EnrichedStatement {
                 object_entity_id: None,
                 id: [5u8; 16],
-                subject_name: "someone beyond the entity cap".into(),
+                subject_name: Some("someone beyond the entity cap".into()),
                 predicate: "brain:role".into(),
-                object_label: "lead".into(),
+                object_label: Some("lead".into()),
                 confidence: 0.9,
                 event_at_unix_nanos: None,
             }],
             relations: vec![
                 EnrichedRelation {
-                    from_name: "space:da6ce18abcb75e7bacc022e44956b287".into(),
+                    from_name: Some("space:da6ce18abcb75e7bacc022e44956b287".into()),
                     predicate: "brain:works_at".into(),
-                    to_name: "Northwind".into(),
+                    to_name: Some("Northwind".into()),
                 },
                 EnrichedRelation {
-                    from_name: "Northwind".into(),
+                    from_name: Some("Northwind".into()),
                     predicate: "brain:joined".into(),
-                    to_name: "Nobody Mentioned".into(),
+                    to_name: Some("Nobody Mentioned".into()),
                 },
             ],
         };
@@ -2022,20 +2034,20 @@ mod tests {
             entities: vec![
                 EnrichedEntity {
                     id: priya_id(),
-                    name: "Priya".into(),
+                    name: Some("Priya".into()),
                     type_qname: "brain:person".into(),
                 },
                 EnrichedEntity {
                     id: [4u8; 16],
-                    name: "Northwind".into(),
+                    name: Some("Northwind".into()),
                     type_qname: "Organization".into(),
                 },
             ],
             statements: Vec::new(),
             relations: vec![EnrichedRelation {
-                from_name: "Priya".into(),
+                from_name: Some("Priya".into()),
                 predicate: "brain:works_at".into(),
-                to_name: "Northwind".into(),
+                to_name: Some("Northwind".into()),
             }],
         };
         let (graph, unresolved) = enrichment_to_graph_counted(Some(enr));
@@ -2077,7 +2089,7 @@ mod tests {
 
         let node = |i: [u8; 16], name: &str| EncodeGraphNode {
             id: i,
-            name: name.to_string(),
+            name: Some(name.to_string()),
             kind: "entity".to_string(),
             type_qname: String::new(),
         };
@@ -2142,7 +2154,7 @@ mod tests {
                 graph: Some(EncodeStageGraph {
                     nodes: vec![EncodeGraphNode {
                         id: a,
-                        name: "A".into(),
+                        name: Some("A".into()),
                         kind: "entity".into(),
                         type_qname: String::new(),
                     }],
@@ -2226,7 +2238,7 @@ mod tests {
             .into_iter()
             .map(|id| EncodeGraphNode {
                 id,
-                name: "n".to_string(),
+                name: Some("n".to_string()),
                 kind: "entity".to_string(),
                 type_qname: String::new(),
             })

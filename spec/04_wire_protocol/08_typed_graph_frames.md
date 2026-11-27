@@ -405,20 +405,20 @@ pub struct EntityTombstoneResponse {
 pub struct EntityView {
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
-    pub normalized_name: String,            // server-computed
+    pub canonical_name: Option<String>,     // None = unnamed (no readable mention)
+    pub normalized_name: Option<String>,    // server-computed; None exactly when canonical_name is
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
     pub mention_count: u32,
-    pub created_at_unix_nanos: u64,
-    pub updated_at_unix_nanos: u64,
+    pub created_at_unix_nanos: Option<u64>, // earliest readable mention; None when unnamed
+    pub updated_at_unix_nanos: Option<u64>, // latest readable mention; None when unnamed
     pub merged_into: WireUuid,              // [0;16] when not merged
     pub embedding_version: u32,
     pub flags: u32,                         // bit 0 = TOMBSTONED, bit 1 = MERGED, …
 }
 ```
 
-Field semantics mirror `brain_core::Entity`. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
+Field semantics mirror `brain_core::Entity`. An unnamed entity — one whose every mention is archived or sealed under an erased subject's key — carries `None` names and timestamps, never `""` or `0`; a client choosing a display placeholder chooses it itself. One projection used by `GET`, `UPDATE`, `RENAME`, and `LIST` to avoid divergent response shapes.
 
 #### What `EntityView` deliberately omits
 

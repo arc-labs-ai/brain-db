@@ -1611,7 +1611,6 @@ mod audit_sweep_tests {
         let (_d, db) = open_db();
         let mut old = ResolutionAudit::new(
             AuditId::new(),
-            "Priya".into(),
             1,
             resolution_outcome::TIER_2_FUZZY,
             0.8,
@@ -1620,7 +1619,6 @@ mod audit_sweep_tests {
         old.resolved_entity_bytes = Some(EntityId::new().to_bytes());
         let fresh = ResolutionAudit::new(
             AuditId::new(),
-            "Dana".into(),
             1,
             resolution_outcome::TIER_1_EXACT,
             1.0,
@@ -1665,7 +1663,6 @@ mod audit_sweep_tests {
         let old_ext = extraction_row(MemoryId::pack(0, 3, 1), 9, NOW - 100 * DAY_NANOS);
         let old_res = ResolutionAudit::new(
             AuditId::new(),
-            "Eve".into(),
             1,
             resolution_outcome::TIER_1_EXACT,
             1.0,

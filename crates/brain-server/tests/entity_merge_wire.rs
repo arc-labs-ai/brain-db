@@ -238,7 +238,8 @@ async fn merge_and_unmerge_round_trip() {
             // not the raw merged row. So we observe Alice — whose own
             // merged_into is empty and which now carries the folded alias.
             assert_eq!(
-                r.entity.canonical_name, "Alice",
+                r.entity.canonical_name.as_deref(),
+                Some("Alice"),
                 "entity_get(merged) redirects to the survivor"
             );
             assert_eq!(
@@ -286,7 +287,7 @@ async fn merge_and_unmerge_round_trip() {
     .await;
     match body {
         ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.canonical_name, "Alice");
+            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
             assert!(
                 !r.entity.aliases.contains(&"Alyss".into()),
                 "a direct read of the survivor renders its own mentions alone: {:?}",

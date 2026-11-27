@@ -46,9 +46,10 @@
 mod export;
 mod query;
 
+use crate::shard::ResolutionAuditView;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use brain_metadata::tables::audit::{ExtractionAudit, ResolutionAudit};
+use brain_metadata::tables::audit::ExtractionAudit;
 
 use crate::shard::{AuditCursor, AuditPage, AuditSelector, ShardHandle};
 
@@ -342,10 +343,10 @@ async fn deployment_wide_page(
             bufs,
             positions,
             limit,
-            |r: &ResolutionAudit| (0u64, r.audit_id_bytes),
-            |r: &ResolutionAudit| AuditCursor {
-                ts: r.created_at_unix_nanos,
-                audit_id: r.audit_id_bytes,
+            |r: &ResolutionAuditView| (0u64, r.audit.audit_id_bytes),
+            |r: &ResolutionAuditView| AuditCursor {
+                ts: r.audit.created_at_unix_nanos,
+                audit_id: r.audit.audit_id_bytes,
             },
         );
         Ok((AuditPage::Resolution { rows, next: None }, next_positions))
@@ -540,6 +541,8 @@ fn page_to_json(page: &AuditPage, next_cursor: Option<&str>) -> String {
                 if i > 0 {
                     out.push(',');
                 }
+                let candidate_name = r.candidate_name.as_deref();
+                let r = &r.audit;
                 let resolved = match &r.resolved_entity_bytes {
                     Some(b) => format!("\"{}\"", hex_encode(b)),
                     None => "null".to_string(),
@@ -550,7 +553,7 @@ fn page_to_json(page: &AuditPage, next_cursor: Option<&str>) -> String {
                      \"resolved_entity\":{re},\"outcome\":{oc},\"confidence\":{cf},\
                      \"created_at_unix_nanos\":{ct},\"candidates_blob\":\"{cb}\"}}",
                     aid = hex_encode(&r.audit_id_bytes),
-                    cn = json_string(&r.candidate_name),
+                    cn = candidate_name.map_or_else(|| "null".to_string(), json_string),
                     et = r.entity_type_id,
                     re = resolved,
                     oc = r.outcome,

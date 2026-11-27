@@ -1240,7 +1240,7 @@ mod tests {
 
         // The survivor's row gained nothing: a read of it unions the
         // merged entity's mentions instead.
-        assert_eq!(alice_after.canonical_name, "Alice");
+        assert_eq!(alice_after.canonical_name.as_deref(), Some("Alice"));
         let resolved = entity_get_resolved(&rtxn, &keys(), alyss.id)
             .unwrap()
             .unwrap();
@@ -1394,12 +1394,12 @@ mod tests {
         // The survivor renders from its own mentions alone again: it
         // never folded anything, so there is nothing to have been
         // stripped and nothing left behind either.
-        assert_eq!(alice_after.canonical_name, "Alice");
+        assert_eq!(alice_after.canonical_name.as_deref(), Some("Alice"));
         assert!(
             !alice_after.aliases.iter().any(|a| a == "Alyss"),
             "the merged entity's spelling is no longer unioned into the survivor"
         );
-        assert_eq!(alyss_after.canonical_name, "Alyss");
+        assert_eq!(alyss_after.canonical_name.as_deref(), Some("Alyss"));
 
         // Alyss is reachable by its own name again.
         assert_eq!(

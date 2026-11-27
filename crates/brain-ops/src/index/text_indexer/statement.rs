@@ -592,10 +592,15 @@ pub fn upsert_op_from_statement(
         row.value().session_id
     };
 
+    // An unnamed subject has no string to index against, so the statement
+    // stays out of the lexical index — the rule the rebuild path applies too,
+    // so a live index and a rebuilt one hold the same documents.
+    let subject_canonical_name = subject.canonical_name?;
+
     Some(StatementTextOp::Upsert {
         namespace,
         id: statement.id,
-        subject_canonical_name: subject.canonical_name,
+        subject_canonical_name,
         predicate_id: u64::from(predicate.id.raw()),
         predicate_name: predicate.name,
         object_text,
@@ -673,7 +678,8 @@ pub async fn dispatch_statement_text_upsert(
 /// Project a `StatementObject` to the text representation indexed
 /// in `statements.tantivy/`:
 ///
-/// - Entity → that entity's `canonical_name`.
+/// - Entity → that entity's `canonical_name`; empty when it is unnamed
+///   (nothing to index, as for a blob).
 /// - Value(Text) → the literal string.
 /// - Value(Integer / Float / Bool / UnixNanos) → stringified value.
 /// - Value(Blob) → empty (not text-indexable).
@@ -688,7 +694,7 @@ fn object_text_for_index(
         StatementObject::Entity(id) => brain_metadata::entity::ops::entity_get(rtxn, keys, *id)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name)
+            .and_then(|e| e.canonical_name)
             .unwrap_or_default(),
         StatementObject::Value(StatementValue::Text(s)) => s.clone(),
         StatementObject::Value(StatementValue::Integer(n)) => n.to_string(),

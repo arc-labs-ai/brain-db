@@ -380,11 +380,44 @@ impl Fixture {
         self.entity_hnsw.read().len()
     }
 
-    /// Every per-mention resolution audit row, in no particular order.
-    fn resolution_audit_rows(&self) -> Vec<ResolutionAudit> {
+    /// Every per-mention resolution audit row, in no particular order, with
+    /// its sealed surface opened through the store's keys — the only way a
+    /// surface can be read back.
+    fn resolution_audit_rows(&self) -> Vec<AuditRow> {
+        let keys = self.metadata.entity_keys().unwrap();
         let rtxn = self.metadata.read_txn().unwrap();
         let t = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
-        t.iter().unwrap().map(|r| r.unwrap().1.value()).collect()
+        t.iter()
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                let (namespace_id, space_id_bytes, _) = k.value();
+                let row = v.value();
+                let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
+                let candidate_name = row
+                    .open_candidate(keys, scope)
+                    .expect("the writing subject's key is live")
+                    .map(|name| name.to_string());
+                AuditRow {
+                    row,
+                    candidate_name,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A resolution audit row with its surface opened.
+#[derive(Debug)]
+struct AuditRow {
+    row: ResolutionAudit,
+    candidate_name: Option<String>,
+}
+
+impl std::ops::Deref for AuditRow {
+    type Target = ResolutionAudit;
+    fn deref(&self) -> &ResolutionAudit {
+        &self.row
     }
 }
 
@@ -600,7 +633,7 @@ async fn created_mention_writes_a_resolution_audit_row() {
     let rows = fixture.resolution_audit_rows();
     assert_eq!(rows.len(), 1, "exactly one resolution row: {rows:?}");
     let row = &rows[0];
-    assert_eq!(row.candidate_name, BILLING_TEAM);
+    assert_eq!(row.candidate_name.as_deref(), Some(BILLING_TEAM));
     assert_eq!(row.outcome, resolution_outcome::CREATED);
     assert_eq!(row.resolved_entity(), Some(minted));
     assert!(
@@ -626,7 +659,7 @@ async fn exact_reresolution_appends_a_row_preserving_history() {
     let mut rows = fixture.resolution_audit_rows();
     assert_eq!(rows.len(), 2, "two resolutions, two rows: {rows:?}");
     for r in &rows {
-        assert_eq!(r.candidate_name, BILLING_TEAM);
+        assert_eq!(r.candidate_name.as_deref(), Some(BILLING_TEAM));
         assert_eq!(r.resolved_entity(), Some(entity));
     }
     // Order is audit-id (time) ordered on insert; sort by outcome to assert
@@ -662,14 +695,17 @@ async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
         .iter()
         .find(|r| r.outcome == resolution_outcome::CREATED)
         .expect("the first surface mints an entity");
-    assert_eq!(created.candidate_name, BILLING_TEAM);
+    assert_eq!(created.candidate_name.as_deref(), Some(BILLING_TEAM));
     assert_eq!(created.resolved_entity(), Some(entity));
 
     let folded = rows
         .iter()
         .find(|r| r.outcome == resolution_outcome::TIER_4_LLM)
         .expect("the paraphrase is confirmed by the disambiguator");
-    assert_eq!(folded.candidate_name, BILLING_PLATFORM_TEAM);
+    assert_eq!(
+        folded.candidate_name.as_deref(),
+        Some(BILLING_PLATFORM_TEAM)
+    );
     assert_eq!(folded.resolved_entity(), Some(entity));
     assert!(
         (folded.confidence - 0.95).abs() < 1e-4,
@@ -718,7 +754,8 @@ async fn cross_type_exact_reuse_writes_one_tier1_row() {
     let reuse_rows: Vec<_> = rows
         .iter()
         .filter(|r| {
-            r.candidate_name == BILLING_TEAM && r.outcome == resolution_outcome::TIER_1_EXACT
+            r.candidate_name.as_deref() == Some(BILLING_TEAM)
+                && r.outcome == resolution_outcome::TIER_1_EXACT
         })
         .collect();
     assert_eq!(

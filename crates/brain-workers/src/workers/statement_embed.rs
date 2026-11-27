@@ -607,7 +607,10 @@ fn render_bridge_questions(
     let Some(predicate) = predicate_get(rtxn, s.predicate).ok().flatten() else {
         return Vec::new();
     };
-    let subj = subject.canonical_name;
+    // An unnamed subject has no surface to ask a question about.
+    let Some(subj) = subject.canonical_name else {
+        return Vec::new();
+    };
     // Predicate names are snake/compound; render as spaced words so the
     // question reads naturally ("works_at" → "works at").
     let pred = predicate.name.replace(['_', '-'], " ");
@@ -648,7 +651,8 @@ fn render_bridge_questions(
 }
 
 /// Render a statement object to natural text for a bridge question, or `None`
-/// when it has no readable surface (a memory/statement reference). Reuses the
+/// when it has no readable surface (a memory/statement reference, or an
+/// entity that is gone or unnamed). Reuses the
 /// same entity-name / value rendering as the durable statement-embed text so
 /// the subject-slot question reads the object the same way the object-slot
 /// question reads the subject.
@@ -661,7 +665,7 @@ fn render_object_text(
         StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
-            .map(|e| e.canonical_name),
+            .and_then(|e| e.canonical_name),
         StatementObject::Value(v) => Some(render_statement_value(v)),
         StatementObject::Memory(_) | StatementObject::Statement(_) => None,
     }

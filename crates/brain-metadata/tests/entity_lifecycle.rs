@@ -239,7 +239,8 @@ fn two_spellings_that_normalise_alike_are_one_entity() {
     let rtxn = db.read_txn().unwrap();
     let rendered = entity_get(&rtxn, keys.as_ref(), a).unwrap().unwrap();
     assert_eq!(
-        rendered.canonical_name, "The Phoenix Project",
+        rendered.canonical_name.as_deref(),
+        Some("The Phoenix Project"),
         "the earliest mention supplies the displayed name"
     );
     assert!(
@@ -343,12 +344,12 @@ fn erasing_the_only_contributor_leaves_the_entity_unnamed_then_collects_it() {
             entity_identity_get(&rtxn, id).unwrap().is_some(),
             "and the row is still there, which is what makes it a key claim"
         );
-        assert!(
+        assert_eq!(
             entity_get(&rtxn, erased.as_ref(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name
-                .is_empty(),
+                .canonical_name,
+            None,
             "a read returns the entity unnamed rather than failing"
         );
     }
@@ -427,8 +428,9 @@ fn erasing_one_of_several_contributors_moves_the_name_to_the_earliest_survivor()
             entity_get(&rtxn, keys.as_ref(), id)
                 .unwrap()
                 .unwrap()
-                .canonical_name,
-            "Acme Corporation",
+                .canonical_name
+                .as_deref(),
+            Some("Acme Corporation"),
             "before the erasure the first namer's spelling is the displayed one"
         );
     }
@@ -448,8 +450,9 @@ fn erasing_one_of_several_contributors_moves_the_name_to_the_earliest_survivor()
         entity_get(&rtxn, erased.as_ref(), id)
             .unwrap()
             .unwrap()
-            .canonical_name,
-        "acme corporation",
+            .canonical_name
+            .as_deref(),
+        Some("acme corporation"),
         "the earliest SURVIVING mention now supplies the name"
     );
     assert_eq!(
@@ -641,9 +644,43 @@ fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsuppor
 
     let rtxn = db.read_txn().unwrap();
     let rendered = entity_get(&rtxn, erased.as_ref(), id).unwrap().unwrap();
-    assert!(
-        rendered.canonical_name.is_empty(),
+    assert_eq!(
+        rendered.canonical_name, None,
         "the citation resolves, to an unnamed entity"
+    );
+    assert_eq!(
+        rendered.created_at_unix_nanos, None,
+        "an unnamed entity claims no creation time: the identity row records none"
+    );
+
+    // Beside it, an entity whose readable mention legitimately spells `""`.
+    // It is named — with the empty string — and must not read as the
+    // unnamed entity above, which is exactly what a `""` sentinel conflated.
+    let (_empty_dir, empty_db, empty_keys) = store(&[alice()]);
+    let empty_id = EntityId::new();
+    let wtxn = empty_db.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        empty_keys.as_ref(),
+        scope(),
+        empty_id,
+        person(),
+        &mention(alice(), 8, NOW, ""),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    let empty_rtxn = empty_db.read_txn().unwrap();
+    let named_empty = entity_get(&empty_rtxn, empty_keys.as_ref(), empty_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        named_empty.canonical_name.as_deref(),
+        Some(""),
+        "a mention spelling the empty string names the entity"
+    );
+    assert_ne!(
+        named_empty.canonical_name, rendered.canonical_name,
+        "an empty name and no name are different answers"
     );
     let s = statement_get(&rtxn, statement_id).unwrap().unwrap();
     assert_eq!(

@@ -218,7 +218,8 @@ pub struct EntityUpdatedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
+    /// `None` when the entity renders unnamed.
+    pub canonical_name: Option<String>,
     pub embedding_version_changed: bool,
 }
 
@@ -226,8 +227,10 @@ pub struct EntityUpdatedEvent {
 pub struct EntityRenamedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
-    pub old_canonical_name: String,
-    pub new_canonical_name: String,
+    /// The name a read rendered before and after the rename; `None` where
+    /// the entity rendered unnamed.
+    pub old_canonical_name: Option<String>,
+    pub new_canonical_name: Option<String>,
     pub old_moved_to_alias: bool,
 }
 

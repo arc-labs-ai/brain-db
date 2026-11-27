@@ -164,9 +164,9 @@ pub(crate) fn fetch_enrichment_for(
                     SubjectRef::Entity(eid) => entity_get(rtxn, keys, eid)
                         .ok()
                         .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default(),
-                    _ => "(ambiguous)".to_string(),
+                        .and_then(|e| e.canonical_name),
+                    // A memory or pending subject has no entity name.
+                    _ => None,
                 };
                 let predicate = predicate_get(rtxn, stmt.predicate)
                     .ok()
@@ -177,24 +177,23 @@ pub(crate) fn fetch_enrichment_for(
                     brain_core::StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
                         .ok()
                         .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default(),
+                        .and_then(|e| e.canonical_name),
                     // Render the inner value, not its Debug form: a bare
                     // `Text("acceptance")` wrapper must never leak into the
                     // client-facing enrichment label (or the eval report).
-                    brain_core::StatementObject::Value(v) => match v {
+                    brain_core::StatementObject::Value(v) => Some(match v {
                         brain_core::StatementValue::Text(s) => s.clone(),
                         brain_core::StatementValue::Integer(n) => n.to_string(),
                         brain_core::StatementValue::Float(f) => f.to_string(),
                         brain_core::StatementValue::Bool(b) => b.to_string(),
                         brain_core::StatementValue::UnixNanos(t) => t.to_string(),
                         brain_core::StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
-                    },
+                    }),
                     brain_core::StatementObject::Memory(mid) => {
-                        format!("memory:{:x?}", mid.to_be_bytes())
+                        Some(format!("memory:{:x?}", mid.to_be_bytes()))
                     }
                     brain_core::StatementObject::Statement(sid) => {
-                        format!("statement:{:x?}", sid.to_bytes())
+                        Some(format!("statement:{:x?}", sid.to_bytes()))
                     }
                 };
                 // The object's identity, not just its rendering. A literal
@@ -279,13 +278,11 @@ pub(crate) fn fetch_enrichment_for(
                     let from_name = entity_get(rtxn, keys, from_id)
                         .ok()
                         .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default();
+                        .and_then(|e| e.canonical_name);
                     let to_name = entity_get(rtxn, keys, to_id)
                         .ok()
                         .flatten()
-                        .map(|e| e.canonical_name)
-                        .unwrap_or_default();
+                        .and_then(|e| e.canonical_name);
                     all_rels.push((
                         data.created_at_unix_nanos,
                         EnrichedRelation {
@@ -590,7 +587,7 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert!(is_empty(&out[0]), "unknown id 1: {:?}", out[0]);
         assert_eq!(out[1].entities.len(), 1, "the one resolving id");
-        assert_eq!(out[1].entities[0].name, "Priya");
+        assert_eq!(out[1].entities[0].name.as_deref(), Some("Priya"));
         assert!(is_empty(&out[2]), "unknown id 3: {:?}", out[2]);
     }
 
@@ -605,12 +602,12 @@ mod tests {
         mention(&db, mem(2), "Sam");
 
         let forward = fetch(&db, &[mem(1), mem(2)]);
-        assert_eq!(forward[0].entities[0].name, "Priya");
-        assert_eq!(forward[1].entities[0].name, "Sam");
+        assert_eq!(forward[0].entities[0].name.as_deref(), Some("Priya"));
+        assert_eq!(forward[1].entities[0].name.as_deref(), Some("Sam"));
 
         let reversed = fetch(&db, &[mem(2), mem(1)]);
-        assert_eq!(reversed[0].entities[0].name, "Sam");
-        assert_eq!(reversed[1].entities[0].name, "Priya");
+        assert_eq!(reversed[0].entities[0].name.as_deref(), Some("Sam"));
+        assert_eq!(reversed[1].entities[0].name.as_deref(), Some("Priya"));
     }
 
     /// Repeated ids are NOT deduplicated — one entry per input slot, even
@@ -628,7 +625,7 @@ mod tests {
         assert_eq!(out.len(), 3, "one entry per slot, not per distinct id");
         for g in &out {
             assert_eq!(g.entities.len(), 1);
-            assert_eq!(g.entities[0].name, "Priya");
+            assert_eq!(g.entities[0].name.as_deref(), Some("Priya"));
         }
     }
 
@@ -650,7 +647,7 @@ mod tests {
             "only the resolvable mention survives: {:?}",
             out[0].entities
         );
-        assert_eq!(out[0].entities[0].name, "Priya");
+        assert_eq!(out[0].entities[0].name.as_deref(), Some("Priya"));
     }
 
     /// The entity list is capped at 16. A memory that mentions more has
@@ -680,8 +677,8 @@ mod tests {
 
         let out = fetch(&db, &[mem(1), mem(2)]);
         assert_eq!(out[0].entities.len(), 1);
-        assert_eq!(out[0].entities[0].name, "Priya");
+        assert_eq!(out[0].entities[0].name.as_deref(), Some("Priya"));
         assert_eq!(out[1].entities.len(), 1);
-        assert_eq!(out[1].entities[0].name, "Sam");
+        assert_eq!(out[1].entities[0].name.as_deref(), Some("Sam"));
     }
 }

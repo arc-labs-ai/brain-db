@@ -119,7 +119,9 @@ fn main() {
         )
         .unwrap_or_default();
         for e in ents {
-            println!("  [{tname}] {}", e.canonical_name);
+            // This dump's own placeholder; the projection carries `None`.
+            let name = e.canonical_name.as_deref().unwrap_or("(unnamed)");
+            println!("  [{tname}] {name}");
         }
     }
 

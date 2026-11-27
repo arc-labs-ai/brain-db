@@ -81,6 +81,11 @@ pub enum EntityOpError {
     #[error("entity {0:?} not found")]
     NotFound(EntityId),
 
+    /// A write was handed an entity that renders unnamed: there is no
+    /// spelling to file as its mention.
+    #[error("entity {0:?} is unnamed; there is no spelling to record")]
+    Unnamed(EntityId),
+
     /// The `merged_into` redirect chain starting at this entity exceeded
     /// [`MERGE_REDIRECT_MAX_HOPS`] — a corrupted cycle. Fail-stop.
     #[error("entity {0:?} merge-redirect chain exceeds the hop cap (cycle?)")]
@@ -843,15 +848,16 @@ pub fn entity_resolve_scored(
                 let Some(entity) = entity_get(rtxn, keys, cand)? else {
                     continue;
                 };
-                if entity.canonical_name.is_empty() {
+                // An unnamed entity has no spelling to score against.
+                let Some(cand_name) = entity.canonical_name.as_deref() else {
                     continue;
-                }
+                };
                 let score = jaccard(&query_trigrams, &trigrams_of_entity(&entity));
                 if score >= READ_RESOLVE_TRIGRAM_FLOOR {
                     raise(cand, score, &mut best);
                 }
                 if !surface_tokens.is_empty() {
-                    let cand_norm = normalize_name(&entity.canonical_name);
+                    let cand_norm = normalize_name(cand_name);
                     let cand_tokens: HashSet<&str> = cand_norm
                         .split_whitespace()
                         .filter(|t| !t.is_empty())
@@ -1094,10 +1100,10 @@ pub fn entity_iter_all_live(
 ///
 /// The third column replaces the row's old `created_at`: an identity row
 /// carries no timestamp, so the grace window is measured from the
-/// earliest mention that is still readable. An entity with no readable
-/// mention yields `0` and is therefore always past any window — which is
-/// the right answer, because it is also a collection candidate.
-pub type EntityGcCandidate = (EntityId, RowScope, u64);
+/// earliest mention that is still readable. `None` when no mention is
+/// readable: the entity has no age to measure, and what that means for
+/// eligibility is the sweeper's decision, not a number chosen here.
+pub type EntityGcCandidate = (EntityId, RowScope, Option<u64>);
 
 /// Scan every live (non-tombstoned) entity, yielding the columns the
 /// entity-GC sweeper needs to test eligibility. O(N) over the primary
@@ -1119,8 +1125,7 @@ pub fn entity_iter_live_for_gc(
     }
     let mut out = Vec::with_capacity(ids.len());
     for (id, scope) in ids {
-        let first =
-            entity_rendered_name(rtxn, keys, id)?.map_or(0, |n| n.first_recorded_at_unix_nanos);
+        let first = entity_rendered_name(rtxn, keys, id)?.map(|n| n.first_recorded_at_unix_nanos);
         out.push((id, scope, first));
     }
     Ok(out)
@@ -1476,7 +1481,8 @@ pub fn entity_put(
 /// create is the one place a caller supplies both halves at once.
 ///
 /// # Errors
-/// As [`entity_put`].
+/// [`EntityOpError::Unnamed`] if `entity` has no `canonical_name`: an
+/// unnamed entity has no spelling to file. Otherwise as [`entity_put`].
 #[allow(clippy::too_many_arguments)]
 pub fn entity_put_named(
     wtxn: &WriteTransaction,
@@ -1488,13 +1494,16 @@ pub fn entity_put_named(
     memory_id: MemoryId,
     recorded_at_unix_nanos: u64,
 ) -> Result<(), EntityOpError> {
+    let Some(spelling) = entity.canonical_name.clone() else {
+        return Err(EntityOpError::Unnamed(entity.id));
+    };
     let mention = MentionWrite {
         subject,
         session,
         memory_id,
         recorded_at_unix_nanos,
         payload: MentionPayload {
-            spelling: entity.canonical_name.clone(),
+            spelling,
             attributes: entity.attributes.as_bytes().to_vec(),
         },
     };
