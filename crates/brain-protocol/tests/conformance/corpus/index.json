@@ -504,6 +504,48 @@
     "payload_len": 100
   },
   {
+    "name": "req_embed_credential_put",
+    "opcode": "0x007A",
+    "kind": "request",
+    "payload_len": 74
+  },
+  {
+    "name": "resp_embed_credential_put",
+    "opcode": "0x00FA",
+    "kind": "response",
+    "payload_len": 178
+  },
+  {
+    "name": "req_embed_credential_get",
+    "opcode": "0x007B",
+    "kind": "request",
+    "payload_len": 1
+  },
+  {
+    "name": "resp_embed_credential_get",
+    "opcode": "0x00FB",
+    "kind": "response",
+    "payload_len": 182
+  },
+  {
+    "name": "resp_embed_credential_get_absent",
+    "opcode": "0x00FB",
+    "kind": "response",
+    "payload_len": 13
+  },
+  {
+    "name": "req_embed_credential_delete",
+    "opcode": "0x007C",
+    "kind": "request",
+    "payload_len": 29
+  },
+  {
+    "name": "resp_embed_credential_delete",
+    "opcode": "0x00FC",
+    "kind": "response",
+    "payload_len": 10
+  },
+  {
     "name": "resp_get_capabilities",
     "opcode": "0x00B2",
     "kind": "response",

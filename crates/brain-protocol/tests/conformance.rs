@@ -44,6 +44,11 @@ use brain_protocol::error::{ErrorCategory, ErrorCode};
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
 };
+use brain_protocol::ops::embed_credential::{
+    EmbedCredentialDeleteRequest, EmbedCredentialDeleteResponse, EmbedCredentialGetRequest,
+    EmbedCredentialGetResponse, EmbedCredentialPutRequest, EmbedCredentialPutResponse,
+    EmbedCredentialView,
+};
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
@@ -2212,6 +2217,111 @@ fn corpus() -> Vec<Case> {
         &llm_credential_verify_resp,
     ));
 
+    // ---- Tenant embedding credentials (0x007A-0x007C) ----
+    //
+    // Deliberately parallel to the LLM credential vectors above, field for
+    // field, so that a diff between the two families shows only what the
+    // contract actually differs on: an embedding credential carries no `kind`
+    // and no `base_url`, carries no `model` on the way *in*, and answers with
+    // a `vector_space` and a registration `probe`.
+    //
+    // The absent `model` on the request is the safety property. A shard's
+    // HNSW holds vectors from one embedding model and hosts many tenants, so
+    // a tenant names a provider registry entry and the operator's entry fixes
+    // the model, the width and the vector space.
+    //
+    // Like the LLM PUT, this golden pins a plaintext `api_key`: a key crosses
+    // the wire exactly once, in this one frame, which is why the op refuses a
+    // connection whose transport does not protect its contents. The value is
+    // obviously a fixture, and the response's `fingerprint` is its last four
+    // characters — that is the whole of what a read ever gives back.
+    let embed_credential_put_req = EmbedCredentialPutRequest {
+        provider: "house-openai".into(),
+        api_key: "not-a-real-key".into(),
+        request_id: RID,
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_embed_credential_put",
+        RequestBody::EmbedCredentialPut(embed_credential_put_req.clone()),
+        &embed_credential_put_req,
+    ));
+    // `probe` is `Ok` because that is the only outcome a PUT *response* can
+    // carry. Registration measures the vector space from the rows the
+    // provider returns, so a probe that was refused or that reached nobody
+    // never produces a response at all: the first is condemned and the second
+    // measured no space. `vector_space` is the recorded `measured:` identity
+    // of the shard's index, and acceptance means the tenant's endpoint was
+    // measured into that same space.
+    let embed_credential_put_resp = EmbedCredentialPutResponse {
+        provider: "house-openai".into(),
+        model: "text-embedding-3-small".into(),
+        vector_space: "measured:00000000000000000000000000000001".into(),
+        fingerprint: "\u{2026}-key".into(),
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        replaced: false,
+        probe: VerifyOutcome::Ok,
+    };
+    cases.push(resp_case(
+        "resp_embed_credential_put",
+        ResponseBody::EmbedCredentialPut(embed_credential_put_resp.clone()),
+        &embed_credential_put_resp,
+    ));
+
+    let embed_credential_get_req = EmbedCredentialGetRequest { act_as: None };
+    cases.push(req_case(
+        "req_embed_credential_get",
+        RequestBody::EmbedCredentialGet(embed_credential_get_req.clone()),
+        &embed_credential_get_req,
+    ));
+    // The populated arm. `inherited` is `true` because an embedding
+    // credential is only ever written at the namespace base, so a caller
+    // reading from a space resolves the namespace's key rather than one of
+    // its own — and must know that before revoking it, since the revocation
+    // takes the key away from every other space too.
+    let embed_credential_get_resp = EmbedCredentialGetResponse {
+        credential: Some(EmbedCredentialView {
+            provider: "house-openai".into(),
+            model: "text-embedding-3-small".into(),
+            vector_space: "measured:00000000000000000000000000000001".into(),
+            fingerprint: "\u{2026}-key".into(),
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            inherited: true,
+        }),
+    };
+    cases.push(resp_case(
+        "resp_embed_credential_get",
+        ResponseBody::EmbedCredentialGet(embed_credential_get_resp.clone()),
+        &embed_credential_get_resp,
+    ));
+    // The empty arm pinned separately: a namespace that has registered no
+    // embedding key is the state every namespace starts in, and the server's
+    // `credential` field is not `skip_serializing_if`, so the key is present
+    // and its value is an explicit CBOR null. A client that omits the key
+    // instead encodes different bytes.
+    let embed_credential_get_resp_empty = EmbedCredentialGetResponse { credential: None };
+    cases.push(resp_case(
+        "resp_embed_credential_get_absent",
+        ResponseBody::EmbedCredentialGet(embed_credential_get_resp_empty.clone()),
+        &embed_credential_get_resp_empty,
+    ));
+
+    let embed_credential_delete_req = EmbedCredentialDeleteRequest {
+        request_id: RID,
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_embed_credential_delete",
+        RequestBody::EmbedCredentialDelete(embed_credential_delete_req.clone()),
+        &embed_credential_delete_req,
+    ));
+    let embed_credential_delete_resp = EmbedCredentialDeleteResponse { existed: true };
+    cases.push(resp_case(
+        "resp_embed_credential_delete",
+        ResponseBody::EmbedCredentialDelete(embed_credential_delete_resp.clone()),
+        &embed_credential_delete_resp,
+    ));
+
     // ---- Capabilities + subscription event ----
     cases.push(resp_case(
         "resp_get_capabilities",
@@ -4111,6 +4221,15 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("registry.session_list_resp", Opcode::SessionListResp),
         ("registry.session_delete", Opcode::SessionDeleteReq),
         ("registry.session_delete_resp", Opcode::SessionDeleteResp),
+        ("credential.embed_put", Opcode::EmbedCredentialPutReq),
+        ("credential.embed_put_resp", Opcode::EmbedCredentialPutResp),
+        ("credential.embed_get", Opcode::EmbedCredentialGetReq),
+        ("credential.embed_get_resp", Opcode::EmbedCredentialGetResp),
+        ("credential.embed_delete", Opcode::EmbedCredentialDeleteReq),
+        (
+            "credential.embed_delete_resp",
+            Opcode::EmbedCredentialDeleteResp,
+        ),
         ("subscribe.event", Opcode::SubscribeEvent),
         ("keepalive.pong", Opcode::Pong),
         ("keepalive.server_ping", Opcode::ServerPing),
