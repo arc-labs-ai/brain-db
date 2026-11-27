@@ -6863,12 +6863,9 @@ mod tests {
         });
     }
 
-    /// Spawn config for tests that run without real model files. The
-    /// stub dispatcher fakes embeddings; rerank is turned off because
-    /// no cross-encoder weights exist in the test environment, and an
-    /// enabled-but-missing reranker is a hard spawn failure by design.
+    /// Spawn config with fixture keys, stub embeddings and reranking disabled.
     fn stub_spawn_config(dir: impl Into<std::path::PathBuf>) -> ShardSpawnConfig {
-        let mut cfg = ShardSpawnConfig::new(dir, stub_dispatcher());
+        let mut cfg = ShardSpawnConfig::new(dir, stub_dispatcher()).with_fixture_key_sources();
         cfg.rerank.enabled = false;
         cfg
     }
@@ -7516,8 +7513,19 @@ mod tests {
         use brain_storage::wal::payload::{EncodePayload, WalPayload};
         use brain_storage::wal::record::Lsn;
 
+        let memory_id = MemoryId::pack(namespace.raw(), slot, 1);
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+            Some(&keys),
+            brain_metadata::RowScope::new(namespace, SpaceId::default()),
+            memory_id,
+            None,
+            "hello",
+            &[],
+        )
+        .expect("seal the fixture text under its memory and tenant binding");
         let payload = EncodePayload {
-            memory_id: MemoryId::pack(namespace.raw(), slot, 1),
+            memory_id,
             request_id: [1u8; 16].into(),
             space_id: SpaceId::default(),
             namespace_id: namespace,
@@ -7525,12 +7533,10 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: [0xAB; 16],
-            // Opaque bytes standing in for the seal the encode path made.
-            // Replay copies ciphertext; it never opens it.
-            sealed_text: vec![0xAA; 48],
-            text_len: 5,
-            sealed_vector: Vec::new(),
-            vector_dims: 0,
+            sealed_text: sealed.sealed_text,
+            text_len: sealed.text_len,
+            sealed_vector: sealed.sealed_vector,
+            vector_dims: sealed.vector_dims,
             edges: Vec::new(),
             request_hash: [0; 32],
             response_payload: Vec::new(),
@@ -7581,6 +7587,19 @@ mod tests {
             !holds_memory(fixture.stores.shared(), memory_id),
             "and NOT in the shard store: a row there is present in a file no tenant read \
              resolves through, and looks exactly like a namespace with no rows",
+        );
+
+        let txn = tenant.read_txn().expect("tenant read transaction");
+        let text = brain_metadata::tables::memory_payload::TextReader::open(
+            &txn,
+            tenant.subject_keys(),
+            brain_metadata::RowScope::new(namespace, brain_core::SpaceId::default()),
+        )
+        .expect("open the tenant's sealed text table");
+        assert_eq!(
+            text.get_string(memory_id).expect("open the replayed text"),
+            Some("hello".to_owned()),
+            "the tenant read must recover the payload bound to this memory",
         );
     }
 
