@@ -24,13 +24,16 @@ use std::sync::Arc;
 
 use brain_core::{
     Cardinality, EntityId, EntityType, EntityTypeId, ExtractorId, MemoryId, Relation, RelationId,
-    RelationTypeId, SessionId,
+    RelationTypeId, SessionId, Statement, StatementId, StatementKind, StatementObject,
+    StatementValue, SubjectRef,
 };
 use brain_crypto::{
     generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
 };
 use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::relation::types::relation_type_intern;
+use brain_metadata::schema::predicate::predicate_intern;
+use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::tables::entity_mention::{MentionAad, ENTITY_MENTIONS_TABLE};
 use brain_metadata::tables::fingerprint::{
     content_hash, dedup_mac, ensure_dedup_mac, fingerprint_key, FingerprintEntry,
@@ -629,6 +632,111 @@ fn phase_1_names_the_citations_on_a_row_that_survives_it() {
         Some((from, to)),
         "a graph edge is still an edge",
     );
+}
+
+/// A claim asserted by `by`, about `subject`, naming `value` as its object.
+fn claim(
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+    value: &str,
+    by: Option<SubjectId>,
+) -> Statement {
+    let mut s = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Fact,
+        SubjectRef::Entity(subject),
+        predicate,
+        StatementObject::Value(StatementValue::Text(value.into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
+        0.9,
+        brain_core::EvidenceRef::Inline(Box::default()),
+        ExtractorId::from(0),
+        NOW,
+        1,
+    );
+    s.asserted_by = by;
+    s
+}
+
+#[test]
+fn phase_1_unnames_the_statements_an_erased_subject_asserted() {
+    // A claim carries the id of the end user whose memory asserted it, in the
+    // clear, and nothing under that user's key. Erasure cannot make the claim
+    // unreadable, so what it owes is that no surviving row still names the
+    // erased person.
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob()]);
+    let (_dir, db) = store(&keys);
+    let subject = name_it(&db, &keys, alice(), 1, NOW, "Priya Patel");
+    let predicate = {
+        let wtxn = db.write_txn().unwrap();
+        let id = predicate_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            "likes",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    };
+    let write = |value: &str, by: Option<SubjectId>| -> StatementId {
+        let s = claim(subject, predicate, value, by);
+        let wtxn = db.write_txn().unwrap();
+        let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        wtxn.commit().unwrap();
+        id
+    };
+    let alices = write("tea", Some(alice()));
+    let alices_too = write("coffee", Some(alice()));
+    let bobs = write("juice", Some(bob()));
+    let nobodys = write("water", None);
+    let asserted_by = |id: StatementId| {
+        let rtxn = db.read_txn().unwrap();
+        statement_get(&rtxn, id)
+            .unwrap()
+            .expect("row stored")
+            .asserted_by
+    };
+    assert_eq!(asserted_by(alices), Some(alice()), "the write named her");
+
+    let report = subject_erase_phase1(&db, keys.as_ref(), &d.signer, scope(), alice(), AT_MS)
+        .expect("phase 1");
+
+    assert_eq!(asserted_by(alices), None, "no row names the erased subject");
+    assert_eq!(asserted_by(alices_too), None);
+    assert_eq!(report.live_store.statements_unnamed, 2);
+    assert_eq!(
+        asserted_by(bobs),
+        Some(bob()),
+        "another subject's claim is untouched"
+    );
+    assert_eq!(asserted_by(nobodys), None);
+    {
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            statement_get(&rtxn, alices).unwrap().is_some(),
+            "the claim itself stays: only its attribution goes"
+        );
+    }
+
+    // A resumed run finds nothing left to name.
+    let again = subject_erase_phase1_live_store(
+        &db.write_txn().unwrap(),
+        None,
+        keys.as_ref(),
+        scope(),
+        alice(),
+    )
+    .expect("the live-store half is idempotent");
+    assert_eq!(again.statements_unnamed, 0);
 }
 
 #[test]

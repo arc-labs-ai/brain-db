@@ -225,6 +225,7 @@ struct EraseReply {
     relation_rows_removed: u64,
     relation_rows_unattributed: u64,
     memory_rows_unnamed: u64,
+    statement_rows_unnamed: u64,
     properties_dropped: u64,
     citations_dropped: u64,
     dedup_entries_dropped: u64,
@@ -439,6 +440,7 @@ pub async fn erase(
         relation_rows_removed: counts.relation_rows_removed,
         relation_rows_unattributed: counts.relation_rows_unattributed,
         memory_rows_unnamed: counts.memory_rows_unnamed,
+        statement_rows_unnamed: counts.statement_rows_unnamed,
         properties_dropped: counts.properties_dropped,
         citations_dropped: counts.citations_dropped,
         dedup_entries_dropped: counts.dedup_entries_dropped,
@@ -649,6 +651,7 @@ fn fold(counts: &mut ErasureCounts, live: &LiveStoreReport) {
     counts.entity_rows_orphaned += live.entity.orphaned.len() as u64;
     counts.relation_rows_unattributed += live.rows_unattributed as u64;
     counts.memory_rows_unnamed += live.memories_unnamed as u64;
+    counts.statement_rows_unnamed += live.statements_unnamed as u64;
     counts.properties_dropped += live.properties_dropped as u64;
     counts.citations_dropped += live.citations_dropped as u64;
     counts.dedup_entries_dropped += live.dedup_entries_dropped as u64;
@@ -780,6 +783,7 @@ mod tests {
             relation_rows_removed: 0,
             relation_rows_unattributed: 0,
             memory_rows_unnamed: 0,
+            statement_rows_unnamed: 0,
             properties_dropped: 0,
             citations_dropped: 0,
             dedup_entries_dropped: 0,
@@ -802,5 +806,20 @@ mod tests {
         fold(&mut c, &a);
         fold(&mut c, &b);
         assert_eq!(c.memory_rows_unnamed, 5);
+    }
+    #[test]
+    fn a_folded_report_sums_the_statement_rows_it_unnamed() {
+        let mut c = ErasureCounts::default();
+        let a = LiveStoreReport {
+            statements_unnamed: 4,
+            ..LiveStoreReport::default()
+        };
+        let b = LiveStoreReport {
+            statements_unnamed: 1,
+            ..LiveStoreReport::default()
+        };
+        fold(&mut c, &a);
+        fold(&mut c, &b);
+        assert_eq!(c.statement_rows_unnamed, 5);
     }
 }
