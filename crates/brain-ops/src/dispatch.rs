@@ -458,8 +458,9 @@ pub async fn dispatch(
         // inline rather than on the HTTP admin listener the substrate admin
         // range is routed to. Three of them (merge list / approve / reject)
         // are scoped to the caller's own `(namespace, space)`. The
-        // contradiction listing is NOT: it is deployment-wide, on purpose —
-        // see `handle_list_pending_contradictions`.
+        // contradiction listing is NOT: it takes no scope, and as wired it
+        // reads only the shard store, which holds no tenant rows — see
+        // `handle_list_pending_contradictions`.
         // -----------------------------------------------------------
         RequestBody::AdminListMergeProposals(r) => {
             handle_list_merge_proposals(r, ctx).await.map(single)
@@ -1027,12 +1028,16 @@ fn handle_list_pending_contradictions(
     };
     let now = crate::clock::now_unix_nanos();
 
-    // Shard store on purpose: `contest_list_open` takes no
-    // scope, so this list is deployment-wide and a tenant handle would silently
-    // narrow it. Whether an operator-facing list SHOULD be deployment-wide is a
-    // separate question — the same shape was a cross-tenant leak in the
-    // merge-review listing, which now has a scoped variant. Flagged, not
-    // changed here: narrowing it is a behaviour change, not a migration.
+    // `contest_list_open` takes no scope, so it lists every contest in the
+    // file it is given — and this is the shard store, which holds the
+    // namespace registry and none of a tenant's rows. Contests are recorded in
+    // the namespace stores (the apply path opens its transaction there), so
+    // as wired this returns nothing for any tenant's contest: a contest row
+    // recorded in a namespace store reads 1 straight from that store and 0
+    // through this handler. It is not the deployment-wide listing it reads as.
+    // Whether an operator listing SHOULD span tenants is a separate, product
+    // question — the same shape was a cross-tenant leak in the merge-review
+    // listing, which now has a scoped variant. Flagged, not changed here.
     let metadata = &ctx.executor.stores.shared();
     let wtxn = metadata
         .write_txn()
