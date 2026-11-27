@@ -12,7 +12,6 @@ use std::time::Duration;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
 use brain_index::{expanded_memory_body, IndexStatus, NamespaceLexical};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
@@ -471,9 +470,9 @@ fn payload_stamped_on_commit_survives_reopen() {
         // Run a scope so the drain task fully exits before we
         // Re-open the namespace lexical indexes after the drain task exits.
         {
-            let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+            let _dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
             let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
-            let handle = indexes
+            let _handle = indexes
                 .get(NS)
                 .expect("get lexical namespace")
                 .memory_text
@@ -779,7 +778,7 @@ fn end_to_end_indexer_to_retriever() {
 
         let dir = TempDir::new().expect("tempdir");
         let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
-        let handle = indexes
+        let _handle = indexes
             .get(NS)
             .expect("get lexical namespace")
             .memory_text
@@ -961,7 +960,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
     }
 
     run_in_glommio(|| async {
-        let (dir, indexes, handle) = fresh_shard();
+        let (dir, indexes, _handle) = fresh_shard();
         // N=1 so every op commits immediately — no interval races.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 

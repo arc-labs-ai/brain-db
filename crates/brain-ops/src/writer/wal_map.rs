@@ -751,9 +751,22 @@ fn non_relation_phase_to_wal_payload(
             )))
         }
 
-        // ApproveMerge / RejectMerge resolve a merge proposal at apply
-        // time, so they need a handler-side pre-resolution before they can
-        // be WAL-mapped — durability still rides the redb commit for now.
+        // No WAL record from this function, for three different reasons:
+        //
+        // - `UpsertRelation` is mapped by `phase_to_wal_payload`, which
+        //   handles it before delegating here, so this alternative never
+        //   runs. It is listed only because this `match` must be exhaustive.
+        // - `Supersede` lands here only for a MISMATCHED pair (target
+        //   `Relation` with replacement `Statement`, or the reverse): the
+        //   matched pairs have their own arms (relation in
+        //   `phase_to_wal_payload`, statement above). Such a pair maps to no
+        //   record, silently, instead of being refused. The in-tree handlers
+        //   always pair them and `apply` refuses a mismatch with
+        //   `PhaseMisShape`; only this mapper swallows it. Whether it should
+        //   refuse too is a behaviour question, left open here.
+        // - `ApproveMerge` / `RejectMerge` resolve a merge proposal at apply
+        //   time, so they need a handler-side pre-resolution before they can
+        //   be WAL-mapped — durability still rides the redb commit for now.
         Phase::UpsertRelation { .. }
         | Phase::Supersede { .. }
         | Phase::ApproveMerge { .. }

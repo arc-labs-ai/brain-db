@@ -513,7 +513,7 @@ define entity_type Widget {
         );
 
         // Replay into a fresh database, through the real recovery sink.
-        let mut replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
+        let replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
         replayed.apply(1, 1_700_000_000_000, &payload).unwrap();
 
         for (label, db) in [("live apply", &live), ("wal replay", &replayed)] {
@@ -551,7 +551,7 @@ define entity_type Widget {
             .expect("schema payload mapping succeeds")
             .expect("UpsertSchema is WAL-mapped");
 
-        let mut replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
+        let replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();
         replayed.apply(1, 1_700_000_000_000, &payload).unwrap();
 
         assert!(resolves_at(&replayed, SPACE_BASE, "Widget"));

@@ -1226,8 +1226,10 @@ pub async fn handle_statement_list(
                     cell,
                     req.only_current,
                     crate::clock::now_unix_nanos(),
-                    resume_after.map(|c| c.id),
-                    req.limit as usize,
+                    crate::resolution::PageWindow {
+                        after: resume_after.map(|c| c.id),
+                        limit: req.limit as usize,
+                    },
                     &admits,
                 )?;
                 // A cell holding more claims than one read returns is

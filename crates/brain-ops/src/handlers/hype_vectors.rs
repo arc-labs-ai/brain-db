@@ -89,7 +89,7 @@ mod tests {
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::{hype_vector_put, MetadataDb};
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::SharedMetadataDb;
     use redb::ReadableTable;
     use std::sync::Arc;
 

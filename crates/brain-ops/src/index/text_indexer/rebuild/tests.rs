@@ -12,13 +12,10 @@ use brain_core::{
     EvidenceRef, Statement, StatementKind, StatementObject, StatementValue, SubjectRef,
 };
 use brain_index::{build_analyzer, IndexStatus, LexicalScope, BRAIN_TOKENIZER_NAME};
-use brain_metadata::entity::ops::entity_put;
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_tombstone};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use tantivy::collector::TopDocs;

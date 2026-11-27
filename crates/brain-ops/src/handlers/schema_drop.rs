@@ -487,7 +487,7 @@ mod tests {
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::store::{schema_active, schema_upload as store_schema_upload};
     use brain_metadata::MetadataDb;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+    use brain_planner::SharedMetadataDb;
     use brain_protocol::schema::parse_schema;
     use std::sync::Arc;
 
@@ -851,7 +851,7 @@ mod tests {
             Entity, EntityId, EntityType, EvidenceRef, ExtractorId, SessionId, Statement,
             StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
         };
-        use brain_metadata::entity::ops::{entity_put, normalize_name};
+        use brain_metadata::entity::ops::normalize_name;
         use brain_metadata::schema::predicate::predicate_id_by_qname;
         use brain_metadata::statement::crud::statement_create;
         use brain_metadata::tables::scope::RowScope;

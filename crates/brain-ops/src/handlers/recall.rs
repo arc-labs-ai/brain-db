@@ -76,6 +76,9 @@ use crate::handlers::graph_enrichment::fetch_enrichment_for;
 use crate::metrics::{QueryOutcome, RetrieverKind};
 use crate::txn::BufferedEncode;
 
+/// Candidates removed after fusion, with why — an evidence gap each.
+type PostFusionDrops = Vec<(RankedItemId, DropReason)>;
+
 /// Upper bound on the safety cap for returned items (`max_results`).
 /// Bounds the fan-out + result-buffer allocation so a crafted request
 /// can't drive an unbounded allocation. Matches the statement/relation
@@ -170,7 +173,7 @@ struct RecallGathered {
     /// pool: resolution turns each entry into an evidence gap and that is
     /// what makes `evidence_complete` false. Dropping a candidate without
     /// recording it here would report a complete answer over a thinned set.
-    post_fusion_drops: Vec<(RankedItemId, DropReason)>,
+    post_fusion_drops: PostFusionDrops,
     trace: Option<RecallTrace>,
     metric_sample: RecallMetricSample,
 }
@@ -394,7 +397,7 @@ pub struct NamespaceRecallPartial {
     /// the coordinator shard resolves the merged pool and never projects this
     /// shard's rows, so a drop left behind here would be a drop the answer
     /// never reports.
-    post_fusion_drops: Vec<(RankedItemId, DropReason)>,
+    post_fusion_drops: PostFusionDrops,
 }
 
 /// The merged cross-shard candidate pool for a namespace-wide recall, fed to
@@ -405,7 +408,7 @@ pub struct MergedNamespaceRecall {
     /// Every shard's post-fusion drops, concatenated. A drop is a fact about
     /// one row, so the union is the answer's drop ledger — there is nothing
     /// here to rank or to bound.
-    post_fusion_drops: Vec<(RankedItemId, DropReason)>,
+    post_fusion_drops: PostFusionDrops,
 }
 
 /// Stage 1 (per shard): produce this shard's namespace-wide gather partial.
@@ -432,7 +435,7 @@ pub async fn recall_gather_namespace(
 /// The drop ledgers concatenate rather than merge: the merge ranks and bounds
 /// CANDIDATES, and a drop is not a candidate.
 pub fn merge_namespace_partials(partials: Vec<NamespaceRecallPartial>) -> MergedNamespaceRecall {
-    let mut post_fusion_drops: Vec<(RankedItemId, DropReason)> = Vec::new();
+    let mut post_fusion_drops: PostFusionDrops = Vec::new();
     let mut pools: Vec<Vec<MemoryResult>> = Vec::with_capacity(partials.len());
     for partial in partials {
         post_fusion_drops.extend(partial.post_fusion_drops);
@@ -1892,7 +1895,7 @@ fn project_memory_results(
     req: &RecallRequest,
     ctx: &OpsContext,
     attribution_anchors: &HashSet<EntityId>,
-) -> Result<(Vec<MemoryResult>, Vec<(RankedItemId, DropReason)>), OpError> {
+) -> Result<(Vec<MemoryResult>, PostFusionDrops), OpError> {
     // Pre-extract substrate post-filters from the request — the
     // fused list is small (≤ planner top_n), so we iterate once
     // collecting only Memory hits.
@@ -1961,7 +1964,7 @@ fn project_memory_results(
     let mut out: Vec<MemoryResult> = Vec::with_capacity(result.items.len());
     // A post-fusion drop must reach the answer's gap list, or the answer
     // claims completeness over evidence it no longer includes.
-    let mut post_fusion_drops: Vec<(RankedItemId, DropReason)> = Vec::new();
+    let mut post_fusion_drops: PostFusionDrops = Vec::new();
     // A memory may be reached directly AND via a statement that cites it;
     // keep only its first (highest-ranked) appearance so the answer set has
     // no duplicate memories.
@@ -3437,7 +3440,6 @@ mod tests {
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
         use brain_metadata::tables::text::TEXTS_TABLE;
         use brain_metadata::MetadataDb;
-        use brain_planner::{ExecutorContext, WriterHandle};
         use std::sync::Arc;
 
         struct ZeroDispatcher;
@@ -3495,7 +3497,7 @@ mod tests {
             let wtxn = store.write_txn().unwrap();
             {
                 let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
-                let mut tt = wtxn.open_table(TEXTS_TABLE).unwrap();
+                let tt = wtxn.open_table(TEXTS_TABLE).unwrap();
                 let m = MemoryMetadata::new_active(
                     mid,
                     ns,

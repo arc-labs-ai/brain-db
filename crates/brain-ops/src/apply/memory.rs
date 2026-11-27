@@ -753,13 +753,11 @@ mod tests {
         row_of(db, id).flags & brain_metadata::tables::memory::flags::ACTIVE != 0
     }
 
+    type Scope = (brain_core::NamespaceId, SpaceId);
+
     /// `(name, owner scope, caller scope)` for every scope pair that must be
     /// refused. Each pair differs from its owner in exactly one half.
-    fn foreign_cases() -> Vec<(
-        &'static str,
-        (brain_core::NamespaceId, SpaceId),
-        (brain_core::NamespaceId, SpaceId),
-    )> {
+    fn foreign_cases() -> Vec<(&'static str, Scope, Scope)> {
         vec![
             (
                 "another namespace at the same base space",

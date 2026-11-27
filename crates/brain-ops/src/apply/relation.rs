@@ -310,7 +310,7 @@ mod tenant_wall_tests {
     use brain_core::{
         Cardinality, Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::relation::ops::{relation_create, relation_get};
     use brain_metadata::relation::types::relation_type_intern;
     use brain_metadata::{MetadataDb, RowScope};
@@ -518,7 +518,7 @@ mod content_dedup_tests {
     //! RELATION_GET that cannot find it.
     use super::*;
     use brain_core::{Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::relation::ops::relation_get;
     use brain_metadata::{MetadataDb, RowScope};
     use tempfile::TempDir;
@@ -655,7 +655,7 @@ mod missing_endpoint_tests {
     //! and retries forever.
     use super::*;
     use brain_core::{Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId};
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::{MetadataDb, RowScope};
     use tempfile::TempDir;
 

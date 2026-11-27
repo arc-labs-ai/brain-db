@@ -78,6 +78,14 @@ pub struct CellPage {
     pub truncated: bool,
 }
 
+/// Where a [`cell_page`] read resumes and how much it returns.
+#[derive(Clone, Copy)]
+pub struct PageWindow {
+    /// The last claim id of the previous page; `None` starts at the front.
+    pub after: Option<[u8; 16]>,
+    pub limit: usize,
+}
+
 /// Page a declared cell.
 ///
 /// `current_only` is answered by [`CellReading::current`] and not by the cell
@@ -105,8 +113,7 @@ pub fn cell_page(
     cell: DeclaredCell,
     current_only: bool,
     now_unix_nanos: u64,
-    after: Option<[u8; 16]>,
-    limit: usize,
+    window: PageWindow,
     admits: &dyn Fn(&Statement) -> bool,
 ) -> Result<CellPage, OpError> {
     let reading = read_declared_cell(rtxn, scope, cell)?;
@@ -136,6 +143,7 @@ pub fn cell_page(
     claims.sort_by_key(|s| s.id.to_bytes());
     claims.dedup_by_key(|s| s.id.to_bytes());
 
+    let PageWindow { after, limit } = window;
     let start = match after {
         Some(id) => claims.partition_point(|s| s.id.to_bytes() <= id),
         None => 0,

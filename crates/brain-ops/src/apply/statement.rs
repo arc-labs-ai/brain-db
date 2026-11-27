@@ -450,7 +450,7 @@ mod tenant_wall_tests {
         Entity, EntityId, EntityType, EvidenceRef as CoreEvidenceRef, ExtractorId, PredicateId,
         SessionId, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::{statement_create, statement_get};
     use brain_metadata::{MetadataDb, RowScope};
@@ -697,7 +697,7 @@ mod content_dedup_tests {
         Entity, EntityId, EntityType, ExtractorId, PredicateId, SessionId, StatementId,
         StatementKind, StatementObject, StatementValue, SubjectRef,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::statement_get;
     use brain_metadata::{MetadataDb, RowScope};

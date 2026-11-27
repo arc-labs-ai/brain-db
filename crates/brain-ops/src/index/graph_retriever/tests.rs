@@ -9,7 +9,6 @@ use brain_index::{
     Direction, GraphAnchor, GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig,
     RankedItemId,
 };
-use brain_metadata::entity::ops::entity_put;
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::relation::ops::relation_create;
 use brain_metadata::relation::types::relation_type_intern;
