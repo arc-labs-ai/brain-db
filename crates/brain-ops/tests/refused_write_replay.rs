@@ -22,7 +22,7 @@ use brain_core::{
 };
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::merge::MergeActor;
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::tables::entity::flags as entity_flags;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;

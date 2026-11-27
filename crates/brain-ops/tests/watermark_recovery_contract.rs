@@ -15,7 +15,7 @@ use brain_embed::VECTOR_DIM;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::RedbCommittedWatermark;
 use brain_storage::arena::ArenaFile;
-use brain_storage::recovery::{recover, RecoverySinks, RoutedInMemorySinks};
+use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord};
 
 const SHARD_UUID: [u8; 16] = [7u8; 16];
