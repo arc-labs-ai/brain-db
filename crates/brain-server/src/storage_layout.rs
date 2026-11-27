@@ -1,9 +1,10 @@
 //! The storage layout record — what a data directory was created with.
 //!
-//! `shard_count` is not a tuning knob. A memory id carries the shard that owns
-//! it and each shard's data lives under `<data_dir>/<shard_id>/`, so starting
-//! the server with a different count routes every id at a shard that does not
-//! hold it: the data is intact and unreachable, with nothing to say so.
+//! `shard_count` is not a tuning knob. A space is assigned to a shard by
+//! hashing its id modulo `shard_count`, and each shard's data lives under
+//! `<data_dir>/<shard_id>/`. Starting the server with a different count sends
+//! every space at a shard that does not hold it: the data is intact and
+//! unreachable, with nothing to say so.
 //!
 //! That is load-bearing because the count is DERIVED from the machine for any
 //! deployment that does not pin it. Without a record, moving a data directory
@@ -55,7 +56,7 @@ impl std::fmt::Display for LayoutError {
             } => write!(
                 f,
                 "this data directory was created with storage.shard_count = {recorded}, but the \
-                 server was started with {configured}. Memory ids route by shard, so serving it \
+                 server was started with {configured}. Spaces route by shard count, so serving it \
                  with a different count would make existing memories unreachable. Set \
                  storage.shard_count = {recorded}, or point at an empty data directory."
             ),

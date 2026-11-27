@@ -133,20 +133,23 @@ first API key: [`DEPLOY.md`](DEPLOY.md).
 
 ### What ships in the image
 
-Brain has no model-download path and refuses to start without its models on
-disk, so both are bundled (~720 MB of the image, no egress at any boot):
-
-| Model | Role | Path |
+| Model | Role | Where it runs |
 |---|---|---|
-| `bge-small-en-v1.5` (384-dim) | Embeddings for every memory | `/opt/brain/models/bge-small-en-v1.5` |
-| `gliner-small-v2.1` | Classifier tier of the extractor pipeline | `/opt/brain/models/gliner-small-v2.1` |
+| The endpoint's embedding model, at 1024 lanes | Embeddings for every memory and every cue | the OpenAI-compatible endpoint `[embedder]` names |
+| `gliner-small-v2.1` | Classifier tier of the extractor pipeline | in-process, bundled at `/opt/brain/models/gliner-small-v2.1` |
 
-Override either with a mount plus `BRAIN_EMBED_MODEL_DIR` or
-`BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH`. Changing the embedding model
-changes the embedding fingerprint, and a shard refuses it: every write and
-every semantic query on a shard whose vectors came from another model is
-refused, naming both fingerprints. Re-ingest into a fresh data set, or put the
-original model back.
+The classifier has no download path and the server refuses to start without it,
+so its weights are bundled; override them with a mount plus
+`BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH`.
+
+Embedding is a network call to the one endpoint `[embedder]` declares — OpenAI,
+a proxy or gateway in front of it, or a local vLLM or Ollama. A first boot
+measures the endpoint's own rows and binds the data set to the vector space
+they live in. Pointing a populated deployment at a model answering in another
+space is refused: the boot names both spaces, and were it allowed, every write
+and every semantic query would be refused for the life of the data set.
+Re-ingest into a fresh data set, or point it back at an endpoint serving the
+space it bound.
 
 ### Build from source
 
@@ -188,7 +191,7 @@ Four record types, one database:
 
 | Record | What it is | Example |
 |---|---|---|
-| **Memory** | Raw experience — text + 384-dim embedding + salience + edges + provenance | `"Alex pushed the deadline to next Friday"` |
+| **Memory** | Raw experience — text + 1024-lane embedding + salience + edges + provenance | `"Alex pushed the deadline to next Friday"` |
 | **Entity** | Canonical noun with a stable UUIDv7 identity, alias list, and typed attributes | `Person(canonical_name="Alex Chen", aliases=["Alex"])` |
 | **Statement** | Typed claim about entities — `Fact` / `Preference` / `Event` — with confidence and bi-temporal validity | `Event(subject=alex, predicate=pushed, object="deadline to Friday", valid_from=t0, confidence=0.92)` |
 | **Relation** | Typed binary edge between entities, with cardinality and evidence | `reports_to(alex, priya)` |
@@ -548,7 +551,7 @@ Scope boundaries, listed so they aren't mistaken for bugs.
 
 - **Single-node only, no replication.** Node loss means restore-from-snapshot. Full backup/restore is over the admin HTTP plane (`/v1/snapshots`); the periodic background snapshot worker captures the HNSW graph only, not a full bundle.
 - **Linux only.** Glommio and `io_uring` don't run elsewhere.
-- **English text only.** `bge-small-en-v1.5` is an English model; multilingual support needs a different embedder and a full re-embed.
+- **The embedding model is the endpoint's.** Retrieval quality, language coverage and the per-write cost are all properties of the endpoint `[embedder]` names. Moving to another model needs a fresh data set and a full re-ingest.
 - **One embedding model per deployment, pinned at creation.** There is no in-place migration — `ADMIN_MIGRATE_EMBEDDINGS` is a reserved opcode with no handler. Changing models means a fresh deployment and a re-ingest.
 - **Cross-encoder rerank is not available in this release.** `[rerank]` ships `enabled = false` and the image carries no cross-encoder model; opt-in rerank requests return `CapabilityNotEnabled` and `GET_CAPABILITIES` reports `rerank: false`. Retrieval fuses with RRF alone.
 - **The consolidation summarizer is off by default.** `[summarizer] backend = "disabled"`; a real backend needs the `summarizer-llm` build feature (which bills each tenant's own registered credential) or `summarizer-ollama` (a locally hosted model).
@@ -597,7 +600,7 @@ brain/
 │   ├── brain-storage/      Arena + WAL + recovery
 │   ├── brain-metadata/     redb wrapper: memory, entity, statement, relation, registry tables
 │   ├── brain-index/        HNSW × 5 + tantivy × 2 + retrievers
-│   ├── brain-embed/        BGE embedding service
+│   ├── brain-embed/        Embedding surface: dispatcher trait, cue cache, fingerprint
 │   ├── brain-rerank/       Cross-encoder reranker (off by default)
 │   ├── brain-planner/      Query planner + executor
 │   ├── brain-ops/          One write path + retrievers + extractor writes

@@ -68,9 +68,14 @@ pub fn declaration_space(ctx: &OpsContext, scope: SchemaScope) -> Result<[u8; 16
 /// `Internal`, never as a client-visible authz bypass).
 pub fn caller_namespace_name(ctx: &OpsContext) -> Result<String, OpError> {
     let caller = ctx.executor.caller_namespace;
+    // The name→id registry is shard-level and never split per tenant: a store
+    // cannot be chosen before the name is resolved. A tenant's own database
+    // holds no registry row at all, so reading one from there reports every
+    // live caller as unregistered.
     let rtxn = ctx
         .executor
-        .metadata
+        .stores
+        .shared()
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     brain_metadata::namespace::namespace_name(&rtxn, caller)
@@ -97,7 +102,7 @@ pub fn current_active(
 ) -> Result<Option<u32>, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     schema_active(&rtxn, DeclScope::space(namespace, space)).map_err(map_schema_store_error)
@@ -119,8 +124,22 @@ pub fn current_active(
 #[must_use]
 pub fn has_active_schema(ctx: &OpsContext) -> bool {
     let namespace = ctx.executor.caller_namespace;
-    match ctx.executor.metadata.read_txn() {
-        Ok(rtxn) => has_active_schema_rtxn(&rtxn, namespace, ctx.executor.caller_space),
+    let stores = &ctx.executor.stores;
+    let opened = stores
+        .shared()
+        .read_txn()
+        .map_err(brain_metadata::MetadataDbError::from)
+        .and_then(|registry| {
+            ctx.executor
+                .tenant_store()?
+                .read_txn()
+                .map(|tenant| (registry, tenant))
+                .map_err(Into::into)
+        });
+    match opened {
+        Ok((registry, tenant)) => {
+            has_active_schema_rtxn(&registry, &tenant, namespace, ctx.executor.caller_space)
+        }
         Err(e) => {
             tracing::warn!(
                 target: "brain_ops::schema",
@@ -133,7 +152,15 @@ pub fn has_active_schema(ctx: &OpsContext) -> bool {
     }
 }
 
-/// [`has_active_schema`] against an already-open read transaction.
+/// [`has_active_schema`] against already-open read transactions.
+///
+/// **Two transactions, over two stores, and the split is not optional.** The
+/// name→id registry is shard-level and is never split per tenant, so `registry`
+/// is the shard store; the declarations an upload wrote belong to one tenant,
+/// so `tenant` is the caller namespace's own database. A single transaction
+/// over either store answers one of the two questions and nothing about the
+/// other. A unit test may pass the same transaction twice when both halves
+/// live in one file.
 ///
 /// The vocabulary is resolved in the WRITE's own scope, narrowest first: a
 /// space that declares its own document is answered by that document, and
@@ -142,11 +169,12 @@ pub fn has_active_schema(ctx: &OpsContext) -> bool {
 /// writes landing in it.
 #[must_use]
 pub fn has_active_schema_rtxn(
-    rtxn: &redb::ReadTransaction,
+    registry: &redb::ReadTransaction,
+    tenant: &redb::ReadTransaction,
     namespace: NamespaceId,
     space: SpaceId,
 ) -> bool {
-    let name = match brain_metadata::namespace::namespace_name(rtxn, namespace) {
+    let name = match brain_metadata::namespace::namespace_name(registry, namespace) {
         Ok(Some(name)) => name,
         Ok(None) => {
             tracing::warn!(
@@ -166,7 +194,8 @@ pub fn has_active_schema_rtxn(
             return false;
         }
     };
-    match brain_metadata::declared_vocabulary(rtxn, DeclScope::space(&name, space.into())) {
+    let name = name.as_str();
+    match brain_metadata::declared_vocabulary(tenant, DeclScope::space(name, space.into())) {
         Ok(vocabulary) => vocabulary.is_some(),
         Err(e) => {
             tracing::warn!(
@@ -192,7 +221,7 @@ pub fn merge_declared_context(
 ) -> Result<DeclaredContext, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     declared_context(&rtxn, DeclScope::space(namespace, space)).map_err(map_schema_store_error)
@@ -220,7 +249,7 @@ pub fn merge_declared_context(
 pub fn system_declared_context(ctx: &OpsContext) -> Result<DeclaredContext, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     // Built-ins belong to the deployment, so they are always read at the base.
@@ -292,7 +321,15 @@ define predicate blocked_by {
 
     fn declared(db: &MetadataDb, namespace: NamespaceId, space: [u8; 16]) -> bool {
         let rtxn = db.read_txn().expect("read txn");
-        has_active_schema_rtxn(&rtxn, namespace, SpaceId(uuid::Uuid::from_bytes(space)))
+        // One database for both halves: on a live shard the registry is the
+        // shard store and the declarations are the tenant's, and what these
+        // tests exercise is the scope resolution between them.
+        has_active_schema_rtxn(
+            &rtxn,
+            &rtxn,
+            namespace,
+            SpaceId(uuid::Uuid::from_bytes(space)),
+        )
     }
 
     /// A deployment that declared nothing must say so. Answering `true` here

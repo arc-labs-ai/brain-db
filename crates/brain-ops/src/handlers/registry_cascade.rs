@@ -50,7 +50,7 @@ pub(super) async fn tombstone_space_memories(
     {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("cascade read: {e}")))?;
         let t = rtxn

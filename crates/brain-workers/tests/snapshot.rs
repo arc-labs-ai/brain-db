@@ -12,10 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
 use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_planner::WriterHandle;
 use brain_workers::snapshot::{DeleteFuture, ListFuture, TakeFuture};
 use brain_workers::{
     decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
@@ -48,23 +46,30 @@ impl Dispatcher for NopDispatcher {
 
 fn make_ops_context() -> (Arc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, mut hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+
+    let mut parts = brain_workers::test_support::shard_parts(tempdir.path());
+
     // Seed one entry so the HNSW is non-empty: `do_snapshot_cycle` skips
     // empty-HNSW shards (no semantic state worth checkpointing), but these
     // tests exercise the retention path and need the cycle to actually
     // call the (mock) snapshot source.
-    hnsw_writer
+    parts
+        .hnsw_writer
         .insert(brain_core::MemoryId::pack(0, 1, 1), &[0.0; VECTOR_DIM])
         .unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let writer = Arc::new(RealWriterHandle::new(
+        parts.stores.clone(),
+        parts.hnsw_writer,
+    ));
+    // The writer and the executor over the one resolver.
+    let executor = brain_workers::test_support::executor_over(
+        &parts.stores,
+        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
         writer as Arc<dyn WriterHandle>,
     );
+
     (
         Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         tempdir,

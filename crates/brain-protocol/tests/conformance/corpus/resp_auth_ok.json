@@ -25,7 +25,8 @@
     "can_reason": true,
     "can_forget": true,
     "can_admin": false,
-    "can_act_as": false
+    "can_act_as": false,
+    "can_resolve": false
   },
   "namespace": "acme",
   "server_time_unix_nanos": 1700000000000000000

@@ -28,6 +28,7 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_type::{
     EntityTypeDefinition, ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE,
 };
+use crate::tables::id_cursor::{next_u32, ENTITY_TYPE_ID_CURSOR_TABLE};
 use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::scope::TypeScope;
 
@@ -84,12 +85,21 @@ pub fn entity_type_lookup(
 /// Read-only counterpart to [`entity_type_lookup`]. Used by the
 /// schema-upload pre-flight to classify each declared entity_type as
 /// new/idempotent/conflict without opening a write transaction.
+///
+/// A store with no entity type registered resolves no name, which is the same
+/// answer as a store where the name is not declared.
 pub fn entity_type_lookup_rtxn(
     rtxn: &ReadTransaction,
     scope: TypeScope,
     name: &str,
 ) -> Result<Option<EntityTypeDefinition>, EntityTypeOpError> {
-    let idx = rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+    let idx = match rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE) {
+        Ok(idx) => idx,
+        // The scope index is created by the first registration, so no index
+        // means no entity type is declared in this store and no name resolves.
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
     for (ns, sp) in scope.chain() {
         let id = idx.get(&(ns, sp, name))?.map(|g| g.value());
@@ -134,11 +144,19 @@ pub struct ScopedEntityType {
 /// writes would resolve against — their space's overlay, their tenant's
 /// base, and the shared built-ins. A name shadowed by a narrower scope is
 /// returned once, as the row that would win.
+///
+/// A store with no entity type registered lists none.
 pub fn entity_type_list_scoped(
     rtxn: &ReadTransaction,
     scope: TypeScope,
 ) -> Result<Vec<ScopedEntityType>, EntityTypeOpError> {
-    let idx = rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+    let idx = match rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE) {
+        Ok(idx) => idx,
+        // No scope index means no entity type is registered, so no scope
+        // resolves any.
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -353,8 +371,10 @@ pub fn render_declared_entity_types_block(
 /// `schema_blob`; refuses to clobber a pre-existing row with a
 /// diverging blob.
 ///
-/// Allocates id = `max(existing) + 1` on first registration. Person
-/// gets id `1` because it's the first item in the system schema
+/// A first registration takes the next identifier from the persisted
+/// monotonic cursor, so an identifier is never issued twice. On a fresh
+/// store the system schema interns in source order, which is what puts
+/// `Person` at id `1`.
 pub fn entity_type_intern(
     wtxn: &WriteTransaction,
     scope: TypeScope,
@@ -387,18 +407,7 @@ pub fn entity_type_intern(
     }
 
     // Fresh registration.
-    let next_id_raw: u32 = {
-        let t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
-        let mut max: u32 = 0;
-        for entry in t.iter()? {
-            let (k, _v) = entry?;
-            let id = k.value();
-            if id > max {
-                max = id;
-            }
-        }
-        max.checked_add(1).expect("EntityTypeId space exhausted")
-    };
+    let next_id_raw = entity_type_next_id(wtxn)?;
 
     let row = EntityTypeDefinition::new(
         EntityTypeId::from(next_id_raw),
@@ -419,6 +428,34 @@ pub fn entity_type_intern(
         )?;
     }
     Ok(EntityTypeId::from(next_id_raw))
+}
+
+/// Allocate the next `EntityTypeId`, advancing the persisted high-water mark.
+///
+/// An id is never reused. An entity, a predicate constraint or a relation-type
+/// endpoint that names an entity-type id keeps naming that number, so issuing
+/// it a second time would silently change what every one of them means. The
+/// mark only rises, so an id is retired for the life of the store.
+///
+/// The mark is a single row because `ENTITY_TYPES_TABLE` is keyed on the bare
+/// id: one id space serves every namespace and space in the store.
+///
+/// With no mark stored, the registry's highest key is the highest id ever
+/// issued — an entity type's registry row is never removed — so that key
+/// seeds the mark.
+fn entity_type_next_id(wtxn: &WriteTransaction) -> Result<u32, EntityTypeOpError> {
+    let next = next_u32(
+        wtxn,
+        ENTITY_TYPE_ID_CURSOR_TABLE,
+        |wtxn| -> Result<u32, EntityTypeOpError> {
+            Ok(wtxn
+                .open_table(ENTITY_TYPES_TABLE)?
+                .last()?
+                .map(|(key, _)| key.value())
+                .unwrap_or(0))
+        },
+    )?;
+    Ok(next.expect("EntityTypeId space exhausted"))
 }
 
 #[cfg(all(test, not(miri)))]
@@ -892,6 +929,25 @@ mod tests {
         );
     }
 
+    /// A store that has registered no entity type resolves no name and lists
+    /// no type. The scope index is created by the first registration, so a
+    /// reader must treat its absence as an empty registry rather than refuse
+    /// the read.
+    #[test]
+    fn an_unregistered_store_reads_empty_rather_than_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        // The reader must not depend on tables being materialized.
+        let db = redb::Database::create(dir.path().join("unseeded.redb")).unwrap();
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            entity_type_lookup_rtxn(&rtxn, TypeScope::base(ACME), "Person").unwrap(),
+            None,
+        );
+        assert!(entity_type_list_scoped(&rtxn, TypeScope::base(ACME))
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn read_txn_lookup_agrees_with_write_txn_lookup() {
         // The pre-flight classifier uses the rtxn variant; if the two
@@ -921,5 +977,63 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A dropped entity type's identifier stays retired, so a row that still
+    /// names it can never be reinterpreted as a different type.
+    #[test]
+    fn dropping_an_entity_type_retires_its_identifier() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        let alpha =
+            entity_type_intern(&wtxn, TypeScope::base(ACME), "Alpha", Vec::new(), NOW).unwrap();
+        let beta =
+            entity_type_intern(&wtxn, TypeScope::base(ACME), "Beta", Vec::new(), NOW).unwrap();
+        let gamma =
+            entity_type_intern(&wtxn, TypeScope::base(ACME), "Gamma", Vec::new(), NOW).unwrap();
+        assert!(alpha < beta && beta < gamma);
+        wtxn.commit().unwrap();
+
+        {
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
+                assert!(t.remove(&gamma.raw()).unwrap().is_some());
+            }
+            {
+                let mut t = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
+                assert!(t.remove(&(ACME, SPACE_BASE, "Gamma")).unwrap().is_some());
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let delta = {
+            let wtxn = db.begin_write().unwrap();
+            let id =
+                entity_type_intern(&wtxn, TypeScope::base(ACME), "Delta", Vec::new(), NOW).unwrap();
+            wtxn.commit().unwrap();
+            id
+        };
+        assert!(delta > gamma);
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
+        let live: Vec<(u32, String)> = t
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value().name)
+            })
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                (alpha.raw(), "Alpha".to_string()),
+                (beta.raw(), "Beta".to_string()),
+                (delta.raw(), "Delta".to_string()),
+            ]
+        );
+        assert_eq!(t.get(&delta.raw()).unwrap().unwrap().value().name, "Delta");
     }
 }

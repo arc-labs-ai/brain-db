@@ -49,7 +49,7 @@ relies on the exact field set for filters.
 | `created_at` | u64 | `INDEXED \| FAST`; unix-ms epoch. Range queries supported. |
 | `session` | u64 | `INDEXED \| FAST`. The session/conversation id — the read-path scope tag that lets the front filter narrow a query to one session before any expensive stage runs. `INDEXED` for the exact term filter, `FAST` for selectivity-driven set ops. |
 
-Five fields, in that order. The schema is the whole field set; `memory_text` carries no salience, no fingerprint and no event time.
+Six fields, in that order. The schema is the whole field set; `memory_text` carries no salience, no fingerprint and no event time.
 
 ### `statements.tantivy/`
 
@@ -64,8 +64,9 @@ Five fields, in that order. The schema is the whole field set; `memory_text` car
 | `confidence_bucket` | u64 | `INDEXED \| FAST`; values 0–9, computed as `(confidence * 10).floor()`. Range queries supported. |
 | `extracted_at` | u64 | `INDEXED \| FAST`; unix-ms epoch. |
 | `space_id` | bytes | `INDEXED \| STORED`. The 16-byte space UUID of the statement's row — the same tenancy wall as `memory_text`'s. Without it BM25 ranks every space on the shard together and foreign statements take the caller's top-k slots. |
+| `session` | u64 | `INDEXED \| FAST`. The per-utterance session/conversation id copied from the source memory or explicit statement request. `0` means no session; a filter naming a session never admits a `0` document. |
 
-Nine fields, in that order.
+Ten fields, in that order.
 
 Buckets at 0.1 resolution match the §00 binding and keep the
 index small without losing useful filter granularity.
@@ -79,7 +80,7 @@ and on any analyzer change that cuts text into different terms — and
 were produced under (§13/02 §3).
 
 Either mismatching on open → trigger the §5 rebuild. Brain ships at
-`BRAIN_SCHEMA_VERSION = 3`; v2 indexes hold whole-run terms for the
+`BRAIN_SCHEMA_VERSION = 4`; v2 indexes hold whole-run terms for the
 unsegmented scripts and no query can reach them.
 
 ## 3. Commit cadence, and what it means for visibility

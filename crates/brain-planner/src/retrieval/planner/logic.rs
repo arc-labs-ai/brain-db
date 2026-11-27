@@ -14,7 +14,7 @@
 //! - EXPLAIN / TRACE — renders the plan without executing.
 
 use brain_core::StatementKind;
-use brain_core::{MemoryKind, PredicateId, RelationTypeId, SpaceId};
+use brain_core::{PredicateId, RelationTypeId, SpaceId};
 use brain_index::Direction as GraphDirection;
 
 use crate::retrieval::filters::FilterChain;
@@ -76,6 +76,19 @@ const GRAPH_DEFAULT_MEMORY_ANCHOR_TOP_K: u8 = 3;
 #[derive(Debug, Clone)]
 pub struct QueryPlan {
     pub routing: RoutingDecision,
+    /// Session scope every retriever in this plan searches within. Empty
+    /// admits every session in the space. Non-empty admits only rows whose
+    /// `session_id` is in the set, and `0` is the space's default session,
+    /// counted like any other.
+    ///
+    /// The vector and text lanes test each candidate's own `session_id`.
+    /// The graph walk tests the memory, the typed edge and the statement it
+    /// reaches; an entity carries no session of its own — the same person
+    /// appears across many sessions — so an entity is admitted by whichever
+    /// gated row reached it. The scope narrows what a lane may return, never
+    /// which tenant it may read: the `(namespace, space)` wall applies first
+    /// and unconditionally.
+    pub session_scope: Vec<u64>,
     pub retrievers: Vec<PlannedRetriever>,
     pub fusion: FusionStep,
     pub post_filters: FilterChain,
@@ -90,15 +103,19 @@ pub struct QueryPlan {
 
 /// Per-retriever invocation. Richer than the router's
 /// `RetrieverInvocation` (which only carries discriminant +
-/// weight); the planner expands it with a config and a
-/// (single) pre-filter.
+/// weight); the planner expands it with a config and the set of
+/// pre-filters its lane may push into an index.
 #[derive(Debug, Clone)]
 pub struct PlannedRetriever {
     pub retriever: Retriever,
     pub weight: f32,
     pub top_n: usize,
     pub config: RetrieverConfig,
-    pub pre_filter: Option<PreFilter>,
+    /// Every constraint the request places on this lane's candidate
+    /// universe. The lane projects it onto each index probe it issues
+    /// ([`PreFilterSet::project`]); a member no probe admits is enforced
+    /// by [`QueryPlan::post_filters`].
+    pub pre_filter: PreFilterSet,
 }
 
 /// Per-retriever knobs. Variants match the semantic / lexical / graph
@@ -135,20 +152,124 @@ pub enum RetrieverConfig {
     },
 }
 
-/// A single pre-filter pushed down into one retriever
-/// invocation. v1 emits at most one per retriever; remaining
-/// filters apply post-fusion via [`FilterChain`].
-#[derive(Debug, Clone)]
-pub enum PreFilter {
-    /// Restrict the retriever's candidate universe to memories
-    /// owned by any of these space ids. Empty `Vec` is invalid —
-    /// the planner only emits this variant when the caller asked
-    /// for an space scope.
-    SpaceIds(Vec<SpaceId>),
-    MemoryKind(Vec<MemoryKind>),
-    StatementKind(Vec<StatementKind>),
-    PredicateId(Vec<PredicateId>),
-    Temporal(TimeRange),
+/// The constraints the request places on one retriever's candidate
+/// universe. Independent axes, all carried together: a lane receives
+/// every member the request named, and projects them onto the probes it
+/// issues. Each member is also carried by [`FilterChain`], so a member no
+/// probe admits is still enforced before results reach the caller.
+///
+/// An absent member is **no constraint on that axis** — never a wildcard
+/// that reaches rows the caller may not see. The `(namespace, space)`
+/// tenant wall is enforced by the executor and by every target
+/// independently of this set.
+#[derive(Debug, Clone, Default)]
+pub struct PreFilterSet {
+    /// Spaces whose rows a target may rank. Empty names no space: a
+    /// single-space read is pinned to the caller's own space by the
+    /// executor, and a namespace-wide read admits every space the caller
+    /// owns within its own namespace.
+    pub space_ids: Vec<SpaceId>,
+    /// Creation-time window. A memory axis: the statement corpora carry
+    /// extraction time, not creation time.
+    pub temporal: Option<TimeRange>,
+    /// Statement kinds a target may rank. A statement axis: a memory, an
+    /// entity and a relation carry no kind.
+    pub statement_kinds: Vec<StatementKind>,
+    /// Statement predicates a target may rank. A statement axis.
+    pub predicate_ids: Vec<PredicateId>,
+}
+
+/// One index probe the executor issues. A lane that probes two corpora is
+/// two targets, each admitting its own members, so the filters one probe
+/// refuses never travel on the other probe's query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushdownTarget {
+    /// The vector lane's HNSW probe. One filter set serves the memory and
+    /// statement vector corpora together, so it admits only the axes both
+    /// corpora carry.
+    SemanticVectors,
+    /// BM25 over memory text. Refuses the statement axes.
+    LexicalMemoryText,
+    /// BM25 over statement text. Refuses the memory creation-time window.
+    LexicalStatementText,
+    /// The typed-graph walk. Admits the space scope and nothing else.
+    GraphWalk,
+}
+
+impl PushdownTarget {
+    /// Short name EXPLAIN uses to say which of a lane's probes took a
+    /// member the lane as a whole does not push everywhere.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SemanticVectors => "vectors",
+            Self::LexicalMemoryText => "memory_text",
+            Self::LexicalStatementText => "statement_text",
+            Self::GraphWalk => "walk",
+        }
+    }
+}
+
+/// The probes a lane issues, in the order the executor issues them. The
+/// lexical lane's statement probe runs only for a request that searches
+/// statements; it is listed here because the lane may issue it, and the
+/// filters it would carry are decided here either way.
+#[must_use]
+pub fn pushdown_targets(retriever: Retriever) -> &'static [PushdownTarget] {
+    match retriever {
+        Retriever::Semantic => &[PushdownTarget::SemanticVectors],
+        Retriever::Lexical => &[
+            PushdownTarget::LexicalMemoryText,
+            PushdownTarget::LexicalStatementText,
+        ],
+        Retriever::Graph => &[PushdownTarget::GraphWalk],
+    }
+}
+
+impl PreFilterSet {
+    /// The members `target` admits. Every other member is dropped here and
+    /// enforced by [`FilterChain`] after fusion.
+    ///
+    /// - Every target admits the space scope: it is the axis that decides
+    ///   which rows the caller may see at all, and the post-fusion chain
+    ///   does not re-check it.
+    /// - The creation-time window reaches the vector lane and the
+    ///   memory-text probe. The statement-text probe refuses it and the
+    ///   walk has no field for it.
+    /// - The statement kind and predicate axes reach the statement-text
+    ///   probe only. The memory-text probe refuses them; the vector lane
+    ///   ranks memories in the same probe as statements, so a statement
+    ///   axis there would gate memory rows that carry no such axis; the
+    ///   walk has no field for either.
+    #[must_use]
+    pub fn project(&self, target: PushdownTarget) -> PreFilterSet {
+        match target {
+            PushdownTarget::SemanticVectors => PreFilterSet {
+                space_ids: self.space_ids.clone(),
+                temporal: self.temporal,
+                statement_kinds: Vec::new(),
+                predicate_ids: Vec::new(),
+            },
+            PushdownTarget::LexicalMemoryText => PreFilterSet {
+                space_ids: self.space_ids.clone(),
+                temporal: self.temporal,
+                statement_kinds: Vec::new(),
+                predicate_ids: Vec::new(),
+            },
+            PushdownTarget::LexicalStatementText => PreFilterSet {
+                space_ids: self.space_ids.clone(),
+                temporal: None,
+                statement_kinds: self.statement_kinds.clone(),
+                predicate_ids: self.predicate_ids.clone(),
+            },
+            PushdownTarget::GraphWalk => PreFilterSet {
+                space_ids: self.space_ids.clone(),
+                temporal: None,
+                statement_kinds: Vec::new(),
+                predicate_ids: Vec::new(),
+            },
+        }
+    }
 }
 
 /// RRF step.
@@ -197,7 +318,7 @@ pub fn plan(req: &QueryRequest) -> Result<QueryPlan, PlanError> {
             weight: inv.weight,
             top_n,
             config: retriever_config_for(inv.retriever, req, &routing),
-            pre_filter: pre_filter_for(req, inv.retriever, &routing),
+            pre_filter: pre_filter_set_for(req, &routing),
         })
         .collect();
 
@@ -207,6 +328,7 @@ pub fn plan(req: &QueryRequest) -> Result<QueryPlan, PlanError> {
 
     Ok(QueryPlan {
         routing,
+        session_scope: req.session_filter.clone(),
         retrievers,
         fusion,
         post_filters,
@@ -296,48 +418,26 @@ fn retriever_config_for(
     }
 }
 
-/// Decide the single push-down pre-filter for this retriever,
-/// per the v1 precedence: space > temporal > predicate > kind.
+/// Collect every constraint the request places on a lane's candidate
+/// universe. The axes are independent: naming one never suppresses
+/// another, and each lane decides per probe which of them it can push
+/// into an index ([`PreFilterSet::project`]).
 ///
-/// Space scope is the most-selective, identity-based axis — it
-/// defines *which memories are even visible* to this caller, so
-/// every other filter (temporal, predicate, kind) is a refinement
-/// inside the already-isolated space universe. We push it first so
-/// the retriever's candidate set is bounded by ownership before any
-/// of the type / time / predicate refinements have to run.
-fn pre_filter_for(
-    req: &QueryRequest,
-    retriever: Retriever,
-    routing: &RoutingDecision,
-) -> Option<PreFilter> {
-    // Space scope first — most selective, identity-based axis.
-    // Applies to every retriever; the rest are refinements inside
-    // the already-isolated space universe.
-    if !req.space_filter.is_empty() {
-        return Some(PreFilter::SpaceIds(req.space_filter.clone()));
+/// The temporal axis is pushed only when the router judged the window
+/// selective enough to be worth narrowing a candidate pool with
+/// (`routing.temporal_pushdown`); the window is enforced post-fusion
+/// either way.
+fn pre_filter_set_for(req: &QueryRequest, routing: &RoutingDecision) -> PreFilterSet {
+    PreFilterSet {
+        space_ids: req.space_filter.clone(),
+        temporal: if routing.temporal_pushdown {
+            req.time_filter
+        } else {
+            None
+        },
+        statement_kinds: req.kind_filter.clone(),
+        predicate_ids: req.predicate_filter.clone(),
     }
-
-    // Temporal — works on every retriever.
-    if routing.temporal_pushdown {
-        if let Some(range) = req.time_filter {
-            return Some(PreFilter::Temporal(range));
-        }
-    }
-
-    // Predicate — semantic + graph only (lexical handles it
-    // natively via `LexicalFilters`).
-    if !req.predicate_filter.is_empty()
-        && matches!(retriever, Retriever::Semantic | Retriever::Graph)
-    {
-        return Some(PreFilter::PredicateId(req.predicate_filter.clone()));
-    }
-
-    // Statement kind — semantic + graph.
-    if !req.kind_filter.is_empty() && matches!(retriever, Retriever::Semantic | Retriever::Graph) {
-        return Some(PreFilter::StatementKind(req.kind_filter.clone()));
-    }
-
-    None
 }
 
 fn build_fusion_step(
@@ -404,7 +504,6 @@ fn router_weights_from(retrievers: &[PlannedRetriever]) -> PerRetrieverWeights {
 fn build_post_filters(req: &QueryRequest) -> FilterChain {
     FilterChain {
         kind_filter: req.kind_filter.clone(),
-        memory_kind_filter: Vec::new(),
         predicate_filter: req.predicate_filter.clone(),
         time_filter: req.time_filter,
         confidence_min: req.confidence_min,
@@ -453,15 +552,16 @@ impl QueryPlan {
         )
     }
 
-    /// True if a temporal pre-filter is attached to **every**
-    /// retriever in the plan.
+    /// True when at least one index probe in this plan ranks inside the
+    /// request's creation-time window. The window is enforced post-fusion
+    /// by [`QueryPlan::post_filters`] whether or not a probe admits it.
     #[must_use]
     pub fn temporal_pushed_down(&self) -> bool {
-        !self.retrievers.is_empty()
-            && self
-                .retrievers
+        self.retrievers.iter().any(|r| {
+            pushdown_targets(r.retriever)
                 .iter()
-                .all(|r| matches!(r.pre_filter, Some(PreFilter::Temporal(_))))
+                .any(|t| r.pre_filter.project(*t).temporal.is_some())
+        })
     }
 }
 

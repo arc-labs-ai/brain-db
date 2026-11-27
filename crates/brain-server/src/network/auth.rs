@@ -30,6 +30,7 @@ use brain_protocol::connection::handshake::{
 };
 use parking_lot::RwLock;
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 /// Resolved scope a connection inherits from its AUTH credential.
 /// Wraps [`ResolvedScope`] alongside a typed [`SpaceId`] for fast
@@ -46,8 +47,9 @@ pub struct RequestScope {
     /// validated against this set before the effective caller is built.
     /// Empty for every non-`ACT_AS` key.
     pub may_act: Vec<String>,
-    /// BLAKE3 of the secret used to authenticate. Useful for
-    /// `last_used_at` background touches.
+    /// BLAKE3 of the secret this connection authenticated with. The
+    /// live revocation re-check resolves the key row by this hash, so a
+    /// key revoked mid-session stops the connection it authenticated.
     pub key_hash: [u8; 32],
 }
 
@@ -78,6 +80,7 @@ impl RequestScope {
             can_forget: self.permissions & bits::FORGET != 0,
             can_admin: self.permissions & bits::ADMIN != 0,
             can_act_as: self.permissions & bits::ACT_AS != 0,
+            can_resolve: self.permissions & bits::RESOLVE != 0,
         }
     }
 
@@ -104,18 +107,19 @@ impl RequestScope {
     /// `act_as` request.
     ///
     /// The op runs as the target `(namespace, space_id)`, not the
-    /// connection principal's own identity. Effective permissions are the
-    /// fixed `STANDARD_SPACE` mask — never the principal's bits, and never
-    /// `ACT_AS` — because Brain has no per-space permission store to
-    /// consult for the impersonated identity. The one widening is an
-    /// explicit, per-request `act_as.grant` (see [`delegated_permissions`]):
-    /// the trusted delegator may add `SCHEMA_UPLOAD` / `ADMIN` for a tenant
-    /// whose role it has decided allows it, but only bits it holds itself.
-    /// The principal's
-    /// `org_id` / `user_id` are retained for the audit trail (the acting
-    /// party is never erased; see RFC 8693 delegation), and the wire
-    /// `connection_id` rides along so the connection-drop sweep still finds
-    /// buffered work.
+    /// connection principal's own identity. Effective permissions are
+    /// `bits::delegated_permissions(principal, act_as.grant)` — the
+    /// delegation must name each bit, the principal must hold it, and the
+    /// bit must be delegable. Nothing is ORed in: a delegation that names
+    /// nothing receives nothing, so a delegated identity is never a
+    /// superset of its delegator and a read-only principal cannot produce a
+    /// writing delegate.
+    ///
+    /// A caller that wants the standard space set names it in
+    /// `act_as.grant`. The principal's `org_id` / `user_id` are retained for
+    /// the audit trail (the acting party is never erased; see RFC 8693
+    /// delegation), and the wire `connection_id` rides along so the
+    /// connection-drop sweep still finds buffered work.
     ///
     /// Callers MUST validate the request's `act_as` against
     /// `permissions & ACT_AS` and `may_act` before calling this — this
@@ -142,29 +146,12 @@ impl RequestScope {
             self.org_id,
             self.user_id,
             act_as.namespace.clone(),
-            delegated_permissions(self.permissions, act_as.grant),
+            bits::delegated_permissions(self.permissions, act_as.grant),
         )
         .with_session_id(connection_id)
         .with_space_string(act_as.space.clone())
+        .delegated()
     }
-}
-
-/// Effective permission mask for a delegated (`act_as`) op.
-///
-/// `STANDARD_SPACE | (grant & delegator & DELEGABLE)`: the fixed standard
-/// mask, plus any delegable bit (`SCHEMA_UPLOAD`, `ADMIN`) that the request
-/// asked for AND the delegating principal itself holds. A delegator can
-/// therefore never hand out more than it has, `ACT_AS` is never inheritable
-/// (it is not in `DELEGABLE`), and `grant == 0` reproduces the historical
-/// fixed-`STANDARD_SPACE` behaviour exactly.
-///
-/// The dispatch layer (`check_act_as`) already hard-rejects a grant that
-/// names a non-delegable bit or one the delegator lacks, so in production
-/// the masking here is belt-and-braces: it keeps this constructor safe even
-/// if a future call site skips that check.
-#[must_use]
-pub fn delegated_permissions(delegator_permissions: u32, grant: u32) -> u32 {
-    bits::STANDARD_SPACE | (grant & delegator_permissions & bits::DELEGABLE)
 }
 
 /// Why an `act_as.grant` is refused. `None` means the grant is acceptable
@@ -274,7 +261,7 @@ impl AuthStore {
         )?;
         wtxn.commit()?;
         Ok(MintedKey {
-            secret_bytes: secret.to_vec(),
+            secret_bytes: Zeroizing::new(secret.to_vec()),
             key_hash: row.key_hash,
         })
     }
@@ -332,9 +319,10 @@ impl AuthStore {
 /// Result of a successful [`AuthStore::mint`] call.
 #[derive(Debug)]
 pub struct MintedKey {
-    /// Raw 32-byte secret. Surface once to the operator; the server
-    /// only retains the hash.
-    pub secret_bytes: Vec<u8>,
+    /// Raw 32-byte secret. Surfaced once to the operator; the server
+    /// retains only the hash, and this copy clears itself on drop so the
+    /// secret does not outlive the mint reply.
+    pub secret_bytes: Zeroizing<Vec<u8>>,
     /// BLAKE3 of `secret_bytes`, also the primary-key identifier.
     pub key_hash: [u8; 32],
 }
@@ -345,7 +333,10 @@ impl MintedKey {
     pub fn formatted(&self) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
-        format!("brain_{}", URL_SAFE_NO_PAD.encode(&self.secret_bytes))
+        format!(
+            "brain_{}",
+            URL_SAFE_NO_PAD.encode(self.secret_bytes.as_slice())
+        )
     }
 }
 
@@ -479,7 +470,7 @@ mod tests {
                 1_700_000_000_000_000_000,
             )
             .unwrap();
-        let payload = auth_token(minted.secret_bytes.clone());
+        let payload = auth_token(minted.secret_bytes.to_vec());
         let scope = derive_scope_from_handshake(&payload, &store).expect("accepts");
         assert_eq!(scope.namespace, "acme");
         assert_eq!(scope.space_id, SpaceId(uuid::Uuid::from_bytes(space(7))));
@@ -537,7 +528,7 @@ mod tests {
             )
             .unwrap();
         assert!(store.revoke(&minted.key_hash).unwrap());
-        let payload = auth_token(minted.secret_bytes);
+        let payload = auth_token(minted.secret_bytes.to_vec());
         let err = derive_scope_from_handshake(&payload, &store).unwrap_err();
         assert!(matches!(err, AuthError::Revoked));
     }
@@ -581,7 +572,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let payload = auth_token(minted.secret_bytes);
+        let payload = auth_token(minted.secret_bytes.to_vec());
         let scope = derive_scope_from_handshake(&payload, &store).unwrap();
         assert_eq!(scope.space_id, SpaceId(uuid::Uuid::from_bytes(key_space)));
     }
@@ -606,33 +597,92 @@ mod tests {
         }
     }
 
-    /// No grant → exactly the historical fixed STANDARD_SPACE mask, however
-    /// powerful the delegator is.
+    /// There is no floor. A delegation that names nothing receives nothing,
+    /// however powerful the delegator is — so a caller that wants the
+    /// standard space set must name it in `act_as.grant`.
     #[test]
-    fn delegated_caller_without_grant_is_standard_space() {
-        let full = delegator(bits::FULL | bits::ACT_AS);
+    fn a_delegation_that_names_nothing_receives_nothing() {
+        let full = delegator(bits::FULL | bits::ACT_AS | bits::RESOLVE);
         let caller = full.to_effective_caller(&selector(0), [0u8; 16]);
-        assert_eq!(caller.permissions, bits::STANDARD_SPACE);
-        assert_eq!(caller.namespace, "acme");
         assert_eq!(
-            delegated_permissions(bits::FULL | bits::ACT_AS, 0),
-            bits::STANDARD_SPACE
+            caller.permissions, 0,
+            "a zero grant must yield zero permissions, not a standard-space floor"
         );
+        assert_eq!(caller.namespace, "acme");
         assert_eq!(act_as_grant_violation(bits::FULL | bits::ACT_AS, 0), None);
     }
 
-    /// A granted delegable bit the delegator holds is added.
+    /// Naming the standard set is how a delegation gets it.
     #[test]
-    fn delegated_caller_gains_granted_bits_the_delegator_holds() {
+    fn a_delegation_naming_the_standard_set_receives_exactly_it() {
+        let full = delegator(bits::FULL | bits::ACT_AS);
+        let caller = full.to_effective_caller(&selector(bits::STANDARD_SPACE), [0u8; 16]);
+        assert_eq!(caller.permissions, bits::STANDARD_SPACE);
+    }
+
+    /// The exploit the removed floor allowed: a read-only delegator could
+    /// produce a delegate that writes, forgets and links. The grant is the
+    /// intersection now, so the delegate is a subset of its delegator on
+    /// every input.
+    #[test]
+    fn a_delegated_identity_is_never_a_superset_of_its_delegator() {
+        let read_only = delegator(bits::RECALL | bits::ACT_AS);
+        for grant in [
+            0,
+            bits::STANDARD_SPACE,
+            bits::DELEGABLE,
+            bits::ALL,
+            u32::MAX,
+        ] {
+            let caller = read_only.to_effective_caller(&selector(grant), [0u8; 16]);
+            assert_eq!(
+                caller.permissions & !read_only.permissions,
+                0,
+                "grant {grant:#x} escaped the delegator's ceiling"
+            );
+            assert_eq!(
+                caller.permissions & (bits::ENCODE | bits::FORGET | bits::LINK),
+                0,
+                "grant {grant:#x} manufactured write bits a RECALL-only delegator never held"
+            );
+        }
+    }
+
+    /// A granted delegable bit the delegator holds is the delegate's whole
+    /// permission set — nothing more is added.
+    #[test]
+    fn a_delegate_receives_exactly_the_granted_delegable_bits() {
         let svc =
             delegator(bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::ADMIN);
         let su = svc.to_effective_caller(&selector(bits::SCHEMA_UPLOAD), [0u8; 16]);
-        assert_eq!(su.permissions, bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD);
+        assert_eq!(su.permissions, bits::SCHEMA_UPLOAD);
         let both = svc.to_effective_caller(&selector(bits::DELEGABLE), [0u8; 16]);
-        assert_eq!(both.permissions, bits::STANDARD_SPACE | bits::DELEGABLE);
+        assert_eq!(
+            both.permissions,
+            bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
+            "the delegate gets the delegable bits the delegator actually holds,              and SCHEMA_UPLOAD/STANDARD_SPACE are all of them here"
+        );
+        assert_eq!(
+            act_as_grant_violation(svc.permissions, svc.permissions & bits::DELEGABLE),
+            None,
+            "naming exactly the delegable bits the delegator holds is an acceptable grant"
+        );
+        // `DELEGABLE` is the bit space's delegable set, not this delegator's.
+        // It names RESOLVE, which `svc` does not hold, so granting it
+        // wholesale is refused on the ceiling and not on delegability — and
+        // the refusal has to say which of the two it was, because they send a
+        // reader to different places.
         assert_eq!(
             act_as_grant_violation(svc.permissions, bits::DELEGABLE),
-            None
+            Some("act_as: grant exceeds the connection principal's own permissions"),
+            "a grant naming a delegable bit the delegator lacks exceeds its ceiling"
+        );
+        assert_eq!(
+            svc.to_effective_caller(&selector(bits::DELEGABLE), [0u8; 16])
+                .permissions
+                & bits::RESOLVE,
+            0,
+            "and the constructor masks it off even if that check were skipped"
         );
     }
 
@@ -644,21 +694,72 @@ mod tests {
         assert!(act_as_grant_violation(svc.permissions, bits::ADMIN).is_some());
         let caller = svc.to_effective_caller(&selector(bits::ADMIN), [0u8; 16]);
         assert_eq!(caller.permissions & bits::ADMIN, 0);
-        assert_eq!(caller.permissions, bits::STANDARD_SPACE);
+        assert_eq!(caller.permissions, 0);
+    }
+
+    /// ADMIN mints and revokes keys, so a delegate holding it could issue
+    /// itself a credential its delegator never authorized. It never survives
+    /// a hop — not on the first, and not on a re-delegation.
+    #[test]
+    fn admin_never_survives_a_delegation_hop() {
+        let root = delegator(bits::FULL | bits::ACT_AS | bits::RESOLVE);
+        assert_eq!(root.permissions & bits::ADMIN, bits::ADMIN);
+        for grant in [bits::ADMIN, bits::ALL, u32::MAX, bits::FULL] {
+            let hop1 = root.to_effective_caller(&selector(grant), [0u8; 16]);
+            assert_eq!(
+                hop1.permissions & bits::ADMIN,
+                0,
+                "ADMIN survived hop 1 under grant {grant:#x}"
+            );
+            // Re-delegation re-enters the same formula with the delegated
+            // bits as the ceiling, so a bit lost at hop 1 stays lost.
+            let hop2 = bits::delegated_permissions(hop1.permissions, u32::MAX);
+            assert_eq!(hop2 & bits::ADMIN, 0, "ADMIN reappeared at hop 2");
+            assert_eq!(hop2 & bits::ACT_AS, 0, "ACT_AS reappeared at hop 2");
+        }
     }
 
     /// ACT_AS (and any other non-delegable bit) is never inheritable.
     #[test]
     fn non_delegable_bits_are_rejected_and_masked() {
         let svc = delegator(bits::FULL | bits::ACT_AS);
-        for bad in [bits::ACT_AS, 1 << 7, 1 << 31] {
+        for bad in [bits::ACT_AS, bits::LLM_CREDENTIAL, 1 << 31] {
             assert!(
                 act_as_grant_violation(svc.permissions, bad).is_some(),
                 "{bad:#x}"
             );
             let caller = svc.to_effective_caller(&selector(bad), [0u8; 16]);
-            assert_eq!(caller.permissions, bits::STANDARD_SPACE, "{bad:#x}");
+            assert_eq!(caller.permissions, 0, "{bad:#x}");
         }
+    }
+
+    /// `RESOLVE` is delegable, but only when the delegator holds it and the
+    /// delegation names it — and the AUTH_OK projection reports it, so a
+    /// client can tell before it tries.
+    #[test]
+    fn resolve_is_delegable_only_when_held_and_named() {
+        let with = delegator(bits::ACT_AS | bits::RESOLVE | bits::RECALL);
+        assert_eq!(
+            with.to_effective_caller(&selector(bits::RESOLVE), [0u8; 16])
+                .permissions,
+            bits::RESOLVE
+        );
+        assert_eq!(
+            with.to_effective_caller(&selector(bits::RECALL), [0u8; 16])
+                .permissions
+                & bits::RESOLVE,
+            0,
+            "RESOLVE must not ride along on a grant that did not name it"
+        );
+        let without = delegator(bits::ACT_AS | bits::RECALL);
+        assert_eq!(
+            without
+                .to_effective_caller(&selector(bits::RESOLVE), [0u8; 16])
+                .permissions
+                & bits::RESOLVE,
+            0,
+            "a delegator without RESOLVE cannot hand it out"
+        );
     }
 
     #[test]
@@ -679,6 +780,21 @@ mod tests {
         assert!(p.can_reason);
         assert!(!p.can_forget);
         assert!(!p.can_admin);
+        assert!(!p.can_resolve);
+
+        let resolver = RequestScope::from_resolved(ResolvedScope {
+            key_hash: [0u8; 32],
+            org_id: [0u8; 16],
+            user_id: [0u8; 16],
+            namespace: "n".into(),
+            space_id: space(1),
+            permissions: bits::RECALL | bits::RESOLVE,
+            may_act: Vec::new(),
+        });
+        assert!(
+            resolver.to_space_permissions().can_resolve,
+            "AUTH_OK must report RESOLVE, or a client cannot tell it may move a claim's currency"
+        );
     }
 
     #[test]
@@ -698,6 +814,30 @@ mod tests {
         let formatted = minted.formatted();
         assert!(formatted.starts_with("brain_"));
         let parsed = parse_formatted_key(&formatted).unwrap();
-        assert_eq!(parsed, minted.secret_bytes);
+        assert_eq!(parsed, *minted.secret_bytes);
+    }
+
+    /// The raw secret a mint hands back is held in a wrapper that clears
+    /// itself on drop, so it does not linger in freed memory after the
+    /// operator has been shown it once.
+    #[test]
+    fn minted_secret_is_held_in_a_self_clearing_wrapper() {
+        fn secret_of(minted: &MintedKey) -> &Zeroizing<Vec<u8>> {
+            &minted.secret_bytes
+        }
+
+        let (_dir, store) = store();
+        let minted = store
+            .mint(
+                space(1),
+                [0u8; 16],
+                "n".into(),
+                space(1),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(secret_of(&minted).len(), 32);
     }
 }

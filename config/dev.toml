@@ -22,8 +22,31 @@ metrics_addr = "127.0.0.1:9091"
 shard_count = 1
 data_dir = "./data"
 
+# Where the key tree below this deployment's key-encryption key lives: every
+# space key, every subject data key, and the signed destruction log a keystore
+# is opened against.
+#
+# Omit the section and the deployment holds NO KEY MATERIAL: it provisions no
+# space, mints no key and serves no entity graph, naming that cause at boot.
+# Memories, statements and recall are unaffected. Nothing is generated to
+# stand in for it — a deletion guarantee that cannot be honoured must not be
+# offered.
+#
+# `replica_dir` is where a destruction is recorded BEFORE the key is
+# destroyed, under custody the engine does not hold. A local directory is as
+# much as a filesystem can enforce; in a deployment this is a mount onto an
+# immutable bucket with a retention lock.
+#
+# `signing_seed` is 64 hex characters. Unset, it is created in `dir` on first
+# boot, exactly as the key-encryption key is created in `data_dir` — every
+# receipt a tenant holds verifies against the same verifier across restarts,
+# so losing this file makes every earlier receipt unverifiable.
+[keystore]
+dir = "./data/keystore"
+replica_dir = "./data/destruction-log"
+# signing_seed = "..."
+
 [shard]
-wal_retention_segments = 4
 # wal_batch_bytes is the group-commit batch budget: bytes the WAL accumulates
 # before it flushes, and with it how many requests one shard admits and
 # dispatches at once (the budget divided by a 4 KiB record, never below two).
@@ -89,9 +112,17 @@ kind = "openai"
 # has already bound a space the endpoint is accepted unverified and the first
 # write finds out.
 #
+# `dimensions` is the lane width the endpoint is asked to answer in, and it must
+# equal the width the build was compiled for: the arena slot, memory_vectors,
+# the HNSW graph and the ENCODE_VECTOR_DIRECT wire contract are all sized for
+# that one figure, so a value that disagrees is refused at load, naming both.
+# A width the model named above does not answer in is refused at load as well,
+# naming the widths it does serve, so a mistyped width is not discovered by a
+# refused boot.
+#
 base_url   = "https://api.openai.com/v1"
 model      = "text-embedding-3-small"
-dimensions = 384
+dimensions = 1024
 key_env    = "BRAIN_EMBED_OPENAI_KEY"
 
 # Deploy-time read-path tuning. All fields default to the baseline shown here;
@@ -107,29 +138,6 @@ ef_occupancy_scaling = false
 # invalidates every existing lexical index; the shard reports NeedsRebuild
 # on open and the text indexer rebuilds it.
 lexical_language = "english"
-
-# Calibrated precision on the read path: how much cross-lane agreement a RECALL
-# answer must carry before it commits rather than abstains. Both floors sit at 0,
-# which never abstains and never trims. Policy: whether a wrong answer reads worse
-# than no answer is a product decision measured per corpus, so the shipped value
-# declines to make it.
-[precision]
-# Minimum cross-lane support (0..=5) the uncommitted lead must carry to commit.
-#
-# WAS 0, which makes `None` unreachable: measured on conv-26, the engine
-# abstained on 0 of 47 unanswerable LoCoMo questions and guessed at every
-# one. The abstention machinery is implemented and unit-tested; it was
-# simply never switched on, so 22.5% of that benchmark is answered by a
-# system that cannot say "I don't know".
-#
-# 1 is the minimal non-trivial setting and states the rule the code already
-# describes: a lead resting on passage cosine ALONE has not established
-# belonging. A lead with any cross-lane corroboration — lexical, graph,
-# strong HyPE, or a grounded source — still commits.
-commit_min_support = 1
-# Minimum support a member needs to join a Many answer's committed set rather
-# than stay as retained context.
-many_min_support = 0
 
 # Maintenance-worker cadences, in seconds: the sleep between one worker's
 # cycles. A worker takes its cadence when it is registered and keeps it for the

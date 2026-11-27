@@ -20,8 +20,9 @@
 //! ([`brain_core::SpaceId::derive_from_string`]). Without it, passing the
 //! external id addresses a space that does not exist. A delete that matches
 //! nothing on any shard is a `404` (with that hint), never a `200` reading
-//! `"deleted":false`. A space's whole footprint is homed on one shard
-//! (`hash_space_to_shard`), but the delete fans out to every shard the way
+//! `"deleted":false`. A space's whole footprint is homed on one shard — the
+//! shard that owns its namespace (`hash_namespace_to_shard`) — but the delete
+//! fans out to every shard the way
 //! `POST /v1/extract/backfill` does: non-owning shards find nothing and
 //! report zero, which keeps the handler correct under routing overrides
 //! without the admin plane needing the routing table.

@@ -18,30 +18,31 @@
 //! Cost lands entirely here, at write time: the generation LLM call is
 //! cached (keyed on the memory text) so a re-ingest is free, and its spend
 //! is recorded in the `llm_spend` ledger under the HyPE stage. The embedding
-//! is the same local BGE model the rest of the write path uses.
+//! goes through the same dispatcher the rest of the write path uses, so a
+//! stored question and a read-time cue land in the one bound vector space.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, VECTOR_DIM};
 use brain_embed::Dispatcher;
 use brain_index::HypeHnswIndex;
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
-use brain_metadata::llm_cache::{LlmResponse as CachedResponse, LLM_RESPONSES_TABLE};
+use brain_metadata::llm_cache::{LlmCacheKey, LlmResponse as CachedResponse, LLM_RESPONSES_TABLE};
 use brain_metadata::{
-    hype_neighborhood_hash_get, hype_neighborhood_hash_put, hype_vector_put,
-    hype_vectors_delete_memory, llm_spend_add, tables::llm_spend::llm_spend_stage, LlmCacheDb,
-    MetadataDb,
+    hype_generation_is_current, hype_generation_put, hype_vector_put, hype_vectors_delete_memory,
+    llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, LlmCacheDb,
+    HYPE_EXTRACTOR_VERSION,
 };
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use parking_lot::{Mutex, RwLock};
 
 /// Cache namespace for HyPE generations — ASCII "HYPE". Distinct from
 /// any extraction tier's id so the two never collide in the shared
 /// `llm_cache.redb`.
 const HYPE_CACHE_EXTRACTOR_ID: u32 = 0x4859_5045;
-/// Bump to invalidate cached generations after a prompt change.
-const HYPE_CACHE_VERSION: u32 = 1;
 /// Cached generation lifetime — long, since the memory text is immutable.
 const HYPE_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -65,7 +66,18 @@ pub struct HypeGenerator {
     resolver: Arc<dyn LlmCredentialResolver>,
     embedder: Arc<dyn Dispatcher>,
     index: Arc<RwLock<HypeHnswIndex>>,
-    metadata: Arc<MetadataDb>,
+    /// The namespace-store resolver. Every row HyPE writes — the question
+    /// vectors, the neighborhood hash, the write-artifact bundle, the
+    /// lexical reindex and the spend ledger — is a tenant row in the owning
+    /// namespace's own database under `ns/<id>/`, never in the shard-level
+    /// store. A generator handed a single `Arc<MetadataDb>` was handed the
+    /// shard store by its wiring, so its vectors landed where no read and no
+    /// boot rebuild ever looks.
+    ///
+    /// The namespace is read off the `MemoryId` the call carries (**I1**:
+    /// the id packs `namespace | space_ord | slot | version`), so resolving
+    /// the store needs no registry lookup.
+    stores: NamespaceStores,
     text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
     cache: Arc<Mutex<LlmCacheDb>>,
     /// How many questions to ask for per memory (clamped to
@@ -122,7 +134,7 @@ impl HypeGenerator {
         resolver: Arc<dyn LlmCredentialResolver>,
         embedder: Arc<dyn Dispatcher>,
         index: Arc<RwLock<HypeHnswIndex>>,
-        metadata: Arc<MetadataDb>,
+        stores: NamespaceStores,
         text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
         cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
@@ -131,7 +143,7 @@ impl HypeGenerator {
             resolver,
             embedder,
             index,
-            metadata,
+            stores,
             text_dispatcher,
             cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
@@ -164,9 +176,26 @@ impl HypeGenerator {
         if text.trim().is_empty() {
             return HypeGenOutcome::default();
         }
+        let store = match self.stores.get(memory_id.namespace()) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    %error,
+                    "HyPE could not open the owning namespace's store; skipping",
+                );
+                return HypeGenOutcome {
+                    questions_written: 0,
+                    cost_micro_usd: 0,
+                    failure: Some(format!("hype namespace store unopenable: {error}")),
+                };
+            }
+        };
 
         let (questions, cost_micro) = match self
             .questions_for(
+                &store,
                 namespace,
                 text,
                 neighborhood,
@@ -196,7 +225,7 @@ impl HypeGenerator {
             // usable question. Mark the input answered so the refresh sweep,
             // which revisits every memory each cycle, does not put the same
             // question to the model again until the input itself changes.
-            if let Err(error) = self.record_answered_input(memory_id, nbhd_hash) {
+            if let Err(error) = self.record_answered_input(&store, memory_id, nbhd_hash) {
                 tracing::warn!(
                     target: "brain_workers::hype",
                     memory_id = ?memory_id,
@@ -214,7 +243,7 @@ impl HypeGenerator {
         // Embed each question with the query transform — at read time the
         // user query is embedded the same way, so question↔query cosine
         // is in-distribution.
-        let mut vectors: Vec<[f32; 384]> = Vec::with_capacity(questions.len());
+        let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(questions.len());
         // Each question is offloaded on its own: `Dispatcher` has no batch
         // form for query embeddings, and batching here would mean re-applying
         // `BGE_QUERY_PREFIX` at the call site and forking the dispatcher's
@@ -247,7 +276,7 @@ impl HypeGenerator {
         // the index from the persisted rows. `replace=false`: this is the
         // first generation for the memory, so there are no prior rows to
         // clear and the points are appended to the live index.
-        match self.persist(memory_id, &vectors, nbhd_hash, false) {
+        match self.persist(&store, memory_id, &vectors, nbhd_hash, false) {
             Ok(()) => {}
             Err(e) => {
                 tracing::warn!(
@@ -277,11 +306,9 @@ impl HypeGenerator {
         // retrieval artifact; the question strings are otherwise discarded
         // here, so the bundle is the only place they survive for inspection.
         // Best-effort — a failure never fails HyPE generation itself.
-        if let Err(e) = brain_ops::memory_artifact::merge_hype_questions(
-            &self.metadata,
-            memory_id,
-            questions.clone(),
-        ) {
+        if let Err(e) =
+            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
+        {
             tracing::warn!(
                 target: "brain_workers::hype",
                 memory_id = ?memory_id,
@@ -291,7 +318,7 @@ impl HypeGenerator {
         }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
-            &self.metadata,
+            &store,
             &self.text_dispatcher,
             memory_id,
             questions,
@@ -361,19 +388,48 @@ impl HypeGenerator {
         if text.trim().is_empty() || neighborhood.trim().is_empty() {
             return HypeGenOutcome::default();
         }
+        let store = match self.stores.get(memory_id.namespace()) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    %error,
+                    "HyPE refresh could not open the owning namespace's store; skipping",
+                );
+                return HypeGenOutcome {
+                    questions_written: 0,
+                    cost_micro_usd: 0,
+                    failure: Some(format!("hype namespace store unopenable: {error}")),
+                };
+            }
+        };
         let nbhd_hash = input_hash(text, neighborhood);
 
-        // Gate: skip unless the neighborhood actually changed. The stored hash
-        // is the one that produced the memory's current questions. On a read
-        // error we fall through and regenerate — correctness over a saved call.
-        if let Ok(rtxn) = self.metadata.read_txn() {
-            if hype_neighborhood_hash_get(&rtxn, memory_id).ok().flatten() == Some(nbhd_hash) {
-                return HypeGenOutcome::default();
+        // Gate: the stored questions are kept only when the memory's generation
+        // record names BOTH the extractor version running now and this exact
+        // `(text, neighborhood)` hash. A changed memory, a changed neighborhood
+        // and a bumped extractor version each reopen the gate and re-run the
+        // generator. The record is read out of the AID CACHE — the same file as
+        // the vectors it gates, so a dropped cache reopens the gate instead of
+        // locking it shut. A read error regenerates: correctness over a saved
+        // call. A cold cache holds no record, so nothing is skipped.
+        if let Some(aids) = store.aids() {
+            if let Ok(rtxn) = aids.read_txn() {
+                if hype_generation_is_current(&rtxn, memory_id, nbhd_hash).unwrap_or(false) {
+                    return HypeGenOutcome::default();
+                }
             }
         }
 
         let (questions, cost_micro) = match self
-            .questions_for(namespace, text, neighborhood, llm_spend_stage::HYPE_REFRESH)
+            .questions_for(
+                &store,
+                namespace,
+                text,
+                neighborhood,
+                llm_spend_stage::HYPE_REFRESH,
+            )
             .await
         {
             Ok(qs) => qs,
@@ -397,7 +453,7 @@ impl HypeGenerator {
             // usable question. Mark the input answered so the refresh sweep,
             // which revisits every memory each cycle, does not put the same
             // question to the model again until the input itself changes.
-            if let Err(error) = self.record_answered_input(memory_id, nbhd_hash) {
+            if let Err(error) = self.record_answered_input(&store, memory_id, nbhd_hash) {
                 tracing::warn!(
                     target: "brain_workers::hype",
                     memory_id = ?memory_id,
@@ -412,7 +468,7 @@ impl HypeGenerator {
             };
         }
 
-        let mut vectors: Vec<[f32; 384]> = Vec::with_capacity(questions.len());
+        let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(questions.len());
         for q in &questions {
             if let Ok(v) = brain_ops::embedding::embed_query_reactor_safe(&self.embedder, q).await {
                 vectors.push(v);
@@ -428,7 +484,7 @@ impl HypeGenerator {
 
         // Replace prior rows (delete-then-put) and advance the stored hash in
         // one txn, then swap the live index points.
-        match self.persist(memory_id, &vectors, nbhd_hash, true) {
+        match self.persist(&store, memory_id, &vectors, nbhd_hash, true) {
             Ok(()) => {}
             Err(e) => {
                 tracing::warn!(
@@ -446,11 +502,9 @@ impl HypeGenerator {
         }
         self.index.write().refresh_memory(memory_id, &vectors);
 
-        if let Err(error) = brain_ops::memory_artifact::merge_hype_questions(
-            &self.metadata,
-            memory_id,
-            questions.clone(),
-        ) {
+        if let Err(error) =
+            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
+        {
             tracing::warn!(
                 target: "brain_workers::hype",
                 memory_id = ?memory_id,
@@ -460,7 +514,7 @@ impl HypeGenerator {
         }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
-            &self.metadata,
+            &store,
             &self.text_dispatcher,
             memory_id,
             questions,
@@ -514,13 +568,19 @@ impl HypeGenerator {
     /// regeneration that yields fewer questions leaves no orphan rows.
     fn persist(
         &self,
+        store: &SharedMetadataDb,
         memory_id: MemoryId,
-        vectors: &[[f32; 384]],
+        vectors: &[[f32; VECTOR_DIM]],
         neighborhood_hash: [u8; 32],
         replace: bool,
     ) -> Result<(), String> {
-        let wtxn = self
-            .metadata
+        // No cache, nothing persisted: the questions stay in the live HNSW for
+        // this run and are regenerated after a restart. §4a's aids are never
+        // authoritative, so this is a cost in ranking and never in answers.
+        let Some(aids) = store.aids() else {
+            return Ok(());
+        };
+        let wtxn = aids
             .write_txn()
             .map_err(|e| format!("hype write_txn: {e}"))?;
         if replace {
@@ -532,8 +592,8 @@ impl HypeGenerator {
             hype_vector_put(&wtxn, memory_id, idx, v)
                 .map_err(|e| format!("hype_vector_put: {e}"))?;
         }
-        hype_neighborhood_hash_put(&wtxn, memory_id, neighborhood_hash)
-            .map_err(|e| format!("hype_neighborhood_hash_put: {e}"))?;
+        hype_generation_put(&wtxn, memory_id, HypeGeneration::current(neighborhood_hash))
+            .map_err(|e| format!("hype_generation_put: {e}"))?;
         wtxn.commit().map_err(|e| format!("hype commit: {e}"))?;
         Ok(())
     }
@@ -549,15 +609,18 @@ impl HypeGenerator {
     /// hash, which reopens the gate.
     fn record_answered_input(
         &self,
+        store: &SharedMetadataDb,
         memory_id: MemoryId,
         neighborhood_hash: [u8; 32],
     ) -> Result<(), String> {
-        let wtxn = self
-            .metadata
+        let Some(aids) = store.aids() else {
+            return Ok(());
+        };
+        let wtxn = aids
             .write_txn()
             .map_err(|e| format!("hype write_txn: {e}"))?;
-        hype_neighborhood_hash_put(&wtxn, memory_id, neighborhood_hash)
-            .map_err(|e| format!("hype_neighborhood_hash_put: {e}"))?;
+        hype_generation_put(&wtxn, memory_id, HypeGeneration::current(neighborhood_hash))
+            .map_err(|e| format!("hype_generation_put: {e}"))?;
         wtxn.commit().map_err(|e| format!("hype commit: {e}"))
     }
 
@@ -566,6 +629,7 @@ impl HypeGenerator {
     /// model and writes the reply back.
     async fn questions_for(
         &self,
+        store: &SharedMetadataDb,
         namespace: &str,
         text: &str,
         neighborhood: &str,
@@ -624,12 +688,12 @@ impl HypeGenerator {
         };
         let resp = match client.complete(req).await {
             Ok(resp) => {
-                self.record_spend(namespace, stage, resp.cost_micro_usd);
+                self.record_spend(store, namespace, stage, resp.cost_micro_usd);
                 resp
             }
             Err(e) => {
                 let cost_micro_usd = e.billed_usage().map_or(0, |b| b.cost_micro_usd);
-                self.record_spend(namespace, stage, cost_micro_usd);
+                self.record_spend(store, namespace, stage, cost_micro_usd);
                 return Err(HypeGenFailure {
                     reason: format!("hype llm transport: {e}"),
                     cost_micro_usd,
@@ -663,15 +727,12 @@ impl HypeGenerator {
     /// generation, matching how the rest of HyPE treats its own failures. A
     /// zero is not written: a cache hit costs nothing and an empty row is
     /// noise in the reconciliation read.
-    fn record_spend(&self, namespace: &str, stage: u8, micro_usd: u64) {
+    fn record_spend(&self, store: &SharedMetadataDb, namespace: &str, stage: u8, micro_usd: u64) {
         if micro_usd == 0 {
             return;
         }
         let result = (|| -> Result<(), String> {
-            let wtxn = self
-                .metadata
-                .write_txn()
-                .map_err(|e| format!("write_txn: {e}"))?;
+            let wtxn = store.write_txn().map_err(|e| format!("write_txn: {e}"))?;
             llm_spend_add(&wtxn, namespace, stage, micro_usd)
                 .map_err(|e| format!("llm_spend_add: {e}"))?;
             wtxn.commit().map_err(|e| format!("commit: {e}"))
@@ -724,13 +785,7 @@ do not use pronouns.\n\nText:\n{text}\n\nConnected facts:\n{neighborhood}"
         let db = self.cache.lock();
         let rtxn = db.read_txn().ok()?;
         let t = rtxn.open_table(LLM_RESPONSES_TABLE).ok()?;
-        let key = (
-            input_hash,
-            HYPE_CACHE_EXTRACTOR_ID,
-            HYPE_CACHE_VERSION,
-            model_id_hash,
-            scope,
-        );
+        let key = cache_key(input_hash, model_id_hash, scope);
         let row = t.get(&key).ok().flatten()?;
         Some(row.value().response_blob)
     }
@@ -749,13 +804,7 @@ do not use pronouns.\n\nText:\n{text}\n\nConnected facts:\n{neighborhood}"
         let Ok(wtxn) = db.write_txn() else {
             return;
         };
-        let key = (
-            input_hash,
-            HYPE_CACHE_EXTRACTOR_ID,
-            HYPE_CACHE_VERSION,
-            model_id_hash,
-            scope,
-        );
+        let key = cache_key(input_hash, model_id_hash, scope);
         let value = CachedResponse::new(blob, now_nanos, expires, tokens, model_id_hash);
         {
             let Ok(mut t) = wtxn.open_table(LLM_RESPONSES_TABLE) else {
@@ -797,10 +846,27 @@ fn parse_questions(raw: &str, num_questions: usize) -> Vec<String> {
     out
 }
 
+/// The LLM response cache key for one HyPE generation.
+///
+/// Its version component is [`HYPE_EXTRACTOR_VERSION`], the same number that
+/// stamps the stored generation record: one constant serves the generation gate
+/// and the response cache, so a bump reopens the gate and misses the cache
+/// together and the two cannot name different generators. Both the read and the
+/// write of the cache go through here, so neither can key on anything else.
+fn cache_key(input_hash: [u8; 32], model_id_hash: u64, scope: u64) -> LlmCacheKey {
+    (
+        input_hash,
+        HYPE_CACHE_EXTRACTOR_ID,
+        HYPE_EXTRACTOR_VERSION,
+        model_id_hash,
+        scope,
+    )
+}
+
 /// Hash of the `(text, neighborhood)` pair. Used both as the LLM-cache key
-/// (a changed neighborhood must miss the cache and regenerate) and as the
-/// stored neighborhood-gate hash the refresh worker compares against. A `0x00`
-/// separator keeps `(text, nbhd)` and `(text+nbhd, "")` from colliding.
+/// (a changed neighborhood must miss the cache and regenerate) and as the input
+/// half of the stored generation record the refresh gate compares against. A
+/// `0x00` separator keeps `(text, nbhd)` and `(text+nbhd, "")` from colliding.
 fn input_hash(text: &str, neighborhood: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(text.as_bytes());
@@ -819,20 +885,24 @@ fn now_unix_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{input_hash, parse_questions, HypeGenerator};
+    use super::{cache_key, input_hash, parse_questions, HypeGenerator};
     use std::sync::Arc;
 
-    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-    use brain_embed::{Dispatcher, VECTOR_DIM};
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, VECTOR_DIM};
+    use brain_embed::Dispatcher;
     use brain_index::{EntityHnswParams, HypeHnswIndex};
     use brain_llm::client::LlmFuture;
     use brain_llm::types::{LlmRequest, LlmResponse};
     use brain_llm::{FixedResolver, LlmClient};
-    use brain_metadata::tables::hype::HYPE_QUESTION_VECTORS_TABLE;
+    use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_metadata::LlmCacheDb;
-    use brain_metadata::{hype_neighborhood_hash_get, hype_neighborhood_hash_put, MetadataDb};
+    use brain_metadata::{
+        hype_generation_get, hype_generation_put, HypeGeneration, MetadataDb,
+        HYPE_EXTRACTOR_VERSION,
+    };
+    use brain_planner::executor::context::NamespaceStores;
     use parking_lot::{Mutex, RwLock};
     use tempfile::tempdir;
 
@@ -939,9 +1009,17 @@ mod tests {
         }
     }
 
-    fn generator_with_unparseable_llm() -> (HypeGenerator, Arc<MetadataDb>, tempfile::TempDir) {
+    /// The generator plus the resolver it writes through. A test resolves
+    /// its own store with `stores.get(memory_id.namespace())` — the store
+    /// the generator must have chosen for that memory, which is the whole
+    /// property here: the shard-level store is not among them.
+    fn generator_with_unparseable_llm() -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
         let dir = tempdir().unwrap();
-        let metadata = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let shard: brain_planner::SharedMetadataDb =
+            Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
+            Arc::new(brain_planner::executor::context::FixtureKeySources),
+        );
         let cache = Arc::new(Mutex::new(
             LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
         ));
@@ -955,17 +1033,25 @@ mod tests {
             Arc::new(FixedResolver::new(Arc::new(UnparseableClient))),
             Arc::new(UnreachableEmbedder),
             index,
-            Arc::clone(&metadata),
+            stores.clone(),
             Arc::new(text_dispatcher),
             cache,
             4,
         );
-        (generator, metadata, dir)
+        (generator, stores, dir)
     }
 
-    fn generator_with_question_llm() -> (HypeGenerator, Arc<MetadataDb>, tempfile::TempDir) {
+    /// The generator plus the resolver it writes through. A test resolves
+    /// its own store with `stores.get(memory_id.namespace())` — the store
+    /// the generator must have chosen for that memory, which is the whole
+    /// property here: the shard-level store is not among them.
+    fn generator_with_question_llm() -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
         let dir = tempdir().unwrap();
-        let metadata = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let shard: brain_planner::SharedMetadataDb =
+            Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
+            Arc::new(brain_planner::executor::context::FixtureKeySources),
+        );
         let cache = Arc::new(Mutex::new(
             LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
         ));
@@ -979,12 +1065,12 @@ mod tests {
             Arc::new(FixedResolver::new(Arc::new(QuestionClient))),
             Arc::new(QuestionEmbedder),
             index,
-            Arc::clone(&metadata),
+            stores.clone(),
             Arc::new(text_dispatcher),
             cache,
             1,
         );
-        (generator, metadata, dir)
+        (generator, stores, dir)
     }
 
     fn seed_invalid_memory_kind(metadata: &MetadataDb, memory_id: MemoryId) {
@@ -995,6 +1081,8 @@ mod tests {
             SessionId::DEFAULT,
             0,
             0,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             1.0,
@@ -1006,21 +1094,35 @@ mod tests {
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
             memories.insert(&memory_id.to_be_bytes(), &row).unwrap();
-            let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
-            texts
-                .insert(&memory_id.to_be_bytes(), &b"memory text"[..])
-                .unwrap();
+        }
+        {
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                memory_id,
+                b"memory text",
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
     }
 
+    /// The aid cache a namespace store opened beside itself. Every store this
+    /// module's tests use is a real per-namespace store, so it has one.
+    fn aids(metadata: &MetadataDb) -> &brain_metadata::AidsCache {
+        metadata
+            .aids()
+            .expect("a namespace store opens its aid cache beside the row store")
+    }
+
     fn replace_hype_vector_table_with_incompatible_schema(metadata: &MetadataDb) {
-        let wtxn = metadata.write_txn().unwrap();
-        let _ = wtxn.open_table(HYPE_QUESTION_VECTORS_TABLE).unwrap();
-        assert!(wtxn.delete_table(HYPE_QUESTION_VECTORS_TABLE).unwrap());
+        let wtxn = aids(metadata).write_txn().unwrap();
+        let inner = wtxn.inner();
+        let _ = inner.open_table(HYPE_QUESTION_VECTORS_TABLE).unwrap();
+        assert!(inner.delete_table(HYPE_QUESTION_VECTORS_TABLE).unwrap());
         let wrong_table = redb::TableDefinition::<[u8; 16], [u8; 1]>::new("hype_question_vectors");
         {
-            let mut table = wtxn.open_table(wrong_table).unwrap();
+            let mut table = inner.open_table(wrong_table).unwrap();
             table.insert(&[0; 16], &[0]).unwrap();
         }
         wtxn.commit().unwrap();
@@ -1053,44 +1155,61 @@ mod tests {
         assert_eq!(qs[1], "Who is Y?", "duplicate skipped, next distinct kept");
     }
 
+    /// One number serves the generation gate and the LLM response cache, so the
+    /// two cannot name different generators. A version that reopened the gate
+    /// while the cache still answered from the previous generator's reply would
+    /// hand the new version the old version's questions and bill nothing for
+    /// it, which is a bump that silently did not happen.
+    #[test]
+    fn one_extractor_version_serves_both_the_gate_and_the_llm_cache_key() {
+        let key = cache_key([3u8; 32], 7, 9);
+        assert_eq!(
+            key.2, HYPE_EXTRACTOR_VERSION,
+            "the cache key's version component IS the extractor version",
+        );
+        assert_eq!(
+            HypeGeneration::current([3u8; 32]).extractor_version,
+            key.2,
+            "and it is the same number the stored generation record carries",
+        );
+    }
+
     #[test]
     fn answered_input_hash_closes_gate_and_changes_reopen_it() {
         let dir = tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let db = brain_metadata::AidsCache::open(dir.path().join(brain_metadata::AIDS_CACHE_FILE))
+            .unwrap();
         let memory_id = MemoryId::from_be_bytes([7; 16]);
         let hash = input_hash("text", "nbhd");
 
         let rtxn = db.read_txn().unwrap();
-        assert!(hype_neighborhood_hash_get(&rtxn, memory_id)
-            .unwrap()
-            .is_none());
+        assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
         drop(rtxn);
 
         let wtxn = db.write_txn().unwrap();
-        hype_neighborhood_hash_put(&wtxn, memory_id, hash).unwrap();
+        hype_generation_put(&wtxn, memory_id, HypeGeneration::current(hash)).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
-            hype_neighborhood_hash_get(&rtxn, memory_id).unwrap(),
-            Some(hash)
+            hype_generation_get(&rtxn, memory_id).unwrap(),
+            Some(HypeGeneration::current(hash))
         );
         assert_ne!(input_hash("text", "nbhd"), input_hash("text", "other nbhd"));
     }
 
     #[tokio::test]
     async fn generate_marks_a_billed_but_unparseable_reply_as_answered() {
-        let (generator, metadata, _dir) = generator_with_unparseable_llm();
+        let (generator, stores, _dir) = generator_with_unparseable_llm();
         let memory_id = MemoryId::from_be_bytes([11; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
         let text = "Caroline moved to Lisbon in 2019.";
         let neighborhood = "Caroline works_at Northwind";
 
         // Nothing is stored yet, so a hash found afterwards can only come from
         // the call under test.
-        let rtxn = metadata.read_txn().unwrap();
-        assert!(hype_neighborhood_hash_get(&rtxn, memory_id)
-            .unwrap()
-            .is_none());
+        let rtxn = aids(&metadata).read_txn().unwrap();
+        assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
         drop(rtxn);
 
         let outcome = generator
@@ -1104,26 +1223,25 @@ mod tests {
 
         // The gate must close on an input the model has already been paid for:
         // otherwise the sweep re-asks the provider and leaks money forever.
-        let rtxn = metadata.read_txn().unwrap();
+        let rtxn = aids(&metadata).read_txn().unwrap();
         assert_eq!(
-            hype_neighborhood_hash_get(&rtxn, memory_id).unwrap(),
-            Some(input_hash(text, neighborhood)),
+            hype_generation_get(&rtxn, memory_id).unwrap(),
+            Some(HypeGeneration::current(input_hash(text, neighborhood))),
         );
     }
 
     #[tokio::test]
     async fn refresh_marks_a_billed_but_unparseable_reply_as_answered() {
-        let (generator, metadata, _dir) = generator_with_unparseable_llm();
+        let (generator, stores, _dir) = generator_with_unparseable_llm();
         let memory_id = MemoryId::from_be_bytes([12; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
         let text = "Caroline moved to Lisbon in 2019.";
         let neighborhood = "Caroline works_at Northwind";
 
         // Nothing is stored yet, so a hash found afterwards can only come from
         // the call under test.
-        let rtxn = metadata.read_txn().unwrap();
-        assert!(hype_neighborhood_hash_get(&rtxn, memory_id)
-            .unwrap()
-            .is_none());
+        let rtxn = aids(&metadata).read_txn().unwrap();
+        assert!(hype_generation_get(&rtxn, memory_id).unwrap().is_none());
         drop(rtxn);
 
         let outcome = generator
@@ -1137,17 +1255,18 @@ mod tests {
 
         // The gate must close on an input the model has already been paid for:
         // otherwise the sweep re-asks the provider and leaks money forever.
-        let rtxn = metadata.read_txn().unwrap();
+        let rtxn = aids(&metadata).read_txn().unwrap();
         assert_eq!(
-            hype_neighborhood_hash_get(&rtxn, memory_id).unwrap(),
-            Some(input_hash(text, neighborhood)),
+            hype_generation_get(&rtxn, memory_id).unwrap(),
+            Some(HypeGeneration::current(input_hash(text, neighborhood))),
         );
     }
 
     #[tokio::test]
     async fn generate_reports_lexical_reindex_failure_after_vectors_are_written() {
-        let (generator, metadata, _dir) = generator_with_question_llm();
+        let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([21; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let outcome = generator
@@ -1164,8 +1283,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_reports_lexical_reindex_failure_after_vectors_are_written() {
-        let (generator, metadata, _dir) = generator_with_question_llm();
+        let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([22; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let outcome = generator
@@ -1187,16 +1307,13 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_reports_vector_persist_failure() {
-        let (generator, metadata, _dir) = generator_with_question_llm();
+        let (generator, stores, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([23; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
         replace_hype_vector_table_with_incompatible_schema(&metadata);
 
         let outcome = generator
-            .refresh_for(
-                "ns-test",
-                MemoryId::from_be_bytes([23; 16]),
-                "A memory.",
-                "facts",
-            )
+            .refresh_for("ns-test", memory_id, "A memory.", "facts")
             .await;
 
         assert!(outcome.failed());
@@ -1205,5 +1322,90 @@ mod tests {
             .as_deref()
             .is_some_and(|reason| reason.contains("refresh vector persist")));
         assert_eq!(outcome.questions_written, 0);
+    }
+
+    /// The gate does not invalidate what it should not: a record naming this
+    /// build's extractor version AND this exact `(text, neighborhood)` stops
+    /// the refresh before the model is asked, which is the only thing that
+    /// makes a per-cycle sweep affordable.
+    #[tokio::test]
+    async fn a_current_generation_record_skips_the_refresh_generator() {
+        let (generator, stores, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([31; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let text = "A memory with a question.";
+        let neighborhood = "facts";
+        {
+            let wtxn = aids(&metadata).write_txn().unwrap();
+            hype_generation_put(
+                &wtxn,
+                memory_id,
+                HypeGeneration::current(input_hash(text, neighborhood)),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let outcome = generator
+            .refresh_for("ns-test", memory_id, text, neighborhood)
+            .await;
+
+        assert_eq!(
+            outcome.questions_written, 0,
+            "nothing was regenerated: the stored record is this build's",
+        );
+        assert_eq!(
+            outcome.cost_micro_usd, 0,
+            "and the model was never asked, which is what the gate is for",
+        );
+        assert!(outcome.failure.is_none());
+    }
+
+    /// An extractor version bump invalidates. The input is byte-identical, so
+    /// the version is the only thing that can reopen the gate — and it must, in
+    /// both directions: a record from an older generator and a record from a
+    /// newer one are both "not what this build would produce", which is why the
+    /// version is compared for equality rather than ordered.
+    #[tokio::test]
+    async fn an_extractor_version_that_is_not_this_builds_reopens_the_gate() {
+        let text = "A memory with a question.";
+        let neighborhood = "facts";
+        for (slot, foreign_version) in [
+            (41u8, HYPE_EXTRACTOR_VERSION.wrapping_sub(1)),
+            (42u8, HYPE_EXTRACTOR_VERSION.wrapping_add(1)),
+        ] {
+            let (generator, stores, _dir) = generator_with_question_llm();
+            let memory_id = MemoryId::from_be_bytes([slot; 16]);
+            let metadata = stores.get(memory_id.namespace()).unwrap();
+            {
+                let wtxn = aids(&metadata).write_txn().unwrap();
+                hype_generation_put(
+                    &wtxn,
+                    memory_id,
+                    HypeGeneration {
+                        extractor_version: foreign_version,
+                        input_hash: input_hash(text, neighborhood),
+                    },
+                )
+                .unwrap();
+                wtxn.commit().unwrap();
+            }
+
+            let outcome = generator
+                .refresh_for("ns-test", memory_id, text, neighborhood)
+                .await;
+
+            assert_ne!(
+                outcome.questions_written, 0,
+                "version {foreign_version} is not this build's, so the stored \
+                 questions are another generator's and must be replaced",
+            );
+            let rtxn = aids(&metadata).read_txn().unwrap();
+            assert_eq!(
+                hype_generation_get(&rtxn, memory_id).unwrap(),
+                Some(HypeGeneration::current(input_hash(text, neighborhood))),
+                "and the record now names this build, so the next pass skips",
+            );
+        }
     }
 }

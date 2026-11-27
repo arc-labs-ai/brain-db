@@ -18,12 +18,16 @@
 //!   reuse the substrate's `MemoryId`-typed [`crate::IdMap`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use brain_core::EntityId;
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
 use thiserror::Error;
 
 use crate::params::{IndexParamsError, MAX_LAYER, VECTOR_DIM};
+use crate::persistence::{
+    load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
+};
 use crate::tombstones::TombstoneBitmap;
 
 /// Over-fetch multiplier used to amortise post-hoc tombstone
@@ -129,6 +133,9 @@ pub enum EntityHnswError {
     /// `ef_search` override exceeded `ef_search_max`.
     #[error("ef_search {ef} above ef_search_max {max}")]
     EfSearchTooLarge { ef: usize, max: usize },
+
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +156,7 @@ pub struct RebuildReport {
 // EntityHnswIndex.
 // ---------------------------------------------------------------------------
 
-/// Per-shard HNSW over entity embeddings (384-dim, BGE-small).
+/// Per-shard HNSW over entity embeddings (1024-dim stored vectors).
 ///
 /// **Single-writer** by `&mut self` discipline.
 pub struct EntityHnswIndex {
@@ -164,6 +171,119 @@ pub struct EntityHnswIndex {
 }
 
 impl EntityHnswIndex {
+    fn fingerprint(params: EntityHnswParams) -> ParamsFingerprint {
+        ParamsFingerprint {
+            m: u32::try_from(params.m).expect("invariant: m fits in u32"),
+            ef_construction: u32::try_from(params.ef_construction)
+                .expect("invariant: ef_construction fits in u32"),
+            ef_search: u32::try_from(params.ef_search).expect("invariant: ef_search fits in u32"),
+            ef_search_max: u32::try_from(params.ef_search_max)
+                .expect("invariant: ef_search_max fits in u32"),
+            vector_dim: u32::try_from(VECTOR_DIM).expect("invariant: vector dim fits in u32"),
+        }
+    }
+
+    /// Saves the non-empty index and returns whether a snapshot was written.
+    ///
+    /// `Ok(false)` means the index was empty and nothing was written. The
+    /// `<basename>.brain` wrapper is written last, so a crash mid-save leaves a
+    /// snapshot that cannot load.
+    pub fn save_snapshot(
+        &self,
+        dir: &Path,
+        basename: &str,
+        taken_at_lsn: u64,
+        shard_uuid: [u8; 16],
+        source_digest: &[u8; 32],
+    ) -> Result<bool, EntityHnswError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .map(|id| {
+                id.map(EntityId::to_bytes).ok_or_else(|| {
+                    EntityHnswError::Snapshot(SnapshotError::Corrupt(
+                        "entity forward mapping is missing".into(),
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let header = Self::fingerprint(self.params).header(
+            shard_uuid,
+            taken_at_lsn,
+            u64::try_from(self.forward.len()).expect("invariant: node count fits in u64"),
+        );
+        save_derived_snapshot(
+            &self.inner,
+            dir,
+            basename,
+            header,
+            &refs,
+            &self.tombstones,
+            source_digest,
+        )?;
+        Ok(true)
+    }
+
+    /// Loads an index after validating its source digest, shard, parameters, and files.
+    pub fn load_snapshot(
+        dir: &Path,
+        basename: &str,
+        shard_uuid: [u8; 16],
+        params: EntityHnswParams,
+        source_digest: &[u8; 32],
+    ) -> Result<(Self, u64), EntityHnswError> {
+        params.validate()?;
+        let loaded = load_derived_snapshot(
+            dir,
+            basename,
+            16,
+            shard_uuid,
+            source_digest,
+            Self::fingerprint(params),
+        )?;
+        let mut forward = Vec::with_capacity(loaded.forward_keys.len());
+        let mut reverse = HashMap::with_capacity(loaded.forward_keys.len());
+        for (internal, key) in loaded.forward_keys.into_iter().enumerate() {
+            let id =
+                EntityId::from_bytes(key.try_into().expect("invariant: parsed entity key width"));
+            let internal_id = u32::try_from(internal).expect("invariant: node count fits in u32");
+            forward.push(Some(id));
+            reverse.insert(id, internal_id);
+        }
+        Ok((
+            Self {
+                inner: loaded.inner,
+                params,
+                forward,
+                reverse,
+                tombstones: loaded.tombstones,
+            },
+            loaded.taken_at_lsn,
+        ))
+    }
+
+    /// Returns sorted keys for live points; the caller compares them with
+    /// authoritative row keys before persisting, so drift from redb is never saved.
+    #[must_use]
+    pub fn live_keys(&self) -> Vec<[u8; 16]> {
+        let mut keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let internal = u32::try_from(i).expect("invariant: node count fits in u32");
+                id.filter(|_| !self.tombstones.is_set(internal))
+                    .map(EntityId::to_bytes)
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// Construct an empty index with the given parameters.
     pub fn new(params: EntityHnswParams) -> Result<Self, EntityHnswError> {
         params.validate()?;
@@ -437,7 +557,7 @@ mod tests {
         [0.0; VECTOR_DIM]
     }
 
-    /// Build a normalized 384-dim vector with a single "1.0" peak at
+    /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM` for deterministic, well-spaced
     /// fixtures. (BGE outputs are L2-normalised; one-hot is the
     /// simplest reasonable approximation for unit-tests.)
@@ -567,5 +687,185 @@ mod tests {
         for id in &tombstoned {
             assert!(!got.contains(id), "tombstoned id must not surface");
         }
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_search_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        let ids: Vec<EntityId> = (0..3).map(|_| EntityId::new()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            idx.insert(*id, &one_hot(i)).unwrap();
+        }
+        idx.mark_tombstoned(ids[1]).unwrap();
+        let before = idx.search(&one_hot(0), 1).unwrap();
+        assert!(idx
+            .save_snapshot(dir.path(), "entity", 7, [1; 16], &[9; 32])
+            .unwrap());
+        let (loaded, lsn) = EntityHnswIndex::load_snapshot(
+            dir.path(),
+            "entity",
+            [1; 16],
+            EntityHnswParams::default(),
+            &[9; 32],
+        )
+        .unwrap();
+        assert_eq!(lsn, 7);
+        assert_eq!(loaded.len(), idx.len());
+        assert_eq!(loaded.tombstone_count(), 1);
+        assert!(loaded.is_tombstoned(ids[1]));
+        assert!(!loaded
+            .search(&one_hot(1), 3)
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == ids[1]));
+        assert_eq!(loaded.search(&one_hot(0), 1).unwrap()[0].0, before[0].0);
+    }
+
+    #[test]
+    fn snapshot_of_an_empty_index_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        assert!(!idx
+            .save_snapshot(dir.path(), "empty", 0, [0; 16], &[0; 32])
+            .unwrap());
+        assert!(!dir.path().join("empty.brain").exists());
+    }
+
+    #[test]
+    fn load_refuses_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[2; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Stale))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_foreign_shard_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [2; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_changed_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let mut changed = EntityHnswParams::default();
+        changed.ef_construction += 1;
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(dir.path(), "entity", [1; 16], changed, &[1; 32]),
+            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("entity.brain");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[70] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("entity.hnsw.data");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let error = EntityHnswIndex::load_snapshot(
+            dir.path(),
+            "entity",
+            [1; 16],
+            EntityHnswParams::default(),
+            &[1; 32],
+        )
+        .err()
+        .expect("corrupt sibling must be rejected");
+        assert!(error.to_string().contains("data"));
+        assert!(matches!(
+            error,
+            EntityHnswError::Snapshot(SnapshotError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn load_without_a_wrapper_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        idx.insert(EntityId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "entity", 0, [1; 16], &[1; 32])
+            .unwrap();
+        std::fs::remove_file(dir.path().join("entity.brain")).unwrap();
+        assert!(matches!(
+            EntityHnswIndex::load_snapshot(
+                dir.path(),
+                "entity",
+                [1; 16],
+                EntityHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(EntityHnswError::Snapshot(SnapshotError::Io(_)))
+        ));
+    }
+
+    #[test]
+    fn live_keys_excludes_tombstoned_points_and_is_sorted() {
+        let mut idx = EntityHnswIndex::new(EntityHnswParams::default()).unwrap();
+        let a = EntityId::new();
+        let b = EntityId::new();
+        idx.insert(a, &one_hot(0)).unwrap();
+        idx.insert(b, &one_hot(1)).unwrap();
+        idx.mark_tombstoned(a).unwrap();
+        let keys = idx.live_keys();
+        assert_eq!(keys, vec![b.to_bytes()]);
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]));
     }
 }

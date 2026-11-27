@@ -99,9 +99,13 @@ fn reject_if_no_llm_credential(ctx: &OpsContext) -> Result<(), OpError> {
     // An unresolvable id falls back to the system namespace, matching how the
     // extractor worker names namespaces — the two must agree or the gate and
     // the derivation would disagree about which tenant this write belongs to.
+    // The name→id registry is shard-level and is never split per tenant, so
+    // this is the shard store deliberately: a per-namespace handle holds no
+    // registry row and would name every caller the system namespace.
     let name = ctx
         .executor
-        .metadata
+        .stores
+        .shared()
         .read_txn()
         .ok()
         .and_then(|rtxn| {
@@ -196,11 +200,14 @@ pub async fn handle_encode(
     let content_hash = *blake3::hash(req.text.as_bytes()).as_bytes();
     let deduplicate = !req.allow_duplicates;
 
-    // 3. Dedup check — default policy is content dedup. Look up
-    // (space, context, content_hash). On hit, return the existing
-    // memory id without embedding or submitting a Write.
+    // 3. Dedup check — default policy is content dedup, scoped to
+    // (space, subject) as §4c r1 scopes it. On hit, return the existing
+    // memory id without embedding or submitting a Write. The hit path
+    // writes nothing: a re-assertion by the same writer refreshes no
+    // recency, which is what stops re-submitting old text manufacturing a
+    // recency boost (§12).
     if deduplicate {
-        if let Some(existing) = lookup_fingerprint(ctx, content_hash, session_id)? {
+        if let Some(existing) = lookup_fingerprint(ctx, content_hash, ctx.memory_subject()?)? {
             return Ok(EncodeResponse {
                 memory_id: existing.raw(),
                 was_deduplicated: true,
@@ -261,7 +268,7 @@ pub async fn handle_encode(
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id()
+        .reserve_memory_id(ctx.executor.caller_namespace)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     if let Some(start) = t_reserve {
@@ -296,6 +303,12 @@ pub async fn handle_encode(
     // the phase instead of cloning it — clients can ship multi-KB
     // memories and that clone showed up in hot-path allocator traces.
     let auto_edges_added: u32 = 0;
+    // §3c / §12a: both come from the credential and the path, never from the
+    // request. A self-declared tier is the first thing an attacker would set,
+    // and a self-declared subject would let one credential file its writes
+    // under an identity whose erasure it does not control.
+    let subject = ctx.memory_subject()?;
+    let tier = ctx.caller_trust_tier;
     let phases: Vec<Phase> = vec![Phase::UpsertMemory {
         id: memory_id,
         text: std::mem::take(&mut req.text),
@@ -303,6 +316,8 @@ pub async fn handle_encode(
         kind,
         salience: Salience::new(salience),
         session_id,
+        subject,
+        tier,
         created_at_unix_nanos: created_at,
         occurred_at_unix_nanos: req.occurred_at_unix_nanos,
         arena_slot: memory_id.slot(),
@@ -408,10 +423,13 @@ pub async fn handle_encode(
         // that event fires the HyPE questions are already durable
         // (`HypeGenerator::generate_for` persists before publishing), so
         // reading the bundle now sees them.
-        let bundle =
-            crate::memory_artifact::read_memory_artifact(ctx.executor.metadata.as_ref(), memory_id)
-                .ok()
-                .flatten();
+        let bundle = crate::memory_artifact::read_memory_artifact(
+            ctx.executor.tenant_store()?.as_ref(),
+            ctx.executor.caller_scope(),
+            memory_id,
+        )
+        .ok()
+        .flatten();
 
         // extractor → the derived knowledge graph.
         let graph = encode_artifacts_to_graph(&artifacts);
@@ -742,8 +760,17 @@ fn build_encode_artifacts(
     was_deduplicated: bool,
     matched_memory_id: Option<MemoryId>,
 ) -> EncodeTraceArtifacts {
-    let (entities, statements, relations) = match ctx.executor.metadata.read_txn() {
-        Ok(rtxn) => {
+    // The store is held for the whole projection: the entity keys borrow
+    // from it, and a graph node's label is what a mention under a subject's
+    // key spells — there is no name column to read instead.
+    let store = ctx.executor.tenant_store();
+    let opened = store.as_ref().map_err(|e| e.to_string()).and_then(|s| {
+        let keys = s.entity_keys().map_err(|e| e.to_string())?;
+        let rtxn = s.read_txn().map_err(|e| e.to_string())?;
+        Ok((rtxn, keys))
+    });
+    let (entities, statements, relations) = match opened {
+        Ok((rtxn, keys)) => {
             let scope = brain_metadata::RowScope::new(
                 ctx.executor.caller_namespace,
                 ctx.executor.caller_space,
@@ -753,6 +780,7 @@ fn build_encode_artifacts(
                 scope,
                 None,
                 &rtxn,
+                keys,
             ) {
                 Ok(mut enr) => {
                     let g = enr.pop().unwrap_or_else(|| {
@@ -836,28 +864,63 @@ fn build_encode_artifacts(
     }
 }
 
-/// Look up a content-hash fingerprint to deduplicate against an
-/// existing memory. Returns `Some(MemoryId)` if a
-/// row exists for `(caller_space, context, content_hash)`.
+/// Look up a dedup index entry to deduplicate against an existing memory.
+///
+/// Returns `Some(MemoryId)` when the caller's `(space, subject)` partition
+/// already holds this content under that partition's keyed digest.
+///
+/// Three outcomes, and only one of them is a miss. A partition with no MAC
+/// key has no entries, so there is nothing to collide with and `None` is the
+/// truth. A key that is present and will not open, and a storage failure
+/// reading the index, are **refusals**: an entry whose digest cannot be
+/// computed is not evidence that the text is new, and answering "no match"
+/// there would admit a duplicate write — a correctness failure, not a
+/// privacy one. What reaches the caller is coarse (**I5**); which key was
+/// missing is in the log and nowhere else.
 fn lookup_fingerprint(
     ctx: &OpsContext,
     content_hash: [u8; 32],
-    session_id: SessionId,
+    subject: Option<brain_metadata::tables::memory::MemorySubject>,
 ) -> Result<Option<MemoryId>, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let t = rtxn
-        .open_table(brain_metadata::tables::fingerprint::FINGERPRINTS_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let key = brain_metadata::tables::fingerprint::fingerprint_key(
+    use brain_metadata::tables::fingerprint as fp;
+
+    let read_failed = |detail: &str| {
+        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+            detail.to_string(),
+        ))
+    };
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store.read_txn().map_err(|e| read_failed(&e.to_string()))?;
+    let subject_id = subject.map(brain_metadata::tables::memory::MemorySubject::subject);
+    let mac = match fp::dedup_mac(
+        &rtxn,
+        store.subject_keys(),
+        ctx.executor.caller_namespace.raw(),
         ctx.executor.caller_space,
-        session_id,
-        &content_hash,
+        subject_id,
+    ) {
+        Ok(Some(mac)) => mac,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::encode",
+                refusal = %e,
+                "dedup index key unreachable; refusing the write rather than admitting \
+                 a write that may be a duplicate",
+            );
+            return Err(read_failed("dedup index unavailable"));
+        }
+    };
+    let t = rtxn
+        .open_table(fp::FINGERPRINTS_TABLE)
+        .map_err(|e| read_failed(&e.to_string()))?;
+    let key = fp::fingerprint_key(
+        ctx.executor.caller_space,
+        subject_id,
+        &mac.digest(&content_hash),
     );
-    Ok(t.get(&key).ok().flatten().map(|g| g.value().memory_id()))
+    let found = t.get(&key).map_err(|e| read_failed(&e.to_string()))?;
+    Ok(found.map(|g| g.value().memory_id()))
 }
 
 /// Hash of the encode request used for idempotency conflict
@@ -920,7 +983,7 @@ fn reconstruct_encode_response(
     // are rare; the extra read is cheaper than carrying created_at on
     // every PhaseAck for this one case.
     let created_at = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+        let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;
         let t = rtxn
@@ -1062,7 +1125,7 @@ async fn handle_encode_in_txn(
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id()
+        .reserve_memory_id(ctx.executor.caller_namespace)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     let created_at = now_unix_nanos();
@@ -1076,6 +1139,11 @@ async fn handle_encode_in_txn(
     //    the reserved id (`reserve_memory_id` consults the
     //    slot-version table) so reclaimed-then-reused slots get the
     //    bumped version, not a hardcoded 1.
+    // §3c / §12a: resolved from the credential at buffer time, so the
+    // transaction commits under the identity and tier that opened it rather
+    // than whatever is connected when COMMIT arrives.
+    let subject = ctx.memory_subject()?;
+    let tier = ctx.caller_trust_tier;
     let metadata = MemoryMetadata::new_active(
         memory_id,
         ctx.executor.caller_namespace,
@@ -1083,6 +1151,8 @@ async fn handle_encode_in_txn(
         SessionId::from(req.session_id),
         memory_id.slot(),
         memory_id.version(),
+        subject,
+        tier,
         DEFAULT_KIND,
         ctx.executor.embedder.fingerprint(),
         salience,
@@ -1106,6 +1176,8 @@ async fn handle_encode_in_txn(
         created_at_unix_nanos: created_at,
         occurred_at_unix_nanos: req.occurred_at_unix_nanos,
         space_id: ctx.executor.caller_space,
+        subject,
+        tier,
     };
 
     ctx.txn_store

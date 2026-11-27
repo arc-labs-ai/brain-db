@@ -33,6 +33,7 @@ pub mod error;
 pub mod metrics;
 pub mod scheduler;
 pub mod summarizer;
+pub mod test_support;
 pub mod worker;
 pub mod workers;
 
@@ -50,8 +51,8 @@ pub use worker::{drive_batch, Worker};
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
     consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
-    idempotency_cleanup, slot_reclaim, snapshot, statement_embed, statistics, temporal_edge,
-    wal_retention,
+    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, statement_embed, statistics,
+    temporal_edge, wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -83,6 +84,10 @@ pub use workers::decay::{
     EPISODIC_HALF_LIFE_DAYS, MIN_DELTA_FOR_WRITE, SALIENCE_FLOOR, SEMANTIC_HALF_LIFE_DAYS,
 };
 pub use workers::edge_scrub::EdgeScrubWorker;
+pub use workers::entity_collect::{
+    erasure_phase2_pass, forget_grace_expire_pass, EntityCollectWorker, GracePassReport,
+    LastPasses, OverdueScope, Phase2Report, DEFAULT_ERASURE_PHASE2_DEADLINE,
+};
 pub use workers::extractor::{
     ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
     DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE, DEFAULT_EXTRACTOR_SKIP_AUDITED,
@@ -94,11 +99,16 @@ pub use workers::hnsw_maint::{
 pub use workers::hype::{HypeGenOutcome, HypeGenerator};
 pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOTENCY_TTL};
 pub use workers::llm_cache_sweeper::LlmCacheSweeper;
+pub use workers::residency::{
+    DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,
+    ResidencySource, ResidencyWorker,
+};
 pub use workers::slot_reclaim::{SlotReclamationWorker, DEFAULT_FORGET_GRACE};
 pub use workers::snapshot::{
     decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
     SnapshotSource, SnapshotSourceError, SnapshotWorker,
 };
+pub use workers::space_graph_warm::SpaceGraphWarmWorker;
 pub use workers::statement_embed::{StatementEmbedKnobs, StatementEmbedWorker};
 pub use workers::statistics::{StatisticsUpdateWorker, Stats};
 pub use workers::temporal_edge::{

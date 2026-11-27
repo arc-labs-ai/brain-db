@@ -24,6 +24,7 @@ pub mod consolidation;
 pub mod counter_reconcile;
 pub mod decay;
 pub mod edge_scrub;
+pub mod entity_collect;
 pub mod entity_gc;
 pub mod extractor;
 pub mod forget_cascade;
@@ -33,9 +34,11 @@ pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
 pub mod predicate_gc;
 pub mod question_bridge;
+pub mod residency;
 pub mod schema_migration;
 pub mod slot_reclaim;
 pub mod snapshot;
+pub mod space_graph_warm;
 pub mod stale_extraction_detector;
 pub mod statement_embed;
 pub mod statement_reclaim;
@@ -57,14 +60,26 @@ pub type Scope = (u32, [u8; 16]);
 /// Returns `None` when the row is absent — a memory that cannot be
 /// tenant-placed never receives a derived edge, which the apply layer's
 /// Link tenant wall would enforce in any case.
+/// # The id names its own store
+///
+/// The lookup goes to the namespace the id itself carries (`namespace 32` of
+/// §0 **I1**'s layout), which is one cheap decode and no search. It must NOT
+/// scan `sweep_targets()` for a first match: `MemoryId` is an enumerable
+/// packed integer, and a first-match scan would be a cross-tenant read wearing
+/// a by-id disguise. Resolving the one store the id names is not that scan —
+/// a row under a namespace the id does not name is never reached.
+///
+/// A tenant row lives in its namespace's store and never in the shard-level
+/// one, so reading the shard store here returned `None` for every real memory
+/// and every edge worker dropped every candidate.
 pub fn load_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Scope> {
     ctx.ops
         .executor
-        .metadata
-        .as_ref()
-        .read_txn()
+        .stores
+        .get(memory_id.namespace())
         .ok()
-        .and_then(|rtxn| {
+        .and_then(|store| {
+            let rtxn = store.read_txn().ok()?;
             rtxn.open_table(MEMORIES_TABLE)
                 .ok()
                 .and_then(|t| t.get(&memory_id.to_be_bytes()).ok().flatten())

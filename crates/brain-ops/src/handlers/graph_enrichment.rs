@@ -38,6 +38,7 @@ pub(crate) fn fetch_enrichment_for(
     scope: brain_metadata::RowScope,
     session_filter: Option<&HashSet<u64>>,
     rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
 ) -> Result<Vec<brain_protocol::envelope::response::GraphEnrichment>, OpError> {
     use brain_core::{EdgeKindRef, NodeRef};
     use brain_core::{EntityId, StatementId, SubjectRef};
@@ -99,7 +100,7 @@ pub(crate) fn fetch_enrichment_for(
         let mut enriched_entities: Vec<EnrichedEntity> =
             Vec::with_capacity(entity_ids.len().min(ENTITY_CAP));
         for eid in entity_ids.iter().take(ENTITY_CAP) {
-            let Some(ent) = entity_get(rtxn, *eid)
+            let Some(ent) = entity_get(rtxn, keys, *eid)
                 .map_err(|e| OpError::Internal(format!("include_graph: entity_get: {e}")))?
             else {
                 continue;
@@ -160,7 +161,7 @@ pub(crate) fn fetch_enrichment_for(
             });
             for stmt in stmts.into_iter().take(STATEMENT_CAP) {
                 let subject_name = match stmt.subject {
-                    SubjectRef::Entity(eid) => entity_get(rtxn, eid)
+                    SubjectRef::Entity(eid) => entity_get(rtxn, keys, eid)
                         .ok()
                         .flatten()
                         .map(|e| e.canonical_name)
@@ -173,7 +174,7 @@ pub(crate) fn fetch_enrichment_for(
                     .map(|p| p.canonical())
                     .unwrap_or_default();
                 let object_label = match &stmt.object {
-                    brain_core::StatementObject::Entity(eid) => entity_get(rtxn, *eid)
+                    brain_core::StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
                         .ok()
                         .flatten()
                         .map(|e| e.canonical_name)
@@ -275,12 +276,12 @@ pub(crate) fn fetch_enrichment_for(
                     if !seen_rels.insert((from_id.to_bytes(), typed_id.raw(), to_id.to_bytes())) {
                         continue;
                     }
-                    let from_name = entity_get(rtxn, from_id)
+                    let from_name = entity_get(rtxn, keys, from_id)
                         .ok()
                         .flatten()
                         .map(|e| e.canonical_name)
                         .unwrap_or_default();
-                    let to_name = entity_get(rtxn, to_id)
+                    let to_name = entity_get(rtxn, keys, to_id)
                         .ok()
                         .flatten()
                         .map(|e| e.canonical_name)
@@ -352,7 +353,17 @@ mod tests {
         );
         let id = entity.id;
         let wtxn = db.write_txn().expect("write txn");
-        entity_put(&wtxn, scope(), SessionId::DEFAULT, &entity).expect("entity_put");
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope(),
+            &entity,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .expect("entity_put");
         {
             let mut e = wtxn.open_table(EDGES_TABLE).expect("edges");
             let mut r = wtxn.open_table(EDGES_REVERSE_TABLE).expect("edges_reverse");
@@ -407,7 +418,14 @@ mod tests {
 
     fn fetch(db: &MetadataDb, ids: &[MemoryId]) -> Vec<GraphEnrichment> {
         let rtxn = db.read_txn().expect("read txn");
-        fetch_enrichment_for(ids, scope(), None, &rtxn).expect("enrichment")
+        fetch_enrichment_for(
+            ids,
+            scope(),
+            None,
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        )
+        .expect("enrichment")
     }
 
     fn is_empty(g: &GraphEnrichment) -> bool {
@@ -431,7 +449,17 @@ mod tests {
         );
         let id = entity.id;
         let wtxn = db.write_txn().expect("write txn");
-        entity_put(&wtxn, scope(), SessionId::DEFAULT, &entity).expect("entity_put");
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope(),
+            &entity,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .expect("entity_put");
         {
             let mut e = wtxn.open_table(EDGES_TABLE).expect("edges");
             let mut r = wtxn.open_table(EDGES_REVERSE_TABLE).expect("edges_reverse");

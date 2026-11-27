@@ -218,8 +218,9 @@ pub async fn handle_schema_upload(
         replace_all: false,
         drops: Vec::new(),
     };
-    let write =
-        Write::single(write_id, ctx.executor.caller_space, phase).with_request_hash(request_hash);
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(request_hash);
     let ack = real_writer
         .submit(write)
         .await
@@ -302,7 +303,7 @@ pub async fn handle_schema_get(
     }
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -396,7 +397,7 @@ pub async fn handle_schema_list(
     let rows = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let caller_space: [u8; 16] = ctx.executor.caller_space.into();
@@ -553,7 +554,7 @@ fn check_merged_schema_source_cap(
 ) -> Result<(), OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     let current = schema_active(&rtxn, DeclScope::space(namespace, space))
@@ -589,7 +590,7 @@ fn active_source_covers_for(
 ) -> Result<bool, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     active_source_covers(&rtxn, DeclScope::space(namespace, space), schema)
@@ -661,7 +662,7 @@ fn classify_schema_merge(
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -970,18 +971,22 @@ mod tests {
                 id
             };
             let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-            let writer = Arc::new(crate::writer::RealWriterHandle::new(
-                metadata.clone(),
-                hnsw_writer,
-            ));
-            let executor = ExecutorContext::new(
+            let executor = crate::test_support::keyed_executor_for_tests(
                 Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
                 shared,
+                hnsw_writer,
                 metadata.clone(),
-                writer as Arc<dyn WriterHandle>,
+                dir.path(),
             )
             .with_caller_namespace(ns_id);
             let ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
+            // The declarations these tests seed and assert belong to the
+            // caller's namespace, so this is that namespace's own store and
+            // not the shard store that holds the registry.
+            let metadata = ctx
+                .executor
+                .tenant_store()
+                .expect("caller namespace store must open");
             (dir, ctx, metadata)
         }
 

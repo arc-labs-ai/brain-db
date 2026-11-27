@@ -171,6 +171,7 @@ pub fn apply_supersede_statement(
         target,
         replacement,
         at_unix_nanos,
+        ..
     } = phase
     else {
         return Err(ApplyError::PhaseMisShape("expected Supersede"));
@@ -292,9 +293,13 @@ pub(crate) fn statement_from_upsert_phase(
         kind,
         subject,
         object,
+        polarity,
+        tier,
+        writer,
         confidence,
         evidence,
         valid_from_unix_nanos,
+        valid_to_unix_nanos,
         extractor,
         extracted_at_unix_nanos,
         schema_version,
@@ -310,6 +315,9 @@ pub(crate) fn statement_from_upsert_phase(
         *subject,
         predicate,
         object.clone(),
+        *polarity,
+        *tier,
+        *writer,
         *confidence,
         evidence_ref,
         *extractor,
@@ -317,6 +325,7 @@ pub(crate) fn statement_from_upsert_phase(
         *schema_version,
     );
     s.valid_from_unix_nanos = *valid_from_unix_nanos;
+    s.valid_to_unix_nanos = *valid_to_unix_nanos;
     Some(s)
 }
 
@@ -333,7 +342,10 @@ fn build_evidence_ref(phase_ref: &EvidenceRefPhase) -> EvidenceRef {
             }
             EvidenceRef::inline(sv)
         }
-        EvidenceRefPhase::Overflow(id) => EvidenceRef::Overflow(*id),
+        // The entries ride the phase so the WAL record can carry them; the
+        // row itself is allocated before this apply, so what the statement
+        // stores is the citation.
+        EvidenceRefPhase::Overflow { id, .. } => EvidenceRef::Overflow(*id),
     }
 }
 
@@ -477,7 +489,17 @@ mod tenant_wall_tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -507,6 +529,9 @@ mod tenant_wall_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             CoreEvidenceRef::default(),
             ExtractorId::from(0),
@@ -611,6 +636,7 @@ mod tenant_wall_tests {
         let phase = Phase::Supersede {
             target: SupersedeTarget::Statement(old.id),
             replacement: SupersedeReplacement::Statement(Box::new(replacement)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             at_unix_nanos: NOW + 1_000,
         };
 
@@ -696,9 +722,13 @@ mod content_dedup_tests {
             subject: SubjectRef::Entity(subject),
             predicate,
             object: StatementObject::Value(StatementValue::Text("lovelace".into())),
+            polarity: brain_core::Polarity::Affirmed,
+            tier: brain_core::TrustTier::Asserted,
+            writer: brain_core::WriterChannel::first_party(1),
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(Vec::new()),
             valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
             extractor: ExtractorId::from(0),
             extracted_at_unix_nanos: NOW,
             schema_version: 1,
@@ -729,7 +759,17 @@ mod content_dedup_tests {
                 normalize_name("ada"),
                 NOW,
             );
-            entity_put(&wtxn, scope, SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
         }
         // `is_stateful: false` Fact — a cumulative kind, so nothing
@@ -791,4 +831,214 @@ mod content_dedup_tests {
             "the acked id must resolve to a stored statement"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The three currency-moving mutations.
+// ---------------------------------------------------------------------------
+
+/// The row flag a retroactive invalidation sets, re-exported from the one
+/// place that defines it.
+///
+/// The stored STATE is `Currency::Voided`. This flag is the idempotency guard
+/// and nothing else: the reverts a void performs must not run twice. It is
+/// defined once so a live write and a replay of its record cannot disagree
+/// about the same operation.
+pub use brain_metadata::recovery::currency::RETROACTIVELY_VOIDED;
+
+pub fn apply_resolve_conflict(
+    wtxn: &WriteTransaction,
+    phase: &Phase,
+    write: &Write,
+) -> Result<PhaseAck, ApplyError> {
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    let Phase::ResolveConflict {
+        subject,
+        predicate,
+        survivor,
+        at_unix_nanos,
+    } = phase
+    else {
+        return Err(ApplyError::PhaseMisShape("expected ResolveConflict"));
+    };
+    // Wall: the survivor must be the caller's own row. `contest_resolve`
+    // retires every other claim in the cell, so a foreign survivor would
+    // reach across the tenant boundary.
+    statement_scope_guard(wtxn, *survivor, write)?;
+    let claims =
+        brain_metadata::statement::resolve::contest_claims(wtxn, scope, *subject, *predicate)
+            .map_err(|e| statement_op_err("contest_claims", e))?;
+    if claims.is_empty() {
+        return Err(ApplyError::NotFound {
+            what: "contest",
+            detail: format!("no open contest over the cell of {survivor:?}"),
+        });
+    }
+    let superseded_count = u32::try_from(claims.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    brain_metadata::statement::resolve::contest_resolve(
+        wtxn,
+        scope,
+        *subject,
+        *predicate,
+        *survivor,
+        *at_unix_nanos,
+    )
+    .map_err(|e| statement_op_err("contest_resolve", e))?;
+    Ok(PhaseAck::ConflictResolved {
+        survivor: *survivor,
+        superseded_count,
+        resolved_at_unix_nanos: *at_unix_nanos,
+    })
+}
+
+/// Retroactive invalidation: the claim was never true, as opposed to having
+/// stopped being true.
+///
+/// The mutation is [`brain_metadata::recovery::currency::void_statement`] and
+/// is not reimplemented here: a live write and a replay of its record must
+/// reach the same stored state, so there is one implementation of it. That
+/// state is `Currency::Voided` and not `Retracted`, because §7a needs "was
+/// never true" distinguishable from "stopped being true" — a world-time read
+/// must EXCLUDE a voided interval rather than report one that ended.
+///
+/// What stays here is what the phase cannot carry: the caller's scope wall,
+/// the `valid_to` this claim caused (its own `valid_from`), and the cell's
+/// membership, which is the set of rows the void may restore.
+pub fn apply_void_statement(
+    wtxn: &WriteTransaction,
+    phase: &Phase,
+    write: &Write,
+) -> Result<PhaseAck, ApplyError> {
+    let Phase::VoidStatement { id, at_unix_nanos } = phase else {
+        return Err(ApplyError::PhaseMisShape("expected VoidStatement"));
+    };
+    statement_scope_guard(wtxn, *id, write)?;
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+
+    let target = load_statement_row(wtxn, *id)?;
+    // §7 wrote this claim's `valid_from` onto every row it displaced as that
+    // row's `valid_to`. Reverting exactly that value is what the void owes the
+    // cell, so it is computed from the target and passed in rather than
+    // re-derived downstream — the restore clears each displaced row's
+    // `superseded_by`, so a second pass would find nothing to revert.
+    let caused_end = target.valid_from_unix_nanos;
+    let displaced = cell_member_ids(wtxn, scope, &target)?;
+
+    match brain_metadata::recovery::currency::void_statement(
+        wtxn,
+        scope,
+        *id,
+        caused_end,
+        &displaced,
+        *at_unix_nanos,
+    )
+    .map_err(|e| statement_op_err("void_statement", e))?
+    {
+        brain_metadata::recovery::currency::VoidOutcome::Voided {
+            reverted_valid_to_count,
+        } => Ok(PhaseAck::StatementVoided {
+            id: *id,
+            voided_at_unix_nanos: *at_unix_nanos,
+            reverted_valid_to_count,
+        }),
+        // Idempotency is not silence: the reverts have already run, so a
+        // second void is a conflict rather than a no-op the caller cannot see.
+        brain_metadata::recovery::currency::VoidOutcome::AlreadyVoided => Err(
+            ApplyError::Conflict(format!("statement {id:?} is already retroactively voided")),
+        ),
+    }
+}
+
+/// Re-tier a claim. The mutation is
+/// [`brain_metadata::recovery::currency::retier_statement`], so the live write
+/// and the replay move a tier the same way.
+pub fn apply_retier_statement(
+    wtxn: &WriteTransaction,
+    phase: &Phase,
+    write: &Write,
+) -> Result<PhaseAck, ApplyError> {
+    let Phase::RetierStatement {
+        id,
+        new_tier,
+        at_unix_nanos,
+    } = phase
+    else {
+        return Err(ApplyError::PhaseMisShape("expected RetierStatement"));
+    };
+    statement_scope_guard(wtxn, *id, write)?;
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    match brain_metadata::recovery::currency::retier_statement(
+        wtxn,
+        scope,
+        *id,
+        *new_tier,
+        *at_unix_nanos,
+    )
+    .map_err(|e| statement_op_err("retier_statement", e))?
+    {
+        brain_metadata::recovery::currency::RetierOutcome::Retiered { previous_tier } => {
+            Ok(PhaseAck::StatementRetiered {
+                id: *id,
+                previous_tier,
+                retiered_at_unix_nanos: *at_unix_nanos,
+            })
+        }
+        brain_metadata::recovery::currency::RetierOutcome::AlreadyAtTier(_) => Err(
+            ApplyError::Conflict(format!("statement {id:?} is already at tier {new_tier:?}")),
+        ),
+    }
+}
+
+/// Every statement id in a row's cell, current and displaced.
+///
+/// A cell is one **`(subject, predicate)`** — kind is not part of it. §6c and
+/// `contest_record` key a contest on that pair, so a narrower scoping would
+/// let two kinds on one predicate open two independent contests that the
+/// contest table then unions into a single row. Kind is a row filter and never
+/// an addressable column, because `StatementKind::Custom(u8)` is open-ended.
+///
+/// Both `is_current` halves are ranged: the bit is a pre-filter, and a
+/// displaced claim is still a member of the cell it was displaced in.
+fn cell_member_ids(
+    wtxn: &WriteTransaction,
+    scope: brain_metadata::RowScope,
+    row: &StatementMetadata,
+) -> Result<Vec<[u8; 16]>, ApplyError> {
+    use brain_metadata::tables::statement::{cell_index_bounds, STATEMENTS_BY_CELL_TABLE};
+    let (lo, hi) = cell_index_bounds(scope, row.subject_entity_bytes, row.predicate_id);
+    let t = wtxn
+        .open_table(STATEMENTS_BY_CELL_TABLE)
+        .map_err(|e| ApplyError::storage("open by_cell", &e))?;
+    let mut out = Vec::new();
+    for entry in t
+        .range(lo..=hi)
+        .map_err(|e| ApplyError::storage("by_cell range", &e))?
+    {
+        let (_, v) = entry.map_err(|e| ApplyError::storage("by_cell scan", &e))?;
+        out.push(v.value());
+    }
+    Ok(out)
+}
+
+fn load_statement_row(
+    wtxn: &WriteTransaction,
+    id: StatementId,
+) -> Result<StatementMetadata, ApplyError> {
+    load_statement_row_opt(wtxn, id.to_bytes())?.ok_or_else(|| ApplyError::NotFound {
+        what: "statement",
+        detail: format!("{id:?}"),
+    })
+}
+
+fn load_statement_row_opt(
+    wtxn: &WriteTransaction,
+    id_bytes: [u8; 16],
+) -> Result<Option<StatementMetadata>, ApplyError> {
+    let t = wtxn
+        .open_table(STATEMENTS_TABLE)
+        .map_err(|e| ApplyError::storage("open statements", &e))?;
+    let got = t
+        .get(&id_bytes)
+        .map_err(|e| ApplyError::storage("statement lookup", &e))?;
+    Ok(got.map(|g| g.value()))
 }

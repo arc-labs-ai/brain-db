@@ -15,14 +15,40 @@ use brain_embed::VECTOR_DIM;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::RedbCommittedWatermark;
 use brain_storage::arena::ArenaFile;
-use brain_storage::recovery::{recover, InMemoryMetadataSink};
+use brain_storage::recovery::{recover, RecoverySinks, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord};
 
 const SHARD_UUID: [u8; 16] = [7u8; 16];
 
+const TEXT: &str = "watermark recovery contract";
+
+/// The scope the fixture's records name, and therefore the scope their
+/// payloads are sealed against: the associated data binds the namespace, the
+/// space and the row id, so a seal rendered anywhere else would not be the
+/// seal this record's own replay would open.
+fn scope() -> brain_metadata::RowScope {
+    brain_metadata::RowScope::new(NamespaceId::SYSTEM, SpaceId::from([0u8; 16]))
+}
+
 /// One ENCODE record per arena slot — the simplest payload recovery
 /// replays end to end.
+///
+/// **The text and the embedding are sealed here, by the fixture, because
+/// that is where the encode path seals them.** The record this returns is the
+/// shape a crash leaves in the log: ciphertext bound to this memory's row,
+/// under the key its subject column names. These records name no subject, so
+/// that key is the space-level payload key.
 fn encode_record(slot: u64) -> WalRecord {
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+        Some(&keys as &dyn brain_metadata::SubjectDataKeys),
+        scope(),
+        MemoryId::pack(1, slot, 1),
+        None,
+        TEXT,
+        &vec![0.5f32; VECTOR_DIM],
+    )
+    .expect("the fixture key source holds the space-level payload key");
     let payload = EncodePayload {
         memory_id: MemoryId::pack(1, slot, 1),
         request_id: RequestId::from([0u8; 16]),
@@ -32,13 +58,21 @@ fn encode_record(slot: u64) -> WalRecord {
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: [0xAB; 16],
-        text: "watermark recovery contract".to_string(),
-        vector: vec![0.5; VECTOR_DIM],
+        sealed_text: sealed.sealed_text,
+        text_len: sealed.text_len,
+        sealed_vector: sealed.sealed_vector,
+        vector_dims: sealed.vector_dims,
         edges: vec![],
         request_hash: [0u8; 32],
         response_payload: vec![],
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
         occurred_at_unix_nanos: None,
+        subject: None,
+        tier: brain_core::TrustTier::Observed as u8,
     };
     WalRecord::from_typed(
         Lsn(0),
@@ -82,8 +116,12 @@ fn recovery_replays_records_the_frontier_has_not_claimed() {
     watermark.commit(lsns[2], lsns[3]);
 
     let mut arena = ArenaFile::open(dir.path().join("arena.bin"), SHARD_UUID, 16).unwrap();
-    let mut sink = InMemoryMetadataSink::with_durable_lsn(watermark.load());
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &mut sink).unwrap();
+    // The fixture's records name the system namespace, so that is the one tenant
+    // the router registers; every other namespace is refused. The durable point
+    // is shard-level, so it is seeded on the shard sink the router owns.
+    let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+    sink.set_durable_lsn(watermark.load());
+    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
 
     assert_eq!(
         report.records_skipped, 0,
@@ -92,7 +130,7 @@ fn recovery_replays_records_the_frontier_has_not_claimed() {
     assert_eq!(report.records_replayed, 4);
     for lsn in &lsns {
         assert!(
-            sink.applied().contains_key(lsn),
+            sink.applied_everywhere().contains_key(lsn),
             "LSN {lsn} was acked but never reapplied: the write is lost"
         );
     }
@@ -115,10 +153,14 @@ fn recovery_skips_records_the_frontier_has_claimed() {
     assert_eq!(watermark.load(), lsns[3]);
 
     let mut arena = ArenaFile::open(dir.path().join("arena.bin"), SHARD_UUID, 16).unwrap();
-    let mut sink = InMemoryMetadataSink::with_durable_lsn(watermark.load());
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &mut sink).unwrap();
+    // The fixture's records name the system namespace, so that is the one tenant
+    // the router registers; every other namespace is refused. The durable point
+    // is shard-level, so it is seeded on the shard sink the router owns.
+    let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
+    sink.set_durable_lsn(watermark.load());
+    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
 
     assert_eq!(report.records_replayed, 0);
     assert_eq!(report.records_skipped, 4);
-    assert!(sink.applied().is_empty());
+    assert!(sink.applied_everywhere().is_empty());
 }

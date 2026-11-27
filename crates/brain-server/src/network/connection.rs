@@ -1051,6 +1051,7 @@ async fn handle_subscribe_start(
         req,
         target_shard,
         space,
+        namespace,
     } = start;
 
     // Resolve the `similar_to` reference vector ONCE, here at
@@ -1076,7 +1077,10 @@ async fn handle_subscribe_start(
                 return;
             };
             let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
-            match shard.get_memory_vector(space, reference_id).await {
+            match shard
+                .get_memory_vector(&namespace, space, reference_id)
+                .await
+            {
                 Ok(Some(v)) => Some(v),
                 // A shard-unreachable error is a transient infrastructure
                 // fault, not a client input error — surface it as

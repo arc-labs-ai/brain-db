@@ -2,6 +2,7 @@
 //! REASON / FORGET.
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
+use crate::shared::enums::ClaimStateWire;
 use crate::shared::primitives::{
     EdgeKindWire, ForgetMode, MemoryKindWire, ObservationInput, PlanState, PlanStrategy,
 };
@@ -175,7 +176,7 @@ pub struct EncodeVectorDirectRequest {
     /// identifier; pass an empty string and the content-hash dedup
     /// path becomes a vector-bytes hash instead.
     pub text: String,
-    /// The L2-normalised embedding (384 floats for the BGE-small v1
+    /// The L2-normalised embedding (`VECTOR_DIM` floats for the stored
     /// fingerprint Brain ships with). Server validates length matches
     /// `brain_embed::VECTOR_DIM` and the norm is within tolerance.
     ///
@@ -221,12 +222,13 @@ pub struct EdgeRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallRequest {
     pub cue_text: String,
-    /// Optional explicit subject hint for the precise grounded overlay, by
-    /// name. Resolved server-side (cross-type). When empty, the server mines
-    /// subjects from the cue itself. There is no read "mode": recall always
-    /// runs the episodic associative path and overlays a precise grounded
-    /// value when one is named exactly — this field just adds an explicit
-    /// subject candidate to that overlay.
+    /// A subject named by the caller, as a name, to seed the graph lane.
+    ///
+    /// **Rank only.** It is resolved server-side through a name index, which
+    /// can resolve to the wrong entity when two entities share a name, so it
+    /// may raise a candidate and must never address a cell. Declaring the
+    /// cell is [`Self::resolved_cell`], which carries the subject's id.
+    /// Empty when the caller names no subject.
     pub subject_name: String,
     /// Safety cap on returned items (set members / episodic hits). NOT a
     /// ranking knob — the answer's shape comes from the data + kind, never
@@ -285,6 +287,42 @@ pub struct RecallRequest {
     /// merged. See `spec/05_operations/03_read_pipeline.md` §"Recall scope".
     #[serde(default)]
     pub scope: RecallScopeWire,
+    /// The shape the caller asks the answer to take (§5a's `want`).
+    ///
+    /// Honoured, refused, or displaced by the truth state with the state
+    /// named — never approximated, and never silently. `None` (the common
+    /// case, and omitted on the wire) declares no shape and resolves to
+    /// `PASSAGES`, which the response reports as not-declared rather than as
+    /// an inference: the engine never derives a shape from the cue.
+    ///
+    /// `Singular` or `Set` asked for with no `resolved_cell` is refused
+    /// `invalid_argument` with `PASSAGES` named as the alternative in the
+    /// error's details: answering `PASSAGES` instead would be an
+    /// approximation of the shape the caller asked for. `Scalar` resolves
+    /// over the filter set rather than over a cell, so it needs no
+    /// declaration and is refused only on a cue that cannot be filtered,
+    /// with the paged `SET` form named instead.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub want: Option<WantWire>,
+    /// The `(subject, predicate)` cell the question is about, declared by
+    /// the caller.
+    ///
+    /// This is the truth-side address: resolution reads the cell index by
+    /// lookup, so the pair names the claim whose value is the answer.
+    /// `None` (omitted on the wire) declares no cell, and then no claim
+    /// shape is reachable — the answer is `PASSAGES`, which is the honest
+    /// shape for a question the engine could not locate.
+    ///
+    /// Distinct from [`Self::subject_name`], which is a rank-lane seed and
+    /// never addresses a cell.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resolved_cell: Option<ResolvedCell>,
+    /// Keyset cursor into a `SET` answer's claims: empty on the first page,
+    /// then the `claims_next_cursor` the previous response carried. A `SET`
+    /// is complete and paged, never cut by a candidate bound, and
+    /// [`Self::max_results`] bounds the page.
+    #[serde(default)]
+    pub claims_cursor: Vec<u8>,
 }
 
 /// RECALL scope selector. `Space` (default) serves the caller's single space on
@@ -295,6 +333,85 @@ pub enum RecallScopeWire {
     #[default]
     Space,
     Namespace,
+}
+
+/// The `(subject, predicate)` cell a caller declares a question to be about.
+///
+/// Both halves or neither: the cell index is keyed on the pair and is
+/// addressable by the pair alone, so half a declaration addresses nothing.
+/// The engine decides the *value* of the cell and the caller decides *which*
+/// cell — a candidate ranked first does not win on that account.
+///
+/// `kind` is deliberately absent. A kind is a row filter and never a key
+/// column, and a cell may hold rows of several kinds; putting one in the
+/// address would make a declared cell unaddressable.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedCell {
+    /// The subject's resolved entity id. `[0; 16]` declares no subject,
+    /// which leaves the cell unaddressed.
+    #[serde(with = "serde_bytes")]
+    pub subject: WireUuid,
+    /// The canonical `"namespace:name"` predicate qname. Empty declares no
+    /// predicate, which leaves the cell unaddressed.
+    pub predicate: String,
+}
+
+impl ResolvedCell {
+    /// Whether this declaration addresses a cell. A pair missing either half
+    /// addresses nothing, and a claim shape asked for against it is refused.
+    #[must_use]
+    pub fn addresses_a_cell(&self) -> bool {
+        self.subject != [0u8; 16] && !self.predicate.is_empty()
+    }
+}
+
+/// The shape a caller may ask for: `want` in a cue (§5a).
+///
+/// Narrower than [`AnswerShapeWire`] by design. `EMPTY` and `CONTESTED` are
+/// truth states the engine reports and never shapes a caller can request —
+/// asking for them would be asking the engine to find a disagreement rather
+/// than to answer a question — so they are absent here and reachable only as
+/// the state that displaces what was asked for.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum WantWire {
+    /// One claim, with its evidence. Requires a declared cell.
+    Singular = 0,
+    /// Every current claim in the cell, complete and paged by a cursor.
+    /// Requires a declared cell. Honoured as a one-element `SET` when the
+    /// cell turns out to be single-valued, which is not an error.
+    Set = 1,
+    /// A number over the filter set, with the filter stated. Resolves over
+    /// the filter set rather than over a declared cell, and is refused on a
+    /// cue that cannot be filtered, with the paged `SET` form offered.
+    Scalar = 2,
+    /// Bounded memories: the honest shape for a cue that is not
+    /// claim-shaped, and the only shape with a bound. Available on request,
+    /// and what an omitted `want` resolves to.
+    Passages = 3,
+    /// A shape this build cannot name reads as unknown; the request still
+    /// decodes, so the engine refuses a want it does not know rather than
+    /// failing the frame.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+impl WantWire {
+    /// Whether this want names a claim in a cell, and therefore requires a
+    /// declared cell to be addressable at all.
+    #[must_use]
+    pub const fn needs_a_declared_cell(self) -> bool {
+        matches!(self, Self::Singular | Self::Set)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -766,7 +883,7 @@ pub struct EncodeTraceStage {
 /// view are one type.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeStageArtifact {
-    /// The embedding vector the `embed` stage produced (full width, e.g. 384
+    /// The embedding vector the `embed` stage produced (full width, e.g. `VECTOR_DIM`
     /// `f32`s).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector: Vec<f32>,
@@ -994,31 +1111,266 @@ pub struct EncodeTraceDedup {
     pub matched_memory_id: Option<WireMemoryId>,
 }
 
-/// The shape of a RECALL answer — pure cardinality, decided by the server's
-/// router from the stored data. A memory database answers with memories:
-/// one, several, or none. There is NO retrieval-mechanism vocabulary here
-/// (no "episodic", no "grounded") — how the router found the memories is an
-/// internal concern the caller never sees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum AnswerKindWire {
-    /// One memory is the answer. `memories` has exactly one entry.
-    Single,
-    /// Several memories together are the answer. `memories` has 2+ entries.
-    Many,
-    /// Not available — the substrate has no memory that answers the cue.
-    /// `memories` is empty. Absence is explicit, never a fabricated guess.
-    None,
+/// The shape of a RECALL answer (§5b).
+///
+/// An answer's shape comes from the caller's declaration plus the engine's
+/// truth state, and from nothing else: `K` bounds candidate generation and
+/// never appears in a response, and the engine does not infer which cell a
+/// cue is about. Rank decides which candidates are *considered*; the
+/// resolution ladder decides which value is *returned*, read from the cell
+/// index by lookup rather than from the candidate set. A thinned candidate
+/// set therefore changes an answer's evidence, never its shape.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum AnswerShapeWire {
+    /// One claim with its evidence: the cell holds exactly one claim that is
+    /// current and in force. `claims` carries that one claim.
+    Singular = 0,
+    /// Every current claim in the cell — complete, not sampled, and paged by
+    /// `claims_next_cursor` rather than cut by a candidate bound.
+    Set = 1,
+    /// The cell's value is disputed and no claim in it is current. Every
+    /// contesting claim is in `claims`, each carrying `Contested`, and a
+    /// caller resolves the contest by naming one of them as the survivor.
+    /// Never a choice the engine makes: picking one would be rank deciding
+    /// truth.
+    Contested = 2,
+    /// A number over the filter set, with its filter stated. Resolves over
+    /// the filter set rather than over a declared cell.
+    Scalar = 3,
+    /// Nothing, explicitly: read from the cell index, so it is never a
+    /// retrieval shortfall. `empty_reason` says which of the three reasons
+    /// applies, and a retrieval shortfall cannot produce this shape — a
+    /// declared cell with no candidates answers whatever the index says with
+    /// `evidence_complete` false, and never "there is no such fact".
+    Empty = 4,
+    /// Bounded memories: the cue is not claim-shaped, or the caller asked
+    /// for the corpus. The only shape with a bound, and what an omitted
+    /// `want` resolves to. An empty `PASSAGES` is a question the engine
+    /// could not locate, which is a different answer from `EMPTY`.
+    Passages = 5,
+    /// A shape this build cannot name reads as unknown; the surrounding
+    /// frame still decodes, so a peer one version ahead can report a shape
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
 }
 
-/// — one streaming RECALL frame. The answer is always memories: the router
-/// returns the one memory, the array of memories, or none — `answer_kind`
-/// carries which. The stored value lives on each memory (text + optional
-/// graph enrichment); there is no separate value channel.
+impl Default for AnswerShapeWire {
+    /// `PASSAGES`, which is what an omitted `want` resolves to and what a
+    /// frame carrying no shape at all can only have been.
+    fn default() -> Self {
+        Self::Passages
+    }
+}
+
+/// Why an `EMPTY` answer is empty. Three reasons, because the engine knows
+/// three different things and a caller branches differently on each.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum EmptyReasonWire {
+    /// No such cell: the index holds nothing at this `(subject, predicate)`.
+    /// Names no state, because no claim was ever there to have one.
+    NoCell = 0,
+    /// The cell exists and no claim in it is current. `emptied_by_state`
+    /// names the state that emptied it.
+    NoCurrentClaim = 1,
+    /// The cell holds a current claim that is not in force at the read's
+    /// world time — a lapsed lease or a future plan. Time eligibility is
+    /// never a stored state, so this reason names time rather than a state
+    /// and `emptied_by_state` is absent.
+    NotInForce = 2,
+    /// A reason this build cannot name reads as unknown; the surrounding
+    /// frame still decodes.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// How the answer's shape came to be the shape it is (§5b, I10).
+///
+/// A requested shape is honoured, refused, or displaced by the truth state
+/// with the state named — never approximated, and never silently. A refusal
+/// is an error response and so never appears here; the two outcomes a frame
+/// can carry are the two below, plus the case where the caller asked for
+/// nothing.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum ShapeDispositionWire {
+    /// The caller declared no `want`, so the shape is `PASSAGES` by the
+    /// omission rule and not by anything the engine worked out about the
+    /// cue. A declared cell does not change this: choosing a shape from the
+    /// cell when the caller declared none would be the engine deriving a
+    /// shape.
+    NotDeclared = 0,
+    /// The caller's `want` was delivered as asked.
+    Honoured = 1,
+    /// The caller's `want` was displaced by the truth state, and `shape`
+    /// names the state that displaced it — asked `SINGULAR`, state
+    /// `CONTESTED`, answered `CONTESTED`.
+    Displaced = 2,
+    /// A disposition this build cannot name reads as unknown; the
+    /// surrounding frame still decodes.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+impl Default for ShapeDispositionWire {
+    /// A frame that says nothing about how its shape was reached declared
+    /// nothing, which is the only reading that does not credit the engine
+    /// with an inference it is forbidden to make.
+    fn default() -> Self {
+        Self::NotDeclared
+    }
+}
+
+/// One claim in a shaped answer — the value the resolution ladder read out
+/// of the cell, not a memory that mentions it.
+///
+/// The subject and predicate are not repeated here: every claim in one
+/// answer comes from the one cell the frame echoes in `cell`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClaimView {
+    /// The claim's statement id. This is the handle `STATEMENT_SUPERSEDE`,
+    /// `STATEMENT_RETRACT`, `STATEMENT_VOID` and
+    /// `STATEMENT_RESOLVE_CONFLICT` name, so a contested answer is
+    /// addressable by the operation that closes it.
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// Rendered object — the entity's canonical name for an entity object,
+    /// the formatted scalar for a literal.
+    pub object_label: String,
+    /// The object's entity id when the object IS an entity; `None` for a
+    /// literal. `object_label` alone cannot answer "is this an entity?",
+    /// and guessing from the label invents links for a literal whose text
+    /// equals an entity's name.
+    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    pub object_entity_id: Option<WireUuid>,
+    /// The claim's stored state. `Contested` on every claim of a contested
+    /// cell; `Current` on a `SINGULAR` or `SET` member.
+    #[serde(default)]
+    pub state: ClaimStateWire,
+    /// The claim's trust tier, as a `brain_core::TrustTier` discriminant.
+    /// Every operation that moves a claim's currency requires the highest
+    /// tier present in the cell, so a caller reads these to know whether it
+    /// may close a contest at all.
+    pub tier: u8,
+    /// Reported, and it decides nothing. Confidence is not a rung of the
+    /// resolution ladder: letting it arbitrate would mean the party that
+    /// writes most often wins.
+    pub confidence: f32,
+    /// Start of the claim's world-time validity window. `0` when unbounded.
+    pub valid_from_unix_nanos: u64,
+    /// End of the claim's world-time validity window, exclusive. `0` when
+    /// the claim has no end — a claim with an end in the past is `Current`
+    /// and not in force, which is `EMPTY` with reason `NotInForce` rather
+    /// than a state.
+    pub valid_to_unix_nanos: u64,
+    /// The memories this claim cites as evidence. A caller checks these
+    /// against `memories` to see which of them the answer could not show;
+    /// `evidence_complete` is the engine's own verdict on the same question.
+    pub evidence: Vec<WireMemoryId>,
+}
+
+/// — one streaming RECALL frame.
+///
+/// The frame carries two channels, and the difference between them is the
+/// whole of §5b: `claims` is the **answer** — the value the resolution
+/// ladder read out of the cell — and `memories` is the **evidence** for it.
+/// A `PASSAGES` answer has no claim and the memories are the answer; a
+/// `SINGULAR` answer is one claim plus the memories that evidence it, which
+/// may be several.
+///
+/// `shape`, `shape_disposition`, `empty_reason`, `emptied_by_state` and
+/// `cell` are decided by a cell-index lookup before retrieval runs, so every
+/// frame of one RECALL carries them identically. RECALL answers in one frame
+/// today, so that is a statement about the future rather than a case a
+/// caller meets.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallResponseFrame {
-    /// The answer cardinality the router decided.
-    pub answer_kind: AnswerKindWire,
-    /// The answering memories: 1 for `Single`, 2+ for `Many`, 0 for `None`.
+    /// The shape of this answer. `PASSAGES` when absent from the wire.
+    #[serde(default)]
+    pub shape: AnswerShapeWire,
+    /// Whether the shape was asked for, and whether the truth state
+    /// displaced what was asked for.
+    #[serde(default)]
+    pub shape_disposition: ShapeDispositionWire,
+    /// Which of `EMPTY`'s three reasons applies. `Some` iff `shape` is
+    /// `Empty`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub empty_reason: Option<EmptyReasonWire>,
+    /// The state that emptied the cell. `Some` iff `empty_reason` is
+    /// `NoCurrentClaim`: the other two reasons name no state, because no
+    /// claim was ever there and because time eligibility is not a state.
+    ///
+    /// Never `Contested`. A contested cell presents to the cell index as
+    /// exactly "the cell exists and nothing is current", which is `EMPTY`'s
+    /// own condition, and the contest index is what separates them — when
+    /// the two disagree the contest index wins, so a contested cell answers
+    /// `CONTESTED` and never `EMPTY`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub emptied_by_state: Option<ClaimStateWire>,
+    /// The cell this answer was resolved over, echoed as the engine
+    /// resolved it. `None` when the caller declared no cell, which is
+    /// also the only case in which no claim shape was reachable.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cell: Option<ResolvedCell>,
+    /// The claims the resolution ladder returned: exactly one for
+    /// `SINGULAR`, one page of the complete current set for `SET`, every
+    /// contesting claim for `CONTESTED`, and empty for every other shape.
+    ///
+    /// Read from the cell index, so this list is **not** subject to the
+    /// per-memory graph-enrichment caps and **not** filtered to current
+    /// rows: a `CONTESTED` cell has no current row and every claim in it
+    /// must still be reported.
+    #[serde(default)]
+    pub claims: Vec<ClaimView>,
+    /// Keyset cursor for the next page of a `SET`'s claims. Empty when the
+    /// page is the last one — and `SET` is complete, so an empty cursor
+    /// means the caller has the whole cell.
+    #[serde(default)]
+    pub claims_next_cursor: Vec<u8>,
+    /// Whether every memory the answer's claims cite is present in
+    /// `memories`.
+    ///
+    /// False when a filter, `exclude`, the token budget, the diversity
+    /// penalty or a declining lane removed a row the cell cites — *"this is
+    /// true and I could not show you why"*. The shape never moves because of
+    /// it. For `PASSAGES` the candidate set is itself the evidence, so any
+    /// drop makes it false; for `SCALAR` the count runs over the complete
+    /// filter set, so it is true; for `EMPTY` there is no claim and so
+    /// nothing that could be missing, and it is true. A frame that does not
+    /// carry it asserts nothing, which reads as false.
+    #[serde(default)]
+    pub evidence_complete: bool,
+    /// The memories that evidence the answer. For `PASSAGES` these are the
+    /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
     pub is_final: bool,
     pub cumulative_count: u32,
@@ -1028,6 +1380,29 @@ pub struct RecallResponseFrame {
     /// omitted from the wire map so `trace = false` recalls pay nothing).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub trace: Option<RecallTrace>,
+}
+
+impl RecallResponseFrame {
+    /// Whether this answer is the explicit "nothing" a cell-index read
+    /// produces, as opposed to a `PASSAGES` answer that happens to carry no
+    /// memories. The two are different answers: only the first says the
+    /// engine looked at a cell and found no current claim, which is the
+    /// distinction a top-K response structurally cannot carry.
+    #[must_use]
+    pub fn is_explicitly_empty(&self) -> bool {
+        self.shape == AnswerShapeWire::Empty
+    }
+
+    /// The claims disputing a contested cell. Empty for every other shape,
+    /// including a `SET` that happens to carry several claims.
+    #[must_use]
+    pub fn contesting_claims(&self) -> &[ClaimView] {
+        if self.shape == AnswerShapeWire::Contested {
+            &self.claims
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Per-stage observability for one RECALL, surfaced on the final frame when

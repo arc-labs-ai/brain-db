@@ -13,16 +13,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::edge::{
     derived_by, list_memory_edges_from, list_memory_edges_to, origin, zero_disambiguator, EdgeData,
     EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
 use brain_ops::test_support::single_body;
-use brain_ops::{dispatch, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, OpsContext};
+use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::{EncodeRequest, ForgetMode, ForgetRequest, RequestBody};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_workers::{SlotReclamationWorker, Worker, WorkerConfig, WorkerContext};
@@ -71,16 +69,15 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     Fixture {
         ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
@@ -117,6 +114,8 @@ fn seed_memory(
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -150,8 +149,11 @@ fn seed_edge(metadata: &SharedMetadataDb, src: MemoryId, kind: EdgeKind, tgt: Me
     wtxn.commit().unwrap();
 }
 
+/// Aid vectors live in `aids.cache` (§2), a sibling file the namespace store
+/// opens beside itself, so they are seeded and read through that handle and
+/// never through the row store's transaction.
 fn seed_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId, n: u8) {
-    let wtxn = metadata.write_txn().unwrap();
+    let wtxn = metadata.aids().expect("aid cache").write_txn().unwrap();
     for i in 0..n {
         let mut v = [0.0f32; VECTOR_DIM];
         v[usize::from(i) % VECTOR_DIM] = 1.0;
@@ -161,7 +163,7 @@ fn seed_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId, n: u8) {
 }
 
 fn has_hype_vectors(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
-    let rtxn = metadata.read_txn().unwrap();
+    let rtxn = metadata.aids().expect("aid cache").read_txn().unwrap();
     brain_metadata::hype_has_vectors(&rtxn, id).unwrap()
 }
 

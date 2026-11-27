@@ -15,13 +15,12 @@ use brain_core::EntityId;
 use brain_core::{Entity, EntityType, MergeId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::{entity_get, entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::entity::review::{enqueue_merge_proposal, proposal_get};
+use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::merge_review_queue::{proposal_status, proposal_tier};
 use brain_metadata::MetadataDb;
-use brain_ops::{AmbiguityResolverMetrics, RealWriterHandle};
-use brain_planner::{ExecutorContext, WriterHandle};
+use brain_ops::AmbiguityResolverMetrics;
 use brain_workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
 use brain_workers::WorkerContext;
 use parking_lot::RwLock;
@@ -102,6 +101,9 @@ fn unit_vec(peak: usize, co: usize, peak_w: f32, co_w: f32) -> [f32; VECTOR_DIM]
 
 struct Fixture {
     metadata: Arc<MetadataDb>,
+    /// The resolver the worker is constructed over — the same one the
+    /// context carries, so the sweep reaches `metadata`.
+    stores: brain_planner::executor::context::NamespaceStores,
     hnsw: Arc<RwLock<EntityHnswIndex>>,
     embedder: Arc<ScriptedEmbedder>,
     worker_ctx: WorkerContext,
@@ -110,28 +112,29 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let metadata = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+
     let hnsw = Arc::new(RwLock::new(
         EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
     ));
     let embedder = Arc::new(ScriptedEmbedder::new());
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer: Arc<dyn WriterHandle> =
-        Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        dir.path(),
         embedder.clone() as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
     let worker_ctx = WorkerContext {
         ops,
         shutdown: Arc::new(AtomicBool::new(false)),
     };
+    let stores = worker_ctx.ops.executor.stores.clone();
     Fixture {
         metadata,
+        stores,
         hnsw,
         embedder,
         worker_ctx,
@@ -150,7 +153,17 @@ fn seed_entity(fx: &Fixture, canonical: &str, vec_: [f32; VECTOR_DIM]) -> Entity
     );
     {
         let wtxn = fx.metadata.write_txn().unwrap();
-        entity_put(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            &ent,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
     fx.hnsw.write().insert(id, &vec_).unwrap();
@@ -168,6 +181,7 @@ fn enqueue(
     let wtxn = fx.metadata.write_txn().unwrap();
     enqueue_merge_proposal(
         &wtxn,
+        __ts(),
         pid,
         source,
         candidate,
@@ -194,7 +208,7 @@ fn end_to_end_promote_path() {
     let pid = enqueue(&fx, holdings, acme, 0.75, real_now());
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
         .with_metrics(metrics.clone());
 
     let processed = glommio::LocalExecutor::default()
@@ -204,10 +218,16 @@ fn end_to_end_promote_path() {
 
     // Assert: proposal AutoApplied + merge committed.
     let rtxn = fx.metadata.read_txn().unwrap();
-    let p = proposal_get(&rtxn, pid).unwrap().unwrap();
+    let p = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
     assert_eq!(p.status, proposal_status::AUTO_APPLIED);
 
-    let holdings_row = entity_get(&rtxn, holdings).unwrap().unwrap();
+    let holdings_row = entity_get(
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        holdings,
+    )
+    .unwrap()
+    .unwrap();
     assert!(
         holdings_row.is_merged(),
         "holdings must be merged after promote",
@@ -231,16 +251,22 @@ fn end_to_end_reject_path() {
     fx.embedder.set("Bitcoin", unit_vec(80, 81, 1.0, 0.0));
     let pid = enqueue(&fx, bitcoin, acme, 0.75, real_now());
 
-    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
     glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .unwrap();
     let rtxn = fx.metadata.read_txn().unwrap();
-    let p = proposal_get(&rtxn, pid).unwrap().unwrap();
+    let p = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
     assert_eq!(p.status, proposal_status::REJECTED);
 
     // Bitcoin is untouched.
-    let bitcoin_row = entity_get(&rtxn, bitcoin).unwrap().unwrap();
+    let bitcoin_row = entity_get(
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        bitcoin,
+    )
+    .unwrap()
+    .unwrap();
     assert!(!bitcoin_row.is_merged());
 }
 
@@ -253,7 +279,7 @@ fn end_to_end_expire_path() {
     let pid = enqueue(&fx, stale, acme, 0.75, thirty_one_days_ago);
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.metadata.clone(), fx.hnsw.clone())
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
         .with_knobs(AmbiguityResolverConfig::default())
         .with_metrics(metrics.clone());
 
@@ -261,9 +287,101 @@ fn end_to_end_expire_path() {
         .run(worker.tick(&fx.worker_ctx))
         .unwrap();
     let rtxn = fx.metadata.read_txn().unwrap();
-    let p = proposal_get(&rtxn, pid).unwrap().unwrap();
+    let p = proposal_get(&rtxn, __ts(), pid).unwrap().unwrap();
     assert_eq!(p.status, proposal_status::EXPIRED);
     assert_eq!(metrics.snapshot().proposals_expired_total, 1);
+}
+
+/// A proposal whose source entity is gone is resolved, not re-checked
+/// forever: the worker rejects it and counts it, leaving no row that
+/// dereferences a deleted entity.
+#[test]
+fn a_proposal_whose_source_entity_is_gone_is_rejected() {
+    let fx = fixture();
+    let candidate = seed_entity(&fx, "Candidate", unit_vec(1, 2, 1.0, 0.0));
+    let source = seed_entity(&fx, "Source", unit_vec(3, 4, 0.999, 0.0447));
+    // The source re-embeds onto the candidate's axis, so a worker that
+    // dereferenced the missing row would score the pair well above its
+    // auto-apply threshold and try to merge.
+    fx.embedder.set("Source", unit_vec(1, 2, 0.999, 0.0447));
+    let pid = enqueue(&fx, source, candidate, 0.75, real_now());
+    {
+        let wtxn = fx.metadata.write_txn().unwrap();
+        wtxn.open_table(ENTITIES_TABLE)
+            .unwrap()
+            .remove(&source.to_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    let metrics = Arc::new(AmbiguityResolverMetrics::new());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+        .with_metrics(metrics.clone());
+    let processed = glommio::LocalExecutor::default()
+        .run(worker.tick(&fx.worker_ctx))
+        .expect("tick must not fail on a proposal with a missing endpoint");
+    assert_eq!(processed, 1, "the proposal must be resolved, not skipped");
+
+    let rtxn = fx.metadata.read_txn().unwrap();
+    assert_eq!(
+        proposal_get(&rtxn, __ts(), pid).unwrap().unwrap().status,
+        proposal_status::REJECTED
+    );
+    assert!(!entity_get(
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        candidate
+    )
+    .unwrap()
+    .unwrap()
+    .is_merged());
+    assert_eq!(metrics.snapshot().proposals_rejected_total, 1);
+}
+
+/// A proposal whose candidate entity is gone is rejected even while the
+/// candidate's node is still in the live HNSW, so the worker never merges
+/// onto a row that no longer exists.
+#[test]
+fn a_proposal_whose_candidate_entity_is_gone_is_rejected() {
+    let fx = fixture();
+    let candidate = seed_entity(&fx, "Candidate", unit_vec(1, 2, 1.0, 0.0));
+    let source = seed_entity(&fx, "Source", unit_vec(3, 4, 1.0, 0.0));
+    // The source re-embeds onto the candidate's axis, so the candidate is
+    // the top HNSW hit at a cosine above the auto-apply threshold. Only the
+    // candidate's missing row stands between this proposal and a merge.
+    fx.embedder.set("Source", unit_vec(1, 2, 0.999, 0.0447));
+    let pid = enqueue(&fx, source, candidate, 0.75, real_now());
+    {
+        let wtxn = fx.metadata.write_txn().unwrap();
+        wtxn.open_table(ENTITIES_TABLE)
+            .unwrap()
+            .remove(&candidate.to_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    let metrics = Arc::new(AmbiguityResolverMetrics::new());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+        .with_metrics(metrics.clone());
+    let processed = glommio::LocalExecutor::default()
+        .run(worker.tick(&fx.worker_ctx))
+        .expect("tick must not fail on a proposal with a missing endpoint");
+    assert_eq!(processed, 1, "the proposal must be resolved, not skipped");
+
+    let rtxn = fx.metadata.read_txn().unwrap();
+    assert_eq!(
+        proposal_get(&rtxn, __ts(), pid).unwrap().unwrap().status,
+        proposal_status::REJECTED
+    );
+    assert!(!entity_get(
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        source
+    )
+    .unwrap()
+    .unwrap()
+    .is_merged());
+    assert_eq!(metrics.snapshot().proposals_rejected_total, 1);
 }
 
 fn __ts() -> brain_metadata::RowScope {

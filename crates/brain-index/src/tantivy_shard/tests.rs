@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use tantivy::schema::FieldType;
 use tantivy::{Index, TantivyDocument};
@@ -9,9 +11,50 @@ use tempfile::TempDir;
 
 use super::{
     active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
-    statements_schema, BrainSchemaPayload, IndexStatus, LexicalScope, RebuildReason, TantivyShard,
-    BRAIN_SCHEMA_VERSION, BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
+    statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes,
+    LexicalScope, NamespaceLexical, RebuildReason, WriterPermits, BRAIN_SCHEMA_VERSION,
+    BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
 };
+
+/// Resolves each namespace's index directories under one root.
+///
+/// The leaf names here are this resolver's own choice. The engine's directory
+/// names belong to the storage layout, which sits below this crate, and no
+/// test in this crate may spell them: `brain-storage`'s layout module owns
+/// that spelling and a test there fails if a second definition appears
+/// anywhere in the workspace.
+#[derive(Debug)]
+struct TestDirs {
+    root: PathBuf,
+}
+
+impl TestDirs {
+    fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+impl LexicalDirs for TestDirs {
+    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf {
+        let leaf = match scope {
+            LexicalScope::MemoryText => "memory-text",
+            LexicalScope::StatementText => "statement-text",
+        };
+        self.root.join(namespace.raw().to_string()).join(leaf)
+    }
+}
+
+/// The namespace most tests open.
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+fn ns(raw: u32) -> brain_core::NamespaceId {
+    brain_core::NamespaceId::from(raw)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().expect("path leaf").to_string_lossy();
+    path.with_file_name(format!("{name}{suffix}"))
+}
 
 // ---------------------------------------------------------------------------
 // Schema round-trips. These field sets are pinned verbatim.
@@ -66,6 +109,7 @@ fn statements_schema_matches_spec() {
         ("confidence_bucket", "u64"),
         ("extracted_at", "u64"),
         ("space_id", "bytes"),
+        ("session", "u64"),
     ];
 
     let actual: Vec<(String, &'static str)> = schema
@@ -94,26 +138,66 @@ fn statements_schema_matches_spec() {
 // open(): fresh, reopen, version mismatch, corrupt payload.
 // ---------------------------------------------------------------------------
 
+/// An empty lexical directory means the namespace's rows have not been indexed,
+/// which is not the same as the namespace holding no rows, and only a rebuild
+/// can tell them apart.
 #[test]
-fn open_creates_indexes_on_fresh_dir() {
+fn a_fresh_directory_asks_to_be_rebuilt_rather_than_reporting_ready() {
     let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
+    let dirs = TestDirs::at(dir.path());
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
 
-    assert!(matches!(startup.memory_status, IndexStatus::Ready));
-    assert!(matches!(startup.statements_status, IndexStatus::Ready));
-    assert!(dir.path().join("memory_text.tantivy").is_dir());
-    assert!(dir.path().join("statements.tantivy").is_dir());
-    assert_eq!(startup.shard.memory_text.scope, LexicalScope::MemoryText);
-    assert_eq!(startup.shard.statements.scope, LexicalScope::StatementText);
+    assert!(matches!(
+        startup.memory_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
+    assert!(matches!(
+        startup.statements_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
+    assert!(dirs.dir(NS, LexicalScope::MemoryText).is_dir());
+    assert!(dirs.dir(NS, LexicalScope::StatementText).is_dir());
+    assert_eq!(startup.lexical.memory_text.scope, LexicalScope::MemoryText);
+    assert_eq!(
+        startup.lexical.statements.scope,
+        LexicalScope::StatementText
+    );
+    assert_eq!(startup.lexical.memory_text.namespace, NS);
+    assert_eq!(startup.lexical.statements.namespace, NS);
+    assert_eq!(startup.lexical.namespace, NS);
 }
 
 #[test]
-fn open_reopens_existing_indexes_as_ready() {
+fn reopening_a_never_committed_directory_still_asks_to_be_rebuilt() {
     let dir = TempDir::new().expect("tempdir");
-    let _ = TantivyShard::open(dir.path()).expect("first open");
-    let again = TantivyShard::open(dir.path()).expect("re-open");
+    let dirs = TestDirs::at(dir.path());
+    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
+    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    assert!(matches!(
+        again.memory_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
+    assert!(matches!(
+        again.statements_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
+}
+
+#[test]
+fn a_committed_index_reopens_ready() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    build_completed_memory_index(&dirs.dir(NS, LexicalScope::MemoryText), "committed");
+    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(again.memory_status, IndexStatus::Ready));
-    assert!(matches!(again.statements_status, IndexStatus::Ready));
 }
 
 #[test]
@@ -125,9 +209,10 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     // `inspect_payload` reads (writers use a Prepared-
     // commit-with-payload flow, but for this test the
     // file-level edit is the smallest reproducer).
-    let _ = TantivyShard::open(dir.path()).expect("first open");
+    let dirs = TestDirs::at(dir.path());
+    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
-    let meta_path = dir.path().join("memory_text.tantivy").join("meta.json");
+    let meta_path = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let stale_payload = serde_json::to_string(&BrainSchemaPayload {
@@ -142,7 +227,7 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     )
     .expect("write meta.json");
 
-    let again = TantivyShard::open(dir.path()).expect("re-open");
+    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     match again.memory_status {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::SchemaVersionMismatch { found, expected },
@@ -157,22 +242,28 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
 #[test]
 fn open_returns_needs_rebuild_on_corrupt_meta() {
     let dir = TempDir::new().expect("tempdir");
-    let _ = TantivyShard::open(dir.path()).expect("first open");
+    let dirs = TestDirs::at(dir.path());
+    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
     // Corrupt meta.json. tantivy's directory layout puts it at the
     // top of the index dir.
-    let meta = dir.path().join("memory_text.tantivy").join("meta.json");
+    let meta = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
-    let again = TantivyShard::open(dir.path()).expect("re-open");
+    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         again.memory_status,
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::OpenFailed(_)
         }
     ));
-    // The other scope must still be Ready — failures don't cascade.
-    assert!(matches!(again.statements_status, IndexStatus::Ready));
+    // The other scope must still report its own fresh state — failures don't cascade.
+    assert!(matches!(
+        again.statements_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -195,12 +286,13 @@ fn brain_index_active_language() -> String {
 #[test]
 fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     let dir = TempDir::new().expect("tempdir");
-    let _ = TantivyShard::open(dir.path()).expect("first open");
+    let dirs = TestDirs::at(dir.path());
+    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
     // Stamp a payload whose schema version is current but whose terms were
     // produced by another stemmer: the index holds words this process would
     // never ask for.
-    let meta_path = dir.path().join("memory_text.tantivy").join("meta.json");
+    let meta_path = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
@@ -215,7 +307,7 @@ fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     )
     .expect("write meta.json");
 
-    let again = TantivyShard::open(dir.path()).expect("re-open");
+    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     match again.memory_status {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::LexicalLanguageMismatch { found, expected },
@@ -244,7 +336,10 @@ fn build_completed_memory_index(dir: &Path, marker: &str) {
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
     let mut writer = index
-        .writer_with_num_threads(1, 15_000_000)
+        .writer_with_num_threads(
+            1,
+            usize::try_from(brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES).unwrap(),
+        )
         .expect("writer");
     let text_field = index.schema().get_field("text").expect("text field");
     let mut doc = TantivyDocument::default();
@@ -262,13 +357,264 @@ fn num_docs(index: &Index) -> u64 {
     reader.searcher().num_docs()
 }
 
+fn commit_memory_docs(handle: &IndexHandle, marker: &str, count: usize) {
+    let mut writer = handle
+        .index
+        .writer_with_num_threads(
+            1,
+            usize::try_from(brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES).unwrap(),
+        )
+        .expect("writer");
+    let schema = handle.index.schema();
+    let memory_id = schema.get_field("memory_id").expect("memory_id");
+    let text = schema.get_field("text").expect("text");
+    let space_id = schema.get_field("space_id").expect("space_id");
+    for i in 0..count {
+        let mut doc = TantivyDocument::default();
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        id[8..].copy_from_slice(&(count as u64).to_be_bytes());
+        doc.add_bytes(memory_id, &id);
+        doc.add_text(text, marker);
+        doc.add_bytes(space_id, &id);
+        writer.add_document(doc).expect("add doc");
+    }
+    let mut prepared = writer.prepare_commit().expect("prepare");
+    prepared.set_payload(&schema_payload_json());
+    prepared.commit().expect("commit");
+}
+
+/// The most documents [`marker_hits`] will count. Above the largest corpus any
+/// test in this module commits, so a saturated count is a test bug rather than
+/// an expected reading.
+const MARKER_HIT_LIMIT: usize = 100;
+
+/// How many documents in `index` match `marker` in the `text` field, up to
+/// [`MARKER_HIT_LIMIT`].
+///
+/// `marker` must be a single analyzer token: the query parser ORs the terms it
+/// produces, so a marker that analyzes to several tokens matches a document
+/// sharing any one of them.
+///
+/// The count saturates at the limit, so a caller asserting an exact count must
+/// commit fewer documents than that — otherwise a truncated result reads as a
+/// right answer.
+fn marker_hits(index: &Index, marker: &str) -> usize {
+    let text = index.schema().get_field("text").expect("text");
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let query = tantivy::query::QueryParser::for_index(index, vec![text])
+        .parse_query(marker)
+        .expect("parse query");
+    searcher
+        .search(
+            &query,
+            &tantivy::collector::TopDocs::with_limit(MARKER_HIT_LIMIT).order_by_score(),
+        )
+        .expect("search")
+        .len()
+}
+
+/// A neighbour's documents are not in this namespace's index — not filtered
+/// out of it.
+///
+/// The query carries NO space or namespace filter, so nothing in the read path
+/// could be removing the neighbour's rows: if they were in this index they
+/// would be returned. A test that filtered and then counted would pass over
+/// one shared index too.
+#[test]
+fn a_neighbours_documents_are_absent_from_this_namespaces_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    let one = NamespaceLexical::open(&dirs, ns(1)).expect("open one");
+    let two = NamespaceLexical::open(&dirs, ns(2)).expect("open two");
+    // Single tokens that share no stem: the analyzer splits on separators and
+    // the query parser ORs the terms it produces, so a shared token would
+    // report a hit that is not a leak.
+    commit_memory_docs(&one.lexical.memory_text, "quillfeather", 1);
+    commit_memory_docs(&two.lexical.memory_text, "zarbletop", 40);
+
+    assert_eq!(
+        num_docs(&one.lexical.memory_text.index),
+        1,
+        "this namespace's index holds its own document and none of the neighbour's",
+    );
+    assert_eq!(
+        marker_hits(&one.lexical.memory_text.index, "zarbletop"),
+        0,
+        "the neighbour's term is not in this namespace's index at all",
+    );
+    assert_eq!(
+        marker_hits(&one.lexical.memory_text.index, "quillfeather"),
+        1,
+        "this namespace's own term is reachable, so the query itself works",
+    );
+    assert_eq!(num_docs(&two.lexical.memory_text.index), 40);
+    assert_eq!(
+        marker_hits(&two.lexical.memory_text.index, "quillfeather"),
+        0,
+        "and the isolation holds in the other direction",
+    );
+    assert_ne!(
+        dirs.dir(ns(1), LexicalScope::MemoryText),
+        dirs.dir(ns(2), LexicalScope::MemoryText)
+    );
+}
+
+/// A neighbour's commit does not change this namespace's commit generation,
+/// so it cannot force this namespace's reader to reload.
+#[test]
+fn a_neighbours_commit_leaves_this_namespaces_commit_generation_untouched() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    let one = NamespaceLexical::open(&dirs, ns(1)).expect("open one");
+    let two = NamespaceLexical::open(&dirs, ns(2)).expect("open two");
+    let memory_generation = one.lexical.memory_text.commit_generation();
+    let statement_generation = one.lexical.statements.commit_generation();
+    commit_memory_docs(&two.lexical.memory_text, "zarbletop", 1);
+    two.lexical.memory_text.bump_commit_generation();
+    assert_eq!(
+        one.lexical.memory_text.commit_generation(),
+        memory_generation
+    );
+    assert_eq!(
+        one.lexical.statements.commit_generation(),
+        statement_generation
+    );
+    assert_eq!(two.lexical.memory_text.commit_generation(), 1);
+    assert_eq!(
+        one.lexical.memory_text.clone().commit_generation(),
+        memory_generation
+    );
+}
+
+/// Within one namespace, a memory commit does not advance the statement
+/// index's generation.
+#[test]
+fn the_two_scopes_of_one_namespace_keep_separate_commit_generations() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    commit_memory_docs(&startup.lexical.memory_text, "quillfeather", 1);
+    startup.lexical.memory_text.bump_commit_generation();
+    assert_eq!(startup.lexical.memory_text.commit_generation(), 1);
+    assert_eq!(startup.lexical.statements.commit_generation(), 0);
+}
+
+/// Opening a namespace's indexes takes no writer permit: a namespace that is
+/// read but never written to costs no writer heap.
+#[test]
+fn opening_a_namespace_takes_no_writer_permit() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    indexes.get(ns(1)).expect("open one");
+    indexes.get(ns(2)).expect("open two");
+    indexes.get(ns(3)).expect("open three");
+    assert_eq!(indexes.writers().available(), indexes.writers().total());
+}
+
+/// A namespace nothing has touched is not resident, and opening one costs one
+/// entry until it is explicitly released.
+#[test]
+fn a_namespace_is_resident_only_once_something_has_opened_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    assert_eq!(indexes.resident(), 0);
+    assert!(!indexes.is_resident(ns(7)));
+    indexes.get(ns(7)).expect("open");
+    assert_eq!(indexes.resident(), 1);
+    assert!(indexes.is_resident(ns(7)));
+    assert!(indexes.release(ns(7)));
+    assert_eq!(indexes.resident(), 0);
+}
+
+/// The resident set never exceeds its cap, however many namespaces are
+/// touched; the least recently used namespace is closed and can reopen later.
+#[test]
+fn the_resident_set_never_exceeds_its_cap() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 2, WriterPermits::new(4));
+    for raw in 1..=6 {
+        indexes.get(ns(raw)).expect("open");
+        assert!(indexes.resident() <= 2);
+    }
+    assert_eq!(indexes.resident(), 2);
+    assert!(indexes.is_resident(ns(6)));
+    assert!(!indexes.is_resident(ns(1)));
+}
+
+/// The least recently used namespace is the one closed, not the least
+/// recently opened.
+#[test]
+fn the_cap_closes_the_least_recently_used_namespace() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 2, WriterPermits::new(4));
+    indexes.get(ns(1)).expect("open one");
+    indexes.get(ns(2)).expect("open two");
+    indexes.get(ns(1)).expect("touch one");
+    indexes.get(ns(3)).expect("open three");
+    assert!(!indexes.is_resident(ns(2)));
+    assert!(indexes.is_resident(ns(1)));
+    assert!(indexes.is_resident(ns(3)));
+}
+
+/// The writer pool refuses rather than allocating past its total, and a
+/// permit returns to the pool when it is dropped.
+#[test]
+fn the_writer_pool_refuses_rather_than_allocating_past_its_total() {
+    let permits = WriterPermits::new(2);
+    let first = permits.try_acquire().expect("first permit");
+    let second = permits.try_acquire().expect("second permit");
+    assert_eq!(permits.available(), 0);
+    assert!(permits.try_acquire().is_none());
+    drop(first);
+    assert_eq!(permits.available(), 1);
+    let clone = permits.clone();
+    let third = clone.try_acquire().expect("reused permit");
+    assert_eq!(permits.available(), 0);
+    drop(second);
+    drop(third);
+}
+
+/// Two namespaces resolve to two different sets of open indexes, and each
+/// handle knows which namespace it serves; repeated access uses the cache.
+#[test]
+fn each_namespace_gets_its_own_open_indexes() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let one = indexes.get(ns(1)).expect("open one");
+    let two = indexes.get(ns(2)).expect("open two");
+    assert!(!Arc::ptr_eq(&one, &two));
+    assert_eq!(one.namespace, ns(1));
+    assert_eq!(two.namespace, ns(2));
+    assert_eq!(one.memory_text.namespace, ns(1));
+    assert_eq!(two.memory_text.namespace, ns(2));
+    assert_eq!(one.statements.namespace, ns(1));
+    assert_eq!(two.statements.namespace, ns(2));
+    assert!(Arc::ptr_eq(&one, &indexes.get(ns(1)).expect("cached one")));
+}
+
+/// A rebuilt namespace replaces only its own entry, leaving another
+/// namespace's cached lexical bundle untouched.
+#[test]
+fn replacing_one_namespace_leaves_another_namespaces_entry_alone() {
+    let dir = TempDir::new().expect("tempdir");
+    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let one = indexes.get(ns(1)).expect("open one");
+    let two = indexes.get(ns(2)).expect("open two");
+    indexes.open_with_status(ns(1)).expect("republish one");
+    let one_again = indexes.get(ns(1)).expect("get one");
+    let two_again = indexes.get(ns(2)).expect("get two");
+    assert!(!Arc::ptr_eq(&one, &one_again));
+    assert!(Arc::ptr_eq(&two, &two_again));
+}
+
 #[test]
 fn open_completes_interrupted_swap_from_rebuild_dir() {
     let dir = TempDir::new().expect("tempdir");
-    let live = dir.path().join("memory_text.tantivy");
-    let rebuild = dir
-        .path()
-        .join(format!("memory_text.tantivy{REBUILD_SUFFIX}"));
+    let dirs = TestDirs::at(dir.path());
+    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let rebuild = with_suffix(&live, REBUILD_SUFFIX);
 
     // Simulate a crash after live→`.old` succeeded but before
     // `.rebuild`→live: live is absent, the completed new index sits in
@@ -280,13 +626,13 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
         "live must be absent to model the crash window"
     );
 
-    let startup = TantivyShard::open(dir.path()).expect("open");
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
 
     // The promoted index must be Ready AND carry the rebuilt doc — never a
     // fresh-empty one (invariant #7).
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert_eq!(
-        num_docs(&startup.shard.memory_text.index),
+        num_docs(&startup.lexical.memory_text.index),
         1,
         "the completed rebuild must be promoted, not replaced by an empty index",
     );
@@ -300,8 +646,9 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
 #[test]
 fn open_restores_from_old_dir_when_rebuild_absent() {
     let dir = TempDir::new().expect("tempdir");
-    let live = dir.path().join("memory_text.tantivy");
-    let old = dir.path().join(format!("memory_text.tantivy{OLD_SUFFIX}"));
+    let dirs = TestDirs::at(dir.path());
+    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let old = with_suffix(&live, OLD_SUFFIX);
 
     // Simulate a crash after live→`.old` but before a complete `.rebuild`
     // existed (the new index never finished committing). The only complete
@@ -309,11 +656,11 @@ fn open_restores_from_old_dir_when_rebuild_absent() {
     build_completed_memory_index(&old, "prior data doc");
     assert!(!live.exists());
 
-    let startup = TantivyShard::open(dir.path()).expect("open");
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
 
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert_eq!(
-        num_docs(&startup.shard.memory_text.index),
+        num_docs(&startup.lexical.memory_text.index),
         1,
         "the prior .old index must be restored, not dropped for an empty one",
     );
@@ -327,11 +674,10 @@ fn open_restores_from_old_dir_when_rebuild_absent() {
 #[test]
 fn open_prefers_rebuild_over_old_and_cleans_both() {
     let dir = TempDir::new().expect("tempdir");
-    let live = dir.path().join("memory_text.tantivy");
-    let rebuild = dir
-        .path()
-        .join(format!("memory_text.tantivy{REBUILD_SUFFIX}"));
-    let old = dir.path().join(format!("memory_text.tantivy{OLD_SUFFIX}"));
+    let dirs = TestDirs::at(dir.path());
+    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let rebuild = with_suffix(&live, REBUILD_SUFFIX);
+    let old = with_suffix(&live, OLD_SUFFIX);
 
     // Both siblings complete: the crash landed after live→`.old` and after
     // `.rebuild` finished committing but before `.rebuild`→live. The newest
@@ -340,15 +686,15 @@ fn open_prefers_rebuild_over_old_and_cleans_both() {
     build_completed_memory_index(&rebuild, "fresh doc alpha beta gamma");
     assert!(!live.exists());
 
-    let startup = TantivyShard::open(dir.path()).expect("open");
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
-    assert_eq!(num_docs(&startup.shard.memory_text.index), 1);
+    assert_eq!(num_docs(&startup.lexical.memory_text.index), 1);
     assert!(live.exists());
     assert!(!rebuild.exists());
     assert!(!old.exists());
 
     // Confirm it's the rebuild's content, not the old's.
-    let index = &startup.shard.memory_text.index;
+    let index = &startup.lexical.memory_text.index;
     index
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
@@ -369,10 +715,9 @@ fn open_prefers_rebuild_over_old_and_cleans_both() {
 #[test]
 fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     let dir = TempDir::new().expect("tempdir");
-    let live = dir.path().join("memory_text.tantivy");
-    let rebuild = dir
-        .path()
-        .join(format!("memory_text.tantivy{REBUILD_SUFFIX}"));
+    let dirs = TestDirs::at(dir.path());
+    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let rebuild = with_suffix(&live, REBUILD_SUFFIX);
 
     // A `.rebuild` created but never finally committed: tantivy wrote a
     // meta.json at creation but no brain payload. This is an in-progress
@@ -383,10 +728,15 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     assert!(rebuild.join("meta.json").exists());
     assert!(!live.exists());
 
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    // Fresh empty live index (Ready), and the half-built rebuild is gone.
-    assert!(matches!(startup.memory_status, IndexStatus::Ready));
-    assert_eq!(num_docs(&startup.shard.memory_text.index), 0);
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    // The half-built rebuild was discarded and the namespace asks to be rebuilt from rows.
+    assert!(matches!(
+        startup.memory_status,
+        IndexStatus::NeedsRebuild {
+            reason: RebuildReason::FreshDirectory
+        }
+    ));
+    assert_eq!(num_docs(&startup.lexical.memory_text.index), 0);
     assert!(live.exists());
     assert!(!rebuild.exists());
 }
@@ -400,7 +750,8 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
 #[test]
 fn commit_generation_starts_at_zero_and_is_shared_across_clones() {
     let dir = TempDir::new().expect("tempdir");
-    let shard = TantivyShard::open(dir.path()).expect("open").shard;
+    let dirs = TestDirs::at(dir.path());
+    let shard = NamespaceLexical::open(&dirs, NS).expect("open").lexical;
 
     assert_eq!(shard.memory_text.commit_generation(), 0, "starts at 0");
     assert_eq!(shard.statements.commit_generation(), 0, "starts at 0");

@@ -168,7 +168,7 @@ fn scope_get_rtxn(
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -183,7 +183,7 @@ fn scope_get_wtxn(
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
-        if let Some(id) = idx.get(&(qname, sp))?.map(|g| g.value()) {
+        if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
         }
     }
@@ -201,7 +201,7 @@ fn scope_get_exact_wtxn(
     space: [u8; 16],
 ) -> Result<Option<u32>, RelationTypeOpError> {
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    let got = idx.get(&(qname, space))?.map(|g| g.value());
+    let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
 
@@ -213,7 +213,7 @@ fn scope_remove(
     space: [u8; 16],
 ) -> Result<(), RelationTypeOpError> {
     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-    idx.remove(&(qname, space))?;
+    idx.remove(&(space, qname))?;
     Ok(())
 }
 
@@ -222,7 +222,7 @@ fn scope_remove(
 ///
 /// The row is gone, so the entry naming it must go — and ONLY that entry.
 /// One qname can have SEVERAL rows, one per scope that declared it, so
-/// clearing every `(qname, *)` entry would orphan a sibling scope's row: the
+/// clearing every entry for the qname would orphan a sibling scope's row: the
 /// row would survive with nothing resolving to it, and that scope's
 /// declaration would silently disappear.
 fn scope_remove_entry(
@@ -233,17 +233,17 @@ fn scope_remove_entry(
     let owned: Vec<[u8; 16]> = {
         let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
         let mut out = Vec::new();
-        for entry in idx.range((qname, [0u8; 16])..=(qname, [0xFFu8; 16]))? {
+        for entry in idx.iter()? {
             let (k, v) = entry?;
-            if v.value() == id {
-                out.push(k.value().1);
+            if k.value().1 == qname && v.value() == id {
+                out.push(k.value().0);
             }
         }
         out
     };
     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in owned {
-        idx.remove(&(qname, sp))?;
+        idx.remove(&(sp, qname))?;
     }
     Ok(())
 }
@@ -315,13 +315,14 @@ pub fn relation_types_active_for_schema_wtxn(
     let resolved = {
         let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
         let mut out: HashMap<String, u32> = HashMap::new();
-        for entry in idx.iter()? {
-            let (k, v) = entry?;
-            let (qname, sp) = k.value();
-            if sp == space {
+        for sp in [SPACE_BASE, space] {
+            for entry in idx.range((sp, "")..)? {
+                let (k, v) = entry?;
+                let (ksp, qname) = k.value();
+                if ksp != sp {
+                    break;
+                }
                 out.insert(qname.to_string(), v.value());
-            } else if sp == SPACE_BASE {
-                out.entry(qname.to_string()).or_insert(v.value());
             }
         }
         out
@@ -377,22 +378,22 @@ pub fn relation_types_active_for_schema(
     Ok(out)
 }
 
-/// Every qname `space` resolves, mapped to the id it resolves to. Base
-/// before overlay, for the key-order reason given on
-/// [`crate::schema::predicate::predicates_active_for_schema`]'s helper.
+/// Every qname `space` resolves, mapped to the id it resolves to. The
+/// namespace base fills first and the space overlay replaces it.
 fn resolved_relation_type_ids(
     rtxn: &ReadTransaction,
     space: [u8; 16],
 ) -> Result<HashMap<String, u32>, RelationTypeOpError> {
     let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     let mut out: HashMap<String, u32> = HashMap::new();
-    for entry in idx.iter()? {
-        let (k, v) = entry?;
-        let (qname, sp) = k.value();
-        if sp == space {
+    for sp in [SPACE_BASE, space] {
+        for entry in idx.range((sp, "")..)? {
+            let (k, v) = entry?;
+            let (ksp, qname) = k.value();
+            if ksp != sp {
+                break;
+            }
             out.insert(qname.to_string(), v.value());
-        } else if sp == SPACE_BASE {
-            out.entry(qname.to_string()).or_insert(v.value());
         }
     }
     Ok(out)
@@ -505,6 +506,7 @@ pub fn relation_type_intern(
                 is_symmetric,
                 schema_version,
                 description: description.to_string(),
+                hierarchy_tier: row.hierarchy_tier(),
             };
             let new_row = RelationTypeDefinition::from_relation_type_with_origin(
                 &rt,
@@ -529,6 +531,7 @@ pub fn relation_type_intern(
                 is_symmetric,
                 schema_version,
                 description: description.to_string(),
+                hierarchy_tier: row.hierarchy_tier(),
             };
             let new_row = RelationTypeDefinition::from_relation_type_with_origin(
                 &rt,
@@ -560,6 +563,7 @@ pub fn relation_type_intern(
         is_symmetric,
         schema_version,
         description: description.to_string(),
+        hierarchy_tier: None,
     };
     let row = RelationTypeDefinition::from_relation_type(&rt, now_unix_nanos);
 
@@ -569,7 +573,7 @@ pub fn relation_type_intern(
     }
     {
         let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.relation_type_id)?;
+        idx.insert(&(space, q.as_str()), &row.relation_type_id)?;
     }
 
     Ok(RelationTypeId::from(next_id_raw))
@@ -702,6 +706,9 @@ pub fn relation_type_intern_or_get(
         is_symmetric: false,
         schema_version: 0,
         description: String::new(),
+        // A schemaless writer declares no hierarchy. Undeclared means
+        // contradiction, never refinement (§6a).
+        hierarchy_tier: None,
     };
     let row = RelationTypeDefinition::from_relation_type_with_origin(
         &rt,
@@ -715,7 +722,7 @@ pub fn relation_type_intern_or_get(
     }
     {
         let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
-        idx.insert(&(q.as_str(), space), &row.relation_type_id)?;
+        idx.insert(&(space, q.as_str()), &row.relation_type_id)?;
     }
     Ok(RelationTypeId::from(next_id_raw))
 }
@@ -742,11 +749,11 @@ pub fn relation_type_schema_declared_victims(
     let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
     let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
     let mut out = Vec::new();
-    for entry in idx.iter()? {
+    for entry in idx.range((space, "")..)? {
         let (k, v) = entry?;
-        let (q, sp) = k.value();
-        if sp != space {
-            continue;
+        let (ksp, q) = k.value();
+        if ksp != space {
+            break;
         }
         let id = v.value();
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -859,7 +866,7 @@ pub fn relation_type_drop_one(
 
 /// Store the semantic embedding for a relation type. Called when a
 /// relation type is first interned at extraction time. `vec` is the
-/// BGE-small output (384 dims); stored as little-endian `f32` bytes.
+/// Engine-stored output (`VECTOR_DIM` lanes); stored as little-endian `f32` bytes.
 /// Idempotent overwrite. Mirrors
 /// [`crate::schema::predicate::predicate_embedding_put`].
 pub fn relation_type_embedding_put(
@@ -1084,6 +1091,48 @@ mod tests {
             t.get(&first.raw()).unwrap().unwrap().value().description,
             "new documentation"
         );
+    }
+
+    /// A replace narrows to the scope it names. Dropping one space's declared
+    /// relation types leaves the namespace base's and every sibling space's
+    /// standing, whichever side of the named space their ids fall on.
+    #[test]
+    fn dropping_one_spaces_relation_types_leaves_every_other_scope_standing() {
+        let (_dir, db) = open_db();
+        let base = rt_at(&db, SPACE_BASE, "acme", "owns");
+        let below = rt_at(&db, [1u8; 16], "acme", "owns");
+        let named = rt_at(&db, SP_A, "acme", "owns");
+        let above = rt_at(&db, SP_B, "acme", "owns");
+
+        let wtxn = db.begin_write().unwrap();
+        assert_eq!(
+            relation_type_drop_schema_declared(&wtxn, DeclScope::space("acme", SP_A), &[]).unwrap(),
+            1,
+            "a space replace removed more than the space's own declaration"
+        );
+        wtxn.commit().unwrap();
+
+        assert_eq!(
+            rt_declares_exactly(&db, SP_A, "acme", "owns"),
+            None,
+            "the named space's relation type survived its replace"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, SPACE_BASE, "acme", "owns"),
+            Some(base.raw()),
+            "the namespace base's relation type was removed by a space's replace"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, [1u8; 16], "acme", "owns"),
+            Some(below.raw()),
+            "a space below the named one lost its relation type"
+        );
+        assert_eq!(
+            rt_declares_exactly(&db, SP_B, "acme", "owns"),
+            Some(above.raw()),
+            "a space above the named one lost its relation type"
+        );
+        assert_ne!(named.raw(), base.raw(), "the overlay reused the base row");
     }
 
     /// Without selective preservation, an omitted relation type would be
@@ -1633,6 +1682,41 @@ mod tests {
         assert!(!active.contains(&implicit));
     }
 
+    /// A space that declares its own meaning for a relation name the tenant
+    /// also declares resolves ITS declaration. Both rows are schema-declared at
+    /// the same version, so only the resolution order tells them apart, and
+    /// both the read-txn and write-txn readers answer the same way.
+    #[test]
+    fn a_spaces_own_relation_declaration_shadows_the_namespace_base() {
+        let (_dir, db) = open_db();
+        let base = rt_at(&db, SPACE_BASE, "acme", "owns");
+        let overlay = rt_at(&db, SP_A, "acme", "owns");
+        assert_ne!(base, overlay, "the overlay reused the base row");
+
+        let rtxn = db.begin_read().unwrap();
+        let active =
+            relation_types_active_for_schema(&rtxn, DeclScope::space("acme", SP_A), 1).unwrap();
+        assert!(
+            active.contains(&overlay),
+            "the space resolved the tenant's declaration instead of its own"
+        );
+        assert!(
+            !active.contains(&base),
+            "the namespace base shadowed the space's own declaration"
+        );
+        drop(rtxn);
+
+        let wtxn = db.begin_write().unwrap();
+        let active_wtxn =
+            relation_types_active_for_schema_wtxn(&wtxn, DeclScope::space("acme", SP_A), 1)
+                .unwrap();
+        assert!(
+            active_wtxn.contains(&overlay) && !active_wtxn.contains(&base),
+            "a composing write resolved a different declaration than a read"
+        );
+        wtxn.commit().unwrap();
+    }
+
     #[test]
     fn relation_type_embedding_round_trips_and_missing_is_none() {
         let (_dir, db) = open_db();
@@ -1731,6 +1815,7 @@ mod tests {
                     is_symmetric: false,
                     schema_version: 0,
                     description: String::new(),
+                    hierarchy_tier: None,
                 };
                 let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
                 {
@@ -1740,7 +1825,7 @@ mod tests {
                 {
                     let q = qname("acme", name);
                     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
+                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
                 }
             }
             wtxn.commit().unwrap();
@@ -1782,6 +1867,7 @@ mod tests {
                     is_symmetric: false,
                     schema_version: 0,
                     description: String::new(),
+                    hierarchy_tier: None,
                 };
                 let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
                 {
@@ -1791,7 +1877,7 @@ mod tests {
                 {
                     let q = qname("acme", name);
                     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
+                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
                 }
             }
             {
@@ -1843,6 +1929,7 @@ mod tests {
                     is_symmetric: false,
                     schema_version: 0,
                     description: String::new(),
+                    hierarchy_tier: None,
                 };
                 let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
                 {
@@ -1852,7 +1939,7 @@ mod tests {
                 {
                     let q = qname("acme", name);
                     let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(q.as_str(), SPACE_BASE), &id_raw).unwrap();
+                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
                 }
             }
             {
@@ -1870,7 +1957,8 @@ mod tests {
                     to_bytes: [0u8; 16],
                     relation_type_id: 9,
                     chain_root_bytes: [0u8; 16],
-                    properties_blob: Vec::new(),
+                    subject_bytes: None,
+                    sealed_properties: None,
                     version: 0,
                     confidence: 0.0,
                     extractor_id: 0,

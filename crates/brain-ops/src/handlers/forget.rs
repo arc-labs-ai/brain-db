@@ -119,6 +119,7 @@ pub async fn handle_forget(
             at_unix_nanos: now_unix_nanos(),
         };
         let write = Write::single(write_id, ctx.executor.caller_space, phase)
+            .with_namespace(ctx.executor.caller_namespace)
             .with_request_hash(request_hash);
         let ack = real_writer
             .submit(write)
@@ -147,7 +148,7 @@ fn hex_short(bytes: &[u8; 16]) -> String {
 /// when the row is present but inactive, `Tombstoned` for the
 /// "actually do the work" case.
 fn peek_forget_outcome(ctx: &OpsContext, id: MemoryId) -> Result<ForgetOutcome, OpError> {
-    let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
         OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
     })?;
     let t = rtxn
@@ -247,7 +248,7 @@ async fn handle_forget_in_txn(
     let outcome = {
         // Committed?
         let committed = {
-            let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
+            let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
             let table = rtxn

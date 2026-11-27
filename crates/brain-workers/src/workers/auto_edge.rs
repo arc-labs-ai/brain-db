@@ -233,7 +233,6 @@ async fn do_auto_edge_cycle(
     let knobs = worker.knobs;
     let started = Instant::now();
     let index = ctx.ops.executor.index.clone();
-    let metadata = ctx.ops.executor.metadata.clone();
 
     // Remaining `SimilarTo` out-edge budget per source for this cycle.
     // Seeded lazily from the persisted out-degree on first sight of a
@@ -309,8 +308,7 @@ async fn do_auto_edge_cycle(
             continue;
         }
 
-        // Zero-vector guard. Until the real embedder lands (the
-        // BGE-small CpuDispatcher), the stub dispatcher hands
+        // Zero-vector guard. A stub dispatcher hands
         // every encode a [0; VECTOR_DIM] vector. Two such memories in
         // HNSW make cosine similarity compute 0/0 = NaN, which
         // contaminates the edge weight and crashes downstream consumers
@@ -332,7 +330,13 @@ async fn do_auto_edge_cycle(
         let budget = match similar_to_budget.entry(source_id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let existing = metadata
+                // Shard store, not a scan: searching every store for a bare
+                // memory id would be a cross-tenant read once stores split.
+                let existing = ctx
+                    .ops
+                    .executor
+                    .stores
+                    .shared()
                     .read_txn()
                     .ok()
                     .and_then(|rtxn| {
@@ -483,7 +487,6 @@ async fn do_auto_edge_cycle(
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let mut by_source: HashMap<MemoryId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for (_scope, source, neighbour, similarity) in &to_link {
             by_source
@@ -492,13 +495,25 @@ async fn do_auto_edge_cycle(
                 .push((*source, *neighbour, *similarity));
         }
         for (source, links) in by_source {
-            if let Err(e) =
-                brain_ops::memory_artifact::merge_edge_links(metadata, source, "similar_to", &links)
-            {
+            let merged = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .any(|store| {
+                    brain_ops::memory_artifact::merge_edge_links(
+                        &store,
+                        source,
+                        "similar_to",
+                        &links,
+                    )
+                    .is_ok()
+                });
+            if !merged {
                 warn!(
                     target: "brain_workers::auto_edge",
                     memory_id = ?source,
-                    error = %e,
                     "artifact edge merge failed (durable edges are committed; bundle detail deferred)",
                 );
             }
@@ -568,19 +583,16 @@ fn now_unix_nanos() -> u64 {
 /// is absent — shouldn't happen for a memory the writer just committed,
 /// but a missing row here isn't reason to fail the whole publish loop.
 fn memory_space_id(ctx: &WorkerContext, memory_id: MemoryId) -> SpaceId {
-    ctx.ops
-        .executor
-        .metadata
-        .as_ref()
-        .read_txn()
-        .ok()
-        .and_then(|rtxn| {
-            rtxn.open_table(MEMORIES_TABLE)
-                .ok()
-                .and_then(|t| t.get(&memory_id.to_be_bytes()).ok().flatten())
-                .map(|g| g.value().space_id())
-        })
-        .unwrap_or_default()
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        if let Ok(rtxn) = store.read_txn() {
+            if let Ok(table) = rtxn.open_table(MEMORIES_TABLE) {
+                if let Ok(Some(row)) = table.get(&memory_id.to_be_bytes()) {
+                    return row.value().space_id();
+                }
+            }
+        }
+    }
+    SpaceId::default()
 }
 
 /// Fold a 32-byte batch hash into a 16-byte [`RequestId`]. Feeds

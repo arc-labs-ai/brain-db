@@ -934,6 +934,9 @@ fn fact_pair(subj: brain_core::EntityId, pred: brain_core::PredicateId) -> (Stat
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Value(StatementValue::Text("old".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         brain_core::EvidenceRef::default(),
         ExtractorId::from(0),
@@ -946,6 +949,9 @@ fn fact_pair(subj: brain_core::EntityId, pred: brain_core::PredicateId) -> (Stat
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Value(StatementValue::Text("new".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         0.9,
         brain_core::EvidenceRef::default(),
         ExtractorId::from(0),
@@ -984,9 +990,14 @@ fn judge_supersedes_returns_supersede_verdict() {
     let rtxn = md.read_txn().unwrap();
 
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let verdict =
-        futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-            .unwrap();
+    let verdict = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap();
     assert_eq!(verdict, JudgeVerdict::Supersedes);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -1007,8 +1018,14 @@ fn judge_supersedes_degraded_extractor_errors() {
     let md = open_md(&tmp);
     let rtxn = md.read_txn().unwrap();
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let err = futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-        .unwrap_err();
+    let err = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap_err();
     matches!(err, JudgeError::Transport(_))
         .then_some(())
         .expect("expected Transport error from degraded extractor");
@@ -1025,8 +1042,14 @@ fn judge_supersedes_unparseable_response_errors() {
     let md = open_md(&tmp);
     let rtxn = md.read_txn().unwrap();
     let (old, new) = fact_pair(entity_id(), brain_core::PredicateId::from(1));
-    let err = futures_lite::future::block_on(ext.judge_supersedes_call("acme", &new, &old, &rtxn))
-        .unwrap_err();
+    let err = futures_lite::future::block_on(ext.judge_supersedes_call(
+        "acme",
+        &new,
+        &old,
+        &rtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ))
+    .unwrap_err();
     matches!(err, JudgeError::Parse(_))
         .then_some(())
         .expect("expected Parse error");

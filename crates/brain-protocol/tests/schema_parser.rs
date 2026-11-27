@@ -6,7 +6,8 @@
 
 use brain_protocol::schema::{
     parse_schema, AttrType, CardinalityAst, ExtractorField, ExtractorKindAst, ExtractorTarget,
-    LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst, TriggerExpr,
+    HierarchyTierAst, LiteralValue, ObjectTypeDecl, ParseError, SchemaItem, StatementKindAst,
+    TriggerExpr,
 };
 
 const FULL_SCHEMA: &str = r#"
@@ -347,4 +348,63 @@ fn syntax_error_reports_position() {
         }
         other => panic!("expected Syntax error, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// §6a / §6b — the two declared inputs the resolution ladder reads.
+// ---------------------------------------------------------------------------
+
+/// `volatile` is parsed from the declaration and never inferred. A predicate
+/// that declares `stateful: true` without `volatile` stays non-volatile:
+/// deriving volatility from supersession behaviour would let a later claim
+/// retire a fact that cannot change.
+#[test]
+fn volatile_is_declared_and_never_derived_from_stateful() {
+    let src = "namespace acme\n\
+               define predicate lives_in { kind: Fact object: Any volatile: true }\n\
+               define predicate born_in { kind: Fact object: Any stateful: true }\n\
+               define predicate role { kind: Fact object: Any }\n";
+    let schema = parse_schema(src).expect("parses");
+    let p = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::Predicate(p) if p.name == name => Some(p),
+                _ => None,
+            })
+            .expect("predicate present")
+    };
+    assert!(p("lives_in").volatile);
+    assert!(
+        !p("born_in").volatile,
+        "a stateful predicate must not become volatile by inference"
+    );
+    assert!(p("born_in").resolved_stateful());
+    assert!(!p("role").volatile, "the default is false");
+}
+
+/// `hierarchy` carries the tier it is declared at, and `false` is the
+/// explicit spelling of "not a hierarchy".
+#[test]
+fn hierarchy_carries_its_declared_tier() {
+    let src = "namespace acme\n\
+               define entity_type Place { }\n\
+               define relation_type within { from: Place to: Place cardinality: many-to-one hierarchy: curated }\n\
+               define relation_type near { from: Place to: Place cardinality: many-to-many hierarchy: false }\n\
+               define relation_type touches { from: Place to: Place cardinality: many-to-many }\n";
+    let schema = parse_schema(src).expect("parses");
+    let r = |name: &str| {
+        schema
+            .items
+            .iter()
+            .find_map(|i| match i {
+                SchemaItem::RelationType(r) if r.name == name => Some(r),
+                _ => None,
+            })
+            .expect("relation type present")
+    };
+    assert_eq!(r("within").hierarchy, Some(HierarchyTierAst::Curated));
+    assert_eq!(r("near").hierarchy, None);
+    assert_eq!(r("touches").hierarchy, None);
 }

@@ -3,21 +3,10 @@
 //! Deletes WAL segments whose entire LSN range is covered by the
 //! latest checkpoint, minus a configurable retention buffer.
 //!
-//! ## v1 deviations (documented)
-//!
-//! brain-storage already ships the WAL substrate (segments, group
-//! commit, checkpoint writer), but:
-//! - There's no public `Wal::list_segments` / `delete_segment` API.
-//! - brain-ops's `RealWriterHandle` doesn't hold a `Wal` instance yet.
-//!
-//! Both are wired later. v1 therefore exposes:
-//! - A pure [`decide_deletions`] function that matches.
-//! - A pluggable [`WalRetentionSource`] trait where the real WAL is
-//!   wired in.
-//! - A [`DisabledWalRetentionSource`] default that makes the worker
-//!   a no-op until the source is replaced.
-//!
-//! Same shape as the HNSW maintenance worker.
+//! The keep-point is the metadata sink's durable point, which the shard's
+//! checkpoint advances. A segment is retired only once every record in it is
+//! recoverable without the log. [`DisabledWalRetentionSource`] remains the
+//! default until a shard plugs its source in.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -238,7 +227,12 @@ async fn do_retention_cycle(
         return Ok(0);
     }
 
-    // 4. Delete, bounded by batch_size + max_runtime + shutdown.
+    // 4. Retire the oldest segments first, bounded by batch_size +
+    //    max_runtime + shutdown. `candidates` is in ascending segment order,
+    //    so stopping early always leaves a contiguous run of segments: the
+    //    log refuses to open across a gap in the segment sequence, so a
+    //    segment that cannot be retired ends the cycle and every later
+    //    candidate stays until the next one.
     let started = Instant::now();
     let mut deleted = 0usize;
     for id in candidates.into_iter().take(cfg.batch_size) {
@@ -250,10 +244,7 @@ async fn do_retention_cycle(
         }
         match worker.source.delete_segment(id).await {
             Ok(()) => deleted += 1,
-            Err(WalRetentionSourceError::Rejected(_)) => {
-                // — safety check denied; try again next cycle.
-                continue;
-            }
+            Err(WalRetentionSourceError::Rejected(_)) => break,
             Err(WalRetentionSourceError::Disabled) => break,
             Err(WalRetentionSourceError::Failed(e)) => {
                 return Err(WorkerError::Ops(format!("wal delete: {e}")));

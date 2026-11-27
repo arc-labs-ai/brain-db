@@ -414,7 +414,7 @@ The worker is conservative about deletion:
 
 ### 40. The disk usage tradeoff
 
-WAL disk usage is set by the checkpoint cadence, not by a retention period: a segment lives until a checkpoint covers it, and the snapshot worker checkpoints hourly by default.
+WAL disk usage depends on checkpoint progress and the retention sweep, not on a retention period. The snapshot worker checkpoints hourly by default; WAL rollover also forces a checkpoint when retained bytes exceed the compiled 1 GiB per-shard threshold (§41).
 
 With `[shard] wal_segment_size_bytes` at 256 MiB, steady state is on the order of the active segment plus whatever has accumulated since the last checkpoint. The figures are arithmetic from the segment size and cadence; no steady-state WAL footprint has been measured.
 
@@ -430,7 +430,7 @@ wal_segment_size_bytes = "256MiB"   # how big a segment gets before it is closed
 wal_retention_interval_sec = 60     # how often the worker looks
 ```
 
-`[shard] wal_retention_segments` is also accepted and validated (it must be ≥ 1), but **nothing reads it**: the retention decision is `decide_deletions` over the checkpoint frontier, which counts no segments. Setting it changes nothing.
+The total-bytes checkpoint threshold is **1 GiB per shard**: `WAL_MAX_TOTAL_BYTES = 4 * WAL_SEGMENT_SIZE_BYTES`, with `WAL_SEGMENT_SIZE_BYTES = 256 MiB`. Both factors are compiled in, and the threshold is not configurable today; the configured segment rollover size does not change it. Rollover above the threshold forces a checkpoint, rather than enforcing a strict disk ceiling. A failed checkpoint leaves the WAL over the threshold and the next rollover retries it. Retention deletes only non-active segments whose last LSN is below `durable_lsn`, since `retention_extra_lsns` is 0 in every deployment. The highest-sequence active segment is never deleted and remains indefinitely without a rollover.
 
 Per-segment cleanup happens within the next cycle after a checkpoint covers it.
 

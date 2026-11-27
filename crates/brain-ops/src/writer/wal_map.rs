@@ -3,6 +3,22 @@
 //! WAL framing for submit(Write). A phase that maps to a
 //! [`WalPayload`] gets WAL durability automatically.
 //!
+//! ## The ENCODE record's payloads are sealed HERE
+//!
+//! `UpsertMemory` seals the memory's text and its embedding before the record
+//! is built, under the key the memory's subject column names: that subject's
+//! data key, or the space-level payload key for a memory that names no
+//! contributing end user. The binding is the row's own
+//! `space : memory : subject` plus the class's purpose tag — the same binding
+//! the row store uses — so replay copies the ciphertext into the row store
+//! instead of re-sealing it, and a destroyed subject key reaches the log as
+//! well as the store.
+//!
+//! A write whose payloads cannot be sealed maps to NO WAL record. That is not
+//! a downgrade to plaintext: the same seal fails on the apply path, which
+//! refuses the write, so nothing is written anywhere. See the refusal log in
+//! the `UpsertMemory` arm.
+//!
 //! ## Scope
 //!
 //! Substrate phases with direct typed-payload counterparts:
@@ -26,25 +42,28 @@
 //! `WalPayload::PhaseBody`, which carries the rkyv-encoded phase body;
 //! recovery decodes and re-applies it.
 //!
-//! Four phases map to no payload, and the caller (submit()) skips the
+//! Six phases map to no payload, and the caller (submit()) skips the
 //! WAL append for them — their durability rides the redb commit's
 //! fsync: `UpdateEmbedding` (the HNSW absorbed the vector pre-commit),
-//! `ReclaimSlots` (derivable from `MEMORIES_TABLE` on recovery), and
 //! `ApproveMerge` / `RejectMerge` (they resolve a merge proposal at
-//! apply time and would need a handler-side pre-resolution first).
+//! apply time and would need a handler-side pre-resolution first), and
+//! the three currency-moving phases `ResolveConflict` / `VoidStatement` /
+//! `RetierStatement`, which have no `PhaseBody` counterpart in
+//! `brain_metadata::recovery::phase_bodies` and therefore no recovery
+//! replay.
 
 use brain_core::{EdgeOrigin, NodeRef};
 use brain_metadata::recovery::phase_bodies::{
     encode_entity_create, encode_entity_merge, encode_entity_rename, encode_entity_tombstone,
     encode_entity_unmerge, encode_entity_update, encode_schema_update, encode_session_create,
     encode_session_delete, encode_space_create, encode_space_delete, encode_statement_create,
-    encode_statement_supersede, encode_statement_tombstone, EntityMergeBody, EntityRenameBody,
-    EntityTombstoneBody, EntityUnmergeBody, EntityUpdateBody, SchemaDropTargetBody,
-    SchemaUpdateBody, SessionCreateBody, SessionDeleteBody, SpaceCreateBody, SpaceDeleteBody,
-    StatementCreateBody, StatementSupersedeBody, StatementTombstoneBody,
+    encode_statement_supersede, encode_statement_tombstone, EntityCreateBody, EntityMergeBody,
+    EntityRenameBody, EntityTombstoneBody, EntityUnmergeBody, EntityUpdateBody, MentionBody,
+    SchemaDropTargetBody, SchemaUpdateBody, SessionCreateBody, SessionDeleteBody, SpaceCreateBody,
+    SpaceDeleteBody, StatementCreateBody, StatementSupersedeBody, StatementTombstoneBody,
 };
 use brain_metadata::tables::entity::EntityMetadata;
-use brain_metadata::tables::statement::metadata_from_statement;
+use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetPayload, ForgetReason, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
@@ -52,9 +71,148 @@ use brain_storage::wal::payload::{
     UpdateSessionPayload, WalPayload,
 };
 
-use crate::apply::entity::entity_from_upsert_phase;
+use crate::apply::entity::mention_from_upsert_phase;
 use crate::apply::statement::statement_from_upsert_phase;
 use crate::write::{Phase, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write};
+
+/// Seal relation properties before the caller appends any records in the write.
+pub fn phase_to_wal_payload(
+    phase: &Phase,
+    write: &Write,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
+) -> Result<Option<WalPayload>, brain_metadata::tables::relation::RelationPropertyError> {
+    use brain_metadata::recovery::relation::encode_properties;
+    use brain_metadata::tables::relation::{
+        seal_relation_properties, RelationAttribution, RelationPropertyError,
+    };
+
+    let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    Ok(match phase {
+        Phase::Supersede {
+            target: SupersedeTarget::Relation(old_id),
+            replacement: SupersedeReplacement::Relation(new_rel),
+            subject,
+            ..
+        } => {
+            let attribution = match (subject, keys) {
+                (Some(subject), Some(keys)) => RelationAttribution::Subject {
+                    subject: *subject,
+                    keys,
+                },
+                (Some(_), None) if !new_rel.properties_blob.is_empty() => {
+                    return Err(RelationPropertyError::Key(
+                        brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
+                    ));
+                }
+                _ => RelationAttribution::Unattributed,
+            };
+            // Seal before append: an unattributed relation is refused without
+            // its properties reaching the log.
+            let sealed_properties = seal_relation_properties(
+                scope,
+                new_rel.id,
+                new_rel.extracted_at_unix_nanos,
+                &new_rel.properties_blob,
+                &attribution,
+            )?;
+            Some(WalPayload::RelationSupersede(RelationSupersedePayload {
+                old_relation_id: *old_id,
+                new: RelationLinkPayload {
+                    relation_id: new_rel.id,
+                    from: NodeRef::Entity(new_rel.from_entity),
+                    to: NodeRef::Entity(new_rel.to_entity),
+                    relation_type_id: new_rel.relation_type,
+                    chain_root: new_rel.chain_root,
+                    confidence: new_rel.confidence,
+                    valid_from_unix_nanos: new_rel.valid_from_unix_nanos,
+                    valid_to_unix_nanos: new_rel.valid_to_unix_nanos,
+                    supersedes: new_rel.supersedes,
+                    evidence: new_rel.evidence.clone(),
+                    extractor_id: new_rel.extractor_id.raw(),
+                    is_symmetric: new_rel.is_symmetric,
+                    sealed_properties: encode_properties(sealed_properties.as_ref()),
+                    subject: subject
+                        .map(brain_metadata::tables::entity_mention::SubjectId::to_bytes),
+                    extracted_at_unix_nanos: new_rel.extracted_at_unix_nanos,
+                    space_id: write.space_id,
+                    namespace_id: write.namespace,
+                    // Explicit RELATION_SUPERSEDE carries no session on the
+                    // phase; the replacement lands in the default session.
+                    session_id: brain_core::SessionId::DEFAULT,
+                    relation_type_intern_hint: None,
+                },
+            }))
+        }
+
+        // Relation create rides the first-class RelationLink payload (the
+        // edge row + sidecar + evidence index rebuild atomically on
+        // recovery). `relation_type_id` is the placeholder on the
+        // schemaless path; recovery re-resolves it via the intern hint.
+        Phase::UpsertRelation {
+            id,
+            ty,
+            session,
+            from,
+            to,
+            confidence,
+            evidence_memories,
+            is_symmetric,
+            extractor,
+            properties_blob,
+            subject,
+            extracted_at_unix_nanos,
+            valid_from_unix_nanos,
+            valid_to_unix_nanos,
+            relation_type_intern_hint,
+            ..
+        } => {
+            let attribution = match (subject, keys) {
+                (Some(subject), Some(keys)) => RelationAttribution::Subject {
+                    subject: *subject,
+                    keys,
+                },
+                (Some(_), None) if !properties_blob.is_empty() => {
+                    return Err(RelationPropertyError::Key(
+                        brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
+                    ));
+                }
+                _ => RelationAttribution::Unattributed,
+            };
+            // Seal before append: an unattributed relation is refused without
+            // its properties reaching the log.
+            let sealed_properties = seal_relation_properties(
+                scope,
+                *id,
+                *extracted_at_unix_nanos,
+                properties_blob,
+                &attribution,
+            )?;
+            Some(WalPayload::RelationLink(RelationLinkPayload {
+                relation_id: *id,
+                from: NodeRef::Entity(*from),
+                to: NodeRef::Entity(*to),
+                relation_type_id: *ty,
+                chain_root: *id,
+                confidence: *confidence,
+                valid_from_unix_nanos: *valid_from_unix_nanos,
+                valid_to_unix_nanos: *valid_to_unix_nanos,
+                supersedes: None,
+                evidence: evidence_memories.clone(),
+                extractor_id: extractor.raw(),
+                is_symmetric: *is_symmetric,
+                sealed_properties: encode_properties(sealed_properties.as_ref()),
+                subject: subject.map(brain_metadata::tables::entity_mention::SubjectId::to_bytes),
+                extracted_at_unix_nanos: *extracted_at_unix_nanos,
+                space_id: write.space_id,
+                namespace_id: write.namespace,
+                session_id: *session,
+                relation_type_intern_hint: relation_type_intern_hint.clone(),
+            }))
+        }
+
+        _ => non_relation_phase_to_wal_payload(phase, write, keys),
+    })
+}
 
 /// Map a phase to its WAL payload, if one exists.
 ///
@@ -66,18 +224,74 @@ use crate::write::{Phase, SupersedeReplacement, SupersedeTarget, TombstoneTarget
 /// Returns owned `WalPayload` — the caller wraps in a `WalRecord` for
 /// the WAL sink.
 #[must_use]
-pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> {
+/// The WAL form of a mention: the four plaintext columns a `FORGET` and an
+/// erasure enumerate on, plus the spelling a replay re-seals.
+/// The overflow entries a statement phase obliges replay to write.
+///
+/// Empty for inline evidence, which is the common case and the only one the
+/// wire can produce. **Where the row is allocated matters:** the live path
+/// writes it in a transaction of its own, BEFORE `statement_create`, and that
+/// step journals nothing — so a crash between the two orphans the row and a
+/// statement row's presence is no evidence that the row it cites exists.
+/// Carrying the entries here is what lets replay write the row under the id
+/// `meta` already pins, which keeps the citation from dangling and makes a
+/// second replay an overwrite rather than an orphan.
+fn overflow_rows(evidence: &crate::write::EvidenceRefPhase) -> Vec<EvidenceEntryRow> {
+    match evidence {
+        crate::write::EvidenceRefPhase::Inline(_) => Vec::new(),
+        crate::write::EvidenceRefPhase::Overflow { entries, .. } => {
+            entries.iter().map(EvidenceEntryRow::from_entry).collect()
+        }
+    }
+}
+
+/// [`overflow_rows`] for a fully-built statement, as a `Supersede`
+/// replacement carries one.
+fn overflow_rows_of(evidence: &brain_core::EvidenceRef) -> Vec<EvidenceEntryRow> {
+    match evidence {
+        brain_core::EvidenceRef::Inline(_) => Vec::new(),
+        // A replacement citing an overflow row carries no entries on this
+        // path, so the record would oblige replay to write a row it has no
+        // entries for. Nothing builds one: a `Supersede` replacement is
+        // assembled from a committed row by a caller that resolves overflow
+        // evidence to inline form first.
+        brain_core::EvidenceRef::Overflow(_) => Vec::new(),
+    }
+}
+
+fn mention_body(m: &brain_metadata::entity::ops::MentionWrite) -> MentionBody {
+    MentionBody {
+        subject: m.subject.to_bytes(),
+        session_id: m.session.raw(),
+        memory_id: m.memory_id.to_be_bytes(),
+        recorded_at_unix_nanos: m.recorded_at_unix_nanos,
+        spelling: m.payload.spelling.clone(),
+        attributes_blob: m.payload.attributes.clone(),
+    }
+}
+
+/// `keys` computes the name tag an entity-create body carries — a keyed
+/// digest of `(type, normalised name)` under the space key. It is `Some`
+/// whenever a phase of this write answered [`Phase::needs_entity_keys`], and
+/// the writer refuses such a write before reaching here if the space has no
+/// key source, so a `None` against an entity-create phase cannot occur.
+fn non_relation_phase_to_wal_payload(
+    phase: &Phase,
+    write: &Write,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
+) -> Option<WalPayload> {
     // The WAL body carries the fully-stamped metadata row so recovery
     // re-persists it byte-identically; the row's `(namespace, space)`
     // scope therefore must be stamped here from the same `Write` the
-    // live apply path uses.
+    // live apply path uses. A mutation body carries the same scope as the
+    // tenant that issued it, which is what recovery checks the target row
+    // against before touching it.
     let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
     match phase {
-        // content_hash isn't an EncodePayload field — the WAL doesn't
-        // ship it inline; recovery reconstructs the FINGERPRINTS_TABLE
-        // row from MEMORIES_TABLE.content_hash which apply_upsert_memory
-        // wrote durably alongside the metadata row. So Phase::UpsertMemory's
-        // content_hash flows through redb, not the WAL.
+        // `content_hash` DOES ship inline now. It is the BLAKE3 preimage the
+        // dedup index keys its own MAC over, and replay cannot compute one
+        // any more: the text in this record is sealed. Everything else about
+        // the dedup index still flows through redb.
         Phase::UpsertMemory {
             id,
             text,
@@ -85,36 +299,83 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             kind,
             salience,
             session_id,
+            subject,
+            tier,
             embedding_model_fp,
-            content_hash: _,
+            content_hash,
             deduplicate,
             occurred_at_unix_nanos,
             ..
-        } => Some(WalPayload::Encode(EncodePayload {
-            memory_id: *id,
-            // The WAL's request_id field carries the WriteId (both are
-            // UUIDv7, 16 bytes). Recovery keys the idempotency cache off
-            // this field.
-            request_id: brain_core::RequestId(write.write_id.as_uuid()),
-            space_id: write.space_id,
-            namespace_id: write.namespace,
-            session_id: *session_id,
-            kind: *kind,
-            salience_initial: salience.raw(),
-            embedding_model_fp: *embedding_model_fp,
-            text: text.clone(),
-            vector: vector.to_vec(),
-            // Inline edges aren't part of Phase::UpsertMemory — they
-            // ride as separate Phase::Link records in the same write
-            // (wrapped in TxnBegin/Commit).
-            edges: Vec::new(),
-            // request_hash + response_payload are unused by the write
-            // path; durability rides on WriteIdempotencyCache.
-            request_hash: [0; 32],
-            response_payload: Vec::new(),
-            deduplicate: *deduplicate,
-            occurred_at_unix_nanos: *occurred_at_unix_nanos,
-        })),
+        } => {
+            // The seal, before the append. The key is the one this memory's
+            // subject column names, and the binding is the row id the write
+            // is about to commit — so the ciphertext opens on that row and
+            // on no other, and replay copies it in rather than re-sealing.
+            let sealed = match brain_metadata::recovery::memory::seal_encode_payloads(
+                keys.map(|k| k as &dyn brain_metadata::tables::entity_mention::SubjectDataKeys),
+                scope,
+                *id,
+                *subject,
+                text,
+                vector.as_ref(),
+            ) {
+                Ok(sealed) => sealed,
+                // No record, and deliberately not a plaintext one. The apply
+                // path seals the same three classes under the same key and
+                // refuses the write when it cannot, so this write lands
+                // nowhere rather than half-durable.
+                //
+                // The one shape that would make this a durability hole is a
+                // key source that is absent HERE and present on the apply
+                // path. `Phase::needs_entity_keys` is what decides whether
+                // the caller resolves one, and it must answer `true` for
+                // `UpsertMemory` for that not to happen.
+                Err(e) => {
+                    tracing::error!(
+                        target: "brain_ops::writer",
+                        write_id = ?write.write_id,
+                        memory_id = ?id,
+                        refusal = %e,
+                        "ENCODE payloads could not be sealed, so this write maps to no WAL \
+                         record; the apply path refuses the same write for the same reason",
+                    );
+                    return None;
+                }
+            };
+            Some(WalPayload::Encode(EncodePayload {
+                memory_id: *id,
+                // The WAL's request_id field carries the WriteId (both are
+                // UUIDv7, 16 bytes). Recovery keys the idempotency cache off
+                // this field.
+                request_id: brain_core::RequestId(write.write_id.as_uuid()),
+                space_id: write.space_id,
+                namespace_id: write.namespace,
+                session_id: *session_id,
+                kind: *kind,
+                salience_initial: salience.raw(),
+                embedding_model_fp: *embedding_model_fp,
+                sealed_text: sealed.sealed_text,
+                text_len: sealed.text_len,
+                sealed_vector: sealed.sealed_vector,
+                vector_dims: sealed.vector_dims,
+                // Inline edges aren't part of Phase::UpsertMemory — they
+                // ride as separate Phase::Link records in the same write
+                // (wrapped in TxnBegin/Commit).
+                edges: Vec::new(),
+                // request_hash + response_payload are unused by the write
+                // path; durability rides on WriteIdempotencyCache.
+                request_hash: [0; 32],
+                response_payload: Vec::new(),
+                deduplicate: *deduplicate,
+                occurred_at_unix_nanos: *occurred_at_unix_nanos,
+                // Pinned, not re-derived at replay: which end user contributed
+                // this memory and at what tier it was written exist nowhere but
+                // this record (I3).
+                subject: subject.map(brain_metadata::tables::memory::MemorySubject::to_bytes),
+                tier: brain_metadata::statement::resolve::tier_to_byte(*tier),
+                content_hash: *content_hash,
+            }))
+        }
 
         Phase::Link {
             from,
@@ -129,6 +390,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             edge_kind: *kind,
             weight: *weight,
             origin: edge_origin_from_byte(*origin),
+            space_id: write.space_id,
+            namespace_id: write.namespace,
         })),
 
         Phase::Unlink { from, to, kind, .. } => Some(WalPayload::Unlink(UnlinkPayload {
@@ -138,6 +401,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             // Substrate UNLINK predates the per-edge sequence number;
             // the field is reserved (zero means "any matching edge").
             edge_seq: 0,
+            space_id: write.space_id,
+            namespace_id: write.namespace,
         })),
 
         Phase::Tombstone {
@@ -152,6 +417,7 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
                 // layout).
                 request_id: brain_core::RequestId(write.write_id.as_uuid()),
                 space_id: write.space_id,
+                namespace_id: write.namespace,
                 mode: match mode {
                     crate::write::phase::TombstoneMode::Soft => {
                         brain_storage::wal::payload::ForgetMode::Soft
@@ -173,6 +439,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             TombstoneTarget::Entity(id) => {
                 let body = encode_entity_tombstone(&EntityTombstoneBody {
                     id: id.to_bytes(),
+                    namespace_id: scope.namespace_id,
+                    space_id: scope.space_id_bytes,
                     at_unix_nanos: *at_unix_nanos,
                 });
                 Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
@@ -186,6 +454,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             TombstoneTarget::Statement(id) => {
                 let body = encode_statement_tombstone(&StatementTombstoneBody {
                     id: id.to_bytes(),
+                    namespace_id: scope.namespace_id,
+                    space_id: scope.space_id_bytes,
                     reason: *reason,
                     at_unix_nanos: *at_unix_nanos,
                 });
@@ -204,6 +474,7 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
                     reason: String::new(),
                     at_unix_nanos: *at_unix_nanos,
                     space_id: write.space_id,
+                    namespace_id: write.namespace,
                 }))
             }
         },
@@ -217,6 +488,7 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
                 memory_id: *id,
                 request_id: brain_core::RequestId(write.write_id.as_uuid()),
                 space_id: write.space_id,
+                namespace_id: write.namespace,
             },
         )),
 
@@ -239,13 +511,19 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
         // full entity row, replayed via `entity_put` (the same helper the
         // live apply path calls). Built through `entity_from_upsert_phase`
         // so the WAL row matches what apply persists.
-        Phase::UpsertEntity { session, .. } => {
-            let e = entity_from_upsert_phase(phase)?;
-            let mut meta = EntityMetadata::from_entity(&e, scope);
-            // Carry the first-mention session on the WAL body so recovery
-            // rebuilds the entity with its session provenance.
-            meta.session_id = session.raw();
-            let body = encode_entity_create(&meta);
+        Phase::UpsertEntity { ty, .. } => {
+            // The body carries the identity row AND the mention that created
+            // it, because the row holds no name: a replay that carried only
+            // the row could rebuild the id and the tag but could never
+            // re-seal the spelling.
+            let (id, mention) = mention_from_upsert_phase(phase)?;
+            let tag =
+                brain_metadata::entity::ops::name_tag_of(keys?, *ty, &mention.payload.spelling)
+                    .ok()?;
+            let body = encode_entity_create(&EntityCreateBody {
+                row: EntityMetadata::new_identity(id, scope, *ty, tag),
+                mention: mention_body(&mention),
+            });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::EntityCreate,
                 write.space_id,
@@ -261,6 +539,7 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             session,
             predicate,
             predicate_intern_hint,
+            evidence,
             ..
         } => {
             let s = statement_from_upsert_phase(phase, *predicate)?;
@@ -271,6 +550,7 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             let body = encode_statement_create(&StatementCreateBody {
                 meta,
                 predicate_intern_hint: predicate_intern_hint.clone(),
+                evidence_overflow: overflow_rows(evidence),
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::StatementCreate,
@@ -287,11 +567,14 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             target: SupersedeTarget::Statement(old_id),
             replacement: SupersedeReplacement::Statement(new_statement),
             at_unix_nanos,
+            ..
         } => {
+            let new = metadata_from_statement(new_statement.as_ref(), scope);
             let body = encode_statement_supersede(&StatementSupersedeBody {
                 old_id: old_id.to_bytes(),
-                new: metadata_from_statement(new_statement.as_ref(), scope),
+                new,
                 at_unix_nanos: *at_unix_nanos,
+                evidence_overflow: overflow_rows_of(&new_statement.evidence),
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::StatementSupersede,
@@ -300,94 +583,29 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             )))
         }
 
-        // Relation supersession rides the first-class RelationSupersede
-        // payload; the new relation is fully built (type resolved) so its
-        // row is carried inline (no intern hint). The supersession
-        // timestamp comes from the WAL record, not the payload.
-        Phase::Supersede {
-            target: SupersedeTarget::Relation(old_id),
-            replacement: SupersedeReplacement::Relation(new_rel),
-            ..
-        } => Some(WalPayload::RelationSupersede(RelationSupersedePayload {
-            old_relation_id: *old_id,
-            new: RelationLinkPayload {
-                relation_id: new_rel.id,
-                from: NodeRef::Entity(new_rel.from_entity),
-                to: NodeRef::Entity(new_rel.to_entity),
-                relation_type_id: new_rel.relation_type,
-                chain_root: new_rel.chain_root,
-                confidence: new_rel.confidence,
-                valid_from_unix_nanos: new_rel.valid_from_unix_nanos,
-                valid_to_unix_nanos: new_rel.valid_to_unix_nanos,
-                supersedes: new_rel.supersedes,
-                evidence: new_rel.evidence.clone(),
-                extractor_id: new_rel.extractor_id.raw(),
-                is_symmetric: new_rel.is_symmetric,
-                properties_blob: new_rel.properties_blob.clone(),
-                space_id: write.space_id,
-                namespace_id: write.namespace,
-                // Explicit RELATION_SUPERSEDE carries no session on the
-                // phase; the replacement lands in the default session.
-                session_id: brain_core::SessionId::DEFAULT,
-                relation_type_intern_hint: None,
-            },
-        })),
-
-        // Relation create rides the first-class RelationLink payload (the
-        // edge row + sidecar + evidence index rebuild atomically on
-        // recovery). `relation_type_id` is the placeholder on the
-        // schemaless path; recovery re-resolves it via the intern hint.
-        Phase::UpsertRelation {
-            id,
-            ty,
-            session,
-            from,
-            to,
-            confidence,
-            evidence_memories,
-            is_symmetric,
-            extractor,
-            properties_blob,
-            valid_from_unix_nanos,
-            valid_to_unix_nanos,
-            relation_type_intern_hint,
-            ..
-        } => Some(WalPayload::RelationLink(RelationLinkPayload {
-            relation_id: *id,
-            from: NodeRef::Entity(*from),
-            to: NodeRef::Entity(*to),
-            relation_type_id: *ty,
-            chain_root: *id,
-            confidence: *confidence,
-            valid_from_unix_nanos: *valid_from_unix_nanos,
-            valid_to_unix_nanos: *valid_to_unix_nanos,
-            supersedes: None,
-            evidence: evidence_memories.clone(),
-            extractor_id: extractor.raw(),
-            is_symmetric: *is_symmetric,
-            properties_blob: properties_blob.clone(),
-            space_id: write.space_id,
-            namespace_id: write.namespace,
-            session_id: *session,
-            relation_type_intern_hint: relation_type_intern_hint.clone(),
-        })),
-
         // Entity full-row update rides the PhaseBody envelope; recovery
         // re-reads the current row and applies the new canonical / aliases
         // / attributes via `entity_update`.
         Phase::UpdateEntity {
             id,
-            canonical_name,
-            aliases,
+            subject,
+            session,
+            spelling,
             attributes_blob,
             at_unix_nanos,
         } => {
             let body = encode_entity_update(&EntityUpdateBody {
                 id: id.to_bytes(),
-                canonical_name: canonical_name.clone(),
-                aliases: aliases.clone(),
-                attributes_blob: attributes_blob.clone(),
-                at_unix_nanos: *at_unix_nanos,
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: MentionBody {
+                    subject: subject.to_bytes(),
+                    session_id: session.raw(),
+                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    recorded_at_unix_nanos: *at_unix_nanos,
+                    spelling: spelling.clone(),
+                    attributes_blob: attributes_blob.clone(),
+                },
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::EntityUpdate,
@@ -397,16 +615,27 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
         }
 
         // Entity rename rides the PhaseBody envelope; recovery applies it
-        // via `entity_rename` (which moves the old canonical into aliases).
+        // via `entity_rename`, which promotes this mention's spelling to the
+        // identity tag and leaves the old tag behind as an alias tag.
         Phase::RenameEntity {
             id,
-            new_canonical_name,
+            subject,
+            session,
+            new_spelling,
             at_unix_nanos,
         } => {
             let body = encode_entity_rename(&EntityRenameBody {
                 id: id.to_bytes(),
-                new_canonical_name: new_canonical_name.clone(),
-                at_unix_nanos: *at_unix_nanos,
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                mention: MentionBody {
+                    subject: subject.to_bytes(),
+                    session_id: session.raw(),
+                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    recorded_at_unix_nanos: *at_unix_nanos,
+                    spelling: new_spelling.clone(),
+                    attributes_blob: Vec::new(),
+                },
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::EntityRename,
@@ -435,6 +664,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             let body = encode_entity_merge(&EntityMergeBody {
                 source: source.to_bytes(),
                 target: target.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
                 retain_aliases: *retain_aliases,
                 retain_attributes: *retain_attributes,
                 at_unix_nanos: *at_unix_nanos,
@@ -507,6 +738,8 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
             };
             let body = encode_entity_unmerge(&EntityUnmergeBody {
                 merged: merged.to_bytes(),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
                 actor_kind,
                 actor_space,
                 at_unix_nanos: *at_unix_nanos,
@@ -521,7 +754,10 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
         // ApproveMerge / RejectMerge resolve a merge proposal at apply
         // time, so they need a handler-side pre-resolution before they can
         // be WAL-mapped — durability still rides the redb commit for now.
-        Phase::Supersede { .. } | Phase::ApproveMerge { .. } | Phase::RejectMerge { .. } => None,
+        Phase::UpsertRelation { .. }
+        | Phase::Supersede { .. }
+        | Phase::ApproveMerge { .. }
+        | Phase::RejectMerge { .. } => None,
 
         // Registry phases ride the PhaseBody envelope; recovery replays each
         // through the same idempotent `brain_metadata::registry` helper the
@@ -594,9 +830,11 @@ pub fn phase_to_wal_payload(phase: &Phase, write: &Write) -> Option<WalPayload> 
         }
 
         // No wire-replay semantic — UpdateEmbedding rewrites a vector
-        // the HNSW already absorbed pre-commit; ReclaimSlots is derivable
-        // from MEMORIES_TABLE state on recovery.
-        Phase::UpdateEmbedding { .. } | Phase::ReclaimSlots { .. } => None,
+        // the HNSW already absorbed pre-commit.
+        Phase::UpdateEmbedding { .. }
+        | Phase::ResolveConflict { .. }
+        | Phase::VoidStatement { .. }
+        | Phase::RetierStatement { .. } => None,
     }
 }
 
@@ -614,6 +852,12 @@ fn edge_origin_from_byte(byte: u8) -> EdgeOrigin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key source these tests compute name tags under. Fixed, not
+    /// random, so a tag in one assertion matches a tag in the next.
+    fn test_keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+        brain_metadata::tables::entity_mention::fixture_entity_keys()
+    }
     use brain_core::{
         EdgeKind, EdgeKindRef, EntityAttributes, EntityId, EntityTypeId, MemoryId, MemoryKind,
         Salience, SessionId, SpaceId,
@@ -626,20 +870,136 @@ mod tests {
         Write::single(WriteId::new(), SpaceId::default(), phase)
     }
 
+    /// A tenant that is neither default half: a non-system namespace and a
+    /// non-base space. A record stamped with a default stands out against
+    /// it, which a fixture built on the defaults cannot show.
+    const TENANT_NAMESPACE: u32 = 0x4321;
+    const TENANT_SPACE: [u8; 16] = [0x3C; 16];
+
+    fn write_as_tenant(phase: Phase) -> Write {
+        Write::single(WriteId::new(), SpaceId::from(TENANT_SPACE), phase)
+            .with_namespace(brain_core::NamespaceId::from(TENANT_NAMESPACE))
+    }
+
+    /// Every memory and edge mutation carries the `(namespace, space)` of
+    /// the write that issued it. Recovery compares that pair against the row
+    /// the record names, so a record stamped with a default scope would
+    /// reach rows no tenant owns — and, for the write's own tenant, none of
+    /// its own.
+    #[test]
+    fn memory_and_edge_records_carry_the_writes_tenant() {
+        let id = MemoryId::pack(0, 11, 0);
+        let other = MemoryId::pack(0, 12, 0);
+        let expected = (
+            brain_core::NamespaceId::from(TENANT_NAMESPACE),
+            SpaceId::from(TENANT_SPACE),
+        );
+
+        let forget = Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id,
+                mode: crate::write::phase::TombstoneMode::Hard,
+            },
+            reason: 0,
+            at_unix_nanos: 1,
+        };
+        let w = write_as_tenant(forget.clone());
+        let WalPayload::Forget(p) = phase_to_wal_payload(&forget, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Forget payload")
+        };
+        assert_eq!((p.namespace_id, p.space_id), expected, "forget scope");
+
+        let restore = Phase::RestoreMemory {
+            id,
+            at_unix_nanos: 2,
+        };
+        let w = write_as_tenant(restore.clone());
+        let WalPayload::RestoreMemory(p) = phase_to_wal_payload(&restore, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected RestoreMemory payload")
+        };
+        assert_eq!((p.namespace_id, p.space_id), expected, "restore scope");
+
+        let link = Phase::Link {
+            from: brain_core::NodeRef::Memory(id),
+            to: brain_core::NodeRef::Memory(other),
+            kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            weight: 1.0,
+            origin: 0,
+            derived_by: 0,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 3,
+        };
+        let w = write_as_tenant(link.clone());
+        let WalPayload::Link(p) = phase_to_wal_payload(&link, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Link payload")
+        };
+        assert_eq!((p.namespace_id, p.space_id), expected, "link scope");
+
+        let unlink = Phase::Unlink {
+            from: brain_core::NodeRef::Memory(id),
+            to: brain_core::NodeRef::Memory(other),
+            kind: EdgeKindRef::Builtin(EdgeKind::Caused),
+            disambiguator: zero_disambiguator(),
+        };
+        let w = write_as_tenant(unlink.clone());
+        let WalPayload::Unlink(p) = phase_to_wal_payload(&unlink, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Unlink payload")
+        };
+        assert_eq!((p.namespace_id, p.space_id), expected, "unlink scope");
+
+        let encode = Phase::UpsertMemory {
+            id,
+            text: "t".into(),
+            vector: Box::new([0.0; brain_core::VECTOR_DIM]),
+            kind: MemoryKind::Episodic,
+            salience: Salience::default(),
+            session_id: SessionId::DEFAULT,
+            created_at_unix_nanos: 4,
+            occurred_at_unix_nanos: None,
+            arena_slot: 11,
+            embedding_model_fp: [0; 16],
+            content_hash: None,
+            deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
+        };
+        let w = write_as_tenant(encode.clone());
+        let WalPayload::Encode(p) = phase_to_wal_payload(&encode, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Encode payload")
+        };
+        assert_eq!((p.namespace_id, p.space_id), expected, "encode scope");
+    }
+
     #[test]
     fn upsert_entity_maps_to_graph_entity_create() {
         let phase = Phase::UpsertEntity {
             id: EntityId::new(),
             ty: EntityTypeId::from(1),
+            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
             session: SessionId::DEFAULT,
             canonical: "Priya Patel".into(),
-            normalized: "priya patel".into(),
-            aliases: vec!["priya".into()],
             attributes: EntityAttributes::default(),
             created_at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -655,7 +1015,9 @@ mod tests {
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -666,13 +1028,16 @@ mod tests {
     fn update_entity_maps_to_graph_entity_update() {
         let phase = Phase::UpdateEntity {
             id: EntityId::new(),
-            canonical_name: "New Name".into(),
-            aliases: vec![],
+            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            session: SessionId::DEFAULT,
+            spelling: "New Name".into(),
             attributes_blob: vec![],
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -683,11 +1048,15 @@ mod tests {
     fn rename_entity_maps_to_graph_entity_rename() {
         let phase = Phase::RenameEntity {
             id: EntityId::new(),
-            new_canonical_name: "New Canonical".into(),
+            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            session: SessionId::DEFAULT,
+            new_spelling: "New Canonical".into(),
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -708,7 +1077,9 @@ mod tests {
             grace_seconds: 0,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -730,7 +1101,9 @@ mod tests {
             drops: vec![],
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -745,7 +1118,9 @@ mod tests {
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -765,16 +1140,22 @@ mod tests {
             subject: SubjectRef::Entity(EntityId::new()),
             predicate: PredicateId::from(0),
             object: StatementObject::Value(StatementValue::Text("blue".into())),
+            polarity: brain_core::Polarity::Affirmed,
+            tier: brain_core::TrustTier::Asserted,
+            writer: brain_core::WriterChannel::first_party(1),
             confidence: 0.9,
             evidence: crate::write::EvidenceRefPhase::Inline(vec![]),
             valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
             extractor: ExtractorId::from(0),
             extracted_at_unix_nanos: 1_700_000_000_000,
             schema_version: 1,
             predicate_intern_hint: Some(("brain".into(), "likes".into())),
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -790,7 +1171,9 @@ mod tests {
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::PhaseBody(rec) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected PhaseBody payload")
         };
@@ -805,6 +1188,7 @@ mod tests {
         let phase = Phase::UpsertRelation {
             id,
             ty: RelationTypeId::from(0),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             from,
             to: EntityId::new(),
@@ -813,16 +1197,49 @@ mod tests {
             is_symmetric: true,
             extractor: ExtractorId::from(0),
             extracted_at_unix_nanos: 1_700_000_000_000,
-            properties_blob: vec![],
+            properties_blob: b"since=2024-03-01".to_vec(),
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             relation_type_intern_hint: Some(("app".into(), "works_with".into())),
         };
         let w = write_for(phase.clone());
-        let WalPayload::RelationLink(rl) = phase_to_wal_payload(&phase, &w).expect("should map")
+        let WalPayload::RelationLink(rl) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("should map")
         else {
             panic!("expected RelationLink payload")
         };
+        assert!(!rl.sealed_properties.is_empty());
+        assert!(!rl
+            .sealed_properties
+            .windows(b"since=2024-03-01".len())
+            .any(|w| w == b"since=2024-03-01"));
+        assert_eq!(
+            rl.subject,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes())
+        );
+        assert_eq!(rl.extracted_at_unix_nanos, 1_700_000_000_000);
+        let mut unattributed = phase.clone();
+        if let Phase::UpsertRelation { subject, .. } = &mut unattributed {
+            *subject = None;
+        }
+        assert_eq!(
+            phase_to_wal_payload(&unattributed, &w, Some(&test_keys())),
+            Err(brain_metadata::tables::relation::RelationPropertyError::Unattributed)
+        );
+        assert!(phase_to_wal_payload(&phase, &w, None).is_err());
+        let mut destroyed = test_keys();
+        assert!(destroyed.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT));
+        assert!(phase_to_wal_payload(&phase, &w, Some(&destroyed)).is_err());
+        if let Phase::UpsertRelation {
+            properties_blob, ..
+        } = &mut unattributed
+        {
+            properties_blob.clear();
+        }
+        assert!(phase_to_wal_payload(&unattributed, &w, None)
+            .unwrap()
+            .is_some());
         assert_eq!(rl.relation_id, id);
         assert_eq!(rl.from, NodeRef::Entity(from));
         assert!(rl.is_symmetric);
@@ -838,7 +1255,9 @@ mod tests {
         };
         let w = write_for(phase.clone());
         let WalPayload::RelationTombstone(rt) =
-            phase_to_wal_payload(&phase, &w).expect("should map")
+            phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+                .unwrap()
+                .expect("should map")
         else {
             panic!("expected RelationTombstone payload")
         };
@@ -873,16 +1292,76 @@ mod tests {
         let phase = Phase::Supersede {
             target: SupersedeTarget::Relation(old_id),
             replacement: SupersedeReplacement::Relation(Box::new(new_rel)),
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             at_unix_nanos: 1_700_000_000_001,
         };
         let w = write_for(phase.clone());
         let WalPayload::RelationSupersede(rs) =
-            phase_to_wal_payload(&phase, &w).expect("should map")
+            phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+                .unwrap()
+                .expect("should map")
         else {
             panic!("expected RelationSupersede payload")
         };
         assert_eq!(rs.old_relation_id, old_id);
         assert_eq!(rs.new.relation_id, new_id);
+        assert_eq!(
+            rs.new.subject,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes())
+        );
+        assert!(phase.needs_entity_keys());
+        let mut with_properties = phase.clone();
+        if let Phase::Supersede {
+            replacement: SupersedeReplacement::Relation(r),
+            ..
+        } = &mut with_properties
+        {
+            r.properties_blob = b"since=2024-03-01".to_vec();
+        }
+        let WalPayload::RelationSupersede(sealed) =
+            phase_to_wal_payload(&with_properties, &w, Some(&test_keys()))
+                .unwrap()
+                .expect("should map")
+        else {
+            panic!("expected RelationSupersede payload")
+        };
+        assert_eq!(sealed.new.subject, rs.new.subject);
+        assert!(!sealed.new.sealed_properties.is_empty());
+        assert!(!sealed
+            .new
+            .sealed_properties
+            .windows(b"since=2024-03-01".len())
+            .any(|w| w == b"since=2024-03-01"));
+        assert_eq!(
+            phase_to_wal_payload(&with_properties, &w, None),
+            Err(
+                brain_metadata::tables::relation::RelationPropertyError::Key(
+                    brain_metadata::tables::entity_mention::MentionKeyError::NoSubjectKey,
+                )
+            )
+        );
+        let mut destroyed = test_keys();
+        assert!(destroyed.destroy_subject(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT));
+        assert!(phase_to_wal_payload(&with_properties, &w, Some(&destroyed)).is_err());
+        let mut unattributed = with_properties.clone();
+        if let Phase::Supersede { subject, .. } = &mut unattributed {
+            *subject = None;
+        }
+        assert!(!unattributed.needs_entity_keys());
+        assert_eq!(
+            phase_to_wal_payload(&unattributed, &w, Some(&test_keys())),
+            Err(brain_metadata::tables::relation::RelationPropertyError::Unattributed)
+        );
+        if let Phase::Supersede {
+            replacement: SupersedeReplacement::Relation(r),
+            ..
+        } = &mut unattributed
+        {
+            r.properties_blob.clear();
+        }
+        assert!(phase_to_wal_payload(&unattributed, &w, None)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -898,7 +1377,9 @@ mod tests {
             created_at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        let payload = phase_to_wal_payload(&phase, &w).expect("link should map");
+        let payload = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .expect("link should map");
         let WalPayload::Link(lp) = payload else {
             panic!("expected Link payload")
         };
@@ -907,6 +1388,52 @@ mod tests {
         assert_eq!(lp.edge_kind, EdgeKindRef::Builtin(EdgeKind::SimilarTo));
         assert_eq!(lp.weight, 0.42);
         assert_eq!(lp.origin, EdgeOrigin::Explicit);
+    }
+
+    /// A LINK and an UNLINK each record the space the write ran under, so
+    /// subscribe-replay routes the edge event to the same space-scoped
+    /// subscribers the live publish reached.
+    #[test]
+    fn link_and_unlink_record_the_space_the_write_ran_under() {
+        let space = SpaceId::from([0x3C; 16]);
+        assert_ne!(
+            space,
+            SpaceId::default(),
+            "the default space is a real space, not a wildcard"
+        );
+        let link = Phase::Link {
+            from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
+            to: NodeRef::Memory(MemoryId::pack(0, 2, 0)),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            weight: 0.42,
+            origin: 0,
+            derived_by: 0,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 1_700_000_000_000,
+        };
+        let w = Write::single(WriteId::new(), space, link.clone());
+        let WalPayload::Link(lp) = phase_to_wal_payload(&link, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Link payload")
+        };
+        assert_eq!(lp.space_id, space);
+
+        let unlink = Phase::Unlink {
+            from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
+            to: NodeRef::Memory(MemoryId::pack(0, 2, 0)),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            disambiguator: zero_disambiguator(),
+        };
+        let w = Write::single(WriteId::new(), space, unlink.clone());
+        let WalPayload::Unlink(up) = phase_to_wal_payload(&unlink, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Unlink payload")
+        };
+        assert_eq!(up.space_id, space);
     }
 
     #[test]
@@ -923,7 +1450,10 @@ mod tests {
             created_at_unix_nanos: 0,
         };
         let w = write_for(phase.clone());
-        let WalPayload::Link(lp) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::Link(lp) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!()
         };
         assert_eq!(lp.origin, EdgeOrigin::AutoDerived);
@@ -938,7 +1468,10 @@ mod tests {
             disambiguator: zero_disambiguator(),
         };
         let w = write_for(phase.clone());
-        let WalPayload::Unlink(up) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::Unlink(up) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!()
         };
         assert_eq!(up.source, NodeRef::Memory(MemoryId::pack(0, 1, 0)));
@@ -958,7 +1491,10 @@ mod tests {
         };
         let write_id = WriteId::new();
         let w = Write::single(write_id, SpaceId::default(), phase.clone());
-        let WalPayload::Forget(fp) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::Forget(fp) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!()
         };
         assert_eq!(fp.memory_id, id);
@@ -976,7 +1512,10 @@ mod tests {
         };
         let write_id = WriteId::new();
         let w = Write::single(write_id, SpaceId::default(), phase.clone());
-        let WalPayload::RestoreMemory(rp) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::RestoreMemory(rp) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!("expected RestoreMemory payload")
         };
         assert_eq!(rp.memory_id, id);
@@ -991,7 +1530,10 @@ mod tests {
             new_kind: MemoryKind::Semantic,
         };
         let w = write_for(phase.clone());
-        let WalPayload::UpdateKind(p) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::UpdateKind(p) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!()
         };
         assert_eq!(p.memory_id, MemoryId::pack(0, 1, 0));
@@ -1005,7 +1547,10 @@ mod tests {
             new_session_id: SessionId(42),
         };
         let w = write_for(phase.clone());
-        let WalPayload::UpdateSession(p) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::UpdateSession(p) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!()
         };
         assert_eq!(p.memory_id, MemoryId::pack(0, 1, 0));
@@ -1028,9 +1573,14 @@ mod tests {
             embedding_model_fp: [0xCC; 16],
             content_hash: Some([0xDD; 32]),
             deduplicate: true,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         };
         let w = write_for(phase.clone());
-        let WalPayload::Encode(ep) = phase_to_wal_payload(&phase, &w).unwrap() else {
+        let WalPayload::Encode(ep) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .unwrap()
+        else {
             panic!("expected Encode payload")
         };
         assert_eq!(ep.memory_id, id);
@@ -1038,8 +1588,29 @@ mod tests {
         assert_eq!(ep.kind, MemoryKind::Episodic);
         assert!((ep.salience_initial - 0.7).abs() < 1e-6);
         assert_eq!(ep.embedding_model_fp, [0xCC; 16]);
-        assert_eq!(ep.text, "hello");
-        assert_eq!(ep.vector.len(), brain_embed::VECTOR_DIM);
+        assert!(
+            !ep.sealed_text.is_empty(),
+            "the encode path seals the text before the record is built",
+        );
+        assert_ne!(
+            ep.sealed_text.as_slice(),
+            b"hello".as_slice(),
+            "and what rides the record is the ciphertext, not the text",
+        );
+        assert_eq!(ep.text_len, 5, "the plaintext length rides beside the seal");
+        assert!(!ep.sealed_vector.is_empty());
+        assert_eq!(
+            ep.vector_dims as usize,
+            brain_embed::VECTOR_DIM,
+            "the embedding's dimension rides beside its seal, which replay \
+             cannot read off a ciphertext",
+        );
+        assert_eq!(
+            ep.content_hash,
+            Some([0xDD; 32]),
+            "the dedup preimage is pinned, because replay can no longer \
+             compute one from a sealed text",
+        );
         assert!(
             ep.edges.is_empty(),
             "unified path puts edges in their own phases"
@@ -1047,14 +1618,41 @@ mod tests {
         assert!(ep.deduplicate);
     }
 
+    /// A write whose payloads cannot be sealed maps to NO record.
+    ///
+    /// Not a plaintext one, and not a silently skipped one either: the apply
+    /// path seals the same classes under the same key and refuses the write,
+    /// so the write lands nowhere. A `Some` here would be a WAL record whose
+    /// text the log holds in the clear.
+    #[test]
+    fn an_encode_with_no_key_source_maps_to_no_wal_record() {
+        let phase = Phase::UpsertMemory {
+            id: MemoryId::pack(0, 2, 0),
+            text: "hello".into(),
+            vector: Box::new([0.5_f32; brain_embed::VECTOR_DIM]),
+            kind: MemoryKind::Episodic,
+            salience: Salience::new(0.7),
+            session_id: SessionId(3),
+            created_at_unix_nanos: 1_700_000_000_000,
+            occurred_at_unix_nanos: None,
+            arena_slot: 2,
+            embedding_model_fp: [0xCC; 16],
+            content_hash: None,
+            deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
+        };
+        let w = write_for(phase.clone());
+        assert!(
+            phase_to_wal_payload(&phase, &w, None).unwrap().is_none(),
+            "with no key source there is nothing to seal under, and a record \
+             carrying the text in the clear is the one outcome this must not \
+             have",
+        );
+    }
+
     #[test]
     fn phases_without_mapping_return_none() {
-        // ReclaimSlots — derivable from MEMORIES_TABLE state on
-        // recovery; never WAL'd.
-        let phase = Phase::ReclaimSlots { slots: vec![1, 2] };
-        let w = write_for(phase.clone());
-        assert!(phase_to_wal_payload(&phase, &w).is_none());
-
         // RejectMerge — resolves a merge proposal at apply time; needs a
         // handler-side pre-resolution before it can be WAL-mapped.
         let phase = Phase::RejectMerge {
@@ -1062,6 +1660,8 @@ mod tests {
             at_unix_nanos: 1_700_000_000_000,
         };
         let w = write_for(phase.clone());
-        assert!(phase_to_wal_payload(&phase, &w).is_none());
+        assert!(phase_to_wal_payload(&phase, &w, Some(&test_keys()))
+            .unwrap()
+            .is_none());
     }
 }

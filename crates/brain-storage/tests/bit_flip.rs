@@ -27,13 +27,27 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId};
+use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId, VECTOR_DIM};
 use brain_storage::arena::ArenaFile;
-use brain_storage::recovery::{recover, InMemoryMetadataSink};
+use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord, WAL_SEGMENT_HEADER_LEN};
 
 const N_RECORDS: u64 = 20;
-const VECTOR_DIM: usize = 384;
+
+/// Stand-in length for one sealed payload. The codec requires only that
+/// `sealed_text` be non-empty — a record with no sealed text is one no
+/// encode path can write — so the value is free and the length is not.
+const SEALED_TEXT_LEN: usize = 64;
+
+/// The plaintext byte length the record states. It rides the record because
+/// replay stamps it on the row it rebuilds and cannot measure a ciphertext.
+const PLAINTEXT_LEN: u32 = 24;
+
+/// The tenant every record here is written under. Named in both places a
+/// record states a namespace — the payload field and the memory id — because
+/// replay refuses a record whose two statements disagree, and routed to its own
+/// store because that is the store a tenant read of it resolves through.
+const FIXTURE_NAMESPACE: u32 = 1;
 
 fn shard_uuid() -> [u8; 16] {
     let mut u = [0u8; 16];
@@ -54,21 +68,35 @@ fn bytes16_from(seed: u64) -> [u8; 16] {
 
 fn gen_record(slot: u64) -> WalRecord {
     let payload = EncodePayload {
-        memory_id: MemoryId::pack(1, slot, 1),
+        memory_id: MemoryId::pack(FIXTURE_NAMESPACE, slot, 1),
         request_id: RequestId::from(bytes16_from(slot * 7 + 1)),
         space_id: SpaceId::from(bytes16_from(slot * 11 + 2)),
-        namespace_id: brain_core::NamespaceId::SYSTEM,
+        namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
         session_id: SessionId(slot * 13 + 3),
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: bytes16_from(slot * 17 + 4),
-        text: format!("slot {slot}"),
-        vector: vec![0.5; VECTOR_DIM],
+        // Opaque bytes, and deliberately not a ciphertext. The encode path
+        // seals the text and the embedding before the record is appended;
+        // this layer links no cryptographic implementation and never
+        // interprets either field, so a fixture here is a byte container.
+        // What the test needs of these bytes is that a flipped one is
+        // detected, which needs no key.
+        sealed_text: vec![slot as u8 | 0x80; SEALED_TEXT_LEN],
+        text_len: PLAINTEXT_LEN,
+        sealed_vector: vec![slot as u8 | 0x40; VECTOR_DIM * 4],
+        vector_dims: VECTOR_DIM as u16,
         edges: vec![],
         request_hash: [0; 32],
         response_payload: vec![],
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
         occurred_at_unix_nanos: None,
+        subject: None,
+        tier: brain_core::TrustTier::Observed as u8,
     };
     WalRecord::from_typed(
         Lsn(0),
@@ -143,9 +171,11 @@ fn flip_bit(path: &Path, byte_offset: u64, bit_offset: u8) {
 /// "no silent corruption", not a specific error shape.
 fn recover_count(wal_dir: &Path, arena_path: &Path) -> Result<u64, String> {
     let mut arena = ArenaFile::open(arena_path, shard_uuid(), 256).expect("arena open");
-    let mut sink = InMemoryMetadataSink::new();
-    match recover(&mut arena, wal_dir, shard_uuid(), &mut sink) {
-        Ok(_summary) => Ok(sink.applied().len() as u64),
+    let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+    match recover(&mut arena, wal_dir, shard_uuid(), &sink) {
+        // Across every sink, because the count is what this asserts and not
+        // which store each record landed in.
+        Ok(_summary) => Ok(sink.applied_everywhere().len() as u64),
         Err(e) => Err(format!("recover error: {e:?}")),
     }
 }

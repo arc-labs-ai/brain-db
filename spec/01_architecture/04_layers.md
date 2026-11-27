@@ -24,10 +24,10 @@ This file presents the layers in summary, with cross-references to the detail sp
 └──────────────────────────────────┬──────────────────────────────────┘
                                    │
 ┌──────────────────────────────────▼──────────────────────────────────┐
-│  L2 │ EMBEDDING LAYER  (candle + bge-small-en-v1.5)                  │
-│     │   • Tokenization, batching, inference                           │
-│     │   • LRU cache keyed on text hash                                │
-│     │   • Optional GPU batching path                                  │
+│  L2 │ EMBEDDING LAYER  (one configured OpenAI-compatible endpoint)    │
+│     │   • Request shaping, batching, the row contract                  │
+│     │   • 1024 lanes, L2-normalised before storage                     │
+│     │   • LRU cue cache keyed on text hash + retrieval role            │
 └──────────────────────────────────┬──────────────────────────────────┘
                                    │
 ┌──────────────────────────────────▼──────────────────────────────────┐
@@ -116,43 +116,43 @@ The alternative — routing connections to shard-owning executors at accept time
 
 ## L2: Embedding Layer
 
-**Implemented on:** [candle](https://github.com/huggingface/candle), HuggingFace's "minimalist ML framework for Rust with a focus on performance (including GPU support)".
+**Implemented on:** one OpenAI-compatible embeddings endpoint, declared in `[embedder]` and reached over HTTP. The protocol, not the vendor: OpenAI, a forwarding or rate-limiting proxy, a gateway, vLLM and Ollama all answer it.
 
-**Model:** [`bge-small-en-v1.5`](https://huggingface.co/BAAI/bge-small-en-v1.5) from [FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding).
+**Model:** the endpoint's. The shipped configurations name `text-embedding-3-small` at 1024 lanes; what this engine fixes is the width, the normalization, and the vector space a deployment is bound to.
 
 **Detail spec:** [07. Embedding Layer](../07_embedding/00_purpose.md).
 
 ### Responsibilities
 
-- Tokenization of input text (BERT WordPiece, max 512 tokens) via [HuggingFace tokenizers](https://github.com/huggingface/tokenizers).
-- Inference to produce a 384-dimensional `f32` vector.
-- L2 normalization of the output (so cosine similarity becomes dot product).
-- LRU caching keyed on a hash of the input text — repeated cues skip inference entirely.
-- Optional GPU batching: when CUDA is available, requests within a small time window are batched onto the GPU.
+- Shaping the request — the model id, the inputs whole, the width asked for, and base64 rows.
+- Holding the answer to a contract: 1024 lanes, every lane finite, a magnitude an embedding can have.
+- L2 normalization of every row before it is stored (so cosine similarity becomes dot product).
+- LRU caching keyed on a hash of the input text and its retrieval role — repeated cues skip the endpoint, and its bill, entirely.
+- Binding the deployment to the vector space the endpoint's own rows measure into, on first boot, and refusing a boot against any other.
 
 ### Why this layer exists
 
-Brain owns embedding. We argued in [`01_problem.md`](01_problem.md) §4.2 that Brain should take text, not pre-computed vectors, because embedding ownership is what enables:
+Brain owns embedding by owning the endpoint. We argued in [`01_problem.md`](01_problem.md) §4.2 that Brain should take text, not pre-computed vectors, because embedding ownership is what enables:
 
-- **Deduplication** by semantic content (two memories with same embedding are recognized as duplicates).
-- **Automatic re-embedding** when the model is upgraded.
+- **Deduplication** by content hash, before the embed — which also means a duplicate write costs no tokens.
+- **Automatic re-embedding** when the model is upgraded, since the server holds the text.
 - **Caching** keyed on text rather than on caller-computed hashes.
-- **Per-deployment model lock-in** — operators choose the model, agents don't.
+- **Per-deployment model lock-in** — operators choose the endpoint, agents don't, and the arena enforces the choice.
 
-The cost is making Brain ML-aware. Brain accepts this; it's the layer where this awareness belongs.
+The cost is that writes depend on a service Brain does not run: every write is a billed call that waits for a round trip before its ack, a provider fault is a write failure with no fallback, and every memory's text leaves the deployment unless `base_url` names a host inside it. Brain accepts this; [07.00](../07_embedding/00_purpose.md) §4.6 is the full account.
 
 ### Latency contribution
 
-This layer dominates request latency in CPU-only deployments:
+This layer dominates request latency, and what dominates it is a network round trip rather than compute. No model runs in this process on an embed's behalf.
 
-**Inference is CPU-only.** The device is `Device::Cpu`; a GPU dispatcher is a future implementation of the same trait, not something a deployment can select, so no GPU figure belongs here.
+One startup probe against the shipped configuration's endpoint measured **538 ms**. That is one path at one moment, not a contract; the figure is a property of the endpoint and the egress between.
 
 The figures below are **engineering estimates, not measurements** — no percentile of this layer has been measured:
 
 - Cache hit: a hashmap lookup, effectively free.
-- Cache miss, CPU inference: single-digit to low-tens of milliseconds.
+- Cache miss: the round trip, plus a billed call.
 
-In a workload with high cue diversity (most cues are distinct), embedding is expected to dominate request latency.
+In a workload with high cue diversity (most cues are distinct), embedding is expected to dominate request latency — and the bill.
 
 ---
 
@@ -203,7 +203,7 @@ The execution engine consists of four parallel implementations, one per executio
 
 #### Vector executor
 
-Wraps the HNSW index. The hot loop is a dot product against each candidate vector — a plain scalar loop over the 384 dimensions; only the brute-force retrieval lane uses explicit 8-wide SIMD. Reads are lock-free because the index is never mutated in place beneath them: a flush builds a whole new generation and publishes it atomically behind an [`ArcSwap`](https://github.com/vorner/arc-swap), so a reader loads one generation and searches it to completion. Writes are funneled through a single writer per shard.
+Wraps the HNSW index. The hot loop is a dot product against each candidate vector — a plain scalar loop over the 1024 lanes; only the brute-force retrieval lane uses explicit 8-wide SIMD. Reads are lock-free because the index is never mutated in place beneath them: a flush builds a whole new generation and publishes it atomically behind an [`ArcSwap`](https://github.com/vorner/arc-swap), so a reader loads one generation and searches it to completion. Writes are funneled through a single writer per shard.
 
 The vector executor is Brain's vector arm of every `RECALL` — it always contributes to the retrieval fusion, and is the sole contributor for the transactional substrate path (the only case where the lexical and graph retrievers are skipped). See [09. Indexing](../09_indexing/00_purpose.md).
 
@@ -255,7 +255,7 @@ Normative text, including the permit derivation and the yield-point rules the se
 
 A memory-mapped flat file (`mmap` with `MAP_SHARED`), one slot per memory at fixed alignment. A slot read is a cast over the mapped bytes rather than a parse. In production the arena is read exactly once per restart, to rebuild the vector index: the live write path never writes it, and a memory's write-time vector lives in the metadata store, which is its durable home.
 
-Slot size for our 384-dim `f32` vectors is 1600 bytes (1536 vector + 64 metadata), 64-byte aligned, behind a 4096-byte file header.
+Slot size for our 1024-lane `f32` vectors is 4160 bytes (4096 vector + 64 metadata), 64-byte aligned, behind a 4096-byte file header.
 
 The arena is a **boot-time image, not a live mirror**. Exactly one path puts a vector into a slot: WAL replay during recovery. A live `ENCODE` writes no vector into the arena — the write-time vector's durable home is the `memory_vectors` table in redb. So the arena is authoritative for the set of memories that were durable at the last start, and stale for everything written since. Any consumer that needs the complete live set — the HNSW maintenance worker, the admin index-rebuild route — reads redb; only boot recovery's own rebuild may read the arena, because at that instant the arena is the freshly-replayed image of every durable memory. The one live mutation is in the other direction: a hard `FORGET` zeroes the slot at rest once its write commits, guarded by a slot-version check so a slot already reclaimed by a newer memory is left alone.
 

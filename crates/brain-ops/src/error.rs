@@ -66,6 +66,17 @@ pub enum OpError {
     #[error("shard storage is terminally faulted: this shard's write-ahead log can no longer be written, so every write will fail until an operator restarts the shard process; retrying will not help")]
     ShardStorageFaulted { detail: String },
 
+    /// One namespace's metadata store could not be opened.
+    ///
+    /// Scoped to that namespace: other tenants are unaffected, and the request
+    /// is never answered out of a different namespace's store — refusing is the
+    /// only correct outcome. Unlike [`Self::ShardStorageFaulted`] nothing
+    /// latches, so a retry can succeed. `detail` holds the underlying failure
+    /// for the server log and stays out of the `Display` that reaches the
+    /// client.
+    #[error("storage for this namespace is temporarily unavailable; retry")]
+    NamespaceStorageUnavailable { detail: String },
+
     /// The request conflicts with committed state. Two causes: an
     /// idempotency mismatch on a duplicate `request_id` ("same RequestId
     /// returns same response within 24h; different params → Conflict"), and a
@@ -305,6 +316,10 @@ impl OpError {
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
+            // One namespace's store, not the shard's log: retryable, so it
+            // takes the `Internal` category rather than the terminal
+            // operator-intervention code above.
+            Self::NamespaceStorageUnavailable { .. } => ErrorCode::InternalError,
             Self::TxnExpired => ErrorCode::TxnExpired,
             Self::TxnNotFound => ErrorCode::TxnNotFound,
             Self::TransactionTooLarge { .. } => ErrorCode::TransactionTooLarge,
@@ -502,13 +517,14 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             E::UnknownEntityType(t) => {
                 OpError::InvalidRequest(format!("unknown entity_type {t:?}"))
             }
-            E::DuplicateCanonicalName {
-                type_id,
-                name,
-                existing,
-            } => OpError::Conflict(format!(
-                "canonical_name {name:?} already exists for type {type_id:?}: {existing:?}"
+            // The §6b uniqueness constraint, refused over the name tag.
+            // The offending spelling is NOT in the message: a tag is
+            // engine-internal, and a refusal is not a surface for the
+            // name either. The caller resolves to `existing`.
+            E::DuplicateNameTag { type_id, existing } => OpError::Conflict(format!(
+                "an entity of type {type_id:?} already carries this name: {existing:?}"
             )),
+            E::Key(e) => OpError::Internal(format!("entity key: {e}")),
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
             E::TrigramOp(e) => OpError::Internal(format!("trigram op: {e}")),
@@ -598,5 +614,17 @@ mod permanent_fault_tests {
             redb::TableError::TableDoesNotExist("x".into()),
         );
         assert!(matches!(OpError::from(error), OpError::PermanentFault(_)));
+    }
+}
+
+/// A namespace's store failing to open becomes
+/// [`OpError::NamespaceStorageUnavailable`]. There is deliberately no path that
+/// substitutes another namespace's store, so this is the only way the condition
+/// can reach a caller.
+impl From<brain_metadata::MetadataDbError> for OpError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::NamespaceStorageUnavailable {
+            detail: error.to_string(),
+        }
     }
 }

@@ -3,12 +3,13 @@
 //! `Cardinality` is encoded as `u8` per the discriminant in
 //! `brain_core::Cardinality`. The row matches `brain_core::RelationType`:
 //! namespace, name, cardinality, symmetric, from/to, schema_version,
-//! description, created_at. A `relation_types_by_scope` index resolves
-//! `(qname, space)` to a `RelationTypeId`.
+//! description, created_at — plus `hierarchy_tier`, the declared policy this
+//! row owns outright. A `relation_types_by_scope` index resolves
+//! `(space, qname)` to a `RelationTypeId`.
 
 use crate::impl_redb_rkyv_value;
 use brain_core::RelationType;
-use brain_core::{Cardinality, EntityTypeId, RelationTypeId};
+use brain_core::{Cardinality, EntityTypeId, RelationTypeId, TrustTier};
 use redb::TableDefinition;
 
 /// `relation_types` table. Key is `RelationTypeId.raw()` (u32);
@@ -29,9 +30,9 @@ pub const RELATION_TYPES_TABLE: TableDefinition<'static, u32, RelationTypeDefini
 pub const RELATION_TYPE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
     TableDefinition::new("relation_type_id_high_water");
 
-/// `relation_types_by_scope` — secondary index for `(qname, space) →
-/// RelationTypeId`. Key is the canonical `"namespace:name"` paired with the
-/// space the declaration belongs to; value is the type id.
+/// `relation_types_by_scope` — secondary index for `(space, qname) →
+/// RelationTypeId`. Key is the space the declaration belongs to paired with
+/// the canonical `"namespace:name"`; value is the type id.
 ///
 /// The qname already carries the namespace, so a relation type needs no
 /// system-namespace rung — `brain:reports_to` is addressed as itself.
@@ -41,12 +42,11 @@ pub const RELATION_TYPE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 ///
 /// `SPACE_BASE` is the namespace-wide declaration, and a lookup consults the
 /// caller's space before falling back to it, so a space that declares
-/// nothing of its own behaves exactly as it did when this index was keyed on
-/// qname alone.
+/// nothing of its own inherits the namespace-wide row.
 ///
-/// `qname` leads the key so one relation type's copies across spaces are a
-/// contiguous range.
-pub const RELATION_TYPES_BY_SCOPE_TABLE: TableDefinition<'static, (&str, [u8; 16]), u32> =
+/// `space` leads the key so one space's declarations are a contiguous range
+/// a space erase removes without traversing another space's.
+pub const RELATION_TYPES_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
     TableDefinition::new("relation_types_by_scope");
 
 /// A registered relation type. The `(namespace, name)` pair is
@@ -120,12 +120,39 @@ pub struct RelationTypeDefinition {
     pub created_at_unix_nanos: u64,
     pub origin_tag: u8,
     pub origin_payload: u64,
+    /// The trust tier this type was declared a refinement hierarchy at, as
+    /// [`encode_hierarchy_tier`] encodes it; `0` means the type is an ordinary
+    /// edge and refines nothing.
+    ///
+    /// A hierarchy edge `A → B` means A is finer than B, and the refinement
+    /// walk reads it. Only `Asserted` and `Curated` are ever stored: a
+    /// hierarchy changes how truth resolves for every space in the namespace,
+    /// so a lower-tier declaration is refused.
+    ///
+    /// Set by the schema-apply path via
+    /// [`crate::schema::hierarchy::relation_type_set_hierarchy`], which also
+    /// enforces that the flagged edge set is acyclic. It lives only on the
+    /// persisted row, not on the projected `RelationType` value type.
+    pub hierarchy_tier: u8,
 }
 
 impl RelationTypeDefinition {
     #[must_use]
     pub fn id(&self) -> RelationTypeId {
         RelationTypeId::from(self.relation_type_id)
+    }
+
+    /// The tier this type was declared a hierarchy at, or `None` when it is
+    /// not a hierarchy.
+    #[must_use]
+    pub fn hierarchy_tier(&self) -> Option<TrustTier> {
+        decode_hierarchy_tier(self.hierarchy_tier)
+    }
+
+    /// Whether the refinement walk reads this type's edges.
+    #[must_use]
+    pub fn is_hierarchy(&self) -> bool {
+        self.hierarchy_tier().is_some()
     }
 
     #[must_use]
@@ -169,6 +196,10 @@ impl RelationTypeDefinition {
             created_at_unix_nanos,
             origin_tag: origin.tag(),
             origin_payload: origin.payload(),
+            // A hierarchy is declared, never inherited: a freshly-built row is
+            // not a hierarchy and the apply path stamps the declared tier,
+            // which is also where the acyclicity check runs.
+            hierarchy_tier: 0,
         }
     }
 
@@ -191,7 +222,33 @@ impl RelationTypeDefinition {
             to_type: decode_entity_type_id(self.to_entity_type_id),
             schema_version: self.schema_version,
             description: self.description.clone(),
+            hierarchy_tier: self.hierarchy_tier(),
         }
+    }
+}
+
+/// `0 → None` (not a hierarchy) / else → the declared [`TrustTier`], encoded
+/// as its discriminant plus one so `0` stays available as the sentinel.
+/// Only `Asserted` and `Curated` are ever written; a stored byte naming a
+/// lower tier decodes to `None`, so a row that somehow carries one refines
+/// nothing rather than resolving truth at a tier the architecture forbids.
+#[must_use]
+pub fn decode_hierarchy_tier(b: u8) -> Option<TrustTier> {
+    match b {
+        3 => Some(TrustTier::Asserted),
+        4 => Some(TrustTier::Curated),
+        _ => None,
+    }
+}
+
+/// Inverse of [`decode_hierarchy_tier`]. `None`, and any tier below
+/// `Asserted`, encode as the `0` sentinel.
+#[must_use]
+pub fn encode_hierarchy_tier(t: Option<TrustTier>) -> u8 {
+    match t {
+        Some(TrustTier::Asserted) => 3,
+        Some(TrustTier::Curated) => 4,
+        Some(TrustTier::Reported | TrustTier::Observed) | None => 0,
     }
 }
 
@@ -238,6 +295,7 @@ mod tests {
             to_type: Some(EntityTypeId(1)),
             schema_version: 1,
             description: "Reports-to chain".into(),
+            hierarchy_tier: None,
         };
         let row = RelationTypeDefinition::from_relation_type(&rt, 1_700_000_000_000_000_000);
 
@@ -246,7 +304,7 @@ mod tests {
             let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
             t.insert(&row.relation_type_id, &row).unwrap();
             let mut q = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-            q.insert(&("acme:reports_to", SPACE_BASE), &row.relation_type_id)
+            q.insert(&(SPACE_BASE, "acme:reports_to"), &row.relation_type_id)
                 .unwrap();
         }
         wtxn.commit().unwrap();
@@ -258,14 +316,87 @@ mod tests {
         assert_eq!(got.to_relation_type(), rt);
         assert_eq!(got.cardinality(), Some(Cardinality::ManyToOne));
         assert!(!got.is_symmetric());
+        // A row built from the value type is never a hierarchy: the flag is
+        // declared, and schema-apply stamps it afterwards.
+        assert!(!got.is_hierarchy());
 
         let q = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
         let at_base = q
-            .get(&("acme:reports_to", SPACE_BASE))
+            .get(&(SPACE_BASE, "acme:reports_to"))
             .unwrap()
             .unwrap()
             .value();
         assert_eq!(at_base, row.relation_type_id);
+    }
+
+    /// Only the two tiers §6a admits encode to a hierarchy. A lower tier, and
+    /// a stored byte naming one, decode to "not a hierarchy" — so a row that
+    /// somehow carries one refines nothing rather than resolving truth at a
+    /// tier the architecture forbids.
+    #[test]
+    fn only_asserted_and_curated_encode_a_hierarchy() {
+        assert_eq!(encode_hierarchy_tier(None), 0);
+        assert_eq!(encode_hierarchy_tier(Some(TrustTier::Reported)), 0);
+        assert_eq!(encode_hierarchy_tier(Some(TrustTier::Observed)), 0);
+        assert_eq!(encode_hierarchy_tier(Some(TrustTier::Asserted)), 3);
+        assert_eq!(encode_hierarchy_tier(Some(TrustTier::Curated)), 4);
+
+        assert_eq!(decode_hierarchy_tier(0), None);
+        assert_eq!(decode_hierarchy_tier(1), None);
+        assert_eq!(decode_hierarchy_tier(2), None);
+        assert_eq!(decode_hierarchy_tier(3), Some(TrustTier::Asserted));
+        assert_eq!(decode_hierarchy_tier(4), Some(TrustTier::Curated));
+        assert_eq!(decode_hierarchy_tier(99), None);
+    }
+
+    /// The declared tier survives the rkyv round trip, and the accessor reads
+    /// it back as a tier rather than as a bare bit.
+    #[test]
+    fn hierarchy_tier_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let rt = RelationType {
+            id: RelationTypeId::from(5),
+            namespace: "acme".into(),
+            name: "within".into(),
+            cardinality: Cardinality::ManyToOne,
+            is_symmetric: false,
+            from_type: None,
+            to_type: None,
+            schema_version: 1,
+            description: String::new(),
+            hierarchy_tier: None,
+        };
+        let mut row = RelationTypeDefinition::from_relation_type(&rt, 1);
+        row.hierarchy_tier = encode_hierarchy_tier(Some(TrustTier::Curated));
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+            t.insert(&row.relation_type_id, &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+        let got = t.get(&5u32).unwrap().unwrap().value();
+        assert!(got.is_hierarchy());
+        assert_eq!(got.hierarchy_tier(), Some(TrustTier::Curated));
+        // The projection CARRIES the declaration. It must: the intern path
+        // rebuilds a row from the value type on a re-stamp, so a projection
+        // that dropped the flag would silently clear a declared hierarchy and
+        // turn every refinement in that space back into a contradiction.
+        assert_eq!(
+            got.to_relation_type().hierarchy_tier,
+            Some(TrustTier::Curated)
+        );
+        assert_eq!(
+            got.to_relation_type(),
+            RelationType {
+                hierarchy_tier: Some(TrustTier::Curated),
+                ..rt
+            }
+        );
     }
 
     #[test]

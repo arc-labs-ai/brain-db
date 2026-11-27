@@ -30,12 +30,11 @@ pub mod dispatch;
 pub mod embed_credential;
 pub mod embedding;
 pub mod error;
-pub mod grounded;
 pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
-pub mod precision;
+pub mod resolution;
 pub mod state;
 #[doc(hidden)]
 pub mod test_support;
@@ -68,15 +67,14 @@ pub use metrics::{
     AutoEdgeMetrics, AutoEdgeMetricsSnapshot, CausalEdgeMetrics, CausalEdgeMetricsSnapshot,
     CausalSkipReason, ConfidenceSweepMetrics, ConfidenceSweepMetricsSnapshot, ExtractorItemKind,
     ExtractorMetrics, ExtractorMetricsSnapshot, ForgetCascadeMetrics, ForgetCascadeMetricsSnapshot,
-    IdempotencyOutcome, LlmCacheMetrics, LlmCacheMetricsSnapshot, LlmCacheModelCounts,
-    LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot, QueryMetrics,
-    QueryMetricsSnapshot, QueryOutcome, ResolverOutcome, RetrieverKind, RetrieverMetrics,
-    RetrieverMetricsSnapshot, SchemaMigrationMetrics, SchemaMigrationMetricsSnapshot,
-    StatementEmbedMetrics, StatementEmbedMetricsSnapshot, SubmitOutcome, TemporalEdgeMetrics,
-    TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind, TierStatus, WorkerBucketSnapshot,
-    WorkerHistogram, WorkerHistogramSnapshot, WriteStage, WriteStageMetrics,
-    WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot, ITEM_KIND_LABELS,
-    QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
+    IdempotencyOutcome, LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot,
+    QueryMetrics, QueryMetricsSnapshot, QueryOutcome, ResolverOutcome, RetrieverKind,
+    RetrieverMetrics, RetrieverMetricsSnapshot, SchemaMigrationMetrics,
+    SchemaMigrationMetricsSnapshot, StatementEmbedMetrics, StatementEmbedMetricsSnapshot,
+    SubmitOutcome, TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind,
+    TierStatus, WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, WriteStage,
+    WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
+    ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
 pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
@@ -299,6 +297,7 @@ mod tests {
         impl WriterHandle for NopWriter {
             fn reserve_memory_id<'a>(
                 &'a self,
+                _namespace: brain_core::NamespaceId,
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<

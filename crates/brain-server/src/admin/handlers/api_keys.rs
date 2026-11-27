@@ -2,11 +2,17 @@
 //!
 //! Three actions:
 //!
-//! - `POST /v1/api-keys` — mint a key. Body is JSON with `space_id`,
-//!   `namespace`, `permissions` (string array or `u32` bitfield), and
+//! - `POST /v1/api-keys` — mint a key. Body is JSON with exactly one of
+//!   `space` / `space_id_hex`, plus `namespace`, `permissions` (string array
+//!   or `u32` bitfield), and
 //!   optional `user_id` / `org_id` (both reserved audit tags, default
-//!   all-zero). Minting interns the namespace and binds the space +
-//!   permissions. The reply carries the raw secret once — never again.
+//!   all-zero). Minting binds the namespace name, the space and the
+//!   permissions onto the key row; it does NOT intern the namespace. The
+//!   interned `NamespaceId` is allocated on the key's first dispatched
+//!   operation — not at mint, and not at AUTH: a connection can hand back
+//!   diagnostics naming this namespace while the shard's metadata store
+//!   still has no row for it. The reply carries the raw secret
+//!   once — never again.
 //! - `GET /v1/api-keys?space=…` — list keys for the given space.
 //! - `DELETE /v1/api-keys/<hex>` — revoke a key by hex key-hash.
 //!
@@ -37,8 +43,12 @@ struct MintBody {
     /// 32 hex chars; optional. All-zero when omitted.
     #[serde(default)]
     user_id_hex: Option<String>,
-    /// 32 hex chars = 16 bytes.
-    space_id_hex: String,
+    /// Structured space string; mutually exclusive with `space_id_hex`.
+    #[serde(default)]
+    space: Option<String>,
+    /// 32 hex chars = 16 bytes; mutually exclusive with `space`.
+    #[serde(default)]
+    space_id_hex: Option<String>,
     /// Schema namespace ("acme", "brain", …).
     namespace: String,
     /// Either a list of named permissions or a raw `u32` bitfield.
@@ -84,6 +94,7 @@ impl PermissionsSpec {
                         "ADMIN" => bits::ADMIN,
                         "ACT_AS" => bits::ACT_AS,
                         "LLM_CREDENTIAL" => bits::LLM_CREDENTIAL,
+                        "RESOLVE" => bits::RESOLVE,
                         "STANDARD_SPACE" => bits::STANDARD_SPACE,
                         "READ_ONLY" => bits::READ_ONLY,
                         "READ_WRITE" => bits::READ_WRITE,
@@ -177,7 +188,11 @@ async fn mint(
         },
         None => [0u8; 16],
     };
-    let space_id = match parse_16(&parsed.space_id_hex) {
+    let space_id = match resolve_space_id(
+        &parsed.namespace,
+        parsed.space.as_deref(),
+        parsed.space_id_hex.as_deref(),
+    ) {
         Ok(b) => b,
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
     };
@@ -347,6 +362,30 @@ fn parse_16(s: &str) -> Result<[u8; 16], String> {
     decode_hex_bytes::<16>(s).map_err(|msg| msg + "\n")
 }
 
+fn resolve_space_id(
+    namespace: &str,
+    space: Option<&str>,
+    space_id_hex: Option<&str>,
+) -> Result<[u8; 16], String> {
+    let space_id =
+        match (space, space_id_hex) {
+            (Some(_), Some(_)) => return Err(
+                "space and space_id_hex conflict: exactly one must be present (both provided)\n"
+                    .into(),
+            ),
+            (None, None) => return Err(
+                "space and space_id_hex conflict: exactly one must be present (neither provided)\n"
+                    .into(),
+            ),
+            (Some(space), None) => brain_core::SpaceId::derive_from_string(namespace, space).into(),
+            (None, Some(space_id_hex)) => parse_16(space_id_hex)?,
+        };
+    if space_id == [0u8; 16] {
+        return Err("nil space id is reserved and a key must name a real space\n".into());
+    }
+    Ok(space_id)
+}
+
 fn parse_32(s: &str) -> Result<[u8; 32], String> {
     decode_hex_bytes::<32>(s).map_err(|msg| msg + "\n")
 }
@@ -454,6 +493,7 @@ mod tests {
         ("ADMIN", bits::ADMIN),
         ("ACT_AS", bits::ACT_AS),
         ("LLM_CREDENTIAL", bits::LLM_CREDENTIAL),
+        ("RESOLVE", bits::RESOLVE),
     ];
 
     #[test]
@@ -473,8 +513,11 @@ mod tests {
         // Walks the bit space rather than a hand-kept list: a bit added to
         // `bits` but not to the mint cannot hide behind this test.
         let named: u32 = NAMED_BITS.iter().fold(0, |acc, (_, b)| acc | b);
-        let coverable = bits::FULL | bits::ACT_AS | bits::LLM_CREDENTIAL;
-        let unreachable = coverable & !named;
+        // Every bit the engine defines, not a hand-kept union of bundles: the
+        // stale duplicate `FULL | ACT_AS | LLM_CREDENTIAL` is exactly why
+        // `RESOLVE` could be added to `bits` and stay unreachable through the
+        // documented mint route without this test noticing.
+        let unreachable = bits::ALL & !named;
         assert_eq!(
             unreachable, 0,
             "permission bits in no bundle and reachable by no name: {unreachable:#x}. \
@@ -487,6 +530,44 @@ mod tests {
         let spec = PermissionsSpec::Names(vec!["TELEPORT".to_string()]);
         let err = spec.resolve().expect_err("unknown names must not mint");
         assert!(err.contains("TELEPORT"), "{err}");
+    }
+
+    #[test]
+    fn nil_space_id_is_refused_at_mint() {
+        let err = resolve_space_id("acme", None, Some("00000000000000000000000000000000"))
+            .expect_err("the nil space id is reserved");
+        assert!(
+            err.contains("nil space id is reserved") && err.contains("real space"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn space_and_space_id_hex_cannot_both_be_present() {
+        let err = resolve_space_id(
+            "acme",
+            Some("support"),
+            Some("01010101010101010101010101010101"),
+        )
+        .expect_err("the two space forms conflict");
+        assert!(err.contains("space and space_id_hex conflict"), "{err}");
+        assert!(err.contains("both provided"), "{err}");
+    }
+
+    #[test]
+    fn one_space_form_is_required() {
+        let err = resolve_space_id("acme", None, None).expect_err("a key must name a space");
+        assert!(err.contains("space and space_id_hex conflict"), "{err}");
+        assert!(err.contains("neither provided"), "{err}");
+    }
+
+    #[test]
+    fn space_string_derives_the_same_id_as_space_id() {
+        let namespace = "acme";
+        let space = "support";
+        let expected: [u8; 16] = brain_core::SpaceId::derive_from_string(namespace, space).into();
+        let actual = resolve_space_id(namespace, Some(space), None).expect("space derives");
+        assert_eq!(actual, expected);
     }
 
     #[test]

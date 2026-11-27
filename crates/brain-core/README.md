@@ -27,7 +27,7 @@ a pure value type — no I/O, no async, no runtime dependency
 | `edges` | Typed-graph edge model: `Edge`, `EdgeKind`, `NodeRef`, and their refs. |
 | `resolution` | The pieces the live resolver in `brain-extractors` reuses: trigram extraction + Jaccard similarity, noisy-OR confidence aggregation with kind-specific decay, and `is_non_referential_surface`. |
 | `error` | The stable `Error` / `Result` taxonomy used workspace-wide. |
-| `retrieval_config` / `precision_config` | `RetrievalTuning` and `PrecisionTuning` — the tuning records the read path is handed. |
+| `retrieval_config` | `RetrievalTuning` — the tuning record the read path is handed. |
 | `migration` | Migration plan/item/summary descriptors. |
 | `worker_state` | Background-worker bookkeeping: backfill ranges, progress, priority. |
 

@@ -457,7 +457,7 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             let removed_id = {
                 let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
-                let guard = idx.remove(&("brain:gliner", SPACE_BASE)).unwrap().unwrap();
+                let guard = idx.remove(&(SPACE_BASE, "brain:gliner")).unwrap().unwrap();
                 guard.value()
             };
             {
@@ -584,6 +584,7 @@ mod tests {
     #[test]
     fn reopen_backfills_missing_entity_types() {
         use crate::tables::entity_type::ENTITY_TYPES_TABLE;
+        use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
         use redb::ReadableTable;
 
         let dir = tempfile::tempdir().unwrap();
@@ -592,10 +593,13 @@ mod tests {
             let db = Database::create(&path).unwrap();
             seed_system_schema(&db).unwrap();
 
-            // Simulate a stale seed: wipe every entity-type row while
-            // leaving the active schema-version row intact, so the next
-            // open takes the reconcile (Some(version)) branch with an
-            // empty entity-type table.
+            // Simulate a stale seed: wipe every entity-type row and the
+            // relation types alongside them, leaving the active
+            // schema-version row intact, so the next open takes the
+            // reconcile (Some(version)) branch with an empty entity-type
+            // table. A relation type records the entity types its endpoints
+            // are constrained to, so the two registries are one set — a seed
+            // missing the nouns is missing the edges declared over them too.
             let wtxn = db.begin_write().unwrap();
             {
                 let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
@@ -604,12 +608,46 @@ mod tests {
                     t.remove(&k).unwrap();
                 }
             }
+            {
+                let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+                let keys: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
+                for k in keys {
+                    t.remove(&k).unwrap();
+                }
+            }
+            {
+                let mut t = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
+                let keys: Vec<(String, [u8; 16])> = t
+                    .iter()
+                    .unwrap()
+                    .map(|e| {
+                        let (k, _) = e.unwrap();
+                        let (space, qname) = k.value();
+                        (qname.to_string(), space)
+                    })
+                    .collect();
+                for (qname, space) in keys {
+                    t.remove(&(space, qname.as_str())).unwrap();
+                }
+            }
             wtxn.commit().unwrap();
 
-            // Confirm the table really is empty before reopen.
+            // Confirm both registries really are empty before reopen.
             let rtxn = db.begin_read().unwrap();
             let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
             assert_eq!(t.iter().unwrap().count(), 0, "precondition: types wiped");
+            let rt = rtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+            assert_eq!(
+                rt.iter().unwrap().count(),
+                0,
+                "precondition: relation types wiped"
+            );
+            let rt_idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
+            assert_eq!(
+                rt_idx.iter().unwrap().count(),
+                0,
+                "precondition: relation-type qname index wiped"
+            );
         }
 
         // Reopen takes the reconcile branch and must back-fill.

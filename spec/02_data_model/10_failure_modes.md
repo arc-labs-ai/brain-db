@@ -31,7 +31,7 @@ This file lists the things that can go wrong at the data-model level — corrupt
 
 **Failure mode.** An operation in agent A's session references a `MemoryId` belonging to agent B.
 
-**Detection.** A `MemoryId` is an enumerable packed integer, so routing alone is not a wall: the owner check is made authoritatively against the stored row's own owner scope, inside the same transaction as the operation. The space id is the complete tenant key — it folds the namespace, so a request from a foreign namespace always resolves to a disjoint space id.
+**Detection.** A `MemoryId` is an enumerable packed integer, so routing alone is not a wall: the owner check is made authoritatively against the stored row's own owner scope, inside the same transaction as the operation. Ownership is the pair `(namespace_id, space_id)`: the all-zero base space id is byte-identical across namespaces, so a foreign namespace is not necessarily separated by the space id alone.
 
 **Response.** A row owned by someone else is treated exactly as a missing one. Reads answer `MemoryNotFound`, and the lenient writes answer as they would for an absent memory — `FORGET` reports a no-op success rather than an error.
 

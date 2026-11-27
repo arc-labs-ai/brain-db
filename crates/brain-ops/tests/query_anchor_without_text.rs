@@ -64,10 +64,14 @@ fn build_ctx() -> OpsContext {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
+        embedder,
+        shared,
+        hnsw_writer,
+        metadata.clone(),
+        tempdir.path(),
+    );
     let ctx = ops_context_for_tests(executor, tempdir.path());
     // The context holds paths into the tempdir for the life of the test.
     std::mem::forget(tempdir);
@@ -78,7 +82,7 @@ fn caller() -> RequestCaller {
     RequestCaller::from_scope(
         brain_core::SpaceId(uuid::Uuid::from_bytes(SPACE)),
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         "acme".to_string(),
         brain_metadata::api_keys::bits::FULL,
     )

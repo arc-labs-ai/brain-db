@@ -21,6 +21,28 @@ use brain_metadata::MetadataDb;
 use parking_lot::RwLock;
 use tempfile::TempDir;
 
+/// The key source these tests name entities under: a fixed name-tag key, so a
+/// tag computed in one transaction matches one computed in the next, plus the
+/// fixture subject's data key.
+fn keys() -> brain_metadata::tables::entity_mention::InMemoryEntityKeys {
+    brain_metadata::tables::entity_mention::fixture_entity_keys()
+}
+
+/// The subject every surface form in these tests is attributed to, with the
+/// keys that read what it wrote. An entity row holds no name: every spelling
+/// is a mention sealed under one subject's data key, so a resolver pass names
+/// a subject or it records nothing.
+fn mctx(
+    k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys,
+) -> brain_extractors::resolver::MentionContext<'_> {
+    brain_extractors::resolver::MentionContext {
+        keys: k,
+        subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        session: brain_core::SessionId::DEFAULT,
+        memory_id: brain_core::MemoryId::from_raw(1),
+    }
+}
+
 /// Fixed (namespace, space) scope for resolver tests.
 fn test_scope() -> brain_metadata::RowScope {
     brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
@@ -137,6 +159,7 @@ fn resolve_and_publish(
     let mut staged = StagedEntityVectors::new();
     let res = resolve_or_create_with_deps(
         wtxn,
+        &mctx(&keys()),
         scope,
         surface_form,
         entity_type_qname,
@@ -168,7 +191,17 @@ fn seed_entity(
         NOW,
     );
     let wtxn = db.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &ent).unwrap();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &keys(),
+        test_scope(),
+        &ent,
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        brain_core::SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     hnsw.write().insert(id, &vector).unwrap();
     id
@@ -216,7 +249,7 @@ fn tier_embedding_resolves_near_paraphrase_and_writes_alias() {
     assert_eq!(res.tier, ResolutionTier::Embedding);
 
     let rtxn = db.read_txn().unwrap();
-    let got = entity_get(&rtxn, target_id).unwrap().unwrap();
+    let got = entity_get(&rtxn, &keys(), target_id).unwrap().unwrap();
     assert!(
         got.aliases.iter().any(|a| a == "Stripe Payments"),
         "alias not written; got {:?}",

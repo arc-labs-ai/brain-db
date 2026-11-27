@@ -80,6 +80,9 @@ fn predicate(out: &mut String, p: &PredicateDef) {
     if let Some(v) = p.stateful {
         out.push_str(&format!("    stateful: {v}\n"));
     }
+    if p.volatile {
+        out.push_str("    volatile: true\n");
+    }
     if let Some(d) = &p.description {
         out.push_str(&format!("    description: {}\n", string_lit(d)));
     }
@@ -99,6 +102,9 @@ fn relation_type(out: &mut String, r: &RelationTypeDef) {
     ));
     if r.symmetric {
         out.push_str("    symmetric: true\n");
+    }
+    if let Some(tier) = r.hierarchy {
+        out.push_str(&format!("    hierarchy: {}\n", tier.as_str()));
     }
     if !r.properties.is_empty() {
         out.push_str("    properties {\n");

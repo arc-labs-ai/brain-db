@@ -6,9 +6,8 @@
 
 use thiserror::Error;
 
-/// The vector dimension used throughout v1: BGE-small-en-v1.5 produces
-/// 384-dim L2-normalised vectors.
-pub const VECTOR_DIM: usize = 384;
+/// Lanes in an indexed vector, from [`brain_core::VECTOR_DIM`].
+pub const VECTOR_DIM: usize = brain_core::VECTOR_DIM;
 
 /// Maximum graph layer count passed to `hnsw_rs::Hnsw::new`. HNSW theory
 /// says `max_layer ≥ log_M(N)`. At M=16 and N=10M (the per-shard

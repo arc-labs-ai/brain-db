@@ -1,6 +1,6 @@
 //! `HnswIndex` — full-precision HNSW over memory embeddings.
 //!
-//! Stores the 384-dim BGE-small vectors directly in the graph under
+//! Stores the 1024-dim vectors directly in the graph under
 //! cosine distance. Mirrors [`crate::entity_hnsw::EntityHnswIndex`] and
 //! [`crate::statement_hnsw::StatementHnswIndex`].
 //!
@@ -71,10 +71,23 @@ impl From<IdMapError> for HnswError {
 impl HnswIndex {
     /// Build a fresh empty index with the given parameters.
     pub fn new(params: IndexParams) -> Result<Self, HnswError> {
+        Self::with_capacity_hint(params, DEFAULT_CAPACITY_HINT)
+    }
+
+    /// Build a fresh empty index pre-sized for `capacity_hint` vectors.
+    ///
+    /// The hint sizes `hnsw_rs`' internal tables only. It caps nothing: any
+    /// number of vectors may be inserted whatever the hint said, and a hint of
+    /// zero is accepted. A caller that knows its corpus size passes it so a
+    /// large build does not grow those tables repeatedly.
+    pub fn with_capacity_hint(
+        params: IndexParams,
+        capacity_hint: usize,
+    ) -> Result<Self, HnswError> {
         params.validate()?;
         let inner = Hnsw::<f32, DistCosine>::new(
             params.m,
-            DEFAULT_CAPACITY_HINT,
+            capacity_hint,
             MAX_LAYER,
             params.ef_construction,
             DistCosine,
@@ -318,7 +331,7 @@ impl HnswIndex {
 mod tests {
     use super::*;
 
-    /// Build a normalized 384-dim vector with a single "1.0" peak at
+    /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM`, matching the entity/statement HNSW
     /// fixtures (BGE outputs are L2-normalised; one-hot approximates it).
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
@@ -457,6 +470,45 @@ mod tests {
                 "ef_factor={bad} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn capacity_hinted_index_inserts_and_searches() {
+        let mut idx = HnswIndex::with_capacity_hint(IndexParams::default(), 4096).unwrap();
+        for n in 1..=40u64 {
+            idx.insert(mid(n), &graded(n as usize)).unwrap();
+        }
+        assert_eq!(idx.len(), 40);
+        let hits = idx.search_all(&graded(1), 10, None);
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].0, mid(1));
+        assert_distinct_and_ordered(&hits);
+    }
+
+    /// The hint carries no correctness weight: an index built with a hint of
+    /// zero still accepts inserts and still answers searches, so a caller that
+    /// cannot size its corpus is never wrong to pass what it has.
+    #[test]
+    fn a_zero_capacity_hint_still_inserts_and_searches() {
+        let mut idx = HnswIndex::with_capacity_hint(IndexParams::default(), 0).unwrap();
+        for n in 1..=8u64 {
+            idx.insert(mid(n), &graded(n as usize)).unwrap();
+        }
+        let hits = idx.search_all(&graded(1), 3, None);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].0, mid(1));
+    }
+
+    #[test]
+    fn capacity_hinted_index_validates_params() {
+        let err = HnswIndex::with_capacity_hint(
+            IndexParams {
+                ef_factor: 0,
+                ..IndexParams::default()
+            },
+            4096,
+        );
+        assert!(matches!(err, Err(HnswError::InvalidParams(..))));
     }
 
     /// THE CORRECTNESS FIX. The search over-fetches (`OVER_FACTOR * k`) so

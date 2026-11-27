@@ -84,11 +84,11 @@ pub const MAX_BRIDGE_WORKER_THREADS: usize = 2;
 
 /// Bytes one write record is budgeted at in the WAL group-commit batch.
 ///
-/// The dominant write record is an encode payload: a 384-element `f32` vector
-/// contributes 1536 bytes, with the memory text, the response payload, inline
-/// edges, a 32-byte record header and a footer on top. Four KiB is one page
-/// and sits above that vector-plus-framing floor while staying honest about
-/// the text.
+/// The dominant write record is an encode payload: a 1024-element `f32` vector
+/// contributes 4096 bytes, with the memory text, the response payload, inline
+/// edges, a 32-byte record header and a footer on top. Four KiB is one page.
+/// The figure sizes admission, not the record: a record larger than the budget
+/// still commits, it only shares its batch with fewer others.
 pub const WAL_RECORD_BUDGET_BYTES: usize = 4 * 1024;
 
 /// The group-commit batch budget a shard runs with when the operator sets

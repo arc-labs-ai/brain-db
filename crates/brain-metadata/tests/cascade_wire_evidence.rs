@@ -24,7 +24,7 @@ use brain_metadata::cascade::{cascade_forget_to_statements, cascade_revert_forge
 use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 use brain_metadata::DeclScope;
 use brain_metadata::{
-    entity_put, normalize_name, predicate_intern, statement_create, MetadataDb, RowScope,
+    entity_put_named, normalize_name, predicate_intern, statement_create, MetadataDb, RowScope,
 };
 
 /// One wall-clock for create, forget and revert, so per-entry decay is
@@ -50,10 +50,10 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -61,6 +61,10 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        NOW,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -87,7 +91,7 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
 
 fn memory_ids(n: usize) -> Vec<MemoryId> {
     (0..n)
-        .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
+        .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
         .collect()
 }
 
@@ -98,6 +102,7 @@ fn wire_evidence(ids: &[MemoryId]) -> EvidenceRef {
         .iter()
         .map(|m| EvidenceEntry {
             memory_id: *m,
+            writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::from(0),
@@ -118,6 +123,9 @@ fn create_wire_written_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId {
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text("asserted over http".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         CALLER_CONFIDENCE,
         wire_evidence(ids),
         ExtractorId::from(0),
@@ -245,10 +253,17 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
         .enumerate()
         .map(|(i, m)| {
             if i == 0 {
-                EvidenceEntry::from_parts(*m, CALLER_CONFIDENCE, NOW, ExtractorId::from(0))
+                EvidenceEntry::from_parts(
+                    *m,
+                    brain_core::WriterIdentity::from_key_id(1),
+                    CALLER_CONFIDENCE,
+                    NOW,
+                    ExtractorId::from(0),
+                )
             } else {
                 EvidenceEntry {
                     memory_id: *m,
+                    writer: brain_core::WriterIdentity::from_key_id(1),
                     confidence_milli: 0,
                     timestamp_unix_nanos: 0,
                     extractor_id: ExtractorId::from(0),
@@ -263,6 +278,9 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text("asserted over http".into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         CALLER_CONFIDENCE,
         EvidenceRef::inline_from_slice(&entries),
         ExtractorId::from(0),
@@ -311,3 +329,11 @@ fn forgetting_one_of_three_mixed_citations_recomputes_over_the_survivors() {
         row.confidence,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

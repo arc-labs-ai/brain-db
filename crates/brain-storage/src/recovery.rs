@@ -5,9 +5,43 @@
 //! - An already-opened [`ArenaFile`] for the shard.
 //! - The WAL directory.
 //! - The shard's storage UUID.
-//! - A [`MetadataSink`] implementation (the redb-backed real impl lives
-//!   in `brain-metadata`; an in-memory [`InMemoryMetadataSink`] is
+//! - A [`RecoverySinks`] implementation: the stores to replay into, one per
+//!   namespace plus the shard store (the redb-backed real [`MetadataSink`]
+//!   lives in `brain-metadata`; an in-memory [`RoutedInMemorySinks`] is
 //!   provided here for tests).
+//!
+//! ## A record is replayed into the store that owns its namespace
+//!
+//! Every tenant read resolves through the per-namespace store, and a live write
+//! applies to the record's own namespace. A replay that rebuilt those rows into
+//! the shard-root store would rebuild them into a file no tenant read consults:
+//! the rows would be present, the read would find nothing, and nothing would
+//! report an error. So the driver asks each record which namespace owns it and
+//! routes the apply to that namespace's store.
+//!
+//! Routing is by namespace, which is why a record has to name one. Most name it
+//! in a `namespace_id` field; the rest carry it in the high 32 bits of their
+//! `MemoryId`; an opaque phase body carries it inside the body, which this crate
+//! cannot decode, so [`RecoverySinks::phase_body_namespace`] reads it.
+//!
+//! Where a record carries both, the FIELD routes it and the two need not agree.
+//! They are different facts: the field is the tenant that issued the write, the
+//! id names the row the write targets. A record naming another tenant's row is
+//! exactly the case where they differ on purpose — it routes to the issuer's
+//! store, finds no such row there, and is refused by the apply path, which is
+//! the refusal the write path already made. Treating the difference as
+//! corruption instead would abort a boot over a record the log is required to
+//! contain: a replay failure caused by the record's own illegality is a skip,
+//! not an error.
+//!
+//! A namespace this shard does not own is a **refusal**, never a fallback to the
+//! shard store. An absent row in the wrong store is indistinguishable from a
+//! namespace that simply has no rows yet, and that is exactly the distinction
+//! that decides whether a replay overwrites live data.
+//!
+//! The arena is NOT routed. One arena file per shard, one slot cursor above
+//! every slot the shard ever assigned, so a slot index means the same thing in
+//! every namespace on the shard.
 //!
 //! The driver:
 //!
@@ -17,23 +51,40 @@
 //! 4. Maintains a TXN buffer: records between
 //!    `TXN_BEGIN` and the matching `TXN_COMMIT` are queued; `COMMIT`
 //!    flushes them; `ABORT` or end-of-WAL with no commit discards them.
-//! 5. For each applied record, writes the slot to the arena (vector +
-//!    metadata) and calls `sink.apply`.
+//! 5. For each applied record, writes the slot's METADATA to the arena — no
+//!    payload, see below — and calls `sink.apply`.
 //! 6. Rebuilds the slot allocator from the post-replay arena.
+//!
+//! ## The arena holds no payload
+//!
+//! An `Encode` record's embedding is SEALED — the encode path seals it before
+//! the append — so there is no plaintext vector here to copy, and recovery
+//! does not put ciphertext into a fixed-width `f32` slot either. It writes
+//! occupancy, the slot version, the embedding-model fingerprint and the
+//! timestamps, and nothing else.
+//!
+//! The same holds for `Consolidate` and `MigrateEmbedding`, whose records do
+//! still carry plaintext vectors: the arena is one file inside one snapshot
+//! set, so one plaintext vector from any record kind would make the claim
+//! false. A replayed memory's embedding is read from the sealed by-id row in
+//! the metadata store, which is where every index rebuild reads it.
 //!
 //! Returns a [`RecoveryReport`] and the rebuilt [`SlotAllocator`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use brain_core::TxnId;
+use brain_core::{NamespaceId, TxnId};
 
 use crate::arena::allocator::SlotAllocator;
 use crate::arena::file::{ArenaFile, ArenaGrowError};
-use crate::arena::slot::{flags, VECTOR_DIM};
+use crate::arena::slot::flags;
+use crate::wal::kinds::WalRecordKind;
 use crate::wal::payload::{
     ConsolidatePayload, EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload,
-    ReclaimPayload, WalPayload, WalPayloadError,
+    PhaseBodyRecord, ReclaimPayload, WalPayload, WalPayloadError,
 };
 use crate::wal::reader::{DecodeFailure, WalReadError, WalReader};
 use crate::wal::record::{WalRecord, FLAG_SUBSCRIBE_EVENT};
@@ -60,12 +111,76 @@ pub trait MetadataSink {
     /// nanos), threaded through so sinks can populate timestamped
     /// metadata rows (e.g. `CheckpointMeta.completed_at_unix_nanos`)
     /// without buffering record state externally.
+    ///
+    /// `&self`, because recovery holds a sink per namespace and resolves one
+    /// per record from a shared cache of open stores. An exclusive borrow
+    /// would make a store reachable through only one record at a time and
+    /// put the routing decision back in the caller's hands.
     fn apply(
-        &mut self,
+        &self,
         lsn: u64,
         timestamp_ns: u64,
         payload: &WalPayload,
     ) -> Result<(), MetadataSinkError>;
+}
+
+/// Why a record could not be routed to a store.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum SinkRouteError {
+    /// No namespace with this id is registered on this shard. Refused rather
+    /// than defaulted: the shard store would accept these rows and no tenant
+    /// read would ever see them.
+    #[error("no namespace {0} is registered on this shard")]
+    UnknownNamespace(u32),
+
+    /// The namespace is registered and its store would not open.
+    #[error("the store for namespace {namespace} would not open: {reason}")]
+    StoreUnavailable { namespace: u32, reason: String },
+
+    /// A phase body did not yield the namespace it was written under.
+    #[error("the phase body of record kind 0x{kind:02X} names no readable namespace: {reason}")]
+    UnreadableBody { kind: u8, reason: String },
+}
+
+/// The stores recovery replays into.
+///
+/// One per namespace, plus the shard store for the shard-level records. The
+/// implementation owns the open-store cache: redb holds an exclusive lock per
+/// file, so a namespace's store must be opened exactly once per process and
+/// shared, never reopened per record.
+pub trait RecoverySinks {
+    /// The LSN through which every store on this shard is durable. One number,
+    /// not one per store: the checkpoint that publishes it is shard-level and
+    /// its `durable_lsn` is the writer's redb-committed watermark across every
+    /// store, so a record at or below it is committed wherever it belongs.
+    fn durable_lsn(&self) -> u64;
+
+    /// The store that owns `namespace`'s rows — the one a tenant read of that
+    /// namespace resolves through.
+    ///
+    /// # Errors
+    /// Refuses a namespace this shard does not own, and refuses a store that
+    /// will not open. Never answers with another store.
+    fn namespace_sink(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError>;
+
+    /// The shard-level store: the checkpoint rows and the LSN watermark a boot
+    /// must read before it knows which namespaces exist.
+    fn shard_sink(&self) -> Arc<dyn MetadataSink>;
+
+    /// The namespace a phase body was written under.
+    ///
+    /// The body is opaque to this crate — it is the rkyv encoding of a row
+    /// type this crate does not depend on — so the implementation decodes it.
+    /// Every phase body carries its namespace in the clear for exactly this
+    /// reason.
+    ///
+    /// # Errors
+    /// Refuses a body whose namespace cannot be read, rather than guessing one.
+    fn phase_body_namespace(&self, record: &PhaseBodyRecord)
+        -> Result<NamespaceId, SinkRouteError>;
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -79,34 +194,75 @@ pub enum MetadataSinkError {
 /// In-process test sink — records every `(lsn, payload)` pair, deduping
 /// by LSN. Useful for unit tests; the real impl lives in `brain-metadata`.
 pub struct InMemoryMetadataSink {
-    by_lsn: BTreeMap<u64, WalPayload>,
-    durable_lsn: u64,
+    by_lsn: Mutex<BTreeMap<u64, WalPayload>>,
+    durable_lsn: AtomicU64,
+    /// LSNs whose payload this sink reports as unopenable. The real store does
+    /// this per class when a subject's data key is gone: it rebuilds what it
+    /// can, leaves out what it cannot re-seal, and names the LSN. Nothing
+    /// aborts, because one erased subject must not make a shard unbootable.
+    refuse_payload: Mutex<Vec<u64>>,
+    /// The LSNs this sink actually refused a payload for, in replay order.
+    refused: Mutex<Vec<u64>>,
 }
 
 impl InMemoryMetadataSink {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            by_lsn: BTreeMap::new(),
-            durable_lsn: 0,
+            by_lsn: Mutex::new(BTreeMap::new()),
+            durable_lsn: AtomicU64::new(0),
+            refuse_payload: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
         }
     }
 
     #[must_use]
     pub fn with_durable_lsn(lsn: u64) -> Self {
         Self {
-            by_lsn: BTreeMap::new(),
-            durable_lsn: lsn,
+            by_lsn: Mutex::new(BTreeMap::new()),
+            durable_lsn: AtomicU64::new(lsn),
+            refuse_payload: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn set_durable_lsn(&mut self, lsn: u64) {
-        self.durable_lsn = lsn;
+    /// Report the payload of the record at `lsn` as unopenable when it
+    /// replays. The record still applies; its payload is left out.
+    pub fn refuse_payload_at_lsn(&self, lsn: u64) {
+        self.refuse_payload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(lsn);
+    }
+
+    /// The LSNs whose payloads this sink refused.
+    #[must_use]
+    pub fn refused_payloads(&self) -> Vec<u64> {
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_durable_lsn(&self, lsn: u64) {
+        self.durable_lsn.store(lsn, Ordering::Release);
     }
 
     #[must_use]
-    pub fn applied(&self) -> &BTreeMap<u64, WalPayload> {
-        &self.by_lsn
+    pub fn applied(&self) -> BTreeMap<u64, WalPayload> {
+        self.by_lsn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How many records this sink applied.
+    #[must_use]
+    pub fn applied_count(&self) -> usize {
+        self.by_lsn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 }
 
@@ -118,24 +274,187 @@ impl Default for InMemoryMetadataSink {
 
 impl MetadataSink for InMemoryMetadataSink {
     fn durable_lsn(&self) -> u64 {
-        self.durable_lsn
+        self.durable_lsn.load(Ordering::Acquire)
     }
 
     fn apply(
-        &mut self,
+        &self,
         lsn: u64,
         _timestamp_ns: u64,
         payload: &WalPayload,
     ) -> Result<(), MetadataSinkError> {
+        // A payload that will not open leaves the record out and names the LSN,
+        // the way the real store leaves out a class it cannot re-seal. It does
+        // not fail the apply: the boot must complete.
+        if self
+            .refuse_payload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&lsn)
+        {
+            self.refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(lsn);
+            return Ok(());
+        }
         // BTreeMap::insert overwrites — idempotent on (lsn, payload).
-        self.by_lsn.insert(lsn, payload.clone());
-        // CHECKPOINT_END advances `durable_lsn`. The defensive `max`
+        self.by_lsn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(lsn, payload.clone());
+        // CHECKPOINT_END advances `durable_lsn`. The defensive `fetch_max`
         // guards against out-of-order replay (recovery iterates in LSN
         // order today, but a future caller might not).
         if let WalPayload::CheckpointEnd(p) = payload {
-            self.durable_lsn = self.durable_lsn.max(p.durable_lsn);
+            self.durable_lsn.fetch_max(p.durable_lsn, Ordering::AcqRel);
         }
         Ok(())
+    }
+}
+
+/// In-process [`RecoverySinks`] over [`InMemoryMetadataSink`]s — one per
+/// namespace, plus a shard sink. The test counterpart of the shard's real
+/// namespace-store resolver.
+///
+/// A namespace must be registered with [`Self::with_namespace`] before a record
+/// naming it replays. An unregistered namespace is refused, exactly as an
+/// unregistered namespace is refused against the real store: the whole point
+/// of routing is that a record whose home is unknown does not quietly land
+/// somewhere a tenant read will never look.
+pub struct RoutedInMemorySinks {
+    shard: Arc<InMemoryMetadataSink>,
+    by_namespace: Mutex<BTreeMap<u32, Arc<InMemoryMetadataSink>>>,
+    /// The namespace of a phase body, keyed by the body bytes the test wrote.
+    /// The real implementation decodes the body; a test states the answer.
+    phase_body_namespace: Mutex<BTreeMap<Vec<u8>, u32>>,
+}
+
+impl RoutedInMemorySinks {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shard: Arc::new(InMemoryMetadataSink::new()),
+            by_namespace: Mutex::new(BTreeMap::new()),
+            phase_body_namespace: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Sinks for one tenant: `namespace` registered, and the shard sink.
+    ///
+    /// For a fixture whose records all name one namespace and which asserts
+    /// WHAT replay applied rather than where. Every OTHER namespace is still
+    /// refused, which is the point — this is one registered tenant, not a
+    /// store that answers for any id.
+    ///
+    /// There is deliberately no `impl RecoverySinks for InMemoryMetadataSink`.
+    /// A single sink standing in for every namespace AND the shard is the
+    /// defect this routing removes, and as a blanket impl it would be the
+    /// shape every future test reached for first.
+    #[must_use]
+    pub fn for_namespace(namespace: u32) -> Self {
+        let sinks = Self::new();
+        let _ = sinks.with_namespace(namespace);
+        sinks
+    }
+
+    /// Register `namespace` and return its sink.
+    pub fn with_namespace(&self, namespace: u32) -> Arc<InMemoryMetadataSink> {
+        let mut map = self
+            .by_namespace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(namespace)
+                .or_insert_with(|| Arc::new(InMemoryMetadataSink::new())),
+        )
+    }
+
+    /// The sink of a namespace already registered, or `None`.
+    #[must_use]
+    pub fn namespace(&self, namespace: u32) -> Option<Arc<InMemoryMetadataSink>> {
+        self.by_namespace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&namespace)
+            .map(Arc::clone)
+    }
+
+    /// The shard-level sink.
+    #[must_use]
+    pub fn shard(&self) -> Arc<InMemoryMetadataSink> {
+        Arc::clone(&self.shard)
+    }
+
+    /// State the namespace a phase body with these exact bytes was written
+    /// under. Stands in for decoding the body.
+    pub fn with_phase_body(&self, body: Vec<u8>, namespace: u32) {
+        self.phase_body_namespace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(body, namespace);
+    }
+
+    /// Set the shard-level durable point every store is covered by.
+    pub fn set_durable_lsn(&self, lsn: u64) {
+        self.shard.set_durable_lsn(lsn);
+    }
+
+    /// Every record applied to any sink, keyed by LSN. For assertions about
+    /// what replay did at all, as distinct from where it put it.
+    #[must_use]
+    pub fn applied_everywhere(&self) -> BTreeMap<u64, WalPayload> {
+        let mut all = self.shard.applied();
+        for sink in self
+            .by_namespace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            all.extend(sink.applied());
+        }
+        all
+    }
+}
+
+impl Default for RoutedInMemorySinks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecoverySinks for RoutedInMemorySinks {
+    fn durable_lsn(&self) -> u64 {
+        self.shard.durable_lsn()
+    }
+
+    fn namespace_sink(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        self.namespace(namespace.raw())
+            .map(|sink| sink as Arc<dyn MetadataSink>)
+            .ok_or(SinkRouteError::UnknownNamespace(namespace.raw()))
+    }
+
+    fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+        Arc::clone(&self.shard) as Arc<dyn MetadataSink>
+    }
+
+    fn phase_body_namespace(
+        &self,
+        record: &PhaseBodyRecord,
+    ) -> Result<NamespaceId, SinkRouteError> {
+        self.phase_body_namespace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&record.body)
+            .copied()
+            .map(NamespaceId::from)
+            .ok_or_else(|| SinkRouteError::UnreadableBody {
+                kind: record.kind.as_u8(),
+                reason: "this fixture was not told which namespace wrote this body".into(),
+            })
     }
 }
 
@@ -163,18 +482,29 @@ pub enum RecoveryError {
         source: ArenaGrowError,
     },
 
-    #[error("vector dimension mismatch at LSN {lsn}: expected {expected}, got {found}")]
-    VectorDimMismatch {
-        lsn: u64,
-        expected: usize,
-        found: usize,
-    },
-
     #[error("metadata sink rejected record at LSN {lsn}: {source}")]
     SinkError {
         lsn: u64,
         #[source]
         source: MetadataSinkError,
+    },
+
+    /// The record could not be routed to the store that owns its rows.
+    ///
+    /// A refusal, not a skip and not a fallback. Rebuilding the row into the
+    /// shard store would make it present in a file no tenant read consults,
+    /// and a read of a namespace with no rows yet looks the same — which is
+    /// the distinction that decides whether a replay overwrites live data.
+    /// Skipping instead would drop an acknowledged write. A boot that stops is
+    /// recoverable; a boot that silently disagrees with the log is not.
+    #[error(
+        "record at LSN {lsn} cannot be routed to the store that owns its rows, so it is \
+         refused rather than rebuilt where no tenant read would find it: {source}"
+    )]
+    Routing {
+        lsn: u64,
+        #[source]
+        source: SinkRouteError,
     },
 
     #[error(
@@ -264,15 +594,16 @@ pub struct WalHoleDiscard {
 // recover().
 // ---------------------------------------------------------------------------
 
-/// Replay every WAL record under `wal_dir` onto `arena` and `sink`, then
-/// rebuild the slot allocator. See the module docs for the full algorithm.
+/// Replay every WAL record under `wal_dir` onto `arena` and, per record, onto
+/// the store in `sinks` that owns that record's namespace, then rebuild the
+/// slot allocator. See the module docs for the full algorithm.
 pub fn recover(
     arena: &mut ArenaFile,
     wal_dir: &Path,
     shard_uuid: [u8; 16],
-    sink: &mut dyn MetadataSink,
+    sinks: &dyn RecoverySinks,
 ) -> Result<(RecoveryReport, SlotAllocator), RecoveryError> {
-    let durable_lsn = sink.durable_lsn();
+    let durable_lsn = sinks.durable_lsn();
     let mut reader = WalReader::open(wal_dir, shard_uuid)?;
 
     let mut records_replayed: u64 = 0;
@@ -403,7 +734,7 @@ pub fn recover(
                     active_txn = None;
                     active_txn_expected = 0;
                     for (b_record, b_payload) in &buffered {
-                        apply(arena, sink, b_record, b_payload)?;
+                        apply(arena, sinks, b_record, b_payload)?;
                     }
                     records_replayed += buffered.len() as u64;
                     // Commit closes the txn: this is a clean boundary.
@@ -469,7 +800,7 @@ pub fn recover(
                     // until we see the matching commit.
                 }
                 _ => {
-                    apply(arena, sink, &record, &payload)?;
+                    apply(arena, sinks, &record, &payload)?;
                     records_replayed += 1;
                     advance_tail(
                         &reader,
@@ -567,17 +898,109 @@ fn advance_tail(
 
 fn apply(
     arena: &mut ArenaFile,
-    sink: &mut dyn MetadataSink,
+    sinks: &dyn RecoverySinks,
     record: &WalRecord,
     payload: &WalPayload,
 ) -> Result<(), RecoveryError> {
     apply_to_arena(arena, record, payload)?;
-    sink.apply(record.lsn.raw(), record.timestamp_ns, payload)
-        .map_err(|source| RecoveryError::SinkError {
-            lsn: record.lsn.raw(),
-            source,
-        })?;
+    let lsn = record.lsn.raw();
+    // The store is chosen before the apply, and a record that names no store
+    // this shard owns stops the boot here rather than landing anywhere.
+    let sink = resolve_sink(sinks, lsn, payload)?;
+    sink.apply(lsn, record.timestamp_ns, payload)
+        .map_err(|source| RecoveryError::SinkError { lsn, source })?;
     Ok(())
+}
+
+/// Where a record's rows belong, as the record itself states it.
+///
+/// `Body` is the one case this crate cannot answer: a phase body is the rkyv
+/// encoding of a row type this crate does not depend on, so the namespace is
+/// read by the caller's [`RecoverySinks::phase_body_namespace`].
+enum Home<'a> {
+    Namespace(NamespaceId),
+    Shard,
+    Body(&'a PhaseBodyRecord),
+}
+
+/// Read the namespace a record is routed by: the tenant that issued the write.
+///
+/// The `namespace_id` field is the authority wherever a record carries one,
+/// because it is the scope the write path ran under, and that is the store whose
+/// rows the issuer is entitled to touch. The namespace packed into a `MemoryId`
+/// names the row the record TARGETS, which is a different fact and may name
+/// another tenant; it is the routing authority only where the record carries no
+/// field of its own.
+fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryError> {
+    let _ = lsn;
+    match payload {
+        // The field: the issuing tenant, even when the id names another
+        // tenant's row. That record routes here and is refused by the apply
+        // path against the row's own stored scope, which is where the
+        // cross-tenant check belongs and already lives.
+        WalPayload::Encode(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::Forget(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::RestoreMemory(p) => Ok(Home::Namespace(p.namespace_id)),
+        // The field alone: an edge and a relation name node references, not one
+        // owning id, so the scope the write ran under is the only statement.
+        WalPayload::Link(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::Unlink(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::RelationLink(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::RelationSupersede(p) => Ok(Home::Namespace(p.new.namespace_id)),
+        WalPayload::RelationTombstone(p) => Ok(Home::Namespace(p.namespace_id)),
+        // The id alone: these records carry no scope field, and the namespace
+        // in the id is what makes the row they touch nameable at all.
+        WalPayload::Reclaim(p) => Ok(Home::Namespace(p.memory_id.namespace())),
+        WalPayload::Consolidate(p) => Ok(Home::Namespace(p.new_memory_id.namespace())),
+        WalPayload::UpdateKind(p) => Ok(Home::Namespace(p.memory_id.namespace())),
+        WalPayload::UpdateSession(p) => Ok(Home::Namespace(p.memory_id.namespace())),
+        WalPayload::MigrateEmbedding(p) => Ok(Home::Namespace(p.memory_id.namespace())),
+        // Shard-level state. A checkpoint's durable point covers every store on
+        // the shard and a transaction bracket only moves the LSN watermark, so
+        // neither belongs to a tenant.
+        WalPayload::CheckpointBegin(_)
+        | WalPayload::CheckpointEnd(_)
+        | WalPayload::TxnBegin(_)
+        | WalPayload::TxnCommit(_)
+        | WalPayload::TxnAbort(_) => Ok(Home::Shard),
+        // Two phase-body kinds carry no tenant row. An `Audit` entry and a
+        // `StageCompleted` change-feed notification both reach a sink only to
+        // keep the LSN watermark monotonic, and neither names a namespace to
+        // route on — so the shard store is where they belong by nature, not by
+        // default. (A `StageCompleted` record is normally dropped on its
+        // `FLAG_SUBSCRIBE_EVENT` before it ever reaches here; this arm is what
+        // makes an unflagged one routable rather than a refusal.)
+        WalPayload::PhaseBody(record)
+            if matches!(
+                record.kind,
+                WalRecordKind::Audit | WalRecordKind::StageCompleted
+            ) =>
+        {
+            Ok(Home::Shard)
+        }
+        // Every other body is a tenant row, and the namespace it was written
+        // under is inside the body. This crate does not depend on the row types
+        // the body encodes, so the caller reads it.
+        WalPayload::PhaseBody(record) => Ok(Home::Body(record)),
+    }
+}
+
+/// The store this record's rows belong in.
+fn resolve_sink(
+    sinks: &dyn RecoverySinks,
+    lsn: u64,
+    payload: &WalPayload,
+) -> Result<Arc<dyn MetadataSink>, RecoveryError> {
+    let namespace = match home_of(lsn, payload)? {
+        Home::Shard => return Ok(sinks.shard_sink()),
+        Home::Namespace(namespace) => namespace,
+        Home::Body(record) => sinks
+            .phase_body_namespace(record)
+            .map_err(|source| RecoveryError::Routing { lsn, source })?,
+    };
+    sinks
+        .namespace_sink(namespace)
+        .map_err(|source| RecoveryError::Routing { lsn, source })
 }
 
 fn apply_to_arena(
@@ -621,6 +1044,10 @@ fn apply_to_arena(
     }
 }
 
+/// Slot METADATA for a replayed ENCODE. No vector: the record's embedding is
+/// sealed, and the arena is inside the snapshot set, so a decrypted copy here
+/// would put a plaintext payload in every snapshot of every Active space. The
+/// embedding's durable home is the sealed by-id row in the metadata store.
 fn write_encoded_slot(
     arena: &mut ArenaFile,
     record: &WalRecord,
@@ -629,12 +1056,8 @@ fn write_encoded_slot(
     let lsn = record.lsn.raw();
     let slot_idx = p.memory_id.slot();
     ensure_slot_capacity(arena, slot_idx, lsn)?;
-    check_vector_dim(&p.vector, lsn)?;
 
     let slot = arena.slot_mut(slot_idx);
-    if !p.vector.is_empty() {
-        slot.vector.copy_from_slice(&p.vector);
-    }
     slot.metadata.slot_version = p.memory_id.version();
     slot.metadata.flags = flags::OCCUPIED;
     slot.metadata.embedding_model_fp_short = p.embedding_model_fp;
@@ -655,15 +1078,12 @@ fn mark_slot_tombstoned(
     let slot = arena.slot_mut(slot_idx);
     slot.set_flag(flags::TOMBSTONED, true);
     slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
-    // Hard forget: zero the vector and set HARD_FORGOTTEN. The ENCODE
-    // record for this memory is still in the WAL (it carries the
-    // plaintext vector for self-sufficient replay) and is replayed
-    // *before* this FORGET record, so it re-materializes the vector into
-    // the slot. Re-zeroing here is what makes hard forget hold across a
-    // crash + recovery — otherwise a recovered arena would resurrect the
-    // forgotten plaintext until the GC worker's wipe ran. Idempotent.
+    // Hard forget sets HARD_FORGOTTEN and nothing more. There is no arena
+    // vector left to wipe: no replay path writes one, so the slot's vector
+    // bytes are whatever the file was created with. The forgotten embedding
+    // lives in the sealed by-id row, which the hard-forget replay in the
+    // metadata sink removes.
     if p.mode == ForgetMode::Hard {
-        slot.vector = [0.0; VECTOR_DIM];
         slot.set_flag(flags::HARD_FORGOTTEN, true);
     }
     slot.refresh_crc();
@@ -693,12 +1113,11 @@ fn write_consolidated_slot(
     let lsn = record.lsn.raw();
     let slot_idx = p.new_memory_id.slot();
     ensure_slot_capacity(arena, slot_idx, lsn)?;
-    check_vector_dim(&p.vector, lsn)?;
 
+    // Metadata only. This record still carries a plaintext vector, and the
+    // arena is the one place it must not land: one plaintext vector from any
+    // record kind puts a payload back inside the snapshot set.
     let slot = arena.slot_mut(slot_idx);
-    if !p.vector.is_empty() {
-        slot.vector.copy_from_slice(&p.vector);
-    }
     slot.metadata.slot_version = p.new_memory_id.version();
     slot.metadata.flags = flags::OCCUPIED;
     slot.metadata.embedding_model_fp_short = p.embedding_model_fp;
@@ -708,6 +1127,9 @@ fn write_consolidated_slot(
     Ok(())
 }
 
+/// A re-embedding changes which model's vector space the slot names, and that
+/// fingerprint is metadata. The new vector itself is not copied here, for the
+/// same reason an ENCODE's is not.
 fn migrate_slot_vector(
     arena: &mut ArenaFile,
     record: &WalRecord,
@@ -716,11 +1138,7 @@ fn migrate_slot_vector(
     let lsn = record.lsn.raw();
     let slot_idx = p.memory_id.slot();
     ensure_slot_capacity(arena, slot_idx, lsn)?;
-    check_vector_dim(&p.new_vector, lsn)?;
     let slot = arena.slot_mut(slot_idx);
-    if !p.new_vector.is_empty() {
-        slot.vector.copy_from_slice(&p.new_vector);
-    }
     slot.metadata.embedding_model_fp_short = p.new_fingerprint;
     slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
     slot.refresh_crc();
@@ -759,17 +1177,6 @@ fn ensure_slot_capacity(
         })
 }
 
-fn check_vector_dim(vector: &[f32], lsn: u64) -> Result<(), RecoveryError> {
-    if !vector.is_empty() && vector.len() != VECTOR_DIM {
-        return Err(RecoveryError::VectorDimMismatch {
-            lsn,
-            expected: VECTOR_DIM,
-            found: vector.len(),
-        });
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -780,6 +1187,7 @@ fn check_vector_dim(vector: &[f32], lsn: u64) -> Result<(), RecoveryError> {
 mod tests {
     use super::*;
     use crate::arena::file::ArenaFile;
+    use crate::arena::slot::VECTOR_DIM;
     use crate::wal::kinds::WalRecordKind;
     use crate::wal::payload::{
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, ReclaimPayload, TxnBeginPayload,
@@ -824,24 +1232,113 @@ mod tests {
         p
     }
 
+    /// The tenant every fixture in this module writes under. A real namespace
+    /// rather than `SYSTEM`, because routing by namespace is the thing under
+    /// test and the system namespace is the one id that would also be present
+    /// in a store that held nothing.
+    const FIXTURE_NAMESPACE: u32 = 1;
+
+    /// The sinks a replay in this module routes through: one tenant store for
+    /// [`FIXTURE_NAMESPACE`] and the shard store.
+    ///
+    /// Most tests here assert WHAT replay applied rather than where, so
+    /// [`Self::applied`] spans every sink. The tests that assert WHERE name
+    /// [`Self::tenant`] and [`Self::shard`] separately.
+    struct Sinks {
+        inner: RoutedInMemorySinks,
+        tenant: Arc<InMemoryMetadataSink>,
+    }
+
+    impl Sinks {
+        fn new() -> Self {
+            let inner = RoutedInMemorySinks::new();
+            let tenant = inner.with_namespace(FIXTURE_NAMESPACE);
+            Self { inner, tenant }
+        }
+
+        fn with_durable_lsn(lsn: u64) -> Self {
+            let sinks = Self::new();
+            sinks.inner.set_durable_lsn(lsn);
+            sinks
+        }
+
+        /// Every record applied to any sink, keyed by LSN.
+        fn applied(&self) -> BTreeMap<u64, WalPayload> {
+            self.inner.applied_everywhere()
+        }
+
+        /// The store a tenant read of [`FIXTURE_NAMESPACE`] resolves through.
+        fn tenant(&self) -> &InMemoryMetadataSink {
+            &self.tenant
+        }
+
+        /// The shard-level store. Holds the checkpoint rows and the LSN
+        /// watermark, and no tenant row.
+        fn shard(&self) -> Arc<InMemoryMetadataSink> {
+            self.inner.shard()
+        }
+
+        /// State the namespace a hand-made phase body was written under.
+        ///
+        /// The real router decodes the body; this crate does not depend on the
+        /// row types a body encodes, so a fixture states the answer instead. A
+        /// body nothing states a namespace for is REFUSED rather than defaulted,
+        /// which is the behaviour under test, so a test that writes one and
+        /// expects it to replay has to register it here.
+        fn with_phase_body(&self, body: Vec<u8>, namespace: u32) {
+            self.inner.with_phase_body(body, namespace);
+        }
+    }
+
+    impl RecoverySinks for Sinks {
+        fn durable_lsn(&self) -> u64 {
+            self.inner.durable_lsn()
+        }
+
+        fn namespace_sink(
+            &self,
+            namespace: NamespaceId,
+        ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+            self.inner.namespace_sink(namespace)
+        }
+
+        fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+            self.inner.shard_sink()
+        }
+
+        fn phase_body_namespace(
+            &self,
+            record: &PhaseBodyRecord,
+        ) -> Result<NamespaceId, SinkRouteError> {
+            self.inner.phase_body_namespace(record)
+        }
+    }
+
     fn encode_record(slot: u64) -> WalRecord {
         let memory_id = MemoryId::pack(1, slot, 1);
         let p = EncodePayload {
             memory_id,
             request_id: rid(0),
             space_id: aid(0),
-            namespace_id: brain_core::NamespaceId::SYSTEM,
+            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
             session_id: SessionId(0),
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: [0xAB; 16],
-            text: "hello".to_string(),
-            vector: vec![0.5; VECTOR_DIM],
+            // Opaque to this crate. The bytes stand in for a seal the encode
+            // path made; recovery never looks inside one.
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0xBB; VECTOR_DIM * 4 + 16],
+            vector_dims: u16::try_from(VECTOR_DIM).expect("VECTOR_DIM fits in u16"),
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+            content_hash: None,
         };
         WalRecord::from_typed(
             Lsn(0),
@@ -858,6 +1355,7 @@ mod tests {
             memory_id,
             request_id: rid(0),
             space_id: brain_core::SpaceId::default(),
+            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
             mode: ForgetMode::Soft,
             reason: ForgetReason::ClientRequest,
         };
@@ -876,6 +1374,7 @@ mod tests {
             memory_id,
             request_id: rid(0),
             space_id: brain_core::SpaceId::default(),
+            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
             mode: ForgetMode::Hard,
             reason: ForgetReason::ClientRequest,
         };
@@ -885,6 +1384,40 @@ mod tests {
             1_700_000_000_000_000_001,
             0xCAFE,
             &WalPayload::Forget(p),
+        )
+    }
+
+    /// An ENCODE record naming an arbitrary namespace, in both of the places a
+    /// record states one: the payload's own field and the namespace packed into
+    /// the memory id.
+    fn encode_record_in_namespace(slot: u64, namespace: u32) -> WalRecord {
+        let WalPayload::Encode(mut p) = encode_record(slot).typed_payload().unwrap() else {
+            panic!("encode_record builds an Encode payload");
+        };
+        p.namespace_id = brain_core::NamespaceId::from(namespace);
+        p.memory_id = MemoryId::pack(namespace, p.memory_id.slot(), p.memory_id.version());
+        WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_000,
+            0xCAFE,
+            &WalPayload::Encode(p),
+        )
+    }
+
+    /// A CHECKPOINT_END record promising `durable_lsn`.
+    fn checkpoint_end_record(checkpoint_id: u64, durable_lsn: u64) -> WalRecord {
+        use crate::wal::payload::CheckpointEndPayload;
+        WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_004,
+            0,
+            &WalPayload::CheckpointEnd(CheckpointEndPayload {
+                checkpoint_id,
+                durable_lsn,
+                arena_capacity: 16,
+            }),
         )
     }
 
@@ -954,8 +1487,8 @@ mod tests {
         let wal_dir = fresh_wal_dir(&dir);
         // Empty WAL dir → WalReader will see 0 segments.
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(report.records_discarded, 0);
@@ -976,8 +1509,8 @@ mod tests {
         write_via_wal(&wal_dir, records);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::with_durable_lsn(100);
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::with_durable_lsn(100);
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_skipped, 10);
         assert!(sink.applied().is_empty());
@@ -1000,8 +1533,8 @@ mod tests {
         let file_size = std::fs::metadata(&seg_path).unwrap().len();
 
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(report.records_replayed, 12);
         let tail = report.tail.unwrap();
@@ -1045,8 +1578,8 @@ mod tests {
         write_via_wal(&wal_dir, records);
 
         let mut arena = fresh_arena(&dir, 64);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 20);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(report.next_lsn, 21);
@@ -1063,39 +1596,44 @@ mod tests {
         assert!(alloc.next_fresh() >= 20);
     }
 
+    /// A hard FORGET stamps the slot and has no plaintext to wipe.
+    ///
+    /// The ENCODE record it follows carries a SEALED embedding, and recovery
+    /// never copies one into the mapping, so there is no forgotten plaintext
+    /// in the arena for a crash to resurrect. What the flags still have to
+    /// say is that the memory is gone.
     #[test]
-    fn hard_forget_zeroes_vector_on_recovery() {
-        // ENCODE (vector = 0.5s) then a HARD forget for the same slot.
-        // Recovery replays ENCODE first (re-materializing the vector),
-        // then the hard FORGET, which must re-zero it — so a crash can't
-        // resurrect the forgotten plaintext into the arena.
+    fn hard_forget_stamps_the_slot_and_the_arena_holds_no_vector() {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = fresh_wal_dir(&dir);
         write_via_wal(&wal_dir, vec![encode_record(0), hard_forget_record(0, 1)]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         let s = arena.slot(0);
         assert!(s.is_tombstoned(), "hard forget tombstones the slot");
         assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
         assert!(
             s.vector.iter().all(|&x| x == 0.0),
-            "hard forget must zero the vector on recovery"
+            "no replay path writes an arena vector, so the slot's vector bytes \
+             are the ones the file was created with",
         );
-        assert!(s.is_valid(), "CRC must be refreshed after zeroing");
+        assert!(s.is_valid(), "CRC must be refreshed after the flag write");
     }
 
+    /// A soft FORGET keeps the ROW recoverable during grace; the arena never
+    /// held the vector that recovery would have been keeping.
     #[test]
-    fn soft_forget_keeps_vector_on_recovery() {
+    fn soft_forget_leaves_the_slot_recoverable_and_still_holds_no_vector() {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = fresh_wal_dir(&dir);
         write_via_wal(&wal_dir, vec![encode_record(0), forget_record(0, 1)]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         let s = arena.slot(0);
         assert!(s.is_tombstoned());
@@ -1104,8 +1642,9 @@ mod tests {
             "soft forget must not set HARD_FORGOTTEN"
         );
         assert!(
-            s.vector.iter().any(|&x| x != 0.0),
-            "soft forget keeps the vector (recoverable during grace)"
+            s.vector.iter().all(|&x| x == 0.0),
+            "the grace window is a property of the sealed by-id row, not of an \
+             arena copy there is no longer any of",
         );
     }
 
@@ -1118,16 +1657,16 @@ mod tests {
 
         // First pass.
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report1, alloc1) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report1, alloc1) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let applied1: Vec<u64> = sink.applied().keys().copied().collect();
         let next_fresh1 = alloc1.next_fresh();
         drop(arena);
 
         // Second pass on a fresh arena + sink.
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report2, alloc2) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report2, alloc2) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let applied2: Vec<u64> = sink.applied().keys().copied().collect();
         let next_fresh2 = alloc2.next_fresh();
 
@@ -1156,8 +1695,8 @@ mod tests {
             .unwrap();
 
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         // Last record was torn; 9 surviving records were applied.
         assert_eq!(report.records_replayed, 9);
         assert_eq!(report.next_lsn, 10);
@@ -1166,21 +1705,55 @@ mod tests {
 
     // ----- Arena application -------------------------------------------
 
+    /// A replayed ENCODE writes slot METADATA and no payload.
+    ///
+    /// The allocator rebuild and the slot-version check read exactly what is
+    /// asserted here. The embedding is not among it: the record's is sealed,
+    /// and the arena sits inside the snapshot set.
     #[test]
-    fn encode_writes_vector_and_metadata() {
+    fn encode_writes_slot_metadata_and_no_vector() {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = fresh_wal_dir(&dir);
         write_via_wal(&wal_dir, vec![encode_record(7)]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let s = arena.slot(7);
         assert!(s.is_valid());
         assert!(s.is_occupied());
         assert_eq!(s.metadata.slot_version, 1);
         assert_eq!(s.metadata.embedding_model_fp_short, [0xAB; 16]);
-        assert!((s.vector[0] - 0.5).abs() < f32::EPSILON);
+        assert!(
+            s.vector.iter().all(|&x| x == 0.0),
+            "recovery copies no embedding into the mapping, so the arena holds \
+             neither the plaintext it used to nor a ciphertext in its place",
+        );
+    }
+
+    /// The sealed bytes a record carries do not reach the arena in ANY form.
+    ///
+    /// The sharper half of the test above: it is not enough that the vector is
+    /// no longer plaintext. A slot is a fixed-width `f32` run, and writing
+    /// ciphertext into it would put the payload back in the snapshot set in a
+    /// shape nothing could read. So the assertion is on the bytes, against
+    /// the ciphertext the record actually carried.
+    #[test]
+    fn a_replayed_slot_holds_none_of_the_records_sealed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        write_via_wal(&wal_dir, vec![encode_record(2)]);
+
+        let mut arena = fresh_arena(&dir, 16);
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+
+        let s = arena.slot(2);
+        let as_bytes: Vec<u8> = s.vector.iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert!(
+            as_bytes.iter().all(|&b| b == 0),
+            "the fixture's seal is a run of 0xBB; the slot must hold none of it",
+        );
     }
 
     #[test]
@@ -1190,8 +1763,8 @@ mod tests {
         write_via_wal(&wal_dir, vec![encode_record(3), forget_record(3, 1)]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let s = arena.slot(3);
         // "active but tombstoned" — both bits set.
         assert!(s.is_occupied(), "OCCUPIED stays set through soft FORGET");
@@ -1213,8 +1786,8 @@ mod tests {
         );
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let s = arena.slot(5);
         assert!(!s.is_occupied());
         assert!(!s.is_tombstoned());
@@ -1255,8 +1828,8 @@ mod tests {
         write_via_segment(&wal_dir, &[begin, r1, r2, r3, commit]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         // All 5 records (begin, r1, r2, r3, commit) are "replayed".
         assert_eq!(report.records_replayed, 5);
         assert_eq!(report.records_discarded, 0);
@@ -1292,8 +1865,8 @@ mod tests {
         write_via_segment(&wal_dir, &[begin, r1, r2]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_discarded, 3);
         // The encode records inside the (uncommitted) txn were NOT applied.
@@ -1303,39 +1876,6 @@ mod tests {
     }
 
     // ----- Error paths --------------------------------------------------
-
-    #[test]
-    fn vector_dimension_mismatch_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        // Hand-craft an Encode record with the wrong vector dimension.
-        let mut rec = encode_record(0);
-        let WalPayload::Encode(mut payload) = rec.typed_payload().unwrap() else {
-            unreachable!()
-        };
-        payload.vector = vec![0.0; 100]; // != VECTOR_DIM
-        rec = WalRecord::from_typed(
-            Lsn(1),
-            0,
-            rec.timestamp_ns,
-            rec.space_id_lo64,
-            &WalPayload::Encode(payload),
-        );
-        write_via_segment(&wal_dir, &[rec]);
-
-        let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let err = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap_err();
-        match err {
-            RecoveryError::VectorDimMismatch {
-                expected, found, ..
-            } => {
-                assert_eq!(expected, VECTOR_DIM);
-                assert_eq!(found, 100);
-            }
-            other => panic!("expected VectorDimMismatch, got {other:?}"),
-        }
-    }
 
     #[test]
     fn out_of_range_slot_grows_arena_to_fit() {
@@ -1360,8 +1900,8 @@ mod tests {
         write_via_segment(&wal_dir, &[rec]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(report.records_replayed, 1);
         // Grew by doubling from 16 until slot 9999 (needs capacity ≥ 10000)
@@ -1417,8 +1957,13 @@ mod tests {
         write_via_wal(&wal_dir, records);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        // The two tenant bodies name their namespace; the `Audit` body does not
+        // and does not need to, because an audit entry carries no tenant row and
+        // routes to the shard store by nature.
+        sink.with_phase_body(vec![0xDE, 0xAD, 0xBE, 0xEF], FIXTURE_NAMESPACE);
+        sink.with_phase_body(Vec::new(), FIXTURE_NAMESPACE);
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         // All 6 records counted as replayed (typed-graph no-ops still
         // advance the LSN watermark).
@@ -1488,8 +2033,8 @@ mod tests {
         write_via_wal(&wal_dir, records);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(
             report.records_replayed, 2,
@@ -1560,8 +2105,8 @@ mod tests {
 
         // Recover #1: 9 good, torn record dropped.
         let mut arena = fresh_arena(&dir, 64);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 9);
         assert_eq!(report1.next_lsn, 10);
         let tail1 = report1.tail.unwrap();
@@ -1592,8 +2137,8 @@ mod tests {
         // past it: file no longer contains the old torn bytes as garbage.
         // Recover #2 on a fresh arena.
         let mut arena2 = fresh_arena(&dir, 64);
-        let mut sink2 = InMemoryMetadataSink::new();
-        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &mut sink2).unwrap();
+        let sink2 = Sinks::new();
+        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
 
         // BUG 1 regression: all 14 records (9 original + 5 post-reopen)
         // replay. The old code buried the torn bytes and a second recovery
@@ -1638,8 +2183,8 @@ mod tests {
         // Recover #1: LSN 1 applied; the dangling txn (begin + 2 members)
         // discarded; tail lands after LSN 1, before the begin.
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 1);
         assert_eq!(report1.records_discarded, 3);
         assert_eq!(report1.next_lsn, 2, "resume before the dangling begin");
@@ -1672,8 +2217,8 @@ mod tests {
         // post-reopen committed records into the still-open txn and
         // discarded them at EOL).
         let mut arena2 = fresh_arena(&dir, 16);
-        let mut sink2 = InMemoryMetadataSink::new();
-        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &mut sink2).unwrap();
+        let sink2 = Sinks::new();
+        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 3, "committed records lost");
         assert_eq!(report2.records_discarded, 0, "no dangling txn remains");
         assert_eq!(report2.next_lsn, 4);
@@ -1700,8 +2245,8 @@ mod tests {
         zero_record_bytes(&segment_path, hole_offset, rb);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 3);
         assert_eq!(report.next_lsn, 4);
         assert_eq!(
@@ -1740,8 +2285,8 @@ mod tests {
         });
 
         let mut arena2 = fresh_arena(&dir, 16);
-        let mut sink2 = InMemoryMetadataSink::new();
-        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &mut sink2).unwrap();
+        let sink2 = Sinks::new();
+        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 5);
         let reader = WalReader::open(&wal_dir, uuid(1)).unwrap();
         let lsns: Vec<_> = reader.map(|record| record.unwrap().lsn.raw()).collect();
@@ -1770,8 +2315,8 @@ mod tests {
         );
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        match recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap_err() {
+        let sink = Sinks::new();
+        match recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap_err() {
             RecoveryError::AcknowledgedDataBehindHole { segment_seq, .. } => {
                 assert_eq!(segment_seq, 0, "the damaged segment is the rolled-over one");
             }
@@ -1800,8 +2345,8 @@ mod tests {
         // already durably applied, so the zeros sit under acknowledged data
         // rather than a torn final batch and the active segment is unsafe to cut.
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::with_durable_lsn(6);
-        match recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap_err() {
+        let sink = Sinks::with_durable_lsn(6);
+        match recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap_err() {
             RecoveryError::AcknowledgedDataBehindHole {
                 first_survivor_lsn, ..
             } => {
@@ -1827,8 +2372,8 @@ mod tests {
         write_segment(&wal_dir, 1, 4, &[member4]);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report1, _alloc1) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = Sinks::new();
+        let (report1, _alloc1) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 1);
         assert_eq!(report1.records_discarded, 3);
         assert_eq!(report1.next_lsn, 2);
@@ -1852,8 +2397,8 @@ mod tests {
         });
 
         let mut arena2 = fresh_arena(&dir, 16);
-        let mut sink2 = InMemoryMetadataSink::new();
-        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &mut sink2).unwrap();
+        let sink2 = Sinks::new();
+        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 3);
         assert_eq!(report2.records_discarded, 0);
         assert_eq!(report2.next_lsn, 4);
@@ -1883,8 +2428,8 @@ mod tests {
         write_via_segment(&wal_dir, &records);
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let err = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap_err();
+        let sink = Sinks::new();
+        let err = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap_err();
         match err {
             RecoveryError::TxnBufferOverflow {
                 buffered, expected, ..
@@ -1896,5 +2441,204 @@ mod tests {
             }
             other => panic!("expected TxnBufferOverflow, got {other:?}"),
         }
+    }
+
+    // ----- Routing: the store a replayed record lands in ------------------
+
+    /// A replayed record lands in the store a tenant read consults.
+    ///
+    /// This is the property, and it is asserted as a separation: the record's
+    /// own namespace sink holds it, and the shard sink does not. Asserting only
+    /// the first would pass just as well against a driver that wrote to both,
+    /// and a row in the shard store is the defect — present in a file no tenant
+    /// read resolves through, indistinguishable from a namespace with no rows.
+    #[test]
+    fn a_replayed_record_lands_in_the_store_a_tenant_read_consults() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        write_via_wal(&wal_dir, vec![encode_record(0), forget_record(0, 1)]);
+
+        let mut arena = fresh_arena(&dir, 16);
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        assert_eq!(report.records_replayed, 2);
+
+        let tenant = sink.tenant().applied();
+        assert_eq!(
+            tenant.len(),
+            2,
+            "both records belong to the fixture namespace and both are applied to \
+             its own store",
+        );
+        assert!(tenant.values().any(|p| matches!(p, WalPayload::Encode(_))));
+        assert!(tenant.values().any(|p| matches!(p, WalPayload::Forget(_))));
+
+        assert!(
+            sink.shard().applied().is_empty(),
+            "the shard store gains no tenant row; a row there would be present in a file \
+             no tenant read resolves through, and an absent row in the right store looks \
+             exactly the same",
+        );
+    }
+
+    /// A checkpoint is shard-level and stays there.
+    ///
+    /// The other half of the separation above: routing must not push
+    /// shard-level state into a tenant's store, where a boot would have to know
+    /// which namespaces exist before it could read the durable point that tells
+    /// it where to start.
+    #[test]
+    fn a_checkpoint_record_lands_in_the_shard_store_not_a_tenants() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        write_via_wal(
+            &wal_dir,
+            vec![encode_record(0), checkpoint_end_record(7, 1)],
+        );
+
+        let mut arena = fresh_arena(&dir, 16);
+        let sink = Sinks::new();
+        recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+
+        let shard = sink.shard().applied();
+        assert_eq!(shard.len(), 1, "the shard store sees the checkpoint alone");
+        assert!(matches!(
+            shard.values().next().unwrap(),
+            WalPayload::CheckpointEnd(_)
+        ));
+        assert_eq!(
+            MetadataSink::durable_lsn(sink.shard().as_ref()),
+            1,
+            "the durable point every store is covered by advances on the shard sink",
+        );
+
+        let tenant = sink.tenant().applied();
+        assert_eq!(tenant.len(), 1, "the tenant store sees its encode alone");
+        assert!(matches!(
+            tenant.values().next().unwrap(),
+            WalPayload::Encode(_)
+        ));
+    }
+
+    /// A record naming an unknown namespace is refused, not defaulted.
+    ///
+    /// The refusal is the whole point. Falling back to the shard store would
+    /// rebuild the row where nothing reads it and report success, and skipping
+    /// would drop an acknowledged write. Both read as a clean boot.
+    #[test]
+    fn a_record_naming_an_unknown_namespace_is_refused_not_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        write_via_wal(&wal_dir, vec![encode_record_in_namespace(0, 404)]);
+
+        let mut arena = fresh_arena(&dir, 16);
+        // Namespace 404 is never registered: `Sinks::new` registers only the
+        // fixture namespace.
+        let sink = Sinks::new();
+        match recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap_err() {
+            RecoveryError::Routing {
+                lsn,
+                source: SinkRouteError::UnknownNamespace(namespace),
+            } => {
+                assert_eq!(lsn, 1);
+                assert_eq!(namespace, 404);
+            }
+            other => panic!("expected a routing refusal, got {other:?}"),
+        }
+
+        assert!(
+            sink.shard().applied().is_empty(),
+            "nothing is written to the shard store on the way to the refusal",
+        );
+        assert!(
+            sink.tenant().applied().is_empty(),
+            "and nothing is written to the one tenant store that does exist",
+        );
+    }
+
+    /// A record naming another tenant's row routes by its ISSUER and replays.
+    ///
+    /// The payload field and the id's namespace differ on purpose here: this is
+    /// the shape of a cross-tenant mutation. Replay must route it to the store
+    /// of the tenant that issued it and let the apply path refuse it against
+    /// the row's own scope — the refusal the write path already made. Aborting
+    /// the boot instead would take a shard down over a record the log is
+    /// required to contain.
+    #[test]
+    fn a_record_naming_another_tenants_row_routes_by_its_issuer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        let WalPayload::Encode(mut p) = encode_record(0).typed_payload().unwrap() else {
+            panic!("encode_record builds an Encode payload");
+        };
+        // The id names a row in namespace 9; the field still names the issuing
+        // fixture namespace.
+        p.memory_id = MemoryId::pack(9, p.memory_id.slot(), p.memory_id.version());
+        let record = WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_000,
+            0xCAFE,
+            &WalPayload::Encode(p),
+        );
+        write_via_wal(&wal_dir, vec![record]);
+
+        let mut arena = fresh_arena(&dir, 16);
+        let sink = Sinks::new();
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        assert_eq!(report.records_replayed, 1, "the boot completes");
+        assert_eq!(
+            sink.tenant().applied().len(),
+            1,
+            "the record went to the ISSUING tenant's store, not to the store the id names",
+        );
+        assert!(
+            sink.shard().applied().is_empty(),
+            "and not to the shard store",
+        );
+    }
+
+    /// Recovery completes when one record's payload cannot open.
+    ///
+    /// A payload under a destroyed key is copied, not skipped, and a class the
+    /// replay cannot re-seal is left out with a warning. Neither is an abort:
+    /// one erased subject must not make a shard unbootable. Here the sink
+    /// reports that it could not open one record's payload the way the real
+    /// store reports a missing key — as a per-record outcome — and the driver
+    /// keeps going and still reports the later records as replayed.
+    #[test]
+    fn recovery_completes_when_one_records_payload_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        write_via_wal(
+            &wal_dir,
+            vec![encode_record(0), encode_record(1), encode_record(2)],
+        );
+
+        let mut arena = fresh_arena(&dir, 16);
+        let sink = Sinks::new();
+        // The middle record's payload is the one that will not open.
+        sink.tenant().refuse_payload_at_lsn(2);
+
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        assert_eq!(
+            report.records_replayed, 3,
+            "the boot completes: a payload that will not open is one record's \
+             outcome, not the shard's",
+        );
+
+        let applied = sink.tenant().applied();
+        assert_eq!(
+            applied.keys().copied().collect::<Vec<_>>(),
+            vec![1, 3],
+            "the rows either side are rebuilt and the unopenable one is left out, \
+             named rather than counted as absent",
+        );
+        assert_eq!(
+            sink.tenant().refused_payloads(),
+            vec![2],
+            "and the record that could not open is reported, so an operator has the \
+             LSN rather than a silent gap",
+        );
     }
 }

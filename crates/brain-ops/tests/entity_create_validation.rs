@@ -14,11 +14,8 @@
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, ErrorCode, OpError, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::{dispatch, ErrorCode, OpError, OpsContext, RequestCaller};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::EntityCreateRequest;
 
@@ -53,14 +50,8 @@ impl Dispatcher for MockDispatcher {
 
 fn build_ctx() -> OpsContext {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor =
-        ExecutorContext::new(embedder, shared, metadata, writer as Arc<dyn WriterHandle>);
-    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
+    let ctx = brain_ops::test_support::keyed_ops_context_for_tests(embedder, tempdir.path()).ctx;
     std::mem::forget(tempdir);
     ctx
 }
@@ -69,7 +60,10 @@ fn caller() -> RequestCaller {
     RequestCaller::from_scope(
         brain_core::SpaceId(uuid::Uuid::from_bytes([0xC1; 16])),
         [0u8; 16],
-        [0u8; 16],
+        // The fixture key source admits this subject and no other: an entity
+        // name is sealed under the writing subject's data key, so a caller
+        // with any other id is refused here exactly as in production.
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         "acme".to_string(),
         brain_metadata::api_keys::bits::FULL,
     )

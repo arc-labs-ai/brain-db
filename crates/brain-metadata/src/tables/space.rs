@@ -4,7 +4,8 @@
 //! contiguous keyspace — one range scan over the 4-byte namespace prefix
 //! lists every space a namespace owns. The row carries the load-bearing
 //! provenance fields (created/last-active timestamps) plus denormalized
-//! display counts reconciled by a maintenance worker.
+//! display counts reconciled by a maintenance worker, and records the space's
+//! activity state.
 
 use redb::TableDefinition;
 
@@ -34,6 +35,43 @@ pub fn space_range_bounds(namespace_id: u32) -> ([u8; 20], [u8; 20]) {
     )
 }
 
+/// The serving and residency state of a space.
+#[repr(u8)]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceActivity {
+    /// The space serves reads and writes.
+    Active = 0,
+    /// The space is resident but serves neither reads nor writes.
+    Inactive = 1,
+    /// The space is not resident.
+    Offloaded = 2,
+}
+
+impl SpaceActivity {
+    /// Returns whether this state can change directly to `next`.
+    ///
+    /// It permits `Active` to remain `Active` or become `Inactive`,
+    /// `Inactive` to remain `Inactive`, become `Active`, or become
+    /// `Offloaded`, and `Offloaded` to remain `Offloaded` or become
+    /// `Inactive`.
+    ///
+    /// A serving space is deactivated before it can be offloaded, and an
+    /// offloaded space is made resident before it can serve.
+    #[must_use]
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Active, Self::Active)
+                | (Self::Active, Self::Inactive)
+                | (Self::Inactive, Self::Active)
+                | (Self::Inactive, Self::Inactive)
+                | (Self::Inactive, Self::Offloaded)
+                | (Self::Offloaded, Self::Inactive)
+                | (Self::Offloaded, Self::Offloaded)
+        )
+    }
+}
+
 /// Per-space registry row. The `(namespace_id, space_id)` scope lives in
 /// the table key, not the value.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
@@ -58,6 +96,8 @@ pub struct SpaceMetadata {
     /// Opaque caller-supplied metadata blob (quota hints, labels).
     /// `None` for zero-ceremony implicit creates.
     pub metadata: Option<Vec<u8>>,
+    /// Whether the space serves reads and writes and whether it is resident.
+    pub activity: SpaceActivity,
 }
 
 impl SpaceMetadata {
@@ -74,6 +114,7 @@ impl SpaceMetadata {
             memory_count: 0,
             session_count: 0,
             metadata,
+            activity: SpaceActivity::Active,
         }
     }
 }
@@ -125,7 +166,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let key = space_key(7, [0x42; 16]);
-        let m = SpaceMetadata::new(1_700_000_000_000_000_000, "s:1".into(), Some(vec![1, 2, 3]));
+        let mut m =
+            SpaceMetadata::new(1_700_000_000_000_000_000, "s:1".into(), Some(vec![1, 2, 3]));
+        m.activity = SpaceActivity::Offloaded;
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -138,6 +181,33 @@ mod tests {
         let t = rtxn.open_table(SPACES_TABLE).unwrap();
         let got = t.get(&key).unwrap().unwrap().value();
         assert_eq!(got, m);
+        assert_eq!(got.activity, SpaceActivity::Offloaded);
+    }
+
+    #[test]
+    fn new_space_is_active() {
+        let m = SpaceMetadata::new(1, "s:1".into(), None);
+        assert_eq!(m.activity, SpaceActivity::Active);
+    }
+
+    #[test]
+    fn activity_transitions_match_space_rules() {
+        use SpaceActivity::*;
+
+        for (current, next) in [
+            (Active, Active),
+            (Active, Inactive),
+            (Inactive, Active),
+            (Inactive, Inactive),
+            (Inactive, Offloaded),
+            (Offloaded, Inactive),
+            (Offloaded, Offloaded),
+        ] {
+            assert!(current.can_transition_to(next));
+        }
+        for (current, next) in [(Active, Offloaded), (Offloaded, Active)] {
+            assert!(!current.can_transition_to(next));
+        }
     }
 
     #[test]

@@ -61,10 +61,11 @@ use brain_metadata::tables::entity::{ByTypeKey, ENTITY_BY_TYPE_TABLE};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
+use brain_metadata::TextReader;
 use brain_protocol::{
     GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
+    GraphNodeKindWire,
 };
 
 use crate::context::OpsContext;
@@ -126,11 +127,6 @@ const MAX_EDGES_PER_ENTITY: usize = 512;
 /// the rest.
 const MAX_EDGES_PER_MEMORY: usize = MAX_EDGES_PER_ENTITY;
 
-/// Node kind bytes (mirror `GraphNodeKindWire`).
-const NODE_ENTITY: u8 = 0;
-const NODE_STATEMENT: u8 = 1;
-const NODE_MEMORY: u8 = 2;
-
 /// Edge kind bytes (mirror `GraphEdgeKindWire`). The memory↔memory kinds are
 /// derived from `EdgeKind` via `GraphEdgeKindWire::from`, not spelled here.
 const EDGE_RELATION: u8 = 0;
@@ -179,9 +175,9 @@ pub fn handle_graph_fetch(
     };
     let entities_only = matches!(resume, Some(Phase::Entities(_)));
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -216,6 +212,7 @@ pub fn handle_graph_fetch(
         .map_err(|e| OpError::Internal(format!("statement range: {e}")))?;
 
     let mut builder = GraphBuilder::new(
+        store.subject_keys(),
         scope,
         req.include_statements,
         req.include_memories,
@@ -263,7 +260,7 @@ pub fn handle_graph_fetch(
         let SubjectRef::Entity(subject_id) = stmt.subject else {
             continue;
         };
-        builder.emit_entity(&rtxn, subject_id)?;
+        builder.emit_entity(&rtxn, keys, subject_id)?;
 
         let predicate = predicate_get(&rtxn, stmt.predicate)
             .ok()
@@ -273,7 +270,7 @@ pub fn handle_graph_fetch(
 
         match &stmt.object {
             StatementObject::Entity(object_id) => {
-                builder.emit_entity(&rtxn, *object_id)?;
+                builder.emit_entity(&rtxn, keys, *object_id)?;
                 builder.emit_edge(
                     subject_id.to_bytes(),
                     object_id.to_bytes(),
@@ -286,7 +283,7 @@ pub fn handle_graph_fetch(
                     let label = format!("{predicate}: {}", render_value(value));
                     builder.emit_node(GraphNode {
                         id: sid.to_bytes(),
-                        kind: NODE_STATEMENT,
+                        kind: GraphNodeKindWire::Statement as u8,
                         label,
                         type_qname: String::new(),
                     });
@@ -345,7 +342,7 @@ pub fn handle_graph_fetch(
             // `emit_entity` re-reads the primary row and drops anything whose
             // owning scope is not the caller's, so a stale index row cannot
             // put a foreign entity on the page.
-            builder.emit_entity(&rtxn, EntityId::from_bytes(eid_bytes))?;
+            builder.emit_entity(&rtxn, keys, EntityId::from_bytes(eid_bytes))?;
         }
     }
 
@@ -354,7 +351,7 @@ pub fn handle_graph_fetch(
     // its relations and the memories that mention it.
     let page_entities: Vec<EntityId> = builder.entities_this_page.clone();
     for eid in page_entities {
-        builder.emit_relations(&rtxn, eid)?;
+        builder.emit_relations(&rtxn, keys, eid)?;
         if builder.include_memories {
             builder.emit_mentions(&rtxn, eid)?;
         }
@@ -394,7 +391,11 @@ pub fn handle_graph_fetch(
 
 /// Accumulates the page's nodes + edges with per-page dedup so a node/edge
 /// reached twice within one page is emitted once.
-struct GraphBuilder {
+struct GraphBuilder<'k> {
+    /// The per-subject data keys a memory node's text label opens under. Held
+    /// on the builder because every memory node needs it and the builder is
+    /// the layer that knows the page's scope.
+    subject_keys: Option<&'k dyn brain_metadata::SubjectDataKeys>,
     /// The caller's tenant scope. Every node/edge emitted must belong to
     /// it: the shared entity / relation-sidecar / memory tables are flat
     /// keyspaces, so a write in another tenant can attach a relation or
@@ -424,14 +425,16 @@ struct GraphBuilder {
     qnames: brain_metadata::EntityTypeQnames,
 }
 
-impl GraphBuilder {
+impl<'k> GraphBuilder<'k> {
     fn new(
+        subject_keys: Option<&'k dyn brain_metadata::SubjectDataKeys>,
         scope: RowScope,
         include_statements: bool,
         include_memories: bool,
         include_memory_edges: bool,
     ) -> Self {
         Self {
+            subject_keys,
             scope,
             include_statements,
             include_memories,
@@ -472,7 +475,12 @@ impl GraphBuilder {
     /// or relation far-endpoint written by another tenant. Load the
     /// primary row and skip the id entirely — no seed, no node — unless its
     /// owning `(namespace, space)` is the caller's.
-    fn emit_entity(&mut self, rtxn: &redb::ReadTransaction, eid: EntityId) -> Result<(), OpError> {
+    fn emit_entity(
+        &mut self,
+        rtxn: &redb::ReadTransaction,
+        keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+        eid: EntityId,
+    ) -> Result<(), OpError> {
         let entities = rtxn
             .open_table(ENTITIES_TABLE)
             .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
@@ -495,10 +503,16 @@ impl GraphBuilder {
             return Ok(());
         }
         let type_qname = self.qnames.resolve(rtxn, meta.entity_type_id);
+        // The row carries no name: the label is what the entity's earliest
+        // surviving mention spells it, and an entity with no readable
+        // mention is labelled with the empty string — unnamed.
+        let label = brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, eid)
+            .map_err(|e| OpError::Internal(format!("entity_rendered_name: {e}")))?
+            .map_or_else(String::new, |n| n.canonical_name);
         self.emit_node(GraphNode {
             id: eid.to_bytes(),
-            kind: NODE_ENTITY,
-            label: meta.canonical_name,
+            kind: GraphNodeKindWire::Entity as u8,
+            label,
             type_qname,
         });
         Ok(())
@@ -536,6 +550,7 @@ impl GraphBuilder {
     fn emit_relations(
         &mut self,
         rtxn: &redb::ReadTransaction,
+        keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
         eid: EntityId,
     ) -> Result<(), OpError> {
         let sidecar = rtxn
@@ -588,7 +603,7 @@ impl GraphBuilder {
                 };
                 walked += 1;
                 // The far endpoint may be an entity we haven't emitted yet.
-                self.emit_entity(rtxn, other_id)?;
+                self.emit_entity(rtxn, keys, other_id)?;
                 self.emit_edge(
                     from_id.to_bytes(),
                     to_id.to_bytes(),
@@ -609,7 +624,14 @@ impl GraphBuilder {
     ) -> Result<(), OpError> {
         let rows = walk_incoming(rtxn, NodeRef::Entity(eid), Some(EdgeKindRef::Mentions))
             .map_err(|e| OpError::Internal(format!("walk mentions: {e}")))?;
-        let texts = rtxn.open_table(TEXTS_TABLE).ok();
+        // A memory node is labelled with a snippet of its stored text, which
+        // is sealed under that memory's own subject's data key. The open was
+        // `.ok()` while the text was plaintext — a label silently blank where
+        // the table would not open. A store with no key source now refuses the
+        // page rather than exporting a graph whose memory nodes are unlabelled
+        // for a reason nothing records.
+        let texts = TextReader::open(rtxn, self.subject_keys, self.scope)
+            .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
         for (idx, (_kind, from, _disamb, _data)) in rows.into_iter().enumerate() {
             if idx >= MAX_EDGES_PER_ENTITY {
                 break;
@@ -624,7 +646,7 @@ impl GraphBuilder {
                 continue;
             }
             let mem_bytes = mem_id.to_be_bytes();
-            self.emit_memory_node(texts.as_ref(), mem_id);
+            self.emit_memory_node(&texts, mem_id)?;
             // Only mentioned memories seed the memory-edge walk.
             if self.seen_memory_seeds.insert(mem_bytes) {
                 self.memories_this_page.push(mem_id);
@@ -636,22 +658,31 @@ impl GraphBuilder {
 
     /// Emit a memory node (deduped), labelled with a snippet of its stored
     /// text when the `texts` table is readable.
-    fn emit_memory_node(&mut self, texts: Option<&MemoryTexts>, mem_id: MemoryId) {
+    fn emit_memory_node(
+        &mut self,
+        texts: &TextReader<'_>,
+        mem_id: MemoryId,
+    ) -> Result<(), OpError> {
         let mem_bytes = mem_id.to_be_bytes();
         if self.seen_nodes.contains(&mem_bytes) {
-            return;
+            return Ok(());
         }
+        // A memory with no text gets an empty label. A text that exists and
+        // does not open refuses: a blank label is what this export gives a
+        // memory that carries no text, and a destroyed subject key must not
+        // read as that.
         let label = texts
-            .and_then(|t| t.get(&mem_bytes).ok().flatten())
-            .and_then(|g| String::from_utf8(g.value().to_vec()).ok())
+            .get_string(mem_id)
+            .map_err(|e| OpError::Internal(format!("memory text: {e}")))?
             .map(|s| snippet(&s))
             .unwrap_or_default();
         self.emit_node(GraphNode {
             id: mem_bytes,
-            kind: NODE_MEMORY,
+            kind: GraphNodeKindWire::Memory as u8,
             label,
             type_qname: String::new(),
         });
+        Ok(())
     }
 
     /// Emit the stored memory↔memory edges incident to `mem_id` (both
@@ -665,7 +696,8 @@ impl GraphBuilder {
         rtxn: &redb::ReadTransaction,
         mem_id: MemoryId,
     ) -> Result<(), OpError> {
-        let texts = rtxn.open_table(TEXTS_TABLE).ok();
+        let texts = TextReader::open(rtxn, self.subject_keys, self.scope)
+            .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
         let mut walked = 0usize;
         for outgoing in [true, false] {
             let rows = if outgoing {
@@ -694,7 +726,7 @@ impl GraphBuilder {
                 }
                 let (from, to) = memory_edge_endpoints(edge_kind, mem_id, other_id, outgoing);
                 walked += 1;
-                self.emit_memory_node(texts.as_ref(), other_id);
+                self.emit_memory_node(&texts, other_id)?;
                 self.emit_edge(
                     from.to_be_bytes(),
                     to.to_be_bytes(),
@@ -706,9 +738,6 @@ impl GraphBuilder {
         Ok(())
     }
 }
-
-/// The `texts` table as opened for label lookups.
-type MemoryTexts = redb::ReadOnlyTable<[u8; 16], &'static [u8]>;
 
 /// Orient one memory edge for the wire. Asymmetric kinds keep the stored
 /// direction; symmetric kinds (`SimilarTo`, `Contradicts`) are collapsed onto
@@ -1099,6 +1128,25 @@ mod tests {
 
         let without = encode_cursor(FLAG_MEMORIES, &Phase::Statements(key()));
         assert!(decode_cursor(&without, with, caller_scope()).is_err());
+    }
+
+    /// The three node kinds this export emits each name a `GraphNodeKindWire`
+    /// variant and are distinct. A byte this build cannot name decodes as
+    /// `Unknown`, which a node the server itself produced must never be.
+    #[test]
+    fn exported_node_kinds_are_named_wire_variants() {
+        let kinds = [
+            GraphNodeKindWire::Entity,
+            GraphNodeKindWire::Statement,
+            GraphNodeKindWire::Memory,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for k in kinds {
+            let byte = k as u8;
+            assert!(seen.insert(byte), "{k:?} duplicate wire byte {byte}");
+            assert_ne!(k, GraphNodeKindWire::Unknown);
+        }
+        assert_eq!(seen.len(), 3);
     }
 
     /// Every builtin kind must map to its own wire byte, and none may

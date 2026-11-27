@@ -126,7 +126,6 @@ async fn run_boost_cycle(
     }
     let take_n = ids.len().min(cfg.batch_size);
 
-    let metadata = ctx.ops.executor.metadata.clone();
     let started = Instant::now();
     let mut applied = 0usize;
     // Index into `ids` marking where the unprocessed remainder begins.
@@ -139,7 +138,7 @@ async fn run_boost_cycle(
     // again), which is exactly the non-idempotency this guards against.
     let mut processed_upto = 0usize;
 
-    {
+    for metadata in ctx.ops.executor.stores.sweep_targets() {
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Ops(format!("boost write_txn: {e:?}")))?;
@@ -217,8 +216,7 @@ mod tests {
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, WriterHandle};
+    use brain_planner::executor::context::NamespaceStores;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -242,20 +240,32 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
+        /// The caller namespace's own store — the one the sweep reaches and
+        /// the one a seeded row has to land in.
         metadata: Arc<MetadataDb>,
+        /// Shard-level state: the namespace name→id registry.
+        shard: Arc<MetadataDb>,
+        stores: NamespaceStores,
         ctx: WorkerContext,
     }
 
+    impl Fixture {
+        /// The store `namespace`'s rows live in. A row carrying a namespace
+        /// column is only reachable from that namespace's own database.
+        fn store(&self, namespace: NamespaceId) -> Arc<MetadataDb> {
+            self.stores.get(namespace).unwrap()
+        }
+    }
+
     fn fixture() -> Fixture {
-        use brain_index::{IndexParams, SharedHnsw};
         let dir = tempfile::tempdir().unwrap();
-        let metadata = Arc::new(MetadataDb::open(dir.path().join("test.redb")).unwrap());
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(dispatcher, shared, metadata.clone(), writer);
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+        let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
+        let metadata = fx.tenant.clone();
+        let shard = fx.shard.clone();
+        let stores = fx.executor.stores.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
         let ctx = WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -263,20 +273,33 @@ mod tests {
         Fixture {
             _dir: dir,
             metadata,
+            shard,
+            stores,
             ctx,
         }
     }
 
     /// Seed a memory row at the given salience and return its id.
     fn seed_memory(metadata: &Arc<MetadataDb>, n: u16, salience: f32) -> MemoryId {
-        let mid = MemoryId::pack(n, SessionId::DEFAULT.into(), 0);
+        seed_memory_in_namespace(metadata, n, NamespaceId::SYSTEM, salience)
+    }
+
+    fn seed_memory_in_namespace(
+        metadata: &Arc<MetadataDb>,
+        n: u16,
+        namespace: NamespaceId,
+        salience: f32,
+    ) -> MemoryId {
+        let mid = MemoryId::pack(n.into(), SessionId::DEFAULT.into(), 0);
         let row = MemoryMetadata::new_active(
             mid,
-            NamespaceId::SYSTEM,
+            namespace,
             SpaceId::default(),
             SessionId::DEFAULT,
             mid.slot(),
             mid.version(),
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             salience,
@@ -322,6 +345,27 @@ mod tests {
         assert!((boosted_salience(0.5, 0.10) - 0.55).abs() < 1e-6);
         assert_eq!(boosted_salience(0.95, 0.10), MAX_SALIENCE);
         assert_eq!(boosted_salience(1.0, 0.10), MAX_SALIENCE);
+    }
+
+    #[test]
+    fn boosts_rows_in_two_namespaces() {
+        let fx = fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.shard);
+        let store_a = fx.store(namespace_a);
+        let store_b = fx.store(namespace_b);
+        let a = seed_memory_in_namespace(&store_a, 100, namespace_a, 0.5);
+        let b = seed_memory_in_namespace(&store_b, 101, namespace_b, 0.5);
+        fx.ctx.ops.access_buffer.record(a);
+        fx.ctx.ops.access_buffer.record(b);
+
+        let applied =
+            futures_lite::future::block_on(run_boost_cycle(&worker(), &fx.ctx, usize::MAX))
+                .unwrap();
+        assert_eq!(applied, 2);
+        for (store, id) in [(&store_a, a), (&store_b, b)] {
+            assert!((read_salience(store, id) - 0.55).abs() < 1e-6);
+            assert_eq!(read_access_count(store, id), 1);
+        }
     }
 
     /// An early-exit cycle must re-queue only the ids it never visited,

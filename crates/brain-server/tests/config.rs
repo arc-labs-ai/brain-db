@@ -12,7 +12,7 @@ use std::path::PathBuf;
 // config module in as source via a small inline crate stub.
 use brain_server::config;
 
-use config::{Config, ConfigError, LoggingConfig};
+use config::{Config, ConfigError, EmbedderConfig, LoggingConfig};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -57,7 +57,6 @@ shard_count = 4
 [shard]
 arena_capacity_bytes  = "1GiB"
 wal_segment_size_bytes = "256MiB"
-wal_retention_segments = 4
 
 [hnsw]
 m = 16
@@ -65,12 +64,23 @@ ef_construction = 200
 ef_search = 64
 
 [embedder]
-kind = "local"
-model = "bge-small-en-v1.5"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+key_env = "BRAIN_EMBED_OPENAI_KEY"
 
 # No provider credential: a deployment holds none, and each namespace
 # registers its own at runtime. These tests exercise the parser.
 [llm]
+"#;
+
+/// The `[embedder]` section of [`MINIMAL_CONFIG`], verbatim, so a test that
+/// swaps in its own section names one string rather than repeating it.
+const EMBEDDER_SECTION: &str = r#"[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+key_env = "BRAIN_EMBED_OPENAI_KEY"
 "#;
 
 // ---------------------------------------------------------------------------
@@ -89,12 +99,11 @@ fn dev_toml_round_trips_cleanly() {
     assert_eq!(cfg.storage.shard_count, Some(1));
     assert_eq!(cfg.shard.arena_capacity_bytes, 1u64 << 30);
     assert_eq!(cfg.shard.wal_segment_size_bytes, 256u64 << 20);
-    assert_eq!(cfg.shard.wal_retention_segments, 4);
     assert_eq!(cfg.hnsw.m, 16);
     assert_eq!(cfg.hnsw.ef_construction, 200);
     assert_eq!(cfg.hnsw.ef_search, 64);
     assert_eq!(cfg.embedder.model(), "text-embedding-3-small");
-    assert!(!cfg.embedder.is_local());
+    assert!(matches!(cfg.embedder, config::EmbedderConfig::Openai(_)));
     assert_eq!(cfg.admin.token.as_deref(), Some("dev-admin-token"));
     assert!(!cfg.server.tls.enabled);
     assert_eq!(cfg.monitoring.logging.format, "json");
@@ -113,6 +122,29 @@ fn docker_toml_round_trips_cleanly() {
         Config::load_with_env(&docker, &HashMap::new()).expect("docker.toml must load");
     let dev_cfg = Config::load_with_env(&dev, &HashMap::new()).expect("dev.toml must load");
     assert_eq!(docker_cfg.embedder, dev_cfg.embedder);
+}
+
+/// Both shipped TOMLs declare one hosted endpoint, in the lane width the
+/// build is compiled for, naming an environment variable for the key.
+///
+/// A shipped file whose `[embedder]` disagrees with the build, or carries a
+/// key the struct no longer has a field for, does not start a server. This
+/// proves each file as it sits on disk.
+#[test]
+fn shipped_tomls_declare_the_hosted_endpoint() {
+    for path in [dev_toml_path(), docker_toml_path()] {
+        let cfg = Config::load_with_env(&path, &HashMap::new())
+            .unwrap_or_else(|e| panic!("{} must load: {e}", path.display()));
+        let EmbedderConfig::Openai(openai) = &cfg.embedder;
+        assert_eq!(openai.model, "text-embedding-3-small");
+        assert_eq!(openai.dimensions, brain_core::VECTOR_DIM as u32);
+        assert_eq!(openai.key_env.as_deref(), Some("BRAIN_EMBED_OPENAI_KEY"));
+        assert!(openai.key_file.is_none());
+        // The scheme and host rules a credential may be sent under.
+        openai.endpoint().unwrap_or_else(|e| {
+            panic!("{} endpoint must be reachable-by-rule: {e}", path.display())
+        });
+    }
 }
 
 #[test]
@@ -446,28 +478,25 @@ fn machine_sizing_always_yields_at_least_one_shard() {
 fn hosted_embedder_parses_with_every_field() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_toml = MINIMAL_CONFIG.replace(
-        "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n",
+        EMBEDDER_SECTION,
         r#"[embedder]
 kind = "openai"
 base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
 model      = "text-embedding-3-small"
-dimensions = 384
+dimensions = 1024
 key_env    = "BRAIN_EMBED_OPENAI_KEY"
 "#,
     );
     let path = write_tmp(&dir, &cfg_toml);
     let cfg = Config::load_with_env(&path, &HashMap::new()).expect("the entry must parse");
 
-    assert!(!cfg.embedder.is_local());
-    let config::EmbedderConfig::Openai(entry) = cfg.embedder else {
-        panic!("expected openai embedder")
-    };
+    let config::EmbedderConfig::Openai(entry) = cfg.embedder;
     assert_eq!(
         entry.base_url,
         "https://api.betterrate.staging.scalerailabs.com/v1"
     );
     assert_eq!(entry.model, "text-embedding-3-small");
-    assert_eq!(entry.dimensions, 384);
+    assert_eq!(entry.dimensions, brain_embed::VECTOR_DIM as u32);
     assert_eq!(entry.key_env.as_deref(), Some("BRAIN_EMBED_OPENAI_KEY"));
     let endpoint = entry.endpoint().expect("a well-formed endpoint");
     assert_eq!(endpoint.name(), "openai");
@@ -475,25 +504,6 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
         endpoint.embeddings_url(),
         "https://api.betterrate.staging.scalerailabs.com/v1/embeddings"
     );
-}
-
-/// A local deployment names its variant explicitly, which is what an image
-/// with no provider account runs.
-#[test]
-fn local_embedder_parses_explicitly() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_tmp(&dir, MINIMAL_CONFIG);
-    let cfg = Config::load_with_env(&path, &HashMap::new()).expect("must boot with no entry");
-    assert!(cfg.embedder.is_local());
-}
-
-#[test]
-fn local_embedder_rejects_hosted_fields() {
-    let err = toml::from_str::<config::EmbedderConfig>(
-        "kind = \"local\"\nmodel = \"bge-small-en-v1.5\"\nbase_url = \"https://api.openai.com/v1\"",
-    )
-    .expect_err("local must reject hosted fields");
-    assert!(err.to_string().contains("base_url"), "{err}");
 }
 
 #[test]
@@ -505,14 +515,19 @@ fn openai_requires_base_url() {
     assert!(err.to_string().contains("base_url"), "{err}");
 }
 
+/// A `kind` this engine does not serve is refused naming the one it does and
+/// what a deployment already holding data has to do instead. The operator who
+/// reads this has a data set bound to a vector space, so "expected openai" on
+/// its own leaves them nothing to act on.
 #[test]
 fn unknown_embedder_kind_is_rejected() {
     let err = toml::from_str::<config::EmbedderConfig>("kind = \"other\"\nmodel = \"m\"")
-        .expect_err("unknown kind must be rejected");
-    assert!(
-        err.to_string().contains("local") || err.to_string().contains("openai"),
-        "{err}"
-    );
+        .expect_err("unknown kind must be rejected")
+        .to_string();
+    assert!(err.contains("kind = \"other\""), "{err}");
+    assert!(err.contains("kind = \"openai\""), "{err}");
+    assert!(err.contains("base_url"), "{err}");
+    assert!(err.contains("re-embed"), "{err}");
 }
 
 /// The entry is a variable name and a path, never key material. `GET
@@ -531,11 +546,11 @@ fn an_embedder_section_refuses_every_field_it_does_not_have() {
         ),
         (
             "provider",
-            "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\nprovider = \"betterrate\"\n",
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nprovider = \"betterrate\"\n",
         ),
         (
             "providers",
-            "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n\n[embedder.providers.openai]\n\
+            "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\n\n[embedder.providers.openai]\n\
                  base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n",
         ),
         (
@@ -545,7 +560,7 @@ fn an_embedder_section_refuses_every_field_it_does_not_have() {
     ] {
         let cfg_toml =
             MINIMAL_CONFIG.replace(
-                "[embedder]\nkind = \"local\"\nmodel = \"bge-small-en-v1.5\"\n",
+                EMBEDDER_SECTION,
                 section,
             );
         let path = write_tmp(&dir, &cfg_toml);
@@ -555,4 +570,58 @@ fn an_embedder_section_refuses_every_field_it_does_not_have() {
         assert!(err.contains(label), "{label}: {err}");
         assert!(!err.contains("sk-leaky-value"), "{label}: {err}");
     }
+}
+
+/// A width the named model does not answer in is a typo the startup probe
+/// would otherwise refuse the boot over. It is refused at load, naming the
+/// set the model does serve.
+#[test]
+fn a_width_the_model_does_not_answer_in_is_refused_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_toml = MINIMAL_CONFIG.replace(
+        EMBEDDER_SECTION,
+        &format!(
+            r#"[embedder]
+kind = "openai"
+base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
+model      = "text-embedding-ada-002"
+dimensions = {}
+key_env    = "BRAIN_EMBED_OPENAI_KEY"
+"#,
+            brain_embed::VECTOR_DIM
+        ),
+    );
+    let path = write_tmp(&dir, &cfg_toml);
+    let err = Config::load_with_env(&path, &HashMap::new())
+        .expect_err("this model does not answer in the stored width")
+        .to_string();
+    assert!(err.contains("does not answer in"), "{err}");
+    assert!(err.contains("text-embedding-ada-002"), "{err}");
+    assert!(err.contains("1536"), "{err}");
+    // The build-width refusal is a different complaint and must not be the
+    // one an operator reads here.
+    assert!(!err.contains("ENCODE_VECTOR_DIRECT"), "{err}");
+}
+
+/// A model this build does not describe is served at the width declared, so
+/// an endpoint fronting one still loads.
+#[test]
+fn a_model_this_build_does_not_describe_loads_at_the_stored_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_toml = MINIMAL_CONFIG.replace(
+        EMBEDDER_SECTION,
+        &format!(
+            r#"[embedder]
+kind = "openai"
+base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
+model      = "qwen3-embedding-8b"
+dimensions = {}
+key_env    = "BRAIN_EMBED_OPENAI_KEY"
+"#,
+            brain_embed::VECTOR_DIM
+        ),
+    );
+    let path = write_tmp(&dir, &cfg_toml);
+    let cfg = Config::load_with_env(&path, &HashMap::new()).expect("an undescribed model loads");
+    assert_eq!(cfg.embedder.model(), "qwen3-embedding-8b");
 }

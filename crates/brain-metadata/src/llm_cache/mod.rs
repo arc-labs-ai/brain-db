@@ -24,6 +24,17 @@ use redb::{
 
 use crate::impl_redb_rkyv_value;
 
+/// The scoped, sealed cache: `(namespace, space, subject, row, keyed digest,
+/// …)` keys over ciphertext values.
+///
+/// The tables below it are the **unscoped, plaintext** ones, kept only
+/// because the LLM extractor still writes them. Their key is a bare content
+/// hash above every namespace, so two tenants whose input hashes alike share
+/// one row, their values are plaintext, and no key destruction can name an
+/// entry — which is why **I4** holds them in its not-reached column. Every
+/// new caller uses [`scoped`]; the remaining one is the hole.
+pub mod scoped;
+
 // ---------------------------------------------------------------------------
 // Key types.
 // ---------------------------------------------------------------------------

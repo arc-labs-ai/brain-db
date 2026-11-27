@@ -23,7 +23,7 @@ fn public_types_construct() {
 #[test]
 fn memory_id_is_routable_after_packing() {
     let id = MemoryId::pack(3, 1234, 7);
-    assert_eq!(id.shard(), 3);
+    assert_eq!(id.namespace(), brain_core::NamespaceId::from(3));
     assert_eq!(id.slot(), 1234);
     assert_eq!(id.version(), 7);
 }

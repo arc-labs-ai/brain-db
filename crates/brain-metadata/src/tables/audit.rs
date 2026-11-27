@@ -216,8 +216,11 @@ impl_redb_rkyv_value!(OutputRef, "brain_metadata::OutputRef");
 // entity_resolution_audit
 // ---------------------------------------------------------------------------
 
-pub const ENTITY_RESOLUTION_AUDIT_TABLE: TableDefinition<'static, [u8; 16], ResolutionAudit> =
-    TableDefinition::new("entity_resolution_audit");
+pub const ENTITY_RESOLUTION_AUDIT_TABLE: TableDefinition<
+    'static,
+    (u32, [u8; 16], [u8; 16]),
+    ResolutionAudit,
+> = TableDefinition::new("entity_resolution_audit");
 
 /// `ResolutionAudit::outcome` byte values. Mirrors the resolver tiers.
 /// Tier 5 (Created) is a side-effect, not a tier; included here for
@@ -408,7 +411,7 @@ mod tests {
         );
         let resolved = EntityId::new();
         row.resolved_entity_bytes = Some(resolved.to_bytes());
-        let key = row.audit_id_bytes;
+        let key = (7u32, [3u8; 16], row.audit_id_bytes);
 
         let wtxn = db.begin_write().unwrap();
         {

@@ -107,6 +107,9 @@ pub enum RequestBody {
     AdminMoveMemory(AdminMoveMemoryRequest),
     AdminReclassify(AdminReclassifyRequest),
     AdminListTombstoned(AdminListTombstonedRequest),
+    AdminListMergeProposals(AdminListMergeProposalsRequest),
+    AdminApproveMerge(AdminApproveMergeRequest),
+    AdminRejectMerge(AdminRejectMergeRequest),
     AdminListPendingContradictions(AdminListPendingContradictionsRequest),
     AdminBackfill(AdminBackfillRequest),
     AdminBackfillCancel(AdminBackfillCancelRequest),
@@ -131,6 +134,9 @@ pub enum RequestBody {
     StatementRetract(StatementRetractRequest),
     StatementHistory(StatementHistoryRequest),
     StatementList(StatementListRequest),
+    StatementResolveConflict(StatementResolveConflictRequest),
+    StatementVoid(StatementVoidRequest),
+    StatementRetier(StatementRetierRequest),
 
     // Relation ops.
     RelationCreate(RelationCreateRequest),
@@ -221,6 +227,9 @@ impl RequestBody {
             Self::AdminMoveMemory(_) => Opcode::AdminMoveMemoryReq,
             Self::AdminReclassify(_) => Opcode::AdminReclassifyReq,
             Self::AdminListTombstoned(_) => Opcode::AdminListTombstonedReq,
+            Self::AdminListMergeProposals(_) => Opcode::AdminListMergeProposalsReq,
+            Self::AdminApproveMerge(_) => Opcode::AdminApproveMergeReq,
+            Self::AdminRejectMerge(_) => Opcode::AdminRejectMergeReq,
             Self::AdminListPendingContradictions(_) => Opcode::AdminListPendingContradictionsReq,
             Self::AdminBackfill(_) => Opcode::AdminBackfillReq,
             Self::AdminBackfillCancel(_) => Opcode::AdminBackfillCancelReq,
@@ -241,6 +250,9 @@ impl RequestBody {
             Self::StatementRetract(_) => Opcode::StatementRetractReq,
             Self::StatementHistory(_) => Opcode::StatementHistoryReq,
             Self::StatementList(_) => Opcode::StatementListReq,
+            Self::StatementResolveConflict(_) => Opcode::StatementResolveConflictReq,
+            Self::StatementVoid(_) => Opcode::StatementVoidReq,
+            Self::StatementRetier(_) => Opcode::StatementRetierReq,
             Self::RelationCreate(_) => Opcode::RelationCreateReq,
             Self::RelationGet(_) => Opcode::RelationGetReq,
             Self::RelationSupersede(_) => Opcode::RelationSupersedeReq,
@@ -317,6 +329,9 @@ impl RequestBody {
             Self::AdminMoveMemory(r) => to_cbor_bytes(r),
             Self::AdminReclassify(r) => to_cbor_bytes(r),
             Self::AdminListTombstoned(r) => to_cbor_bytes(r),
+            Self::AdminListMergeProposals(r) => to_cbor_bytes(r),
+            Self::AdminApproveMerge(r) => to_cbor_bytes(r),
+            Self::AdminRejectMerge(r) => to_cbor_bytes(r),
             Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
             Self::AdminBackfill(r) => to_cbor_bytes(r),
             Self::AdminBackfillCancel(r) => to_cbor_bytes(r),
@@ -337,6 +352,9 @@ impl RequestBody {
             Self::StatementRetract(r) => to_cbor_bytes(r),
             Self::StatementHistory(r) => to_cbor_bytes(r),
             Self::StatementList(r) => to_cbor_bytes(r),
+            Self::StatementResolveConflict(r) => to_cbor_bytes(r),
+            Self::StatementVoid(r) => to_cbor_bytes(r),
+            Self::StatementRetier(r) => to_cbor_bytes(r),
             Self::RelationCreate(r) => to_cbor_bytes(r),
             Self::RelationGet(r) => to_cbor_bytes(r),
             Self::RelationSupersede(r) => to_cbor_bytes(r),
@@ -416,6 +434,11 @@ impl RequestBody {
             Opcode::AdminMoveMemoryReq => Self::AdminMoveMemory(from_cbor_bytes(bytes)?),
             Opcode::AdminReclassifyReq => Self::AdminReclassify(from_cbor_bytes(bytes)?),
             Opcode::AdminListTombstonedReq => Self::AdminListTombstoned(from_cbor_bytes(bytes)?),
+            Opcode::AdminListMergeProposalsReq => {
+                Self::AdminListMergeProposals(from_cbor_bytes(bytes)?)
+            }
+            Opcode::AdminApproveMergeReq => Self::AdminApproveMerge(from_cbor_bytes(bytes)?),
+            Opcode::AdminRejectMergeReq => Self::AdminRejectMerge(from_cbor_bytes(bytes)?),
             Opcode::AdminListPendingContradictionsReq => {
                 Self::AdminListPendingContradictions(from_cbor_bytes(bytes)?)
             }
@@ -438,6 +461,11 @@ impl RequestBody {
             Opcode::StatementRetractReq => Self::StatementRetract(from_cbor_bytes(bytes)?),
             Opcode::StatementHistoryReq => Self::StatementHistory(from_cbor_bytes(bytes)?),
             Opcode::StatementListReq => Self::StatementList(from_cbor_bytes(bytes)?),
+            Opcode::StatementResolveConflictReq => {
+                Self::StatementResolveConflict(from_cbor_bytes(bytes)?)
+            }
+            Opcode::StatementVoidReq => Self::StatementVoid(from_cbor_bytes(bytes)?),
+            Opcode::StatementRetierReq => Self::StatementRetier(from_cbor_bytes(bytes)?),
             Opcode::RelationCreateReq => Self::RelationCreate(from_cbor_bytes(bytes)?),
             Opcode::RelationGetReq => Self::RelationGet(from_cbor_bytes(bytes)?),
             Opcode::RelationSupersedeReq => Self::RelationSupersede(from_cbor_bytes(bytes)?),
@@ -593,6 +621,9 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::StatementSupersede(r) => r.act_as.as_ref(),
         RequestBody::StatementTombstone(r) => r.act_as.as_ref(),
         RequestBody::StatementRetract(r) => r.act_as.as_ref(),
+        RequestBody::StatementResolveConflict(r) => r.act_as.as_ref(),
+        RequestBody::StatementVoid(r) => r.act_as.as_ref(),
+        RequestBody::StatementRetier(r) => r.act_as.as_ref(),
         RequestBody::StatementHistory(r) => r.act_as.as_ref(),
         RequestBody::RelationSupersede(r) => r.act_as.as_ref(),
         RequestBody::RelationTombstone(r) => r.act_as.as_ref(),
@@ -642,6 +673,9 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::AdminMoveMemory(_) => None,
         RequestBody::AdminReclassify(_) => None,
         RequestBody::AdminListTombstoned(_) => None,
+        RequestBody::AdminListMergeProposals(_) => None,
+        RequestBody::AdminApproveMerge(_) => None,
+        RequestBody::AdminRejectMerge(_) => None,
         RequestBody::AdminListPendingContradictions(_) => None,
         RequestBody::AdminBackfill(_) => None,
         RequestBody::AdminBackfillCancel(_) => None,
@@ -754,6 +788,12 @@ mod tests {
             txn_id: None,
             trace: true,
             act_as: None,
+            want: Some(WantWire::Singular),
+            resolved_cell: Some(ResolvedCell {
+                subject: sample_uuid(9),
+                predicate: "acme:budget_owner".into(),
+            }),
+            claims_cursor: Vec::new(),
         }));
     }
 
@@ -1002,6 +1042,17 @@ mod tests {
                 limit: 100,
             },
         ));
+        round_trip(RequestBody::AdminListMergeProposals(
+            AdminListMergeProposalsRequest { limit: 50 },
+        ));
+        round_trip(RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
+            proposal_id: [7u8; 16],
+            request_id: [8u8; 16],
+        }));
+        round_trip(RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
+            proposal_id: [7u8; 16],
+            request_id: [9u8; 16],
+        }));
         round_trip(RequestBody::AdminListPendingContradictions(
             AdminListPendingContradictionsRequest { limit: 50 },
         ));
@@ -1204,6 +1255,9 @@ mod tests {
             txn_id: None,
             trace: false,
             act_as: Some(selector.clone()),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 

@@ -184,6 +184,10 @@ pub struct Reservation {
 }
 
 #[cfg(test)]
+// Every test here admits work, which bumps the process-global meter, so each
+// holds `inflight::meter_exclusive` across its own reservations. That guard is
+// a test fixture rather than a resource any production path contends for.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -207,6 +211,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_within_budget_is_admitted_immediately() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let _held = a.admit_bytes(4096).await;
         assert!(a.available_bytes() < a.budget_bytes());
@@ -214,6 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_budget_is_released_on_drop() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let before = a.available_bytes();
         {
@@ -225,6 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_larger_than_the_whole_budget_runs_alone() {
+        let _sole = inflight::meter_exclusive();
         // The deadlock this exists to prevent: asking for more permits than
         // can ever exist waits forever. One oversized memory must not stop
         // derivation for every other memory.
@@ -237,6 +244,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_byte_request_still_takes_a_permit() {
+        let _sole = inflight::meter_exclusive();
         // Otherwise an empty prompt would be unbounded concurrency.
         let a = admission(1024 * 1024);
         let before = a.available_bytes();
@@ -246,6 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_budget_that_rounds_to_zero_still_admits() {
+        let _sole = inflight::meter_exclusive();
         // A 100-byte budget must not stall derivation forever.
         let a = admission(100);
         let _held = a.admit_bytes(4096).await;
@@ -253,6 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_waits_when_the_budget_is_spent_and_proceeds_when_it_frees() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(8 * 1024);
         let first = a.admit_bytes(8 * 1024).await;
         // Nothing is left, so a second caller must park rather than proceed.
@@ -268,6 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn prep_within_budget_is_reserved_immediately() {
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let _held = a.reserve_prep_bytes(64 * 1024).await;
         assert!(a.available_bytes() < a.budget_bytes());
@@ -275,6 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_reservation_is_released_on_drop() {
+        let _sole = inflight::meter_exclusive();
         // Prep is released by the guard, not by the stage ending, so an
         // abandoned or panicking batch cannot leak the budget.
         let a = admission(1024 * 1024);
@@ -288,6 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_holder_can_still_afford_the_payload_it_prepared_for() {
+        let _sole = inflight::meter_exclusive();
         // The deadlock this guards: `drain_batch` holds its prep
         // reservation across its own provider calls, so the holder asks
         // this same budget for payload bytes BEFORE releasing. A prep
@@ -314,6 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_reservation_larger_than_the_whole_budget_runs_alone() {
+        let _sole = inflight::meter_exclusive();
         // A batch whose neighbourhood outweighs the machine must still make
         // progress rather than parking on permits that can never exist.
         //
@@ -337,6 +351,7 @@ mod tests {
 
     #[tokio::test]
     async fn prep_spends_the_same_budget_a_payload_would() {
+        let _sole = inflight::meter_exclusive();
         // The load-bearing test. Against two independent budgets a payload
         // would be admitted instantly here, because the payload budget would
         // be untouched. It parks only because prep already spent THIS budget.
@@ -365,6 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_payload_holds_prep_out_of_the_same_budget() {
+        let _sole = inflight::meter_exclusive();
         // The converse, for the same reason: widening prep must not be able to
         // sneak past a budget that in-flight payloads have already spent.
         let a = admission(64 * 1024);
@@ -384,6 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_two_shapes_sum_to_one_budget() {
+        let _sole = inflight::meter_exclusive();
         // Neither alone fills the budget; together they exactly do, and a
         // third caller of either shape must wait. Two independent budgets
         // would admit all three.
@@ -403,6 +420,10 @@ mod tests {
     #[tokio::test]
     async fn each_shape_is_metered_to_its_own_pool() {
         // The budget cannot tell them apart; the operator must be able to.
+        //
+        // The meter is process-global and every sibling test that admits work
+        // bumps it, so this measurement holds the meter to itself.
+        let _sole = inflight::meter_exclusive();
         let a = admission(1024 * 1024);
         let meter = inflight::global();
         let before_llm = meter.llm().bytes();
@@ -427,6 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_prep_workload_is_priced_before_it_is_reserved() {
+        let _sole = inflight::meter_exclusive();
         // The seam a caller outside this crate uses: describe the batch, get
         // a guard sized to it.
         let a = admission(1024 * 1024);

@@ -31,7 +31,7 @@ pub use repair::{
     plan_wal_repair, repair_wal, SegmentDiscard, WalRepairError, WalRepairOutcome, WalRepairPlan,
 };
 pub use segment::{
-    WalSegment, WalSegmentError, WAL_SEGMENT_FORMAT_VERSION_V1,
+    WalSegment, WalSegmentError, WAL_SEGMENT_FORMAT_VERSION_V8,
     WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN, WAL_SEGMENT_MAGIC,
 };
-pub use wal::{Wal, WalConfig, WalError};
+pub use wal::{CheckpointBarrier, CheckpointFuture, Wal, WalConfig, WalError, WAL_MAX_TOTAL_BYTES};

@@ -9,7 +9,7 @@ ultimately `brain-server`. Apache-2.0.
 ## What it does
 
 The per-shard retrieval index layer. It wraps `hnsw_rs` for approximate-nearest-
-neighbour search over `VECTOR_DIM` (384, BGE-small) embeddings, with five index
+neighbour search over `VECTOR_DIM` (1024) embeddings, with five index
 variants (memory, entity, statement, hypothetical-question, statement-question)
 plus their lifecycle (build, search, snapshot, rebuild, persistence) and a
 lock-free `arc-swap` two-tier main/pending publication model so reads never

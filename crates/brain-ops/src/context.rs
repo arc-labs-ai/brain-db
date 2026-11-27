@@ -17,9 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_extractors::{ClassifierConfig, ExtractorRegistry};
-use brain_index::{
-    EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever, TantivyShard,
-};
+use brain_index::{EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever};
 use brain_llm::LlmCredentialResolver;
 use brain_metadata::LlmCacheDb;
 use brain_planner::{ExecutorContext, PlannerContext};
@@ -111,6 +109,40 @@ pub struct OpsContext {
     /// it. All-zero means "no session" (in-process test path); a txn
     /// opened without a session imposes no ownership binding.
     pub caller_connection_id: [u8; 16],
+    /// The trust tier **this request's** identity may act and write at
+    /// (§12a), stamped per-request by `brain-ops::dispatch` from the
+    /// authenticated caller.
+    ///
+    /// Derived from provenance — the credential and whether the channel is
+    /// delegated — never from a request field, because a self-declared tier
+    /// is the first thing an attacker would set. The four operations that
+    /// move a claim's currency compare it against the highest tier present in
+    /// the contest. Defaults to `Observed`, the tier a delegated channel
+    /// gets, so a call site that forgets to stamp it cannot defeat an
+    /// `Asserted` or `Curated` claim.
+    pub caller_trust_tier: brain_core::TrustTier,
+    /// The writer channel **this request's** claims are keyed on (§6c
+    /// rung 3), stamped per-request by `brain-ops::dispatch` from the
+    /// authenticated caller's credential.
+    ///
+    /// Two claims in one `(subject, predicate)` cell from the same channel
+    /// are one source correcting itself; two channels are a dispute. The
+    /// default is the all-zero first-party channel, which a call site that
+    /// forgets to stamp it shares with every other such call site — so an
+    /// unstamped write reads as self-correction rather than as a dispute.
+    pub caller_writer_channel: brain_core::WriterChannel,
+    /// The subject whose mentions **this request's** entity writes belong
+    /// to (§3c), stamped per-request by `brain-ops::dispatch`.
+    ///
+    /// Every spelling of an entity's name lives on a mention sealed under
+    /// one subject's data key, so an entity write names a subject or it
+    /// does not happen. `None` means this request names none, and the
+    /// entity handlers refuse rather than attribute the mention to the
+    /// credential that carried it: a delegated write speaks for an end user
+    /// the wire does not identify, and filing every end user's mentions
+    /// under the delegating key would put one identity on all of them and
+    /// take them all out of reach of any one erasure.
+    pub caller_subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
     /// Planner-side config + budgets. Defaults are fine for v1; the
     /// builder is here so the server can override budgets at startup.
     pub planner_ctx: PlannerContext,
@@ -200,12 +232,6 @@ pub struct OpsContext {
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
-    /// Per-shard tantivy index handle. `None` until
-    /// the server's shard-spawn path wires it via
-    /// [`OpsContext::with_tantivy`]. The retriever and
-    /// indexer workers borrow through this field;
-    /// no-schema deployments leave it `None`.
-    pub tantivy: Option<Arc<TantivyShard>>,
     /// Memory text indexer dispatcher. `None` for
     /// no-schema deployments and tests that don't spawn the
     /// drain task. ENCODE / FORGET handlers check this slot
@@ -280,6 +306,31 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// The subject a memory this request writes is filed under (§3c).
+    ///
+    /// A first-party credential names itself: its identity is
+    /// namespace-stable and application-supplied, which is what §3c asks of
+    /// a subject, so erasing it reaches exactly the memories it wrote. A
+    /// delegated request names nobody and answers `Ok(None)` — the memory
+    /// is still written, because a channel that recorded what an end user
+    /// said has observed something (§12a), but it carries no subject and
+    /// its typed-graph half is refused downstream rather than filed under
+    /// the delegating credential.
+    ///
+    /// The all-zero knowledge-base subject is refused rather than carried:
+    /// it means no contributing end user, so a memory filed under it is
+    /// content no erasure reaches.
+    pub fn memory_subject(
+        &self,
+    ) -> Result<Option<brain_metadata::tables::memory::MemorySubject>, crate::error::OpError> {
+        match self.caller_subject {
+            None => Ok(None),
+            Some(s) => brain_metadata::tables::memory::MemorySubject::new(s)
+                .map(Some)
+                .map_err(|e| crate::error::OpError::InvalidRequest(e.to_string())),
+        }
+    }
+
     /// Build an `OpsContext` with all three retrievers wired up. Every
     /// production shard provides real impls (tantivy + brain-index
     /// HNSW + brain-index graph); tests build mock impls via
@@ -296,6 +347,9 @@ impl OpsContext {
         Self {
             executor,
             caller_connection_id: [0u8; 16],
+            caller_trust_tier: brain_core::TrustTier::Observed,
+            caller_writer_channel: brain_core::WriterChannel::first_party(0),
+            caller_subject: None,
             planner_ctx: PlannerContext::default(),
             shard_count: 1,
             txn_store: Arc::new(TxnStore::new()),
@@ -314,7 +368,6 @@ impl OpsContext {
             tenant_embedder_resolver: None,
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             llm_credentials: None,
-            tantivy: None,
             memory_text_dispatcher: None,
             statement_text_dispatcher: None,
             lexical_retriever,
@@ -499,16 +552,6 @@ impl OpsContext {
         self
     }
 
-    /// Install (or clear) the per-shard tantivy handle. The server
-    /// calls this once at shard startup with the
-    /// `TantivyShard` returned by `TantivyShard::open`. Tests
-    /// and no-schema deployments pass `None`.
-    #[must_use]
-    pub fn with_tantivy(mut self, tantivy: Option<Arc<TantivyShard>>) -> Self {
-        self.tantivy = tantivy;
-        self
-    }
-
     /// Install (or clear) the memory text indexer dispatcher.
     /// The matching drain task is spawned separately by the caller
     /// (server spawn path uses `glommio::spawn_local`).
@@ -533,7 +576,7 @@ impl OpsContext {
     }
 
     /// Replace the lexical retriever. Constructed mandatorily by
-    /// the server's shard spawn from the per-shard `TantivyShard`;
+    /// the server's shard spawn from the per-shard lexical registry;
     /// tests inject mocks via [`crate::test_support`].
     #[must_use]
     pub fn with_lexical_retriever(mut self, retriever: Arc<dyn LexicalRetriever>) -> Self {

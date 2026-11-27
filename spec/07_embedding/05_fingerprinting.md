@@ -2,7 +2,7 @@
 
 A **model fingerprint** is a 16-byte identifier for a (model, version, configuration) tuple. It propagates through the system: every memory carries the fingerprint of the model that produced its vector. This file specifies the fingerprint, where it is recorded, and — the part that matters most — where it is *not* acted on.
 
-> **The fingerprint is enforced.** It is computed at load, bound into the arena header, stamped on every memory row, carried in every `ENCODE` WAL record, and compared by the cue cache. A vector-bearing write whose fingerprint is not the one the shard's arena holds is refused before the WAL append; a cue embedded by any other model is refused before any index is read. §6 is the full account.
+> **The fingerprint is enforced.** It is computed at startup from the vector space the probe measured, bound into the arena header, stamped on every memory row, carried in every `ENCODE` WAL record, and compared by the cue cache. A vector-bearing write whose fingerprint is not the one the shard's arena holds is refused before the WAL append; a cue embedded by any other model is refused before any index is read. §6 is the full account.
 
 ## 1. Why fingerprint
 
@@ -18,41 +18,51 @@ A shard's arena holds exactly one fingerprint, so what the tag changes is whethe
 ModelFingerprint = [u8; 16]
 ```
 
-A 16-byte value derived from a canonical encoding of the model's identity.
+A 16-byte value derived from a canonical encoding of the model's identity. For a model served over an endpoint that identity is the measured vector space (§3); for a model read from disk it is the model's own bytes (§3.2).
 
 ## 3. Computation
 
-`compute_fingerprint` (`crates/brain-embed/src/fingerprint.rs:41-63`) hashes five labelled components and truncates:
+A deployment embeds through an endpoint, and an endpoint has no `config.json`, no `tokenizer.json` and no weights file. What identifies its model instead is the **vector space its rows live in**, measured from the rows themselves. `compute_api_fingerprint` (`crates/brain-embed/src/fingerprint.rs:96`) hashes that space, the stored width and the normalize flag, and truncates:
 
 ```text
-BLAKE3(  b"config.json:"    + config_bytes
-       + b"tokenizer.json:" + tokenizer_bytes
-       + b"weights:"        + BLAKE3(weights_file)   // 32 bytes, untruncated
+BLAKE3(  b"api:"
+       + b"vector_space:"   + (identity.len() as u64).to_le_bytes() + identity
        + b"vector_dim:"     + vector_dim.to_le_bytes()
        + b"normalize:"      + [normalize as u8]
       )[..16]
 ```
 
-Two details of the construction are load-bearing:
+Three details of the construction are load-bearing:
 
-- **The weights are hashed separately** into their full 32-byte BLAKE3, and those 32 bytes are what the outer hasher consumes — not the file's bytes. The file is stream-hashed in 64 KiB chunks (`blake3_hash_file`), so fingerprinting ~130 MiB of weights needs no second copy in memory.
-- **Each component is preceded by a literal label.** Without them, moving a byte from the end of `config.json` to the start of `tokenizer.json` would leave the digest unchanged.
+- **Neither the model id nor the host is hashed.** A proxy may expose the same model under another name, and the same name may be served by another model, so neither identifies a space. Only the rows do.
+- **`vector_space` is length-prefixed**, so no identity hashes the bytes another one does.
+- **The `api:` domain tag** keeps this key space separate from the on-disk one below, so no model served over an endpoint can collide with a model read from a directory.
 
 Every component matters:
 
-- **`config.json`** — the model architecture (layers, hidden dim, attention heads).
-- **`tokenizer.json`** — the vocabulary and the tokenization rules.
-- **Weights** — any tampering or version difference.
-- **`vector_dim`** — always 384 (`VECTOR_DIM`).
-- **`normalize`** — always `true`; Brain always L2-normalizes.
+- **`vector_space`** — the name of the stored reference set the arena bound (§3.1). It is where the model's identity actually lives: two endpoints whose rows compare as one space share a fingerprint, and an endpoint answering another space is refused before a dispatcher is built.
+- **`vector_dim`** — always `VECTOR_DIM`. A model asked for a different width answers in a different vector space, so it is a different fingerprint and an arena bound to the old one refuses it.
+- **`normalize`** — always `true`; Brain always L2-normalizes before storing, whatever the endpoint returned ([`02_inference_pipeline.md`](02_inference_pipeline.md) §27).
 
-Different weights, a different architecture config, or a different tokenizer all produce different fingerprints. A test pins the byte ordering against a known digest, so a change to the field order, the separators or the dim encoding fails the build rather than silently orphaning every stored vector.
+A test pins the byte ordering against a known digest, so a change to the field order, the separators or the dim encoding fails the build rather than silently orphaning every stored vector.
+
+### 3.1 How a vector space is named
+
+`VectorSpaceReference::measure` (`crates/brain-llm/src/embedding/identity.rs:171`) reduces one probe response to the space its rows live in: the endpoint's answers to the three frozen `IDENTITY_PROBE_INPUTS`, each L2-normalised, because that is the vector Brain stores — an endpoint serving a model's rows at another scale serves the same space. `VectorSpaceReference::identity` then names that stored set as `measured:` plus thirty-two lowercase hexadecimal digits, and the arena's sixteen bytes are derived from that string. A recorded value that is not exactly that form is refused rather than taken.
+
+Two endpoints are compared by **cosine against their stored rows**, never by comparing these names: a name identifies the set an arena bound, not an answer. `IDENTITY_COSINE_FLOOR` = 0.9999 is the floor two rows must clear to belong to one space, and it is **frozen** — changing it changes which endpoints a bound deployment accepts. It was chosen against measurements: bf16 rounding of every lane costs about 1.9e-6 of cosine, so the floor accepts it with 52× headroom, while a related model rotated 10% away loses 5.7e-3 and an unrelated model's row lands in cosine `[-0.16, 0.21]`.
+
+### 3.2 The on-disk construction
+
+`compute_fingerprint` (`crates/brain-embed/src/fingerprint.rs:44`) is the corresponding construction for a model whose bytes are on disk, hashing `config.json`, `tokenizer.json`, the weights' own full 32-byte BLAKE3, the width and the normalize flag, each behind a literal label so that moving a byte from the end of one component to the start of the next changes the digest. It exists because the two key spaces have to be provably disjoint: the `api:` tag of §3 means nothing unless there is an untagged construction it is separated from, and a stored fingerprint cannot be re-derived later to find out which kind it was.
 
 ## 4. The fingerprint is stable
 
-For a given model directory, the fingerprint is deterministic. The same directory always produces the same fingerprint.
+For a given vector space, the fingerprint is deterministic. The same recorded identity, width and normalize flag always produce the same sixteen bytes.
 
-Across different machines, the same fingerprint means the same model. Operators can compare fingerprints across deployments to confirm they're using the same model without comparing weight bytes directly.
+What it is stable **across** is the thing it was designed for: a deployment may move its endpoint behind a proxy, onto another host, onto a kernel of another precision, or onto another batch shape, and as long as the new endpoint's rows compare as the same space, the fingerprint does not move and nothing is re-embedded. A silent precision upgrade at a vendor is therefore not an outage.
+
+What it is **not** is comparable across deployments. Two deployments that bound the same model independently measured their own reference sets and hold different names for one space, so a fingerprint tells an operator which space *this* data set holds, not which model another deployment is using.
 
 ## 5. The fingerprint travels with vectors
 
@@ -64,7 +74,7 @@ Every memory's metadata row carries its `embedding_model_fp`, a `[u8; 16]` field
 
 It is also echoed back to the client on the `ENCODE` response.
 
-The arena header carries one more, `embedding_model_fp_active`: the single model the shard's vectors belong to. It is zero on create and bound by `ArenaFile::bind_embedding_model` at the first startup that loads an embedding model — header write, CRC refresh, `msync` of the header page. A populated arena keeps the model it already holds; a differing offer is reported to the caller, never adopted. This field is the authority both enforcement points compare against.
+The arena header carries one more, `embedding_model_fp_active`: the single model the shard's vectors belong to. It is zero on create and bound by `ArenaFile::bind_embedding_model` (`crates/brain-storage/src/arena/file.rs:487`) at the first startup that settles a vector space — header write, CRC refresh, `msync` of the header page. A populated arena keeps the model it already holds; a differing offer is reported to the caller, never adopted. This field is the authority both enforcement points compare against.
 
 ## 6. Cross-model refusal
 
@@ -78,38 +88,44 @@ Both points are seeded from `embedding_model_fp_active` at shard spawn. A writer
 
 So a model swap on a populated shard no longer degrades recall silently. Every vector-bearing write and every semantic query is refused, naming the two fingerprints; reads, lexical recall and the graph lanes keep working. Shard spawn logs the mismatch at `ERROR`.
 
-The **cue cache** also treats a cached entry whose fingerprint differs from the inner dispatcher's as a miss ([`03_caching.md`](03_caching.md) §8). That is within-process hygiene: the fingerprint cannot change while a process runs.
+The **cue cache** also treats a cached entry whose fingerprint differs from the inner dispatcher's as a miss ([`03_caching.md`](03_caching.md) §8). That is within-process hygiene: the fingerprint is derived once, from the space the startup probe settled, and cannot change while a process runs.
 
 A `STALE` flag bit exists on the memory row (bit 3, documented as "vector is stale; model fingerprint changed, not re-embedded"). Nothing in the engine ever **sets** it. One path clears it — `apply_update_embedding`, on the `MIGRATE_EMBEDDING` record no producer writes.
 
 ## 7. What a model swap actually looks like
 
-Swap the model directory and restart:
+Point `[embedder]` at an endpoint serving another model and restart. The first refusal is **the boot**, not a write: the startup probe measures the endpoint's rows against the ones this deployment recorded and refuses to start, naming the space the arena holds, the space the endpoint serves and the cosine that separated them ([`02_inference_pipeline.md`](02_inference_pipeline.md) §16). A deployment therefore cannot reach the state below by configuration alone.
+
+Were a second model's vectors to reach the store anyway:
 
 - Every existing memory keeps its old-model vector and the old fingerprint.
-- The arena still holds the old fingerprint; the swap does not change it.
+- The arena still holds the old fingerprint; nothing changes it.
 - Shard spawn logs the mismatch at `ERROR` and the shard starts.
 - Every `ENCODE` is refused with `WriterError::InvalidRequest` naming both fingerprints.
 - Every semantic query is refused with `EmbedderFingerprintMismatch`; RECALL falls back to its lexical and graph lanes and reports the semantic lane as failed.
 
-There is no re-embedding pass to run: [`06_migration.md`](06_migration.md) specifies one and nothing implements it. The way out is to restore the original model directory, or to re-ingest into a fresh data set.
+There is no re-embedding pass to run: [`06_migration.md`](06_migration.md) specifies one and nothing implements it. The way out is to point the deployment back at an endpoint serving the space it bound, or to re-ingest into a fresh data set.
+
+What is **not** a swap is moving the same model to another host. The new endpoint is probed, its rows compare as the same space, the recorded name is kept, and nothing is re-embedded (§4). A new key from the new host is required, because a key is bound to the `base_url` it was first used with.
 
 ## 8. There is no fingerprint registry
 
 A shard holds one model, in one place: `embedding_model_fp_active` in its arena header. There is no per-shard set of fingerprints to keep, because a second fingerprint cannot enter — §6 refuses it at the write.
 
-`ADMIN_REGISTER_MODEL` (`0x006B`) and `ADMIN_RETIRE_FINGERPRINT` (`0x006D`) are allocated opcode numbers with no request body and no dispatch arm, and nothing for a handler to act on: a model becomes a shard's model by being the one loaded when its arena was empty, not by being registered.
+`ADMIN_REGISTER_MODEL` (`0x006B`) and `ADMIN_RETIRE_FINGERPRINT` (`0x006D`) are allocated opcode numbers with no request body and no dispatch arm, and nothing for a handler to act on: a model becomes a shard's model by being the one the startup probe measured when its arena was empty, not by being registered.
+
+The recorded reference set sits beside the arena, in the data directory, and is what a later boot compares an endpoint against (§3.1). It is not a registry either: it holds one space, and a boot that measures another is refused rather than adding a second.
 
 An operator reading a shard's model reads the arena header, or the `shard embedding model` line the spawn path logs.
 
 ## 9. Multiple models in one shard
 
-The storage format tolerates it — a vector and its fingerprint are stored together, and the slot geometry only requires that every vector be 384-dimensional — but the engine does not let it arise. The write path refuses a vector whose fingerprint is not the arena's (§6), so a shard reaches a mixed state only from vectors written before that refusal existed.
+The storage format tolerates it — a vector and its fingerprint are stored together, and the slot geometry only requires that every vector be `VECTOR_DIM` lanes — but the engine does not let it arise. The write path refuses a vector whose fingerprint is not the arena's (§6), so a shard reaches a mixed state only from vectors written before that refusal existed.
 
 What is **not** supported:
 
 - **Filtering by fingerprint.** A query is refused outright, not narrowed; there is no per-candidate fingerprint filter, and a shard that needs one is a shard that was already mixed.
-- **Querying with a non-current fingerprint.** A query is embedded by whichever model the process loaded; there is no way to ask for another.
+- **Querying with a non-current fingerprint.** A query is embedded through the endpoint the process configured; there is no way to ask for another.
 - **Converting old vectors.** No re-embedding operation exists.
 
 ## 10. Fingerprint comparison
@@ -120,13 +136,13 @@ Comparison is a plain `==` on `[u8; 16]`. There is no `ModelFingerprint` newtype
 
 The client supplies both the vector and a fingerprint. Brain validates the **vector** — dimension, finiteness, unit norm ([`02_inference_pipeline.md`](02_inference_pipeline.md) §30) — and records the fingerprint as given.
 
-It also refuses a `model_fingerprint` that is not the shard's currently-loaded embedder's, with `InvalidRequest` naming both (`crates/brain-ops/src/handlers/encode_vector_direct.rs`). What it cannot check is that the submitted vector actually came from the model the fingerprint names: two different models under one fingerprint are indistinguishable to Brain.
+It also refuses a `model_fingerprint` that is not the shard's own embedder's, with `InvalidRequest` naming both (`crates/brain-ops/src/handlers/encode_vector_direct.rs:96-99`). What it cannot check is that the submitted vector actually came from the model the fingerprint names: two different models under one fingerprint are indistinguishable to Brain.
 
 The dimension check is against the server's own `VECTOR_DIM`, not against anything the fingerprint claims — there is nowhere a fingerprint's dimension is recorded.
 
 ## 12. The fingerprint and consolidation
 
-A `Consolidated` memory the consolidation worker produces is embedded by the running model, so it carries the current fingerprint; the source memories it summarised may carry others. The worker does not read source fingerprints, does not skip a source for having a different one, and does not re-embed anything.
+A `Consolidated` memory the consolidation worker produces is embedded through the configured endpoint, so it carries the current fingerprint; the source memories it summarised may carry others. The worker does not read source fingerprints, does not skip a source for having a different one, and does not re-embed anything.
 
 In a default deployment the question does not arise: `[summarizer] backend = "disabled"` in the shipped image, and a backend needs a `--features summarizer-llm` or `summarizer-ollama` build, so **no `Consolidated` memory is ever produced**.
 
@@ -141,12 +157,13 @@ The truncation is safe for Brain's use case. If a stronger guarantee is ever nee
 
 ## 14. The fingerprint vs the model name
 
-The fingerprint is a *content-addressed* identifier. The model name (`"bge-small-en-v1.5"`) is a *human-readable* label.
+The fingerprint names the vector space the rows were measured into. `[embedder] model` (`"text-embedding-3-small"`) is the id the configured host spells that model with — a *human-readable* label, and a label the endpoint owns rather than Brain.
 
-These are separate:
+These are separate, and deliberately so:
 
-- Two builds of the same model name might have different fingerprints (e.g., different tokenizer revisions).
-- Two different model names might (in theory) share a fingerprint if they're byte-identical (won't happen in practice).
+- **The same name may be served by another model.** A proxy, a gateway or a self-hosted alias can answer `"text-embedding-3-small"` with whatever it likes. The name is therefore not evidence of anything, which is why §3 does not hash it.
+- **The same model may be served under another name.** Moving to a proxy that renames it is not a model change, and must not orphan a vector.
+- **One model's rows may differ in their low bits** across kernels and precisions and still be one space (§4).
 
 Brain uses the fingerprint for correctness; the model name is for human convenience (logs, stats displays, configuration).
 

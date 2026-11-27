@@ -116,6 +116,8 @@ use crate::error::WorkerError;
 use crate::worker::Worker;
 use futures_lite::future::block_on;
 
+type MetadataStore = brain_planner::SharedMetadataDb;
+
 /// Worker-specific knobs that don't fit `WorkerConfig`. Defaults
 /// match the plan's "200ms–2s per memory with LLM, 6ms without"
 /// latency budget — 32 memories per cycle absorbs an LLM-on burst
@@ -543,21 +545,6 @@ async fn do_extractor_cycle_inner(
     // memory. One read, partitioned into disjoint chunks, makes that
     // impossible by construction, and costs one read transaction per cycle
     // instead of `drain_per_cycle / batch_size` of them.
-    let cycle_ids = match crate::derivation_probe::timed_sync(
-        crate::derivation_probe::Stage::LoadPending,
-        || load_pending_batch(worker, ctx, cycle_cap),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            warn!(
-                target: "brain_workers::extractor",
-                error = %e,
-                "extraction queue drain failed; ending cycle",
-            );
-            Vec::new()
-        }
-    };
-
     // Micro-batches are independent of one another: each resolves its own
     // texts, runs its own pipeline, and settles its own durable queue rows and
     // stage announcements. Running them strictly one after another made every
@@ -573,27 +560,51 @@ async fn do_extractor_cycle_inner(
     // queue-row removals and its per-memory `StageCompleted` publishes, leaving
     // memories both extracted and un-announced, or extracted and still queued.
     let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
-    let processed = crate::derivation_probe::timed(
-        crate::derivation_probe::Stage::Chunks,
-        run_bounded_concurrently(
-            cycle_ids
-                .chunks(micro_batch)
-                .map(|chunk| process_chunk(worker, ctx, chunk)),
-            max_in_flight,
-            || started.elapsed() >= cfg.max_runtime || ctx.is_shutdown(),
-        ),
-    )
-    .await;
+    let mut processed = 0usize;
+    let mut hype_examined = 0usize;
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let remaining = cycle_cap.saturating_sub(processed);
+        let cycle_ids = match crate::derivation_probe::timed_sync(
+            crate::derivation_probe::Stage::LoadPending,
+            || load_pending_batch_in_store(worker, &store, remaining),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(
+                    target: "brain_workers::extractor",
+                    error = %e,
+                    "extraction queue drain failed; ending store sweep",
+                );
+                Vec::new()
+            }
+        };
+        processed += crate::derivation_probe::timed(
+            crate::derivation_probe::Stage::Chunks,
+            run_bounded_concurrently(
+                cycle_ids
+                    .chunks(micro_batch)
+                    .map(|chunk| process_chunk(worker, ctx, &store, chunk)),
+                max_in_flight,
+                || started.elapsed() >= cfg.max_runtime || ctx.is_shutdown(),
+            ),
+        )
+        .await;
 
-    // Graph-aware HyPE refresh: with the cycle's extraction committed, revisit
-    // already-encoded memories whose typed-graph neighborhood has since grown,
-    // regenerating their bridge questions. Bounded per cycle, so it's a steady
-    // background trickle that converges as the graph stabilises.
-    crate::derivation_probe::timed(
-        crate::derivation_probe::Stage::HypeRefresh,
-        run_hype_refresh_sweep(worker, ctx),
-    )
-    .await;
+        let examined = crate::derivation_probe::timed(
+            crate::derivation_probe::Stage::HypeRefresh,
+            run_hype_refresh_sweep(
+                worker,
+                ctx,
+                &store,
+                worker
+                    .knobs
+                    .hype_refresh_per_cycle
+                    .saturating_sub(hype_examined),
+            ),
+        )
+        .await;
+        hype_examined = hype_examined.saturating_add(examined);
+    }
 
     let elapsed = started.elapsed();
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
@@ -615,6 +626,7 @@ async fn do_extractor_cycle_inner(
 async fn process_chunk(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
+    store: &MetadataStore,
     pending: &[MemoryId],
 ) -> usize {
     let mut processed = 0usize;
@@ -625,14 +637,14 @@ async fn process_chunk(
     let mut micro: Vec<ExtractorEnqueue> = Vec::with_capacity(pending.len());
     let text_load_started = std::time::Instant::now();
     for &memory_id in pending {
-        match load_memory_text(ctx, memory_id) {
+        match load_memory_text(store, memory_id) {
             Ok(Some(text)) => micro.push((memory_id, text)),
             Ok(None) => {
                 trace!(
                     memory_id = ?memory_id,
                     "queued memory has no text (forgotten?); removing stale queue row",
                 );
-                if let Err(e) = remove_queue_row(ctx, memory_id) {
+                if let Err(e) = remove_queue_row(store, memory_id) {
                     warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
                 }
                 processed += 1;
@@ -661,7 +673,7 @@ async fn process_chunk(
     // multiple memories.
     let batch_decisions = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::DrainBatch,
-        drain_batch(worker, ctx, &micro),
+        drain_batch_in_store(worker, ctx, store, &micro),
     )
     .await;
     for ((memory_id, _), decision) in micro.iter().zip(batch_decisions) {
@@ -718,19 +730,19 @@ async fn process_chunk(
             ),
         };
         if !keep_queued {
-            if let Err(e) = remove_queue_row(ctx, *memory_id) {
+            if let Err(e) = remove_queue_row(store, *memory_id) {
                 warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
             }
         }
         let produced_statements = counts.statements > 0;
-        let space_id = memory_scope_and_session(ctx, *memory_id).0.space();
+        let space_id = memory_scope_and_session(store, *memory_id).0.space();
         publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason).await;
         // Reclassify the memory kind from what extraction produced: an
         // Event-shaped statement → Episodic, timeless facts/preferences →
         // Semantic. Only on a terminal apply (`!keep_queued`) that produced
         // statements; a no-statement memory keeps the Episodic default.
         if !keep_queued && produced_statements {
-            writeback_memory_kind(ctx, *memory_id);
+            writeback_memory_kind(store, *memory_id);
         }
     }
     processed += micro.len();
@@ -820,7 +832,7 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
     // read txn so a classifier declared alongside new entity types
     // materialises active rather than degraded.
     let (defs, entity_types) = {
-        let rtxn = match ctx.ops.executor.metadata.read_txn() {
+        let rtxn = match ctx.ops.executor.stores.shared().read_txn() {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -885,6 +897,20 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
     );
 }
 
+/// The store a bare wrapper resolves to: the authenticated caller's own, the
+/// same one production reaches by iterating `sweep_targets()`.
+///
+/// These wrappers have no production caller — the cycle passes a per-namespace
+/// store into each `*_in_store` function directly. They existed passing
+/// `stores.shared()`, which is the one store a tenant row never lives in, so
+/// every test driving a wrapper wrote and read different files.
+fn wrapper_store(ctx: &WorkerContext) -> MetadataStore {
+    ctx.ops
+        .executor
+        .tenant_store()
+        .expect("caller namespace store must open")
+}
+
 /// Read up to `limit` pending memory ids from the durable extraction
 /// queue. The queue is the source of truth for "needs extraction";
 /// draining it each cycle is what makes the worker resumable across
@@ -894,10 +920,15 @@ fn load_pending_batch(
     ctx: &WorkerContext,
     limit: usize,
 ) -> Result<Vec<MemoryId>, String> {
-    let rtxn = ctx
-        .ops
-        .executor
-        .metadata
+    load_pending_batch_in_store(worker, &wrapper_store(ctx), limit)
+}
+
+fn load_pending_batch_in_store(
+    worker: &ExtractorWorker,
+    store: &MetadataStore,
+    limit: usize,
+) -> Result<Vec<MemoryId>, String> {
+    let rtxn = store
         .read_txn()
         .map_err(|e| format!("extraction queue read_txn: {e}"))?;
     // Over-drain, then drop ids whose transient-failure backoff hasn't
@@ -955,37 +986,48 @@ fn load_pending_batch(
     Ok(due)
 }
 
-/// Load a memory's text from `TEXTS_TABLE`. `Ok(None)` means the row is
-/// absent (the memory was forgotten before extraction ran); the caller
-/// removes the stale queue row and skips.
-fn load_memory_text(ctx: &WorkerContext, memory_id: MemoryId) -> Result<Option<Arc<str>>, String> {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-    let rtxn = ctx
-        .ops
-        .executor
-        .metadata
+/// Load a memory's text, opened under its own subject's data key.
+///
+/// `Ok(None)` means the memory row or the text row is absent (the memory was
+/// forgotten before extraction ran); the caller removes the stale queue row
+/// and skips. A text that exists and does not open is an `Err`: extracting
+/// nothing from an erased subject's memory and calling the queue row stale
+/// would silently retire the work.
+fn load_memory_text(
+    store: &MetadataStore,
+    memory_id: MemoryId,
+) -> Result<Option<Arc<str>>, String> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let rtxn = store
         .read_txn()
         .map_err(|e| format!("text read_txn: {e}"))?;
-    let t = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| format!("open TEXTS: {e}"))?;
-    let row = t
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| format!("open MEMORIES: {e}"))?;
+    let Some(row) = memories
         .get(&memory_id.to_be_bytes())
-        .map_err(|e| format!("TEXTS get: {e}"))?;
-    Ok(row.map(|g| {
-        let s = String::from_utf8_lossy(g.value());
-        Arc::from(s.as_ref())
-    }))
+        .map_err(|e| format!("MEMORIES get: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let row = row.value();
+    let texts = brain_metadata::TextReader::open(
+        &rtxn,
+        store.subject_keys(),
+        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+    )
+    .map_err(|e| format!("open texts: {e}"))?;
+    Ok(texts
+        .get_string_of_row(&row)
+        .map_err(|e| format!("text unreadable: {e}"))?
+        .map(|s| Arc::from(s.as_str())))
 }
 
 /// Remove a memory's durable extraction-queue row in its own small
 /// write txn. Called after the memory's extraction has committed (or
 /// when the row is stale). Idempotent — a missing row is a no-op.
-fn remove_queue_row(ctx: &WorkerContext, memory_id: MemoryId) -> Result<(), String> {
-    let wtxn = ctx
-        .ops
-        .executor
-        .metadata
+fn remove_queue_row(store: &MetadataStore, memory_id: MemoryId) -> Result<(), String> {
+    let wtxn = store
         .write_txn()
         .map_err(|e| format!("queue remove write_txn: {e:?}"))?;
     brain_metadata::extraction_queue_remove(&wtxn, memory_id)
@@ -1234,11 +1276,11 @@ struct RowFacts {
 /// memory's namespace they would bill two different tenants for one write.
 /// An unresolved id falls back to the system namespace — never a silent drop.
 fn resolve_namespace_names(
-    ctx: &WorkerContext,
+    store: &MetadataStore,
     memory_ids: impl Iterator<Item = MemoryId>,
     row_facts: &HashMap<MemoryId, RowFacts>,
 ) -> Vec<String> {
-    let rtxn = ctx.ops.executor.metadata.read_txn().ok();
+    let rtxn = store.read_txn().ok();
     let mut cache: HashMap<u32, String> = HashMap::new();
     memory_ids
         .map(|mid| {
@@ -1274,10 +1316,10 @@ fn resolve_namespace_names(
 /// Falls back to the system namespace, matching how the LLM tier names a
 /// memory whose namespace cannot be resolved — the two must agree or the
 /// disambiguation call and the extraction would bill different tenants.
-fn namespace_name_for(ctx: &WorkerContext, memory_id: MemoryId) -> String {
+fn namespace_name_for(store: &MetadataStore, memory_id: MemoryId) -> String {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     let fallback = || brain_extractors::SYSTEM_NAMESPACE.to_string();
-    let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() else {
+    let Ok(rtxn) = store.read_txn() else {
         return fallback();
     };
     let Ok(t) = rtxn.open_table(MEMORIES_TABLE) else {
@@ -1297,9 +1339,16 @@ fn load_row_facts(
     ctx: &WorkerContext,
     live: &[(usize, MemoryId, Arc<str>)],
 ) -> HashMap<MemoryId, RowFacts> {
+    load_row_facts_in_store(&wrapper_store(ctx), live)
+}
+
+fn load_row_facts_in_store(
+    store: &MetadataStore,
+    live: &[(usize, MemoryId, Arc<str>)],
+) -> HashMap<MemoryId, RowFacts> {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     let mut m = HashMap::with_capacity(live.len());
-    if let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() {
+    if let Ok(rtxn) = store.read_txn() {
         if let Ok(t) = rtxn.open_table(MEMORIES_TABLE) {
             for (_, mid, _) in live {
                 if let Ok(Some(g)) = t.get(&mid.to_be_bytes()) {
@@ -1360,6 +1409,15 @@ async fn drain_batch(
     ctx: &WorkerContext,
     items: &[ExtractorEnqueue],
 ) -> Vec<StageDecision> {
+    drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items).await
+}
+
+async fn drain_batch_in_store(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    store: &MetadataStore,
+    items: &[ExtractorEnqueue],
+) -> Vec<StageDecision> {
     // Pre-allocate the output with a placeholder; we overwrite as
     // each row resolves. The placeholder names itself: a slot still
     // holding it at publish time means no path claimed that memory —
@@ -1383,8 +1441,7 @@ async fn drain_batch(
     for (idx, (memory_id, text)) in items.iter().enumerate() {
         if worker.knobs.skip_already_extracted {
             let probe = {
-                let db_guard = ctx.ops.executor.metadata.as_ref();
-                match db_guard.read_txn() {
+                match store.read_txn() {
                     Ok(rtxn) => {
                         pipeline_has_extracted(&rtxn, *memory_id, worker.retry_policy.transient)
                             .map_err(|e| format!("pipeline_has_extracted: {e}"))
@@ -1430,7 +1487,7 @@ async fn drain_batch(
     // question vectors (e.g. HyPE added after it was first extracted) still
     // gets them. Idempotent on the memory's own vector presence.
     if live.is_empty() {
-        run_hype_pass(worker, ctx, items).await;
+        run_hype_pass(worker, ctx, store, items).await;
         classify_apply_failures(worker, ctx, items, &mut decisions);
         return decisions;
     }
@@ -1500,7 +1557,7 @@ async fn drain_batch(
 
     let (row_facts, live_mems) =
         crate::derivation_probe::timed_sync(crate::derivation_probe::Stage::RowFacts, || {
-            let row_facts = load_row_facts(ctx, &live);
+            let row_facts = load_row_facts_in_store(store, &live);
             let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
             (row_facts, live_mems)
         });
@@ -1513,7 +1570,7 @@ async fn drain_batch(
     // runs — never a silent drop, never a cross-tenant over-run.
     let mem_namespaces: Vec<String> = crate::derivation_probe::timed_sync(
         crate::derivation_probe::Stage::NamespaceResolve,
-        || resolve_namespace_names(ctx, live.iter().map(|(_, mid, _)| *mid), &row_facts),
+        || resolve_namespace_names(store, live.iter().map(|(_, mid, _)| *mid), &row_facts),
     );
 
     // Fetch bounded LLM context (top-m similar memories + optional
@@ -1585,16 +1642,15 @@ async fn drain_batch(
     let (entity_vocab, declared_kinds): (
         HashMap<String, NamespaceEntityVocab>,
         HashMap<String, String>,
-    ) = crate::derivation_probe::timed_sync(
-        crate::derivation_probe::Stage::Vocabulary,
-        || match ctx.ops.executor.metadata.read_txn() {
+    ) = crate::derivation_probe::timed_sync(crate::derivation_probe::Stage::Vocabulary, || {
+        match store.read_txn() {
             Ok(rtxn) => (
                 entity_vocab_by_namespace(&rtxn, &mem_namespaces),
                 declared_kinds_blocks(&rtxn, &mem_namespaces),
             ),
             Err(_) => (HashMap::new(), HashMap::new()),
-        },
-    );
+        }
+    });
 
     // Per-memory candidate predicates: for each memory, the top-K existing
     // `brain:` predicates nearest its text, so the LLM reuses this DB's real
@@ -1606,9 +1662,10 @@ async fn drain_batch(
     let candidate_predicates_started = std::time::Instant::now();
     let mut candidate_predicate_map: Option<HashMap<MemoryId, String>> =
         match worker.embed_deps.as_ref() {
-            Some(_) if llm_exts_count(&extractors) > 0 => {
-                Some(build_candidate_predicate_map(ctx, &live_mems, &mem_namespaces).await)
-            }
+            Some(_) if llm_exts_count(&extractors) > 0 => Some(
+                build_candidate_predicate_map_in_store(store, ctx, &live_mems, &mem_namespaces)
+                    .await,
+            ),
             _ => None,
         };
 
@@ -1621,7 +1678,7 @@ async fn drain_batch(
     // and independent of the embedder (the declared list is exact, not a
     // nearest-neighbor recall). Best-effort: a read error adds nothing.
     if llm_exts_count(&extractors) > 0 {
-        if let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() {
+        if let Ok(rtxn) = store.read_txn() {
             let blocks = declared_vocab_blocks(&rtxn, &mem_namespaces);
             if !blocks.is_empty() {
                 let map = candidate_predicate_map.get_or_insert_with(HashMap::new);
@@ -1687,33 +1744,34 @@ async fn drain_batch(
         // Apply each outcome and fold into the per-memory decision slot.
         let apply_started = std::time::Instant::now();
         for ((idx, memory_id, _), outcome) in live.into_iter().zip(outcomes) {
-            let decision = match apply_outcome(worker, ctx, memory_id, &outcome).await {
-                Ok(applied) => StageDecision::Applied {
-                    counts: applied.counts,
-                    status_byte: applied.status_byte,
-                    retry_pending: applied.retry_pending,
-                    reason: applied.reason,
-                },
-                Err(e) => {
-                    // A per-item data-shape problem is handled inside
-                    // `apply_outcome`; a returned Err is an infra failure that
-                    // is either deterministic and terminal immediately or
-                    // transient with bounded retries and widening backoff.
-                    // Retry attempts write no audit row so the idempotency gate
-                    // does not mistake an incomplete apply for grounding.
-                    let deterministic = apply_failure_is_deterministic(&e);
-                    warn!(
-                        memory_id = ?memory_id,
-                        error = %e,
-                        deterministic,
-                        "extractor apply failed; classifying for bounded retry",
-                    );
-                    StageDecision::AppliedFailed {
-                        reason: format!("extractor apply failed: {e}"),
-                        deterministic,
+            let decision =
+                match apply_outcome_in_store(worker, ctx, store, memory_id, &outcome).await {
+                    Ok(applied) => StageDecision::Applied {
+                        counts: applied.counts,
+                        status_byte: applied.status_byte,
+                        retry_pending: applied.retry_pending,
+                        reason: applied.reason,
+                    },
+                    Err(e) => {
+                        // A per-item data-shape problem is handled inside
+                        // `apply_outcome`; a returned Err is an infra failure that
+                        // is either deterministic and terminal immediately or
+                        // transient with bounded retries and widening backoff.
+                        // Retry attempts write no audit row so the idempotency gate
+                        // does not mistake an incomplete apply for grounding.
+                        let deterministic = apply_failure_is_deterministic(&e);
+                        warn!(
+                            memory_id = ?memory_id,
+                            error = %e,
+                            deterministic,
+                            "extractor apply failed; classifying for bounded retry",
+                        );
+                        StageDecision::AppliedFailed {
+                            reason: format!("extractor apply failed: {e}"),
+                            deterministic,
+                        }
                     }
-                }
-            };
+                };
             if matches!(&decision, StageDecision::Applied { .. }) {
                 clear_apply_failure(&mut worker.apply_failures.lock(), memory_id);
             }
@@ -1731,7 +1789,7 @@ async fn drain_batch(
             extract_and_apply,
             crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::HypePass,
-                run_hype_pass(worker, ctx, items),
+                run_hype_pass(worker, ctx, store, items),
             ),
         ),
     )
@@ -1755,7 +1813,12 @@ async fn drain_batch(
 /// vectors rather than double-inserting them into the live index. A no-op
 /// when HyPE has no provider (substrate deployment) — `worker.hype` is then
 /// `None`.
-async fn run_hype_pass(worker: &ExtractorWorker, ctx: &WorkerContext, items: &[ExtractorEnqueue]) {
+async fn run_hype_pass(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    store: &MetadataStore,
+    items: &[ExtractorEnqueue],
+) {
     let Some(hype) = worker.hype.as_ref() else {
         return;
     };
@@ -1769,9 +1832,9 @@ async fn run_hype_pass(worker: &ExtractorWorker, ctx: &WorkerContext, items: &[E
         .enumerate()
         .map(|(i, (mid, text))| (i, *mid, Arc::clone(text)))
         .collect();
-    let hype_row_facts = load_row_facts(ctx, &hype_live);
+    let hype_row_facts = load_row_facts_in_store(store, &hype_live);
     let hype_namespaces =
-        resolve_namespace_names(ctx, items.iter().map(|(mid, _)| *mid), &hype_row_facts);
+        resolve_namespace_names(store, items.iter().map(|(mid, _)| *mid), &hype_row_facts);
 
     // Per-memory HyPE generation is independent: fan the LLM
     // calls out concurrently so a whole micro-batch costs ~one round-trip
@@ -1793,13 +1856,16 @@ async fn run_hype_pass(worker: &ExtractorWorker, ctx: &WorkerContext, items: &[E
                 // reached `extractor` and had no `hype` row at all, with zero
                 // stage failures recorded — the same invisibility
                 // `HypeGenOutcome::failure` exists to end, one level up.
-                let scope = memory_scope_and_session(ctx, *memory_id).0;
+                let scope = memory_scope_and_session(store, *memory_id).0;
                 // Skip memories that already own question vectors — HyPE generates
                 // once per memory, idempotent across re-ingest, and a second insert
                 // would duplicate vectors in the live HNSW index.
-                let already = match ctx.ops.executor.metadata.as_ref().read_txn() {
-                    Ok(rtxn) => hype_has_vectors(&rtxn, *memory_id).unwrap_or(false),
-                    Err(_) => false,
+                // The gate reads the AID CACHE, where the vectors are. A cold
+                // cache reports "none", which reopens generation rather than
+                // skipping it — the safe direction for a cache.
+                let already = match store.aids().map(brain_metadata::AidsCache::read_txn) {
+                    Some(Ok(rtxn)) => hype_has_vectors(&rtxn, *memory_id).unwrap_or(false),
+                    Some(Err(_)) | None => false,
                 };
                 if already {
                     // A completed stage that wrote nothing, not a failure and
@@ -1818,7 +1884,7 @@ async fn run_hype_pass(worker: &ExtractorWorker, ctx: &WorkerContext, items: &[E
                 // span more than this one memory (read-side multi-hop then resolves to
                 // a single cheap ANN probe — no read LLM). Empty for the first memory
                 // about a subject; fills in as the graph grows (and on re-ingest).
-                let neighborhood = build_neighborhood(ctx, scope, text.as_ref());
+                let neighborhood = build_neighborhood(store, scope, text.as_ref());
                 let outcome = hype
                     .generate_for(namespace, *memory_id, text.as_ref(), &neighborhood)
                     .await;
@@ -1872,15 +1938,37 @@ async fn run_hype_pass(worker: &ExtractorWorker, ctx: &WorkerContext, items: &[E
 /// revisited. Every regeneration's provider spend is reported into the same
 /// cost metric the extraction tiers use. No-op when HyPE has no provider or
 /// the knob is `0`.
-async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
-    use brain_metadata::tables::text::TEXTS_TABLE;
+/// One memory's text for the HyPE refresh sweep, opened under the row's own
+/// subject data key.
+///
+/// `Ok(None)` is a memory with no text row. An `Err` is a text that exists and
+/// does not open, which stops the sweep.
+fn open_sweep_text(
+    rtxn: &redb::ReadTransaction,
+    keys: Option<&dyn brain_metadata::SubjectDataKeys>,
+    row: &brain_metadata::tables::memory::MemoryMetadata,
+) -> Result<Option<String>, brain_metadata::MemoryPayloadError> {
+    brain_metadata::TextReader::open(
+        rtxn,
+        keys,
+        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+    )?
+    .get_string_of_row(row)
+}
+
+async fn run_hype_refresh_sweep(
+    worker: &ExtractorWorker,
+    _ctx: &WorkerContext,
+    store: &MetadataStore,
+    limit: usize,
+) -> usize {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
 
     let Some(hype) = worker.hype.as_ref() else {
-        return;
+        return 0;
     };
-    let limit = worker.knobs.hype_refresh_per_cycle;
     if limit == 0 {
-        return;
+        return 0;
     }
     // Scan a bounded window of (memory_id, text) starting strictly after the
     // cursor. Read into an owned Vec and drop the txn before any async work —
@@ -1889,12 +1977,24 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
     let mut batch: Vec<(MemoryId, String)> = Vec::with_capacity(limit);
     let mut wrapped = false;
     {
-        let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() else {
-            return;
+        let Ok(rtxn) = store.read_txn() else {
+            return 0;
         };
-        let Ok(t) = rtxn.open_table(TEXTS_TABLE) else {
-            return;
+        // The sweep walks the MEMORY rows, not the text rows: a text is sealed
+        // under its own memory's subject data key, and the row is the only
+        // place that names it. Both tables are keyed by the same big-endian
+        // memory id, so the round-robin cursor keeps its meaning.
+        let Ok(t) = rtxn.open_table(MEMORIES_TABLE) else {
+            return 0;
         };
+        // A store with no key source opens no text. Logged rather than
+        // silently sweeping zero memories, because `0` is also what a
+        // caught-up cursor returns.
+        // Optional: an unattributed memory's text needs no key, and a
+        // SEALED one refuses inside `open_sweep_text`, which stops the sweep
+        // with the memory named. A store with no key source therefore still
+        // refreshes what it can read and reports what it cannot.
+        let keys = store.subject_keys();
         // Exclusive lower bound: keys strictly greater than the cursor.
         let lo = {
             let mut k = start;
@@ -1916,10 +2016,24 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
                 let (k, v) = entry;
                 let mut id = [0u8; 16];
                 id.copy_from_slice(&k.value());
-                batch.push((
-                    MemoryId::from_be_bytes(id),
-                    String::from_utf8_lossy(v.value()).into_owned(),
-                ));
+                let row = v.value();
+                match open_sweep_text(&rtxn, keys, &row) {
+                    Ok(None) => continue,
+                    Ok(Some(text)) => batch.push((MemoryId::from_be_bytes(id), text)),
+                    Err(e) => {
+                        // A memory whose text does not open ends the sweep
+                        // rather than being skipped past: skipping would
+                        // advance the cursor over exactly the memories a
+                        // destroyed key covers and report a clean cycle.
+                        warn!(
+                            target: "brain_workers::extractor",
+                            memory_id = ?MemoryId::from_be_bytes(id),
+                            error = %e,
+                            "hype refresh sweep stopped: memory text did not open",
+                        );
+                        return 0;
+                    }
+                }
                 if batch.len() >= limit {
                     break;
                 }
@@ -1938,7 +2052,20 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
                     if batch.iter().any(|(seen, _)| *seen == mid) {
                         continue;
                     }
-                    batch.push((mid, String::from_utf8_lossy(v.value()).into_owned()));
+                    let row = v.value();
+                    match open_sweep_text(&rtxn, keys, &row) {
+                        Ok(None) => continue,
+                        Ok(Some(text)) => batch.push((mid, text)),
+                        Err(e) => {
+                            warn!(
+                                target: "brain_workers::extractor",
+                                memory_id = ?mid,
+                                error = %e,
+                                "hype refresh sweep stopped: memory text did not open",
+                            );
+                            return 0;
+                        }
+                    }
                     if batch.len() >= limit {
                         break;
                     }
@@ -1947,7 +2074,7 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
         }
     }
     if batch.is_empty() {
-        return;
+        return 0;
     }
 
     // Same billing rule as the generate pass: a refresh re-calls the LLM, so
@@ -1957,15 +2084,15 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
         .enumerate()
         .map(|(i, (mid, text))| (i, *mid, Arc::<str>::from(text.as_str())))
         .collect();
-    let refresh_row_facts = load_row_facts(ctx, &refresh_live);
+    let refresh_row_facts = load_row_facts_in_store(store, &refresh_live);
     let refresh_namespaces =
-        resolve_namespace_names(ctx, batch.iter().map(|(mid, _)| *mid), &refresh_row_facts);
+        resolve_namespace_names(store, batch.iter().map(|(mid, _)| *mid), &refresh_row_facts);
 
     let mut last_examined = start;
     for ((memory_id, text), namespace) in batch.iter().zip(refresh_namespaces.iter()) {
         let neighborhood = build_neighborhood(
-            ctx,
-            memory_scope_and_session(ctx, *memory_id).0,
+            store,
+            memory_scope_and_session(store, *memory_id).0,
             text.as_str(),
         );
         if neighborhood.is_empty() {
@@ -1990,6 +2117,7 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
     // when this round wrapped past the end (so the next cycle begins a fresh
     // pass rather than re-scanning the tail).
     *worker.refresh_cursor.lock() = if wrapped { [0u8; 16] } else { last_examined };
+    batch.len()
 }
 
 /// Render a terse, bounded view of the typed-graph facts already stored about
@@ -2012,14 +2140,11 @@ async fn run_hype_refresh_sweep(worker: &ExtractorWorker, ctx: &WorkerContext) {
 /// best-effort prompt context, so a miss simply yields an empty
 /// (system-scoped) neighborhood rather than crossing tenants.
 fn memory_scope_and_session(
-    ctx: &WorkerContext,
+    store: &MetadataStore,
     memory_id: MemoryId,
 ) -> (brain_metadata::RowScope, brain_core::SessionId) {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    ctx.ops
-        .executor
-        .metadata
-        .as_ref()
+    store
         .read_txn()
         .ok()
         .and_then(|rtxn| {
@@ -2064,12 +2189,12 @@ fn memory_scope_and_session(
 /// default until a future re-extraction — an acceptable cosmetic gap for a
 /// derived classification (kind drives decay half-life and display, not answer
 /// correctness).
-fn writeback_memory_kind(ctx: &WorkerContext, memory_id: MemoryId) {
+fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 
-    let scope = memory_scope_and_session(ctx, memory_id).0;
-    let metadata = ctx.ops.executor.metadata.as_ref();
+    let scope = memory_scope_and_session(store, memory_id).0;
+    let metadata = store;
     let mid = memory_id.to_be_bytes();
 
     // Derive from the statements this memory is evidence for (reverse index),
@@ -2132,7 +2257,11 @@ fn writeback_memory_kind(ctx: &WorkerContext, memory_id: MemoryId) {
     let _ = wtxn.commit();
 }
 
-fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text: &str) -> String {
+fn build_neighborhood(
+    store: &MetadataStore,
+    scope: brain_metadata::RowScope,
+    text: &str,
+) -> String {
     use brain_metadata::{
         entity_get, entity_resolve_canonical_all_types, predicate_get, relation_list_from,
         relation_list_to, relation_type_get, statement_list, RelationListFilter,
@@ -2143,7 +2272,13 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
     const MAX_LINES: usize = 12;
     const MAX_CHARS: usize = 800;
 
-    let Ok(rtxn) = ctx.ops.executor.metadata.as_ref().read_txn() else {
+    // The prompt names entities, and an entity's name lives on a per-subject
+    // mention. A space with no key source renders no neighborhood rather than
+    // a list of unnamed ids.
+    let Ok(keys) = store.entity_keys() else {
+        return String::new();
+    };
+    let Ok(rtxn) = store.read_txn() else {
         return String::new();
     };
 
@@ -2164,7 +2299,7 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
         if entities.len() >= MAX_ENTITIES {
             break;
         }
-        let Ok(ids) = entity_resolve_canonical_all_types(&rtxn, scope, &s) else {
+        let Ok(ids) = entity_resolve_canonical_all_types(&rtxn, keys, scope, &s) else {
             continue;
         };
         for id in ids {
@@ -2182,7 +2317,7 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
 
     let mut lines: Vec<String> = Vec::new();
     'entities: for eid in entities {
-        let subj = entity_get(&rtxn, eid)
+        let subj = entity_get(&rtxn, keys, eid)
             .ok()
             .flatten()
             .map(|e| e.canonical_name)
@@ -2213,7 +2348,7 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
                     .flatten()
                     .map(|p| humanize_qname(&p.canonical()))
                     .unwrap_or_default();
-                let obj = render_object(&rtxn, &st.object);
+                let obj = render_object(&rtxn, keys, &st.object);
                 if pred.is_empty() || obj.is_empty() {
                     continue;
                 }
@@ -2239,7 +2374,7 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
                     .flatten()
                     .map(|t| humanize_qname(&t.canonical()))
                     .unwrap_or_default();
-                let other = entity_get(&rtxn, r.to_entity)
+                let other = entity_get(&rtxn, keys, r.to_entity)
                     .ok()
                     .flatten()
                     .map(|e| e.canonical_name)
@@ -2260,7 +2395,7 @@ fn build_neighborhood(ctx: &WorkerContext, scope: brain_metadata::RowScope, text
                     .flatten()
                     .map(|t| humanize_qname(&t.canonical()))
                     .unwrap_or_default();
-                let other = entity_get(&rtxn, r.from_entity)
+                let other = entity_get(&rtxn, keys, r.from_entity)
                     .ok()
                     .flatten()
                     .map(|e| e.canonical_name)
@@ -2303,9 +2438,13 @@ fn humanize_qname(qname: &str) -> String {
 /// entity object resolves to its canonical name, a text/number/bool value
 /// renders directly, and a blank or non-surfaceable object yields the empty
 /// string (the caller drops the line).
-fn render_object(rtxn: &redb::ReadTransaction, obj: &StatementObject) -> String {
+fn render_object(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    obj: &StatementObject,
+) -> String {
     match obj {
-        StatementObject::Entity(id) => brain_metadata::entity_get(rtxn, *id)
+        StatementObject::Entity(id) => brain_metadata::entity_get(rtxn, keys, *id)
             .ok()
             .flatten()
             .map(|e| e.canonical_name)
@@ -3477,17 +3616,23 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 /// operator can tell whether a re-extraction ran over edited text. Returns
 /// the all-zero hash when the text row is missing (shouldn't happen for a
 /// queued memory) rather than failing the audit.
-fn memory_text_hash(wtxn: &redb::WriteTransaction, memory_id: MemoryId) -> [u8; 32] {
-    use brain_metadata::tables::text::TEXTS_TABLE;
-    wtxn.open_table(TEXTS_TABLE)
+fn memory_text_hash(
+    wtxn: &redb::WriteTransaction,
+    keys: Option<&dyn brain_metadata::SubjectDataKeys>,
+    memory_id: MemoryId,
+) -> [u8; 32] {
+    // Hashing the ciphertext would make the audit field useless: a re-seal of
+    // unchanged text (a reassignment re-keys the row, §3c) would read as
+    // edited text. So the plaintext is opened and hashed, and a text that
+    // will not open hashes to all-zero — the same answer a missing row gives,
+    // which is honest here because this field answers "did the input change",
+    // not "is the input readable". The extraction itself has already refused
+    // on the same payload via `load_memory_text`, so an unopenable text never
+    // reaches an audit row at all.
+    brain_metadata::tables::memory_payload::open_text_in_write(wtxn, keys, memory_id)
         .ok()
-        .and_then(|t| {
-            t.get(&memory_id.to_be_bytes())
-                .ok()
-                .flatten()
-                .map(|g| *blake3::hash(g.value()).as_bytes())
-        })
-        .unwrap_or([0u8; 32])
+        .flatten()
+        .map_or([0u8; 32], |b| *blake3::hash(&b).as_bytes())
 }
 
 /// The namespace name the memory's extraction is billed to, read from the
@@ -3595,10 +3740,20 @@ async fn apply_outcome(
     memory_id: MemoryId,
     outcome: &PipelineOutcome,
 ) -> Result<ApplyOutcome, ApplyError> {
+    apply_outcome_in_store(worker, ctx, &wrapper_store(ctx), memory_id, outcome).await
+}
+
+async fn apply_outcome_in_store(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    store: &MetadataStore,
+    memory_id: MemoryId,
+    outcome: &PipelineOutcome,
+) -> Result<ApplyOutcome, ApplyError> {
     // One clock for every pass, so a plan pass and its apply pass write
     // byte-identical timestamps.
     let now = now_unix_nanos();
-    let db_guard = ctx.ops.executor.metadata.as_ref();
+    let db_guard = store;
 
     // Two-phase entity disambiguation keeps the LLM OFF the shard reactor.
     // When a disambiguator is wired we first run the apply body in
@@ -3622,6 +3777,7 @@ async fn apply_outcome(
         let (plan_txn, plan_body) = run_apply_body(
             worker,
             ctx,
+            store,
             memory_id,
             outcome,
             now,
@@ -3639,7 +3795,7 @@ async fn apply_outcome(
         } else {
             drop(plan_txn); // roll back the plan pass; re-run with verdicts
             let mut verdicts = PrecomputedVerdicts::new();
-            let namespace = namespace_name_for(ctx, memory_id);
+            let namespace = namespace_name_for(store, memory_id);
             let mut disambiguation_micro: u64 = 0;
             for p in pending {
                 let outcome = dis.confirm(&namespace, &p.view, &p.raw_surface).await;
@@ -3679,6 +3835,7 @@ async fn apply_outcome(
             let (wtxn, body) = run_apply_body(
                 worker,
                 ctx,
+                store,
                 memory_id,
                 outcome,
                 now,
@@ -3696,6 +3853,7 @@ async fn apply_outcome(
         let (wtxn, body) = run_apply_body(
             worker,
             ctx,
+            store,
             memory_id,
             outcome,
             now,
@@ -3773,10 +3931,13 @@ async fn apply_outcome(
     // never index a phantom row. Best-effort: a failed dispatch is logged
     // by the helper and never blocks the durable write.
     if let Some(dispatcher) = ctx.ops.statement_text_dispatcher.as_ref() {
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        let metadata = store;
         for sid in &created_statement_ids {
             brain_ops::index::text_indexer::statement::dispatch_statement_text_upsert(
-                metadata, dispatcher, *sid,
+                memory_id.namespace(),
+                metadata,
+                dispatcher,
+                *sid,
             )
             .await;
         }
@@ -3791,7 +3952,7 @@ async fn apply_outcome(
     if let Some(bridge) = worker.question_bridge.as_ref() {
         let mut retired = retracted_statement_ids;
         retired.extend(crate::workers::question_bridge::replaced_statement_ids(
-            ctx.ops.executor.metadata.as_ref(),
+            store,
             &created_statement_ids,
         ));
         let retired_count =
@@ -3828,12 +3989,9 @@ async fn apply_outcome(
     // stale to clear. The extra read only happens on the zero-count path.
     let extracted_something = counts.entities + counts.statements + counts.relations > 0;
     let has_stale_graph = !extracted_something
-        && brain_ops::memory_artifact::artifact_holds_extractor_graph(
-            ctx.ops.executor.metadata.as_ref(),
-            memory_id,
-        );
+        && brain_ops::memory_artifact::artifact_holds_extractor_graph(store, memory_id);
     if extracted_something || has_stale_graph {
-        let metadata = ctx.ops.executor.metadata.as_ref();
+        let metadata = store;
         match brain_ops::memory_artifact::merge_graph_from_committed(metadata, memory_id) {
             Ok(0) => {}
             Ok(unresolved) => {
@@ -3879,9 +4037,39 @@ async fn apply_outcome(
 /// disambiguation — is lifted into the orchestrator via the
 /// [`Disambiguation`] mode, so this body never `.await`s and never blocks
 /// the shard reactor while the write txn is open.
+/// Why an extraction records no entity name.
+///
+/// A mention is payload under the writing subject's data key (§6b) and a
+/// relation row belongs to that subject too (§3c). Attributing either to the
+/// wrong subject puts it beyond the erasure that should destroy it and inside
+/// one that should not, so the extractor names the subject whose memory
+/// supplied the surface form or it writes nothing at all.
+const NO_MENTION_SUBJECT: &str =
+    "the source memory names no subject, so no entity name can be recorded under one";
+
+/// The subject whose memory this extraction is reading.
+///
+/// A column on the memory row, read here and never re-derived: the extractor
+/// runs after the request that wrote the memory has gone, so the credential
+/// that supplied it is no longer reachable. A memory a **delegated** write
+/// produced carries no subject — `act_as` selects a namespace and a space,
+/// never an end user — and answers `None`, which refuses the typed-graph
+/// half rather than filing every end user's names under the delegating
+/// credential.
+fn memory_mention_subject(
+    wtxn: &redb::WriteTransaction,
+    memory_id: MemoryId,
+) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let t = wtxn.open_table(MEMORIES_TABLE).ok()?;
+    let row = t.get(&memory_id.to_be_bytes()).ok()??;
+    row.value().subject()
+}
+
 fn run_apply_body(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
+    store: &MetadataStore,
     memory_id: MemoryId,
     outcome: &PipelineOutcome,
     now: u64,
@@ -3914,7 +4102,7 @@ fn run_apply_body(
     // rolled back. Pass-local by construction: a discarded pass drops it.
     let mut staged = StagedEntityVectors::new();
 
-    let db_guard = ctx.ops.executor.metadata.as_ref();
+    let db_guard = store;
 
     // Read this memory's prior audit row so a retryable failure advances both
     // durable retry counters. Single-writer-per-shard means no concurrent
@@ -3987,6 +4175,44 @@ fn run_apply_body(
                     brain_core::SessionId::DEFAULT,
                 )
             })
+    };
+
+    // §3c: the mention and the relation rows this pass would write belong to
+    // the subject whose memory asserted them, and both are payload under that
+    // subject's data key. Without that subject there is nothing to write them
+    // under, and the one thing that must not happen is writing them under a
+    // stand-in — one identity on every subject's names takes them all out of
+    // reach of any single erasure. So the typed-graph half of the apply is
+    // skipped, counted and logged, and the pass reports SKIPPED.
+    let Some(mention_subject) = memory_mention_subject(&wtxn, memory_id) else {
+        worker.metrics.inc_apply_dropped("no_mention_subject");
+        warn!(
+            memory_id = ?memory_id,
+            reason = NO_MENTION_SUBJECT,
+            "extractor apply skipped: no subject to attribute entity names to",
+        );
+        return Ok((
+            wtxn,
+            ApplyBody {
+                counts,
+                status_byte: pipeline_status::SKIPPED,
+                retry_pending: false,
+                reason: NO_MENTION_SUBJECT.to_string(),
+                causal_enqueues: Vec::new(),
+                created_statement_ids: Vec::new(),
+                retracted_statement_ids: Vec::new(),
+                staged_entity_vectors: staged,
+            },
+        ));
+    };
+    let entity_keys = store
+        .entity_keys()
+        .map_err(|e| ApplyError::storage_opaque("entity keys", e))?;
+    let mention = brain_extractors::resolver::MentionContext {
+        keys: entity_keys,
+        subject: mention_subject,
+        session: source_session,
+        memory_id,
     };
 
     // The source memory's owning namespace NAME and that namespace's active
@@ -4195,6 +4421,7 @@ fn run_apply_body(
         let em = best_by_surface[key];
         let (entity_id, tier, confidence) = resolve_entity_mention(
             &wtxn,
+            &mention,
             source_scope,
             em,
             now,
@@ -4209,12 +4436,13 @@ fn run_apply_body(
         // referent's actual type (cross-type resolution can differ from the
         // mention's hinted type). Best-effort, append-only; see
         // `emit_resolution_audit`.
-        let resolved_type_id = entity_get_inside_wtxn(&wtxn, entity_id)
+        let resolved_type_id = entity_get_inside_wtxn(&wtxn, mention.keys, entity_id)
             .ok()
             .flatten()
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             &wtxn,
+            source_scope,
             &em.text,
             resolved_type_id,
             entity_id,
@@ -4362,6 +4590,7 @@ fn run_apply_body(
                 // junk subjects are rejected to keep the entity graph clean.
                 if let Some(subject) = resolve_statement_subject(
                     &wtxn,
+                    &mention,
                     source_scope,
                     memory_id,
                     sm,
@@ -4488,6 +4717,7 @@ fn run_apply_body(
                     // empty-string value.
                     let Some(object) = resolve_statement_object(
                         &wtxn,
+                        &mention,
                         source_scope,
                         memory_id,
                         sm,
@@ -4824,8 +5054,17 @@ fn run_apply_body(
                             is_symmetric: false,
                             extracted_at_unix_nanos: now,
                             session_id: source_session,
+                            // The edge belongs to the subject whose memory
+                            // asserted it, and its properties seal under that
+                            // subject's data key.
+                            subject: Some(mention.subject),
                         };
-                        match relation_create_internal(&wtxn, source_scope, &payload) {
+                        match relation_create_internal(
+                            &wtxn,
+                            source_scope,
+                            &payload,
+                            Some(mention.keys),
+                        ) {
                             Ok(_) => {
                                 counts.relations = counts.relations.saturating_add(1);
                                 worker
@@ -4861,19 +5100,61 @@ fn run_apply_body(
                         .builtin_behavior()
                         .map(|b| b.cardinality.is_single())
                         .unwrap_or(false);
+                    // §12a: a derived row's tier is the `MIN` over the tier
+                    // of every piece of its evidence, without exception. A
+                    // statement extracted from `REPORTED` text is therefore
+                    // `REPORTED`, which is what closes the laundering path —
+                    // an extraction cannot raise what it read.
+                    //
+                    // A member whose row or tier cannot be read refuses the
+                    // claim rather than yielding a tier over the remaining
+                    // members: the minimum over a set missing its lowest
+                    // member is a raise performed by omission.
+                    let evidence_memory_ids = vec![memory_id];
+                    let derived_tier =
+                        match brain_metadata::tables::memory::derived_tier_over_evidence(
+                            &wtxn,
+                            &evidence_memory_ids,
+                        ) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                worker.metrics.inc_apply_dropped("evidence_tier_unreadable");
+                                counts.dropped = counts.dropped.saturating_add(1);
+                                warn!(
+                                    memory_id = ?memory_id,
+                                    predicate = %sm.predicate_qname,
+                                    error = %e,
+                                    "statement skipped: the MIN over its evidence tiers is not \
+                                     computable, and a substituted tier would raise it",
+                                );
+                                continue;
+                            }
+                        };
                     let payload = StatementCreatePayload {
                         kind,
                         subject: SubjectRef::Entity(subject),
                         predicate: pid,
                         object,
                         confidence: sm.confidence.clamp(0.0, 1.0),
-                        evidence_memory_ids: vec![memory_id],
+                        evidence_memory_ids,
                         extractor_id: ExtractorId::from(sm.extractor_id),
                         schema_version: 0,
                         extracted_at_unix_nanos: now,
                         is_stateful,
                         event_at_unix_nanos: event_at,
                         session_id: source_session,
+                        // The channel is key id `0` and NOT the source
+                        // write's: a memory row carries no writer column, so
+                        // the channel that wrote the memory is not readable
+                        // here. Every extracted claim therefore cites its
+                        // memory under one identity, so §6's evidence key
+                        // cannot tell two end users' extracted citations
+                        // apart. Closing it is a writer column on the memory
+                        // row, stamped by the write path and read here,
+                        // alongside the subject and tier columns.
+                        polarity: brain_core::Polarity::Affirmed,
+                        tier: derived_tier,
+                        writer: brain_core::WriterChannel::first_party(0),
                     };
                     match statement_create_internal(&wtxn, source_scope, &payload) {
                         Ok(sid) => {
@@ -4885,8 +5166,9 @@ fn run_apply_body(
                             // name this statement, or an older pair's open
                             // contradiction would be charged to every later
                             // write on the same subject and predicate.
-                            match brain_metadata::statement::contradiction_audit_names(
+                            match brain_metadata::statement::contest_names(
                                 &wtxn,
+                                source_scope,
                                 subject,
                                 payload.predicate,
                                 sid,
@@ -4966,6 +5248,7 @@ fn run_apply_body(
                 // tagged). Non-referential endpoints are still rejected.
                 let from = resolve_relation_endpoint(
                     &wtxn,
+                    &mention,
                     source_scope,
                     memory_id,
                     &rm.subject_text,
@@ -4979,6 +5262,7 @@ fn run_apply_body(
                 )?;
                 let to = resolve_relation_endpoint(
                     &wtxn,
+                    &mention,
                     source_scope,
                     memory_id,
                     &rm.object_text,
@@ -5059,11 +5343,12 @@ fn run_apply_body(
                     confidence: rm.confidence.clamp(0.0, 1.0),
                     evidence_memory_ids: vec![memory_id],
                     extractor_id: ExtractorId::from(rm.extractor_id),
+                    subject: Some(mention.subject),
                     is_symmetric: false,
                     extracted_at_unix_nanos: now,
                     session_id: source_session,
                 };
-                match relation_create_internal(&wtxn, source_scope, &payload) {
+                match relation_create_internal(&wtxn, source_scope, &payload, Some(mention.keys)) {
                     Ok(_) => {
                         counts.relations = counts.relations.saturating_add(1);
                         worker
@@ -5216,7 +5501,7 @@ fn run_apply_body(
     // each row mints a fresh UUIDv7 id, so a re-extraction adds rows rather
     // than overwriting. Best-effort inside the helper: a write error is
     // logged, never propagated, so the audit log can't fail the extraction.
-    let input_hash = memory_text_hash(&wtxn, memory_id);
+    let input_hash = memory_text_hash(&wtxn, Some(entity_keys), memory_id);
     emit_per_call_extraction_audit(&wtxn, memory_id, outcome, now, input_hash);
 
     // Hand the uncommitted txn back to the orchestrator, which commits
@@ -5435,6 +5720,7 @@ fn decide_status(outcome: &PipelineOutcome, counts: ExtractorItemCounts) -> (u8,
 
 fn resolve_entity_mention(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     em: &EntityMention,
     now: u64,
@@ -5444,6 +5730,7 @@ fn resolve_entity_mention(
 ) -> Result<(EntityId, ResolutionTier, f32), ApplyError> {
     let res = resolve_or_create_with_deps(
         wtxn,
+        mention,
         scope,
         &em.text,
         &em.entity_type_qname,
@@ -5495,8 +5782,10 @@ fn resolution_tier_to_outcome(tier: ResolutionTier) -> u8 {
 /// post-commit fan-outs. The row is append-only (a fresh `AuditId` per call),
 /// so re-extracting the same memory adds rows rather than overwriting, which
 /// preserves the resolution history.
+#[allow(clippy::too_many_arguments)]
 fn emit_resolution_audit(
     wtxn: &redb::WriteTransaction,
+    scope: brain_metadata::RowScope,
     candidate_name: &str,
     entity_type_id: u32,
     resolved: EntityId,
@@ -5513,7 +5802,7 @@ fn emit_resolution_audit(
         now,
     );
     audit.resolved_entity_bytes = Some(resolved.to_bytes());
-    if let Err(e) = resolution_audit_write(wtxn, &audit) {
+    if let Err(e) = resolution_audit_write(wtxn, scope, &audit) {
         warn!(
             target: "brain_workers::extractor",
             surface = %candidate_name,
@@ -5535,16 +5824,19 @@ fn emit_resolution_audit(
 /// is swallowed, never failing the extraction.
 fn emit_cross_type_reuse_audit(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
+    scope: brain_metadata::RowScope,
     candidate_name: &str,
     reused: EntityId,
     now: u64,
 ) {
-    let resolved_type_id = entity_get_inside_wtxn(wtxn, reused)
+    let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, reused)
         .ok()
         .flatten()
         .map_or(0, |e| e.entity_type.raw());
     emit_resolution_audit(
         wtxn,
+        scope,
         candidate_name,
         resolved_type_id,
         reused,
@@ -5810,11 +6102,20 @@ async fn build_candidate_predicate_map(
     mems: &[CoreMemory],
     mem_namespaces: &[String],
 ) -> HashMap<MemoryId, String> {
+    build_candidate_predicate_map_in_store(&wrapper_store(ctx), ctx, mems, mem_namespaces).await
+}
+
+async fn build_candidate_predicate_map_in_store(
+    store: &MetadataStore,
+    ctx: &WorkerContext,
+    mems: &[CoreMemory],
+    mem_namespaces: &[String],
+) -> HashMap<MemoryId, String> {
     let mut out = HashMap::new();
     // The candidate list is owned, so release the read snapshot before the
     // per-memory embedding loop.
     let candidates = {
-        let Ok(rtxn) = ctx.ops.executor.metadata.read_txn() else {
+        let Ok(rtxn) = store.read_txn() else {
             return out;
         };
         match brain_metadata::schema::predicate::predicate_consolidation_candidates_rtxn(
@@ -6382,6 +6683,7 @@ fn predicate_declared_object_constraint_in_write_txn(
 #[allow(clippy::too_many_arguments)]
 fn resolve_statement_object(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     memory_id: MemoryId,
     sm: &StatementMention,
@@ -6440,6 +6742,7 @@ fn resolve_statement_object(
         }
         if let Some(id) = resolve_relation_endpoint(
             wtxn,
+            mention,
             scope,
             memory_id,
             text,
@@ -7084,6 +7387,7 @@ const COINED_SUBJECT_ENTITY_TYPE: &str = "brain:Concept";
 #[allow(clippy::too_many_arguments)]
 fn resolve_statement_subject(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     memory_id: MemoryId,
     sm: &StatementMention,
@@ -7111,12 +7415,12 @@ fn resolve_statement_subject(
         //
         // statement_create requires the subject entity to exist, so
         // materialize the space's self-entity row on first use (idempotent).
-        ensure_space_self_entity(wtxn, scope, self_id, now)?;
+        ensure_space_self_entity(wtxn, mention, scope, self_id, now)?;
         entity_map.insert(text.to_string(), self_id);
         self_id
     } else if !statement_subject_mintable(text) {
         return Ok(None);
-    } else if let Some(id) = reuse_cross_type_exact(wtxn, scope, text)? {
+    } else if let Some(id) = reuse_cross_type_exact(wtxn, mention, scope, text)? {
         // Cross-type reuse before minting a generic node: if exactly one
         // already existing entity (of any type) matches this exact canonical
         // name, it is almost certainly the same referent — reuse it so a coined
@@ -7129,12 +7433,13 @@ fn resolve_statement_subject(
         // canonical-name match, hence TIER_1_EXACT at full (1.0) confidence.
         // It runs only on an entity_map miss and then caches `id`, so a repeat
         // surface this memory hits the cache branch above and never double-logs.
-        emit_cross_type_reuse_audit(wtxn, text, id, now);
+        emit_cross_type_reuse_audit(wtxn, mention, scope, text, id, now);
         entity_map.insert(text.to_string(), id);
         id
     } else {
         let res = resolve_or_create_with_deps(
             wtxn,
+            mention,
             scope,
             text,
             COINED_SUBJECT_ENTITY_TYPE,
@@ -7151,12 +7456,13 @@ fn resolve_statement_subject(
         // an entity_map cache hit (already audited when first resolved) and a
         // self-entity routing (deterministic, not a tier decision); the
         // cross-type exact-reuse branch logs its own TIER_1_EXACT row inline.
-        let resolved_type_id = entity_get_inside_wtxn(wtxn, res.entity_id)
+        let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, res.entity_id)
             .ok()
             .flatten()
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             wtxn,
+            scope,
             text,
             resolved_type_id,
             res.entity_id,
@@ -7182,6 +7488,7 @@ fn resolve_statement_subject(
 /// person-like referent. A no-op when the row already exists.
 fn ensure_space_self_entity(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     self_id: EntityId,
     now: u64,
@@ -7202,18 +7509,19 @@ fn ensure_space_self_entity(
         return Ok(());
     }
     let canonical = format!("space:{:032x}", u128::from_be_bytes(self_id.to_bytes()));
-    let entity = brain_core::Entity::new_active(
+    // The self-entity is created by a mention like any other entity: the row
+    // carries the name tag and the spelling is sealed onto the mention under
+    // the asserting subject's data key. The subject is the one whose memory
+    // spoke in the first person, which is exactly what `mention` carries.
+    brain_metadata::entity::ops::entity_put(
+        wtxn,
+        mention.keys,
+        scope,
         self_id,
         brain_core::EntityType::PERSON_ID,
-        canonical.clone(),
-        brain_metadata::entity::ops::normalize_name(&canonical),
-        now,
-    );
-    // The space self-entity is a space-level, session-agnostic identity;
-    // its first-mention session is meaningless, so it lands in the default
-    // session.
-    brain_metadata::entity::ops::entity_put(wtxn, scope, brain_core::SessionId::DEFAULT, &entity)
-        .map_err(|e| ApplyError::storage_opaque("entity_put(self)", e))?;
+        &mention.mention(&canonical, now),
+    )
+    .map_err(|e| ApplyError::storage_opaque("entity_put(self)", e))?;
     Ok(())
 }
 
@@ -7223,11 +7531,13 @@ fn ensure_space_self_entity(
 /// under the generic coined type rather than risk a wrong merge.
 fn reuse_cross_type_exact(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     text: &str,
 ) -> Result<Option<EntityId>, ApplyError> {
-    let hits = brain_metadata::entity_resolve_canonical_all_types_wtxn(wtxn, scope, text)
-        .map_err(|e| ApplyError::storage_opaque("cross-type resolve", e))?;
+    let hits =
+        brain_metadata::entity_resolve_canonical_all_types_wtxn(wtxn, mention.keys, scope, text)
+            .map_err(|e| ApplyError::storage_opaque("cross-type resolve", e))?;
     Ok(if hits.len() == 1 { Some(hits[0]) } else { None })
 }
 
@@ -7249,6 +7559,7 @@ fn reuse_cross_type_exact(
 #[allow(clippy::too_many_arguments)]
 fn resolve_relation_endpoint(
     wtxn: &redb::WriteTransaction,
+    mention: &brain_extractors::resolver::MentionContext<'_>,
     scope: brain_metadata::RowScope,
     memory_id: MemoryId,
     text: &str,
@@ -7264,18 +7575,19 @@ fn resolve_relation_endpoint(
         id
     } else if !statement_subject_mintable(text) {
         return Ok(None);
-    } else if let Some(id) = reuse_cross_type_exact(wtxn, scope, text)? {
+    } else if let Some(id) = reuse_cross_type_exact(wtxn, mention, scope, text)? {
         // Cross-type exact reuse of an existing entity for this endpoint is a
         // deterministic exact canonical-name match across a type boundary — a
         // real mention→entity derivation, logged as TIER_1_EXACT at full (1.0)
         // confidence (same rationale as `resolve_statement_subject`). Cached
         // straight after, so a repeat surface hits the cache branch, not here.
-        emit_cross_type_reuse_audit(wtxn, text, id, now);
+        emit_cross_type_reuse_audit(wtxn, mention, scope, text, id, now);
         entity_map.insert(text.to_string(), id);
         id
     } else {
         let res = resolve_or_create_with_deps(
             wtxn,
+            mention,
             scope,
             text,
             COINED_SUBJECT_ENTITY_TYPE,
@@ -7289,12 +7601,13 @@ fn resolve_relation_endpoint(
         // A relation / statement-object endpoint resolved through the gauntlet
         // is a mention→entity derivation; log it (same rationale and branch
         // exclusions as `resolve_statement_subject`).
-        let resolved_type_id = entity_get_inside_wtxn(wtxn, res.entity_id)
+        let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, res.entity_id)
             .ok()
             .flatten()
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
             wtxn,
+            scope,
             text,
             resolved_type_id,
             res.entity_id,
@@ -7421,7 +7734,8 @@ fn record_abandoned_audit(
         let wtxn = ctx
             .ops
             .executor
-            .metadata
+            .stores
+            .shared()
             .write_txn()
             .map_err(|e| format!("write_txn: {e:?}"))?;
         let audit = ExtractorPipelineAuditEntry::new(
@@ -7531,6 +7845,88 @@ fn classify_apply_failures(
 
 #[cfg(test)]
 mod tests {
+    /// The fail-open audit, extractor.
+    ///
+    /// `load_memory_text` read the bytes with `String::from_utf8_lossy` and
+    /// answered `Ok(None)` for a missing row. With the text sealed, lossy
+    /// decoding would have handed the extractor a mojibake rendering of a
+    /// ciphertext, and the caller's `Ok(None)` branch retires the queue row as
+    /// stale — so an erased subject's memory would have been extracted from
+    /// garbage or silently dropped from the queue.
+    #[test]
+    fn a_memory_text_that_does_not_open_refuses_instead_of_retiring_the_queue_row() {
+        use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+        let dir = tempfile::tempdir().unwrap();
+        let subject = brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        let id = brain_core::MemoryId::from_raw(0xE11A);
+
+        let mut db = brain_metadata::MetadataDb::open(dir.path().join("m.redb"))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        {
+            let wtxn = db.write_txn().unwrap();
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(
+                    &id.to_be_bytes(),
+                    MemoryMetadata::new_active(
+                        id,
+                        brain_core::NamespaceId::SYSTEM,
+                        brain_core::SpaceId::from([0u8; 16]),
+                        brain_core::SessionId::DEFAULT,
+                        id.slot(),
+                        id.version(),
+                        Some(MemorySubject::new(subject).unwrap()),
+                        brain_core::TrustTier::Observed,
+                        brain_core::MemoryKind::Episodic,
+                        [0u8; 16],
+                        0.5,
+                        5,
+                        1_000,
+                    ),
+                )
+                .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                id,
+                b"hello",
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let store: super::MetadataStore = std::sync::Arc::new(db);
+        assert_eq!(
+            super::load_memory_text(&store, id)
+                .unwrap()
+                .map(|t| t.to_string()),
+            Some("hello".to_string()),
+            "a live key extracts from the real text"
+        );
+        // A memory with no row at all is still `Ok(None)` — a forgotten
+        // memory retires its queue row, and that path must not change.
+        assert_eq!(
+            super::load_memory_text(&store, brain_core::MemoryId::from_raw(0xDEAD)).unwrap(),
+            None,
+        );
+
+        let mut erased = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        erased.destroy_subject(subject);
+        db = std::sync::Arc::try_unwrap(store).ok().unwrap();
+        db.set_entity_keys(std::sync::Arc::new(erased));
+        let store: super::MetadataStore = std::sync::Arc::new(db);
+
+        let err = super::load_memory_text(&store, id)
+            .expect_err("an unreadable text must refuse, not read as a stale queue row");
+        assert!(
+            err.contains("text unreadable"),
+            "the refusal names the payload rather than a missing row: {err}"
+        );
+    }
+
     type RecordingSeen =
         std::sync::Arc<std::sync::Mutex<Vec<(u128, Option<String>, Option<Vec<String>>)>>>;
 
@@ -7682,8 +8078,16 @@ mod tests {
             }
 
             let dir = tempfile::tempdir().unwrap();
-            let metadata =
-                brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+            let started = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher {
+                started: started.clone(),
+                finished: finished.clone(),
+            });
+            let fx = crate::test_support::shard_fixture(dir.path(), embedder);
+            // The store the candidate-predicate lookup reaches, which is the
+            // caller's own and not the shard store.
+            let metadata = fx.tenant.clone();
             {
                 let wtxn = metadata.write_txn().unwrap();
                 let predicate = predicate_intern_or_get(
@@ -7698,24 +8102,7 @@ mod tests {
                     .unwrap();
                 wtxn.commit().unwrap();
             }
-            let started = Arc::new(AtomicBool::new(false));
-            let finished = Arc::new(AtomicBool::new(false));
-            let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher {
-                started: started.clone(),
-                finished: finished.clone(),
-            });
-            use brain_index::{IndexParams, SharedHnsw};
-            use brain_ops::RealWriterHandle;
-            use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-            let metadata: SharedMetadataDb = Arc::new(metadata);
-            let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-            let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-            let executor = ExecutorContext::new(
-                embedder,
-                shared,
-                metadata.clone(),
-                writer as Arc<dyn WriterHandle>,
-            );
+            let executor = fx.executor;
             #[allow(clippy::arc_with_non_send_sync)]
             let ops =
                 Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
@@ -7726,15 +8113,26 @@ mod tests {
             let mems = vec![make_mem(1, "memory")];
             let mem_namespaces = vec!["brain".to_string()];
             let embed = build_candidate_predicate_map(&ctx, &mems, &mem_namespaces);
+            // Bounded: an embed that never starts never sets `started`, and an
+            // unbounded probe then waits for an event that cannot arrive —
+            // which hangs the whole suite instead of failing one test.
             let probe = async {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !started.load(Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
                     glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
                 }
-                !finished.load(Ordering::SeqCst)
+                Some(!finished.load(Ordering::SeqCst))
             };
             let (map, progressed) = futures_lite::future::zip(embed, probe).await;
-            assert!(!map.is_empty());
-            assert!(progressed);
+            assert!(!map.is_empty(), "the candidate predicate must be found");
+            assert_eq!(
+                progressed,
+                Some(true),
+                "the embed must start and a sibling must progress while it runs",
+            );
         });
     }
 
@@ -7806,14 +8204,27 @@ mod tests {
             }
         }
 
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-
         brain_ops::test_support::run_in_glommio(|| async {
             let dir = tempfile::tempdir().unwrap();
-            let metadata =
-                brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+            let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let resolver = Arc::new(TenantEmbedderDouble {
+                serves: "acme".to_string(),
+                embedder: Arc::new(CountingEmbedder {
+                    calls: tenant_calls.clone(),
+                }),
+                asked: std::sync::Mutex::new(Vec::new()),
+            });
+
+            let fx = crate::test_support::shard_fixture(
+                dir.path(),
+                Arc::new(CountingEmbedder {
+                    calls: operator_calls.clone(),
+                }) as Arc<dyn Dispatcher>,
+            );
+            // The store the candidate-predicate lookup reaches, which is the
+            // caller's own and not the shard store.
+            let metadata = fx.tenant.clone();
             {
                 let wtxn = metadata.write_txn().unwrap();
                 let predicate = predicate_intern_or_get(
@@ -7828,27 +8239,7 @@ mod tests {
                     .unwrap();
                 wtxn.commit().unwrap();
             }
-            let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let resolver = Arc::new(TenantEmbedderDouble {
-                serves: "acme".to_string(),
-                embedder: Arc::new(CountingEmbedder {
-                    calls: tenant_calls.clone(),
-                }),
-                asked: std::sync::Mutex::new(Vec::new()),
-            });
-
-            let metadata: SharedMetadataDb = Arc::new(metadata);
-            let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-            let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-            let executor = ExecutorContext::new(
-                Arc::new(CountingEmbedder {
-                    calls: operator_calls.clone(),
-                }) as Arc<dyn Dispatcher>,
-                shared,
-                metadata.clone(),
-                writer as Arc<dyn WriterHandle>,
-            );
+            let executor = fx.executor;
             #[allow(clippy::arc_with_non_send_sync)]
             let ops = Arc::new(
                 brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
@@ -7899,8 +8290,30 @@ mod tests {
         memory_id: brain_core::MemoryId,
         scope: brain_metadata::RowScope,
     ) {
+        __seed_memory_row_as(
+            metadata,
+            memory_id,
+            scope,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::TrustTier::Observed,
+        );
+    }
+
+    /// Seed a memory row naming `subject` and written at `tier`.
+    ///
+    /// A real ENCODE stamps both from the credential, so a fixture that wants
+    /// the typed-graph half of an extraction to run has to name a subject the
+    /// store's key source admits — the extractor seals every spelling under
+    /// that subject's data key and writes nothing without one.
+    fn __seed_memory_row_as(
+        metadata: &brain_metadata::MetadataDb,
+        memory_id: brain_core::MemoryId,
+        scope: brain_metadata::RowScope,
+        subject: brain_metadata::tables::entity_mention::SubjectId,
+        tier: brain_core::TrustTier,
+    ) {
         use brain_core::{MemoryKind, SessionId};
-        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
         let row = MemoryMetadata::new_active(
             memory_id,
             scope.namespace(),
@@ -7908,6 +8321,8 @@ mod tests {
             SessionId(0),
             0,
             0,
+            Some(MemorySubject::new(subject).expect("fixture subject is not the knowledge base")),
+            tier,
             MemoryKind::Episodic,
             [0u8; 16],
             1.0,
@@ -7940,6 +8355,13 @@ mod tests {
             SessionId(0),
             0,
             0,
+            Some(
+                brain_metadata::tables::memory::MemorySubject::new(
+                    brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                )
+                .expect("fixture subject is not the knowledge base"),
+            ),
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0u8; 16],
             1.0,
@@ -8829,6 +9251,378 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // §3c's subject column and §12a's tier inheritance.
+    // ---------------------------------------------------------------------
+
+    /// A zero embedder: the apply pass needs one, and nothing here asserts
+    /// about vectors.
+    struct __ZeroEmbed;
+    impl brain_embed::Dispatcher for __ZeroEmbed {
+        fn embed<'a>(&'a self, _t: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, t: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; brain_embed::VECTOR_DIM]; t.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xCD; 16]
+        }
+    }
+
+    /// One entity mention plus one entity-subject statement about it.
+    fn __subject_tier_outcome(who: &str, whom: &str, predicate: &str) -> PipelineOutcome {
+        use brain_core::StatementKind;
+        use brain_extractors::StatementMention;
+        let mention = |text: &str| {
+            ExtractedItem::EntityMention(EntityMention {
+                entity_type_qname: "brain:Person".into(),
+                text: text.into(),
+                start: 0,
+                end: text.chars().count(),
+                confidence: 0.95,
+                extractor_id: 2,
+                extractor_version: 1,
+            })
+        };
+        PipelineOutcome {
+            items: vec![
+                mention(who),
+                mention(whom),
+                ExtractedItem::StatementMention(StatementMention {
+                    kind: StatementKind::Fact.as_u8(),
+                    subject_text: Some(who.into()),
+                    subject_is_memory: false,
+                    predicate_qname: predicate.into(),
+                    object_text: Some(whom.into()),
+                    confidence: 0.9,
+                    extractor_id: 3,
+                    extractor_version: 1,
+                    is_stateful: false,
+                    object_is_entity: false,
+                    event_at_unix_nanos: None,
+                    subject_is_self: false,
+                    retract: false,
+                }),
+            ],
+            pattern: tier_status::ABSENT,
+            classifier: tier_status::ABSENT,
+            llm: tier_status::RAN,
+            pattern_audit: None,
+            classifier_audit: None,
+            llm_audit: None,
+            failure_reason: None,
+            llm_failure_class: ExtractionFailureClass::Unclassified,
+            llm_cost_micro_usd: 0,
+        }
+    }
+
+    /// §12a: "A statement extracted from `REPORTED` text WOULD BE
+    /// `REPORTED`." It is, and the tier on the statement row is the
+    /// assertion — a memory the application marked third-party cannot yield
+    /// an `OBSERVED` claim, which is the raise through extraction §12a names
+    /// as the attack the inheritance rule exists to stop.
+    ///
+    /// Two memories at two tiers in one run, because a single tier cannot
+    /// distinguish the rule from a new constant: the statement's tier has to
+    /// track the memory it was extracted from.
+    #[test]
+    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
+    fn a_memory_written_reported_yields_reported_statements() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
+        use brain_metadata::statement::{statement_list, StatementListFilter};
+
+        use crate::context::WorkerContext;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
+            Arc::new(__ZeroEmbed) as Arc<dyn brain_embed::Dispatcher>,
+        );
+        let metadata = fx.tenant.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        let ctx = WorkerContext {
+            ops,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let (_tx, rx) = flume::unbounded();
+        let worker = ExtractorWorker::new(rx);
+
+        let subject = brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        let reported_mem = MemoryId::pack(0, 1, 1);
+        let asserted_mem = MemoryId::pack(0, 2, 1);
+        __seed_memory_row_as(
+            &metadata,
+            reported_mem,
+            __ts(),
+            subject,
+            TrustTier::Reported,
+        );
+        __seed_memory_row_as(
+            &metadata,
+            asserted_mem,
+            __ts(),
+            subject,
+            TrustTier::Asserted,
+        );
+
+        let out = __subject_tier_outcome("Priya", "Dana", "brain:reports_to");
+        futures_lite::future::block_on(apply_outcome(&worker, &ctx, reported_mem, &out))
+            .expect("apply over the REPORTED memory");
+        let out2 = __subject_tier_outcome("Mina", "Kofi", "brain:reports_to");
+        futures_lite::future::block_on(apply_outcome(&worker, &ctx, asserted_mem, &out2))
+            .expect("apply over the ASSERTED memory");
+
+        let rtxn = metadata.read_txn().unwrap();
+        let tier_of = |name: &str| {
+            let e = entity_lookup_by_name_tag(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                EntityType::PERSON_ID,
+                name,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} created by the apply pass"));
+            let rows = statement_list(
+                &rtxn,
+                __ts(),
+                &StatementListFilter {
+                    subject: Some(e),
+                    ..StatementListFilter::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1, "{name} must have exactly one claim");
+            rows[0].tier
+        };
+
+        assert_eq!(
+            tier_of("Priya"),
+            TrustTier::Reported,
+            "a claim extracted from REPORTED text must be REPORTED; OBSERVED here is the raise \
+             through extraction §12a exists to stop"
+        );
+        assert_eq!(
+            tier_of("Mina"),
+            TrustTier::Asserted,
+            "the tier is the MIN over the evidence, so an ASSERTED memory yields ASSERTED — not \
+             a constant the extractor chose"
+        );
+    }
+
+    /// §3c: "A first-party write names itself." The mention carrying a
+    /// spelling is filed under the subject of the memory that supplied it,
+    /// and a second writer's under a different one — so destroying one
+    /// subject's data key reaches that subject's spellings and leaves the
+    /// other's readable.
+    ///
+    /// The missing column cost exactly this: with no subject on the memory
+    /// row there was nothing to file a mention under, so the extractor wrote
+    /// none at all.
+    #[test]
+    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
+    fn a_first_party_mention_is_filed_under_that_writers_own_subject() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_metadata::entity::ops::{entity_lookup_by_name_tag, entity_mentions};
+        use brain_metadata::tables::entity_mention::SubjectId;
+
+        use crate::context::WorkerContext;
+
+        let alice = SubjectId::from_bytes([0xA1; 16]);
+        let bob = SubjectId::from_bytes([0xB2; 16]);
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let fx = crate::test_support::shard_fixture_admitting(
+            tempdir.path(),
+            Arc::new(__ZeroEmbed) as Arc<dyn brain_embed::Dispatcher>,
+            &[alice, bob],
+        );
+        let metadata = fx.tenant.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        let ctx = WorkerContext {
+            ops,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let (_tx, rx) = flume::unbounded();
+        let worker = ExtractorWorker::new(rx);
+
+        let alices_mem = MemoryId::pack(0, 11, 1);
+        let bobs_mem = MemoryId::pack(0, 12, 1);
+        __seed_memory_row_as(&metadata, alices_mem, __ts(), alice, TrustTier::Asserted);
+        __seed_memory_row_as(&metadata, bobs_mem, __ts(), bob, TrustTier::Asserted);
+
+        futures_lite::future::block_on(apply_outcome(
+            &worker,
+            &ctx,
+            alices_mem,
+            &__subject_tier_outcome("Priya", "Dana", "brain:reports_to"),
+        ))
+        .expect("apply over alice's memory");
+        futures_lite::future::block_on(apply_outcome(
+            &worker,
+            &ctx,
+            bobs_mem,
+            &__subject_tier_outcome("Mina", "Kofi", "brain:reports_to"),
+        ))
+        .expect("apply over bob's memory");
+
+        let keys = {
+            use brain_metadata::tables::entity_mention::{InMemoryEntityKeys, KEY_LEN};
+            let mut k = InMemoryEntityKeys::new([0x5A; KEY_LEN]);
+            for s in [alice, bob] {
+                let mut dk = [0u8; KEY_LEN];
+                dk[..16].copy_from_slice(&s.to_bytes());
+                k.admit_subject(s, dk);
+            }
+            k
+        };
+        let rtxn = metadata.read_txn().unwrap();
+        let subjects_of = |name: &str| -> Vec<SubjectId> {
+            let e = entity_lookup_by_name_tag(&rtxn, &keys, __ts(), EntityType::PERSON_ID, name)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} created by the apply pass"));
+            entity_mentions(&rtxn, e)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.subject())
+                .collect()
+        };
+
+        assert_eq!(
+            subjects_of("Priya"),
+            vec![alice],
+            "the spelling alice's memory supplied must be filed under alice"
+        );
+        assert_eq!(
+            subjects_of("Mina"),
+            vec![bob],
+            "the spelling bob's memory supplied must be filed under bob"
+        );
+        // The property that matters: one erasure reaches one subject's
+        // spellings. Alice's mention set and bob's share no subject, so
+        // destroying alice's data key leaves bob's spelling readable.
+        assert!(
+            !subjects_of("Priya").contains(&bob) && !subjects_of("Mina").contains(&alice),
+            "two writers' spellings under one subject puts both beyond the reach of either erasure"
+        );
+    }
+
+    /// §3c: "A delegated write names nobody, and is refused." `act_as`
+    /// selects a namespace and a space, never an end user, so a memory such
+    /// a write produced carries no subject — and the typed-graph half of its
+    /// extraction is refused rather than filed under the delegating
+    /// credential, which would put every end user's spellings on one
+    /// identity.
+    ///
+    /// The refusal says so: the audit row carries the reason, so a skipped
+    /// extraction is a stated fact rather than a silent absence.
+    #[test]
+    #[allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send by design
+    fn a_write_naming_no_subject_is_refused_and_the_refusal_says_so() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
+
+        use crate::context::WorkerContext;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
+            Arc::new(__ZeroEmbed) as Arc<dyn brain_embed::Dispatcher>,
+        );
+        let metadata = fx.tenant.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        let ctx = WorkerContext {
+            ops,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let (_tx, rx) = flume::unbounded();
+        let worker = ExtractorWorker::new(rx);
+
+        // What a delegated ENCODE leaves: OBSERVED by construction (§12a),
+        // and naming no end user.
+        let delegated_mem = MemoryId::pack(0, 21, 1);
+        {
+            use brain_core::{MemoryKind, SessionId};
+            use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+            let row = MemoryMetadata::new_active(
+                delegated_mem,
+                __ts().namespace(),
+                __ts().space(),
+                SessionId(0),
+                0,
+                0,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0u8; 16],
+                1.0,
+                0,
+                0,
+            );
+            let wtxn = metadata.write_txn().unwrap();
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                t.insert(&delegated_mem.to_be_bytes(), &row).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let outcome = __subject_tier_outcome("Priya", "Dana", "brain:reports_to");
+        let got =
+            futures_lite::future::block_on(apply_outcome(&worker, &ctx, delegated_mem, &outcome))
+                .expect("apply must report a skip, not an error");
+
+        assert_eq!(
+            got.status_byte,
+            pipeline_status::SKIPPED,
+            "an extraction with no subject to attribute to must report SKIPPED"
+        );
+        assert_eq!(
+            got.reason, NO_MENTION_SUBJECT,
+            "the refusal must name its cause"
+        );
+        assert!(
+            got.reason.contains("names no subject"),
+            "the reason must say the source memory names no subject: {}",
+            got.reason
+        );
+        assert_eq!(
+            got.counts.entities, 0,
+            "no entity may be written under a stand-in subject"
+        );
+
+        let rtxn = metadata.read_txn().unwrap();
+        assert!(
+            entity_lookup_by_name_tag(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                EntityType::PERSON_ID,
+                "Priya",
+            )
+            .unwrap()
+            .is_none(),
+            "a subjectless extraction must leave the entity graph untouched"
+        );
+    }
+
     /// Open-vocab apply is axis-faithful: an extracted item is written on
     /// the axis the extractor chose, never re-axised. A `StatementMention`
     /// becomes a statement (its predicate coined on the fly — predicates are
@@ -8845,15 +9639,12 @@ mod tests {
 
         use brain_core::{EntityType, MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
         use brain_metadata::relation::types::relation_type_intern_or_get;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use brain_extractors::{RelationMention, StatementMention};
 
@@ -8879,16 +9670,15 @@ mod tests {
         // is a seeded relation_type; member_of and the open predicates here are
         // coined on the fly by the apply pass.
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -9047,9 +9837,15 @@ mod tests {
         };
 
         let rtxn = metadata.read_txn().unwrap();
-        let priya = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Priya")
-            .unwrap()
-            .expect("Priya created during apply pass 1");
+        let priya = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Priya",
+        )
+        .unwrap()
+        .expect("Priya created during apply pass 1");
 
         // (a) The reports_to StatementMention is written as a *statement* on the
         // coined reports_to predicate — axis-faithful, not flipped to a relation.
@@ -9161,9 +9957,13 @@ mod tests {
             wtxn.commit().unwrap();
             p
         };
-        let kids =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "Melanie's kids")
-                .unwrap();
+        let kids = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            "Melanie's kids",
+        )
+        .unwrap();
         assert_eq!(
             kids.len(),
             1,
@@ -9181,9 +9981,14 @@ mod tests {
         .unwrap();
         assert_eq!(kids_stmts.len(), 1, "the coined-subject fact must persist");
         assert!(
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "they")
-                .unwrap()
-                .is_empty(),
+            brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                "they"
+            )
+            .unwrap()
+            .is_empty(),
             "pronoun subject 'they' must not be minted"
         );
     }
@@ -9206,15 +10011,12 @@ mod tests {
 
         use brain_core::{EntityType, MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
         use brain_metadata::relation::types::relation_type_intern_or_get;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use brain_extractors::{RelationMention, StatementMention};
 
@@ -9237,16 +10039,15 @@ mod tests {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -9369,9 +10170,15 @@ mod tests {
         };
 
         let rtxn = metadata.read_txn().unwrap();
-        let liming = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "李明")
-            .unwrap()
-            .expect("李明 minted in pass 1");
+        let liming = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "李明",
+        )
+        .unwrap()
+        .expect("李明 minted in pass 1");
 
         // Non-ASCII predicate statement persisted.
         let zuo = statement_list(
@@ -9410,9 +10217,14 @@ mod tests {
 
         // Object-only relation endpoint minted; relation persisted.
         assert!(
-            !brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "Sam")
-                .unwrap()
-                .is_empty(),
+            !brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                "Sam"
+            )
+            .unwrap()
+            .is_empty(),
             "object-only relation endpoint 'Sam' must be minted"
         );
         let rels = relation_list_from(
@@ -9429,9 +10241,14 @@ mod tests {
 
         // The pronoun subject was skipped + counted as signal loss, not minted.
         assert!(
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "they")
-                .unwrap()
-                .is_empty(),
+            brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                "they"
+            )
+            .unwrap()
+            .is_empty(),
             "pronoun subject must not be minted"
         );
         let dropped = worker.metrics().snapshot().apply_dropped_total;
@@ -9456,13 +10273,10 @@ mod tests {
 
         use brain_core::{EntityType, MemoryId, StatementKind, StatementObject};
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use brain_extractors::StatementMention;
 
@@ -9485,16 +10299,15 @@ mod tests {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -9627,9 +10440,15 @@ mod tests {
             (a, b, c, d)
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted");
         let one = |pred| {
             let v = statement_list(
                 &rtxn,
@@ -9664,9 +10483,14 @@ mod tests {
             trav.object
         );
         assert!(
-            !brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "Tokyo")
-                .unwrap()
-                .is_empty(),
+            !brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                "Tokyo"
+            )
+            .unwrap()
+            .is_empty(),
             "object entity 'Tokyo' must be minted"
         );
 
@@ -9678,9 +10502,14 @@ mod tests {
             fav.object
         );
         assert!(
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "blue")
-                .unwrap()
-                .is_empty(),
+            brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                "blue"
+            )
+            .unwrap()
+            .is_empty(),
             "literal 'blue' must NOT be minted as an entity"
         );
 
@@ -9736,13 +10565,10 @@ mod tests {
             EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
         };
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use brain_extractors::{
             ExtractionContext, Extractor, ExtractorRegistry, StatementMention, TemporalExtractor,
@@ -9822,16 +10648,15 @@ mod tests {
 
         // --- Stage 2+3: apply the whole memory's extraction. ----------------
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -9907,9 +10732,15 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let diego = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Diego")
-            .unwrap()
-            .expect("Diego minted");
+        let diego = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Diego",
+        )
+        .unwrap()
+        .expect("Diego minted");
         let stmts = statement_list(
             &rtxn,
             __ts(),
@@ -9958,14 +10789,12 @@ mod tests {
             EntityType, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind,
         };
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
         use brain_metadata::tables::entity::ENTITIES_TABLE;
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+
         use redb::ReadableTable;
 
         use brain_extractors::{
@@ -10026,16 +10855,15 @@ mod tests {
             futures_lite::future::block_on(TemporalExtractor::new().run(&ectx, &memory)).items;
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -10120,12 +10948,26 @@ mod tests {
         // Property 1 — the date is nowhere in the entity table, under any
         // type. Scanned rather than looked up by (type, name): the point is
         // that NO node names the date, whichever type a tier proposed.
+        // The row carries no name, so the scan renders each entity from the
+        // mentions it can open. An entity whose mentions are unreadable
+        // renders unnamed and names no date either, which is the same answer.
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
         let entities = rtxn.open_table(ENTITIES_TABLE).unwrap();
-        let named: Vec<String> = entities
+        let ids: Vec<brain_core::EntityId> = entities
             .iter()
             .unwrap()
             .flatten()
-            .map(|(_, v)| v.value().canonical_name)
+            .map(|(k, _)| brain_core::EntityId::from(k.value()))
+            .collect();
+        drop(entities);
+        let named: Vec<String> = ids
+            .into_iter()
+            .filter_map(|id| {
+                brain_metadata::entity::ops::entity_rendered_name(&rtxn, &keys, id)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.canonical_name)
+            })
             .collect();
         let date_key = brain_metadata::normalize_name(DATE_SURFACE);
         assert!(
@@ -10136,9 +10978,15 @@ mod tests {
         );
 
         // Property 2 — the same date IS the statement's event time.
-        let diego = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Diego")
-            .unwrap()
-            .expect("Diego minted");
+        let diego = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Diego",
+        )
+        .unwrap()
+        .expect("Diego minted");
         let stmts = statement_list(
             &rtxn,
             __ts(),
@@ -10171,13 +11019,10 @@ mod tests {
 
         use brain_core::{EntityType, MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use brain_extractors::StatementMention;
 
@@ -10200,16 +11045,15 @@ mod tests {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -10278,9 +11122,15 @@ mod tests {
             pid
         };
         let rtxn = metadata.read_txn().unwrap();
-        let priya = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Priya")
-            .unwrap()
-            .expect("Priya minted from the entity mention");
+        let priya = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Priya",
+        )
+        .unwrap()
+        .expect("Priya minted from the entity mention");
 
         // No statement was persisted for the object-missing mention — in
         // particular, never a fabricated `Value(Text(""))`.
@@ -10318,7 +11168,7 @@ mod tests {
     #[test]
     fn apply_minted_endpoint_gets_a_mention_edge() {
         use brain_core::{EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::tables::edge::walk_outgoing;
 
         let (worker, ctx, metadata) = __join_env();
@@ -10353,12 +11203,23 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted from the entity mention");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted from the entity mention");
         let minted = |name: &str| {
-            let hits = brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), name)
-                .unwrap_or_default();
+            let hits = brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                name,
+            )
+            .unwrap_or_default();
             assert_eq!(hits.len(), 1, "'{name}' must be minted exactly once");
             hits[0]
         };
@@ -10406,7 +11267,7 @@ mod tests {
     #[test]
     fn apply_coined_subject_gets_a_mention_edge() {
         use brain_core::{EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind};
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::tables::edge::walk_outgoing;
 
         let (worker, ctx, metadata) = __join_env();
@@ -10440,12 +11301,22 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted from the entity mention");
-        let kids =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "Melanie's kids")
-                .unwrap_or_default();
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted from the entity mention");
+        let kids = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            "Melanie's kids",
+        )
+        .unwrap_or_default();
         assert_eq!(kids.len(), 1, "the coined subject must be minted once");
 
         let mention_targets: Vec<brain_core::EntityId> = walk_outgoing(
@@ -10495,7 +11366,7 @@ mod tests {
             EdgeKindRef, EntityType, MemoryId, NodeRef, StatementKind, StatementObject,
             StatementValue,
         };
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
         use brain_metadata::tables::edge::walk_outgoing;
@@ -10544,9 +11415,15 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted");
         let rows = statement_list(
             &rtxn,
             __ts(),
@@ -10570,15 +11447,23 @@ mod tests {
 
         // The pass-1 entity survives and keeps its mention edge: the span WAS
         // mentioned; nothing is asserted about it by this write.
-        let role_entity =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), "senior engineer")
-                .unwrap();
+        let role_entity = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            "senior engineer",
+        )
+        .unwrap();
         assert_eq!(role_entity.len(), 1, "the classifier's span stays minted");
         // ...but not under the classifier's Person guess: the LLM used the
         // surface only as a value, so the type falls back to the generic one.
-        let minted = brain_metadata::entity::ops::entity_get(&rtxn, role_entity[0])
-            .unwrap()
-            .expect("minted entity row");
+        let minted = brain_metadata::entity::ops::entity_get(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            role_entity[0],
+        )
+        .unwrap()
+        .expect("minted entity row");
         assert_ne!(
             minted.entity_type,
             EntityType::PERSON_ID,
@@ -10618,10 +11503,6 @@ mod tests {
         use std::sync::Arc;
 
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use crate::context::WorkerContext;
 
@@ -10642,16 +11523,15 @@ mod tests {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(JoinDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -10756,7 +11636,7 @@ mod tests {
         name: &str,
     ) -> brain_core::Statement {
         use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
@@ -10778,9 +11658,15 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted");
         let v = statement_list(
             &rtxn,
             __ts(),
@@ -11105,7 +11991,7 @@ mod tests {
             .expect("apply_outcome");
 
         use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
         let (ran_pid, color_pid) = {
@@ -11130,9 +12016,15 @@ mod tests {
             (a, b)
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted");
         let one = |pid| {
             statement_list(
                 &rtxn,
@@ -11280,7 +12172,7 @@ mod tests {
         items: Vec<ExtractedItem>,
     ) -> brain_core::Statement {
         use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_canonical_name;
+        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
@@ -11302,9 +12194,15 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_canonical_name(&rtxn, __ts(), EntityType::PERSON_ID, "Alice")
-            .unwrap()
-            .expect("Alice minted");
+        let alice = entity_lookup_by_name_tag(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            __ts(),
+            EntityType::PERSON_ID,
+            "Alice",
+        )
+        .unwrap()
+        .expect("Alice minted");
         let v = statement_list(
             &rtxn,
             __ts(),
@@ -11443,10 +12341,6 @@ mod tests {
         use std::sync::Arc;
 
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_metadata::MetadataDb;
-        use brain_ops::RealWriterHandle;
-        use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
         use crate::context::WorkerContext;
 
@@ -11467,16 +12361,15 @@ mod tests {
         }
 
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,
@@ -11535,7 +12428,7 @@ mod tests {
 
         let (ctx, metadata, _tempdir) = __worker_fixture();
 
-        // shard=0 keeps `slot` in the high bytes, so the queue's MemoryId
+        // namespace=0 keeps the queue's MemoryId
         // byte order is slot order: the low-slot front rows come first, the
         // high-slot due row last.
         let front: Vec<MemoryId> = (1..=4).map(|s| MemoryId::pack(0, s, 1)).collect();
@@ -11658,8 +12551,9 @@ mod tests {
         rtxn: &redb::ReadTransaction,
         scope: brain_metadata::RowScope,
     ) -> brain_core::EntityId {
-        brain_metadata::entity::ops::entity_lookup_by_canonical_name(
+        brain_metadata::entity::ops::entity_lookup_by_name_tag(
             rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope,
             brain_core::EntityType::PERSON_ID,
             "Alice",
@@ -13215,8 +14109,13 @@ define kind audit_entry {
 
         let rtxn = metadata.read_txn().unwrap();
         for name in ["Mirror},{", "space:da6ce18abcb75e7bacc022e44956b287"] {
-            let hits = brain_metadata::entity_resolve_canonical_all_types(&rtxn, __ts(), name)
-                .unwrap_or_default();
+            let hits = brain_metadata::entity_resolve_canonical_all_types(
+                &rtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                __ts(),
+                name,
+            )
+            .unwrap_or_default();
             assert!(hits.is_empty(), "{name:?} must never be minted: {hits:?}");
         }
     }
@@ -13234,10 +14133,7 @@ mod registry_refresh_tests {
 
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_extractors::MaterializeDeps;
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+
     use brain_protocol::schema::{parse_schema, validate};
 
     use super::{maybe_rebuild_registry, ExtractorWorker};
@@ -13263,16 +14159,15 @@ mod registry_refresh_tests {
     #[allow(clippy::arc_with_non_send_sync)]
     fn schema_upload_refreshes_registry_without_restart() {
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops: ops.clone(),
@@ -13348,16 +14243,15 @@ mod registry_refresh_tests {
     #[allow(clippy::arc_with_non_send_sync)]
     fn rebuild_is_noop_when_flag_unset() {
         let tempdir = tempfile::tempdir().unwrap();
-        let metadata: SharedMetadataDb =
-            Arc::new(MetadataDb::open(tempdir.path().join("md.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+
+        let fx = crate::test_support::shard_fixture(
+            tempdir.path(),
             Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            metadata.clone(),
-            writer.clone() as Arc<dyn WriterHandle>,
         );
+        // The store the sweep reaches, not the shard store.
+        let metadata = fx.tenant.clone();
+        let executor = fx.executor;
+
         let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
             ops,

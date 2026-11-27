@@ -95,8 +95,10 @@ returns, on every `LlmResponse`:
 - `cache_read_input_tokens` — tokens read from cache on this call, billed at
   the cache-read rate.
 
-Both land in the `ExtractionAudit.model_metadata` rkyv blob, so the per-call
-record of cache health is the **audit row**, read per extractor and per memory.
+The LLM extractor consumes these responses inside `LlmExtractor::run`, but
+returns only extracted items and cost in `ExtractionResult`. The cache-token
+breakdown is not propagated to the worker or extraction audit. Billed errors
+likewise propagate cost without token usage.
 
 **There are no per-shard cache-token metric series.** No
 `llm_cache_read_input_tokens_total`, no
@@ -106,8 +108,9 @@ no bearing here: a dashboard querying them would simply find nothing.
 
 What does exist as a metric is the tier's spend
 (`brain_extractor_llm_micro_usd_spent_total`) and its per-call input-token
-histogram. A cache-hit ratio is therefore computed from audit rows, not scraped
-from a counter.
+histogram. That histogram records approximate prompt size, not billed input.
+Cache-hit ratios require retaining provider token usage beyond the extractor's
+response handling.
 
 ## Invalidation triggers
 

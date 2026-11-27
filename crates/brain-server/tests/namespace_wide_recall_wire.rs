@@ -1,13 +1,15 @@
 //! End-to-end wire test for namespace-wide RECALL (Phase C: cross-shard
 //! fan-out + global merge).
 //!
-//! A namespace's spaces are spread across shards. A namespace-wide RECALL
-//! (`scope = Namespace`) must therefore fan out to EVERY shard, gather each
-//! shard's raw candidate pool, merge them, and shape once — returning the
-//! caller's memories across ALL its spaces (even those living on other shards)
-//! and NEVER another tenant's. This drives that path through the real server:
-//! two shards, two `acme` spaces deliberately placed on different shards, plus
-//! a `globex` tenant that must never surface.
+//! A namespace lives on exactly one shard and a space never spans shards
+//! (architecture §3a), so a tenant's own rows are all on its namespace's
+//! shard. A namespace-wide RECALL (`scope = Namespace`) still fans out to
+//! EVERY shard, gathers each shard's raw candidate pool, merges them, and
+//! shapes once: the shards that own OTHER namespaces contribute pools the
+//! merge must discard, which is where a tenant wall either holds or leaks.
+//! This drives that path through the real server: two shards, two `acme`
+//! spaces (necessarily on acme's one shard), plus a `globex` tenant placed on
+//! the OTHER shard, which must never surface.
 //!
 //! The default (`scope = Space`) recall is unchanged — it stays pinned to the
 //! calling key's own space and is served by a single shard.
@@ -172,6 +174,12 @@ fn recall_request(cue: &str, scope: RecallScopeWire) -> RecallRequest {
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
@@ -219,56 +227,84 @@ fn has_text(frame: &brain_protocol::RecallResponseFrame, needle: &str) -> bool {
     frame.memories.iter().any(|m| m.text.contains(needle))
 }
 
-/// Find two space ids that hash to DIFFERENT shards under `n_shards`, so an
-/// `acme` namespace genuinely straddles shards and the fan-out is exercised.
-fn two_spaces_on_distinct_shards(n_shards: u16) -> ([u8; 16], [u8; 16]) {
-    let first = *uuid::Uuid::now_v7().as_bytes();
-    let first_shard = routing::hash_space_to_shard(brain_core::SpaceId::from(first), n_shards);
-    loop {
-        let candidate = *uuid::Uuid::now_v7().as_bytes();
-        let shard = routing::hash_space_to_shard(brain_core::SpaceId::from(candidate), n_shards);
-        if shard != first_shard {
-            return (first, candidate);
-        }
-    }
+/// A namespace that `n_shards`-way routing places on a shard OTHER than
+/// `home`'s, so the fan-out really gathers a pool from a foreign shard and the
+/// merge has something to discard.
+///
+/// A namespace lives on exactly one shard (§3a), so cross-shard structure in a
+/// namespace-wide read comes from the OTHER tenants on the other shards, never
+/// from the caller's own spaces.
+fn namespace_on_another_shard(home: &str, n_shards: u16) -> String {
+    let home_shard = routing::hash_namespace_to_shard(home, n_shards);
+    (0..10_000)
+        .map(|i| format!("globex-{i}"))
+        .find(|ns| routing::hash_namespace_to_shard(ns, n_shards) != home_shard)
+        .expect("some namespace must land off the home shard")
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Namespace-wide RECALL returns a tenant's memories across ALL its spaces —
-/// including spaces on other shards — and never another tenant's, while the
-/// default space-scoped RECALL stays pinned to the calling key's own space.
+/// Namespace-wide RECALL returns a tenant's memories across ALL its spaces and
+/// never another tenant's — including a tenant whose rows sit on the OTHER
+/// shard the fan-out gathers from — while the default space-scoped RECALL stays
+/// pinned to the calling key's own space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn namespace_wide_recall_spans_shards_never_crosses_namespace() {
-    let server = start(2).await; // two shards → an acme space per shard
+async fn namespace_wide_recall_spans_spaces_never_crosses_namespace() {
+    let server = start(2).await; // two shards → acme owns one, the foreign tenant the other
 
-    let (space_a1, space_a2) = two_spaces_on_distinct_shards(2);
+    let space_a1 = *uuid::Uuid::now_v7().as_bytes();
+    let space_a2 = *uuid::Uuid::now_v7().as_bytes();
     let space_b = *uuid::Uuid::now_v7().as_bytes();
+    // §3a: acme's two spaces are on acme's one shard. The foreign tenant is
+    // placed on the other shard, so the merge receives a pool from a shard the
+    // caller owns nothing on.
+    let foreign_ns = namespace_on_another_shard("acme", 2);
+    assert_ne!(
+        routing::hash_namespace_to_shard("acme", 2),
+        routing::hash_namespace_to_shard(&foreign_ns, 2),
+        "test precondition: the foreign tenant must own the other shard"
+    );
 
     let full = brain_metadata::api_keys::bits::FULL;
     let acme_k1 = server.mint("acme", space_a1, full);
     let acme_k2 = server.mint("acme", space_a2, full);
-    let globex_k = server.mint("globex", space_b, full);
+    let globex_k = server.mint(&foreign_ns, space_b, full);
 
     // Encode a memory sharing the cue token in each acme space, and one under
     // globex that also matches the cue token (so only the tenant wall — not the
     // cue — can keep it out).
-    {
+    let id_one = {
         let mut c = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect a1");
         handshake_authok(&mut c, &acme_k1).await;
-        encode(&mut c, 1, "the quarterly vault passphrase is alpha-one").await;
-    }
-    {
+        encode(&mut c, 1, "the quarterly vault passphrase is alpha-one").await
+    };
+    let id_two = {
         let mut c = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect a2");
         handshake_authok(&mut c, &acme_k2).await;
-        encode(&mut c, 1, "the quarterly vault passphrase is alpha-two").await;
-    }
+        encode(&mut c, 1, "the quarterly vault passphrase is alpha-two").await
+    };
+    // Two memories in two spaces of ONE namespace must carry DISTINCT ids, or
+    // the namespace-wide merge — which dedups by `memory_id` — collapses them
+    // into one and the answer silently loses a space, by completion order.
+    // `MemoryId` is `namespace | slot | version` with no shard and no
+    // `space_ord`, and each shard hands out arena slots from its OWN shard-root
+    // cursor starting at 1. Routing by namespace (§3a: "a namespace lives on
+    // exactly one shard") puts both spaces behind ONE cursor, so the slots
+    // differ and a slot alone is sufficient to identify the row.
+    assert_ne!(
+        id_one, id_two,
+        "MemoryId COLLISION within one namespace: both writes minted \
+         {id_one:#034x}. Two spaces of one namespace drew slot 1 from two \
+         different shard cursors, which means the namespace straddles shards \
+         and §3a's one-shard-per-namespace rule is not being enforced by the \
+         routing key. The namespace-wide merge dedups by id and drops one.",
+    );
     {
         let mut c = TcpStream::connect(server.data_plane_addr)
             .await
@@ -304,8 +340,8 @@ async fn namespace_wide_recall_spans_shards_never_crosses_namespace() {
     );
     assert!(
         texts.iter().any(|t| t.contains("alpha-two")),
-        "namespace-wide recall must include a SIBLING space on another shard \
-         (cross-shard fan-out); got {texts:?}"
+        "namespace-wide recall must include a SIBLING space of the same \
+         namespace; got {texts:?}"
     );
     // TENANT WALL: globex's memory (same cue token) must never surface.
     assert!(

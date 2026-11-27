@@ -63,8 +63,9 @@ use brain_metadata::tables::statement::{
     tombstone_reason, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
 };
 use brain_metadata::DeclScope;
+use brain_metadata::RelationAttribution;
 use brain_metadata::{
-    entity_put, normalize_name, pack_evidence_ids, predicate_intern, relation_create,
+    entity_put_named, normalize_name, pack_evidence_ids, predicate_intern, relation_create,
     relation_type_intern, statement_create, MetadataDb, RowScope,
 };
 use proptest::prelude::*;
@@ -103,10 +104,10 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = db.write_txn().unwrap();
-    entity_put(
+    entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -114,6 +115,10 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        NOW,
     )
     .unwrap();
     wtxn.commit().unwrap();
@@ -171,14 +176,24 @@ fn create_fact(
     evidence: &[MemoryId],
 ) -> StatementId {
     let wtxn = db.write_txn().unwrap();
-    let ev =
-        pack_evidence_ids(&wtxn, evidence.to_vec(), EV_CONF, NOW, ExtractorId::from(0)).unwrap();
+    let ev = pack_evidence_ids(
+        &wtxn,
+        evidence.to_vec(),
+        brain_core::WriterIdentity::from_key_id(1),
+        EV_CONF,
+        NOW,
+        ExtractorId::from(0),
+    )
+    .unwrap();
     let s = Statement::new_root(
         StatementId::new(),
         StatementKind::Fact,
         SubjectRef::Entity(subject),
         pred,
         StatementObject::Value(StatementValue::Text(object.into())),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Observed,
+        brain_core::WriterChannel::first_party(1),
         EV_CONF,
         ev,
         ExtractorId::from(0),
@@ -212,7 +227,15 @@ fn create_relation(
     r.is_symmetric = false;
     let id = r.id;
     let wtxn = db.write_txn().unwrap();
-    relation_create(&wtxn, scope(), SessionId::DEFAULT, &r, NOW).unwrap();
+    relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &r,
+        NOW,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -412,7 +435,7 @@ fn build_graph(
     spec: &GraphSpec,
 ) -> (Vec<MemoryId>, Vec<StatementId>, Vec<RelationId>, MemoryId) {
     let mems: Vec<MemoryId> = (0..spec.n_mem)
-        .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
+        .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
         .collect();
     let subject = put_entity(db, "subject");
     let pred = intern_fact_pred(db, "cites");
@@ -512,7 +535,7 @@ proptest! {
     ) {
         let (_dir, db) = open_db();
         let mems: Vec<MemoryId> = (0..n_mem)
-            .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
+            .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
             .collect();
         let forget = mems[0];
         let subject = put_entity(&db, "subject");
@@ -636,7 +659,7 @@ proptest! {
 fn known_mixed_graph_round_trips() -> Result<(), TestCaseError> {
     let (_dir, db) = open_db();
     let mems: Vec<MemoryId> = (0..3)
-        .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
+        .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
         .collect();
     let forget = mems[0];
     let subject = put_entity(&db, "priya");
@@ -686,3 +709,11 @@ fn known_mixed_graph_round_trips() -> Result<(), TestCaseError> {
     let _ = s_untouched;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Entity fixtures.
+//
+// An entity is created BY a mention: the identity row carries only the
+// name tag, and the spelling is sealed under the writing subject's data
+// key. A fixture therefore needs a key source and a contributing
+// subject, even when all it wants is for an entity to exist.

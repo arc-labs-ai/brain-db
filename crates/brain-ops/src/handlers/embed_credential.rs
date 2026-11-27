@@ -97,7 +97,7 @@ fn provider_or_refusal(ctx: &OpsContext, name: &str) -> Result<EmbedProvider, Op
 /// holds, and refuse one whose space was not measured at all.
 ///
 /// This is the check that keeps a tenant from bringing their own model. Equal
-/// width does not establish one model: two 384-lane endpoints answer the same
+/// width does not establish one model: two 1024-lane endpoints answer the same
 /// request with unrelated vectors, so only a space measured from the rows
 /// separates them. The message names both spaces because the fix is the
 /// operator's: either the tenant registers against an endpoint in the shard's
@@ -409,9 +409,14 @@ pub fn embedder_for<'a>(
 #[must_use]
 pub fn caller_namespace_name(ctx: &OpsContext) -> String {
     let id = ctx.executor.caller_namespace;
+    // The name→id registry is shard-level: a tenant's own database holds no
+    // registry row, so reading one from there always falls back to the system
+    // namespace and silently names every tenant's write as the system's.
     ctx.executor
-        .metadata
+        .stores
+        .shared()
         .read_txn()
+        .map_err(brain_metadata::MetadataDbError::from)
         .ok()
         .and_then(|rtxn| {
             brain_metadata::namespace::namespace_name(&rtxn, id)

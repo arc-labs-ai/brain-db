@@ -36,19 +36,17 @@ pub fn apply_link(
 
     // Tenant wall (authoritative, inside the write txn). Memory endpoints are
     // enumerable packed u128s, so without this guard a caller could forge
-    // cross-tenant edges (or probe foreign-id existence) by id. Both memory
-    // endpoints must live in the caller's space; a foreign/missing endpoint
-    // reads as absent, so the edge is silently not created — the same
-    // NotFound-shaped leniency LINK already applies to a missing endpoint,
-    // with no foreign-exists vs absent distinction. The space id folds the
-    // namespace (disjoint per tenant) and is the scope field threaded
-    // reliably through every write path. Entity / Statement endpoints are
-    // produced only by scoped extractor / typed-graph writes, so only Memory
-    // endpoints need the by-id wall here.
-    let caller_space = <[u8; 16]>::from(write.space_id);
+    // cross-tenant edges (or probe foreign-id existence) by id. Every memory
+    // endpoint must be owned by the write's own `(namespace, space)`; one
+    // endpoint owned by anyone else reads as absent, so the edge is silently
+    // not created — the same NotFound-shaped leniency LINK already applies to
+    // a missing endpoint, with no foreign-exists vs absent distinction.
+    // Entity / Statement endpoints are produced only by scoped extractor /
+    // typed-graph writes, so only Memory endpoints need the by-id wall here.
+    let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
     for endpoint in [from, to] {
         if let NodeRef::Memory(mem_id) = endpoint {
-            if !memory_in_space(wtxn, *mem_id, caller_space)? {
+            if !memory_owned_by(wtxn, *mem_id, caller)? {
                 return Ok(PhaseAck::Linked);
             }
         }
@@ -111,7 +109,7 @@ pub fn apply_link(
 pub fn apply_unlink(
     wtxn: &WriteTransaction,
     phase: &Phase,
-    _write: &Write,
+    write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
     let Phase::Unlink {
         from,
@@ -122,6 +120,22 @@ pub fn apply_unlink(
     else {
         return Err(ApplyError::PhaseMisShape("expected Unlink"));
     };
+
+    // Tenant wall (authoritative, inside the write txn), the mirror of LINK's.
+    // An edge key is built from enumerable memory ids, so without this guard a
+    // caller could tear edges out of another tenant's graph by id. A write
+    // removes an edge only when the write's own `(namespace, space)` owns
+    // every memory endpoint; one endpoint owned by anyone else leaves the edge
+    // standing and the ack is the one an absent edge gets, so a foreign caller
+    // learns nothing about what exists.
+    let caller = brain_metadata::RowScope::new(write.namespace, write.space_id);
+    for endpoint in [from, to] {
+        if let NodeRef::Memory(mem_id) = endpoint {
+            if !memory_owned_by(wtxn, *mem_id, caller)? {
+                return Ok(PhaseAck::Unlinked);
+            }
+        }
+    }
 
     let removed = {
         let mut edges_t = wtxn
@@ -154,15 +168,14 @@ pub fn apply_unlink(
     Ok(PhaseAck::Unlinked)
 }
 
-/// `true` when `memory_id` exists and its row is owned by `space`. A
-/// missing row and a foreign-space row both return `false` — the LINK
-/// apply guard treats them identically (no edge created, no existence
-/// oracle). The space id folds the namespace, so this is a complete
-/// tenant-isolation check.
-fn memory_in_space(
+/// `true` when `memory_id` exists and `caller` owns its row — the row's
+/// namespace and its space both match. A missing row and a row owned by
+/// another tenant both return `false`, and the LINK and UNLINK guards treat
+/// them identically: no edge written, no edge removed, no existence oracle.
+fn memory_owned_by(
     wtxn: &WriteTransaction,
     memory_id: MemoryId,
-    space: [u8; 16],
+    caller: brain_metadata::RowScope,
 ) -> Result<bool, ApplyError> {
     let t = wtxn
         .open_table(MEMORIES_TABLE)
@@ -173,7 +186,8 @@ fn memory_in_space(
     else {
         return Ok(false);
     };
-    Ok(g.value().space_id_bytes == space)
+    let row = g.value();
+    Ok(caller.owns(row.namespace_id, row.space_id_bytes))
 }
 
 /// Adjust `edges_out_count` (`out=true`) or `edges_in_count` on
@@ -241,19 +255,27 @@ mod tests {
         (dir, db)
     }
 
-    /// Insert an ACTIVE memory row owned by `space` so the LINK apply
-    /// tenant-wall (`memory_in_space`) admits it as an endpoint.
-    fn seed_memory(db: &MetadataDb, id: MemoryId, space: brain_core::SpaceId) {
+    /// Insert an ACTIVE memory row owned by `(namespace, space)` so the LINK
+    /// and UNLINK apply tenant-wall (`memory_owned_by`) admits it as an
+    /// endpoint for a write in that same scope.
+    fn seed_memory_in(
+        db: &MetadataDb,
+        id: MemoryId,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+    ) {
         let wtxn = db.write_txn().unwrap();
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let row = MemoryMetadata::new_active(
                 id,
-                brain_core::NamespaceId::SYSTEM,
+                namespace,
                 space,
                 brain_core::SessionId(0),
                 0,
                 id.version(),
+                None,
+                brain_core::TrustTier::Observed,
                 brain_core::MemoryKind::Episodic,
                 [0u8; 16],
                 0.5,
@@ -263,6 +285,12 @@ mod tests {
             t.insert(&id.to_be_bytes(), row).unwrap();
         }
         wtxn.commit().unwrap();
+    }
+
+    /// Seed a row in the system namespace — what the pre-existing
+    /// space-axis tests exercise.
+    fn seed_memory(db: &MetadataDb, id: MemoryId, space: brain_core::SpaceId) {
+        seed_memory_in(db, id, brain_core::NamespaceId::SYSTEM, space);
     }
 
     fn empty_write() -> Write {
@@ -429,6 +457,375 @@ mod tests {
         assert!(
             edge_present(&db, a1, a2),
             "same-tenant LINK must create the edge"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Tenant wall: LINK and UNLINK reach only edges whose memory endpoints
+    // the write's own `(namespace, space)` owns.
+    //
+    // Each case differs from its owner in exactly one half of the scope, and
+    // each case carries its OWN edge kind so a write that slipped through
+    // cannot hide behind another case's edge — an upsert over the same key
+    // would look like a no-op either way. The counters are asserted too,
+    // because a wall placed after the mutation would leave them moved.
+    // -----------------------------------------------------------------
+
+    fn ns_a() -> brain_core::NamespaceId {
+        brain_core::NamespaceId::from(5)
+    }
+
+    fn ns_b() -> brain_core::NamespaceId {
+        brain_core::NamespaceId::from(7)
+    }
+
+    /// The all-zero space: a legitimate owner, not a wildcard.
+    fn base_space() -> brain_core::SpaceId {
+        brain_core::SpaceId::from(brain_metadata::tables::scope::SPACE_BASE)
+    }
+
+    fn real_space() -> brain_core::SpaceId {
+        brain_core::SpaceId::from([0xA1_u8; 16])
+    }
+
+    fn write_in(
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        phase: Phase,
+    ) -> Write {
+        Write::single(WriteId::new(), space, phase).with_namespace(namespace)
+    }
+
+    fn link_of(src: MemoryId, tgt: MemoryId, kind: EdgeKind) -> Phase {
+        Phase::Link {
+            from: NodeRef::Memory(src),
+            to: NodeRef::Memory(tgt),
+            kind: EdgeKindRef::Builtin(kind),
+            weight: 0.5,
+            origin: 1,
+            derived_by: 2,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 1,
+        }
+    }
+
+    fn unlink_of(src: MemoryId, tgt: MemoryId, kind: EdgeKind) -> Phase {
+        Phase::Unlink {
+            from: NodeRef::Memory(src),
+            to: NodeRef::Memory(tgt),
+            kind: EdgeKindRef::Builtin(kind),
+            disambiguator: zero_disambiguator(),
+        }
+    }
+
+    fn edge_of(db: &MetadataDb, src: MemoryId, tgt: MemoryId, kind: EdgeKind) -> bool {
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::tables::edge::edge_get(
+            &rtxn,
+            NodeRef::Memory(src),
+            EdgeKindRef::Builtin(kind),
+            NodeRef::Memory(tgt),
+            zero_disambiguator(),
+        )
+        .unwrap()
+        .is_some()
+    }
+
+    fn counts(db: &MetadataDb, id: MemoryId) -> (u32, u32) {
+        let rtxn = db.read_txn().unwrap();
+        let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
+        (row.edges_out_count, row.edges_in_count)
+    }
+
+    /// `(name, owner scope, caller scope, this case's edge kind)`.
+    #[allow(clippy::type_complexity)]
+    fn foreign_cases() -> Vec<(
+        &'static str,
+        (brain_core::NamespaceId, brain_core::SpaceId),
+        (brain_core::NamespaceId, brain_core::SpaceId),
+        EdgeKind,
+    )> {
+        vec![
+            (
+                "another namespace at the same base space",
+                (ns_a(), base_space()),
+                (ns_b(), base_space()),
+                EdgeKind::Caused,
+            ),
+            (
+                "another namespace at the same real space",
+                (ns_a(), real_space()),
+                (ns_b(), real_space()),
+                EdgeKind::FollowedBy,
+            ),
+            (
+                "the system namespace reaching tenant endpoints",
+                (ns_a(), real_space()),
+                (brain_core::NamespaceId::SYSTEM, real_space()),
+                EdgeKind::DerivedFrom,
+            ),
+            (
+                "a tenant reaching system-namespace endpoints",
+                (brain_core::NamespaceId::SYSTEM, real_space()),
+                (ns_a(), real_space()),
+                EdgeKind::Supports,
+            ),
+            (
+                "the base space reaching a real space in its own namespace",
+                (ns_a(), real_space()),
+                (ns_a(), base_space()),
+                EdgeKind::References,
+            ),
+            (
+                "a real space reaching the base space in its own namespace",
+                (ns_a(), base_space()),
+                (ns_a(), real_space()),
+                EdgeKind::PartOf,
+            ),
+        ]
+    }
+
+    #[test]
+    fn link_reaches_only_endpoints_the_write_owns() {
+        for (name, owner, caller, kind) in foreign_cases() {
+            let (_dir, db) = open_db();
+            let src = MemoryId::pack(0, 1, 0);
+            let tgt = MemoryId::pack(0, 2, 0);
+            seed_memory_in(&db, src, owner.0, owner.1);
+            seed_memory_in(&db, tgt, owner.0, owner.1);
+
+            {
+                let wtxn = db.write_txn().unwrap();
+                let ack = apply_link(
+                    &wtxn,
+                    &link_of(src, tgt, kind),
+                    &write_in(caller.0, caller.1, link_of(src, tgt, kind)),
+                )
+                .unwrap();
+                assert!(matches!(ack, PhaseAck::Linked), "{name}: lenient no-op ack");
+                wtxn.commit().unwrap();
+            }
+            assert!(
+                !edge_of(&db, src, tgt, kind),
+                "{name}: a refused LINK must not write into the owner's graph"
+            );
+            assert_eq!(
+                (counts(&db, src), counts(&db, tgt)),
+                ((0, 0), (0, 0)),
+                "{name}: a refused LINK must not move the edge counters"
+            );
+
+            // The owner's own LINK of the very same edge DOES land, so the
+            // refusal above is about ownership and not about the edge.
+            {
+                let wtxn = db.write_txn().unwrap();
+                apply_link(
+                    &wtxn,
+                    &link_of(src, tgt, kind),
+                    &write_in(owner.0, owner.1, link_of(src, tgt, kind)),
+                )
+                .unwrap();
+                wtxn.commit().unwrap();
+            }
+            assert!(
+                edge_of(&db, src, tgt, kind),
+                "{name}: the owner's LINK must create the edge"
+            );
+            assert_eq!(
+                (counts(&db, src), counts(&db, tgt)),
+                ((1, 0), (0, 1)),
+                "{name}: the owner's LINK must bump the counters"
+            );
+        }
+    }
+
+    #[test]
+    fn unlink_reaches_only_endpoints_the_write_owns() {
+        for (name, owner, caller, kind) in foreign_cases() {
+            let (_dir, db) = open_db();
+            let src = MemoryId::pack(0, 1, 0);
+            let tgt = MemoryId::pack(0, 2, 0);
+            seed_memory_in(&db, src, owner.0, owner.1);
+            seed_memory_in(&db, tgt, owner.0, owner.1);
+            {
+                let wtxn = db.write_txn().unwrap();
+                apply_link(
+                    &wtxn,
+                    &link_of(src, tgt, kind),
+                    &write_in(owner.0, owner.1, link_of(src, tgt, kind)),
+                )
+                .unwrap();
+                wtxn.commit().unwrap();
+            }
+            assert!(
+                edge_of(&db, src, tgt, kind),
+                "{name}: fixture edge must exist"
+            );
+
+            {
+                let wtxn = db.write_txn().unwrap();
+                let ack = apply_unlink(
+                    &wtxn,
+                    &unlink_of(src, tgt, kind),
+                    &write_in(caller.0, caller.1, unlink_of(src, tgt, kind)),
+                )
+                .unwrap();
+                assert!(
+                    matches!(ack, PhaseAck::Unlinked),
+                    "{name}: lenient no-op ack"
+                );
+                wtxn.commit().unwrap();
+            }
+            assert!(
+                edge_of(&db, src, tgt, kind),
+                "{name}: a refused UNLINK must leave the owner's edge standing"
+            );
+            assert_eq!(
+                (counts(&db, src), counts(&db, tgt)),
+                ((1, 0), (0, 1)),
+                "{name}: a refused UNLINK must not move the edge counters"
+            );
+
+            {
+                let wtxn = db.write_txn().unwrap();
+                apply_unlink(
+                    &wtxn,
+                    &unlink_of(src, tgt, kind),
+                    &write_in(owner.0, owner.1, unlink_of(src, tgt, kind)),
+                )
+                .unwrap();
+                wtxn.commit().unwrap();
+            }
+            assert!(
+                !edge_of(&db, src, tgt, kind),
+                "{name}: the owner's UNLINK must remove the edge"
+            );
+            assert_eq!(
+                (counts(&db, src), counts(&db, tgt)),
+                ((0, 0), (0, 0)),
+                "{name}: the owner's UNLINK must drop the counters"
+            );
+        }
+    }
+
+    /// One foreign endpoint is enough to refuse, whichever end it is — a
+    /// wall that only looked at `from`, or only at `to`, would admit one of
+    /// these four writes.
+    #[test]
+    fn link_and_unlink_refuse_a_single_foreign_endpoint() {
+        for (axis, foreign_scope) in [
+            ("namespace", (ns_b(), real_space())),
+            ("space", (ns_a(), base_space())),
+        ] {
+            for (side, kinds) in [
+                ("foreign source", (EdgeKind::Caused, EdgeKind::FollowedBy)),
+                ("foreign target", (EdgeKind::Supports, EdgeKind::PartOf)),
+            ] {
+                let (_dir, db) = open_db();
+                let caller_scope = (ns_a(), real_space());
+                let mine = MemoryId::pack(0, 1, 0);
+                let theirs = MemoryId::pack(0, 2, 0);
+                seed_memory_in(&db, mine, caller_scope.0, caller_scope.1);
+                seed_memory_in(&db, theirs, foreign_scope.0, foreign_scope.1);
+                let (src, tgt) = if side == "foreign source" {
+                    (theirs, mine)
+                } else {
+                    (mine, theirs)
+                };
+                let label = format!("{side} across {axis}");
+
+                // LINK must not create the edge.
+                {
+                    let wtxn = db.write_txn().unwrap();
+                    apply_link(
+                        &wtxn,
+                        &link_of(src, tgt, kinds.0),
+                        &write_in(caller_scope.0, caller_scope.1, link_of(src, tgt, kinds.0)),
+                    )
+                    .unwrap();
+                    wtxn.commit().unwrap();
+                }
+                assert!(
+                    !edge_of(&db, src, tgt, kinds.0),
+                    "{label}: LINK must not create an edge onto a foreign endpoint"
+                );
+
+                // UNLINK must not remove an edge the foreign owner holds.
+                // Seed it through the foreign owner's own scope so both
+                // endpoints are theirs for the setup write.
+                seed_memory_in(&db, mine, foreign_scope.0, foreign_scope.1);
+                {
+                    let wtxn = db.write_txn().unwrap();
+                    apply_link(
+                        &wtxn,
+                        &link_of(src, tgt, kinds.1),
+                        &write_in(foreign_scope.0, foreign_scope.1, link_of(src, tgt, kinds.1)),
+                    )
+                    .unwrap();
+                    wtxn.commit().unwrap();
+                }
+                assert!(edge_of(&db, src, tgt, kinds.1), "{label}: fixture edge");
+                // Put `mine` back in the caller's scope so exactly one
+                // endpoint is foreign to the UNLINK below.
+                seed_memory_in(&db, mine, caller_scope.0, caller_scope.1);
+                {
+                    let wtxn = db.write_txn().unwrap();
+                    apply_unlink(
+                        &wtxn,
+                        &unlink_of(src, tgt, kinds.1),
+                        &write_in(caller_scope.0, caller_scope.1, unlink_of(src, tgt, kinds.1)),
+                    )
+                    .unwrap();
+                    wtxn.commit().unwrap();
+                }
+                assert!(
+                    edge_of(&db, src, tgt, kinds.1),
+                    "{label}: UNLINK must not remove an edge with a foreign endpoint"
+                );
+            }
+        }
+    }
+
+    /// A refused UNLINK answers exactly what an edge that was never created
+    /// answers, so the ack cannot be used to probe another tenant's graph.
+    #[test]
+    fn a_refused_unlink_is_the_answer_an_absent_edge_gets() {
+        let (_dir, db) = open_db();
+        let src = MemoryId::pack(0, 1, 0);
+        let tgt = MemoryId::pack(0, 2, 0);
+        seed_memory_in(&db, src, ns_a(), base_space());
+        seed_memory_in(&db, tgt, ns_a(), base_space());
+        let owner = |p: Phase| write_in(ns_a(), base_space(), p);
+        {
+            let wtxn = db.write_txn().unwrap();
+            apply_link(
+                &wtxn,
+                &link_of(src, tgt, EdgeKind::Caused),
+                &owner(link_of(src, tgt, EdgeKind::Caused)),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        let caller = |p: Phase| write_in(ns_b(), base_space(), p);
+        let on_existing = apply_unlink(
+            &wtxn,
+            &unlink_of(src, tgt, EdgeKind::Caused),
+            &caller(unlink_of(src, tgt, EdgeKind::Caused)),
+        )
+        .unwrap();
+        let on_absent = apply_unlink(
+            &wtxn,
+            &unlink_of(src, tgt, EdgeKind::PartOf),
+            &caller(unlink_of(src, tgt, EdgeKind::PartOf)),
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{on_existing:?}"),
+            format!("{on_absent:?}"),
+            "UNLINK distinguishes another tenant's edge from an absent one"
         );
     }
 

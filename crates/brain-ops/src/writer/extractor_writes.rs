@@ -64,6 +64,16 @@ pub struct StatementCreatePayload {
     /// source memory's `session_id`. Stamped onto the statement row so a
     /// session-scoped read sees this statement with its session's memories.
     pub session_id: SessionId,
+    /// Whether the extracted claim affirms its object or denies it.
+    pub polarity: brain_core::Polarity,
+    /// The tier of the write this extraction read. An extractor's output
+    /// can never exceed it (§12a), so the caller states the source tier
+    /// rather than the extractor claiming one of its own.
+    pub tier: brain_core::TrustTier,
+    /// The channel of the write this extraction read. A derived claim
+    /// disputes nothing its own source already said, so it inherits the
+    /// source's channel instead of opening a second one.
+    pub writer: brain_core::WriterChannel,
 }
 
 /// Same shape for relations.
@@ -80,6 +90,11 @@ pub struct RelationCreatePayload {
     /// The per-utterance session this relation is extracted from — the
     /// source memory's `session_id`. Stamped onto the relation row.
     pub session_id: SessionId,
+    /// The subject whose memory asserted this edge. A relation row belongs
+    /// to that subject and is erased with its data key; `None` stores the
+    /// edge unattributed and **refuses** its properties, because a property
+    /// blob with no subject has no key an erasure could destroy.
+    pub subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
 }
 
 /// Build a `Statement` value from `payload` and call
@@ -90,9 +105,15 @@ pub fn statement_create_internal(
     payload: &StatementCreatePayload,
 ) -> Result<StatementId, StatementOpError> {
     let id = StatementId::new();
+    // The citing writer is the channel the extraction inherited from the write
+    // it read (`payload.writer`), not an identity of the extractor's own. An
+    // extractor corroborates nothing: it re-reads what one writer already
+    // said, so its citations key to that writer and a second extractor over
+    // the same memory adds no evidence.
     let evidence = pack_evidence_ids(
         wtxn,
         payload.evidence_memory_ids.clone(),
+        payload.writer.identity(),
         payload.confidence,
         payload.extracted_at_unix_nanos,
         payload.extractor_id,
@@ -103,6 +124,9 @@ pub fn statement_create_internal(
         payload.subject,
         payload.predicate,
         payload.object.clone(),
+        payload.polarity,
+        payload.tier,
+        payload.writer,
         payload.confidence,
         evidence,
         payload.extractor_id,
@@ -134,6 +158,7 @@ pub fn relation_create_internal(
     wtxn: &WriteTransaction,
     scope: RowScope,
     payload: &RelationCreatePayload,
+    keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
 ) -> Result<RelationId, RelationOpError> {
     let id = RelationId::new();
     let r = Relation::new_root(
@@ -147,9 +172,17 @@ pub fn relation_create_internal(
         payload.extracted_at_unix_nanos,
         payload.is_symmetric,
     );
+    let attribution = match (payload.subject, keys) {
+        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
+            subject: s,
+            keys: k,
+        },
+        _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
+    };
     relation_create(
         wtxn,
         scope,
+        &attribution,
         payload.session_id,
         &r,
         payload.extracted_at_unix_nanos,
@@ -190,7 +223,17 @@ mod tests {
         );
         let id = e.id;
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -226,6 +269,9 @@ mod tests {
                 is_stateful: false,
                 event_at_unix_nanos: None,
                 session_id: SessionId::DEFAULT,
+                polarity: brain_core::Polarity::Affirmed,
+                tier: brain_core::TrustTier::Observed,
+                writer: brain_core::WriterChannel::first_party(1),
             };
             let sid = statement_create_internal(&wtxn, test_scope(), &payload).unwrap();
             wtxn.commit().unwrap();
@@ -265,7 +311,17 @@ mod tests {
                 NOW,
             );
             let id = e.id;
-            entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+            brain_metadata::entity::ops::entity_put_named(
+                &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                test_scope(),
+                &e,
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
+            )
+            .unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -289,8 +345,9 @@ mod tests {
                 is_symmetric: false,
                 extracted_at_unix_nanos: NOW,
                 session_id: SessionId::DEFAULT,
+                subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             };
-            let rid = relation_create_internal(&wtxn, test_scope(), &payload).unwrap();
+            let rid = relation_create_internal(&wtxn, test_scope(), &payload, None).unwrap();
             wtxn.commit().unwrap();
             rid
         };

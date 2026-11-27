@@ -112,6 +112,7 @@ struct CannedLexical {
 impl LexicalRetriever for CannedLexical {
     fn retrieve(
         &self,
+        _namespace: brain_core::NamespaceId,
         _query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -150,14 +151,26 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).expect("open metadata"));
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+    // One resolver, keyed, shared by the writer and the executor. A keyless
+    // store provisions no space and admits no write, so an ENCODE through this
+    // fixture would be refused; the fixture sources are in-process material
+    // and prove nothing about key handling, which is what they are for.
+    let stores = brain_planner::executor::context::NamespaceStores::new(
+        metadata.clone(),
+        tempdir.path().to_path_buf(),
+    )
+    .with_key_sources(Arc::new(
+        brain_planner::executor::context::FixtureKeySources,
+    ));
+    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
 
-    let executor = ExecutorContext::new(
+    let mut executor = ExecutorContext::new(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
         metadata,
         writer as Arc<dyn WriterHandle>,
     );
+    executor.stores = stores;
 
     Fixture {
         ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
@@ -255,6 +268,12 @@ fn recall_req(txn_id: Option<[u8; 16]>) -> RecallRequest {
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 

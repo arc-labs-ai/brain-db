@@ -25,7 +25,7 @@ use brain_index::{
     SemanticRetrieverConfig, SemanticScope,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::TextReader;
 
 use crate::context::OpsContext;
 
@@ -112,7 +112,7 @@ pub async fn fetch_extractor_context(
     // Step 1 + 5 prep: open one read txn against metadata. The shared
     // `Arc<MetadataDb>` lets every reader path open its own redb read
     // txn without serialising on a wrapping mutex.
-    let metadata = ctx.executor.metadata.clone();
+    let metadata = ctx.executor.tenant_store()?.clone();
     let memory_session_id: u64 = {
         let rtxn = metadata
             .read_txn()
@@ -168,9 +168,11 @@ pub async fn fetch_extractor_context(
     let memories_t = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ExtractorContextError::Metadata(format!("open MEMORIES_TABLE: {e}")))?;
-    let texts_t = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| ExtractorContextError::Metadata(format!("open TEXTS_TABLE: {e}")))?;
+    // Each neighbour's text is sealed under its own subject's data key, so
+    // the fetch needs the key source. A store with none supplies no neighbour
+    // context rather than quietly supplying none of it.
+    let texts = TextReader::open(&rtxn, metadata.subject_keys(), ctx.executor.caller_scope())
+        .map_err(|e| ExtractorContextError::Metadata(format!("open texts: {e}")))?;
 
     let mut neighbors: Vec<NeighborMemory> = Vec::with_capacity(config.top_m);
     for hit in hits {
@@ -198,14 +200,10 @@ pub async fn fetch_extractor_context(
         if config.same_session_only && row.session_id != memory_session_id {
             continue;
         }
-        let text_bytes = match texts_t
-            .get(&key)
-            .map_err(|e| ExtractorContextError::Metadata(format!("text get: {e}")))?
-        {
-            Some(t) => t.value().to_vec(),
-            None => continue,
-        };
-        let Ok(text) = String::from_utf8(text_bytes) else {
+        let Some(text) = texts
+            .get_string(neighbor_id)
+            .map_err(|e| ExtractorContextError::Metadata(format!("text unreadable: {e}")))?
+        else {
             continue;
         };
         neighbors.push(NeighborMemory {
@@ -257,6 +255,7 @@ mod tests {
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
     use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::tables::text::TEXTS_TABLE;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
 
     // ---------- mocks ----------
@@ -281,6 +280,7 @@ mod tests {
     impl WriterHandle for NopWriter {
         fn reserve_memory_id<'a>(
             &'a self,
+            _namespace: brain_core::NamespaceId,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<MemoryId, PlannerWriterError>> + 'a>,
         > {
@@ -310,14 +310,26 @@ mod tests {
     fn fresh_ctx() -> (tempfile::TempDir, OpsContext) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("metadata.redb");
-        let metadata = Arc::new(brain_metadata::MetadataDb::open(&db_path).unwrap());
+        let metadata = Arc::new(
+            brain_metadata::MetadataDb::open(&db_path)
+                .unwrap()
+                .with_entity_keys(Arc::new(
+                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )),
+        );
         let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        // Key sources on the chain from `new`, before anything resolves a
+        // store: a payload is sealed, so a keyless namespace store writes
+        // none and reads none.
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
             shared,
             metadata,
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-        );
+        )
+        .with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ));
         let ops = crate::test_support::ops_context_for_tests_owning_tempdir(executor);
         (dir, ops)
     }
@@ -329,16 +341,23 @@ mod tests {
         text: &str,
         created_at_unix_nanos: u64,
     ) {
-        let wtxn = ctx.executor.metadata.write_txn().unwrap();
+        let wtxn = ctx.executor.tenant_store().unwrap().write_txn().unwrap();
         {
             let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let row = MemoryMetadata::new_active(
                 id,
                 brain_core::NamespaceId::SYSTEM,
-                SpaceId::new(),
+                // The caller's own space, not a fresh one. A neighbour's text
+                // is now read inside the caller's scope, so a fixture row in a
+                // random space is a foreign row the fetch correctly refuses —
+                // which is a tenant wall this path did not have while the text
+                // was read by global id with no scope at all.
+                ctx.executor.caller_space,
                 session_id,
                 0,
                 id.version(),
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0u8; 16],
                 Salience::default().raw(),
@@ -347,12 +366,16 @@ mod tests {
             );
             memories.insert(&id.raw().to_be_bytes(), &row).unwrap();
         }
-        {
-            let mut texts = wtxn.open_table(TEXTS_TABLE).unwrap();
-            texts
-                .insert(&id.raw().to_be_bytes(), text.as_bytes())
-                .unwrap();
-        }
+        // Sealed against the row written just above, the way the write path
+        // does it: a payload has no plaintext form to plant, and the key
+        // comes from the store the read will use.
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            ctx.executor.tenant_store().unwrap().subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -509,5 +532,11 @@ mod tests {
         // 10 source chars + ellipsis.
         assert_eq!(out.chars().count(), 11);
         assert!(out.ends_with('…'));
+    }
+}
+
+impl From<brain_metadata::MetadataDbError> for ExtractorContextError {
+    fn from(error: brain_metadata::MetadataDbError) -> Self {
+        Self::Metadata(error.to_string())
     }
 }

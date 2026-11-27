@@ -22,8 +22,8 @@ use brain_server::shard;
 use shard::{spawn_shard, ShardError, ShardHandle, ShardSpawnConfig};
 
 /// File-local stub: the substrate tests in this file don't exercise
-/// embedding quality. Real CpuDispatcher loads in production via
-/// `linux_main::build_dispatcher`.
+/// embedding quality. The real dispatcher is built in production by
+/// `linux_main::build_dispatcher`, over the configured endpoint.
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
     fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
@@ -50,8 +50,11 @@ fn stub() -> Arc<dyn Dispatcher> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pings_via_cloned_handles() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(2, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        2,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
 
     let mut joins = Vec::with_capacity(50);
     for _ in 0..50 {
@@ -68,8 +71,11 @@ async fn concurrent_pings_via_cloned_handles() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_last_handle_lets_joiner_complete() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(3, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        3,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     handle.ping().await.expect("ping pre-drop");
 
     drop(handle);
@@ -86,8 +92,11 @@ async fn drop_last_handle_lets_joiner_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arena_first_spawn_creates_files() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
@@ -106,8 +115,11 @@ async fn arena_first_spawn_creates_files() {
 async fn rebuild_index_dispatches_each_target() {
     use shard::rebuild::RebuildTarget;
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
 
     // A fresh shard has empty derived indexes; every target rebuilds
     // cleanly from authoritative (empty) redb, returning 0 entries.
@@ -139,16 +151,19 @@ async fn rebuild_index_dispatches_each_target() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arena_alloc_returns_sequential_indices() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     let a = handle.alloc_slot().await.expect("alloc 1");
     let b = handle.alloc_slot().await.expect("alloc 2");
     let c = handle.alloc_slot().await.expect("alloc 3");
-    // On a fresh arena, allocator hands out 0, 1, 2 sequentially.
+    // A fresh arena hands out slots 0, 1, 2 in order.
     assert_eq!(a.0, 0);
     assert_eq!(b.0, 1);
     assert_eq!(c.0, 2);
-    // Each fresh slot starts at version 1 per `brain_storage::arena`.
+    // A fresh slot carries version 1.
     assert_eq!(a.1, 1);
     assert_eq!(b.1, 1);
     assert_eq!(c.1, 1);
@@ -166,15 +181,11 @@ async fn arena_uuid_persists_across_restarts() {
     let uuid_path = dir.path().join("0").join("shard.uuid");
 
     let (uuid_before, arena_len_before) = {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 1st");
-        // Alloc twice. These slots end up in PENDING_WRITE state — the
-        // encoder is responsible for promoting to OCCUPIED; on the
-        // current scaffold they're correctly reclaimed by the allocator
-        // on restart, so we don't assert anything about next-alloc-index
-        // across restart here. See the allocator+WAL tests for those semantics.
-        let _ = handle.alloc_slot().await.expect("alloc 1");
-        let _ = handle.alloc_slot().await.expect("alloc 2");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 1st");
         let u = std::fs::read(&uuid_path).unwrap();
         let len = std::fs::metadata(&arena_path).unwrap().len();
         drop(handle);
@@ -186,8 +197,11 @@ async fn arena_uuid_persists_across_restarts() {
     };
     // Re-spawn on the same dir.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 2nd");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 2nd");
         let uuid_after = std::fs::read(&uuid_path).unwrap();
         assert_eq!(uuid_before, uuid_after, "UUID must persist across restarts");
         let arena_len_after = std::fs::metadata(&arena_path).unwrap().len();
@@ -195,12 +209,6 @@ async fn arena_uuid_persists_across_restarts() {
             arena_len_before, arena_len_after,
             "arena.bin size must persist (capacity unchanged)"
         );
-        // One more alloc on the reopened arena — just proves the executor
-        // accepted the rebuilt allocator. We don't assert the returned
-        // index because PENDING_WRITE slots from the prior run are
-        // reclaimable (free_list LIFO) and the encoder/WAL plumbing that
-        // turns them into committed slots lands elsewhere.
-        let _ = handle.alloc_slot().await.expect("alloc post-reopen");
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
@@ -228,8 +236,11 @@ async fn arena_uuid_persists_across_restarts() {
 async fn take_snapshot_succeeds_on_empty_hnsw_after_pq_pivot() {
     let dir = TempDir::new().unwrap();
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 1");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 1");
         handle.append_wal_record(encode_record(0, 1)).await.unwrap();
         // The PQ save_snapshot succeeds here rather than returning
         // `SnapshotNotYetImplemented`: a no-op on the empty HNSW, a full write
@@ -266,8 +277,11 @@ async fn take_snapshot_succeeds_on_empty_hnsw_after_pq_pivot() {
     // through to the arena rebuild path. The single ENCODE record replays
     // into the arena, then the rebuild puts it into the HNSW.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 2");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 2");
         let counts = handle.hnsw_snapshot().await.expect("hnsw snapshot");
         assert_eq!(
             counts.node_count, 1,
@@ -296,8 +310,11 @@ async fn memory_hnsw_reseeds_from_arena_after_restart() {
     // `append_wal_record` only logs; the arena is populated by replay on the
     // next open, so this run's HNSW stays empty.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 1");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 1");
         handle.append_wal_record(encode_record(0, 1)).await.unwrap();
         handle.append_wal_record(encode_record(1, 2)).await.unwrap();
         handle.append_wal_record(encode_record(2, 3)).await.unwrap();
@@ -311,8 +328,11 @@ async fn memory_hnsw_reseeds_from_arena_after_restart() {
     // Run 2: respawn on the same dir. Recovery replays the three ENCODEs into
     // the arena, and the startup reseed rebuilds the memory HNSW from it.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn 2");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 2");
         let counts = handle.hnsw_snapshot().await.expect("hnsw snapshot");
         assert_eq!(
             counts.node_count, 3,
@@ -333,8 +353,11 @@ async fn shard_uuid_mismatch_errors_on_reopen() {
     let dir = TempDir::new().unwrap();
 
     // First spawn writes the UUID.
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn initial");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn initial");
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
@@ -346,7 +369,10 @@ async fn shard_uuid_mismatch_errors_on_reopen() {
     let uuid_path = dir.path().join("0").join("shard.uuid");
     std::fs::write(&uuid_path, [0u8; 16]).unwrap();
 
-    match spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())) {
+    match spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    ) {
         Ok(_) => panic!("expected mismatch error"),
         Err(ShardError::ArenaOpen(e)) => {
             // Either ShardUuidMismatch (the spec-shaped case) or one of
@@ -368,7 +394,11 @@ async fn shard_uuid_mismatch_errors_on_reopen() {
 async fn data_dir_under_nested_path() {
     let dir = TempDir::new().unwrap();
     let nested = dir.path().join("a").join("b").join("c");
-    let (handle, joiner) = spawn_shard(7, ShardSpawnConfig::new(&nested, stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        7,
+        ShardSpawnConfig::new(&nested, stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     handle.ping().await.expect("ping");
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
@@ -387,7 +417,29 @@ use brain_storage::wal::payload::{EncodePayload, WalPayload};
 use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
+/// One ENCODE record, sealed the way the encode path seals.
+///
+/// **The fixture seals, because the write path seals before it appends.** The
+/// shard this record is handed replays it on the next boot, and replay COPIES
+/// the ciphertext into the row store rather than re-sealing it — so a record
+/// whose payloads were not sealed here is a record no write path could have
+/// produced and no replay could land. The record names no subject, so both
+/// payloads are under the space-level payload key the fixture key sources
+/// hold for every namespace.
 fn encode_record(slot: u64, byte: u8) -> WalRecord {
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+        Some(&keys as &dyn brain_metadata::SubjectDataKeys),
+        brain_metadata::RowScope::new(
+            brain_core::NamespaceId::from(u32::from(byte)),
+            SpaceId::from([byte; 16]),
+        ),
+        MemoryId::pack(1, slot, 1),
+        None,
+        &format!("memory {slot}"),
+        &vec![0.0f32; brain_core::VECTOR_DIM],
+    )
+    .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {
         memory_id: MemoryId::pack(1, slot, 1),
         request_id: RequestId::from([byte; 16]),
@@ -397,13 +449,21 @@ fn encode_record(slot: u64, byte: u8) -> WalRecord {
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: [byte; 16],
-        text: format!("memory {slot}"),
-        vector: vec![0.0; 384],
+        sealed_text: sealed.sealed_text,
+        text_len: sealed.text_len,
+        sealed_vector: sealed.sealed_vector,
+        vector_dims: sealed.vector_dims,
         edges: vec![],
         request_hash: [byte; 32],
         response_payload: vec![],
         occurred_at_unix_nanos: None,
         deduplicate: false,
+        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
+        // record only for a write that asked to deduplicate, because replay
+        // can no longer compute one from a sealed text.
+        content_hash: None,
+        subject: None,
+        tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Asserted),
     };
     WalRecord::from_typed(
         Lsn(0),
@@ -426,8 +486,11 @@ fn read_shard_uuid(shard_dir: &std::path::Path) -> [u8; 16] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wal_first_spawn_creates_segment_zero() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
@@ -449,8 +512,11 @@ async fn wal_persists_across_restart() {
 
     // Run 1: write 2 records, clean shutdown.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(&data_path, stub())).expect("spawn 1");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(&data_path, stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 1");
         handle.append_wal_record(encode_record(0, 1)).await.unwrap();
         handle.append_wal_record(encode_record(1, 2)).await.unwrap();
         drop(handle);
@@ -461,8 +527,11 @@ async fn wal_persists_across_restart() {
     }
     // Run 2: re-spawn; recovery seeds next_lsn at 3; next append returns 3.
     {
-        let (handle, joiner) =
-            spawn_shard(0, ShardSpawnConfig::new(&data_path, stub())).expect("spawn 2");
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(&data_path, stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn 2");
         let lsn = handle.append_wal_record(encode_record(2, 3)).await.unwrap();
         assert_eq!(lsn, 3, "LSN continues across restart");
         drop(handle);
@@ -514,16 +583,17 @@ async fn wal_persists_across_restart() {
 // ---------------------------------------------------------------------------
 
 /// Spawn → full OpsContext stack constructed (metadata + hnsw + writer +
-/// ops + scheduler with 12 workers) → ping → alloc → append → drop →
+/// ops + scheduler with 12 workers) → ping → append → drop →
 /// joiner.join. Asserts no panic; smoke-checks the wire-up end-to-end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_constructs_full_ops_stack() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     handle.ping().await.expect("ping");
-    let (slot, _ver) = handle.alloc_slot().await.expect("alloc");
-    assert_eq!(slot, 0);
     handle
         .append_wal_record(encode_record(0, 1))
         .await
@@ -544,8 +614,11 @@ async fn shard_constructs_full_ops_stack() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_shutdown_drains_workers_cleanly() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) =
-        spawn_shard(0, ShardSpawnConfig::new(dir.path(), stub())).expect("spawn");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
     handle
         .ping()
         .await

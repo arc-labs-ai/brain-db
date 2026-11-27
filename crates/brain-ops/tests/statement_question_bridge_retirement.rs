@@ -65,14 +65,16 @@ fn build_fixture() -> Fixture {
     let bridge = Arc::new(RwLock::new(
         StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
     ));
-    let mut writer = RealWriterHandle::new(metadata.clone(), hnsw_writer);
+    // One resolver for the writer and the executor both.
+    let stores = brain_ops::test_support::keyed_stores_for_tests(metadata.clone(), tempdir.path());
+    let mut writer = RealWriterHandle::new(stores.clone(), hnsw_writer);
     writer.set_statement_question_index(Arc::clone(&bridge));
     let writer = Arc::new(writer);
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::executor_sharing_stores(
         embedder,
         shared,
-        metadata.clone(),
+        stores,
         writer as Arc<dyn WriterHandle>,
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
@@ -85,13 +87,20 @@ fn build_fixture() -> Fixture {
 }
 
 const SPACE: [u8; 16] = [0xA1; 16];
+/// Three world instants, all in the past relative to the record clock, so
+/// the ladder's world-time rung has an ordering to read and no claim is a
+/// plan.
+const T0: u64 = 1_600_000_000_000_000_000;
+const T1: u64 = 1_600_000_001_000_000_000;
+const T2: u64 = 1_600_000_002_000_000_000;
+
 const ZERO_ID: [u8; 16] = [0u8; 16];
 
 fn caller() -> RequestCaller {
     RequestCaller::from_scope(
         brain_core::SpaceId(uuid::Uuid::from_bytes(SPACE)),
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         "acme".to_string(),
         brain_metadata::api_keys::bits::FULL,
     )
@@ -156,6 +165,12 @@ async fn create_entity(fix: &Fixture, request_id: [u8; 16], canonical: &str) -> 
     }
 }
 
+/// `valid_from` is required rather than defaulted, because the resolution
+/// ladder's world-time rung reads it: two equal-tier claims from one channel
+/// with the SAME `valid_from` carry no ordering and contest (§6c rung 3)
+/// instead of superseding. A fixture that wants a supersession has to say
+/// when each claim became true, and both instants must be at or before the
+/// record instant — a later one is a plan, and a plan never retires a fact.
 async fn create_statement(
     fix: &Fixture,
     request_id: [u8; 16],
@@ -163,6 +178,7 @@ async fn create_statement(
     subject: [u8; 16],
     predicate: &str,
     value: &str,
+    valid_from_unix_nanos: u64,
 ) -> StatementCreateResponse {
     let req = StatementCreateRequest {
         kind,
@@ -172,7 +188,7 @@ async fn create_statement(
         confidence: 0.95,
         evidence: EvidenceRefWire::Inline(Vec::new()),
         extractor_id: 0,
-        valid_from_unix_nanos: 0,
+        valid_from_unix_nanos,
         valid_to_unix_nanos: 0,
         event_at_unix_nanos: 0,
         schema_version: 0,
@@ -204,6 +220,7 @@ fn auto_supersede_retires_the_superseded_statements_question_points() {
             subject,
             "app:city",
             "Paris",
+            T0,
         )
         .await;
         assert_eq!(
@@ -232,6 +249,7 @@ fn auto_supersede_retires_the_superseded_statements_question_points() {
             subject,
             "app:city",
             "Berlin",
+            T1,
         )
         .await;
         assert_eq!(
@@ -270,6 +288,7 @@ fn auto_supersede_leaves_an_unrelated_statements_question_points_alone() {
             subject_a,
             "app:city",
             "Paris",
+            T0,
         )
         .await;
         let b1 = create_statement(
@@ -279,6 +298,7 @@ fn auto_supersede_leaves_an_unrelated_statements_question_points_alone() {
             subject_b,
             "app:city",
             "Lisbon",
+            T0,
         )
         .await;
         let a_object = one_hot(0);
@@ -295,6 +315,7 @@ fn auto_supersede_leaves_an_unrelated_statements_question_points_alone() {
             subject_a,
             "app:city",
             "Berlin",
+            T1,
         )
         .await;
         assert_eq!(
@@ -339,6 +360,7 @@ fn a_cumulative_fact_write_retires_no_question_points() {
             subject,
             "app:note",
             "one",
+            T0,
         )
         .await;
         let object = one_hot(0);
@@ -352,6 +374,7 @@ fn a_cumulative_fact_write_retires_no_question_points() {
             subject,
             "app:note",
             "two",
+            T1,
         )
         .await;
         assert_eq!(
@@ -386,6 +409,7 @@ fn a_third_attribute_write_retires_the_second_statement_not_the_chain_root() {
             subject,
             "app:city",
             "Paris",
+            T0,
         )
         .await;
         assert_eq!(
@@ -404,6 +428,7 @@ fn a_third_attribute_write_retires_the_second_statement_not_the_chain_root() {
             subject,
             "app:city",
             "Berlin",
+            T1,
         )
         .await;
         assert_eq!(
@@ -443,6 +468,7 @@ fn a_third_attribute_write_retires_the_second_statement_not_the_chain_root() {
             subject,
             "app:city",
             "Lisbon",
+            T2,
         )
         .await;
         assert_eq!(

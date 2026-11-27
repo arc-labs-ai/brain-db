@@ -42,9 +42,9 @@ services:
       RUST_BACKTRACE: "1"
     volumes:
       - brain-data:/var/lib/brain/data
-      # Both models ship inside the image at /opt/brain/models and are never
-      # written at runtime, so they need no volume. To use a different embedder,
-      # mount it here and set BRAIN_EMBED_MODEL_DIR to its path.
+      # The GLiNER classifier ships inside the image at /opt/brain/models and
+      # is never written at runtime, so it needs no volume. Embedding is a
+      # network call to the endpoint `[embedder]` names and carries no weights.
     healthcheck:
       retries: 3
       timeout: 3s

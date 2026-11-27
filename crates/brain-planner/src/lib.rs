@@ -31,6 +31,7 @@ pub mod executor;
 pub mod explain;
 pub mod plan;
 pub mod planner;
+pub mod resolution;
 pub mod retrieval;
 pub mod stats;
 pub mod vsa;
@@ -66,6 +67,10 @@ pub use planner::encode::{
 pub use planner::forget::plan_forget_inner;
 pub use planner::path::plan_path_inner;
 pub use planner::reason::plan_reason_inner;
+pub use resolution::{
+    read_cell, resolve, Answer, CellReading, DeclaredCell, DisplacingState, DropReason,
+    EmptyReason, EvidenceGap, Refusal, Resolution, Shape, ShapeOutcome, ShapeReason, Want,
+};
 pub use stats::ShardStats;
 
 /// Compile-time guard: every plan type must be `Send + Sync` so the

@@ -20,7 +20,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
+use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
@@ -81,13 +81,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open metadata"));
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     std::mem::forget(tempdir);
@@ -103,7 +103,7 @@ fn caller(namespace: &str, space_bytes: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::FULL,
     )
@@ -168,6 +168,37 @@ async fn create_statement(
     ) {
         ResponseBody::StatementCreate(StatementCreateResponse { .. }) => {}
         other => panic!("expected StatementCreate, got {other:?}"),
+    }
+}
+
+/// `create_relation`'s fallible form, for the case where the refusal IS the
+/// behaviour under test.
+async fn try_create_relation(
+    fix: &Fixture,
+    c: RequestCaller,
+    request_id: [u8; 16],
+    from: [u8; 16],
+    to: [u8; 16],
+    relation_type: &str,
+) -> Result<[u8; 16], OpError> {
+    let req = RelationCreateRequest {
+        relation_type: relation_type.to_string(),
+        from_entity: from,
+        to_entity: to,
+        properties_blob: Vec::new(),
+        evidence: EvidenceRefWire::Inline(Vec::new()),
+        extractor_id: 0,
+        confidence: 0.95,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        session_id: 0,
+        request_id,
+        act_as: None,
+    };
+    let outcome = dispatch(RequestBody::RelationCreate(req), c, &fix.ctx).await?;
+    match single_body(outcome) {
+        ResponseBody::RelationCreate(RelationCreateResponse { relation_id }) => Ok(relation_id),
+        other => panic!("expected RelationCreate, got {other:?}"),
     }
 }
 
@@ -253,11 +284,25 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
         create_statement(&fix, a.clone(), [3; 16], alpha, "lead").await;
         let own_rel = create_relation(&fix, a.clone(), [4; 16], alpha, friend, "app:knows").await;
 
-        // Tenant B's entity + a relation incident to A's Alpha. The write path
-        // checks endpoint existence, not scope, so this is accepted — the edge
-        // now sits in the shared edge table pointing at A's seed entity.
+        // Tenant B's entity, and B's attempt at a relation incident to A's
+        // Alpha.
+        //
+        // CHANGED ASSERTION. This used to be ACCEPTED: the endpoint check
+        // asked whether the entity existed and not whose it was, so the edge
+        // landed in a shard-wide edge table pointing at A's entity, and what
+        // this test proved was that the READ walled it out. A tenant's rows
+        // now live in that tenant's own store, so B's endpoint check cannot
+        // see A's entity at all and the write is refused before any edge
+        // exists. The breach is closed at the write; the read assertions
+        // below still hold, and now hold vacuously for the edge.
         let beta = create_entity(&fix, b.clone(), [5; 16], "BetaSecret Confidential").await;
-        let foreign_rel = create_relation(&fix, b.clone(), [6; 16], beta, alpha, "app:owns").await;
+        let refusal = try_create_relation(&fix, b.clone(), [6; 16], beta, alpha, "app:owns")
+            .await
+            .expect_err("a relation naming another tenant's entity must be refused");
+        assert!(
+            matches!(refusal, OpError::ExecError(_)) || matches!(refusal, OpError::NotFound { .. }),
+            "the refusal must read as a missing endpoint, never as a scope oracle: {refusal:?}"
+        );
 
         let page = fetch(&fix, a).await;
         let ids = node_ids(&page);
@@ -294,9 +339,12 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
             page.edges
         );
 
-        // The two relations are distinct ids (sanity: the foreign one exists,
-        // it is simply walled out of A's export rather than never written).
-        assert_ne!(own_rel, foreign_rel);
+        // A's own relation is on the page, which is what proves the export is
+        // not empty for the wrong reason.
+        assert!(
+            page.edges.iter().any(|e| e.from_id == alpha),
+            "A's own relation {own_rel:?} must be on the page"
+        );
     })
 }
 

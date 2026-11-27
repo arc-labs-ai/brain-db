@@ -51,10 +51,10 @@ services:
     volumes:
       # Durable state (WAL, arena, redb). Never bind this to a tmpfs.
       - brain-data:/var/lib/brain/data
-      # Both models (BGE-small embedder, GLiNER classifier) ship inside the
-      # image at /opt/brain/models and are never written at runtime, so they
-      # need no volume. To use a different embedder, mount it here and set
-      # BRAIN_EMBED_MODEL_DIR to its path.
+      # The GLiNER classifier ships inside the image at /opt/brain/models and
+      # is never written at runtime, so it needs no volume. Embedding is a
+      # network call to the endpoint `[embedder]` names and carries no weights
+      # at all.
     restart: unless-stopped
     # The image ships its own HEALTHCHECK (curl /healthz on 9091); compose
     # surfaces it in `docker compose ps`. Stopping is graceful: tini

@@ -3,7 +3,7 @@
 //! The durable storage layer: a memory-mapped vector arena and a
 //! write-ahead log (WAL).
 //!
-//! - **Arena**: 1600-byte slots (1536 vector + 64 metadata), 64-byte
+//! - **Arena**: 4160-byte slots (4096 vector + 64 metadata), 64-byte
 //!   aligned, behind a 4096-byte header. Per-slot CRC32C, refreshed on
 //!   every write and never verified on read. The arena is populated only
 //!   by WAL recovery — the live write path keeps a memory's vector in the
@@ -50,15 +50,23 @@ compile_error!(
 
 pub mod arena;
 pub mod layout;
+pub mod namespace_catalog;
 pub mod recovery;
 pub mod reflink;
 pub mod wal;
 
-pub use layout::{ensure_dirs, wal_segment_stats, ShardPaths};
+pub use layout::{
+    ensure_dirs, ensure_namespace_dirs, wal_segment_stats, NamespacePaths, ShardPaths,
+    NAMESPACE_CATALOG_FILE, NS_DIR,
+};
+pub use namespace_catalog::{
+    load_catalog, write_catalog, NamespaceCatalogEntry, NamespaceCatalogError,
+};
 pub use reflink::reflink_or_copy;
 
-/// Slot size in bytes.
-pub const SLOT_SIZE_BYTES: usize = 1600;
+/// Slot size in bytes: one vector at the width this build addresses,
+/// followed by the slot's metadata block.
+pub const SLOT_SIZE_BYTES: usize = arena::slot::SLOT_SIZE;
 
 /// Default WAL segment size (256 MiB).
 pub const WAL_SEGMENT_SIZE_BYTES: usize = 256 * 1024 * 1024;
@@ -67,9 +75,11 @@ pub const WAL_SEGMENT_SIZE_BYTES: usize = 256 * 1024 * 1024;
 mod tests {
     use super::*;
 
-    /// The reported slot size is the layout the arena actually writes.
+    /// The reported slot size is the layout the arena actually writes, and is
+    /// the stride an on-disk arena file is laid out at.
     #[test]
     fn reported_slot_size_is_the_arena_layout() {
         assert_eq!(SLOT_SIZE_BYTES, crate::arena::slot::SLOT_SIZE);
+        assert_eq!(SLOT_SIZE_BYTES, 4160);
     }
 }

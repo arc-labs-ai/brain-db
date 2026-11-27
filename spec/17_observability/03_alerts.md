@@ -384,9 +384,7 @@ catches one shard going quiet while the rest report.
 
 `brain_extractor_apply_dropped_total` counts real extracted items the apply
 pass could not persist — any nonzero value is signal loss, which is why it
-pages rather than tickets. Its benign counterpart is
-`brain_extractor_schema_filtered_total`, candidates dropped because their type
-is not declared; do not alert on that one.
+pages rather than tickets.
 
 ## 6. Low alerts
 

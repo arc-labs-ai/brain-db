@@ -500,7 +500,8 @@ define entity_type Widget {
         }
 
         // The WAL record the same phase journals, and the scope it carries.
-        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write)
+        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write, None)
+            .expect("schema payload mapping succeeds")
             .expect("UpsertSchema is WAL-mapped");
         let WalPayload::PhaseBody(record) = &payload else {
             panic!("expected a PhaseBody payload");
@@ -546,7 +547,8 @@ define entity_type Widget {
             brain_core::SpaceId::default(),
             phase.clone(),
         );
-        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write)
+        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write, None)
+            .expect("schema payload mapping succeeds")
             .expect("UpsertSchema is WAL-mapped");
 
         let mut replayed = MetadataDb::open(dir.path().join("replayed.redb")).unwrap();

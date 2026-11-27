@@ -27,13 +27,11 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_extractors::{
     resolver::EmbeddingDeps, ExtractorRegistry, LlmExtractor, PatternExtractor,
 };
-use brain_index::{IndexParams, SharedHnsw};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::llm_cache::LlmCacheDb;
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_protocol::schema::ExtractorTarget;
 use brain_workers::derivation_probe::{self, Stage};
 use brain_workers::{ExtractorKnobs, ExtractorWorker, HypeGenerator, Worker, WorkerContext};
@@ -339,17 +337,12 @@ struct Fixture {
 /// resolver's embedding path.
 fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duration) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
+
     let embedder: Arc<dyn Dispatcher> = Arc::new(ZeroDispatcher);
-    let executor = ExecutorContext::new(
-        embedder.clone(),
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
+    let fx = brain_workers::test_support::shard_fixture(tempdir.path(), embedder.clone());
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
 
     // ----- registry ------------------------------------------------------
     let mut registry = ExtractorRegistry::new();
@@ -427,7 +420,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         Arc::new(PLRwLock::new(
             brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
         )),
-        metadata.clone(),
+        ops.executor.stores.clone(),
         Arc::new(text_dispatcher),
         Arc::new(PLMutex::new(
             LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
@@ -556,6 +549,8 @@ fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
         SessionId(0),
         0,
         0,
+        None,
+        brain_core::TrustTier::Observed,
         MemoryKind::Episodic,
         [0u8; 16],
         1.0,
@@ -567,10 +562,13 @@ fn enqueue(fx: &Fixture, id: MemoryId, text: &str, queue_it: bool) {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
         t.insert(&id.to_be_bytes(), &row).unwrap();
     }
-    {
-        let mut t = wtxn.open_table(TEXTS_TABLE).unwrap();
-        t.insert(&id.to_be_bytes(), text.as_bytes()).unwrap();
-    }
+    brain_metadata::tables::memory_payload::put_text_self_scoped(
+        &wtxn,
+        fx.metadata.subject_keys(),
+        id,
+        text.as_bytes(),
+    )
+    .unwrap();
     if queue_it {
         brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
     }

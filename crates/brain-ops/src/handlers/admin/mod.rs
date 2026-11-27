@@ -1,6 +1,6 @@
-//! Admin handlers — internal-tooling surfaces with no wire opcode.
-//! [`merge_review`] is the only module here, and nothing calls it; see
-//! its own header.
+//! Admin handlers — operator surfaces for reconciliation.
+//! [`merge_review`] serves the merge-review queue through the three
+//! typed-graph admin opcodes for listing, approving, and rejecting proposals.
 //!
 //! A write it submits reaches the audit tables inside the writer's one
 //! transaction, but not the WAL: `Phase::ApproveMerge` and

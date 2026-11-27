@@ -71,6 +71,8 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
     emit_statement_embed_metrics(&mut s, snap.shards);
+    emit_confidence_sweep_metrics(&mut s, snap.shards);
+    emit_llm_cache_sweep_metrics(&mut s, snap.shards);
     emit_retriever_metrics(&mut s, snap.shards);
     emit_query_metrics(&mut s, snap.shards);
     emit_read_degrade_metrics(&mut s);
@@ -1088,6 +1090,157 @@ fn emit_statement_embed_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
+/// Per-shard ConfidenceSweepWorker metric family. The handle is wired on
+/// every shard (no `Option` dispatch like the channel-driven workers), so a
+/// family sitting at zero means the sweep found no drift to write or the
+/// operator disabled the worker — not that the shard is missing.
+///
+/// `last_avg_drift` is the lever for the sweep's own cost: a drift that stays
+/// high while `rows_updated_total` climbs is evidence the sweep is chasing
+/// confidence it cannot converge on.
+fn emit_confidence_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_confidence_sweep_cycles_total",
+        "ConfidenceSweepWorker cycles executed (one per tick).",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.confidence_sweep_metrics().snapshot();
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_confidence_sweep_cycles_total{labels} {}",
+            snap.cycles_total
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_confidence_sweep_rows_swept_total",
+        "Active statements visited by the confidence sweep's read scan.",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.confidence_sweep_metrics().snapshot();
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_confidence_sweep_rows_swept_total{labels} {}",
+            snap.rows_swept_total
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_confidence_sweep_rows_updated_total",
+        "Statements whose recomputed confidence was written back.",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.confidence_sweep_metrics().snapshot();
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_confidence_sweep_rows_updated_total{labels} {}",
+            snap.rows_updated_total
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_confidence_sweep_last_avg_drift",
+        "Mean absolute confidence change applied on the most recent cycle. 0 when the last cycle wrote nothing.",
+        "gauge",
+    );
+    for shard in shards {
+        let snap = shard.confidence_sweep_metrics().snapshot();
+        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+        let _ = writeln!(
+            out,
+            "brain_confidence_sweep_last_avg_drift{labels} {}",
+            snap.last_avg_drift
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_confidence_sweep_cycle_duration_seconds",
+        "Wall-clock duration of one ConfidenceSweepWorker cycle.",
+        "histogram",
+    );
+    for shard in shards {
+        let snap = shard.confidence_sweep_metrics().snapshot();
+        let inner = format!("shard=\"{}\"", shard.shard_id());
+        emit_worker_histogram(
+            out,
+            "brain_confidence_sweep_cycle_duration_seconds",
+            &inner,
+            &snap.duration_seconds,
+        );
+    }
+}
+
+/// Per-shard LLM extractor-cache sweeper metric family. The sweeper is
+/// registered only on a shard that opened an LLM cache and has the worker
+/// enabled, so `sweeps_total` standing still is a sweeper that is not running
+/// and `rows_removed_total` standing still under a rising `sweeps_total` is a
+/// cache with nothing expired. Same `Option` dispatch as the channel-driven
+/// workers: a handle with no family emits no rows.
+fn emit_llm_cache_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_llm_cache_sweeps_total",
+        "LlmCacheSweeper ticks executed, whether or not rows expired.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_llm_cache_sweeps_total{labels} {}",
+                m.snapshot().sweeps_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_llm_cache_rows_removed_total",
+        "Expired extractor-response rows deleted from the per-shard LLM cache.",
+        "counter",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_llm_cache_rows_removed_total{labels} {}",
+                m.snapshot().rows_removed_total
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_llm_cache_sweep_duration_seconds",
+        "Wall-clock duration of one LlmCacheSweeper tick.",
+        "histogram",
+    );
+    for shard in shards {
+        if let Some(m) = shard.llm_cache_sweep_metrics() {
+            let inner = format!("shard=\"{}\"", shard.shard_id());
+            emit_worker_histogram(
+                out,
+                "brain_llm_cache_sweep_duration_seconds",
+                &inner,
+                &m.snapshot().sweep_duration_seconds,
+            );
+        }
+    }
+}
+
 /// Per-shard read-path retriever metric family. Labeled by
 /// `retriever = semantic | lexical | graph` (a bounded enum — no
 /// unbounded cardinality). Same dispatch shape as
@@ -1409,26 +1562,6 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
-        "brain_extractor_schema_filtered_total",
-        "Items dropped because their predicate / relation_type isn't in the active schema.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.extractor_metrics() {
-            let snap = m.snapshot();
-            for (predicate, count) in snap.schema_filtered_total {
-                let labels = format!(
-                    "{{shard=\"{}\",predicate=\"{}\"}}",
-                    shard.shard_id(),
-                    escape_label(&predicate)
-                );
-                let _ = writeln!(out, "brain_extractor_schema_filtered_total{labels} {count}",);
-            }
-        }
-    }
-
-    emit_header(
-        out,
         "brain_extractor_apply_dropped_total",
         "Real extracted items the apply pass could not persist, by reason. Any nonzero value is signal loss.",
         "counter",
@@ -1675,7 +1808,7 @@ mod tests {
         let m = handle.writer_metrics();
         m.record_idempotency(brain_ops::IdempotencyOutcome::Miss);
         m.record_submit("upsert_memory", SubmitOutcome::Ok, Duration::from_millis(3));
-        m.record_wal_skip("reclaim_slots");
+        m.record_wal_skip("update_embedding");
         m.record_apply_error("link", "not_found");
         m.stages()
             .record(WriteStage::WalAppend, Duration::from_micros(400));
@@ -1690,6 +1823,61 @@ mod tests {
         // The receiver rides back out so the request channel stays
         // connected for as long as the handle under test lives.
         (handle, rx)
+    }
+
+    #[test]
+    fn confidence_sweep_family_renders_every_recorded_value() {
+        let (tx, _rx) = flume::unbounded::<ShardRequest>();
+        let handle = ShardHandle::new_for_test(0, tx);
+        let m = handle.confidence_sweep_metrics();
+        m.inc_cycles();
+        m.add_rows_swept(9);
+        m.add_rows_updated(4);
+        m.set_last_avg_drift(0.25);
+        m.observe_duration(0.002);
+        let shards = vec![handle];
+        let mut out = String::new();
+        emit_confidence_sweep_metrics(&mut out, &shards);
+
+        for line in [
+            "brain_confidence_sweep_cycles_total{shard=\"0\"} 1",
+            "brain_confidence_sweep_rows_swept_total{shard=\"0\"} 9",
+            "brain_confidence_sweep_rows_updated_total{shard=\"0\"} 4",
+            "brain_confidence_sweep_last_avg_drift{shard=\"0\"} 0.25",
+            "brain_confidence_sweep_cycle_duration_seconds_sum{shard=\"0\"} 0.002",
+            "brain_confidence_sweep_cycle_duration_seconds_count{shard=\"0\"} 1",
+        ] {
+            assert!(
+                out.lines().any(|actual| actual == line),
+                "missing {line} in:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_llm_cache_handle_without_the_family_emits_only_headers() {
+        let (tx, _rx) = flume::unbounded::<ShardRequest>();
+        let shards = vec![ShardHandle::new_for_test(0, tx)];
+        let mut out = String::new();
+        emit_llm_cache_sweep_metrics(&mut out, &shards);
+
+        for header in [
+            "# HELP brain_llm_cache_sweeps_total LlmCacheSweeper ticks executed, whether or not rows expired.",
+            "# TYPE brain_llm_cache_sweeps_total counter",
+            "# HELP brain_llm_cache_rows_removed_total Expired extractor-response rows deleted from the per-shard LLM cache.",
+            "# TYPE brain_llm_cache_rows_removed_total counter",
+            "# HELP brain_llm_cache_sweep_duration_seconds Wall-clock duration of one LlmCacheSweeper tick.",
+            "# TYPE brain_llm_cache_sweep_duration_seconds histogram",
+        ] {
+            assert!(
+                out.lines().any(|line| line == header),
+                "missing {header} in:\n{out}"
+            );
+        }
+        assert!(!out.contains("brain_llm_cache_sweeps_total{"));
+        assert!(out
+            .lines()
+            .all(|line| line.is_empty() || line.starts_with('#')));
     }
 
     #[test]
@@ -1716,7 +1904,9 @@ mod tests {
         assert!(out.contains(
             "brain_writer_submit_total{shard=\"0\",phase=\"upsert_memory\",outcome=\"err\"} 0"
         ));
-        assert!(out.contains("brain_writer_wal_skip_total{shard=\"0\",phase=\"reclaim_slots\"} 1"));
+        assert!(
+            out.contains("brain_writer_wal_skip_total{shard=\"0\",phase=\"update_embedding\"} 1")
+        );
         assert!(out.contains(
             "brain_writer_apply_errors_total{shard=\"0\",phase=\"link\",error=\"not_found\"} 1"
         ));

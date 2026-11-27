@@ -172,7 +172,7 @@ impl TypeScope {
 /// The space ladder a scoped lookup walks, narrowest first.
 ///
 /// A registry's index helpers take the ladder directly rather than a
-/// [`DeclScope`], because their key is `(qname, space)` and the qname already
+/// [`DeclScope`], because their key is `(space, qname)` and the qname already
 /// carries the namespace — a scope there would name it twice and let the two
 /// disagree.
 pub fn space_chain(space: [u8; 16]) -> impl Iterator<Item = [u8; 16]> {
@@ -246,6 +246,24 @@ impl RowScope {
         SpaceId::from(self.space_id_bytes)
     }
 
+    /// Does this scope OWN the row owned by
+    /// `(row_namespace_id, row_space_id_bytes)`?
+    ///
+    /// Both halves answer. The namespace is the tenant wall and the space is
+    /// the app wall inside it, so a row is this scope's own only when both
+    /// match exactly. No value reaches every tenant: the system namespace and
+    /// the all-zero space are ordinary owners, and a scope carrying either
+    /// reaches only the rows those same values own.
+    ///
+    /// This is the ownership question every write, forget, restore, link,
+    /// unlink and mutation path asks, and the one place the answer is
+    /// defined. It takes no mode, so an ownership question can never be
+    /// widened into a read-path one.
+    #[must_use]
+    pub fn owns(&self, row_namespace_id: u32, row_space_id_bytes: [u8; 16]) -> bool {
+        Self::from_bytes(row_namespace_id, row_space_id_bytes) == *self
+    }
+
     /// Does a row owned by `(row_namespace_id, row_space_id_bytes)` belong
     /// to this scope under `mode`?
     ///
@@ -255,9 +273,11 @@ impl RowScope {
     /// another tenant's rows. Only the space check is relaxed, and only
     /// under [`ScopeMode::Namespace`].
     ///
-    /// Write, forget, and mutation paths do NOT use this — they call the
-    /// strict `(namespace, space)` equality directly, because a widened
-    /// scope must never affect where a row is written or removed.
+    /// [`ScopeMode::Space`] is exactly [`RowScope::owns`] and delegates to
+    /// it, so the strict answer has one definition whichever side asks.
+    /// Write, forget and mutation paths call [`RowScope::owns`] directly
+    /// instead, because a widened scope must never affect where a row is
+    /// written or removed.
     #[must_use]
     pub fn admits(
         &self,
@@ -265,13 +285,10 @@ impl RowScope {
         row_space_id_bytes: &[u8; 16],
         mode: ScopeMode,
     ) -> bool {
-        // Tenant wall — never relaxed.
-        if row_namespace_id != self.namespace_id {
-            return false;
-        }
         match mode {
-            ScopeMode::Space => row_space_id_bytes == &self.space_id_bytes,
-            ScopeMode::Namespace => true,
+            ScopeMode::Space => self.owns(row_namespace_id, *row_space_id_bytes),
+            // Tenant wall — never relaxed, in any mode.
+            ScopeMode::Namespace => row_namespace_id == self.namespace_id,
         }
     }
 }
@@ -296,6 +313,67 @@ mod tests {
         let s = RowScope::new(NamespaceId::SYSTEM, SpaceId::NIL);
         assert_eq!(s.namespace_id, 0);
         assert!(s.namespace().is_system());
+    }
+
+    #[test]
+    fn owns_pins_both_halves() {
+        let own_space = SpaceId::new();
+        let other_space = SpaceId::new();
+        let s = RowScope::new(NamespaceId::from(7), own_space);
+
+        assert!(s.owns(7, own_space.into()));
+        assert!(!s.owns(7, other_space.into()), "space half must answer");
+        assert!(!s.owns(8, own_space.into()), "namespace half must answer");
+        assert!(!s.owns(8, other_space.into()));
+    }
+
+    /// The all-zero space is an ordinary owner, not a wildcard: a scope at
+    /// the base space reaches only base-space rows in its own namespace, and
+    /// a tenant scope never reaches a base-space row.
+    #[test]
+    fn owns_treats_the_base_space_as_an_ordinary_owner() {
+        let base = SpaceId::from(SPACE_BASE);
+        let real = SpaceId::new();
+
+        let at_base = RowScope::new(NamespaceId::from(5), base);
+        assert!(at_base.owns(5, SPACE_BASE));
+        assert!(!at_base.owns(7, SPACE_BASE), "base space crossed tenants");
+        assert!(!at_base.owns(5, real.into()));
+
+        let at_real = RowScope::new(NamespaceId::from(5), real);
+        assert!(!at_real.owns(5, SPACE_BASE));
+    }
+
+    /// The system namespace is an ordinary owner too: a system-scoped write
+    /// reaches only system-owned rows, and a tenant never reaches one.
+    #[test]
+    fn owns_treats_the_system_namespace_as_an_ordinary_owner() {
+        let space = SpaceId::new();
+        let system = RowScope::new(NamespaceId::SYSTEM, space);
+        assert!(system.owns(NamespaceId::SYSTEM.raw(), space.into()));
+        assert!(!system.owns(5, space.into()), "SYSTEM reached tenant 5");
+
+        let tenant = RowScope::new(NamespaceId::from(5), space);
+        assert!(!tenant.owns(NamespaceId::SYSTEM.raw(), space.into()));
+    }
+
+    /// One definition of "same tenant": the strict read mode answers exactly
+    /// what the ownership predicate answers, for every combination of halves.
+    #[test]
+    fn admits_space_mode_is_owns() {
+        let own_space = SpaceId::new();
+        let other_space = SpaceId::new();
+        let s = RowScope::new(NamespaceId::from(7), own_space);
+        for ns in [0u32, 7, 8] {
+            for space in [own_space, other_space, SpaceId::from(SPACE_BASE)] {
+                let bytes = <[u8; 16]>::from(space);
+                assert_eq!(
+                    s.admits(ns, &bytes, ScopeMode::Space),
+                    s.owns(ns, bytes),
+                    "strict admit disagreed with owns at ({ns}, {space:?})"
+                );
+            }
+        }
     }
 
     #[test]

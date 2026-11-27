@@ -1,6 +1,6 @@
 # 04.09 Typed-Graph Operation Frames
 
-Request/response body schemas for the typed-graph "operation" opcodes — schema management (`0x0120–0x0126`), SUBSCRIBE event payloads carrying typed-graph deltas, the schema-optional / schemaless dispatch gate, query introspection (`0x0161–0x0162`), and admin operations (`0x0170–0x0177`). These opcodes orchestrate the noun-frame surface defined in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
+Request/response body schemas for the typed-graph "operation" opcodes — schema management (`0x0120–0x0126`), SUBSCRIBE event payloads carrying typed-graph deltas, the schema-optional / schemaless dispatch gate, query introspection (`0x0161–0x0162`), and admin operations (`0x0170–0x0172` and `0x0178`). These opcodes orchestrate the noun-frame surface defined in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
 
 Brain's wire protocol — 32-byte header, opcode framing, CRC32C, payload encoding — is covered in [`./02_wire_format.md`](./02_wire_format.md), [`./03_opcodes.md`](./03_opcodes.md), and [`./05_frame_layouts.md`](./05_frame_layouts.md). This file specifies only the CBOR field schemas of the request/response payloads for the operation opcodes.
 
@@ -922,9 +922,9 @@ When a shard fails during a multi-shard query the planner returns a partial resu
 
 ## Admin frames
 
-Request/response body schemas for `0x0170–0x0177` — typed-graph admin operations. These are operator-facing: index rebuilds, ambiguity resolution, audit inspection, backfill, job status.
+Request/response body schemas for `0x0170–0x0172` and `0x0178` — the typed-graph admin operations. These are operator-facing and non-operational: entity-ambiguity resolution through the merge-review queue, and contradiction-audit inspection. Index rebuilds, backfill and job status are substrate admin numbers, refused on the wire.
 
-All opcodes in this range require **admin** permissions (per §"Schema authorization" above). Authorization failures return `AdminPermissionRequired` (substrate `Authorization`).
+Every operation here requires the `ADMIN` permission bit (per §"Schema authorization" above). A caller whose key lacks it is refused by `enforce_permission` with `PermissionDenied` (`0x0030`); `AdminPermissionRequired` (`0x0031`) exists in the error enum and nothing raises it.
 
 Cross-references:
 - [`../11_extractors/00_purpose.md`](../11_extractors/00_purpose.md) — extractor backfill semantics.
@@ -935,11 +935,108 @@ Cross-references:
 
 | Opcode | Name | Section |
 |---|---|---|
+| `0x0170` | `ADMIN_LIST_MERGE_PROPOSALS` | "ADMIN_LIST_MERGE_PROPOSALS" |
+| `0x0171` | `ADMIN_APPROVE_MERGE` | "ADMIN_APPROVE_MERGE" |
+| `0x0172` | `ADMIN_REJECT_MERGE` | "ADMIN_REJECT_MERGE" |
 | `0x0178` | `ADMIN_LIST_PENDING_CONTRADICTIONS` | "ADMIN_LIST_PENDING_CONTRADICTIONS" |
 
-Responses live at `0x01F0–0x01FF`; this one's is `0x01F8`. `0x0170`–`0x0177` are unallocated.
+Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8`. `0x0173`–`0x0177` are unallocated.
 
-The typed-graph admin range holds exactly one operation, and it is the only `ADMIN_*` opcode the dispatcher serves. The substrate admin range (`0x00xx`) holds the numbers for everything else — backfill at `0x006E` / `0x006F`, snapshots, restore, integrity check and embedding migration at `0x0061`–`0x0064` — and every one of them is **refused on the wire**, because the operator surface is the HTTP admin listener. This one is dispatched because it is a per-shard read of this shard's own contradiction audit, not an operational command. See [`03_opcodes.md`](03_opcodes.md) §1.6, [`05_frame_layouts.md`](05_frame_layouts.md) §35, and [`../05_operations/06_admin.md`](../05_operations/06_admin.md) for the route table.
+The typed-graph admin range holds four operations, and they are the only `ADMIN_*` opcodes the dispatcher serves. The substrate admin range (`0x00xx`) holds the numbers for everything else — backfill at `0x006E` / `0x006F`, snapshots, restore, integrity check and embedding migration at `0x0061`–`0x0064` — and every one of them is **refused on the wire**, because the operator surface is the HTTP admin listener. These four are dispatched because each acts on a shard's own reconciliation state — the merge-review queue and the contradiction audit — rather than on the deployment. See [`03_opcodes.md`](03_opcodes.md) §1.6, [`05_frame_layouts.md`](05_frame_layouts.md) §35, and [`../05_operations/06_admin.md`](../05_operations/06_admin.md) for the route table.
+
+### ADMIN_LIST_MERGE_PROPOSALS (0x0170)
+
+Lists the caller's Pending entity-merge proposals — the candidate pairs the
+resolver scored in the partial-match band and parked rather than merging (rows
+in `merge_review_queue`; see
+[`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
+§"Confidence-banded behavior"). Scoped to the caller's `(namespace, space)`: a
+proposal belongs to the scope the resolver parked it under, so the listing
+reaches no other tenant's queue. Admin-only.
+
+Request body (CBOR map):
+
+```
+{ limit: u32 }   // 0 = server default (256)
+```
+
+Response (`0x01F0`, single frame — the review queue is small, not streamed):
+
+```
+{ proposals: [ MergeProposalView ] }
+
+MergeProposalView {
+    proposal_id:              bytes[16],
+    source_entity:            bytes[16],
+    candidate_entity:         bytes[16],
+    confidence:               f32,   // resolver score when the proposal was parked
+    tier_that_proposed:       u8,
+    status:                   u8,    // only Pending rows are returned
+    proposed_at_unix_nanos:   u64,
+    last_recheck_confidence:  f32,   // 0 until a resolver sweep has visited it
+    last_recheck_unix_nanos:  u64,   // 0 likewise
+    resolved_at_unix_nanos:   u64,   // 0 while the proposal is Pending
+}
+```
+
+`source_entity` and `candidate_entity` are not survivor and merged; which of
+the two survives is decided only if the proposal is approved. The two
+`last_recheck_*` fields are what show an operator why a proposal is sticking in
+Pending — the score the last resolver sweep computed, and when.
+
+### ADMIN_APPROVE_MERGE (0x0171)
+
+Applies a Pending proposal. The underlying entity merge and the proposal's
+terminal stamp land in one transaction, so a proposal is never marked decided
+without its merge. Admin-only.
+
+Request body (CBOR map):
+
+```
+{
+    proposal_id: bytes[16],
+    request_id:  bytes[16],   // idempotency key; a retry under the same id
+                              // returns the first outcome
+}
+```
+
+Response (`0x01F1`):
+
+```
+{
+    proposal_id: bytes[16],
+    audit_id:    bytes[16],   // the merge_log row the merge wrote
+}
+```
+
+Refused when the proposal is unknown to the caller's `(namespace, space)`, and
+when it is already terminal — `AutoApplied`, `Rejected` or `Expired`. The
+merged entity stays unmerge-able for the standard grace window; see
+[`../02_data_model/06_entity_lifecycle.md`](../02_data_model/06_entity_lifecycle.md)
+§"Entity merge".
+
+### ADMIN_REJECT_MERGE (0x0172)
+
+Stamps a Pending proposal `Rejected`. The source and candidate entities are
+left untouched and stay separate. Admin-only.
+
+Request body (CBOR map):
+
+```
+{
+    proposal_id: bytes[16],
+    request_id:  bytes[16],   // idempotency key
+}
+```
+
+Response (`0x01F2`):
+
+```
+{ proposal_id: bytes[16] }
+```
+
+Refused on the same two conditions as `ADMIN_APPROVE_MERGE`: a proposal outside
+the caller's scope, or one already terminal.
 
 ### ADMIN_LIST_PENDING_CONTRADICTIONS (0x0178)
 

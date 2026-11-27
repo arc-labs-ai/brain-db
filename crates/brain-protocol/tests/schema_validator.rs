@@ -2,8 +2,9 @@
 
 use brain_protocol::schema::{
     parse_schema, validate, AttrType, AttributeDecl, CardinalityAst, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, LiteralValue, ObjectTypeDecl, PredicateDef,
-    RelationTypeDef, Schema, SchemaItem, StatementKindAst, ValidationErrorCode,
+    ExtractorField, ExtractorKindAst, ExtractorTarget, HierarchyTierAst, LiteralValue,
+    ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema, SchemaItem, StatementKindAst,
+    ValidationErrorCode,
 };
 
 fn person_entity() -> SchemaItem {
@@ -60,6 +61,7 @@ fn duplicate_predicate_fails() {
                 value_type: AttrType::Text,
             },
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         })
@@ -76,6 +78,7 @@ fn unresolved_relation_from_type_fails() {
         to_type: "Person".into(),
         cardinality: CardinalityAst::ManyToOne,
         symmetric: false,
+        hierarchy: None,
         properties: vec![],
         description: None,
     });
@@ -93,6 +96,7 @@ fn preference_entity_object_mismatches() {
             entity_type: "Person".into(),
         },
         stateful: None,
+        volatile: false,
         description: None,
         retention: None,
     });
@@ -108,6 +112,7 @@ fn event_statement_object_mismatches() {
         kind: StatementKindAst::Event,
         object: ObjectTypeDecl::Statement,
         stateful: None,
+        volatile: false,
         description: None,
         retention: None,
     });
@@ -123,6 +128,7 @@ fn one_to_many_symmetric_invalid() {
         to_type: "Person".into(),
         cardinality: CardinalityAst::OneToMany,
         symmetric: true,
+        hierarchy: None,
         properties: vec![],
         description: None,
     });
@@ -224,6 +230,7 @@ fn any_as_relation_endpoint_resolves() {
         to_type: "Any".into(),
         cardinality: CardinalityAst::ManyToMany,
         symmetric: true,
+        hierarchy: None,
         properties: vec![],
         description: None,
     });
@@ -289,4 +296,52 @@ fn classifier_extractor_requires_model() {
     });
     let s = s_with_items(vec![ext]);
     assert_has_code(&s, ValidationErrorCode::ExtractorMissingRequired);
+}
+
+// ---------------------------------------------------------------------------
+// §6a — a hierarchy is a tier-gated declaration.
+// ---------------------------------------------------------------------------
+
+/// A hierarchy edge changes how truth resolves for every space in the
+/// namespace, so a declaration below `asserted` is refused rather than
+/// silently downgraded to a plain relation type.
+#[test]
+fn hierarchy_below_asserted_is_refused() {
+    for tier in [HierarchyTierAst::Reported, HierarchyTierAst::Observed] {
+        let s = s_with_items(vec![
+            person_entity(),
+            SchemaItem::RelationType(RelationTypeDef {
+                name: "within".into(),
+                from_type: "Person".into(),
+                to_type: "Person".into(),
+                cardinality: CardinalityAst::ManyToOne,
+                symmetric: false,
+                hierarchy: Some(tier),
+                properties: vec![],
+                description: None,
+            }),
+        ]);
+        assert_has_code(&s, ValidationErrorCode::RelationHierarchyTierTooLow);
+    }
+}
+
+/// The two tiers the architecture admits validate.
+#[test]
+fn hierarchy_at_asserted_or_curated_validates() {
+    for tier in [HierarchyTierAst::Asserted, HierarchyTierAst::Curated] {
+        let s = s_with_items(vec![
+            person_entity(),
+            SchemaItem::RelationType(RelationTypeDef {
+                name: "within".into(),
+                from_type: "Person".into(),
+                to_type: "Person".into(),
+                cardinality: CardinalityAst::ManyToOne,
+                symmetric: false,
+                hierarchy: Some(tier),
+                properties: vec![],
+                description: None,
+            }),
+        ]);
+        validate(&s).expect("a hierarchy at an admitted tier validates");
+    }
 }

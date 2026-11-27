@@ -105,6 +105,12 @@ pub struct SpacePermissions {
     /// a normal space's key never carries it. Backed by the minted-key
     /// bit `ACT_AS = 1 << 6`.
     pub can_act_as: bool,
+    /// Authorizes the four operations that move a claim's currency —
+    /// `resolve_conflict`, `retract`, retroactive invalidation and
+    /// `re-tier`. Insufficient on its own: each also requires the acting
+    /// identity's trust tier to be at least the highest tier present in the
+    /// contest. Backed by the minted-key bit `RESOLVE = 1 << 8`.
+    pub can_resolve: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +477,7 @@ mod tests {
                 can_forget: true,
                 can_admin: false,
                 can_act_as: false,
+                can_resolve: false,
             },
             namespace: "acme".to_string(),
             server_time_unix_nanos: 1_700_000_000_000_000_000,

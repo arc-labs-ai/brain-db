@@ -12,18 +12,6 @@ description = "The Brain cognitive substrate server."
 name = "brain-server"
 path = "src/main.rs"
 
-[[bench]]
-name = "embed_contention"
-harness = false
-
-[[bench]]
-name = "embed_batch_window"
-harness = false
-
-[[bench]]
-name = "write_path_concurrency"
-harness = false
-
 [features]
 default = []
 # Feature-gated LLM summarizers. Both pull `reqwest` (with rustls-tls,
@@ -98,6 +86,10 @@ rustls-pemfile.workspace = true
 socket2.workspace = true
 
 futures-lite = { workspace = true }
+
+# A minted key's raw secret is held in a wrapper that clears itself on
+# drop, matching how brain-metadata holds tenant provider keys.
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

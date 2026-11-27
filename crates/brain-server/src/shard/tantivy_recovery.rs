@@ -1,94 +1,98 @@
 //! Tantivy recovery on shard startup.
 //!
-//! Walks the [`TantivyShardStartup`] reported by `TantivyShard::open`
-//! and runs the rebuild functions for any scope whose status
-//! is `NeedsRebuild`, then re-opens to pick up the fresh on-disk
-//! state.
+//! Opens each namespace's two lexical indexes, rebuilds any that report
+//! `NeedsRebuild`, and publishes the result into the shard's registry. A
+//! namespace's index is derived from that namespace's own rows, so a fresh
+//! directory means "rebuild me from this store" rather than "this tenant has
+//! no documents" — which is why a cold start rebuilds every namespace once and
+//! a namespace holding no rows costs an empty, stamped index.
 
-use std::path::Path;
-use std::sync::Arc;
-
-use brain_index::{
-    IndexStatus, LexicalScope, TantivyShard, TantivyShardError, TantivyShardStartup,
-};
-use brain_metadata::MetadataDb;
-use brain_ops::index::text_indexer::{
-    rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport,
-};
+use brain_index::{IndexStatus, LexicalScope};
+use brain_ops::index::text_indexer::{RebuildError, RebuildReport};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RecoveryError {
     #[error("tantivy open: {0}")]
-    Open(#[from] TantivyShardError),
+    Open(#[from] brain_index::LexicalOpenError),
     #[error("memory_text rebuild: {0}")]
     MemoryRebuild(#[source] RebuildError),
     #[error("statements rebuild: {0}")]
     StatementsRebuild(#[source] RebuildError),
+    /// Not every namespace's store could be opened. Recovery must publish an
+    /// index for every namespace on the shard, so one unopenable store is a
+    /// refusal rather than a namespace quietly left with no index.
+    #[error("namespace stores: {0}")]
+    Stores(String),
 }
 
-/// Recover the tantivy indexes for one shard. Returns a fresh
-/// `Arc<TantivyShard>` whose indexes are guaranteed `Ready`.
-///
-/// `metadata` is the per-shard `MetadataDb`. Recovery reads from
-/// it (no writes); the caller is responsible for ensuring no
-/// writer is racing this function — at shard spawn, that's free.
+/// `namespaces` is every namespace on the shard with the store its rows live
+/// in. Complete or refused: a namespace left out of the list is a namespace
+/// whose index is never published, so its reads answer from nothing.
 pub fn recover_tantivy_on_open(
-    shard_dir: &Path,
-    metadata: &MetadataDb,
-    startup: TantivyShardStartup,
-) -> Result<Arc<TantivyShard>, RecoveryError> {
-    let TantivyShardStartup {
-        shard,
-        memory_status,
-        statements_status,
-    } = startup;
+    indexes: &brain_index::LexicalIndexes,
+    dirs: &dyn brain_index::LexicalDirs,
+    namespaces: &[(brain_core::NamespaceId, &brain_metadata::MetadataDb)],
+) -> Result<(), RecoveryError> {
+    for &(namespace, store) in namespaces {
+        let startup = brain_index::NamespaceLexical::open(dirs, namespace)?;
+        let memory_needs_rebuild =
+            matches!(&startup.memory_status, IndexStatus::NeedsRebuild { .. });
+        let statements_needs_rebuild =
+            matches!(&startup.statements_status, IndexStatus::NeedsRebuild { .. });
 
-    let memory_needs_rebuild = matches!(memory_status, IndexStatus::NeedsRebuild { .. });
-    let statements_needs_rebuild = matches!(statements_status, IndexStatus::NeedsRebuild { .. });
+        if !memory_needs_rebuild && !statements_needs_rebuild {
+            indexes.replace(startup.lexical);
+            continue;
+        }
 
-    if !memory_needs_rebuild && !statements_needs_rebuild {
-        return Ok(shard);
+        if memory_needs_rebuild {
+            log_reason(namespace, LexicalScope::MemoryText, &startup.memory_status);
+        }
+        if statements_needs_rebuild {
+            log_reason(
+                namespace,
+                LexicalScope::StatementText,
+                &startup.statements_status,
+            );
+        }
+        drop(startup);
+        indexes.release(namespace);
+
+        if memory_needs_rebuild {
+            let report =
+                brain_ops::index::text_indexer::rebuild_memory_text(dirs, namespace, store)
+                    .map_err(RecoveryError::MemoryRebuild)?;
+            log_report(namespace, &report);
+        }
+        if statements_needs_rebuild {
+            let report = brain_ops::index::text_indexer::rebuild_statements(dirs, namespace, store)
+                .map_err(RecoveryError::StatementsRebuild)?;
+            log_report(namespace, &report);
+        }
+
+        let fresh = indexes.open_with_status(namespace)?;
+        debug_assert!(
+            matches!(fresh.memory_status, IndexStatus::Ready),
+            "namespace {} memory_text still NeedsRebuild after rebuild: {:?}",
+            namespace.raw(),
+            fresh.memory_status,
+        );
+        debug_assert!(
+            matches!(fresh.statements_status, IndexStatus::Ready),
+            "namespace {} statements still NeedsRebuild after rebuild: {:?}",
+            namespace.raw(),
+            fresh.statements_status,
+        );
     }
-
-    // Drop the existing Arc — the rebuild renames the live dir
-    // out from underneath, and any held tantivy `Index` value
-    // would keep the directory pinned via its inner Arc.
-    drop(shard);
-
-    if memory_needs_rebuild {
-        log_reason(LexicalScope::MemoryText, &memory_status);
-        let report =
-            rebuild_memory_text(shard_dir, metadata).map_err(RecoveryError::MemoryRebuild)?;
-        log_report(&report);
-    }
-    if statements_needs_rebuild {
-        log_reason(LexicalScope::StatementText, &statements_status);
-        let report =
-            rebuild_statements(shard_dir, metadata).map_err(RecoveryError::StatementsRebuild)?;
-        log_report(&report);
-    }
-
-    // Re-open. Both scopes must be `Ready` now; if they aren't,
-    // the rebuild produced a broken state (bug, not data).
-    let fresh = TantivyShard::open(shard_dir)?;
-    debug_assert!(
-        matches!(fresh.memory_status, IndexStatus::Ready),
-        "memory_text still NeedsRebuild after rebuild: {:?}",
-        fresh.memory_status,
-    );
-    debug_assert!(
-        matches!(fresh.statements_status, IndexStatus::Ready),
-        "statements still NeedsRebuild after rebuild: {:?}",
-        fresh.statements_status,
-    );
-    Ok(fresh.shard)
+    Ok(())
 }
 
-fn log_reason(scope: LexicalScope, status: &IndexStatus) {
+fn log_reason(namespace: brain_core::NamespaceId, scope: LexicalScope, status: &IndexStatus) {
     if let IndexStatus::NeedsRebuild { reason } = status {
         tracing::warn!(
             target: "brain_server::shard",
+            namespace = namespace.raw(),
             ?scope,
             ?reason,
             "tantivy rebuild scheduled at shard startup",
@@ -96,9 +100,10 @@ fn log_reason(scope: LexicalScope, status: &IndexStatus) {
     }
 }
 
-fn log_report(report: &RebuildReport) {
+fn log_report(namespace: brain_core::NamespaceId, report: &RebuildReport) {
     tracing::info!(
         target: "brain_server::shard",
+        namespace = namespace.raw(),
         scope = ?report.scope,
         rows = report.rows_processed,
         duration_ms = report.duration.as_millis() as u64,

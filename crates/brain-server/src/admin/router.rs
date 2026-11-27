@@ -5,10 +5,10 @@
 //! - [`build_public`] — `/healthz`, `/readyz`, `/metrics`. Safe to
 //!   expose to load balancers and Prometheus scrapers. Bound to
 //!   `metrics_addr`.
-//! - [`build_admin`] — all 30 `/v1/*` route registrations.
+//! - [`build_admin`] — all 34 `/v1/*` route registrations.
 //!   Operationally sensitive (audit log, snapshots, worker control,
 //!   config). Bound to `admin_addr` — loopback in the shipped config.
-//! - [`build_unified`] — both of the above on one router (33
+//! - [`build_unified`] — both of the above on one router (37
 //!   registrations). Test-only.
 //!
 //! `with_state` and `with_state_prefix` hide the `Arc::clone`
@@ -23,8 +23,8 @@ use http::{Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
-    api_keys, audit, backfill, bounds, config, diagnostics, extract, healthz, memory, metrics,
-    readyz, rebuild, schema, shard, snapshot, space, worker,
+    api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract, healthz, memory,
+    metrics, readyz, rebuild, schema, shard, snapshot, space, worker,
 };
 use crate::admin::AdminState;
 
@@ -37,7 +37,7 @@ pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
     with_state(r, Method::GET, "/metrics", state, metrics::handle)
 }
 
-/// All 30 `/v1/*` admin route registrations over 24 distinct path
+/// All 34 `/v1/*` admin route registrations over 26 distinct path
 /// patterns. Bind to loopback or front with mTLS.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
     let r = Router::new();
@@ -262,6 +262,42 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         "/v1/shards/",
         state.clone(),
         shard::delete,
+    );
+
+    // ──────── /v1/erasure — §9a's subject erasure ──────────────────────
+    // Hold, then phase 1, then the receipt. A legal hold refuses the whole
+    // request and nothing is applied.
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/erasure",
+        state.clone(),
+        erasure::erase,
+    );
+
+    // ──────── /v1/legal-holds — §8's hold ──────────────────────────────
+    // A hold is set on a scope, never on a row: a space, or a
+    // (space, subject). It refuses an erasure while it stands.
+    let r = with_state(
+        r,
+        Method::GET,
+        "/v1/legal-holds",
+        state.clone(),
+        erasure::holds_list,
+    );
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/legal-holds",
+        state.clone(),
+        erasure::hold_set,
+    );
+    let r = with_state(
+        r,
+        Method::DELETE,
+        "/v1/legal-holds",
+        state.clone(),
+        erasure::hold_release,
     );
 
     // ──────── /v1/diagnostics ──────────────────────────────────────────

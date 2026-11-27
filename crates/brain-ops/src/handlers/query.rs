@@ -191,7 +191,7 @@ fn resolve_predicate_filter(
     let caller_space: [u8; 16] = ctx.executor.caller_space.into();
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     let mut out = Vec::with_capacity(qnames.len());
@@ -352,7 +352,7 @@ fn build_executor_context(
         semantic: ctx.semantic_retriever.clone(),
         lexical: ctx.lexical_retriever.clone(),
         graph: ctx.graph_retriever.clone(),
-        metadata: ctx.executor.metadata.clone(),
+        metadata: ctx.executor.tenant_store()?.clone(),
         caller_namespace: ctx.executor.caller_namespace.raw(),
         caller_space: ctx.executor.caller_space,
         // QUERY is always single-space scoped — namespace-wide is a

@@ -46,12 +46,29 @@ data_dir = "/var/lib/brain/data"
 # route by shard.
 shard_count = 4
 
+# The key tree below this deployment's key-encryption key: every space key,
+# every subject data key, and the signed destruction log a keystore is opened
+# against. Omit the section and the deployment holds NO KEY MATERIAL — it
+# provisions no space and serves no entity graph, naming that cause at boot.
+#
+# `replica_dir` holds the destruction log, which records a destruction BEFORE
+# the key is destroyed and which a keystore refuses to open behind. Mount it
+# onto storage the engine cannot delete from: the engine's only right on it is
+# append, and a record there cannot be removed by the party the proof is
+# against. Keeping it on the same volume as `dir` is a development
+# convenience, not separate custody.
+[keystore]
+dir = "/var/lib/brain/keystore"
+replica_dir = "/var/lib/brain/destruction-log"
+# 64 hex characters. Unset, it is created in `dir` on first boot. Back it up:
+# every destruction receipt a tenant holds verifies against its verifier.
+# signing_seed = "..."
+
 [shard]
-# 1 GiB arena per shard ≈ 660K vectors at 1600 B/slot.
+# 1 GiB arena per shard ≈ 258K vectors at 4160 B/slot.
 # Override via BRAIN__SHARD__ARENA_CAPACITY_BYTES=4GiB at runtime.
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
-wal_retention_segments = 16      # 1 GiB WAL retention per shard
 # wal_batch_bytes is the group-commit batch budget: bytes the WAL accumulates
 # before it flushes, and with it how many requests one shard admits and
 # dispatches at once (the budget divided by a 4 KiB record, never below two).
@@ -116,16 +133,18 @@ kind = "openai"
 # has already bound a space the endpoint is accepted unverified and the first
 # write finds out.
 #
+# `dimensions` is the lane width the endpoint is asked to answer in, and it must
+# equal the width the build was compiled for: the arena slot, memory_vectors,
+# the HNSW graph and the ENCODE_VECTOR_DIRECT wire contract are all sized for
+# that one figure, so a value that disagrees is refused at load, naming both.
+# A width the model named above does not answer in is refused at load as well,
+# naming the widths it does serve, so a mistyped width is not discovered by a
+# refused boot.
+#
 base_url   = "https://api.openai.com/v1"
 model      = "text-embedding-3-small"
-dimensions = 384
+dimensions = 1024
 key_env    = "BRAIN_EMBED_OPENAI_KEY"
-
-# BGE-small-en-v1.5 (384-dim). Ships inside the image at
-# /opt/brain/models/bge-small-en-v1.5, which the image's
-# BRAIN_EMBED_MODEL_DIR already points at. There is no download path and
-# no egress at boot; to run a different BERT-shaped model, mount it and
-# override that variable.
 
 # There is no [llm] provider key, here or anywhere: each namespace registers
 # its own at run time through LLM_CREDENTIAL_PUT and Brain seals it in the
@@ -336,18 +355,6 @@ ef_occupancy_scaling = false
 # Stemming language for the lexical lane's word tokens, or "none" for no
 # stemming. Unsegmented scripts are always character bigrams, never stemmed.
 lexical_language = "english"
-
-# Calibrated precision on the read path: how much cross-lane agreement a RECALL
-# answer must carry before it commits rather than abstains. Both floors sit at 0,
-# which never abstains and never trims. Policy: whether a wrong answer reads worse
-# than no answer is measured per corpus, so the image's value declines to decide
-# it.
-[precision]
-# Minimum cross-lane support (0..=5) the uncommitted lead must carry to commit.
-commit_min_support = 0
-# Minimum support a member needs to join a Many answer's committed set rather
-# than stay as retained context.
-many_min_support = 0
 
 [rerank]
 # Cross-encoder rerank is NOT part of this release. Off, and stated explicitly

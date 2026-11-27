@@ -186,6 +186,12 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
+        // No shape declared and no cell addressed: the answer is PASSAGES,
+        // which is the honest shape for a question the engine was not given an
+        // address for. First page, so no claims cursor.
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send_frame(
         client,
@@ -305,7 +311,7 @@ async fn encode_recall_forget_recall_round_trip() {
     );
 
     // FORGET (only if we got a memory_id). Routes to the memory's shard via
-    // `shard_for_memory(memory_id)` — exercises the memory-id routing path.
+    // Exercises a memory operation against the shard selected for its space.
     if let Some(memory_id) = encode_id {
         let forget_op = forget_round_trip(&mut client, 5, memory_id).await;
         assert!(

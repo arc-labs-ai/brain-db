@@ -89,14 +89,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     std::mem::forget(tempdir);
@@ -120,7 +119,7 @@ fn caller(namespace: &str, space_bytes: [u8; 16]) -> RequestCaller {
     RequestCaller::from_scope(
         space,
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.to_string(),
         brain_metadata::api_keys::bits::STANDARD_SPACE,
     )
@@ -173,7 +172,9 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
                     act_as: Some(ActAs {
                         namespace: "acme".into(),
                         space: "acme:main".into(),
-                        grant: 0,
+                        // Delegation has no floor, so a delegation that
+                        // drives ordinary tenant work names the standard set.
+                        grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
                     }),
                 }),
                 caller("acme", ACME_SPACE),
@@ -223,7 +224,10 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
         // (1) The stored row is stamped with the DELEGATED namespace + space.
         let id_bytes = memory_id.to_be_bytes();
         {
-            let rtxn = fix.metadata.read_txn().unwrap();
+            // The delegated namespace owns the row, so its own store is where
+            // the row is; the shard store holds only the registry.
+            let acme_store = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
+            let rtxn = acme_store.read_txn().unwrap();
             let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
             let row: MemoryMetadata = t
                 .get(&id_bytes)

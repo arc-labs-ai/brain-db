@@ -1,4 +1,4 @@
-//! Reciprocal Rank Fusion (adaptive-k).
+//! Reciprocal Rank Fusion with a configured smoothing constant.
 //!
 //! Combines multiple retrievers' ranked outputs into one ranked list
 //! using score-scale-invariant rank fusion:
@@ -9,9 +9,8 @@
 //!
 //! Where `i` iterates the retrievers that returned `d`, `w_i` is the
 //! per-retriever weight (default 1.0), and `k` is the smoothing
-//! constant chosen from the candidate-pool size by [`adaptive_k`]: the
-//! textbook `k=60` was tuned for TREC-scale pools, but Brain's per-shard
-//! pools are small, where a smaller `k` sharpens the top ranks.
+//! constant configured in the plan, defaulting to [`DEFAULT_K`] when
+//! the caller supplies no `k`.
 //!
 //! A lane's own score magnitude is discarded: only its rank enters the sum.
 
@@ -21,24 +20,9 @@ use brain_index::{RankedItem, RankedItemId};
 
 use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
-/// RRF smoothing-constant default (from Cormack et al. 2009). Used as
-/// the large-pool bucket of [`adaptive_k`] and by tests that pin the
-/// textbook constant.
-pub const DEFAULT_K: u32 = 60;
-
-/// Pick the RRF smoothing constant from the candidate-pool size. Smaller
-/// `k` emphasises the top of the list, which suits Brain's small
-/// per-shard pools; the textbook 60 only kicks in for large pools.
-#[must_use]
-pub fn adaptive_k(candidate_pool: usize) -> u32 {
-    if candidate_pool < 200 {
-        15
-    } else if candidate_pool < 2_000 {
-        30
-    } else {
-        DEFAULT_K
-    }
-}
+/// RRF smoothing constant when the caller supplies no `k`.
+/// The value 30 is the only smoothing constant exercised by real traffic.
+pub const DEFAULT_K: u32 = 30;
 
 /// One fused result.
 #[derive(Debug, Clone)]
@@ -70,8 +54,8 @@ pub struct RetrieverContribution {
 /// duplicates silently sum their contributions (caller bug;
 /// the planner won't construct such inputs).
 ///
-/// `k`: smoothing constant. Use [`DEFAULT_K`] (60) for the
-/// canonical Cormack et al. default; smaller values
+/// `k`: configured smoothing constant, defaulting to [`DEFAULT_K`] (30)
+/// when the caller supplies no `k`; smaller values
 /// emphasise top results, larger values flatten the curve.
 ///
 /// `weights`: per-retriever weights, defaulting to 1.0. The planner

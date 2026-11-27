@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use brain_index::{expanded_memory_body, IndexStatus, TantivyShard};
+use brain_index::{expanded_memory_body, IndexStatus, NamespaceLexical};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MetadataDb;
@@ -28,18 +28,39 @@ use crate::index::text_indexer::{
 };
 use crate::test_support::run_in_glommio;
 
-/// Spin up a fresh `TantivyShard`, harvest its `memory_text` handle,
-/// and return the shard directory tempdir alongside.
-fn fresh_shard() -> (TempDir, brain_index::IndexHandle) {
+/// The namespace these fixtures write into. A memory id packs its namespace,
+/// so the fixture ids and this constant must agree or the indexer routes the
+/// op to a different namespace's index than the test reads.
+const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+
+/// Spin up a fresh namespace lexical registry and harvest its memory handle.
+fn fresh_shard() -> (
+    TempDir,
+    std::sync::Arc<brain_index::LexicalIndexes>,
+    brain_index::IndexHandle,
+) {
     let dir = TempDir::new().expect("tempdir");
-    let startup = TantivyShard::open(dir.path()).expect("open");
-    assert!(matches!(startup.memory_status, IndexStatus::Ready));
-    let handle = startup.shard.memory_text.clone();
-    (dir, handle)
+    let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    assert!(
+        matches!(startup.memory_status, IndexStatus::NeedsRebuild { .. }),
+        "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
+    );
+    let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+    let handle = indexes
+        .get(NS)
+        .expect("get lexical namespace")
+        .memory_text
+        .clone();
+    (dir, indexes, handle)
 }
 
 fn fresh_metadata(dir: &Path) -> MetadataDb {
-    MetadataDb::open(dir.join("metadata.redb")).expect("open metadata")
+    MetadataDb::open(dir.join("metadata.redb"))
+        .expect("open metadata")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ))
 }
 
 fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&str>, active: bool) {
@@ -50,6 +71,8 @@ fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&st
         SessionId::from(37),
         11,
         3,
+        None,
+        brain_core::TrustTier::Observed,
         MemoryKind::Semantic,
         [0x5Bu8; 16],
         0.75,
@@ -67,10 +90,14 @@ fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&st
             .insert(&id.to_be_bytes(), &meta)
             .expect("insert memory");
         if let Some(text) = text {
-            let mut texts = wtxn.open_table(TEXTS_TABLE).expect("open TEXTS");
-            texts
-                .insert(&id.to_be_bytes(), text.as_bytes())
-                .expect("insert text");
+            drop(memories);
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                id,
+                text.as_bytes(),
+            )
+            .expect("insert text");
         }
     }
     wtxn.commit().expect("commit");
@@ -80,7 +107,7 @@ fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&st
 /// task handle the caller can `.await` after dropping the dispatcher
 /// to flush.
 fn spawn_drain(
-    handle: brain_index::IndexHandle,
+    indexes: std::sync::Arc<brain_index::LexicalIndexes>,
     policy: CommitPolicy,
 ) -> (MemoryTextDispatcher, glommio::Task<()>) {
     let (dispatcher, rx) = MemoryTextDispatcher::default_channel();
@@ -94,7 +121,7 @@ fn spawn_drain(
         // Held so the control channel never closes and the loop keeps
         // serving ops; the rebuild-control path has its own tests.
         let _control_tx = _control_tx;
-        run_memory_text_indexer(handle, rx, policy, stop_rx, control_rx).await;
+        run_memory_text_indexer(indexes, rx, policy, stop_rx, control_rx).await;
     });
     (dispatcher, task)
 }
@@ -115,9 +142,9 @@ fn count_hits(index: &tantivy::Index, query_text: &str) -> usize {
 #[test]
 fn dispatch_upsert_then_query_returns_hit() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
@@ -150,9 +177,9 @@ fn dispatch_upsert_then_query_returns_hit() {
 #[test]
 fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let (dispatcher, task) = spawn_drain(
-            handle.clone(),
+            indexes.clone(),
             CommitPolicy::new(1, Duration::from_secs(60)),
         );
         let id = MemoryId::pack(0, 8, 0);
@@ -172,7 +199,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
         assert_eq!(count_hits(&handle.index, "nebula"), 1);
 
         let (dispatcher, task) = spawn_drain(
-            handle.clone(),
+            indexes.clone(),
             CommitPolicy::new(1, Duration::from_secs(60)),
         );
         dispatcher
@@ -210,9 +237,9 @@ fn expanded_memory_body_preserves_order_and_skips_blank_questions() {
 #[test]
 fn forget_removes_doc() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = MemoryId::pack(0, 42, 0);
         dispatcher
@@ -252,14 +279,14 @@ fn total_deleted_docs(index: &tantivy::Index) -> u32 {
 #[test]
 fn hard_forget_purges_text_from_segments() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         // n_writes=2 lands both upserts in a single committed segment, so the
         // forgotten doc shares a segment with a live one. Tantivy auto-drops
         // *fully*-deleted segments on commit, so co-residency is what forces
         // the code path under test — the segment survives the delete and only
         // the hard-forget force-merge can evict the secret's bytes.
         let policy = CommitPolicy::new(2, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let secret = MemoryId::pack(0, 100, 0);
         let keep = MemoryId::pack(0, 101, 0);
@@ -312,11 +339,11 @@ fn hard_forget_purges_text_from_segments() {
 #[test]
 fn soft_forget_tombstones_but_retains_bytes() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         // Both docs share one segment (see the hard-forget note); the soft
         // forget must NOT force-merge, so the tombstoned doc stays resident.
         let policy = CommitPolicy::new(2, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let drop_me = MemoryId::pack(0, 200, 0);
         let keep = MemoryId::pack(0, 201, 0);
@@ -366,11 +393,11 @@ fn soft_forget_tombstones_but_retains_bytes() {
 #[test]
 fn commit_by_time_flushes_below_n() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         // n_writes high, interval short — the only way the doc lands
         // is via the time-based flush.
         let policy = CommitPolicy::new(1_000, Duration::from_millis(80));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
@@ -402,9 +429,9 @@ fn commit_by_time_flushes_below_n() {
 #[test]
 fn commit_by_count_flushes_at_n() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(3, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         for slot in 1..=3 {
             dispatcher
@@ -442,11 +469,16 @@ fn payload_stamped_on_commit_survives_reopen() {
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
         // Run a scope so the drain task fully exits before we
-        // re-open via TantivyShard.
+        // Re-open the namespace lexical indexes after the drain task exits.
         {
-            let startup = TantivyShard::open(dir.path()).expect("first open");
-            let handle = startup.shard.memory_text.clone();
-            let (dispatcher, task) = spawn_drain(handle, policy);
+            let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+            let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+            let handle = indexes
+                .get(NS)
+                .expect("get lexical namespace")
+                .memory_text
+                .clone();
+            let (dispatcher, task) = spawn_drain(indexes, policy);
             dispatcher
                 .dispatch(MemoryTextOp::Upsert {
                     id: MemoryId::pack(0, 1, 0),
@@ -460,20 +492,21 @@ fn payload_stamped_on_commit_survives_reopen() {
                 .await;
             drop(dispatcher);
             task.await;
-            // The TantivyShard arc drops here; tantivy's directory
+            // The namespace lexical arc drops here; tantivy's directory
             // mutex on Linux requires the writer to be dropped before
             // a fresh open succeeds. The drain task dropped its
             // writer already so we're safe.
         }
 
-        let reopen = TantivyShard::open(dir.path()).expect("reopen");
+        let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+        let reopen = NamespaceLexical::open(&dirs, NS).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
             "stamped payload must round-trip as Ready, got {:?}",
             reopen.memory_status,
         );
         // And the doc is still queryable.
-        let handle = reopen.shard.memory_text.clone();
+        let handle = reopen.lexical.memory_text.clone();
         assert_eq!(count_hits(&handle.index, "survives"), 1);
     })
 }
@@ -514,11 +547,11 @@ fn dispatching_without_drain_eventually_blocks() {
 #[test]
 fn upsert_round_trips_metadata_fields() {
     run_in_glommio(|| async {
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
-        let id = MemoryId::pack(7, 13, 4);
+        let id = MemoryId::pack(0, 13, 4);
         let space = SpaceId::new();
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
@@ -576,7 +609,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
     run_in_glommio(|| async {
         let metadata_dir = TempDir::new().expect("metadata tempdir");
         let mut metadata = fresh_metadata(metadata_dir.path());
-        let id = MemoryId::pack(4, 77, 2);
+        let id = MemoryId::pack(0, 77, 2);
         put_memory_metadata(
             &mut metadata,
             id,
@@ -584,9 +617,9 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
             true,
         );
 
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle.clone(), policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
         let space = SpaceId::from([0x2Au8; 16]);
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
@@ -606,7 +639,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
         assert_eq!(count_hits(&handle.index, "pulsar"), 0);
 
         let (dispatcher, task) = spawn_drain(
-            handle.clone(),
+            indexes.clone(),
             CommitPolicy::new(1, Duration::from_secs(60)),
         );
         assert_eq!(
@@ -685,13 +718,13 @@ fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
     run_in_glommio(|| async {
         let metadata_dir = TempDir::new().expect("metadata tempdir");
         let mut metadata = fresh_metadata(metadata_dir.path());
-        let unknown = MemoryId::pack(5, 1, 1);
-        let inactive = MemoryId::pack(5, 2, 1);
-        let textless = MemoryId::pack(5, 3, 1);
+        let unknown = MemoryId::pack(0, 1, 1);
+        let inactive = MemoryId::pack(0, 2, 1);
+        let textless = MemoryId::pack(0, 3, 1);
         put_memory_metadata(&mut metadata, inactive, Some("inactive source"), false);
         put_memory_metadata(&mut metadata, textless, None, true);
 
-        let (_dir, handle) = fresh_shard();
+        let (_dir, indexes, handle) = fresh_shard();
         let cases = [
             (
                 unknown,
@@ -711,7 +744,7 @@ fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
         ];
         for (id, term, expected) in cases {
             let (dispatcher, task) = spawn_drain(
-                handle.clone(),
+                indexes.clone(),
                 CommitPolicy::new(1, Duration::from_secs(60)),
             );
             let indexed = crate::index::text_indexer::memory::reindex_with_questions(
@@ -741,15 +774,18 @@ fn end_to_end_indexer_to_retriever() {
 
         use brain_index::{
             LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItemId,
-            TantivyLexicalRetriever, TantivyShard,
+            TantivyLexicalRetriever,
         };
 
         let dir = TempDir::new().expect("tempdir");
-        let startup = TantivyShard::open(dir.path()).expect("open");
-        let shard = startup.shard.clone();
-        let handle = shard.memory_text.clone();
+        let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
+        let handle = indexes
+            .get(NS)
+            .expect("get lexical namespace")
+            .memory_text
+            .clone();
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(handle, policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         let id = MemoryId::pack(0, 5, 0);
         dispatcher
@@ -766,9 +802,10 @@ fn end_to_end_indexer_to_retriever() {
         drop(dispatcher);
         task.await;
 
-        let retriever = TantivyLexicalRetriever::new(shard).expect("retriever");
+        let retriever = TantivyLexicalRetriever::new(indexes.clone());
         let result = retriever
             .retrieve(
+                NS,
                 &LexicalQuery {
                     terms: vec!["acme-1247".into()],
                     ..Default::default()
@@ -786,17 +823,14 @@ fn end_to_end_indexer_to_retriever() {
         }
 
         // Borrow check — Arc<dyn LexicalRetriever> works.
-        let _: Arc<dyn LexicalRetriever> = Arc::new(
-            TantivyLexicalRetriever::new(TantivyShard::open(dir.path()).expect("reopen").shard)
-                .expect("retriever"),
-        );
+        let _: Arc<dyn LexicalRetriever> = Arc::new(TantivyLexicalRetriever::new(indexes.clone()));
     })
 }
 
 /// Regression: the retriever is built *before* the indexer commits — the
 /// production spawn order (the read side is constructed from the opened
-/// `TantivyShard`, then the indexer worker starts writing to the same
-/// shard). A freshly-committed doc must become visible to a subsequent
+/// namespace lexical indexes, then the indexer worker starts writing to the
+/// same namespace. A freshly-committed doc must become visible to a subsequent
 /// `retrieve` on that already-live retriever. This is the exact-token
 /// known-answer failure mode: `end_to_end_indexer_to_retriever` builds the
 /// retriever *after* every commit, so its first query always reloads off
@@ -813,20 +847,18 @@ fn live_retriever_observes_commit_via_shared_generation() {
         };
 
         let dir = TempDir::new().expect("tempdir");
-        let startup = TantivyShard::open(dir.path()).expect("open");
-        let shard = startup.shard.clone();
+        let indexes = crate::index::text_indexer::lexical_indexes_at(dir.path());
 
         // Read side built FIRST, from the same shard the indexer will write to
         // — mirrors `brain-server::shard::spawn`.
-        let retriever = TantivyLexicalRetriever::new(shard.clone()).expect("retriever");
+        let retriever = TantivyLexicalRetriever::new(indexes.clone());
 
         // Now start the real indexer worker on the same shard's handle.
-        let handle = shard.memory_text.clone();
         // N high, short interval — commits land via the time-based flush, the
         // production default shape (n=256, ms=1000) that a small corpus never
         // fills by count.
         let policy = CommitPolicy::new(256, Duration::from_millis(50));
-        let (dispatcher, task) = spawn_drain(handle, policy);
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         // Fifty near-duplicate prose docs, each carrying one unique nonce
         // token — the exact shape of the known-answer regression eval.
@@ -859,6 +891,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
         for _ in 0..400 {
             let hits = retriever
                 .retrieve(
+                    NS,
                     &LexicalQuery {
                         terms: vec![last_nonce.clone()],
                         ..Default::default()
@@ -885,6 +918,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
         for (id, nonce) in ids.iter().zip(&nonces) {
             let hits = retriever
                 .retrieve(
+                    NS,
                     &LexicalQuery {
                         terms: vec![nonce.clone()],
                         ..Default::default()
@@ -927,16 +961,17 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
     }
 
     run_in_glommio(|| async {
-        let (dir, handle) = fresh_shard();
+        let (dir, indexes, handle) = fresh_shard();
         // N=1 so every op commits immediately — no interval races.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
         let (dispatcher, rx) = MemoryTextDispatcher::default_channel();
         let (_stop_tx, stop_rx) = flume::bounded::<()>(1);
         let (control_tx, control_rx) = flume::bounded::<IndexerControl>(2);
+        let worker_indexes = indexes.clone();
         let task = glommio::spawn_local(async move {
             let _stop_tx = _stop_tx;
-            run_memory_text_indexer(handle, rx, policy, stop_rx, control_rx).await;
+            run_memory_text_indexer(worker_indexes, rx, policy, stop_rx, control_rx).await;
         });
 
         // 1. Normal operation: alpha lands.
@@ -952,14 +987,17 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             })
             .await;
         {
-            let idx = TantivyShard::open(dir.path()).expect("open").shard;
+            let idx = indexes.get(NS).expect("get lexical namespace");
             await_hits(&idx.memory_text.index, "alpha", 1).await;
         }
 
         // 2. Quiesce: the indexer drops its writer and acks.
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
-            .send_async(IndexerControl::Quiesce { ack: ack_tx })
+            .send_async(IndexerControl::Quiesce {
+                namespace: NS,
+                ack: ack_tx,
+            })
             .await
             .expect("send quiesce");
         ack_rx.recv_async().await.expect("quiesce ack");
@@ -968,10 +1006,9 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         //    would fail with a LockFailure if the indexer still held it).
         //    Write beta through it, mimicking the rebuild populating the dir.
         {
-            let shard = TantivyShard::open(dir.path())
-                .expect("reopen for rebuild")
-                .shard;
-            let idx = &shard.memory_text.index;
+            let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+            let startup = NamespaceLexical::open(&dirs, NS).expect("reopen for rebuild");
+            let idx = &startup.lexical.memory_text.index;
             let mut w = idx
                 .writer_with_num_threads(1, 50_000_000)
                 .expect("writer lock must be free after quiesce");
@@ -988,14 +1025,13 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
             w.commit().expect("commit beta");
         }
 
-        // 4. Resume against a freshly reopened handle.
-        let resumed = TantivyShard::open(dir.path())
-            .expect("reopen for resume")
-            .shard;
+        // 4. Resume after the registry releases its pre-rebuild namespace.
+        indexes.release(NS);
+        let resumed = indexes.get(NS).expect("reopen for resume");
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
             .send_async(IndexerControl::Resume {
-                handle: resumed.memory_text.clone(),
+                namespace: NS,
                 ack: ack_tx,
             })
             .await
@@ -1028,31 +1064,57 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
     })
 }
 
-/// Failure-path counterpart to the test above. If the writer rebuild on
-/// `Resume` fails, the drain loop MUST NOT ack success. A success ack makes
-/// the shard's rebuild orchestrator report the live-swap succeeded, while this
-/// loop terminates and drops its op-channel receiver — after which every later
-/// ENCODE/FORGET silently loses its lexical write forever (invariant #7). The
-/// correct behavior: drop the ack sender so the orchestrator's `await_ack`
-/// observes the closed channel and the rebuild fails loudly.
+/// A namespace whose lexical writer cannot be built loses only its own batch,
+/// and every other namespace keeps draining.
+///
+/// One tenant's storage fault must not stop the indexer for every other
+/// tenant on the shard: the writer is checked out per namespace, so a refusal
+/// is scoped to the namespace that refused. The batch is dropped with an error
+/// rather than retried forever, because the authoritative rows are in redb and
+/// a rebuild reconstructs the index from them.
 #[test]
-fn resume_writer_rebuild_failure_drops_ack_instead_of_faking_success() {
+fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
     use crate::index::text_indexer::IndexerControl;
 
     run_in_glommio(|| async {
-        let (dir, handle) = fresh_shard();
-        // N=1 so the pre-quiesce op commits immediately.
+        /// Poll until the index reports `want` hits for `query` or give up.
+        async fn await_hits(index: &tantivy::Index, query: &str, want: usize) {
+            for _ in 0..400 {
+                if count_hits(index, query) == want {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            panic!("timed out waiting for {want} hit(s) for {query:?}");
+        }
+
+        let (dir, indexes, _handle) = fresh_shard();
+        // N=1 so each op commits on arrival and the failure is observable
+        // without waiting out an interval.
         let policy = CommitPolicy::new(1, Duration::from_secs(60));
 
         let (dispatcher, rx) = MemoryTextDispatcher::default_channel();
         let (_stop_tx, stop_rx) = flume::bounded::<()>(1);
         let (control_tx, control_rx) = flume::bounded::<IndexerControl>(2);
+        let worker_indexes = indexes.clone();
         let task = glommio::spawn_local(async move {
             let _stop_tx = _stop_tx;
-            run_memory_text_indexer(handle, rx, policy, stop_rx, control_rx).await;
+            run_memory_text_indexer(worker_indexes, rx, policy, stop_rx, control_rx).await;
         });
 
-        // Land one op so the loop is genuinely running a live writer.
+        // Hold NS's per-directory writer lock for the whole test, so the
+        // indexer cannot build a writer for NS.
+        let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
+        let blocked = brain_index::NamespaceLexical::open(&dirs, NS)
+            .expect("open NS")
+            .lexical;
+        let lock_hog = blocked
+            .memory_text
+            .index
+            .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
+            .expect("hold NS's writer lock");
+
+        // An op for NS cannot be written and is dropped.
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(0, 1, 0),
@@ -1065,47 +1127,36 @@ fn resume_writer_rebuild_failure_drops_ack_instead_of_faking_success() {
             })
             .await;
 
-        // Quiesce: the indexer drops its writer (releasing the lock) and acks.
-        let (ack_tx, ack_rx) = flume::bounded::<()>(1);
-        control_tx
-            .send_async(IndexerControl::Quiesce { ack: ack_tx })
-            .await
-            .expect("send quiesce");
-        ack_rx.recv_async().await.expect("quiesce ack");
-
-        // Steal the per-directory writer lock and HOLD it for the duration, so
-        // the indexer's `Resume` writer rebuild is guaranteed to fail with a
-        // tantivy lock error (the same lock the quiesce just released).
-        let reopened = TantivyShard::open(dir.path()).expect("reopen").shard;
-        let lock_hog = reopened
-            .memory_text
-            .index
-            .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
-            .expect("steal writer lock while indexer is quiesced");
-
-        // Resume with a handle whose writer rebuild will fail. The loop must
-        // NOT ack success: it drops the ack sender, so this recv returns Err
-        // (mirrors the shard's `await_ack` reporting rebuild failure).
-        let (ack_tx, ack_rx) = flume::bounded::<()>(1);
-        control_tx
-            .send_async(IndexerControl::Resume {
-                handle: reopened.memory_text.clone(),
-                ack: ack_tx,
+        // An op for a DIFFERENT namespace still lands. Its arrival is the
+        // assertion: the drain loop is alive and serving, and the refusal was
+        // scoped to NS.
+        let other = NamespaceId::from(9);
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id: MemoryId::pack(9, 1, 0),
+                text: "gamma".into(),
+                questions: Vec::new(),
+                space: SpaceId::new(),
+                kind: MemoryKind::Episodic,
+                created_at_unix_ms: 0,
+                session: 0,
             })
-            .await
-            .expect("send resume");
-        assert!(
-            ack_rx.recv_async().await.is_err(),
-            "resume with a failed writer rebuild must drop the ack sender \
-             (fail loudly), never ack success",
+            .await;
+        let other_index = indexes.get(other).expect("open the other namespace");
+        await_hits(&other_index.memory_text.index, "gamma", 1).await;
+
+        // NS's document never reached its index: nothing was written through
+        // the lock this test holds.
+        assert_eq!(
+            count_hits(&blocked.memory_text.index, "alpha"),
+            0,
+            "a namespace whose writer could not be built indexes nothing",
         );
 
-        // The drain loop terminated cleanly (returned None from the paused
-        // wait) rather than parking forever or wedging.
         drop(control_tx);
+        drop(dispatcher);
         task.await;
         drop(lock_hog);
-        drop(dispatcher);
     })
 }
 
@@ -1130,4 +1181,60 @@ async fn wait_for_count(mut probe: impl FnMut() -> usize, want: usize, budget: D
         }
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A space erase makes every document the space owns unqueryable and evicts
+/// its plaintext from the segments, while another space's documents stand.
+#[test]
+fn purge_space_removes_every_document_the_space_owns() {
+    run_in_glommio(|| async {
+        let (_dir, indexes, handle) = fresh_shard();
+        let policy = CommitPolicy::new(4, Duration::from_secs(60));
+        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
+
+        let doomed = SpaceId::new();
+        let keeper = SpaceId::new();
+        for (slot, text, space) in [
+            (200u64, "erased alphaword", doomed),
+            (201u64, "erased gammaword", doomed),
+            (202u64, "retained betaword", keeper),
+        ] {
+            dispatcher
+                .dispatch(MemoryTextOp::Upsert {
+                    id: MemoryId::pack(0, slot, 0),
+                    text: text.into(),
+                    questions: Vec::new(),
+                    space,
+                    kind: MemoryKind::Episodic,
+                    created_at_unix_ms: 0,
+                    session: 0,
+                })
+                .await;
+        }
+
+        let (ack_tx, ack_rx) = flume::bounded(1);
+        dispatcher
+            .dispatch(MemoryTextOp::PurgeSpace {
+                namespace: NS,
+                space: doomed,
+                ack: ack_tx,
+            })
+            .await;
+        ack_rx
+            .recv_async()
+            .await
+            .expect("the indexer acknowledges the space erase");
+
+        assert_eq!(count_hits(&handle.index, "alphaword"), 0, "first erased");
+        assert_eq!(count_hits(&handle.index, "gammaword"), 0, "second erased");
+        assert_eq!(count_hits(&handle.index, "betaword"), 1, "other space kept");
+        assert_eq!(
+            total_deleted_docs(&handle.index),
+            0,
+            "a space erase must compact the erased documents out of the segments",
+        );
+
+        drop(dispatcher);
+        task.await;
+    })
 }

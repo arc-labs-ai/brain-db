@@ -41,6 +41,7 @@ pub mod txn;
 // Private: each of these holds one piece of shared ground that only
 // sibling handlers ever need, so the module stays inside the `handlers`
 // tree rather than widening the crate's surface.
+mod currency;
 mod events;
 mod hype_vectors;
 mod writer_handle;

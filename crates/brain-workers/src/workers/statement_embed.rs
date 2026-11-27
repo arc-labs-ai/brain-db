@@ -46,20 +46,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::StatementId;
-use brain_core::{Slot, Statement, StatementKind, StatementObject, StatementValue, SubjectRef};
+use brain_core::{Slot, Statement, StatementKind, StatementObject, SubjectRef};
 use brain_embed::Dispatcher;
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
+use brain_metadata::aids::question::{statement_question_has_vectors, statement_question_put};
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{
-    statement_embed_queue_peek, statement_embed_queue_remove_many, statement_get,
+    render_embed_text, render_statement_value, statement_embed_queue_peek,
+    statement_embed_queue_remove_many, statement_get,
 };
-use brain_metadata::statement_question::ops::{
-    statement_question_has_vectors, statement_question_put,
-};
-use brain_metadata::MetadataDb;
 use brain_ops::StatementEmbedMetrics;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use parking_lot::RwLock;
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -105,7 +105,13 @@ impl Default for StatementEmbedKnobs {
 pub struct StatementEmbedWorker {
     config: WorkerConfig,
     knobs: StatementEmbedKnobs,
-    metadata: Arc<MetadataDb>,
+    /// The namespace-store resolver. The embed queue is a tenant table: it
+    /// is written by `statement_create` into the namespace's own database
+    /// under `ns/<id>/`, which is never the shard-level store. A worker
+    /// handed a single `Arc<MetadataDb>` was handed the shard store by its
+    /// wiring and drained a queue that is always empty, so statement
+    /// semantic search stayed dead wherever rows were seeded.
+    stores: NamespaceStores,
     statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
     embedder: Arc<dyn Dispatcher>,
     metrics: Option<Arc<StatementEmbedMetrics>>,
@@ -124,14 +130,14 @@ impl StatementEmbedWorker {
     /// `SemanticRetriever` and the extractor worker.
     #[must_use]
     pub fn new(
-        metadata: Arc<MetadataDb>,
+        stores: NamespaceStores,
         statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
         embedder: Arc<dyn Dispatcher>,
     ) -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::StatementEmbed),
             knobs: StatementEmbedKnobs::default(),
-            metadata,
+            stores,
             statement_hnsw,
             embedder,
             metrics: None,
@@ -173,11 +179,29 @@ impl StatementEmbedWorker {
         if let Some(m) = &self.metrics {
             m.inc_cycles();
         }
+        let mut total = 0usize;
+        for metadata in self.stores.sweep_targets() {
+            if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
+                break;
+            }
+            total = total.saturating_add(self.drain_store(&metadata, ctx, started).await?);
+        }
+        if let Some(m) = &self.metrics {
+            m.observe_batch_duration(started.elapsed().as_secs_f64());
+        }
+        Ok(total)
+    }
 
+    /// Drain one namespace store's embed queue.
+    async fn drain_store(
+        &self,
+        metadata: &SharedMetadataDb,
+        ctx: &WorkerContext,
+        started: Instant,
+    ) -> Result<usize, WorkerError> {
         // 1. Snapshot the queue head.
         let pending: Vec<StatementId> = {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
             statement_embed_queue_peek(&rtxn, self.knobs.max_per_tick)
@@ -187,9 +211,6 @@ impl StatementEmbedWorker {
                 .collect()
         };
         if pending.is_empty() {
-            if let Some(m) = &self.metrics {
-                m.observe_batch_duration(started.elapsed().as_secs_f64());
-            }
             return Ok(0);
         }
 
@@ -202,8 +223,7 @@ impl StatementEmbedWorker {
         let mut already_in_hnsw: Vec<StatementId> = Vec::new();
         let mut to_drop: Vec<StatementId> = Vec::new();
         {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
             let hnsw = self.statement_hnsw.read();
@@ -238,7 +258,14 @@ impl StatementEmbedWorker {
                     to_drop.push(*id);
                     continue;
                 }
-                match render_embed_text(&rtxn, &statement) {
+                // The embed text names the statement's subject and object
+                // entities, and an entity's name lives on a per-subject
+                // mention. A space with no key source renders no name, so the
+                // row stays queued rather than embedding a nameless text.
+                let Ok(keys) = metadata.entity_keys() else {
+                    continue;
+                };
+                match render_embed_text(&rtxn, keys, &statement) {
                     Ok(text) => to_embed.push((*id, text)),
                     Err(reason) => {
                         tracing::debug!(
@@ -320,7 +347,10 @@ impl StatementEmbedWorker {
         //    short of keeps its row and is bridged on a later tick.
         let mut bridge_deferred: Vec<StatementId> = Vec::new();
         if self.question_bridge.is_some() {
-            match self.embed_question_bridge(&pending, ctx, started).await {
+            match self
+                .embed_question_bridge(metadata, &pending, ctx, started)
+                .await
+            {
                 Ok(deferred) => bridge_deferred = deferred,
                 Err(e) => {
                     tracing::warn!(
@@ -342,8 +372,7 @@ impl StatementEmbedWorker {
         removable.extend_from_slice(&to_drop);
         removable.retain(|id| !bridge_deferred.contains(id));
         if !removable.is_empty() {
-            let wtxn = self
-                .metadata
+            let wtxn = metadata
                 .write_txn()
                 .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
             statement_embed_queue_remove_many(&wtxn, &removable)
@@ -355,7 +384,6 @@ impl StatementEmbedWorker {
         if let Some(m) = &self.metrics {
             m.add_rows_embedded(embedded.len() as u64);
             m.add_rows_skipped((already_in_hnsw.len() + to_drop.len()) as u64);
-            m.observe_batch_duration(started.elapsed().as_secs_f64());
         }
 
         Ok(embedded.len() + already_in_hnsw.len() + to_drop.len())
@@ -364,14 +392,21 @@ impl StatementEmbedWorker {
     /// Generate + embed + persist templated questions for the eligible
     /// statements in `pending`, skipping any that already own question
     /// vectors. Inserts the vectors into the bridge HNSW and persists them to
-    /// the `statement_question_vectors` table so a restart rebuilds without
-    /// re-embedding.
+    /// the `statement_question_vectors` table in the store's AID CACHE (§2's
+    /// `aids.cache`) so a restart rebuilds without re-embedding.
+    ///
+    /// With no cache attached nothing is persisted and nothing is skipped: the
+    /// bridge is filled in RAM for this run and rebuilt from the templates
+    /// after a restart. That is a cold cache, not a failure — the questions are
+    /// templated from the statement's own row, so re-deriving them needs the
+    /// embedder and neither an LLM nor a network.
     ///
     /// Returns the statements it did not reach, because the cycle hit
     /// `max_runtime` or a shutdown. Those rows must keep their queue entries:
     /// the queue is the only trigger for bridge generation.
     async fn embed_question_bridge(
         &self,
+        metadata: &SharedMetadataDb,
         pending: &[StatementId],
         ctx: &WorkerContext,
         started: Instant,
@@ -379,6 +414,7 @@ impl StatementEmbedWorker {
         let Some(bridge) = self.question_bridge.as_ref() else {
             return Ok(Vec::new());
         };
+        let aids = metadata.aids();
         let mut deferred: Vec<StatementId> = Vec::new();
 
         // Render questions for statements that lack them. Each question is
@@ -386,19 +422,32 @@ impl StatementEmbedWorker {
         // / Time) so a read-time hit projects the matched slot's value.
         let mut to_generate: Vec<(StatementId, Vec<(Slot, String)>)> = Vec::new();
         {
-            let rtxn = self
-                .metadata
+            let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
+            // The generation gate reads the AID CACHE, because that is where
+            // the vectors are. It has to be the same file they are written to:
+            // a gate in the row store would outlive a dropped cache and say
+            // "already generated" about vectors that no longer exist.
+            let aid_rtxn = match aids {
+                Some(cache) => Some(
+                    cache
+                        .read_txn()
+                        .map_err(|e| WorkerError::Internal(format!("aid read_txn: {e}")))?,
+                ),
+                None => None,
+            };
             for (i, &id) in pending.iter().enumerate() {
                 if ctx.is_shutdown() || started.elapsed() >= self.config.max_runtime {
                     deferred.extend_from_slice(&pending[i..]);
                     break;
                 }
-                if statement_question_has_vectors(&rtxn, id)
-                    .map_err(|e| WorkerError::Internal(format!("has_question_vectors: {e}")))?
-                {
-                    continue;
+                if let Some(aid_rtxn) = aid_rtxn.as_ref() {
+                    if statement_question_has_vectors(aid_rtxn, id)
+                        .map_err(|e| WorkerError::Internal(format!("has_question_vectors: {e}")))?
+                    {
+                        continue;
+                    }
                 }
                 let Some(statement) = statement_get(&rtxn, id)
                     .map_err(|e| WorkerError::Internal(format!("statement_get: {e}")))?
@@ -408,7 +457,10 @@ impl StatementEmbedWorker {
                 if !is_eligible_for_embedding(&statement) {
                     continue;
                 }
-                let questions = render_bridge_questions(&rtxn, &statement);
+                let Ok(keys) = metadata.entity_keys() else {
+                    continue;
+                };
+                let questions = render_bridge_questions(&rtxn, keys, &statement);
                 if !questions.is_empty() {
                     to_generate.push((id, questions));
                 }
@@ -450,19 +502,21 @@ impl StatementEmbedWorker {
                     idx.insert(*id, *slot, v);
                 }
             }
-            let wtxn = self
-                .metadata
-                .write_txn()
-                .map_err(|e| WorkerError::Internal(format!("write_txn: {e}")))?;
-            for (index, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
-                let qi = u8::try_from(index).unwrap_or(u8::MAX);
-                // Persist the (question_index, slot, vector) triple so a restart
-                // rebuilds the slot-tagged index without re-embedding.
-                statement_question_put(&wtxn, *id, qi, *slot, v)
-                    .map_err(|e| WorkerError::Internal(format!("question_put: {e}")))?;
+            if let Some(cache) = aids {
+                let wtxn = cache
+                    .write_txn()
+                    .map_err(|e| WorkerError::Internal(format!("aid write_txn: {e}")))?;
+                for (index, ((slot, _q), v)) in questions.iter().zip(&vectors).enumerate() {
+                    let qi = u8::try_from(index).unwrap_or(u8::MAX);
+                    // Persist the (question_index, slot, vector) triple so a
+                    // restart rebuilds the slot-tagged index without
+                    // re-embedding.
+                    statement_question_put(&wtxn, *id, qi, *slot, v)
+                        .map_err(|e| WorkerError::Internal(format!("question_put: {e}")))?;
+                }
+                wtxn.commit()
+                    .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
             }
-            wtxn.commit()
-                .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
         }
         Ok(deferred)
     }
@@ -517,40 +571,6 @@ fn is_eligible_for_embedding(s: &Statement) -> bool {
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
 /// predicate gone, etc.). Caller drops the queue row in that case.
-fn render_embed_text(rtxn: &redb::ReadTransaction, s: &Statement) -> Result<String, &'static str> {
-    let SubjectRef::Entity(subject_id) = s.subject else {
-        return Err("subject is pending");
-    };
-    let subject_entity = entity_get(rtxn, subject_id)
-        .map_err(|_| "subject lookup failed")?
-        .ok_or("subject entity missing")?;
-
-    let predicate = predicate_get(rtxn, s.predicate)
-        .map_err(|_| "predicate lookup failed")?
-        .ok_or("predicate missing")?;
-    // The qname's namespace prefix carries no semantic signal for an
-    // embedding model — "brain:" or "user_ns:" are bookkeeping. Use
-    // only the predicate name.
-    let predicate_text = predicate.name.as_str();
-
-    let object_text = match &s.object {
-        StatementObject::Entity(eid) => {
-            let entity = entity_get(rtxn, *eid)
-                .map_err(|_| "object entity lookup failed")?
-                .ok_or("object entity missing")?;
-            entity.canonical_name
-        }
-        StatementObject::Value(v) => render_value(v),
-        StatementObject::Memory(m) => format!("memory:{}", m.raw()),
-        StatementObject::Statement(s) => format!("statement:{}", uuid_hex(&s.to_bytes())),
-    };
-
-    Ok(format!(
-        "{} {} {}",
-        subject_entity.canonical_name, predicate_text, object_text
-    ))
-}
-
 /// Render a few templated questions whose answer is this statement — the
 /// zero-LLM per-statement question bridge — one question PER FILLED SLOT of the
 /// reified fact, each tagged with the [`Slot`] it leaves unbound.
@@ -573,11 +593,15 @@ fn render_embed_text(rtxn: &redb::ReadTransaction, s: &Statement) -> Result<Stri
 /// discriminative and avoids the short-name cosine trap. Returns empty when the
 /// subject entity or predicate can't be resolved (the statement then simply
 /// contributes no bridge questions).
-fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(Slot, String)> {
+fn render_bridge_questions(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    s: &Statement,
+) -> Vec<(Slot, String)> {
     let SubjectRef::Entity(subject_id) = s.subject else {
         return Vec::new();
     };
-    let Some(subject) = entity_get(rtxn, subject_id).ok().flatten() else {
+    let Some(subject) = entity_get(rtxn, keys, subject_id).ok().flatten() else {
         return Vec::new();
     };
     let Some(predicate) = predicate_get(rtxn, s.predicate).ok().flatten() else {
@@ -601,7 +625,7 @@ fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(
     // Subject slot — only when the object renders to a natural surface (an
     // entity name or a literal value). A memory/statement-ref object has no
     // readable surface, so the "who … {object}?" question would be nonsense.
-    if let Some(obj) = render_object_text(rtxn, &s.object) {
+    if let Some(obj) = render_object_text(rtxn, keys, &s.object) {
         let obj = obj.trim();
         if !obj.is_empty() {
             out.push((Slot::Subject, format!("who {pred} {obj}?")));
@@ -628,39 +652,19 @@ fn render_bridge_questions(rtxn: &redb::ReadTransaction, s: &Statement) -> Vec<(
 /// same entity-name / value rendering as the durable statement-embed text so
 /// the subject-slot question reads the object the same way the object-slot
 /// question reads the subject.
-fn render_object_text(rtxn: &redb::ReadTransaction, object: &StatementObject) -> Option<String> {
+fn render_object_text(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
+    object: &StatementObject,
+) -> Option<String> {
     match object {
-        StatementObject::Entity(eid) => entity_get(rtxn, *eid)
+        StatementObject::Entity(eid) => entity_get(rtxn, keys, *eid)
             .ok()
             .flatten()
             .map(|e| e.canonical_name),
-        StatementObject::Value(v) => Some(render_value(v)),
+        StatementObject::Value(v) => Some(render_statement_value(v)),
         StatementObject::Memory(_) | StatementObject::Statement(_) => None,
     }
-}
-
-fn render_value(v: &StatementValue) -> String {
-    match v {
-        StatementValue::Text(s) => s.clone(),
-        StatementValue::Integer(n) => n.to_string(),
-        StatementValue::Float(f) => f.to_string(),
-        StatementValue::Bool(b) => b.to_string(),
-        StatementValue::UnixNanos(ns) => ns.to_string(),
-        // Opaque bytes have no human-readable form; embed as a short
-        // hash-shaped tag so the corpus carries *something*. A
-        // Blob-valued statement is unusual; recall over them goes
-        // through structured filters, not text similarity.
-        StatementValue::Blob(b) => format!("blob:{}", b.len()),
-    }
-}
-
-fn uuid_hex(bytes: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -690,17 +694,17 @@ mod tests {
 
     use super::*;
     use brain_core::{Entity, EntityType, EvidenceEntry, EvidenceRef};
-    use brain_core::{EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind};
+    use brain_core::{
+        EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind, StatementValue,
+    };
     use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM};
     use brain_index::statement_hnsw::StatementHnswParams;
-    use brain_index::{IndexParams, SharedHnsw};
-    use brain_metadata::entity::ops::entity_put;
+
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{statement_create, statement_tombstone};
     use brain_metadata::tables::statement::STATEMENT_EMBED_QUEUE_TABLE;
     use brain_metadata::MetadataDb;
-    use brain_ops::RealWriterHandle;
-    use brain_planner::{ExecutorContext, WriterHandle};
+
     use redb::ReadableTableMetadata;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -809,11 +813,21 @@ mod tests {
 
     impl Dispatcher for FailingDispatcher {
         fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-            Box::pin(async { Err(EmbedError::WarmupFailed("synthetic failure".into())) })
+            Box::pin(async {
+                Err(EmbedError::ProviderTransport {
+                    provider: "failing",
+                    detail: "synthetic failure".into(),
+                })
+            })
         }
 
         fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-            Box::pin(async { Err(EmbedError::WarmupFailed("synthetic failure".into())) })
+            Box::pin(async {
+                Err(EmbedError::ProviderTransport {
+                    provider: "failing",
+                    detail: "synthetic failure".into(),
+                })
+            })
         }
 
         fn query_prefix(&self) -> &str {
@@ -896,45 +910,57 @@ mod tests {
 
     struct Fixture {
         _dir: tempfile::TempDir,
+        /// The store the worker's sweep reaches. Every seed lands here.
         metadata: Arc<MetadataDb>,
+        /// The resolver the worker is constructed over — the same one the
+        /// context carries, so the sweep reaches `metadata`.
+        stores: NamespaceStores,
+        /// The shard-level store. `sweep_targets()` visits one store per
+        /// `ns/<id>` directory and **never** this one, so a row seeded here
+        /// is a row no worker in this crate ever reaches.
+        shard: Arc<MetadataDb>,
         hnsw: Arc<RwLock<StatementHnswIndex>>,
         dispatcher: Arc<HashDispatcher>,
         worker_ctx: WorkerContext,
     }
 
     fn build_worker_ctx(
-        metadata: Arc<MetadataDb>,
+        shard_root: &std::path::Path,
         dispatcher: Arc<dyn Dispatcher>,
-    ) -> WorkerContext {
+    ) -> (WorkerContext, Arc<MetadataDb>, Arc<MetadataDb>) {
         // The StatementEmbedWorker only reads `ctx.is_shutdown()`; the
         // rest of its dependencies (metadata, HNSW, embedder) come
         // through the worker constructor. The OpsContext is built only
         // to satisfy WorkerContext's shape — mirrors the decay /
         // consolidation integration-test fixtures.
-        let (shared, hnsw_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(dispatcher, shared, metadata, writer);
-        let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
-        WorkerContext {
-            ops,
-            shutdown: Arc::new(AtomicBool::new(false)),
-        }
+        let fx = crate::test_support::shard_fixture(shard_root, dispatcher);
+        let metadata = fx.tenant.clone();
+        let shard = fx.shard.clone();
+        let ops =
+            Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        (
+            WorkerContext {
+                ops,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            },
+            metadata,
+            shard,
+        )
     }
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let metadata = MetadataDb::open(dir.path().join("test.redb")).expect("open metadata");
-        let metadata = Arc::new(metadata);
         let hnsw = Arc::new(RwLock::new(
             StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
         ));
         let dispatcher = Arc::new(HashDispatcher::new());
-        let worker_ctx = build_worker_ctx(metadata.clone(), dispatcher.clone());
+        let (worker_ctx, metadata, shard) = build_worker_ctx(dir.path(), dispatcher.clone());
+        let stores = worker_ctx.ops.executor.stores.clone();
         Fixture {
             _dir: dir,
             metadata,
+            stores,
+            shard,
             hnsw,
             dispatcher,
             worker_ctx,
@@ -952,10 +978,10 @@ mod tests {
 
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 subj_id,
                 EntityType::PERSON_ID,
@@ -963,12 +989,16 @@ mod tests {
                 format!("subject{n}"),
                 now(),
             ),
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 obj_id,
                 EntityType::PERSON_ID,
@@ -976,6 +1006,10 @@ mod tests {
                 format!("object{n}"),
                 now(),
             ),
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
 
@@ -995,6 +1029,7 @@ mod tests {
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1005,6 +1040,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -1039,6 +1077,9 @@ mod tests {
             SubjectRef::Entity(subj),
             PredicateId::from(1),
             StatementObject::Entity(EntityId::new()),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -1067,10 +1108,10 @@ mod tests {
         let wtxn = metadata.write_txn().unwrap();
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 subj_id,
                 EntityType::PERSON_ID,
@@ -1078,12 +1119,16 @@ mod tests {
                 format!("melanie{n}"),
                 now(),
             ),
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
-        entity_put(
+        brain_metadata::entity::ops::entity_put_named(
             &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             __ts(),
-            brain_core::SessionId::DEFAULT,
             &Entity::new_active(
                 obj_id,
                 EntityType::PERSON_ID,
@@ -1091,6 +1136,10 @@ mod tests {
                 format!("charityrace{n}"),
                 now(),
             ),
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
         let pred_id = predicate_intern_or_get(
@@ -1104,6 +1153,7 @@ mod tests {
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1119,6 +1169,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -1141,7 +1194,11 @@ mod tests {
         let id = seed_event_statement(&fx.metadata, 0, Some(now()));
         let rtxn = fx.metadata.read_txn().unwrap();
         let s = statement_get(&rtxn, id).unwrap().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
 
         let has = |slot: Slot| qs.iter().any(|(sl, _)| *sl == slot);
         assert!(has(Slot::Object), "object slot always generated");
@@ -1167,7 +1224,11 @@ mod tests {
         let id = seed_event_statement(&fx.metadata, 1, None);
         let rtxn = fx.metadata.read_txn().unwrap();
         let s = statement_get(&rtxn, id).unwrap().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
         assert!(qs.iter().any(|(sl, _)| *sl == Slot::Object));
         assert!(qs.iter().any(|(sl, _)| *sl == Slot::Subject));
         assert!(
@@ -1189,10 +1250,10 @@ mod tests {
         let pred_id;
         {
             let wtxn = fx.metadata.write_txn().unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     subj_id,
                     EntityType::PERSON_ID,
@@ -1200,12 +1261,16 @@ mod tests {
                     "melanie".to_string(),
                     now(),
                 ),
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
-            entity_put(
+            brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 __ts(),
-                brain_core::SessionId::DEFAULT,
                 &Entity::new_active(
                     obj_id,
                     EntityType::PERSON_ID,
@@ -1213,6 +1278,10 @@ mod tests {
                     "charityrace".to_string(),
                     now(),
                 ),
+                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                1,
             )
             .unwrap();
             pred_id = predicate_intern_or_get(
@@ -1227,6 +1296,7 @@ mod tests {
         }
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1237,6 +1307,9 @@ mod tests {
             SubjectRef::Entity(subj_id),
             pred_id,
             StatementObject::Entity(obj_id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -1247,7 +1320,11 @@ mod tests {
         s.event_at_unix_nanos = None;
 
         let rtxn = fx.metadata.read_txn().unwrap();
-        let qs = render_bridge_questions(&rtxn, &s);
+        let qs = render_bridge_questions(
+            &rtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            &s,
+        );
         assert!(
             qs.iter()
                 .any(|(sl, q)| *sl == Slot::Time && q.contains("Melanie")),
@@ -1259,18 +1336,78 @@ mod tests {
 
     #[test]
     fn render_value_covers_every_variant() {
-        assert_eq!(render_value(&StatementValue::Text("hi".into())), "hi");
-        assert_eq!(render_value(&StatementValue::Integer(-42)), "-42");
-        assert_eq!(render_value(&StatementValue::Float(3.5)), "3.5");
-        assert_eq!(render_value(&StatementValue::Bool(true)), "true");
         assert_eq!(
-            render_value(&StatementValue::UnixNanos(1_700_000_000_000_000_000)),
+            render_statement_value(&StatementValue::Text("hi".into())),
+            "hi"
+        );
+        assert_eq!(render_statement_value(&StatementValue::Integer(-42)), "-42");
+        assert_eq!(render_statement_value(&StatementValue::Float(3.5)), "3.5");
+        assert_eq!(render_statement_value(&StatementValue::Bool(true)), "true");
+        assert_eq!(
+            render_statement_value(&StatementValue::UnixNanos(1_700_000_000_000_000_000)),
             "1700000000000000000"
         );
-        assert_eq!(render_value(&StatementValue::Blob(vec![0u8; 5])), "blob:5");
+        assert_eq!(
+            render_statement_value(&StatementValue::Blob(vec![0u8; 5])),
+            "blob:5"
+        );
     }
 
     // ---------- Integration tests against MetadataDb + HNSW ----------
+
+    /// The worker reads through the **resolver**, so it finds a row a tenant
+    /// store holds and nothing the shard-level store holds.
+    ///
+    /// The ninth instance of one defect class: a worker taking a single
+    /// `Arc<MetadataDb>` is handed the shard store by its wiring, and
+    /// `sweep_targets()` visits one store per `ns/<id>` directory and never
+    /// that one. The embed queue is written by `statement_create` into the
+    /// namespace's own database, so the worker drained a queue that is always
+    /// empty and statement semantic search stayed dead wherever rows were
+    /// seeded.
+    ///
+    /// Two decoys in the shard store, because one alone is ambiguous: an
+    /// embeddable statement there must not reach the HNSW, and a queue row
+    /// naming no statement must still be in that queue afterwards — a visited
+    /// store would have dropped it as unembeddable, which is the one signal
+    /// that does not depend on whether the shard store happens to be keyed.
+    #[test]
+    fn the_sweep_reaches_a_tenant_store_and_never_the_shared_one() {
+        let fx = fixture();
+        let tenant = seed_statement(&fx.metadata, 1);
+        let decoy = seed_statement(&fx.shard, 2);
+        let dangling = StatementId::new();
+        {
+            let wtxn = fx.shard.write_txn().unwrap();
+            {
+                let mut t = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                t.insert(&dangling.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 1);
+        assert_eq!(queue_len(&fx.shard), 2);
+
+        let worker =
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
+
+        assert_eq!(processed, 1, "one row, and it is the tenant store's");
+        assert!(
+            fx.hnsw.read().contains(tenant),
+            "the row the tenant store holds must be embedded",
+        );
+        assert!(
+            !fx.hnsw.read().contains(decoy),
+            "a row only the shard store holds must never be embedded",
+        );
+        assert_eq!(queue_len(&fx.metadata), 0, "the tenant queue drained");
+        assert_eq!(
+            queue_len(&fx.shard),
+            2,
+            "the shard store's queue is untouched, including the row a visit would have dropped",
+        );
+    }
 
     #[test]
     fn tick_embeds_pending_statements_and_marks_them() {
@@ -1279,7 +1416,7 @@ mod tests {
         assert_eq!(queue_len(&fx.metadata), 5);
 
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
 
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 5);
@@ -1300,7 +1437,7 @@ mod tests {
             seed_statement(&fx.metadata, i);
         }
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), embedder.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), embedder.clone());
         let reactor = on_shard(async {
             worker.tick(&fx.worker_ctx).await.expect("tick");
             std::thread::current().id()
@@ -1324,7 +1461,7 @@ mod tests {
             seed_statement(&fx.metadata, i);
         }
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), embedder.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), embedder.clone());
         let reactor = on_shard(async {
             worker.tick(&fx.worker_ctx).await.expect("tick");
             std::thread::current().id()
@@ -1362,7 +1499,7 @@ mod tests {
         assert_eq!(queue_len(&fx.metadata), 1);
 
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 1);
         assert!(fx.hnsw.read().contains(active));
@@ -1378,7 +1515,7 @@ mod tests {
         assert_eq!(queue_len(&fx.metadata), 20);
 
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone())
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone())
                 .with_knobs(StatementEmbedKnobs {
                     batch_size: 5,
                     max_per_tick: 7,
@@ -1395,7 +1532,7 @@ mod tests {
         let fx = fixture();
         seed_statement(&fx.metadata, 0);
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
 
         let first = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(first, 1);
@@ -1416,7 +1553,7 @@ mod tests {
 
         let metrics = Arc::new(StatementEmbedMetrics::new());
         let worker = StatementEmbedWorker::new(
-            fx.metadata.clone(),
+            fx.stores.clone(),
             fx.hnsw.clone(),
             Arc::new(FailingDispatcher),
         )
@@ -1450,7 +1587,7 @@ mod tests {
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
         cfg.max_runtime = budget;
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), dispatcher.clone())
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), dispatcher.clone())
                 .with_config(cfg)
                 .with_knobs(StatementEmbedKnobs {
                     batch_size: 2,
@@ -1508,7 +1645,7 @@ mod tests {
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
         cfg.max_runtime = budget;
         let worker =
-            StatementEmbedWorker::new(fx.metadata.clone(), fx.hnsw.clone(), dispatcher.clone())
+            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), dispatcher.clone())
                 .with_config(cfg)
                 .with_question_bridge(bridge.clone());
 

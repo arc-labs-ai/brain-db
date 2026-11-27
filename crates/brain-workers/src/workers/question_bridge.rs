@@ -321,7 +321,7 @@ mod tests {
         Entity, EntityId, EntityType, ExtractorId, PredicateId, SessionId, Statement,
         StatementKind, StatementObject, StatementValue, SubjectRef,
     };
-    use brain_metadata::entity::ops::{entity_put, normalize_name};
+    use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::statement_create;
     use brain_metadata::{MetadataDb, RowScope};
@@ -349,7 +349,17 @@ mod tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, scope(), SessionId::DEFAULT, &e).unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope(),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -374,31 +384,67 @@ mod tests {
         id
     }
 
-    /// One Attribute write through the real metadata write path. Returns the id
+    /// One Attribute write through the real metadata write path, declaring
+    /// `valid_from` as the instant the value became true. Returns the id
     /// `statement_create` settled on.
-    fn write_attribute(
+    ///
+    /// The instant is a parameter because supersession needs an ordering and
+    /// nothing else supplies one. Rung 3 of the resolution ladder reads
+    /// `valid_from`, and two constraints decide a chain's shape:
+    ///
+    /// - an EQUAL or absent pair carries no ordering, so it falls through to
+    ///   rung 4 and the cell CONTESTS. Writing a corrected value at the same
+    ///   instant as the value it corrects therefore replaces nothing — the
+    ///   behaviour, not a gap: breaking the tie by record order would let the
+    ///   record axis decide world truth;
+    /// - a `valid_from` in the FUTURE of the write is a plan, not a fact
+    ///   (§7a), and both claims stay current.
+    ///
+    /// So a chain backdates the values it replaces rather than post-dating the
+    /// one that replaces them: each earlier value became true earlier, and the
+    /// newest became true no later than the write.
+    fn write_attribute_at(
         db: &MetadataDb,
         subject: EntityId,
         predicate: PredicateId,
         value: &str,
+        valid_from: u64,
     ) -> StatementId {
-        let s = Statement::new_root(
+        let mut s = Statement::new_root(
             StatementId::new(),
             StatementKind::Attribute,
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             brain_core::EvidenceRef::default(),
             ExtractorId::from(0),
             NOW,
             1,
         );
+        s.valid_from_unix_nanos = Some(valid_from);
         let wtxn = db.write_txn().unwrap();
         let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }
+
+    /// A single write whose cell has nothing to order against.
+    fn write_attribute(
+        db: &MetadataDb,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+    ) -> StatementId {
+        write_attribute_at(db, subject, predicate, value, NOW)
+    }
+
+    /// One day, so each write in a chain declares a later `valid_from` than
+    /// the value it replaces.
+    const DAY: u64 = 24 * 60 * 60 * 1_000_000_000;
 
     #[test]
     fn an_auto_superseding_write_names_the_statement_it_replaced() {
@@ -406,8 +452,8 @@ mod tests {
         let subject = make_entity(&db, "priya");
         let predicate = intern_attribute_pred(&db, "city");
 
-        let first = write_attribute(&db, subject, predicate, "Paris");
-        let second = write_attribute(&db, subject, predicate, "Berlin");
+        let first = write_attribute_at(&db, subject, predicate, "Paris", NOW - DAY);
+        let second = write_attribute_at(&db, subject, predicate, "Berlin", NOW);
         assert_ne!(
             first, second,
             "the second Attribute write mints its own row"
@@ -443,9 +489,9 @@ mod tests {
         let subject = make_entity(&db, "mira");
         let predicate = intern_attribute_pred(&db, "role");
 
-        let first = write_attribute(&db, subject, predicate, "ic");
-        let second = write_attribute(&db, subject, predicate, "lead");
-        let third = write_attribute(&db, subject, predicate, "director");
+        let first = write_attribute_at(&db, subject, predicate, "ic", NOW - 2 * DAY);
+        let second = write_attribute_at(&db, subject, predicate, "lead", NOW - DAY);
+        let third = write_attribute_at(&db, subject, predicate, "director", NOW);
 
         let replaced = super::replaced_statement_ids(&db, &[third]);
         assert_eq!(
@@ -466,10 +512,10 @@ mod tests {
         let b = make_entity(&db, "beta");
         let predicate = intern_attribute_pred(&db, "city");
 
-        let a1 = write_attribute(&db, a, predicate, "Paris");
-        let b1 = write_attribute(&db, b, predicate, "Lisbon");
-        let a2 = write_attribute(&db, a, predicate, "Berlin");
-        let b2 = write_attribute(&db, b, predicate, "Porto");
+        let a1 = write_attribute_at(&db, a, predicate, "Paris", NOW - DAY);
+        let b1 = write_attribute_at(&db, b, predicate, "Lisbon", NOW - DAY);
+        let a2 = write_attribute_at(&db, a, predicate, "Berlin", NOW);
+        let b2 = write_attribute_at(&db, b, predicate, "Porto", NOW);
 
         let replaced = super::replaced_statement_ids(&db, &[a2, b2]);
         assert_eq!(replaced.len(), 2, "both writes replaced a statement");

@@ -348,21 +348,21 @@ mod tests {
     #[test]
     fn wal_skip_counts_per_tag() {
         let m = WriterMetrics::new();
-        m.record_wal_skip("reclaim_slots");
-        m.record_wal_skip("reclaim_slots");
+        m.record_wal_skip("void_statement");
+        m.record_wal_skip("void_statement");
         m.record_wal_skip("update_embedding");
         let s = m.snapshot();
-        let reclaim = s
+        let void = s
             .by_phase
             .iter()
-            .find(|p| p.phase == "reclaim_slots")
+            .find(|p| p.phase == "void_statement")
             .unwrap();
         let upd = s
             .by_phase
             .iter()
             .find(|p| p.phase == "update_embedding")
             .unwrap();
-        assert_eq!(reclaim.wal_skip, 2);
+        assert_eq!(void.wal_skip, 2);
         assert_eq!(upd.wal_skip, 1);
     }
 

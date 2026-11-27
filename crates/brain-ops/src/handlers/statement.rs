@@ -50,10 +50,14 @@ use brain_protocol::{
     statement_kind_from_wire, GraphEventPayload, StatementCreateRequest, StatementCreateResponse,
     StatementCreatedEvent, StatementGetRequest, StatementGetResponse, StatementHistoryRequest,
     StatementHistoryResponseFrame, StatementListRequest, StatementListResponseFrame,
-    StatementRetractRequest, StatementRetractResponse, StatementSupersedeRequest,
-    StatementSupersedeResponse, StatementSupersededEvent, StatementTombstoneRequest,
-    StatementTombstoneResponse, StatementTombstonedEvent, StatementView,
+    StatementResolveConflictRequest, StatementResolveConflictResponse, StatementRetierRequest,
+    StatementRetierResponse, StatementRetractRequest, StatementRetractResponse,
+    StatementSupersedeRequest, StatementSupersedeResponse, StatementSupersededEvent,
+    StatementTombstoneRequest, StatementTombstoneResponse, StatementTombstonedEvent, StatementView,
+    StatementVoidRequest, StatementVoidResponse,
 };
+
+use super::currency::{load_contest, require_currency_move};
 
 // 30 days. Used by STATEMENT_RETRACT for the
 // will_zero_at hint.
@@ -67,7 +71,11 @@ const LIST_LIMIT_MAX: u32 = 1000;
 /// Fail-closed: a missing row or read error denies.
 fn statement_id_in_caller_scope(ctx: &OpsContext, id: StatementId) -> bool {
     use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
-    let Ok(rtxn) = ctx.executor.metadata.read_txn() else {
+    let Ok(rtxn) = ctx
+        .executor
+        .tenant_store()
+        .and_then(|store| store.read_txn().map_err(Into::into))
+    else {
         return false;
     };
     let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
@@ -117,7 +125,7 @@ pub async fn handle_statement_create(
     let (predicate_id_opt, schemaless) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -188,12 +196,19 @@ pub async fn handle_statement_create(
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
     let request_hash = hash_statement_create_request(&req);
 
-    let statement_value = build_statement_from_create(&req, predicate_id, now, kind)?;
+    let statement_value = build_statement_from_create(
+        &req,
+        predicate_id,
+        now,
+        kind,
+        ctx.caller_trust_tier,
+        ctx.caller_writer_channel,
+    )?;
     let phase = build_upsert_statement_phase(
         &statement_value,
         intern_hint,
         brain_core::SessionId::from(req.session_id),
-    );
+    )?;
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
         .with_namespace(ctx.executor.caller_namespace)
         .with_request_hash(request_hash);
@@ -223,7 +238,7 @@ pub async fn handle_statement_create(
     let (chain_root, auto_superseded) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let new = statement_get(&rtxn, created_id)
@@ -279,7 +294,10 @@ pub async fn handle_statement_create(
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
         if let Some(old_id) = auto_superseded {
             dispatcher
-                .dispatch(StatementTextOp::Delete { id: old_id })
+                .dispatch(StatementTextOp::Delete {
+                    namespace: ctx.executor.caller_namespace,
+                    id: old_id,
+                })
                 .await;
         }
         dispatch_upsert_for(ctx, created_id, dispatcher).await;
@@ -306,7 +324,7 @@ pub async fn handle_statement_get(
 
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -370,7 +388,7 @@ pub async fn handle_statement_supersede(
     let (predicate_id_opt, schemaless) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -422,7 +440,7 @@ pub async fn handle_statement_supersede(
             }
             let wtxn = ctx
                 .executor
-                .metadata
+                .tenant_store()?
                 .write_txn()
                 .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
             let pid = predicate_intern_or_get(&wtxn, DeclScope::base(namespace), name, 0, now)
@@ -436,7 +454,14 @@ pub async fn handle_statement_supersede(
     // Step B — submit the Supersede phase. SupersedeReplacement
     // carries the full new statement so apply_supersede_statement can
     // call statement_supersede inside one wtxn.
-    let new_statement = build_statement_from_create(&req.new_statement, predicate_id, now, kind)?;
+    let new_statement = build_statement_from_create(
+        &req.new_statement,
+        predicate_id,
+        now,
+        kind,
+        ctx.caller_trust_tier,
+        ctx.caller_writer_channel,
+    )?;
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -446,6 +471,7 @@ pub async fn handle_statement_supersede(
     let phase = Phase::Supersede {
         target: SupersedeTarget::Statement(old_id),
         replacement: SupersedeReplacement::Statement(Box::new(new_statement)),
+        subject: ctx.caller_subject,
         at_unix_nanos: now,
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
@@ -469,7 +495,7 @@ pub async fn handle_statement_supersede(
     let (chain_root, version) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let new = statement_get(&rtxn, new_id)
@@ -495,7 +521,10 @@ pub async fn handle_statement_supersede(
     // Lexical index: Delete old + Upsert new.
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
         dispatcher
-            .dispatch(StatementTextOp::Delete { id: old_id })
+            .dispatch(StatementTextOp::Delete {
+                namespace: ctx.executor.caller_namespace,
+                id: old_id,
+            })
             .await;
         dispatch_upsert_for(ctx, new_id, dispatcher).await;
     }
@@ -573,7 +602,12 @@ pub async fn handle_statement_tombstone(
     .await;
 
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher.dispatch(StatementTextOp::Delete { id }).await;
+        dispatcher
+            .dispatch(StatementTextOp::Delete {
+                namespace: ctx.executor.caller_namespace,
+                id,
+            })
+            .await;
     }
 
     Ok(StatementTombstoneResponse {
@@ -587,6 +621,7 @@ pub async fn handle_statement_tombstone(
 
 pub async fn handle_statement_retract(
     req: StatementRetractRequest,
+    caller: &crate::RequestCaller,
     ctx: &OpsContext,
 ) -> Result<StatementRetractResponse, OpError> {
     check_byte_len(
@@ -605,12 +640,13 @@ pub async fn handle_statement_retract(
 
     // Tenant wall (early): a foreign / absent id reads as NotFound before
     // the write is built. The apply-layer wall re-checks atomically.
-    if !statement_id_in_caller_scope(ctx, id) {
-        return Err(OpError::NotFound {
-            what: "statement",
-            detail: format!("{id:?}"),
-        });
-    }
+    // `load_contest` answers NotFound for the same two cases, and it is what
+    // the tier gate reads, so the wall and the gate are one step.
+    let contest = load_contest(ctx, id)?;
+    // Retract is one of the four operations that move a claim's currency: it
+    // empties a cell of the claim it names, so it carries the maximum-tier
+    // gate rather than being the one unguarded way to do that.
+    require_currency_move(ctx, "STATEMENT_RETRACT", caller.permissions, &contest)?;
 
     // RETRACT shares the tombstone apply path; the wire distinction is
     // the post-commit behavior (drops the row from the lexical index
@@ -662,13 +698,248 @@ pub async fn handle_statement_retract(
     // period only affects when the metadata is zeroed; the
     // statement is invisible to retrieval immediately).
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher.dispatch(StatementTextOp::Delete { id }).await;
+        dispatcher
+            .dispatch(StatementTextOp::Delete {
+                namespace: ctx.executor.caller_namespace,
+                id,
+            })
+            .await;
     }
 
     Ok(StatementRetractResponse {
         retracted_at_unix_nanos,
         will_zero_at_unix_nanos: retracted_at_unix_nanos.saturating_add(RETRACT_GRACE_NANOS),
     })
+}
+
+// ---------------------------------------------------------------------------
+// STATEMENT_RESOLVE_CONFLICT
+// ---------------------------------------------------------------------------
+
+/// Close the contest over a cell in favour of the claim the request names.
+///
+/// The cell comes from the survivor's own row, never from the request, so a
+/// caller cannot name a claim in one cell and close another. The survivor
+/// must be one of the contesting claims; `contest_resolve` refuses otherwise.
+pub async fn handle_statement_resolve_conflict(
+    req: StatementResolveConflictRequest,
+    caller: &crate::RequestCaller,
+    ctx: &OpsContext,
+) -> Result<StatementResolveConflictResponse, OpError> {
+    check_byte_len(
+        "reason_message",
+        req.reason_message.len(),
+        REASON_MESSAGE_MAX_BYTES,
+    )?;
+    let survivor = StatementId::from(req.survivor_statement_id);
+    let now = now_unix_nanos();
+
+    let contest = load_contest(ctx, survivor)?;
+    require_currency_move(
+        ctx,
+        "STATEMENT_RESOLVE_CONFLICT",
+        caller.permissions,
+        &contest,
+    )?;
+
+    let (subject, predicate) = cell_of(ctx, survivor)?;
+    let real_writer = real_writer_handle(ctx)?;
+    let write_id =
+        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
+    let phase = Phase::ResolveConflict {
+        subject,
+        predicate,
+        survivor,
+        at_unix_nanos: now,
+    };
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(hash_statement_resolve_conflict_request(&req));
+    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
+    let PhaseAck::ConflictResolved {
+        superseded_count,
+        resolved_at_unix_nanos,
+        ..
+    } = ack.single_phase()
+    else {
+        return Err(OpError::PermanentFault(format!(
+            "unexpected phase ack for STATEMENT_RESOLVE_CONFLICT: {:?}",
+            ack.single_phase()
+        )));
+    };
+
+    Ok(StatementResolveConflictResponse {
+        resolved_at_unix_nanos: *resolved_at_unix_nanos,
+        superseded_count: *superseded_count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// STATEMENT_VOID — retroactive invalidation
+// ---------------------------------------------------------------------------
+
+/// Record that a claim's interval was never valid.
+///
+/// Distinct from supersession: the interval is excluded from world-time reads
+/// rather than ended, and the void reverts every `valid_to` the voided claim
+/// caused so the rows it displaced read as current again.
+pub async fn handle_statement_void(
+    req: StatementVoidRequest,
+    caller: &crate::RequestCaller,
+    ctx: &OpsContext,
+) -> Result<StatementVoidResponse, OpError> {
+    check_byte_len(
+        "reason_message",
+        req.reason_message.len(),
+        REASON_MESSAGE_MAX_BYTES,
+    )?;
+    let id = StatementId::from(req.statement_id);
+    let now = now_unix_nanos();
+
+    // The contest includes every claim the target displaced, because the
+    // void gives each of them back the `valid_to` the target wrote. A void
+    // that reverts a `Curated` row's interval therefore needs `Curated`.
+    let contest = load_contest(ctx, id)?;
+    require_currency_move(ctx, "STATEMENT_VOID", caller.permissions, &contest)?;
+
+    let real_writer = real_writer_handle(ctx)?;
+    let write_id =
+        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
+    let phase = Phase::VoidStatement {
+        id,
+        at_unix_nanos: now,
+    };
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(hash_statement_void_request(&req));
+    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
+    let PhaseAck::StatementVoided {
+        voided_at_unix_nanos,
+        reverted_valid_to_count,
+        ..
+    } = ack.single_phase()
+    else {
+        return Err(OpError::PermanentFault(format!(
+            "unexpected phase ack for STATEMENT_VOID: {:?}",
+            ack.single_phase()
+        )));
+    };
+
+    emit_graph_event(
+        ctx,
+        EventType::StatementTombstoned,
+        GraphEventPayload::StatementTombstoned(StatementTombstonedEvent {
+            statement_id: id.to_bytes(),
+            reason: format!("void: {}", req.reason_message),
+        }),
+        now,
+    )
+    .await;
+
+    Ok(StatementVoidResponse {
+        voided_at_unix_nanos: *voided_at_unix_nanos,
+        reverted_valid_to_count: *reverted_valid_to_count,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// STATEMENT_RETIER
+// ---------------------------------------------------------------------------
+
+/// Change a claim's provenance tier.
+///
+/// Two bounds, not one. The caller passes the currency-moving gate, and the
+/// target tier may not exceed the acting identity's own: a writer may lower a
+/// tier and never raise one above its own ceiling, so re-tier cannot become
+/// the upgrade path §12a closes.
+pub async fn handle_statement_retier(
+    req: StatementRetierRequest,
+    caller: &crate::RequestCaller,
+    ctx: &OpsContext,
+) -> Result<StatementRetierResponse, OpError> {
+    check_byte_len(
+        "reason_message",
+        req.reason_message.len(),
+        REASON_MESSAGE_MAX_BYTES,
+    )?;
+    let new_tier =
+        brain_metadata::statement::resolve::tier_from_byte(req.new_tier).ok_or_else(|| {
+            OpError::InvalidRequest(format!(
+                "new_tier {} names no trust tier (0=Reported 1=Observed 2=Asserted 3=Curated)",
+                req.new_tier
+            ))
+        })?;
+    let id = StatementId::from(req.statement_id);
+    let now = now_unix_nanos();
+
+    let contest = load_contest(ctx, id)?;
+    require_currency_move(ctx, "STATEMENT_RETIER", caller.permissions, &contest)?;
+    if new_tier > ctx.caller_trust_tier {
+        return Err(OpError::Unauthorized(format!(
+            "STATEMENT_RETIER: a tier is never settable above the acting identity's own              ({:?}); {new_tier:?} was asked for",
+            ctx.caller_trust_tier
+        )));
+    }
+
+    let real_writer = real_writer_handle(ctx)?;
+    let write_id =
+        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
+    let phase = Phase::RetierStatement {
+        id,
+        new_tier,
+        at_unix_nanos: now,
+    };
+    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+        .with_namespace(ctx.executor.caller_namespace)
+        .with_request_hash(hash_statement_retier_request(&req));
+    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
+    let PhaseAck::StatementRetiered {
+        previous_tier,
+        retiered_at_unix_nanos,
+        ..
+    } = ack.single_phase()
+    else {
+        return Err(OpError::PermanentFault(format!(
+            "unexpected phase ack for STATEMENT_RETIER: {:?}",
+            ack.single_phase()
+        )));
+    };
+
+    Ok(StatementRetierResponse {
+        retiered_at_unix_nanos: *retiered_at_unix_nanos,
+        previous_tier: brain_metadata::statement::resolve::tier_to_byte(*previous_tier),
+    })
+}
+
+/// The `(subject, predicate)` cell a claim belongs to, read from its row.
+///
+/// A contest is keyed on the cell, and the cell is the row's, never the
+/// request's — which is what stops a resolution naming a claim in one cell
+/// and closing another.
+fn cell_of(ctx: &OpsContext, id: StatementId) -> Result<(EntityId, PredicateId), OpError> {
+    use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
+    let store = ctx
+        .executor
+        .tenant_store()
+        .map_err(|e| OpError::Internal(format!("tenant store: {e}")))?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read txn: {e}")))?;
+    let t = rtxn
+        .open_table(STATEMENTS_TABLE)
+        .map_err(|e| OpError::Internal(format!("statements table: {e}")))?;
+    let row: Option<StatementMetadata> = t
+        .get(&id.to_bytes())
+        .map_err(|e| OpError::Internal(format!("statement read: {e}")))?
+        .map(|g| g.value());
+    let row = row.ok_or_else(|| OpError::NotFound {
+        what: "statement",
+        detail: format!("{id:?}"),
+    })?;
+    Ok((
+        EntityId::from_bytes(row.subject_entity_bytes),
+        PredicateId::from(row.predicate_id),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +965,7 @@ pub async fn handle_statement_history(
     let (items_storage, chain_root, total, next_cursor) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -843,7 +1114,7 @@ pub async fn handle_statement_list(
     let (items_storage, count, next_cursor) = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -917,27 +1188,91 @@ pub async fn handle_statement_list(
             time_range,
         };
 
-        // Page directly from the store: seek strictly past the cursor,
-        // apply every predicate in the walk, and return one page plus
-        // whether more remain. No 1000-row window, so rows past 1000 are
-        // reachable and each page costs one page's worth of scan.
-        let page = statement_list_page(
-            &rtxn,
-            scope,
-            &filter,
-            &extra,
-            resume_after,
-            req.limit as usize,
-        )
-        .map_err(OpError::from)?;
+        // A caller naming BOTH a subject and a predicate has declared a
+        // `(subject, predicate)` CELL, which is addressed rather than scanned:
+        // the read visits one cell-index row per claim in that cell and
+        // touches no other predicate of the subject.
+        //
+        // `only_current` means something stricter on this path, and that is
+        // the point. Currency is computed at the read instant, so a claim
+        // whose validity window has lapsed or has not opened is not current
+        // although its stored state reads `Current` (**I7**: time eligibility
+        // is never stored). A live contest voids the cell's currency, so a
+        // contested cell lists the contesting claims and not the row the cell
+        // index still shows as current.
+        let (page_rows, has_more, last) = match crate::resolution::declared_cell(subject, predicate)
+        {
+            Some(cell) => {
+                let admits = |st: &brain_core::Statement| -> bool {
+                    if st.tombstoned && (!req.include_tombstoned || req.only_current) {
+                        return false;
+                    }
+                    if req.min_confidence > 0.0 && st.confidence < req.min_confidence {
+                        return false;
+                    }
+                    if let Some(want_kind) = kind {
+                        if st.kind != want_kind {
+                            return false;
+                        }
+                    }
+                    match time_range {
+                        None => true,
+                        Some((lo, hi)) => crate::resolution::time_admits(st, lo, hi),
+                    }
+                };
+                let cell_page = crate::resolution::cell_page(
+                    &rtxn,
+                    scope,
+                    cell,
+                    req.only_current,
+                    crate::clock::now_unix_nanos(),
+                    resume_after.map(|c| c.id),
+                    req.limit as usize,
+                    &admits,
+                )?;
+                // A cell holding more claims than one read returns is
+                // pathological (77.7% of cells hold exactly one), and the
+                // rows past the cap are not reachable by paging: every page
+                // resumes inside the same capped read. There is no wire field
+                // to say so, so it is said here rather than dropped.
+                if cell_page.truncated {
+                    tracing::warn!(
+                        subject = ?cell.subject,
+                        predicate = cell.predicate.raw(),
+                        returned = cell_page.rows.len(),
+                        "cell read hit its row cap; claims past it are not listed"
+                    );
+                }
+                (
+                    cell_page.rows,
+                    cell_page.has_more,
+                    cell_page.last.map(|id| StatementListCursor { id }),
+                )
+            }
+            // No cell declared: a subject-only, predicate-only or unanchored
+            // listing pages from the store, seeking strictly past the cursor
+            // and applying every predicate in the walk.
+            None => {
+                let page = statement_list_page(
+                    &rtxn,
+                    scope,
+                    &filter,
+                    &extra,
+                    resume_after,
+                    req.limit as usize,
+                )
+                .map_err(OpError::from)?;
+                (page.rows, page.has_more, page.last)
+            }
+        };
 
         let mut qnames = PredicateQnames::new();
-        let mut out = Vec::with_capacity(page.rows.len());
-        for s in &page.rows {
+        let mut out = Vec::with_capacity(page_rows.len());
+        for s in &page_rows {
             out.push(project_view(&rtxn, &mut qnames, s)?);
         }
         let count = out.len() as u32;
-        let next_cursor = match (page.has_more, page.last) {
+        let next_cursor = match (has_more, last) {
             (true, Some(c)) => encode_statement_cursor(scope, &filter_sig, &c),
             _ => Vec::new(),
         };
@@ -1124,11 +1459,18 @@ fn decode_statement_cursor(
 /// `event_at` is Event-exclusive (only an Event may set it), but a dateless
 /// Event is valid — the read answers "when" from the evidence memory's own
 /// `occurred_at`.
+/// `tier` and `writer` come from the authenticated caller, never from the
+/// request: a self-declared tier is the first thing an attacker would set,
+/// and a self-declared channel would let one source stage a dispute with
+/// itself. Polarity is `Affirmed` because `STATEMENT_CREATE` carries no way
+/// to deny an object — a denial has no wire form yet.
 fn build_statement_from_create(
     req: &StatementCreateRequest,
     predicate: PredicateId,
     now: u64,
     kind: StatementKind,
+    tier: brain_core::TrustTier,
+    writer: brain_core::WriterChannel,
 ) -> Result<Statement, OpError> {
     use brain_protocol::{evidence_ref_from_wire, statement_object_from_wire};
 
@@ -1154,14 +1496,22 @@ fn build_statement_from_create(
         ));
     }
 
-    let evidence = evidence_ref_from_wire(&req.evidence).map_err(|e| match e {
-        brain_protocol::WireToStatementError::EvidenceInlineTooLarge { len, cap } => {
-            OpError::InvalidRequest(format!(
-                "inline evidence list exceeds cap of {cap}; got {len}"
-            ))
-        }
-        other => OpError::InvalidRequest(format!("evidence decode: {other}")),
-    })?;
+    // The citing writer is the writer of this write: `writer` above, which the
+    // dispatcher derived from the authenticated credential. A request field
+    // would let one key stage its own corroboration.
+    let evidence =
+        evidence_ref_from_wire(&req.evidence, writer.identity()).map_err(|e| match e {
+            brain_protocol::WireToStatementError::EvidenceInlineTooLarge { len, cap } => {
+                OpError::InvalidRequest(format!(
+                    "inline evidence list exceeds cap of {cap}; got {len}"
+                ))
+            }
+            other => OpError::InvalidRequest(format!("evidence decode: {other}")),
+        })?;
+    // An evidence-overflow id is an engine id space, and I1 requires every id
+    // crossing the tenant boundary to be an opaque handle. The wire carries no
+    // form that names one, so there is nothing to refuse here: the caller
+    // sends its entries and the engine decides whether they overflow.
 
     let object = statement_object_from_wire(&req.object);
     let subject = brain_core::SubjectRef::Entity(EntityId::from(req.subject));
@@ -1173,6 +1523,9 @@ fn build_statement_from_create(
         subject,
         predicate,
         object,
+        brain_core::Polarity::Affirmed,
+        tier,
+        writer,
         req.confidence,
         evidence,
         brain_core::ExtractorId::from(req.extractor_id),
@@ -1283,33 +1636,48 @@ fn project_view(
 /// `predicate_intern_or_get` inside the main wtxn and stamp the row
 /// `IMPLICIT_PREDICATE`. `None` for the strict path or schemaless
 /// writes where the predicate is already interned.
+/// # Errors
+/// [`OpError::InvalidRequest`] when `s` cites an evidence-overflow row. The
+/// phase form carries the row's ENTRIES and not only its id, because the WAL
+/// record has to (**I3**), and this builder holds no transaction to read them
+/// from. Nothing reaches it with one: the wire refuses an overflow id above.
 fn build_upsert_statement_phase(
     s: &Statement,
     predicate_intern_hint: Option<(String, String)>,
     session: brain_core::SessionId,
-) -> Phase {
+) -> Result<Phase, OpError> {
     let evidence = match &s.evidence {
         brain_core::EvidenceRef::Inline(entries) => {
             let v: Vec<EvidenceEntry> = entries.iter().copied().collect();
             EvidenceRefPhase::Inline(v)
         }
-        brain_core::EvidenceRef::Overflow(id) => EvidenceRefPhase::Overflow(*id),
+        brain_core::EvidenceRef::Overflow(id) => {
+            return Err(OpError::InvalidRequest(format!(
+                "statement {:?} cites evidence-overflow row {id:?}; the phase must carry its \
+                 entries, which this path cannot read",
+                s.id
+            )));
+        }
     };
-    Phase::UpsertStatement {
+    Ok(Phase::UpsertStatement {
         id: s.id,
         kind: s.kind,
         session,
         subject: s.subject,
         predicate: s.predicate,
         object: s.object.clone(),
+        polarity: s.polarity,
+        tier: s.tier,
+        writer: s.writer,
         confidence: s.confidence,
         evidence,
         valid_from_unix_nanos: s.valid_from_unix_nanos,
+        valid_to_unix_nanos: s.valid_to_unix_nanos,
         extractor: s.extractor_id,
         extracted_at_unix_nanos: s.extracted_at_unix_nanos,
         schema_version: s.schema_version,
         predicate_intern_hint,
-    }
+    })
 }
 
 /// BLAKE3 over the canonical STATEMENT_CREATE fields. Excludes the
@@ -1373,6 +1741,35 @@ fn hash_statement_retract_request(req: &StatementRetractRequest) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+fn hash_statement_resolve_conflict_request(req: &StatementResolveConflictRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"statement_resolve_conflict:");
+    h.update(&req.survivor_statement_id);
+    h.update(b"\0");
+    h.update(req.reason_message.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn hash_statement_void_request(req: &StatementVoidRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"statement_void:");
+    h.update(&req.statement_id);
+    h.update(b"\0");
+    h.update(req.reason_message.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn hash_statement_retier_request(req: &StatementRetierRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"statement_retier:");
+    h.update(&req.statement_id);
+    h.update(b"\0");
+    h.update(&[req.new_tier]);
+    h.update(b"\0");
+    h.update(req.reason_message.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 fn hash_statement_object(h: &mut blake3::Hasher, obj: &brain_protocol::StatementObjectWire) {
     use brain_protocol::{StatementObjectWire, StatementValueWire};
     h.update(&[obj.discriminant()]);
@@ -1420,19 +1817,14 @@ fn hash_statement_object(h: &mut blake3::Hasher, obj: &brain_protocol::Statement
 }
 
 fn hash_evidence_ref(h: &mut blake3::Hasher, ev: &brain_protocol::EvidenceRefWire) {
-    use brain_protocol::EvidenceRefWire;
-    match ev {
-        EvidenceRefWire::Inline(ids) => {
-            h.update(b"I");
-            h.update(&(ids.len() as u32).to_le_bytes());
-            for id in ids {
-                h.update(id);
-            }
-        }
-        EvidenceRefWire::Overflow(id) => {
-            h.update(b"O");
-            h.update(id);
-        }
+    // The `I` tag is kept although the wire carries only a list: it is part of
+    // the idempotency key every stored replay was hashed under, and the shape
+    // of the evidence is not what this hash is about.
+    let brain_protocol::EvidenceRefWire::Inline(ids) = ev;
+    h.update(b"I");
+    h.update(&(ids.len() as u32).to_le_bytes());
+    for id in ids {
+        h.update(id);
     }
 }
 
@@ -1458,8 +1850,17 @@ async fn dispatch_upsert_for(
     id: StatementId,
     dispatcher: &crate::index::text_indexer::StatementTextDispatcher,
 ) {
+    let Ok(store) = ctx.executor.tenant_store() else {
+        tracing::warn!(
+            target: "brain_ops::statement",
+            statement_id = ?id,
+            "statement text upsert skipped: namespace store unavailable",
+        );
+        return;
+    };
     crate::index::text_indexer::statement::dispatch_statement_text_upsert(
-        ctx.executor.metadata.as_ref(),
+        ctx.executor.caller_namespace,
+        store.as_ref(),
         dispatcher,
         id,
     )
@@ -1549,7 +1950,14 @@ mod build_statement_tests {
         let mut r = req(StatementKindWire::Event);
         r.event_at_unix_nanos = NOW;
         r.valid_from_unix_nanos = HISTORICAL;
-        let out = build_statement_from_create(&r, PredicateId::from(1), NOW, StatementKind::Event);
+        let out = build_statement_from_create(
+            &r,
+            PredicateId::from(1),
+            NOW,
+            StatementKind::Event,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+        );
         assert!(out.is_err(), "Event with valid_from must be rejected");
     }
 
@@ -1572,7 +1980,14 @@ mod build_statement_tests {
         let mut r = req(StatementKindWire::Event);
         r.event_at_unix_nanos = NOW;
         r.valid_to_unix_nanos = NOW + 10;
-        let out = build_statement_from_create(&r, PredicateId::from(1), NOW, StatementKind::Event);
+        let out = build_statement_from_create(
+            &r,
+            PredicateId::from(1),
+            NOW,
+            StatementKind::Event,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+        );
         assert!(out.is_err());
     }
 
@@ -1581,8 +1996,15 @@ mod build_statement_tests {
     fn event_with_only_event_at_accepted() {
         let mut r = req(StatementKindWire::Event);
         r.event_at_unix_nanos = NOW;
-        let s = build_statement_from_create(&r, PredicateId::from(1), NOW, StatementKind::Event)
-            .expect("event accepted");
+        let s = build_statement_from_create(
+            &r,
+            PredicateId::from(1),
+            NOW,
+            StatementKind::Event,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+        )
+        .expect("event accepted");
         assert_eq!(s.event_at_unix_nanos, Some(NOW));
         assert_eq!(s.valid_from_unix_nanos, None);
         assert_eq!(s.valid_to_unix_nanos, None);
@@ -1594,8 +2016,15 @@ mod build_statement_tests {
     fn fact_extracted_at_is_arrival_not_historical_valid_from() {
         let mut r = req(StatementKindWire::Fact);
         r.valid_from_unix_nanos = HISTORICAL;
-        let s = build_statement_from_create(&r, PredicateId::from(1), NOW, StatementKind::Fact)
-            .expect("fact accepted");
+        let s = build_statement_from_create(
+            &r,
+            PredicateId::from(1),
+            NOW,
+            StatementKind::Fact,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+        )
+        .expect("fact accepted");
         assert_eq!(s.extracted_at_unix_nanos, NOW);
         assert_eq!(s.valid_from_unix_nanos, Some(HISTORICAL));
     }
@@ -1652,6 +2081,9 @@ mod project_view_tests {
             SubjectRef::Entity(EntityId::new()),
             predicate,
             StatementObject::Entity(EntityId::new()),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             1.0,
             EvidenceRef::default(),
             ExtractorId::from(0u32),
@@ -1874,6 +2306,7 @@ mod project_view_tests {
                 p,
                 EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
                     first_id,
+                    brain_core::WriterIdentity::from_key_id(1),
                     1.0,
                     NOW,
                     ExtractorId::from(0),
@@ -1884,6 +2317,7 @@ mod project_view_tests {
                 p,
                 EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
                     third_id,
+                    brain_core::WriterIdentity::from_key_id(1),
                     1.0,
                     NOW,
                     ExtractorId::from(0),
@@ -1923,8 +2357,20 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let p = intern(&db, "employs");
         let entries = vec![
-            EvidenceEntry::from_parts(MemoryId::pack(1, 20, 1), 1.0, NOW, ExtractorId::from(0)),
-            EvidenceEntry::from_parts(MemoryId::pack(1, 21, 1), 0.8, NOW, ExtractorId::from(1)),
+            EvidenceEntry::from_parts(
+                MemoryId::pack(1, 20, 1),
+                brain_core::WriterIdentity::from_key_id(1),
+                1.0,
+                NOW,
+                ExtractorId::from(0),
+            ),
+            EvidenceEntry::from_parts(
+                MemoryId::pack(1, 21, 1),
+                brain_core::WriterIdentity::from_key_id(1),
+                0.8,
+                NOW,
+                ExtractorId::from(1),
+            ),
         ];
         let overflow_id = {
             let wtxn = db.write_txn().expect("write txn");
@@ -1969,6 +2415,9 @@ mod supersession_walk_tests {
             SubjectRef::Entity(EntityId::new()),
             PredicateId::from(1),
             StatementObject::Entity(EntityId::new()),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             1.0,
             EvidenceRef::default(),
             ExtractorId::from(0u32),
@@ -2103,11 +2552,20 @@ mod auto_supersede_question_bridge_tests {
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let mut writer = RealWriterHandle::new(Arc::clone(&metadata), hnsw_writer);
+        let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata), hnsw_writer);
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
         writer.set_statement_question_index(Arc::clone(&bridge));
+        // The store the writer's submits land in, which is the namespace's own
+        // database and not the shard store this fixture opened. Seeding the
+        // shard store leaves every entity and predicate in a file the write
+        // path never reads, and `statement_create` then refuses for want of a
+        // registered subject.
+        let metadata = writer
+            .store_for(brain_core::NamespaceId::SYSTEM)
+            .expect("caller namespace store must open");
+        let _ = &metadata;
         Fixture {
             _dir: dir,
             writer,
@@ -2124,8 +2582,17 @@ mod auto_supersede_question_bridge_tests {
         let normalized = brain_metadata::entity::ops::normalize_name(name);
         let e = Entity::new_active(id, EntityType::PERSON_ID, name.to_string(), normalized, NOW);
         let wtxn = self_write_txn(fx);
-        brain_metadata::entity::ops::entity_put(&wtxn, scope_for(fx.space), SessionId::DEFAULT, &e)
-            .unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope_for(fx.space),
+            &e,
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -2156,11 +2623,17 @@ mod auto_supersede_question_bridge_tests {
 
     /// Submit one Attribute statement through the unified write path and return
     /// the id the writer acked.
+    /// `valid_from` is required rather than defaulted, because the
+    /// resolution ladder's world-time rung reads it: two equal-tier claims
+    /// from one channel with the SAME `valid_from` carry no ordering and
+    /// contest (§6c rung 3), so a fixture that wants a supersession has to
+    /// say when each claim became true.
     async fn write_attribute(
         fx: &Fixture,
         subject: EntityId,
         predicate: PredicateId,
         value: &str,
+        valid_from: u64,
     ) -> StatementId {
         let s = Statement::new_root(
             StatementId::new(),
@@ -2168,12 +2641,19 @@ mod auto_supersede_question_bridge_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             brain_core::EvidenceRef::default(),
             ExtractorId::from(0),
             NOW,
             1,
         );
+        let s = Statement {
+            valid_from_unix_nanos: Some(valid_from),
+            ..s
+        };
         let phase = Phase::UpsertStatement {
             id: s.id,
             kind: s.kind,
@@ -2181,9 +2661,13 @@ mod auto_supersede_question_bridge_tests {
             subject: s.subject,
             predicate: s.predicate,
             object: s.object.clone(),
+            polarity: brain_core::Polarity::Affirmed,
+            tier: brain_core::TrustTier::Asserted,
+            writer: brain_core::WriterChannel::first_party(1),
             confidence: s.confidence,
             evidence: EvidenceRefPhase::Inline(Vec::new()),
             valid_from_unix_nanos: s.valid_from_unix_nanos,
+            valid_to_unix_nanos: s.valid_to_unix_nanos,
             extractor: s.extractor_id,
             extracted_at_unix_nanos: s.extracted_at_unix_nanos,
             schema_version: s.schema_version,
@@ -2231,8 +2715,12 @@ mod auto_supersede_question_bridge_tests {
     ) {
         let subject = make_entity(fx, "priya");
         let predicate = intern_attribute_pred(fx, "city");
-        let first = write_attribute(fx, subject, predicate, "Paris").await;
-        let second = write_attribute(fx, subject, predicate, "Berlin").await;
+        // Berlin becomes true after Paris, which is what makes rung 3 decide
+        // rather than contest: one channel, a later world time. Both world
+        // times are at or before the record instant, because a `valid_from`
+        // AFTER it is a plan and a plan never retires a present fact.
+        let first = write_attribute(fx, subject, predicate, "Paris", NOW - 1).await;
+        let second = write_attribute(fx, subject, predicate, "Berlin", NOW).await;
         assert_ne!(first, second, "the second write must mint its own row");
         let first_object = one_hot(0);
         let first_subject = one_hot(1);
@@ -2335,7 +2823,7 @@ mod auto_supersede_question_bridge_tests {
         let fx = fixture();
         let subject = make_entity(&fx, "arun");
         let predicate = intern_attribute_pred(&fx, "team");
-        let only = write_attribute(&fx, subject, predicate, "platform").await;
+        let only = write_attribute(&fx, subject, predicate, "platform", NOW).await;
         assert_eq!(
             supersedes_of(&fx, only),
             None,
@@ -2374,8 +2862,8 @@ mod auto_supersede_question_bridge_tests {
         let fx = fixture();
         let subject = make_entity(&fx, "mira");
         let predicate = intern_attribute_pred(&fx, "role");
-        let first = write_attribute(&fx, subject, predicate, "ic").await;
-        let second = write_attribute(&fx, subject, predicate, "lead").await;
+        let first = write_attribute(&fx, subject, predicate, "ic", NOW - 1).await;
+        let second = write_attribute(&fx, subject, predicate, "lead", NOW).await;
         // Only the replacement owns points; the superseded row owns none.
         let object = one_hot(0);
         let subject_vector = one_hot(1);

@@ -9,6 +9,7 @@
 use brain_core::{KindBehavior, KindCardinality, StatementKind, TemporalModel};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::tables::id_cursor::{next_u8, KIND_BYTE_CURSOR_TABLE};
 use crate::tables::kind::{KindDefinition, KINDS_BY_BYTE_TABLE, KINDS_TABLE};
 
 #[derive(thiserror::Error, Debug)]
@@ -64,18 +65,7 @@ pub fn kind_intern(
     }
 
     // Allocate the next free Custom byte (>= FIRST_CUSTOM_BYTE).
-    let next_byte: u8 = {
-        let t = wtxn.open_table(KINDS_BY_BYTE_TABLE)?;
-        let mut max: u8 = StatementKind::FIRST_CUSTOM_BYTE - 1;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            let b = k.value();
-            if b > max {
-                max = b;
-            }
-        }
-        max.checked_add(1).ok_or(KindOpError::Capacity)?
-    };
+    let next_byte = kind_next_byte(wtxn)?;
 
     let row = KindDefinition {
         byte_id: next_byte,
@@ -97,6 +87,22 @@ pub fn kind_intern(
         idx.insert(next_byte, q.as_str())?;
     }
     Ok(StatementKind::Custom(next_byte))
+}
+
+fn kind_next_byte(wtxn: &WriteTransaction) -> Result<u8, KindOpError> {
+    let next = next_u8(
+        wtxn,
+        KIND_BYTE_CURSOR_TABLE,
+        |wtxn| -> Result<u8, KindOpError> {
+            let highest = wtxn
+                .open_table(KINDS_BY_BYTE_TABLE)?
+                .last()?
+                .map(|(key, _)| key.value())
+                .unwrap_or(0);
+            Ok(highest.max(StatementKind::FIRST_CUSTOM_BYTE - 1))
+        },
+    )?;
+    next.ok_or(KindOpError::Capacity)
 }
 
 /// Decode a stored [`KindDefinition`] row into a [`KindBehavior`].

@@ -1,12 +1,12 @@
 //! Caller-facing dispatcher surface.
 //!
-//! - [`cpu`] — the `Dispatcher` trait + `CpuDispatcher` (runs the
-//!   model on whichever thread polls its future).
+//! - [`surface`] — the `Dispatcher` trait every embedder implements, and the
+//!   retrieval prefix the `bge` model family asks for on the query side.
 //! - [`cache`] — `CachingDispatcher` decorator (byte-bounded LRU over
 //!   text hash).
 
 pub mod cache;
-pub mod cpu;
+pub mod surface;
 
 pub use cache::{entries_for_bytes, CacheStats, CachingDispatcher, ENTRY_BYTES};
-pub use cpu::{CpuDispatcher, Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX};
+pub use surface::{Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX};

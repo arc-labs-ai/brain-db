@@ -28,8 +28,8 @@ use std::time::Instant;
 use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
 use brain_metadata::tables::edge::list_memory_edges_from;
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
+use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
 
 use crate::plan::reason::ReasonPlan;
@@ -187,7 +187,7 @@ pub async fn execute_reason(
     // topic exists", and only the trace tells a caller which.
     let now = now_unix_nanos();
     let scope = RowScope::new(ctx.caller_namespace, ctx.caller_space);
-    let observation_profile = observation_profile(&plan.observation, ctx);
+    let observation_profile = observation_profile(&plan.observation, ctx)?;
     let mut stance_contradicting: Vec<EvidenceItem> = Vec::new();
     let mut direct_supporting: Vec<EvidenceItem> = Vec::new();
     let mut direct_trace: Vec<ReasonTraceScoreBreakdown> = Vec::new();
@@ -209,11 +209,19 @@ pub async fn execute_reason(
                 .iter()
                 .filter_map(|id| base_scores.get(id).map(|s| (*id, *s)))
                 .collect();
-            let rtxn = ctx
-                .metadata
+            let store = ctx.tenant_store()?;
+            let rtxn = store
                 .read_txn()
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let pass = stance::stance_pass(&rtxn, scope, &observation_profile, &ranked, now);
+            let pass = stance::stance_pass(
+                &rtxn,
+                store.subject_keys(),
+                scope,
+                &observation_profile,
+                &ranked,
+                now,
+            )
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
             if trace {
                 base_trace.undetermined = pass.undetermined;
                 base_trace.unrelated = pass.unrelated;
@@ -322,25 +330,28 @@ pub async fn execute_reason(
     // `executor::analogical`). One fresh, deterministically seeded
     // `Codebook` per call, dropped at the end of this function; never
     // a shared/global mutable singleton.
-    let analogical_rtxn = ctx.metadata.read_txn().ok();
-    let observation_triple: Option<EvidenceTriple> =
-        analogical_rtxn
-            .as_ref()
-            .and_then(|rtxn| match &plan.observation {
-                ObservationInput::ByMemoryId(raw) => {
-                    analogical::resolve_statement_triple(rtxn, scope, MemoryId::from(*raw))
-                }
-                // No natural memory id to bridge to a statement for a
-                // ByText observation; analogical fit stays neutral for
-                // every item in this call (handled by `analogical_fit`'s
-                // None-either-side fallback).
-                ObservationInput::ByText(_) => None,
-            });
-    if let Some(rtxn) = &analogical_rtxn {
+    let analogical_store = ctx.tenant_store()?;
+    let analogical_keys = analogical_store.entity_keys().ok();
+    let analogical_rtxn = analogical_store.read_txn().ok();
+    let observation_triple: Option<EvidenceTriple> = analogical_rtxn
+        .as_ref()
+        .zip(analogical_keys)
+        .and_then(|(rtxn, keys)| match &plan.observation {
+            ObservationInput::ByMemoryId(raw) => {
+                analogical::resolve_statement_triple(rtxn, keys, scope, MemoryId::from(*raw))
+            }
+            // No natural memory id to bridge to a statement for a
+            // ByText observation; analogical fit stays neutral for
+            // every item in this call (handled by `analogical_fit`'s
+            // None-either-side fallback).
+            ObservationInput::ByText(_) => None,
+        });
+    if let (Some(rtxn), Some(keys)) = (&analogical_rtxn, analogical_keys) {
         let mut codebook = Codebook::new(analogical::ANALOGICAL_CODEBOOK_SEED);
         apply_analogical_fit(
             &mut supporting,
             rtxn,
+            keys,
             scope,
             observation_triple.as_ref(),
             &mut codebook,
@@ -350,6 +361,7 @@ pub async fn execute_reason(
         apply_analogical_fit(
             &mut contradicting,
             rtxn,
+            keys,
             scope,
             observation_triple.as_ref(),
             &mut codebook,
@@ -414,7 +426,7 @@ pub async fn execute_reason(
             &contradicting,
             now,
             max_inferences.saturating_sub(1),
-        )
+        )?
     };
 
     Ok(ReasonResult {
@@ -476,18 +488,30 @@ fn observation_claim(observation: &ObservationInput) -> Option<String> {
 }
 
 /// Stance profile of the observation: its own text for `ByText`, the
-/// stored memory text for `ByMemoryId` (empty profile when missing).
-fn observation_profile(observation: &ObservationInput, ctx: &ExecutorContext) -> stance::Profile {
+/// stored memory text for `ByMemoryId`.
+///
+/// A memory with no text gives an empty profile. A memory whose text exists
+/// and **cannot be opened** refuses the REASON: reasoning on an empty profile
+/// would answer about an observation the engine could not read, and an erased
+/// subject's memory would silently become an observation with no content.
+fn observation_profile(
+    observation: &ObservationInput,
+    ctx: &ExecutorContext,
+) -> Result<stance::Profile, ExecError> {
     match observation {
-        ObservationInput::ByText(t) => stance::Profile::of(t),
+        ObservationInput::ByText(t) => Ok(stance::Profile::of(t)),
         ObservationInput::ByMemoryId(raw) => {
-            let text = ctx
-                .metadata
+            let store = ctx.tenant_store()?;
+            let rtxn = store
                 .read_txn()
-                .ok()
-                .and_then(|rtxn| stance::memory_text(&rtxn, MemoryId::from(*raw)))
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            let texts =
+                brain_metadata::TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
+                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            let text = stance::memory_text(&texts, MemoryId::from(*raw))
+                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
                 .unwrap_or_default();
-            stance::Profile::of(&text)
+            Ok(stance::Profile::of(&text))
         }
     }
 }
@@ -526,9 +550,12 @@ fn push_direct(
 }
 
 /// Draw up to `max_claims` claims outward from the statements of the
-/// final supporting + contradicting evidence (see
-/// `stance::derive_claims`). Best-effort: a read failure yields no
-/// derived claims, never an error.
+/// final supporting + contradicting evidence (see `stance::derive_claims`).
+///
+/// A store or transaction this call cannot obtain yields no derived claims,
+/// as before. A seed memory whose text exists and **cannot be opened**
+/// refuses: a dropped seed would quietly shrink the claim set over exactly
+/// the memories a destroyed key covers.
 fn derive_inferences(
     ctx: &ExecutorContext,
     scope: RowScope,
@@ -537,13 +564,21 @@ fn derive_inferences(
     contradicting: &[EvidenceItem],
     now: u64,
     max_claims: usize,
-) -> Vec<DerivedInference> {
+) -> Result<Vec<DerivedInference>, ExecError> {
     if max_claims == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rtxn) = ctx.metadata.read_txn() else {
-        return Vec::new();
+    let Ok(store) = ctx.tenant_store() else {
+        return Ok(Vec::new());
     };
+    let Ok(rtxn) = store.read_txn() else {
+        return Ok(Vec::new());
+    };
+    let Ok(entity_keys) = store.entity_keys() else {
+        return Ok(Vec::new());
+    };
+    let texts = brain_metadata::TextReader::open(&rtxn, store.subject_keys(), scope)
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let mut seeds: Vec<MemoryId> = Vec::new();
     let mut stanced: Vec<stance::StancedItem> = Vec::new();
     for item in supporting.iter().chain(contradicting.iter()) {
@@ -551,10 +586,10 @@ fn derive_inferences(
             continue;
         }
         seeds.push(item.memory_id);
-        let (Some(text), Some(time)) = (
-            stance::memory_text(&rtxn, item.memory_id),
-            stance::memory_time(&rtxn, scope, item.memory_id),
-        ) else {
+        let opened = stance::memory_text(&texts, item.memory_id)
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+        let (Some(text), Some(time)) = (opened, stance::memory_time(&rtxn, scope, item.memory_id))
+        else {
             continue;
         };
         let profile = stance::Profile::of(&text);
@@ -585,7 +620,7 @@ fn derive_inferences(
             })
             .collect()
     };
-    stance::derive_claims(&rtxn, scope, &sources)
+    let out: Vec<DerivedInference> = stance::derive_claims(&rtxn, entity_keys, scope, &sources)
         .into_iter()
         .map(|c| DerivedInference {
             claim: c.claim,
@@ -594,7 +629,8 @@ fn derive_inferences(
             confidence: c.confidence,
             inference_kind: InferenceKind::EvidenceAccumulation,
         })
-        .collect()
+        .collect();
+    Ok(out)
 }
 
 fn now_unix_nanos() -> u64 {
@@ -633,7 +669,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
             let mut map = HashMap::with_capacity(1);
             map.insert(id, 1.0_f32);
             let base_trace = if trace {
-                let texts = fetch_trace_texts(&[id], ctx);
+                let texts = fetch_trace_texts(&[id], ctx)?;
                 ReasonTraceBase {
                     candidates: vec![ReasonTraceCandidate {
                         memory_id: id,
@@ -667,7 +703,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                 .collect();
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
-                let texts = fetch_trace_texts(&ids, ctx);
+                let texts = fetch_trace_texts(&ids, ctx)?;
                 ReasonTraceBase {
                     candidates: hits
                         .iter()
@@ -690,29 +726,36 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
     }
 }
 
-/// Batched text lookup for the full-detail base-candidate trace. Best-
-/// effort: misses (tombstoned row races, non-UTF8, no text row) are
-/// silently skipped, matching `fetch_texts`'s precedent in the RECALL
-/// executor (`retrieval::executor::logic`). Only called when
-/// `trace = true`.
-fn fetch_trace_texts(ids: &[MemoryId], ctx: &ExecutorContext) -> HashMap<MemoryId, String> {
+/// Batched text lookup for the full-detail base-candidate trace. Only called
+/// when `trace = true`.
+///
+/// A memory with no text row is absent from the map; a text that exists and
+/// **cannot be opened** is a refusal. The two were one answer while text was
+/// plaintext, and conflating them now would let a trace report "no text" for a
+/// memory whose subject key was destroyed — a sealed class reading as an empty
+/// one, which is how a seal comes to cover less than it claims.
+fn fetch_trace_texts(
+    ids: &[MemoryId],
+    ctx: &ExecutorContext,
+) -> Result<HashMap<MemoryId, String>, ExecError> {
     let mut out = HashMap::with_capacity(ids.len());
-    let Ok(rtxn) = ctx.metadata.read_txn() else {
-        return out;
-    };
-    let Ok(table) = rtxn.open_table(TEXTS_TABLE) else {
-        return out;
-    };
+    let store = ctx.tenant_store()?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     for id in ids {
-        if let Ok(Some(guard)) = table.get(id.to_be_bytes()) {
-            if let Ok(s) = std::str::from_utf8(guard.value()) {
-                if !s.is_empty() {
-                    out.insert(*id, s.to_string());
-                }
+        if let Some(s) = texts
+            .get_string(*id)
+            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+        {
+            if !s.is_empty() {
+                out.insert(*id, s);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -755,7 +798,7 @@ fn walk_outward(
     }
 
     let rtxn = ctx
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let mut visited: HashMap<MemoryId, Crumb> = HashMap::new();
@@ -903,7 +946,7 @@ fn walk_outward(
                 .map(|w| w.abs())
                 .product::<f32>()
                 .max(0.0);
-            let alignment = topic_alignment_factor(next, base_centroid, &rtxn, ctx);
+            let alignment = topic_alignment_factor(next, base_centroid, &rtxn, ctx)?;
             let score = crumb.base_similarity * decay * weight_product * alignment;
             if trace {
                 scoring_trace.push(ReasonTraceScoreBreakdown {
@@ -1005,9 +1048,11 @@ fn filter_and_trim(
 /// `ReasonTrace::scoring` already makes) so the nudge is inspectable
 /// in trace mode; a lookup miss there (item wasn't captured in the
 /// trace, e.g. `trace = false`) is silently skipped.
+#[allow(clippy::too_many_arguments)]
 fn apply_analogical_fit(
     items: &mut [EvidenceItem],
     rtxn: &redb::ReadTransaction,
+    keys: &dyn brain_metadata::EntityKeys,
     scope: RowScope,
     observation_triple: Option<&EvidenceTriple>,
     codebook: &mut Codebook,
@@ -1015,7 +1060,8 @@ fn apply_analogical_fit(
     trace: bool,
 ) {
     for item in items.iter_mut() {
-        let candidate_triple = analogical::resolve_statement_triple(rtxn, scope, item.memory_id);
+        let candidate_triple =
+            analogical::resolve_statement_triple(rtxn, keys, scope, item.memory_id);
         let fit =
             analogical::analogical_fit(observation_triple, candidate_triple.as_ref(), codebook);
         item.score *= fit;
@@ -1038,7 +1084,7 @@ fn apply_analogical_fit(
 // ---------------------------------------------------------------------------
 // Topic-alignment heuristic. Bundles the base memories' embeddings
 // into a single direction (sum + L2 normalize, the HRR bundling
-// algebra applied in the 384-dim embedding space) and damps evidence
+// algebra applied in the 1024-dim embedding space) and damps evidence
 // whose own embedding drifts away from that direction. Multiplicative
 // factor in [0, 1] — aligned candidates score at the unmodified
 // baseline; orthogonal/opposite candidates get quieted.
@@ -1080,14 +1126,21 @@ fn build_base_centroid(
         skip!("by_text_observation");
     }
 
-    let rtxn = match ctx.metadata.read_txn() {
+    let store = match ctx.tenant_store() {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::debug!(error = %e, "REASON base-centroid: namespace store unavailable; skipping");
+            skip!(format!("namespace_store_unavailable: {e}"));
+        }
+    };
+    let rtxn = match store.read_txn() {
         Ok(t) => t,
         Err(e) => {
             tracing::debug!(error = %e, "REASON base-centroid: read txn failed; skipping");
             skip!(format!("read_txn_failed: {e}"));
         }
     };
-    let table = match rtxn.open_table(TEXTS_TABLE) {
+    let texts = match TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope()) {
         Ok(t) => t,
         Err(e) => {
             tracing::debug!(error = %e, "REASON base-centroid: texts table open failed; skipping");
@@ -1097,16 +1150,18 @@ fn build_base_centroid(
 
     let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(base.len());
     for id in base.keys() {
-        let row = match table.get(id.to_be_bytes()) {
+        // A text that exists and does not open is a named skip, never a
+        // silent `continue`: a destroyed subject key must not read as a
+        // memory that happened to carry no text.
+        let opened = match texts.get_string(*id) {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!(?id, error = %e, "REASON base-centroid: text lookup failed; skipping");
-                skip!(format!("text_lookup_failed: {e}"));
+                tracing::debug!(?id, error = %e, "REASON base-centroid: text unreadable; skipping");
+                skip!(format!("text_unreadable: {e}"));
             }
         };
-        let Some(guard) = row else { continue };
-        let text = match std::str::from_utf8(guard.value()) {
-            Ok(s) if !s.is_empty() => s,
+        let text = match opened {
+            Some(ref s) if !s.is_empty() => s.as_str(),
             _ => continue,
         };
         match block_on(ctx.embedder.embed(text)) {
@@ -1135,8 +1190,12 @@ fn build_base_centroid(
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
 /// memory text drifts away from the base set's consensus direction.
 /// Returns `1.0` (no damp) when no centroid is provided, when the
-/// memory has no text row, or when any read fails — keeping the
+/// memory has no text row, or when the embedder declines — keeping the
 /// existing scoring intact whenever VSA can't add signal.
+///
+/// A text that exists and **cannot be opened** is a refusal, not a neutral
+/// factor: scoring an erased subject's memory as topically average is a
+/// silent answer about data no key reaches.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
@@ -1149,26 +1208,25 @@ fn topic_alignment_factor(
     base_centroid: Option<&[f32; VECTOR_DIM]>,
     rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
-) -> f32 {
+) -> Result<f32, ExecError> {
     let Some(centroid) = base_centroid else {
-        return 1.0;
+        return Ok(1.0);
     };
-    let table = match rtxn.open_table(TEXTS_TABLE) {
-        Ok(t) => t,
-        Err(_) => return 1.0,
-    };
-    let Ok(Some(guard)) = table.get(memory_id.to_be_bytes()) else {
-        return 1.0;
-    };
-    let text = match std::str::from_utf8(guard.value()) {
-        Ok(s) if !s.is_empty() => s,
-        _ => return 1.0,
+    let store = ctx.tenant_store()?;
+    let texts = TextReader::open(rtxn, store.subject_keys(), ctx.caller_scope())
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let opened = texts
+        .get_string(memory_id)
+        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let text = match opened {
+        Some(ref s) if !s.is_empty() => s.as_str(),
+        _ => return Ok(1.0),
     };
     let Ok(vector) = block_on(ctx.embedder.embed(text)) else {
-        return 1.0;
+        return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
-    (1.0 + cos) / 2.0
+    Ok((1.0 + cos) / 2.0)
 }
 
 // ---------------------------------------------------------------------------

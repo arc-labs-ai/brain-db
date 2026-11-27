@@ -127,6 +127,9 @@ fn main() {
         request_id: Some([0x22u8; 16]),
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     };
     send(
         &mut stream,

@@ -18,6 +18,8 @@
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
 //! - [`reclaim`] — Reclaim / Consolidate
 //! - [`checkpoint`] — CheckpointBegin (inlined here as in-memory) / CheckpointEnd
+//! - [`currency`] — the stored half of §6c's retroactive invalidation and
+//!   `re-tier`, shared by the live apply path and the replay arms
 //!
 //! `TxnBegin` / `TxnCommit` / `TxnAbort` and `PhaseBody(_)` are dispatched
 //! inline in the match arm below — they have no family module because the
@@ -40,8 +42,10 @@ use redb::{ReadableTable, WriteTransaction};
 use crate::db::MetadataDb;
 use crate::tables::edge::{derived_by, EdgeData, EdgeKey};
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
+use crate::tables::scope::RowScope;
 
 pub mod checkpoint;
+pub mod currency;
 pub mod edge;
 pub mod memory;
 pub mod phase_bodies;
@@ -59,7 +63,7 @@ impl MetadataSink for MetadataDb {
     }
 
     fn apply(
-        &mut self,
+        &self,
         lsn: u64,
         timestamp_ns: u64,
         payload: &WalPayload,
@@ -75,13 +79,10 @@ impl MetadataSink for MetadataDb {
             WalPayload::UpdateSession(p) => self.apply_update_session(lsn, timestamp_ns, p),
             WalPayload::MigrateEmbedding(p) => self.apply_migrate_embedding(lsn, p),
             WalPayload::CheckpointBegin(p) => {
-                // In-memory state only; no persistent write.
-                self.pending_checkpoints
-                    .lock()
-                    .insert(p.checkpoint_id, p.started_at_unix_nanos);
+                self.note_checkpoint_begin(p.checkpoint_id, p.started_at_unix_nanos);
                 self.bump_next_lsn(lsn)
             }
-            WalPayload::CheckpointEnd(p) => self.apply_checkpoint_end(lsn, timestamp_ns, p),
+            WalPayload::CheckpointEnd(p) => self.record_checkpoint_end(lsn, timestamp_ns, p),
             WalPayload::TxnBegin(_) | WalPayload::TxnCommit(_) | WalPayload::TxnAbort(_) => {
                 // Txn brackets are no-ops at this sink. The recovery
                 // driver (brain_storage::recovery::recover) already
@@ -114,14 +115,44 @@ impl MetadataSink for MetadataDb {
                     }
                     WalRecordKind::SchemaUpdate => self.apply_schema_update(lsn, &record.body),
                     WalRecordKind::SpaceCreate => self.apply_space_create(lsn, &record.body),
-                    WalRecordKind::SpaceDelete => self.apply_space_delete(lsn, &record.body),
+                    WalRecordKind::SpaceDelete => {
+                        self.apply_space_delete(lsn, timestamp_ns, &record.body)
+                    }
                     WalRecordKind::SessionCreate => self.apply_session_create(lsn, &record.body),
                     WalRecordKind::SessionDelete => self.apply_session_delete(lsn, &record.body),
-                    // Other typed-graph kinds aren't WAL-mapped on the write
-                    // side yet (durability still rides the redb commit for
-                    // them); bump next_lsn so checkpointing and
-                    // replay-from-LSN stay correct as families land.
-                    _ => self.bump_next_lsn(lsn),
+                    // The three currency-moving operations (§6c).
+                    WalRecordKind::StatementResolveConflict => {
+                        self.apply_statement_resolve_conflict(lsn, &record.body)
+                    }
+                    WalRecordKind::StatementVoid => self.apply_statement_void(lsn, &record.body),
+                    WalRecordKind::StatementRetier => {
+                        self.apply_statement_retier(lsn, &record.body)
+                    }
+                    // Two kinds carry no durable state and are the only
+                    // phase bodies this sink advances past. `Audit` is an
+                    // extractor/resolution audit entry; `StageCompleted` is
+                    // a subscribe-replay change-feed record, which the
+                    // recovery driver already drops on its
+                    // `FLAG_SUBSCRIBE_EVENT` before the sink sees it.
+                    WalRecordKind::Audit | WalRecordKind::StageCompleted => {
+                        self.bump_next_lsn(lsn)
+                    }
+                    // A PHASE BODY THIS BUILD DOES NOT REPLAY IS A REFUSAL.
+                    //
+                    // The alternative — advance `next_lsn` and move on — is
+                    // the defect this arm exists to close: a record that
+                    // moves a claim's currency, skipped in silence, restores
+                    // a claim to a state an operator deliberately left. A
+                    // boot that stops is recoverable; a boot that silently
+                    // disagrees with the log is not. There is no
+                    // dual-read and no unknown-kind tolerance: the kind set
+                    // is the format, and the format is versioned by
+                    // `WAL_SEGMENT_FORMAT_VERSION_V6`.
+                    other => Err(MetadataSinkError::Corruption(format!(
+                        "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \
+                         this build does not replay; skipping it would lose whatever state it moved",
+                        other.as_u8()
+                    ))),
                 }
             }
             WalPayload::RelationLink(p) => self.apply_relation_link(lsn, timestamp_ns, p),
@@ -176,6 +207,25 @@ pub(super) fn edge_payload_to_data(e: &EdgePayload, timestamp_ns: u64) -> EdgeDa
     EdgeData::new(e.weight, e.origin as u8, derived_by::CLIENT, timestamp_ns)
 }
 
+/// The tenant wall for a tombstone replay: does `record` name a row that
+/// belongs to a different tenant than the one that issued the tombstone?
+///
+/// A tombstone record carries the `(namespace, space)` scope the write ran
+/// under; `owner` is the scope the row it names actually belongs to, or
+/// `None` when no such row is in the store. Both halves of the scope are
+/// part of the answer — the namespace is the tenant wall, the space is the
+/// app wall inside it, and a row is the record's to retire only when both
+/// match exactly. There is no scope value that matches every tenant: the
+/// system namespace and the all-zero space are ordinary owners, and a
+/// record carrying them reaches only rows those same values own.
+///
+/// An absent row is not another tenant's. It is a record whose target was
+/// never created, or has since been reclaimed, and the replay paths already
+/// reproduce the write path's refusal for it.
+pub(super) fn names_another_tenants_row(owner: Option<RowScope>, record: RowScope) -> bool {
+    matches!(owner, Some(owner) if owner != record)
+}
+
 /// Wrap any redb / storage error as [`MetadataSinkError::Transient`].
 /// Every redb call inside an apply path runs through this — recovery
 /// surfaces the same error taxonomy regardless of which family wrote
@@ -198,6 +248,181 @@ const _: fn() = || {
 // Tests.
 // ---------------------------------------------------------------------------
 
+/// Collect the events a replay emits, so a test can assert what an operator
+/// sees. A skip that logs nothing leaves no handle on the refused write, so
+/// the warning is part of the replay contract, not decoration.
+#[cfg(all(test, not(miri)))]
+pub(crate) mod log_capture {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    /// One event, with its fields flattened to strings.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Logged {
+        pub(crate) target: String,
+        pub(crate) level: Level,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Logged {
+        pub(crate) fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct Fields(Vec<(String, String)>);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct Collector(Arc<Mutex<Vec<Logged>>>);
+
+    impl Subscriber for Collector {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(Logged {
+                target: event.metadata().target().to_owned(),
+                level: *event.metadata().level(),
+                fields: fields.0,
+            });
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Run `f` with every event collected, and return them alongside its
+    /// result.
+    pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Logged>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let out = tracing::subscriber::with_default(Collector(sink.clone()), f);
+        let events = sink.lock().unwrap().clone();
+        (out, events)
+    }
+
+    /// The single `warn` a replay skip emits on the recovery target. Panics
+    /// unless exactly one is present, because an operator reading two
+    /// warnings for one record cannot tell which write produced it.
+    pub(crate) fn one_recovery_warning(events: &[Logged]) -> &Logged {
+        let mut warnings = events
+            .iter()
+            .filter(|e| e.target == "brain_metadata::recovery" && e.level == Level::WARN);
+        let first = warnings
+            .next()
+            .expect("the skip must leave one warning on brain_metadata::recovery");
+        assert!(
+            warnings.next().is_none(),
+            "exactly one warning per skipped record",
+        );
+        first
+    }
+
+    /// Assert the replay warned about nothing. A record that applies, and a
+    /// re-replay of one that already applied, are both ordinary recovery —
+    /// an operator who sees a refusal warning for either cannot tell the
+    /// real refusals from the noise.
+    pub(crate) fn no_recovery_warnings(events: &[Logged]) {
+        let noise: Vec<&str> = events
+            .iter()
+            .filter(|e| e.target == "brain_metadata::recovery" && e.level == Level::WARN)
+            .map(|e| e.field("message").unwrap_or("<no message>"))
+            .collect();
+        assert!(
+            noise.is_empty(),
+            "replay warned about a record that applied: {noise:?}",
+        );
+    }
+}
+
+/// Prerequisites a relation record's replay reads out of the store: the
+/// endpoint entity rows and the registered relation type. A relation create
+/// replays only against a store that already holds both.
+#[cfg(all(test, not(miri)))]
+pub(crate) mod relation_prereqs {
+    use crate::entity::ops::{entity_put_named, normalize_name};
+    use crate::relation::types::relation_type_intern;
+    use crate::tables::scope::{DeclScope, RowScope};
+    use crate::MetadataDb;
+    use brain_core::{Cardinality, Entity, EntityId, EntityType, RelationTypeId, SessionId};
+
+    /// Register one entity row per id in `scope` and intern `type_name` in
+    /// `namespace`, returning the interned relation type id. Entity names are
+    /// derived from the id so a caller may register any set in one call.
+    pub(crate) fn register(
+        db: &MetadataDb,
+        scope: RowScope,
+        namespace: &str,
+        type_name: &str,
+        cardinality: Cardinality,
+        is_symmetric: bool,
+        entities: &[EntityId],
+    ) -> RelationTypeId {
+        let wtxn = db.write_txn().unwrap();
+        for id in entities {
+            let name = format!("endpoint-{}", uuid::Uuid::from_bytes(id.to_bytes()));
+            let entity = Entity::new_active(
+                *id,
+                EntityType::PERSON_ID,
+                name.clone(),
+                normalize_name(&name),
+                1,
+            );
+            entity_put_named(
+                &wtxn,
+                &crate::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &entity,
+                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                0,
+            )
+            .unwrap();
+        }
+        let ty = relation_type_intern(
+            &wtxn,
+            DeclScope::base(namespace),
+            type_name,
+            None,
+            None,
+            cardinality,
+            is_symmetric,
+            1,
+            "",
+            1,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        ty
+    }
+}
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
@@ -205,7 +430,9 @@ mod tests {
     use crate::tables::checkpoint::CHECKPOINTS_TABLE;
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
-    use crate::tables::memory::{flags, memory_kind_to_u8, MEMORIES_TABLE};
+    use crate::tables::memory::{
+        flags, memory_kind_to_u8, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    };
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
     use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
@@ -241,6 +468,16 @@ mod tests {
     }
 
     fn sample_encode(slot: u64, byte: u8) -> EncodePayload {
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let sealed = crate::recovery::memory::seal_encode_payloads(
+            Some(&keys as &dyn crate::tables::entity_mention::SubjectDataKeys),
+            crate::RowScope::from_bytes(u32::from(byte), aid(byte).into()),
+            mid(slot, 1),
+            None,
+            &format!("text for memory {byte}"),
+            &vec![0.0; brain_core::VECTOR_DIM],
+        )
+        .expect("the fixture key source holds the space-level payload key");
         EncodePayload {
             memory_id: mid(slot, 1),
             request_id: rid(byte),
@@ -250,13 +487,18 @@ mod tests {
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: [byte; 16],
-            text: format!("text for memory {byte}"),
-            vector: vec![0.0; 384],
+            sealed_text: sealed.sealed_text,
+            text_len: sealed.text_len,
+            sealed_vector: sealed.sealed_vector,
+            vector_dims: sealed.vector_dims,
             edges: Vec::new(),
             request_hash: [byte; 32],
             response_payload: vec![],
             deduplicate: false,
+            content_hash: None,
             occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
         }
     }
 
@@ -267,7 +509,14 @@ mod tests {
     #[test]
     fn durable_lsn_fresh_is_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         assert_eq!(db.durable_lsn(), 0);
     }
 
@@ -276,7 +525,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         {
-            let mut db = MetadataDb::open(&path).unwrap();
+            let db = MetadataDb::open(&path)
+                .unwrap()
+                .with_entity_keys(std::sync::Arc::new(
+                    crate::tables::entity_mention::fixture_entity_keys(),
+                ))
+                .with_space_keys(std::sync::Arc::new(
+                    crate::registry::keys::InMemorySpaceKeys::new(),
+                ));
             db.apply(
                 10,
                 TS,
@@ -298,7 +554,14 @@ mod tests {
             .unwrap();
             assert_eq!(db.durable_lsn(), 100);
         }
-        let db = MetadataDb::open(&path).unwrap();
+        let db = MetadataDb::open(&path)
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         assert_eq!(db.durable_lsn(), 100);
     }
 
@@ -307,14 +570,23 @@ mod tests {
     #[test]
     fn encode_writes_all_expected_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let p = sample_encode(7, 7);
         let id_bytes = p.memory_id.to_be_bytes();
         let fp = p.embedding_model_fp;
         let req_bytes = <[u8; 16]>::from(p.request_id);
         let slot_id = p.memory_id.slot();
         let slot_version = p.memory_id.version();
-        let expected_text = p.text.clone();
+        // The payload holds ciphertext; the plaintext this fixture sealed is
+        // the only thing a read can be compared against.
+        let expected_text = "text for memory 7".to_string();
 
         db.apply(1, TS, &WalPayload::Encode(p)).unwrap();
 
@@ -333,10 +605,35 @@ mod tests {
         // one running at recovery time.
         assert_eq!(m.embedding_model_fp, fp);
 
+        // A replayed ENCODE seals its text under whichever key its own
+        // subject column names — here none, so the space-level payload key.
+        // The assertion is that it OPENS to the replayed text; comparing the
+        // stored bytes to the plaintext would now be a comparison against
+        // ciphertext and would pass on a row sealed under the wrong key.
         let t = rtxn.open_table(TEXTS_TABLE).unwrap();
-        assert_eq!(
+        assert!(matches!(
             t.get(&id_bytes).unwrap().unwrap().value(),
-            expected_text.as_bytes()
+            crate::tables::memory_payload::MemoryPayload::Space(_)
+        ));
+        drop(t);
+        let row = rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id_bytes)
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(
+            crate::TextReader::open(
+                &rtxn,
+                db.subject_keys(),
+                crate::tables::scope::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+            )
+            .unwrap()
+            .get_string_of_row(&row)
+            .unwrap()
+            .as_deref(),
+            Some(expected_text.as_str())
         );
 
         let i = rtxn.open_table(IDEMPOTENCY_TABLE).unwrap();
@@ -354,7 +651,14 @@ mod tests {
     #[test]
     fn encode_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let p = sample_encode(5, 5);
         db.apply(1, TS, &WalPayload::Encode(p.clone())).unwrap();
         db.apply(1, TS, &WalPayload::Encode(p.clone())).unwrap();
@@ -369,7 +673,14 @@ mod tests {
     #[test]
     fn encode_with_multiple_edges_writes_all() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let mut p = sample_encode(1, 1);
         let mem_node = brain_core::NodeRef::Memory(p.memory_id);
         p.edges = vec![
@@ -399,22 +710,541 @@ mod tests {
 
     // ---------- Forget ----------
 
-    fn forget_payload(id: MemoryId, byte: u8, mode: ForgetMode) -> ForgetPayload {
+    /// The scope `sample_encode(_, byte)` stamps on the row it writes. A
+    /// mutation reaches that row only by naming this same scope, so a
+    /// fixture that means "the owner's own forget" passes the owner's byte.
+    fn scope_of(byte: u8) -> (brain_core::NamespaceId, brain_core::SpaceId) {
+        (brain_core::NamespaceId::from(u32::from(byte)), aid(byte))
+    }
+
+    /// A forget issued by the tenant that owns `sample_encode(_, owner)`'s
+    /// row. `byte` is the record's own request id, which is independent of
+    /// the scope.
+    fn forget_payload(id: MemoryId, byte: u8, mode: ForgetMode, owner: u8) -> ForgetPayload {
+        let (namespace_id, space_id) = scope_of(owner);
         ForgetPayload {
             memory_id: id,
             request_id: rid(byte),
-            space_id: brain_core::SpaceId::default(),
+            space_id,
+            namespace_id,
             mode,
             reason: ForgetReason::ClientRequest,
         }
     }
 
-    fn restore_payload(id: MemoryId, byte: u8) -> RestorePayload {
+    /// A restore issued by the tenant that owns `sample_encode(_, owner)`'s
+    /// row.
+    fn restore_payload(id: MemoryId, byte: u8, owner: u8) -> RestorePayload {
+        let (namespace_id, space_id) = scope_of(owner);
         RestorePayload {
             memory_id: id,
             request_id: rid(byte),
-            space_id: brain_core::SpaceId::default(),
+            space_id,
+            namespace_id,
         }
+    }
+
+    /// A forget naming no memory is one the write path refused, and replay
+    /// reproduces the refusal. The warning is the operator's only handle on
+    /// which write produced the record, so the skip is not silent.
+    #[test]
+    fn a_refused_forget_leaves_the_operator_one_traceable_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        // Seed one live memory so the table exists, then forget an id that
+        // was never encoded.
+        db.apply(1, TS, &WalPayload::Encode(sample_encode(1, 1)))
+            .unwrap();
+        let absent = MemoryId::pack(1, 4_000, 1);
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                88,
+                TS + 1,
+                &WalPayload::Forget(forget_payload(absent, 9, ForgetMode::Soft, 1)),
+            )
+        });
+        outcome.expect("a refused forget must not fail the boot");
+
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(warning.field("lsn"), Some("88"));
+        assert_eq!(
+            warning.field("skipped_id"),
+            Some(format!("{absent:?}")).as_deref()
+        );
+        assert_eq!(warning.field("refusal"), Some("memory absent"));
+    }
+
+    /// A restore naming no memory is refused the same way, and a restore
+    /// over a hard-forgotten row is a deliberate no-op rather than a
+    /// refusal — so it warns about nothing.
+    #[test]
+    fn a_refused_restore_warns_but_a_hard_forgotten_row_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let hard_forgotten = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::Forget(forget_payload(hard_forgotten, 2, ForgetMode::Hard, 1)),
+        )
+        .unwrap();
+
+        let absent = MemoryId::pack(1, 4_001, 1);
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                90,
+                TS + 2,
+                &WalPayload::RestoreMemory(restore_payload(absent, 9, 1)),
+            )
+        });
+        outcome.expect("a refused restore must not fail the boot");
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(warning.field("lsn"), Some("90"));
+        assert_eq!(warning.field("refusal"), Some("memory absent"));
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                91,
+                TS + 3,
+                &WalPayload::RestoreMemory(restore_payload(hard_forgotten, 10, 1)),
+            )
+        });
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+    }
+
+    // -----------------------------------------------------------------
+    // The tenant wall on a replayed memory mutation.
+    //
+    // A FORGET, a RESTORE, a LINK and an UNLINK each name their target by a
+    // global id and carry the `(namespace, space)` their write ran under.
+    // Replay touches a row only when that scope owns it. Every case below
+    // runs the legitimate mutation alongside the refused one, so a wall that
+    // refuses everything fails as loudly as one that refuses nothing, and
+    // every case runs inside `log_capture::capture` so the callsite's
+    // interest is never cached as "never" for the tests that follow.
+    // -----------------------------------------------------------------
+
+    /// Build a forget issued by an explicit tenant, for the scopes
+    /// `scope_of` cannot name (a sibling space, the namespace base).
+    fn forget_from(
+        id: MemoryId,
+        byte: u8,
+        mode: ForgetMode,
+        namespace: u32,
+        space: [u8; 16],
+    ) -> ForgetPayload {
+        ForgetPayload {
+            memory_id: id,
+            request_id: rid(byte),
+            space_id: SpaceId::from(space),
+            namespace_id: brain_core::NamespaceId::from(namespace),
+            mode,
+            reason: ForgetReason::ClientRequest,
+        }
+    }
+
+    fn is_active(db: &MetadataDb, id: MemoryId) -> bool {
+        let rtxn = db.read_txn().unwrap();
+        rtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .expect("the row is still in the store")
+            .value()
+            .flags
+            & flags::ACTIVE
+            != 0
+    }
+
+    fn edge_count(db: &MetadataDb) -> usize {
+        let rtxn = db.read_txn().unwrap();
+        rtxn.open_table(EDGES_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .count()
+    }
+
+    /// A forget issued by another NAMESPACE — the outer wall. The owner's own
+    /// forget, replayed in the same run, still retires its memory.
+    #[test]
+    fn a_forget_from_another_namespace_leaves_the_owners_memory_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                2,
+                TS + 1,
+                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 7, aid(1).into())),
+            )
+        });
+        outcome.expect("a cross-tenant forget is a skip, never a boot failure");
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(warning.field("lsn"), Some("2"));
+        assert_eq!(
+            warning.field("refusal"),
+            Some("memory belongs to another tenant")
+        );
+        assert_eq!(warning.field("namespace_id"), Some("7"));
+        assert!(
+            is_active(&db, id),
+            "another namespace's forget must not retire the owner's memory"
+        );
+        assert_eq!(
+            timeline_keys(&db).len(),
+            1,
+            "the owner's timeline entry stays",
+        );
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                3,
+                TS + 2,
+                &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
+            )
+        });
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert!(!is_active(&db, id), "the owner's own forget still applies");
+    }
+
+    /// A forget issued by another SPACE inside the owner's namespace — the
+    /// inner wall.
+    #[test]
+    fn a_forget_from_another_space_leaves_the_owners_memory_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                2,
+                TS + 1,
+                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 1, aid(2).into())),
+            )
+        });
+        outcome.expect("a cross-space forget is a skip, never a boot failure");
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(
+            warning.field("refusal"),
+            Some("memory belongs to another tenant")
+        );
+        assert!(
+            is_active(&db, id),
+            "a sibling space's forget must not retire the owner's memory"
+        );
+    }
+
+    /// The question the whole wall turns on: the all-zero base space is
+    /// byte-identical in every namespace, so a space compared alone would let
+    /// one tenant's forget reach another's memory. A memory owned at the base
+    /// space of namespace 1 is not reachable from the base space of namespace
+    /// 2, and its own tenant still reaches it.
+    #[test]
+    fn the_base_space_is_not_shared_between_namespaces() {
+        use crate::tables::scope::SPACE_BASE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let mut enc = sample_encode(1, 1);
+        enc.space_id = SpaceId::from(SPACE_BASE);
+        enc.namespace_id = brain_core::NamespaceId::from(1);
+        let id = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                2,
+                TS + 1,
+                &WalPayload::Forget(forget_from(id, 9, ForgetMode::Soft, 2, SPACE_BASE)),
+            )
+        });
+        outcome.unwrap();
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(
+            warning.field("refusal"),
+            Some("memory belongs to another tenant")
+        );
+        assert!(
+            is_active(&db, id),
+            "the base space is one owner per namespace, not a wildcard"
+        );
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                3,
+                TS + 2,
+                &WalPayload::Forget(forget_from(id, 10, ForgetMode::Soft, 1, SPACE_BASE)),
+            )
+        });
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert!(
+            !is_active(&db, id),
+            "the base space's own tenant still retires its memory"
+        );
+    }
+
+    /// A restore issued by another tenant leaves a forgotten memory
+    /// forgotten; the owner's own restore brings it back.
+    #[test]
+    fn a_restore_from_another_tenant_leaves_the_memory_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
+        )
+        .unwrap();
+        assert!(!is_active(&db, id));
+
+        let intruder = RestorePayload {
+            memory_id: id,
+            request_id: rid(9),
+            space_id: aid(1),
+            namespace_id: brain_core::NamespaceId::from(7),
+        };
+        let (outcome, events) =
+            log_capture::capture(|| db.apply(3, TS + 2, &WalPayload::RestoreMemory(intruder)));
+        outcome.expect("a cross-tenant restore is a skip, never a boot failure");
+        let warning = log_capture::one_recovery_warning(&events);
+        assert_eq!(
+            warning.field("refusal"),
+            Some("memory belongs to another tenant")
+        );
+        assert!(
+            !is_active(&db, id),
+            "another tenant's restore must not resurrect the owner's memory"
+        );
+        assert!(
+            timeline_keys(&db).is_empty(),
+            "a refused restore refiles nothing",
+        );
+
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                4,
+                TS + 3,
+                &WalPayload::RestoreMemory(restore_payload(id, 10, 1)),
+            )
+        });
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert!(is_active(&db, id), "the owner's own restore still applies");
+        assert_eq!(timeline_keys(&db).len(), 1);
+    }
+
+    /// A link issued by another tenant joins nothing, and an unlink issued by
+    /// another tenant separates nothing. The owner's own link and unlink both
+    /// still apply.
+    #[test]
+    fn edge_replay_refuses_a_record_from_another_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let a = sample_encode(1, 1);
+        let b = sample_encode(2, 1);
+        let (ida, idb) = (a.memory_id, b.memory_id);
+        db.apply(1, TS, &WalPayload::Encode(a)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(b)).unwrap();
+
+        let link = |namespace: u32| LinkPayload {
+            source: brain_core::NodeRef::Memory(ida),
+            target: brain_core::NodeRef::Memory(idb),
+            edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+            weight: 0.9,
+            origin: EdgeOrigin::Explicit,
+            space_id: aid(1),
+            namespace_id: brain_core::NamespaceId::from(namespace),
+        };
+        let unlink = |namespace: u32| UnlinkPayload {
+            source: brain_core::NodeRef::Memory(ida),
+            target: brain_core::NodeRef::Memory(idb),
+            edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+            edge_seq: 0,
+            space_id: aid(1),
+            namespace_id: brain_core::NamespaceId::from(namespace),
+        };
+
+        let (outcome, events) =
+            log_capture::capture(|| db.apply(3, TS + 2, &WalPayload::Link(link(7))));
+        outcome.expect("a cross-tenant link is a skip, never a boot failure");
+        assert_eq!(
+            log_capture::one_recovery_warning(&events).field("refusal"),
+            Some("edge endpoint belongs to another tenant")
+        );
+        assert_eq!(edge_count(&db), 0, "no edge over another tenant's memories");
+
+        let (outcome, events) =
+            log_capture::capture(|| db.apply(4, TS + 3, &WalPayload::Link(link(1))));
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert_eq!(edge_count(&db), 1, "the owner's own link still applies");
+
+        let (outcome, events) =
+            log_capture::capture(|| db.apply(5, TS + 4, &WalPayload::Unlink(unlink(7))));
+        outcome.expect("a cross-tenant unlink is a skip, never a boot failure");
+        assert_eq!(
+            log_capture::one_recovery_warning(&events).field("refusal"),
+            Some("edge endpoint belongs to another tenant")
+        );
+        assert_eq!(edge_count(&db), 1, "the owner's edge survives");
+
+        let (outcome, events) =
+            log_capture::capture(|| db.apply(6, TS + 5, &WalPayload::Unlink(unlink(1))));
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert_eq!(edge_count(&db), 0, "the owner's own unlink still applies");
+    }
+
+    /// Both endpoints are walled, in either position: an edge is the record's
+    /// to write only when its tenant owns every memory the record names.
+    #[test]
+    fn edge_replay_refuses_a_record_with_one_foreign_endpoint_in_either_position() {
+        for foreign_is_target in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = MetadataDb::open(db_path(&dir))
+                .unwrap()
+                .with_entity_keys(std::sync::Arc::new(
+                    crate::tables::entity_mention::fixture_entity_keys(),
+                ))
+                .with_space_keys(std::sync::Arc::new(
+                    crate::registry::keys::InMemorySpaceKeys::new(),
+                ));
+            let owned = sample_encode(1, 1);
+            let foreign = sample_encode(2, 7);
+            let (own_id, foreign_id) = (owned.memory_id, foreign.memory_id);
+            db.apply(1, TS, &WalPayload::Encode(owned)).unwrap();
+            db.apply(2, TS + 1, &WalPayload::Encode(foreign)).unwrap();
+
+            let (source, target) = if foreign_is_target {
+                (own_id, foreign_id)
+            } else {
+                (foreign_id, own_id)
+            };
+            let (outcome, events) = log_capture::capture(|| {
+                db.apply(
+                    3,
+                    TS + 2,
+                    &WalPayload::Link(LinkPayload {
+                        source: brain_core::NodeRef::Memory(source),
+                        target: brain_core::NodeRef::Memory(target),
+                        edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+                        weight: 0.9,
+                        origin: EdgeOrigin::Explicit,
+                        space_id: aid(1),
+                        namespace_id: brain_core::NamespaceId::from(1),
+                    }),
+                )
+            });
+            outcome.expect("a cross-tenant link is a skip, never a boot failure");
+            assert_eq!(
+                log_capture::one_recovery_warning(&events).field("refusal"),
+                Some("edge endpoint belongs to another tenant"),
+                "foreign_is_target={foreign_is_target}",
+            );
+            assert_eq!(
+                edge_count(&db),
+                0,
+                "foreign_is_target={foreign_is_target}: no edge touching another tenant's memory",
+            );
+        }
+    }
+
+    /// An endpoint with no row in the store is not another tenant's: the edge
+    /// replay carries the record through, which is the behaviour a crash
+    /// between an edge record and its endpoint's encode depends on.
+    #[test]
+    fn edge_replay_still_applies_a_record_naming_an_absent_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let (outcome, events) = log_capture::capture(|| {
+            db.apply(
+                1,
+                TS,
+                &WalPayload::Link(LinkPayload {
+                    source: brain_core::NodeRef::Memory(mid(1, 1)),
+                    target: brain_core::NodeRef::Memory(mid(2, 1)),
+                    edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
+                    weight: 0.5,
+                    origin: EdgeOrigin::Explicit,
+                    space_id: aid(1),
+                    namespace_id: brain_core::NamespaceId::from(1),
+                }),
+            )
+        });
+        outcome.unwrap();
+        log_capture::no_recovery_warnings(&events);
+        assert_eq!(edge_count(&db), 1);
     }
 
     /// RESTORE_MEMORY replay must reverse a soft FORGET: re-set ACTIVE and
@@ -425,7 +1255,14 @@ mod tests {
     #[test]
     fn restore_replay_reactivates_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
@@ -435,13 +1272,13 @@ mod tests {
         db.apply(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft)),
+            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
         )
         .unwrap();
         db.apply(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3)),
+            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
         )
         .unwrap();
 
@@ -467,7 +1304,7 @@ mod tests {
         db.apply(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3)),
+            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
         )
         .unwrap();
         check_active(&db);
@@ -479,7 +1316,14 @@ mod tests {
     #[test]
     fn restore_replay_leaves_hard_forgotten_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
@@ -487,14 +1331,14 @@ mod tests {
         db.apply(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard)),
+            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard, 1)),
         )
         .unwrap();
 
         db.apply(
             3,
             TS + 2,
-            &WalPayload::RestoreMemory(restore_payload(id, 3)),
+            &WalPayload::RestoreMemory(restore_payload(id, 3, 1)),
         )
         .unwrap();
 
@@ -514,16 +1358,12 @@ mod tests {
     /// `apply_encode` doesn't rebuild these derived tables, so we stand them
     /// up directly to exercise the hard-forget purge path.
     fn seed_artifact(db: &MetadataDb, id: MemoryId) {
-        let key = id.to_be_bytes();
+        use crate::tables::memory_payload as payload;
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut a = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).unwrap();
-            a.insert(&key, "{}").unwrap();
-        }
-        {
-            let mut v = wtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            v.insert(&key, [1u8, 2, 3, 4].as_slice()).unwrap();
-        }
+        let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
+        let keys = db.subject_keys();
+        payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}").unwrap();
+        payload::put_vector_keyed(&wtxn, keys, &keying, id, &[1u8, 2, 3, 4]).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -535,7 +1375,14 @@ mod tests {
     #[test]
     fn soft_forget_deactivates_without_hard_flag() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
@@ -545,7 +1392,7 @@ mod tests {
         db.apply(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft)),
+            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1)),
         )
         .unwrap();
 
@@ -593,7 +1440,14 @@ mod tests {
     #[test]
     fn hard_forget_sets_flag_and_purges_recoverable_data() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let key = id.to_be_bytes();
@@ -603,7 +1457,7 @@ mod tests {
         db.apply(
             2,
             TS + 5,
-            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard)),
+            &WalPayload::Forget(forget_payload(id, 2, ForgetMode::Hard, 1)),
         )
         .unwrap();
 
@@ -648,15 +1502,26 @@ mod tests {
     fn forget_replay_is_idempotent() {
         for mode in [ForgetMode::Soft, ForgetMode::Hard] {
             let dir = tempfile::tempdir().unwrap();
-            let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+            let db = MetadataDb::open(db_path(&dir))
+                .unwrap()
+                .with_entity_keys(std::sync::Arc::new(
+                    crate::tables::entity_mention::fixture_entity_keys(),
+                ))
+                .with_space_keys(std::sync::Arc::new(
+                    crate::registry::keys::InMemorySpaceKeys::new(),
+                ));
             let enc = sample_encode(1, 1);
             let id = enc.memory_id;
             let key = id.to_be_bytes();
             db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
             seed_artifact(&db, id);
 
-            db.apply(2, TS + 7, &WalPayload::Forget(forget_payload(id, 2, mode)))
-                .unwrap();
+            db.apply(
+                2,
+                TS + 7,
+                &WalPayload::Forget(forget_payload(id, 2, mode, 1)),
+            )
+            .unwrap();
             let once = {
                 let rtxn = db.read_txn().unwrap();
                 rtxn.open_table(MEMORIES_TABLE)
@@ -668,8 +1533,12 @@ mod tests {
             };
 
             // Replay the identical record.
-            db.apply(2, TS + 7, &WalPayload::Forget(forget_payload(id, 2, mode)))
-                .unwrap();
+            db.apply(
+                2,
+                TS + 7,
+                &WalPayload::Forget(forget_payload(id, 2, mode, 1)),
+            )
+            .unwrap();
             let twice = {
                 let rtxn = db.read_txn().unwrap();
                 rtxn.open_table(MEMORIES_TABLE)
@@ -729,6 +1598,7 @@ mod tests {
         forget_lsn: u64,
         forget_ts: u64,
         forget_byte: u8,
+        owner_byte: u8,
     }
 
     fn text_present(db: &MetadataDb, id: MemoryId) -> bool {
@@ -869,7 +1739,14 @@ mod tests {
             // next checkpoint captured any FORGET.
             let mut cases: Vec<ForgetCase> = Vec::with_capacity(n);
             {
-                let mut db = MetadataDb::open(&path).unwrap();
+                let db = MetadataDb::open(&path)
+                    .unwrap()
+                    .with_entity_keys(std::sync::Arc::new(
+                        crate::tables::entity_mention::fixture_entity_keys(),
+                    ))
+                    .with_space_keys(std::sync::Arc::new(
+                        crate::registry::keys::InMemorySpaceKeys::new(),
+                    ));
                 for i in 0..n {
                     let slot = (i as u64) + 1;
                     let byte = (i as u8) + 1;
@@ -887,6 +1764,7 @@ mod tests {
                         // Offset well past the ENCODE request bytes so the
                         // FORGET idempotency rows never clobber ENCODE rows.
                         forget_byte: 100 + i as u8,
+                        owner_byte: byte,
                     });
                 }
                 // db dropped here → crash before checkpoint.
@@ -902,7 +1780,14 @@ mod tests {
 
             // ---- Phase 2: recovery. Reopen the same redb file and replay
             // the FORGET WAL records through the recovery sink.
-            let mut db = MetadataDb::open(&path).unwrap();
+            let mut db = MetadataDb::open(&path)
+                .unwrap()
+                .with_entity_keys(std::sync::Arc::new(
+                    crate::tables::entity_mention::fixture_entity_keys(),
+                ))
+                .with_space_keys(std::sync::Arc::new(
+                    crate::registry::keys::InMemorySpaceKeys::new(),
+                ));
             let replay = |db: &mut MetadataDb| {
                 for &idx in &order {
                     let c = &cases[idx];
@@ -914,7 +1799,12 @@ mod tests {
                     db.apply(
                         c.forget_lsn,
                         c.forget_ts,
-                        &WalPayload::Forget(forget_payload(c.id, c.forget_byte, mode)),
+                        &WalPayload::Forget(forget_payload(
+                            c.id,
+                            c.forget_byte,
+                            mode,
+                            c.owner_byte,
+                        )),
                     )
                     .unwrap();
                 }
@@ -943,23 +1833,37 @@ mod tests {
         let id = enc.memory_id;
         let key = id.to_be_bytes();
         {
-            let mut db = MetadataDb::open(&path).unwrap();
+            let db = MetadataDb::open(&path)
+                .unwrap()
+                .with_entity_keys(std::sync::Arc::new(
+                    crate::tables::entity_mention::fixture_entity_keys(),
+                ))
+                .with_space_keys(std::sync::Arc::new(
+                    crate::registry::keys::InMemorySpaceKeys::new(),
+                ));
             db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
             seed_artifact(&db, id);
             // crash before checkpoint
         }
 
-        let mut db = MetadataDb::open(&path).unwrap();
+        let db = MetadataDb::open(&path)
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         db.apply(
             2,
             TS + 1,
-            &WalPayload::Forget(forget_payload(id, 100, ForgetMode::Soft)),
+            &WalPayload::Forget(forget_payload(id, 100, ForgetMode::Soft, 1)),
         )
         .unwrap();
         db.apply(
             3,
             TS + 2,
-            &WalPayload::Forget(forget_payload(id, 101, ForgetMode::Hard)),
+            &WalPayload::Forget(forget_payload(id, 101, ForgetMode::Hard, 1)),
         )
         .unwrap();
 
@@ -994,7 +1898,14 @@ mod tests {
     #[test]
     fn link_writes_both_edge_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         db.apply(
             1,
             TS,
@@ -1004,6 +1915,8 @@ mod tests {
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.9,
                 origin: EdgeOrigin::Explicit,
+                space_id: brain_core::SpaceId::default(),
+                namespace_id: brain_core::NamespaceId::SYSTEM,
             }),
         )
         .unwrap();
@@ -1018,7 +1931,14 @@ mod tests {
     #[test]
     fn unlink_removes_both_edges() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let src = brain_core::NodeRef::Memory(mid(1, 1));
         let tgt = brain_core::NodeRef::Memory(mid(2, 1));
         db.apply(
@@ -1030,6 +1950,8 @@ mod tests {
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 weight: 0.9,
                 origin: EdgeOrigin::Explicit,
+                space_id: brain_core::SpaceId::default(),
+                namespace_id: brain_core::NamespaceId::SYSTEM,
             }),
         )
         .unwrap();
@@ -1041,6 +1963,8 @@ mod tests {
                 target: tgt,
                 edge_kind: brain_core::EdgeKindRef::Builtin(EdgeKind::Caused),
                 edge_seq: 0,
+                space_id: brain_core::SpaceId::default(),
+                namespace_id: brain_core::NamespaceId::SYSTEM,
             }),
         )
         .unwrap();
@@ -1069,7 +1993,14 @@ mod tests {
     #[test]
     fn reclaim_advances_slot_version_and_deletes_memory() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(5, 5);
         let memory_id = enc.memory_id;
         let slot_id = memory_id.slot();
@@ -1118,17 +2049,40 @@ mod tests {
     fn consolidate_inserts_new_memory() {
         use brain_storage::wal::payload::ConsolidatePayload;
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let new_id = mid(100, 1);
+        // A CONSOLIDATE seals at the PRODUCER under the space-level payload
+        // key; the summary names no subject, and that absence is the statement.
+        let keys_c = crate::tables::entity_mention::fixture_entity_keys();
+        let sealed_c = crate::recovery::memory::seal_consolidate_payloads(
+            Some(&keys_c as &dyn crate::tables::entity_mention::SubjectDataKeys),
+            crate::RowScope::from_bytes(1, aid(1).into()),
+            new_id,
+            "consolidated summary",
+            &vec![0.0; brain_core::VECTOR_DIM],
+        )
+        .expect("the fixture key source holds the space-level payload key");
         db.apply(
             1,
             TS,
             &WalPayload::Consolidate(ConsolidatePayload {
                 new_memory_id: new_id,
+                namespace_id: brain_core::NamespaceId::from(1),
+                space_id: aid(1),
                 source_memory_ids: vec![mid(1, 1), mid(2, 1)],
-                text: "consolidated summary".to_string(),
-                vector: vec![0.0; 384],
+                sealed_text: sealed_c.sealed_text.clone(),
+                text_len: sealed_c.text_len,
+                sealed_vector: sealed_c.sealed_vector.clone(),
+                vector_dims: sealed_c.vector_dims,
                 embedding_model_fp: [0xCC; 16],
+                tier: brain_core::TrustTier::Observed as u8,
             }),
         )
         .unwrap();
@@ -1150,7 +2104,14 @@ mod tests {
     #[test]
     fn update_kind_changes_memory_kind() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
@@ -1178,7 +2139,14 @@ mod tests {
     #[test]
     fn update_session_changes_memory_session() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
@@ -1203,24 +2171,113 @@ mod tests {
         assert_eq!(m.session_id, 999);
     }
 
+    fn timeline_keys(db: &MetadataDb) -> Vec<Vec<u8>> {
+        let rtxn = db.read_txn().unwrap();
+        let t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+        t.iter()
+            .unwrap()
+            .map(|r| r.unwrap().0.value().to_vec())
+            .collect()
+    }
+
+    // The timeline index files a memory under its current session: a session
+    // move leaves exactly one entry, under the new session, and a later forget
+    // erases it.
+    #[test]
+    fn update_session_refiles_timeline_and_forget_then_erases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        assert_eq!(timeline_keys(&db).len(), 1, "encode files one entry");
+        assert_eq!(
+            u64::from_be_bytes(timeline_keys(&db)[0][28..36].try_into().unwrap()),
+            42,
+            "filed under the encode's session"
+        );
+
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::UpdateSession(UpdateSessionPayload {
+                memory_id: id,
+                new_session_id: SessionId(999),
+            }),
+        )
+        .unwrap();
+
+        let keys = timeline_keys(&db);
+        assert_eq!(
+            keys.len(),
+            1,
+            "a session move refiles, it does not duplicate"
+        );
+        assert_eq!(
+            u64::from_be_bytes(keys[0][28..36].try_into().unwrap()),
+            999,
+            "filed under the new session"
+        );
+
+        db.apply(
+            3,
+            TS + 2,
+            &WalPayload::Forget(forget_payload(id, 1, ForgetMode::Soft, 1)),
+        )
+        .unwrap();
+        assert!(
+            timeline_keys(&db).is_empty(),
+            "a forgotten memory holds no timeline entry"
+        );
+    }
+
     // ---------- MigrateEmbedding ----------
 
     #[test]
     fn migrate_embedding_changes_memory_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let enc = sample_encode(1, 1);
         let id = enc.memory_id;
         let new_fp = [0x99; 16];
+        // The record's scope and subject must match the row `sample_encode`
+        // landed, or the tenant wall skips the migration rather than applying it.
+        let keys_m = crate::tables::entity_mention::fixture_entity_keys();
+        let sealed_m = crate::recovery::memory::seal_migrate_vector(
+            Some(&keys_m as &dyn crate::tables::entity_mention::SubjectDataKeys),
+            crate::RowScope::from_bytes(1, aid(1).into()),
+            id,
+            None,
+            &vec![0.0; brain_core::VECTOR_DIM],
+        )
+        .expect("the fixture key source holds the space-level payload key");
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
         db.apply(
             2,
             TS + 1,
             &WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
                 memory_id: id,
+                namespace_id: brain_core::NamespaceId::from(1),
+                space_id: aid(1),
+                subject: None,
                 old_fingerprint: [1; 16],
                 new_fingerprint: new_fp,
-                new_vector: vec![0.0; 384],
+                sealed_vector: sealed_m.sealed_vector.clone(),
+                vector_dims: sealed_m.vector_dims,
             }),
         )
         .unwrap();
@@ -1241,7 +2298,14 @@ mod tests {
     #[test]
     fn checkpoint_end_writes_meta_row() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         db.apply(
             1,
             TS,
@@ -1288,7 +2352,14 @@ mod tests {
         // BEGIN and END; the BEGIN was applied before the crash, but
         // pending_checkpoints is in-memory only and didn't survive.
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         db.apply(
             1,
             TS + 5000,
@@ -1319,7 +2390,14 @@ mod tests {
     fn txn_records_are_noops_except_next_lsn() {
         use brain_core::TxnId;
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let mut tid_bytes = [0u8; 16];
         tid_bytes[15] = 0x55;
         let txn_id = TxnId::from(tid_bytes);
@@ -1355,7 +2433,14 @@ mod tests {
     #[test]
     fn next_lsn_tracks_max_seen() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         let p = sample_encode(1, 1);
         // Apply LSNs out of monotonic order: 3, 5, 4, 7, 6.
         for lsn in [3u64, 5, 4, 7, 6] {
@@ -1393,12 +2478,36 @@ mod tests {
         RelationId::from(b)
     }
 
-    fn sample_relation_link(rid_byte: u8, from: u8, to: u8) -> RelationLinkPayload {
+    /// Register the endpoints and the relation type a `RelationLink` replay
+    /// reads, then return the interned type id.
+    fn seed_relation_prereqs(
+        db: &MetadataDb,
+        endpoints: &[u8],
+        is_symmetric: bool,
+    ) -> RelationTypeId {
+        let ids: Vec<brain_core::EntityId> = endpoints.iter().copied().map(ent).collect();
+        super::relation_prereqs::register(
+            db,
+            crate::tables::scope::RowScope::from_bytes(5, <[u8; 16]>::from(aid(1))),
+            "recovery",
+            "knows",
+            brain_core::Cardinality::ManyToMany,
+            is_symmetric,
+            &ids,
+        )
+    }
+
+    fn sample_relation_link(
+        rid_byte: u8,
+        from: u8,
+        to: u8,
+        ty: RelationTypeId,
+    ) -> RelationLinkPayload {
         RelationLinkPayload {
             relation_id: relid(rid_byte),
             from: brain_core::NodeRef::Entity(ent(from)),
             to: brain_core::NodeRef::Entity(ent(to)),
-            relation_type_id: RelationTypeId::from(101),
+            relation_type_id: ty,
             chain_root: relid(rid_byte),
             confidence: 0.92,
             valid_from_unix_nanos: Some(TS),
@@ -1407,7 +2516,9 @@ mod tests {
             evidence: vec![mid(50, 1), mid(51, 1)],
             extractor_id: 7,
             is_symmetric: false,
-            properties_blob: vec![1, 2, 3],
+            sealed_properties: Vec::new(),
+            subject: None,
+            extracted_at_unix_nanos: TS,
             space_id: aid(1),
             namespace_id: brain_core::NamespaceId::from(5),
             session_id: brain_core::SessionId::from(31),
@@ -1418,8 +2529,16 @@ mod tests {
     #[test]
     fn relation_link_writes_unified_edge_plus_sidecar_plus_evidence() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
-        let p = sample_relation_link(1, 2, 3);
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3], false);
+        let p = sample_relation_link(1, 2, 3, ty);
         let rid_bytes = p.relation_id.to_bytes();
         db.apply(1, TS, &WalPayload::RelationLink(p.clone()))
             .unwrap();
@@ -1435,7 +2554,7 @@ mod tests {
         // Sidecar.
         let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
         let meta = sidecar.get(&rid_bytes).unwrap().unwrap().value();
-        assert_eq!(meta.relation_type_id, 101);
+        assert_eq!(meta.relation_type_id, ty.raw());
         // The owning namespace rides the RelationLink WAL payload, so the
         // recovered sidecar carries the real tenant (sample uses ns 5),
         // never the SYSTEM fallback.
@@ -1456,9 +2575,17 @@ mod tests {
     #[test]
     fn relation_link_symmetric_mirrors_unified_edge() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
-        let mut p = sample_relation_link(5, 7, 9);
-        p.is_symmetric = true;
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        // A relation's symmetry is the one its relation type declares.
+        let ty = seed_relation_prereqs(&db, &[7, 9], true);
+        let p = sample_relation_link(5, 7, 9, ty);
         db.apply(1, TS, &WalPayload::RelationLink(p.clone()))
             .unwrap();
 
@@ -1473,13 +2600,22 @@ mod tests {
     #[test]
     fn relation_supersede_flips_old_and_inserts_new() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
-        let old = sample_relation_link(1, 2, 3);
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3, 4], false);
+        let old = sample_relation_link(1, 2, 3, ty);
         let old_id = old.relation_id;
         db.apply(1, TS, &WalPayload::RelationLink(old.clone()))
             .unwrap();
 
-        let mut new_p = sample_relation_link(2, 2, 4);
+        let mut new_p = sample_relation_link(2, 2, 4, ty);
+        new_p.extracted_at_unix_nanos = TS + 1_000;
         new_p.supersedes = Some(old_id);
         new_p.chain_root = old_id;
         let new_id = new_p.relation_id;
@@ -1510,8 +2646,16 @@ mod tests {
     #[test]
     fn relation_tombstone_flips_sidecar_bits_but_keeps_edge() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
-        let p = sample_relation_link(1, 2, 3);
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3], false);
+        let p = sample_relation_link(1, 2, 3, ty);
         let rid_bytes = p.relation_id.to_bytes();
         db.apply(1, TS, &WalPayload::RelationLink(p.clone()))
             .unwrap();
@@ -1523,7 +2667,8 @@ mod tests {
                 relation_id: p.relation_id,
                 reason: "test".into(),
                 at_unix_nanos: TS + 2_000,
-                space_id: aid(9),
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(5),
             }),
         )
         .unwrap();
@@ -1541,37 +2686,254 @@ mod tests {
     }
 
     #[test]
-    fn relation_tombstone_for_missing_sidecar_errors_corruption() {
+    fn relation_tombstone_for_missing_sidecar_is_skipped_not_fatal() {
+        // A tombstone naming a relation the write path refused writes
+        // nothing and does not fail the boot. The record is journalled
+        // before the apply rules on it, so refusing to come up here would
+        // retire the shard on every boot over a request the API answered
+        // correctly.
         let dir = tempfile::tempdir().unwrap();
-        let mut db = MetadataDb::open(db_path(&dir)).unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
         // RELATION_METADATA_TABLE is created lazily on first write.
         // Seed an unrelated relation so the table exists, then issue
         // a tombstone against an id we never wrote.
+        let ty = seed_relation_prereqs(&db, &[2, 3], false);
+        let live = sample_relation_link(1, 2, 3, ty);
+        let live_id = live.relation_id;
+        db.apply(1, TS, &WalPayload::RelationLink(live)).unwrap();
+
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::RelationTombstone(RelationTombstonePayload {
+                relation_id: relid(99),
+                reason: "ghost".into(),
+                at_unix_nanos: TS + 1,
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(5),
+            }),
+        )
+        .expect("a refused tombstone must not fail the boot");
+
+        let rtxn = db.read_txn().unwrap();
+        let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+        assert!(
+            sidecar.get(&relid(99).to_bytes()).unwrap().is_none(),
+            "replay must not invent a row for the relation the write path refused",
+        );
+        let live_meta = sidecar.get(&live_id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(
+            live_meta.tombstoned, 0,
+            "and must not retire some other relation instead",
+        );
+        assert_eq!(live_meta.is_current, 1);
+    }
+
+    #[test]
+    fn relation_tombstone_keeps_the_timestamp_of_the_tombstone_that_retired_it() {
+        // Replay converges on the live path's idempotency: a second
+        // tombstone over an already-retired relation leaves the first
+        // tombstone's timestamp in place.
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3], false);
+        let p = sample_relation_link(1, 2, 3, ty);
+        let rid = p.relation_id;
+        db.apply(1, TS, &WalPayload::RelationLink(p)).unwrap();
+
+        for (lsn, at) in [(2u64, TS + 2_000), (3, TS + 9_000)] {
+            db.apply(
+                lsn,
+                at,
+                &WalPayload::RelationTombstone(RelationTombstonePayload {
+                    relation_id: rid,
+                    reason: "stale".into(),
+                    at_unix_nanos: at,
+                    space_id: aid(1),
+                    namespace_id: brain_core::NamespaceId::from(5),
+                }),
+            )
+            .unwrap();
+        }
+
+        let rtxn = db.read_txn().unwrap();
+        let meta = rtxn
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(&rid.to_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(meta.tombstoned, 1);
+        assert_eq!(meta.tombstoned_at_unix_nanos, Some(TS + 2_000));
+    }
+
+    #[test]
+    fn relation_supersede_for_missing_sidecar_is_skipped_not_fatal() {
+        // The retired row was never created — the write path refused the
+        // supersession. Replay writes neither row and the boot completes.
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3, 4], false);
+        // Seed one live relation so the sidecar table exists.
         db.apply(
             1,
             TS,
-            &WalPayload::RelationLink(sample_relation_link(1, 2, 3)),
+            &WalPayload::RelationLink(sample_relation_link(1, 2, 3, ty)),
         )
         .unwrap();
 
-        let err = db
-            .apply(
-                2,
-                TS + 1,
-                &WalPayload::RelationTombstone(RelationTombstonePayload {
-                    relation_id: relid(99),
-                    reason: "ghost".into(),
-                    at_unix_nanos: TS + 1,
-                    space_id: aid(9),
-                }),
-            )
-            .unwrap_err();
+        let mut new_p = sample_relation_link(7, 2, 4, ty);
+        new_p.supersedes = Some(relid(99));
+        new_p.chain_root = relid(99);
+        let new_id = new_p.relation_id;
+
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::RelationSupersede(RelationSupersedePayload {
+                old_relation_id: relid(99),
+                new: new_p,
+            }),
+        )
+        .expect("a refused supersede must not fail the boot");
+
+        let rtxn = db.read_txn().unwrap();
+        let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
         assert!(
-            matches!(
-                err,
-                brain_storage::recovery::MetadataSinkError::Corruption(_)
-            ),
-            "expected Corruption, got {err:?}"
+            sidecar.get(&new_id.to_bytes()).unwrap().is_none(),
+            "replay must not insert the replacement the write path refused",
+        );
+        assert!(sidecar.get(&relid(99).to_bytes()).unwrap().is_none());
+    }
+
+    #[test]
+    fn relation_supersede_over_a_tombstoned_row_is_skipped_not_fatal() {
+        // The live path refuses a supersession of a tombstoned relation.
+        // Replay refuses it the same way instead of resurrecting the chain.
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3, 4], false);
+        let old = sample_relation_link(1, 2, 3, ty);
+        let old_id = old.relation_id;
+        db.apply(1, TS, &WalPayload::RelationLink(old)).unwrap();
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::RelationTombstone(RelationTombstonePayload {
+                relation_id: old_id,
+                reason: "stale".into(),
+                at_unix_nanos: TS + 1,
+                space_id: aid(1),
+                namespace_id: brain_core::NamespaceId::from(5),
+            }),
+        )
+        .unwrap();
+
+        let mut new_p = sample_relation_link(8, 2, 4, ty);
+        new_p.supersedes = Some(old_id);
+        new_p.chain_root = old_id;
+        let new_id = new_p.relation_id;
+        db.apply(
+            3,
+            TS + 2,
+            &WalPayload::RelationSupersede(RelationSupersedePayload {
+                old_relation_id: old_id,
+                new: new_p,
+            }),
+        )
+        .expect("a refused supersede must not fail the boot");
+
+        let rtxn = db.read_txn().unwrap();
+        let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+        assert!(
+            sidecar.get(&new_id.to_bytes()).unwrap().is_none(),
+            "replay must not insert the replacement the write path refused",
+        );
+        let old_meta = sidecar.get(&old_id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(old_meta.tombstoned, 1);
+        assert_eq!(
+            old_meta.superseded_by_bytes, None,
+            "the tombstoned row keeps no successor",
         );
     }
+
+    #[test]
+    fn relation_supersede_from_a_foreign_scope_is_skipped_not_fatal() {
+        // The replacement payload carries the scope the write ran under, so
+        // replay re-runs the tenant wall: a supersession of a row another
+        // tenant owns writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let ty = seed_relation_prereqs(&db, &[2, 3, 4], false);
+        let old = sample_relation_link(1, 2, 3, ty);
+        let old_id = old.relation_id;
+        db.apply(1, TS, &WalPayload::RelationLink(old)).unwrap();
+
+        let mut new_p = sample_relation_link(9, 2, 4, ty);
+        new_p.namespace_id = brain_core::NamespaceId::from(6);
+        new_p.supersedes = Some(old_id);
+        new_p.chain_root = old_id;
+        let new_id = new_p.relation_id;
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::RelationSupersede(RelationSupersedePayload {
+                old_relation_id: old_id,
+                new: new_p,
+            }),
+        )
+        .expect("a refused supersede must not fail the boot");
+
+        let rtxn = db.read_txn().unwrap();
+        let sidecar = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+        assert!(sidecar.get(&new_id.to_bytes()).unwrap().is_none());
+        let old_meta = sidecar.get(&old_id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(old_meta.is_current, 1, "the owner's row is untouched");
+        assert_eq!(old_meta.superseded_by_bytes, None);
+    }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

@@ -14,8 +14,8 @@
 //!   contend the cache mutex.
 //!
 //! Wraps any [`Dispatcher`]. Implements `Dispatcher` itself, so
-//! it composes cleanly: `CachingDispatcher<CpuDispatcher>` is what a
-//! shard holds; ops see only the trait.
+//! it composes cleanly: a `CachingDispatcher` over the configured
+//! endpoint's dispatcher is what a shard holds; ops see only the trait.
 //!
 //! The query side is cached under the caller's own text, not under
 //! whatever the provider sends to its model. A provider that marks a query
@@ -40,10 +40,10 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use tracing::Instrument as _;
 
-use crate::dispatcher::cpu::{EmbedBatchFuture, EmbedFuture};
+use crate::dispatcher::surface::{EmbedBatchFuture, EmbedFuture};
 use crate::dispatcher::Dispatcher;
 use crate::fingerprint::{cache_key, EmbedRole};
-use crate::model::VECTOR_DIM;
+use crate::vector::VECTOR_DIM;
 
 /// One LRU entry.
 #[derive(Clone, Copy, Debug)]
@@ -653,10 +653,20 @@ mod tests {
         struct Failing;
         impl Dispatcher for Failing {
             fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-                Box::pin(async { Err(EmbedError::TokenizationFailed("nope".to_owned())) })
+                Box::pin(async {
+                    Err(EmbedError::ProviderTransport {
+                        provider: "failing",
+                        detail: "nope".to_owned(),
+                    })
+                })
             }
             fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-                Box::pin(async { Err(EmbedError::TokenizationFailed("nope".to_owned())) })
+                Box::pin(async {
+                    Err(EmbedError::ProviderTransport {
+                        provider: "failing",
+                        detail: "nope".to_owned(),
+                    })
+                })
             }
             fn query_prefix(&self) -> &str {
                 ""
@@ -688,7 +698,7 @@ mod tests {
 
     #[test]
     fn an_entry_costs_the_vector_the_fingerprint_the_key_and_the_links() {
-        // 384 f32s and a 16-byte fingerprint is what a row stores; the key and
+        // 1024 f32s and a 16-byte fingerprint is what a row stores; the key and
         // the LRU's own bookkeeping are what holding it costs on top.
         assert_eq!(
             ENTRY_BYTES,

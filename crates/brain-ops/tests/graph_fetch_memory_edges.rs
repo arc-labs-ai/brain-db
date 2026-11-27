@@ -89,13 +89,13 @@ fn build_fixture() -> Fixture {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open metadata"));
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     // The context keeps paths into the tempdir; hold it for the process.
@@ -104,16 +104,25 @@ fn build_fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// The shard store holds the namespace registry; nothing a tenant owns.
     fn intern_namespace(&self, name: &str) {
         let wtxn = self.metadata.write_txn().expect("write txn");
         brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0).expect("intern");
         wtxn.commit().expect("commit");
     }
 
+    /// The store the caller's rows live in — edges, texts and memory rows all
+    /// belong to one tenant, and GRAPH_FETCH resolves this store to read
+    /// them. Seeding the shard store instead leaves every fetch empty.
+    fn tenant(&self) -> brain_planner::SharedMetadataDb {
+        brain_ops::test_support::tenant_store_named(&self.ctx, "acme")
+    }
+
     /// Write one edge row straight into the unified edge tables. Symmetric
     /// builtin kinds auto-mirror inside `link`, exactly as the workers see.
     fn link_edge(&self, from: NodeRef, kind: EdgeKindRef, to: NodeRef) {
-        let wtxn = self.metadata.write_txn().expect("write txn");
+        let tenant = self.tenant();
+        let wtxn = tenant.write_txn().expect("write txn");
         {
             let mut e = wtxn.open_table(EDGES_TABLE).expect("edges");
             let mut r = wtxn.open_table(EDGES_REVERSE_TABLE).expect("edges_reverse");
@@ -129,12 +138,15 @@ impl Fixture {
     }
 
     fn put_text(&self, id: MemoryId, text: &str) {
-        let wtxn = self.metadata.write_txn().expect("write txn");
-        {
-            let mut t = wtxn.open_table(TEXTS_TABLE).expect("texts");
-            t.insert(&id.to_be_bytes(), text.as_bytes())
-                .expect("insert");
-        }
+        let tenant = self.tenant();
+        let wtxn = tenant.write_txn().expect("write txn");
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            tenant.subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .expect("insert");
         wtxn.commit().expect("commit");
     }
 
@@ -150,7 +162,8 @@ impl Fixture {
                 .expect("namespace lookup")
                 .expect("acme interned")
         };
-        let wtxn = self.metadata.write_txn().expect("write txn");
+        let tenant = self.tenant();
+        let wtxn = tenant.write_txn().expect("write txn");
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).expect("memories");
             let row = MemoryMetadata::new_active(
@@ -160,6 +173,8 @@ impl Fixture {
                 brain_core::SessionId::DEFAULT,
                 0,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 brain_core::MemoryKind::Episodic,
                 [0xAB; 16],
                 1.0,
@@ -178,7 +193,7 @@ fn caller() -> RequestCaller {
     RequestCaller::from_scope(
         brain_core::SpaceId(uuid::Uuid::from_bytes(SPACE)),
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         "acme".to_string(),
         brain_metadata::api_keys::bits::FULL,
     )

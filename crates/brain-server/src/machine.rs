@@ -20,7 +20,7 @@
 //! What the budget bounds is derivation's *in-flight* bytes — prompt, response
 //! schema and response buffer held while an LLM call is outstanding — not
 //! stored data. Stored data is cheap by comparison (a memory is ~82 KB on disk
-//! and 7 vectors of 384 f32s, ~10 KB resident) and is already bounded by the
+//! and 7 vectors of 1024 f32s, ~28 KB resident) and is already bounded by the
 //! arena and the index configuration.
 
 /// The share of the sensed ceiling that derivation may hold in flight.
@@ -140,7 +140,7 @@ pub fn configure_embed_passes(passes: usize) -> bool {
 /// once for the process and every shard holds the same `Arc`, so there is one
 /// cache however many shards read it.
 ///
-/// The cache holds a 384-dimensional vector and the fingerprint of the model
+/// The cache holds a 1024-dimensional vector and the fingerprint of the model
 /// that produced it per cued text, and it reaches the share only when that
 /// many distinct cues have been embedded — at which point the memory is
 /// buying hit rate on a forward pass measured in tens of milliseconds. Below
@@ -151,14 +151,13 @@ pub const EMBED_CACHE_MEMORY_PERCENT: u64 = 5;
 ///
 /// 4 MiB holds a few thousand vectors. Below a cache that can span one
 /// request's cues the hit rate collapses to zero and every repeat pays the
-/// forward pass again, so the floor wins over a share that rounds towards
-/// nothing.
+/// endpoint's round trip again — and its tokens — so the floor wins over a
+/// share that rounds towards nothing.
 pub const MIN_EMBED_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The machine-derived memory shares cannot promise more than the machine has.
 ///
 /// Forty-five percent in total, leaving the HNSW graphs, the write arena, the
-/// embedding weights (~130 MiB, loaded once for the whole process), the
 /// classifier weights (~582 MiB, loaded once *per shard*), the request path
 /// and the allocator's own slack the remaining fifty-five. The assertion is
 /// here so that raising any one share has to be argued against the others at
@@ -311,8 +310,8 @@ pub fn embed_cache_for(available_bytes: Option<u64>) -> u64 {
         .max(MIN_EMBED_CACHE_BYTES)
 }
 
-/// The environment variable that decides how wide one embedding forward pass
-/// fans out.
+/// The environment variable that decides how wide one in-process model's
+/// forward pass fans out.
 ///
 /// Rayon and candle both read this name, and that shared reading is the whole
 /// mechanism: candle's `get_num_threads` consults it and otherwise falls back
@@ -321,45 +320,51 @@ pub fn embed_cache_for(available_bytes: Option<u64>) -> u64 {
 /// without an explicit width reads the same name. Setting it once therefore
 /// aims both consumers at one number instead of leaving each to guess from the
 /// machine.
-const EMBED_THREADS_ENV: &str = "RAYON_NUM_THREADS";
+const MODEL_THREADS_ENV: &str = "RAYON_NUM_THREADS";
 
-/// Settle how wide one embedding forward pass may fan out, for this process.
+/// Settle how wide one in-process model's forward pass may fan out, for this
+/// process.
+///
+/// The models are the extractor pipeline's classifier and, where it is
+/// enabled, the cross-encoder reranker. Both run on the shard's own blocking
+/// thread while every other shard does the same.
 ///
 /// Returns the width it settled on, so the caller can log what the process
 /// will run with.
 ///
-/// Must be called before the embedding model loads and before any shard
-/// spawns. Two things read the variable after this point and neither re-reads
-/// it: a rayon pool fixes its width when it is built, and the per-shard
-/// intra-op pool is built on first use inside a shard. Writing it later would
-/// leave pools already built at the host's core count. It is also the only
-/// write to the process environment, and it happens while the process is still
+/// Must be called before any model loads and before any shard spawns. Two
+/// things read the variable after this point and neither re-reads it: a rayon
+/// pool fixes its width when it is built, and the per-shard intra-op pool is
+/// built on first use inside a shard. Writing it later would leave pools
+/// already built at the host's core count. It is also the only write to the
+/// process environment, and it happens while the process is still
 /// single-threaded, so no thread can be reading the variable as it changes.
-pub fn install_embed_thread_width(shards: usize) -> usize {
-    let width = embed_thread_width_for(
+pub fn install_model_thread_width(shards: usize) -> usize {
+    let width = model_thread_width_for(
         std::thread::available_parallelism()
             .ok()
             .map(std::num::NonZeroUsize::get),
         shards,
     );
-    std::env::set_var(EMBED_THREADS_ENV, width.to_string());
+    std::env::set_var(MODEL_THREADS_ENV, width.to_string());
     width
 }
 
-/// How many threads one embedding forward pass may use, given the cores this
-/// machine has and the shards that divide them.
+/// How many threads one in-process model's forward pass may use, given the
+/// cores this machine has and the shards that divide them.
 ///
-/// A shard embeds on its own blocking thread while every other shard does the
-/// same, so the cores a single forward pass may claim are the machine's cores
-/// divided by the shards competing for them — not the machine's cores, which
-/// is what both rayon and candle assume when nobody tells them otherwise.
+/// A shard runs its model on its own blocking thread while every other shard
+/// does the same, so the cores a single forward pass may claim are the
+/// machine's cores divided by the shards competing for them — not the
+/// machine's cores, which is what both rayon and candle assume when nobody
+/// tells them otherwise.
 ///
-/// Measured on 10 cores, one shard, ENCODE through the real dispatch path, as
-/// the rayon pool width and candle's matmul split were varied independently:
-/// 10 and 10 gave a p50 of 46.0 ms, 10 and 1 gave 26.4 ms, 1 and 10 gave
-/// 30.2 ms, and 1 and 1 gave 20.7 ms. Narrowing either half alone leaves most
-/// of the difference unclaimed, which is why one variable that both halves
-/// read is the mechanism rather than two settings that can disagree.
+/// Measured on 10 cores, one shard, as the rayon pool width and candle's
+/// matmul split were varied independently: 10 and 10 gave a p50 of 46.0 ms,
+/// 10 and 1 gave 26.4 ms, 1 and 10 gave 30.2 ms, and 1 and 1 gave 20.7 ms.
+/// Narrowing either half alone leaves most of the difference unclaimed, which
+/// is why one variable that both halves read is the mechanism rather than two
+/// settings that can disagree.
 ///
 /// The result tracks the deployment, and is not a figure that holds
 /// everywhere: it is 1 at the default shard count of one per core less one,
@@ -370,7 +375,7 @@ pub fn install_embed_thread_width(shards: usize) -> usize {
 /// that shows up in a measurement, while one that is wider than the shards
 /// allow costs the oversubscription this rule exists to remove.
 #[must_use]
-pub fn embed_thread_width_for(cores: Option<usize>, shards: usize) -> usize {
+pub fn model_thread_width_for(cores: Option<usize>, shards: usize) -> usize {
     // A shard count of zero is not something anyone can run, but it is a
     // number this function can be handed, and dividing by it would abort the
     // process at the moment it is trying to be careful about cores.
@@ -1373,44 +1378,44 @@ mod tests {
     #[test]
     fn one_forward_pass_gets_the_cores_its_shard_is_not_sharing() {
         // Fewer shards than cores: each pass may use the slice left over.
-        assert_eq!(embed_thread_width_for(Some(10), 2), 5);
-        assert_eq!(embed_thread_width_for(Some(10), 4), 2);
+        assert_eq!(model_thread_width_for(Some(10), 2), 5);
+        assert_eq!(model_thread_width_for(Some(10), 4), 2);
     }
 
     #[test]
     fn the_default_shard_count_leaves_one_core_per_pass() {
         // One shard per core less one is what an unpinned deployment sizes
         // itself to, and it is the shape production runs in.
-        assert_eq!(embed_thread_width_for(Some(10), 9), 1);
-        assert_eq!(embed_thread_width_for(Some(64), 63), 1);
+        assert_eq!(model_thread_width_for(Some(10), 9), 1);
+        assert_eq!(model_thread_width_for(Some(64), 63), 1);
     }
 
     #[test]
     fn a_shard_per_core_leaves_one_core_per_pass() {
-        assert_eq!(embed_thread_width_for(Some(10), 10), 1);
+        assert_eq!(model_thread_width_for(Some(10), 10), 1);
     }
 
     #[test]
     fn more_shards_than_cores_still_leaves_a_thread_to_run_on() {
         // Oversubscribed by shard count already; a width of zero would leave
         // no thread to embed on at all.
-        assert_eq!(embed_thread_width_for(Some(4), 10), 1);
-        assert_eq!(embed_thread_width_for(Some(1), 9), 1);
+        assert_eq!(model_thread_width_for(Some(4), 10), 1);
+        assert_eq!(model_thread_width_for(Some(1), 9), 1);
     }
 
     #[test]
     fn a_single_core_machine_runs_one_thread_wide() {
-        assert_eq!(embed_thread_width_for(Some(1), 1), 1);
+        assert_eq!(model_thread_width_for(Some(1), 1), 1);
     }
 
     #[test]
     fn an_unreadable_core_count_takes_the_narrow_side() {
-        assert_eq!(embed_thread_width_for(None, 1), 1);
-        assert_eq!(embed_thread_width_for(None, 9), 1);
+        assert_eq!(model_thread_width_for(None, 1), 1);
+        assert_eq!(model_thread_width_for(None, 9), 1);
     }
 
     #[test]
     fn a_shard_count_of_zero_does_not_divide_by_it() {
-        assert_eq!(embed_thread_width_for(Some(10), 0), 10);
+        assert_eq!(model_thread_width_for(Some(10), 0), 10);
     }
 }

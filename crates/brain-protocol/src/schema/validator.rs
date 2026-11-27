@@ -60,6 +60,7 @@ pub enum ValidationErrorCode {
     UnresolvedTypeRef,
     PredicateKindObjectMismatch,
     RelationCardinalitySymmetricInvalid,
+    RelationHierarchyTierTooLow,
     ExtractorMissingRequired,
     ExtractorDuplicateField,
     ExtractorInvalidConfig,
@@ -589,6 +590,23 @@ fn check_relation(rel: &RelationTypeDef, entity_names: &[&str], errors: &mut Val
             source_span: None,
         });
     }
+    // A hierarchy edge changes how truth resolves for the whole namespace, so
+    // the declaration must come from a tier that is allowed to: `asserted` or
+    // `curated`. An end user's observation that "Berlin is in France" must not
+    // be able to alter contradiction semantics for every space in the tenant.
+    if let Some(tier) = rel.hierarchy {
+        if !tier.admits_hierarchy() {
+            errors.push(ValidationError {
+                code: ValidationErrorCode::RelationHierarchyTierTooLow,
+                message: format!(
+                    "relation_type {:?}: `hierarchy` requires tier asserted or curated, not {}",
+                    rel.name,
+                    tier.as_str()
+                ),
+                source_span: None,
+            });
+        }
+    }
     for prop in &rel.properties {
         check_attribute_decl(prop, &rel.name, errors);
     }
@@ -870,6 +888,7 @@ mod tests {
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -888,6 +907,7 @@ mod tests {
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -906,6 +926,7 @@ mod tests {
             kind: StatementKindAst::Fact,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -955,6 +976,7 @@ mod tests {
             kind: StatementKindAst::Preference,
             object: ObjectTypeDecl::Any,
             stateful: None,
+            volatile: false,
             description: None,
             retention: None,
         }));
@@ -977,6 +999,7 @@ mod tests {
                 kind: StatementKindAst::Fact,
                 object: ObjectTypeDecl::Any,
                 stateful: None,
+                volatile: false,
                 description: None,
                 retention: None,
             }));

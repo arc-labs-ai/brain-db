@@ -206,9 +206,7 @@ Panels:
 - **Worker errors**: `sum by (worker) (rate(brain_worker_errors_total[5m]))`.
 - **Derivation signal loss**:
   `rate(brain_extractor_apply_dropped_total[5m])` by `reason` — real items the
-  apply pass could not persist. Keep it apart from
-  `brain_extractor_schema_filtered_total`, which counts candidates dropped
-  because their type is not declared and is normal.
+  apply pass could not persist.
 - **Channel drops**: the `*_drops_total` counters across the extractor and the
   three edge workers. These mean a write succeeded and its derivation did not.
 - **Recent error details**: a logs panel, which needs Loki or Elastic.

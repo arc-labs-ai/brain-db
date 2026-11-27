@@ -1,20 +1,27 @@
 //! # brain-embed
 //!
-//! Substrate-owned embedding layer. Clients send text; the substrate
-//! runs the embedding model (BGE-small-en-v1.5 by default) and returns
-//! a 384-dim L2-normalised `f32` vector.
+//! Substrate-owned embedding layer. Clients send text; the substrate embeds
+//! it through the one endpoint the deployment configured and returns a
+//! 1024-dim L2-normalised `f32` vector for storage and retrieval.
+//!
+//! This crate owns the surface, not the transport: the `Dispatcher` trait
+//! every embedder implements, the normalisation and width every stored
+//! vector satisfies, the cue cache, the fingerprint a stored vector is
+//! stamped with, and the pass bound a shard admits against. The HTTP client
+//! that reaches an endpoint lives in `brain-llm`, which depends on this
+//! crate, so `reqwest` and `tokio` stay out of it.
 //!
 //! ## Module map
 //!
-//! - [`model`] — the inference pipeline (model load, tokenize, forward).
-//! - [`dispatcher`] — caller-facing surface (the async `Dispatcher`
-//!   trait, `CpuDispatcher`, `CachingDispatcher`).
-//! - [`config`] — `EmbedderConfig` (model path, device, dtype, warm-up).
-//! - [`fingerprint`] — `compute_fingerprint` over weights + tokenizer +
-//!   config bytes, and `compute_api_fingerprint` over the measured vector-space
-//!   identity and width of a model served over an API; used by storage to
-//!   detect cross-model bytes. Also `cache_key`, which keys the dispatcher cache on
-//!   text and retrieval role.
+//! - [`dispatcher`] — caller-facing surface (the async `Dispatcher` trait,
+//!   `CachingDispatcher`).
+//! - [`vector`] — `VECTOR_DIM` and the L2 normalisation every stored vector
+//!   passes through.
+//! - [`fingerprint`] — `compute_api_fingerprint` over the measured
+//!   vector-space identity and width of a model served over an API, and
+//!   `compute_fingerprint` over the weights, tokenizer and config bytes of a
+//!   model read from disk; used by storage to detect cross-model bytes. Also
+//!   `cache_key`, which keys the dispatcher cache on text and retrieval role.
 //! - [`passes`] — how many batches one shard may have inside its model at
 //!   once, configured from outside by the process that builds the shards.
 //! - [`error`] — `EmbedError` taxonomy.
@@ -26,23 +33,18 @@
 )]
 #![forbid(unsafe_code)]
 
-pub mod config;
 pub mod dispatcher;
 pub mod error;
 pub mod fingerprint;
-pub mod model;
 pub mod passes;
+pub mod vector;
 
-pub use config::EmbedderConfig;
 pub use dispatcher::{
-    entries_for_bytes, CacheStats, CachingDispatcher, CpuDispatcher, Dispatcher, EmbedBatchFuture,
-    EmbedFuture, BGE_QUERY_PREFIX, ENTRY_BYTES,
+    entries_for_bytes, CacheStats, CachingDispatcher, Dispatcher, EmbedBatchFuture, EmbedFuture,
+    BGE_QUERY_PREFIX, ENTRY_BYTES,
 };
 pub use error::EmbedError;
 pub use fingerprint::{
     blake3_hash_file, cache_key, compute_api_fingerprint, compute_fingerprint, EmbedRole,
 };
-pub use model::{
-    embed_batch, embed_text, encode_batch, encode_single, forward_pooled, l2_normalize_in_place,
-    matmul_split_count, ModelHandle, Tokenized, MAX_TOKEN_LENGTH, VECTOR_DIM,
-};
+pub use vector::{l2_normalize_in_place, VECTOR_DIM};

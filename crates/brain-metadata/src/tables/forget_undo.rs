@@ -69,14 +69,19 @@ pub mod outcome {
 /// The dropped-evidence fields mirror
 /// [`crate::tables::statement::EvidenceEntryRow`]; for a relation only
 /// `dropped_memory_id_bytes` is meaningful (relation evidence carries no
-/// per-entry confidence / extractor), and the other three are zero.
+/// per-entry writer / confidence / extractor), and the other four are zero.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct ForgetUndoRecord {
     /// [`record_kind`] discriminant — statement vs relation.
     pub record_kind: u8,
-    /// The forgotten memory's id — the evidence entry the cascade
-    /// stripped and the revert must re-attach.
+    /// The forgotten memory's id — half the key of the evidence entry the
+    /// cascade stripped and the revert must re-attach.
     pub dropped_memory_id_bytes: [u8; 16],
+    /// The other half: the writer that cited the forgotten memory. Restoring
+    /// an entry under the wrong writer would file one source's citation under
+    /// another's, which is a corroboration the fold would then honour. `0` for
+    /// relation evidence.
+    pub dropped_writer_key_id: u64,
     /// Dropped-entry confidence (milli). `0` for relation evidence.
     pub dropped_confidence_milli: u16,
     /// Dropped-entry timestamp. `0` for relation evidence.

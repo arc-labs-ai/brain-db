@@ -829,6 +829,114 @@ impl TryFrom<u16> for ErrorCodeWire {
     }
 }
 
+/// The one stored state a claim is in, as a read reports it.
+///
+/// A read reports a *value* only from `Current`, and a caller must still
+/// check the validity window: time eligibility is not a state and is never
+/// stored, so a lapsed lease and a future plan are both `Current` claims a
+/// read declines to report.
+///
+/// `Contested` means no claim in the cell is current — the predicate's value
+/// is disputed and every contesting claim is returned carrying this state.
+/// It is the marker a caller needs to reach `STATEMENT_RESOLVE_CONFLICT`,
+/// which names the survivor by its own statement id.
+///
+/// `Unspecified` is what a frame that does not state a claim's state decodes
+/// to. It is not a state a claim can be in, and a reader must read it as
+/// "this peer did not say" rather than as `Current`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum ClaimStateWire {
+    /// Believed, and the only state a value is reported from.
+    Current = 0,
+    /// Another claim in the cell displaced it. Kept, because the record axis
+    /// answers what was believed when.
+    Superseded = 1,
+    /// The cell's value is disputed and no claim in it is current.
+    Contested = 2,
+    /// A derived claim whose evidence set changed since it was derived, so it
+    /// is not current and is pending re-derivation.
+    Stale = 3,
+    /// A claim whose evidence is all gone: not current, not deleted,
+    /// revivable.
+    Unsupported = 4,
+    /// Withdrawn by an explicit operation naming it.
+    Retracted = 5,
+    /// Declared never to have been true, rather than to have stopped being
+    /// true. A world-time read excludes the interval instead of reporting it.
+    Voided = 6,
+    /// The peer carried no state for this claim. A claim state this build
+    /// cannot name also reads as unspecified, so the surrounding frame still
+    /// decodes and a peer one version ahead can report a state this build
+    /// does not know.
+    #[serde(other)]
+    Unspecified = 255,
+}
+
+impl Default for ClaimStateWire {
+    /// Absence of a state is `Unspecified`, never `Current`: a frame that
+    /// says nothing about a claim's currency must not be read as asserting
+    /// the claim is believed.
+    fn default() -> Self {
+        Self::Unspecified
+    }
+}
+
+impl From<brain_core::Currency> for ClaimStateWire {
+    fn from(c: brain_core::Currency) -> Self {
+        match c {
+            brain_core::Currency::Current => Self::Current,
+            brain_core::Currency::Superseded => Self::Superseded,
+            brain_core::Currency::Contested => Self::Contested,
+            brain_core::Currency::Stale => Self::Stale,
+            brain_core::Currency::Unsupported => Self::Unsupported,
+            brain_core::Currency::Retracted => Self::Retracted,
+            brain_core::Currency::Voided => Self::Voided,
+        }
+    }
+}
+
+impl ClaimStateWire {
+    /// The stored state this wire value names, or `None` when the peer named
+    /// no state. A caller that needs a state anyway must choose one itself
+    /// and say so; this conversion never invents `Current`.
+    #[must_use]
+    pub const fn to_currency(self) -> Option<brain_core::Currency> {
+        match self {
+            Self::Current => Some(brain_core::Currency::Current),
+            Self::Superseded => Some(brain_core::Currency::Superseded),
+            Self::Contested => Some(brain_core::Currency::Contested),
+            Self::Stale => Some(brain_core::Currency::Stale),
+            Self::Unsupported => Some(brain_core::Currency::Unsupported),
+            Self::Retracted => Some(brain_core::Currency::Retracted),
+            Self::Voided => Some(brain_core::Currency::Voided),
+            Self::Unspecified => None,
+        }
+    }
+
+    /// Whether a read may report a value from this state. Only `Current`
+    /// may, and the caller must still check the validity window.
+    #[must_use]
+    pub const fn reportable(self) -> bool {
+        matches!(self, Self::Current)
+    }
+
+    /// Whether this claim is one of a contested cell's disputing claims.
+    #[must_use]
+    pub const fn is_contested(self) -> bool {
+        matches!(self, Self::Contested)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,6 +1203,48 @@ mod tests {
             Ok(ErrorCategoryWire::Internal)
         );
         assert_eq!(ErrorCategoryWire::try_from(250), Err(250));
+    }
+
+    /// Every stored state a claim can be in must survive the wire, and must
+    /// survive it as itself: a state that round-trips to a different one
+    /// would let a read report a value from a claim that is not current.
+    #[test]
+    fn every_claim_state_round_trips_as_itself() {
+        let states = [
+            brain_core::Currency::Current,
+            brain_core::Currency::Superseded,
+            brain_core::Currency::Contested,
+            brain_core::Currency::Stale,
+            brain_core::Currency::Unsupported,
+            brain_core::Currency::Retracted,
+            brain_core::Currency::Voided,
+        ];
+        for state in states {
+            let wire = ClaimStateWire::from(state);
+            assert_eq!(
+                wire.to_currency(),
+                Some(state),
+                "round-trip failed for {state:?}"
+            );
+            assert_eq!(
+                wire.reportable(),
+                state == brain_core::Currency::Current,
+                "only Current may have a value reported from it"
+            );
+        }
+        let wires: std::collections::BTreeSet<u8> = states
+            .iter()
+            .map(|s| ClaimStateWire::from(*s) as u8)
+            .collect();
+        assert_eq!(
+            wires.len(),
+            states.len(),
+            "two stored states share one wire discriminant"
+        );
+        assert!(
+            !wires.contains(&(ClaimStateWire::Unspecified as u8)),
+            "no stored state may encode as `Unspecified`, which means the peer said nothing"
+        );
     }
 
     /// The committed conformance corpus pins these bytes, so changing the

@@ -64,19 +64,30 @@ pub async fn handle_admin_restore(
 
     // Peek the memory row + resolve the owning namespace in one read txn.
     let (space_id, namespace_id, is_hard, is_active, tombstoned_at) = {
-        let rtxn = ctx.executor.metadata.read_txn().map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-
-        // Resolve the caller-named namespace. A namespace that was never
+        // Resolve the caller-named namespace against the shard-level registry,
+        // which is the only store that holds one: a namespace that was never
         // interned owns no memories — read as NotFound (no tenant leak).
-        let resolved_ns = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, namespace)
-            .map_err(|e| {
+        let resolved_ns = {
+            let registry = ctx.executor.stores.shared().read_txn().map_err(|e| {
                 OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
             })?;
+            brain_metadata::namespace::namespace_lookup_by_name(&registry, namespace).map_err(
+                |e| OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string())),
+            )?
+        };
         let Some(resolved_ns) = resolved_ns else {
             return Ok(AdminRestoreOutcome::NotFound);
         };
+
+        // The row belongs to the namespace the caller NAMED, which on this
+        // admin path is not the caller's own: an operator restores on behalf
+        // of a tenant, so `caller_namespace` is the operator's. Reading the
+        // caller's store would find no row and answer `not_found` for every
+        // memory there is.
+        let owner_store = ctx.executor.stores.get(resolved_ns)?;
+        let rtxn = owner_store.read_txn().map_err(|e| {
+            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
+        })?;
 
         let t = rtxn.open_table(MEMORIES_TABLE).map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))

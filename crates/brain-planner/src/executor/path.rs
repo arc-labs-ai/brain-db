@@ -22,7 +22,7 @@ use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::TextReader;
 use brain_protocol::envelope::request::PlanState;
 
 use crate::plan::path::PathPlan;
@@ -388,7 +388,7 @@ fn run_bidirectional_bfs(
     // Open one read txn for the whole BFS — repeated `read_txn()` calls
     // are cheap but not free, and the BFS may do hundreds of lookups.
     let rtxn = ctx
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     // No edge tables to open: the convenience helpers take the read
@@ -689,15 +689,17 @@ fn hydrate_paths(
     raw: Vec<(Vec<MemoryId>, Vec<EdgeKind>, Vec<f32>)>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<Path>, ExecError> {
-    let rtxn = ctx
-        .metadata
+    let store = ctx.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let table = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let texts_table = rtxn
-        .open_table(TEXTS_TABLE)
+    // A memory's text is sealed under its own subject's data key, so a path
+    // hydration needs the key source. A store with none renders no text and
+    // refuses, rather than rendering a path with its bodies silently blank.
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut out = Vec::with_capacity(raw.len());
@@ -729,15 +731,10 @@ fn hydrate_paths(
             let node_text = if is_pending {
                 String::new()
             } else {
-                match texts_table.get(id.to_be_bytes()) {
-                    Ok(Some(g)) => std::str::from_utf8(g.value())
-                        .map_err(|e| {
-                            ExecError::Internal(format!("texts row for {id:?} is not UTF-8: {e}"))
-                        })?
-                        .to_owned(),
-                    Ok(None) => String::new(),
-                    Err(e) => return Err(ExecError::MetadataReadFailed(e.to_string())),
-                }
+                texts
+                    .get_string(id)
+                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
+                    .unwrap_or_default()
             };
             text.push(node_text);
         }
@@ -803,7 +800,7 @@ fn score_path(p: &Path, scoring: &crate::plan::path::ScoringStep) -> f32 {
 // Goal-direction heuristic: pull a semantic centroid out of the goal-
 // side endpoint memories and bias the forward-expansion order toward
 // neighbours that already point that way. Algebra mirrors HRR bundling
-// (sum + L2 normalize) operating directly in the 384-dim embedding
+// (sum + L2 normalize) operating directly in the 1024-dim embedding
 // space so we don't need a separate projection.
 // ---------------------------------------------------------------------------
 
@@ -872,22 +869,20 @@ fn collect_endpoint_text_vectors(
     endpoints: &HashSet<MemoryId>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<[f32; VECTOR_DIM]>, ExecError> {
-    let rtxn = ctx
-        .metadata
+    let store = ctx.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let table = rtxn
-        .open_table(TEXTS_TABLE)
+    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut out = Vec::with_capacity(endpoints.len());
     for &id in endpoints {
-        let row = table
-            .get(id.to_be_bytes())
+        let opened = texts
+            .get_string(id)
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let Some(guard) = row else { continue };
-        let text = match std::str::from_utf8(guard.value()) {
-            Ok(s) if !s.is_empty() => s,
+        let text = match opened {
+            Some(ref s) if !s.is_empty() => s.as_str(),
             _ => continue,
         };
         match block_on(ctx.embedder.embed(text)) {
@@ -970,24 +965,21 @@ fn neighbour_alignment_scores(
     rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
 ) -> Result<Vec<f32>, ExecError> {
-    let table = rtxn
-        .open_table(TEXTS_TABLE)
+    let store = ctx.tenant_store()?;
+    let texts = TextReader::open(rtxn, store.subject_keys(), ctx.caller_scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut scores = Vec::with_capacity(neighbours.len());
     for (_, id, _) in neighbours {
-        let row = table
-            .get(id.to_be_bytes())
+        let opened = texts
+            .get_string(*id)
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let score = match row {
-            Some(guard) => match std::str::from_utf8(guard.value()) {
-                Ok(s) if !s.is_empty() => match block_on(ctx.embedder.embed(s)) {
-                    Ok(v) => cosine_to_centroid(&v, centroid),
-                    Err(_) => 0.0,
-                },
-                _ => 0.0,
+        let score = match opened {
+            Some(s) if !s.is_empty() => match block_on(ctx.embedder.embed(&s)) {
+                Ok(v) => cosine_to_centroid(&v, centroid),
+                Err(_) => 0.0,
             },
-            None => 0.0,
+            _ => 0.0,
         };
         scores.push(score);
     }

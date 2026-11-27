@@ -423,12 +423,14 @@ fn load_overflow_entries(
     let n = over
         .memory_ids
         .len()
+        .min(over.writer_key_ids.len())
         .min(over.extractor_ids.len())
         .min(over.confidences_milli.len())
         .min(over.timestamps_unix_nanos.len());
     let entries = (0..n)
         .map(|i| EvidenceEntryRow {
             memory_id_bytes: over.memory_ids[i],
+            writer_key_id: over.writer_key_ids[i],
             confidence_milli: over.confidences_milli[i],
             timestamp_unix_nanos: over.timestamps_unix_nanos[i],
             extractor_id: over.extractor_ids[i],
@@ -479,6 +481,7 @@ fn write_statement_undo(
     let rec = ForgetUndoRecord {
         record_kind: undo_record_kind::STATEMENT,
         dropped_memory_id_bytes: entry.memory_id_bytes,
+        dropped_writer_key_id: entry.writer_key_id,
         dropped_confidence_milli: entry.confidence_milli,
         dropped_timestamp_unix_nanos: entry.timestamp_unix_nanos,
         dropped_extractor_id: entry.extractor_id,
@@ -710,6 +713,9 @@ pub fn cascade_forget_to_edges(
             let rec = ForgetUndoRecord {
                 record_kind: undo_record_kind::RELATION,
                 dropped_memory_id_bytes: mem_bytes,
+                // Relation evidence is a bare memory id list: it carries no
+                // per-entry writer, so there is none to journal.
+                dropped_writer_key_id: 0,
                 dropped_confidence_milli: 0,
                 dropped_timestamp_unix_nanos: 0,
                 dropped_extractor_id: 0,
@@ -889,12 +895,16 @@ fn revert_statement(
     } else {
         row.evidence_inline.clone()
     };
-    if !entries
-        .iter()
-        .any(|e| e.memory_id_bytes == rec.dropped_memory_id_bytes)
-    {
+    // Idempotent on the `(writer, source)` key, not on the memory alone: a
+    // memory cited by two writers is two entries, and re-attaching this
+    // writer's must not be skipped because the other writer's is present.
+    if !entries.iter().any(|e| {
+        e.memory_id_bytes == rec.dropped_memory_id_bytes
+            && e.writer_key_id == rec.dropped_writer_key_id
+    }) {
         entries.push(EvidenceEntryRow {
             memory_id_bytes: rec.dropped_memory_id_bytes,
+            writer_key_id: rec.dropped_writer_key_id,
             confidence_milli: rec.dropped_confidence_milli,
             timestamp_unix_nanos: rec.dropped_timestamp_unix_nanos,
             extractor_id: rec.dropped_extractor_id,
@@ -966,6 +976,17 @@ fn revert_statement(
         row.tombstone_reason = stmt_tombstone_reason::NOT_TOMBSTONED;
         row.record_invalidated_at_unix_nanos = None;
         row.is_current = rec.prior_is_current;
+        // The forward cascade moved a CURRENT claim to `Unsupported` — its
+        // evidence was all gone. Restoring the evidence restores the state,
+        // or the row would come back believed-and-unsupported at once. A
+        // claim that was already displaced kept its own state through the
+        // cascade (**I7**: the evidence states lose), so there is nothing to
+        // put back.
+        if rec.prior_is_current != 0 {
+            row.currency =
+                crate::statement::resolve::currency_to_byte(brain_core::Currency::Current);
+            row.state_since_unix_nanos = now_unix_nanos;
+        }
     }
 
     {
@@ -1103,12 +1124,13 @@ pub enum EdgeCascadeError {
 #[cfg(all(test, not(miri)))]
 mod edge_cascade_tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::relation::ops::relation_create;
     use crate::relation::types::relation_type_intern;
     use crate::tables::edge::{
         self, derived_by, origin, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
     };
+    use crate::tables::relation::RelationAttribution;
     use crate::MetadataDb;
     use brain_core::{Cardinality, EntityId, ExtractorId, RelationId, RelationTypeId};
     use brain_core::{Entity, EntityType, Relation};
@@ -1134,7 +1156,17 @@ mod edge_cascade_tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1229,7 +1261,15 @@ mod edge_cascade_tests {
         let rid = r.id;
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.write_txn().unwrap();
@@ -1270,7 +1310,15 @@ mod edge_cascade_tests {
         let rid = r.id;
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // Forget m1 only.
@@ -1335,7 +1383,15 @@ mod edge_cascade_tests {
         r.is_symmetric = false;
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let edges_before = {
@@ -1391,7 +1447,15 @@ mod edge_cascade_tests {
         let rid = r.id;
 
         let wtxn = db.write_txn().unwrap();
-        relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, NOW).unwrap();
+        relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         // Soft FORGET (undo journaled).
@@ -1440,7 +1504,7 @@ mod edge_cascade_tests {
 #[cfg(all(test, not(miri)))]
 mod statement_cascade_overflow_tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::evidence::{pack_evidence_ids, read_evidence_ids};
     use crate::statement::statement_create;
@@ -1475,7 +1539,17 @@ mod statement_cascade_overflow_tests {
             NOW,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1500,7 +1574,15 @@ mod statement_cascade_overflow_tests {
 
     fn pack_ids_for_test(db: &mut MetadataDb, ids: Vec<MemoryId>) -> EvidenceRef {
         let wtxn = db.write_txn().unwrap();
-        let r = pack_evidence_ids(&wtxn, ids, 0.9, NOW, ExtractorId::from(0)).unwrap();
+        let r = pack_evidence_ids(
+            &wtxn,
+            ids,
+            brain_core::WriterIdentity::from_key_id(1),
+            0.9,
+            NOW,
+            ExtractorId::from(0),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         r
     }
@@ -1518,6 +1600,9 @@ mod statement_cascade_overflow_tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text("placeholder".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             evidence,
             ExtractorId::from(0),
@@ -1532,7 +1617,7 @@ mod statement_cascade_overflow_tests {
 
     fn ids(n: usize) -> Vec<MemoryId> {
         (0..n)
-            .map(|i| MemoryId::pack(i as u16 + 1, SessionId::DEFAULT.into(), 0))
+            .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
             .collect()
     }
 
@@ -1623,6 +1708,118 @@ mod statement_cascade_overflow_tests {
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
         assert_eq!(t.iter().unwrap().count(), 0);
+    }
+
+    /// A `FORGET` of the last memory that evidenced a claim leaves it in an
+    /// **evidence** state, which a read can tell from a retraction: the claim
+    /// was not withdrawn by anyone naming it, it lost its grounds (**I7**).
+    /// Stamping `Retracted` here conflates the two, and conflating them is
+    /// what let a generated claim keep answering after a `FORGET`.
+    #[test]
+    fn a_forgotten_source_leaves_its_claim_unsupported_not_retracted() {
+        let (_dir, mut db) = open_db();
+        let subj = make_subject(&mut db, "ada-unsupported");
+        let pred = intern_pred(&mut db, "knows_unsupported");
+
+        let memory_ids = ids(1);
+        let ev = pack_ids_for_test(&mut db, memory_ids.clone());
+        let stmt = make_statement(&mut db, subj, pred, ev);
+
+        let other_pred = intern_pred(&mut db, "knows_retracted");
+        let other_ev = pack_ids_for_test(&mut db, ids(3)[2..].to_vec());
+        let retracted = make_statement(&mut db, subj, other_pred, other_ev);
+        {
+            let wtxn = db.write_txn().unwrap();
+            crate::statement::statement_retract(
+                &wtxn,
+                retracted,
+                TombstoneReason::UserRequest,
+                NOW + 1,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
+        wtxn.commit().unwrap();
+
+        let row = statement_row(&db, stmt);
+        let state = crate::statement::resolve::currency_from_byte(row.currency).unwrap();
+        assert_eq!(
+            state,
+            brain_core::Currency::Unsupported,
+            "a claim whose evidence is all gone is unsupported, not withdrawn"
+        );
+        assert!(state.is_evidence_state());
+        assert_eq!(row.state_since_unix_nanos, NOW + 2);
+
+        let withdrawn = statement_row(&db, retracted);
+        let withdrawn_state =
+            crate::statement::resolve::currency_from_byte(withdrawn.currency).unwrap();
+        assert_eq!(withdrawn_state, brain_core::Currency::Retracted);
+        assert!(
+            !withdrawn_state.is_evidence_state(),
+            "the two states must stay distinguishable: both rows are tombstoned"
+        );
+        assert!(row.is_tombstoned() && withdrawn.is_tombstoned());
+    }
+
+    /// **I7**: where two stored states could both apply, the evidence state
+    /// loses. A claim that was already displaced stays displaced, because
+    /// `Unsupported` says that a claim which *was* current no longer has
+    /// grounds.
+    #[test]
+    fn a_superseded_claim_keeps_its_state_when_its_last_evidence_is_forgotten() {
+        let (_dir, mut db) = open_db();
+        let subj = make_subject(&mut db, "ada-precedence");
+        let pred = intern_pred(&mut db, "knows_precedence");
+
+        let memory_ids = ids(1);
+        let ev = pack_ids_for_test(&mut db, memory_ids.clone());
+        let stmt = make_statement(&mut db, subj, pred, ev);
+        {
+            // Displace it the way the write path does, so the state under
+            // test is one the substrate actually wrote.
+            let replacement = Statement::new_root(
+                StatementId::new(),
+                StatementKind::Fact,
+                SubjectRef::Entity(subj),
+                pred,
+                StatementObject::Value(StatementValue::Text("replacement".into())),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                pack_ids_for_test(&mut db, ids(3)[1..].to_vec()),
+                ExtractorId::from(0),
+                NOW,
+                1,
+            );
+            let wtxn = db.write_txn().unwrap();
+            crate::statement::statement_supersede(
+                &wtxn,
+                test_scope(),
+                SessionId::DEFAULT,
+                stmt,
+                &replacement,
+                NOW + 1,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let wtxn = db.write_txn().unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
+        wtxn.commit().unwrap();
+
+        let row = statement_row(&db, stmt);
+        assert_eq!(
+            crate::statement::resolve::currency_from_byte(row.currency).unwrap(),
+            brain_core::Currency::Superseded,
+            "the evidence state loses to a state the claim already held"
+        );
+        assert_eq!(row.state_since_unix_nanos, NOW + 1);
     }
 
     fn evidence_row_present(db: &MetadataDb, mem: MemoryId, stmt: StatementId) -> bool {
@@ -1892,4 +2089,13 @@ mod statement_cascade_overflow_tests {
             assert!(!statement_row(&db, s).is_tombstoned());
         }
     }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
 }

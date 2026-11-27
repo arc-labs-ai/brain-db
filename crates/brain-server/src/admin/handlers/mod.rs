@@ -14,6 +14,7 @@ pub mod backfill;
 pub mod bounds;
 pub mod config;
 pub mod diagnostics;
+pub mod erasure;
 pub mod extract;
 pub mod healthz;
 pub mod memory;

@@ -155,6 +155,7 @@ BM25 query.
 - `created_at: Option<RangeInclusive<u64>>` — unix-ms range.
 
 `LexicalFilters` (statement scope):
+- `session_ids: Vec<u64>` — exact-match session/conversation ids; `0` means no session and is not admitted when a nonzero session is named.
 - `kind: Option<StatementKind>` — exact match.
 - `predicate_id: Option<PredicateId>` — exact match on
   `predicate_name` field.

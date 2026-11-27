@@ -23,15 +23,23 @@ protocol"* — `ADMIN_STATS`, `ADMIN_SNAPSHOT`, `ADMIN_RESTORE`,
 `ADMIN_INTEGRITY_CHECK`, `ADMIN_MIGRATE_EMBEDDINGS`, `ADMIN_CREATE_SESSION`,
 `ADMIN_RENAME_SESSION`, `ADMIN_MOVE_MEMORY`, `ADMIN_RECLASSIFY`,
 `ADMIN_LIST_TOMBSTONED`, `ADMIN_BACKFILL`, `ADMIN_BACKFILL_CANCEL`
-(`crates/brain-ops/src/dispatch.rs:386-400`). It is a refusal rather than a
+(`crates/brain-ops/src/dispatch.rs:486-500`). It is a refusal rather than a
 `NotYetImplemented`, because the plane is wrong, not the version.
 
 Four more are opcode *numbers* only — `ADMIN_TOKENIZE`, `ADMIN_REGISTER_MODEL`,
 `ADMIN_ABORT_MIGRATION`, `ADMIN_RETIRE_FINGERPRINT` — with no request type, no
 decode and no dispatch arm, so they never reach a rejection either (§2).
 
-One `ADMIN_*` opcode is a genuine per-shard wire op and is dispatched:
-`ADMIN_LIST_PENDING_CONTRADICTIONS` (0x0178).
+**Four** `ADMIN_*` opcodes are genuine per-shard wire ops and are dispatched —
+the typed-graph admin range: `ADMIN_LIST_MERGE_PROPOSALS` (0x0170),
+`ADMIN_APPROVE_MERGE` (0x0171), `ADMIN_REJECT_MERGE` (0x0172) and
+`ADMIN_LIST_PENDING_CONTRADICTIONS` (0x0178). Each acts on reconciliation state
+a shard itself owns — the merge-review queue and the contradiction audit —
+rather than on the deployment, which is why they answer inline rather than on
+this listener. The merge-review trio is scoped to the caller's
+`(namespace, space)`. Body schemas are in
+[`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md)
+§"Admin frames".
 
 Where a heading in this section reads `ADMIN_SOMETHING`, the route beneath it is
 what exists.
@@ -227,8 +235,10 @@ drift. There is **no `force` flag**: the cascade is what the operation is.
 There is no "agent" object to create. Identity enters Brain as a **key**:
 
 ```
-POST   /v1/api-keys          → mint a key (space_id, namespace, permissions,
-                               optional user_id / org_id audit tags)
+POST   /v1/api-keys          → mint a key (namespace, permissions, and exactly
+                               one of space / space_id; optional user_id /
+                               org_id audit tags, neither of which is an
+                               identity or authorization field)
 GET    /v1/api-keys          → list
 DELETE /v1/api-keys/{id}     → revoke
 ```
@@ -314,11 +324,14 @@ Every credential (API key) binds a `(namespace, agent, permissions)` scope plus 
 
 **Namespace-scoped operations.** Key-mint provisions a tenant: minting a key for a namespace interns that namespace (creating the tenant). `SCHEMA_UPLOAD` / `SCHEMA_REPLACE` may target only the caller's own namespace; the reserved `brain` namespace is immutable (read-only system vocabulary). `GET_CAPABILITIES.schema_namespaces` returns only the caller's namespace (plus `brain`).
 
-The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). A wire op that needs the ADMIN permission bit — `ADMIN_LIST_PENDING_CONTRADICTIONS`
-is the one such data-plane op — returns `PermissionDenied` (0x0030) to a caller
-without it (`enforce_permission`, `crates/brain-ops/src/dispatch.rs:987-1000`).
+The wire protocol carries the scope + credential type in the connection's session state, derived from the key at AUTH (never client-supplied). A wire op that needs the ADMIN permission bit — the four such data-plane ops are
+`ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE`, `ADMIN_REJECT_MERGE` and
+`ADMIN_LIST_PENDING_CONTRADICTIONS` — returns `PermissionDenied` (0x0030) to a
+caller without it (`enforce_permission`,
+`crates/brain-ops/src/dispatch.rs:1181-1196`).
 `AdminPermissionRequired` (0x0031) exists in `ErrorCodeWire` and nothing raises
-it: with admin served over HTTP, there is no wire session for it to refuse.
+it: `enforce_permission` is the only gate on the bit, and it answers
+`PermissionDenied` instead.
 
 A write that resolves to no provisioned namespace is rejected fail-closed. The
 three namespace invariants — a missing namespace, an unknown one, and a write
@@ -403,9 +416,12 @@ who can reach that port, not of which routes are compiled in.
 The admin set will grow as new operational needs emerge. The distinction from
 cognitive primitives is now carried by the **plane** rather than by a name
 prefix: admin is HTTP on the operator's port, cognition is the wire protocol
-on the data port. A new operational need is a new route under `/v1`, not a new
-opcode — the `ADMIN_*` numbers that remain in the wire table are kept for
-namespace stability and permanently rejected (§1).
+on the data port. A new operational need is normally a new route under `/v1`,
+not a new opcode: the twelve substrate `ADMIN_*` numbers that remain in the wire
+table are kept for namespace stability and permanently rejected (§1). The
+standing exception is per-shard reconciliation, which has to run where the
+shard's rows are — that is what the four typed-graph `ADMIN_*` wire ops are,
+and §1 names them.
 
 Brain avoids putting agent-facing semantics in admin: there is deliberately no
 route that recalls from another space, because reading across the space wall is

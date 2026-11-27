@@ -20,13 +20,9 @@ use brain_core::{
     Statement, StatementId, StatementKind, StatementObject, SubjectRef,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::entity::ops::entity_put;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::MetadataDb;
-use brain_ops::RealWriterHandle;
-use brain_planner::{ExecutorContext, WriterHandle};
 use brain_workers::{ConfidenceSweepKnobs, ConfidenceSweepWorker, WorkerContext};
 
 const NS_PER_DAY: u64 = 86_400 * 1_000_000_000;
@@ -50,21 +46,28 @@ impl Dispatcher for NoopDispatcher {
 struct Fixture {
     _dir: tempfile::TempDir,
     metadata: Arc<MetadataDb>,
+    /// The resolver the worker is constructed over — the same one the
+    /// context carries, so the sweep reaches `metadata`.
+    stores: brain_planner::executor::context::NamespaceStores,
     ctx: WorkerContext,
 }
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let metadata = Arc::new(MetadataDb::open(dir.path().join("test.redb")).expect("open metadata"));
+
     let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
-    let writer: Arc<dyn WriterHandle> =
-        Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(dispatcher, shared, metadata.clone(), writer);
+
+    let fx = brain_workers::test_support::shard_fixture(dir.path(), dispatcher);
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     let ops = Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
+    let stores = ops.executor.stores.clone();
     Fixture {
         _dir: dir,
         metadata,
+        stores,
         ctx: WorkerContext {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -89,10 +92,10 @@ fn seed_wire_written_fact(
     let wtxn = metadata.write_txn().unwrap();
     let subj = EntityId::new();
     let obj = EntityId::new();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             subj,
             EntityType::PERSON_ID,
@@ -100,12 +103,16 @@ fn seed_wire_written_fact(
             "subject".into(),
             extracted_at,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             obj,
             EntityType::PERSON_ID,
@@ -113,6 +120,10 @@ fn seed_wire_written_fact(
             "object".into(),
             extracted_at,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
     let pred = predicate_intern_or_get(
@@ -127,6 +138,7 @@ fn seed_wire_written_fact(
     // The wire shape: a memory id and nothing else.
     let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry {
         memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        writer: brain_core::WriterIdentity::from_key_id(1),
         confidence_milli: 0,
         timestamp_unix_nanos: 0,
         extractor_id: ExtractorId::from(0),
@@ -137,6 +149,9 @@ fn seed_wire_written_fact(
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Entity(obj),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         caller_confidence,
         evidence,
         ExtractorId::from(0),
@@ -183,7 +198,7 @@ fn one_tick_does_not_move_a_wire_written_statement() {
     let extracted_at = now_unix_nanos().saturating_sub(2 * NS_PER_DAY);
     let id = seed_wire_written_fact(&fx.metadata, extracted_at, 0.9);
 
-    let worker = ConfidenceSweepWorker::new(fx.metadata.clone());
+    let worker = ConfidenceSweepWorker::new(fx.stores.clone());
     let updated = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
     let after = read_confidence(&fx.metadata, id);
     assert_eq!(
@@ -206,7 +221,7 @@ fn repeated_ticks_do_not_drive_a_wire_written_statement_to_zero() {
     let id = seed_wire_written_fact(&fx.metadata, extracted_at, 0.9);
 
     let worker =
-        ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs::default());
+        ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs::default());
     for _ in 0..60 {
         let _ = futures_lite::future::block_on(worker.tick(&fx.ctx)).unwrap();
     }
@@ -230,10 +245,10 @@ fn seed_mixed_evidence_fact(
     let wtxn = metadata.write_txn().unwrap();
     let subj = EntityId::new();
     let obj = EntityId::new();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             subj,
             EntityType::PERSON_ID,
@@ -241,12 +256,16 @@ fn seed_mixed_evidence_fact(
             "subject".into(),
             extracted_at,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
-    entity_put(
+    brain_metadata::entity::ops::entity_put_named(
         &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
-        SessionId::DEFAULT,
         &Entity::new_active(
             obj,
             EntityType::PERSON_ID,
@@ -254,6 +273,10 @@ fn seed_mixed_evidence_fact(
             "object".into(),
             extracted_at,
         ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
     )
     .unwrap();
     let pred = predicate_intern_or_get(
@@ -268,12 +291,14 @@ fn seed_mixed_evidence_fact(
     let evidence = EvidenceRef::inline_from_slice(&[
         EvidenceEntry::from_parts(
             MemoryId::pack(2, SessionId::DEFAULT.into(), 0),
+            brain_core::WriterIdentity::from_key_id(1),
             entry_confidence,
             extracted_at,
             ExtractorId::from(0),
         ),
         EvidenceEntry {
             memory_id: MemoryId::pack(3, SessionId::DEFAULT.into(), 0),
+            writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::from(0),
@@ -285,6 +310,9 @@ fn seed_mixed_evidence_fact(
         SubjectRef::Entity(subj),
         pred,
         StatementObject::Entity(obj),
+        brain_core::Polarity::Affirmed,
+        brain_core::TrustTier::Asserted,
+        brain_core::WriterChannel::first_party(1),
         entry_confidence,
         evidence,
         ExtractorId::from(0),
@@ -310,7 +338,7 @@ fn mixed_evidence_is_still_recomputed_and_does_not_collapse() {
         "write path mis-aggregated mixed evidence",
     );
 
-    let worker = ConfidenceSweepWorker::new(fx.metadata.clone()).with_knobs(ConfidenceSweepKnobs {
+    let worker = ConfidenceSweepWorker::new(fx.stores.clone()).with_knobs(ConfidenceSweepKnobs {
         max_per_tick: 64,
         min_age_seconds: 0,
         min_drift_for_write: 0.001,

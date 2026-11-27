@@ -159,7 +159,7 @@ mod tests {
             Arc::new(MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata"));
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
         let writer = Arc::new(
-            crate::writer::RealWriterHandle::new(metadata.clone(), hnsw_writer)
+            crate::writer::RealWriterHandle::for_tests(metadata.clone(), hnsw_writer)
                 .with_space_id(space),
         );
         let executor = ExecutorContext::new(
@@ -205,10 +205,13 @@ mod tests {
                 canonical_name: "Priya".into(),
                 embedding_version_changed: false,
             }),
+            // Both names a rename reports are names a read renders, so an
+            // unchanged earliest mention renders the same name twice; the
+            // promoted spelling is not one of them.
             P::EntityRenamed(EntityRenamedEvent {
                 entity_id: id,
                 old_canonical_name: "Priya".into(),
-                new_canonical_name: "Priya Patel".into(),
+                new_canonical_name: "Priya".into(),
                 old_moved_to_alias: true,
             }),
             P::EntityMerged(EntityMergedEvent {

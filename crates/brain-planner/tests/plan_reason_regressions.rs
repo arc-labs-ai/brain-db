@@ -19,19 +19,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId,
-    MemoryId, MemoryKind, NodeRef, PredicateId, SessionId, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, SubjectRef,
+    EdgeKind, EdgeKindRef, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    MemoryKind, NodeRef, Polarity, PredicateId, SessionId, SpaceId, Statement, StatementId,
+    StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::IndexParams;
-use brain_metadata::entity::ops::{entity_put, normalize_name};
+use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
+use brain_planner::executor::context::FixtureKeySources;
 use brain_planner::{
     execute_path, execute_reason, execute_reason_stream, plan_path_inner, plan_reason_inner,
     ExecutorContext, PlanStatus, PlannerContext, SharedMetadataDb, WriterHandle,
@@ -92,6 +94,7 @@ struct NopWriter;
 impl WriterHandle for NopWriter {
     fn reserve_memory_id<'a>(
         &'a self,
+        _namespace: brain_core::NamespaceId,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<MemoryId, brain_planner::WriterError>> + 'a>,
     > {
@@ -124,7 +127,25 @@ fn build_fixture(
     edges: &[(usize, EdgeKind, usize)],
 ) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let metadata = MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap();
+    let shard_store: SharedMetadataDb =
+        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+
+    let (shared, mut hnsw_writer) = {
+        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
+        brain_index::SharedHnsw::from_index(idx)
+    };
+    let ctx = ExecutorContext::new(
+        Arc::new(AxisZeroDispatcher) as Arc<dyn Dispatcher>,
+        shared,
+        shard_store,
+        Arc::new(NopWriter) as Arc<dyn WriterHandle>,
+    )
+    .with_key_sources(Arc::new(FixtureKeySources));
+
+    // The executors read the CALLER'S store, which is a different database from
+    // the shard store the registry lives in. Seeding the shard store would
+    // leave every executor reading an empty namespace.
+    let metadata = ctx.tenant_store().expect("tenant store");
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(texts.len());
 
@@ -142,15 +163,30 @@ fn build_fixture(
                 SessionId(7001),
                 (i + 1) as u64,
                 1,
+                None,
+                brain_core::TrustTier::Observed,
                 MemoryKind::Episodic,
                 [0x11; 16],
                 0.5,
                 text.len() as u32,
                 1_000_000 + i as u64,
             );
-            mem_table.insert(id.to_be_bytes(), meta).unwrap();
+            mem_table.insert(id.to_be_bytes(), &meta).unwrap();
             text_table
-                .insert(id.to_be_bytes(), text.as_bytes())
+                .insert(
+                    id.to_be_bytes(),
+                    brain_metadata::tables::memory_payload::seal(
+                        Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                        &brain_metadata::MemoryKeying::of_row(
+                            brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, space),
+                            &meta,
+                        )
+                        .unwrap(),
+                        brain_metadata::MemoryPayloadClass::Text,
+                        text.as_bytes(),
+                    )
+                    .unwrap(),
+                )
                 .unwrap();
         }
         let mut edge_table = wtxn.open_table(EDGES_TABLE).unwrap();
@@ -176,10 +212,6 @@ fn build_fixture(
     }
     wtxn.commit().unwrap();
 
-    let (shared, mut hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
-        brain_index::SharedHnsw::from_index(idx)
-    };
     for (i, sim) in sims.iter().enumerate() {
         if let Some(sim) = sim {
             hnsw_writer
@@ -187,13 +219,6 @@ fn build_fixture(
                 .unwrap();
         }
     }
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let ctx = ExecutorContext::new(
-        Arc::new(AxisZeroDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata,
-        Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-    );
     Fixture {
         ctx,
         ids,
@@ -203,15 +228,24 @@ fn build_fixture(
 
 fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
-    let e = Entity::new_active(
+    let wtxn = metadata.write_txn().unwrap();
+    entity_put(
+        &wtxn,
+        metadata
+            .entity_keys()
+            .expect("the fixture attaches key sources"),
+        test_scope(),
         id,
         EntityType::PERSON_ID,
-        name.to_string(),
-        normalize_name(name),
-        1_700_000_000_000_000_000,
-    );
-    let wtxn = metadata.write_txn().unwrap();
-    entity_put(&wtxn, test_scope(), SessionId::DEFAULT, &e).unwrap();
+        &MentionWrite::named(
+            FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            MemoryId::from(0u128),
+            1_700_000_000_000_000_000,
+            name,
+        ),
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -259,6 +293,9 @@ fn attach_statement(
         SubjectRef::Entity(subject),
         predicate,
         StatementObject::Entity(object),
+        Polarity::Affirmed,
+        TrustTier::Asserted,
+        WriterChannel::first_party(1),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),
@@ -267,6 +304,7 @@ fn attach_statement(
     );
     s.evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
         memory,
+        brain_core::WriterIdentity::from_key_id(1),
         0.9,
         1_700_000_000_000_000_000,
         ExtractorId::from(0),
@@ -470,7 +508,7 @@ async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
     let mut entities = HashMap::new();
     // The extracted graph behind the two stance-bearing memories.
     attach_statement(
-        &fix.ctx.metadata,
+        &fix.ctx.tenant_store().expect("tenant store"),
         &mut entities,
         fix.ids[0],
         "linear-sandbox",
@@ -478,7 +516,7 @@ async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
         "OAuth login flow",
     );
     attach_statement(
-        &fix.ctx.metadata,
+        &fix.ctx.tenant_store().expect("tenant store"),
         &mut entities,
         fix.ids[2],
         "OAuth blocker",
@@ -533,7 +571,7 @@ async fn reason_max_inferences_one_emits_only_the_verdict() {
     let fix = blocker_fixture();
     let mut entities = HashMap::new();
     attach_statement(
-        &fix.ctx.metadata,
+        &fix.ctx.tenant_store().expect("tenant store"),
         &mut entities,
         fix.ids[2],
         "OAuth blocker",

@@ -3,8 +3,8 @@
 //! Non-admin, scoped to the caller's `(namespace, space)`. CREATE and
 //! DELETE act on the caller's effective space (selected by `act_as` or the
 //! key's bound space); LIST enumerates the caller's namespace's spaces. The
-//! effective space is echoed back on every response as `space_id` — the
-//! human-readable string from the registry, not the derived 16-byte id.
+//! CREATE and DELETE echo the human-readable effective space as `space`;
+//! LIST carries one `SpaceView` per space, each with its own `space` string.
 
 use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
@@ -69,9 +69,10 @@ pub struct SpaceListRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceListResponse {
     pub spaces: Vec<SpaceView>,
-    /// `true` when the listing covers every shard. v1 lists only the
-    /// caller-shard's spaces, so this is `false` until the cross-shard
-    /// scatter-gather lands — clients treat `false` as "partial".
+    /// `true` when the listing covers every shard, exactly when the
+    /// deployment has one shard: a space's rows are homed on one shard by
+    /// `hash_space_to_shard`, and this handler sees only its own shard.
+    /// `false` means the listing is partial and callers must treat it as such.
     pub cross_shard_complete: bool,
 }
 

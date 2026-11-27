@@ -189,7 +189,6 @@ brain_extractor_drops_total{shard=}                      # encode-side enqueues 
 brain_extractor_cycle_duration_seconds{shard=}           # histogram
 brain_extractor_tier_runs_total{shard=, tier=, status=} # per-tier outcome per memory
 brain_extractor_items_written_total{shard=, item_kind=}  # typed-graph rows persisted, by item kind
-brain_extractor_schema_filtered_total{shard=, predicate=} # dropped: predicate/relation_type not in an active schema
 brain_extractor_apply_dropped_total{shard=, reason=}     # real items the apply pass could not persist
 brain_extractor_predicate_consolidated_total{shard=}     # open-vocab surface forms folded onto a near neighbour
 brain_extractor_resolver_outcome_total{shard=, tier=}    # which resolver tier satisfied each mention
@@ -210,17 +209,10 @@ Note that `tier` means two different things across the two families it appears
 on: extraction tiers on `tier_runs_total`, resolution strategies on
 `resolver_outcome_total`. The second is not a subset of the first.
 
-`schema_filtered_total` is the one family here whose label value is **not** a
-fixed set: it keys on `predicate`, the qname that was rejected, so its
-cardinality follows the open predicate vocabulary a deployment actually
-produces (`crates/brain-server/src/metrics/format.rs:1412-1425`). Watch it
-with that in mind.
-
-Two of these are easy to confuse and are deliberately separate:
-`schema_filtered_total` counts candidates dropped **by policy** (their type is
-not declared), which is normal and expected; `apply_dropped_total` counts real
-items the apply pass **could not persist**, which is not. A nonzero rate on the
-second deserves investigation.
+Predicates and relation types use open vocabulary: undeclared names are
+interned rather than rejected for being absent from the active schema.
+`apply_dropped_total` counts real items the apply pass could not persist;
+a nonzero rate deserves investigation.
 
 `llm_micro_usd_spent_total` is the cost surface. It is a counter in dollar-micro
 units, so a spend rate is `rate(...)/1e6` dollars per second.

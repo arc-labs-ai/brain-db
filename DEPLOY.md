@@ -60,47 +60,41 @@ docker run -d --name brain \
 curl -fsS http://localhost:9091/healthz
 ```
 
-The embedding model (BGE-small-en-v1.5, 384-dim) **ships inside the image** at
-`/opt/brain/models/bge-small-en-v1.5` — no volume, no download, no egress at
-any boot. brain-server has no download path and cannot start without a model on
-disk, so bundling it is what makes `docker run` a single command. It accounts
-for ~130 MB of the image.
-
-To run a different BERT-shaped model, mount it and point the server at it:
-
-```bash
--v /path/to/my-model:/models/my-model \
--e BRAIN_EMBED_MODEL_DIR=/models/my-model
-```
-
-That variable is the first branch of the server's model-path resolution, so it
-wins over everything else. The directory must contain `config.json`,
-`tokenizer.json` and `model.safetensors`.
-
-Changing the embedding model changes the embedding fingerprint; vectors written
-under one model are not comparable with another. Re-embed rather than mixing.
-
 ### Embedding through an OpenAI-compatible endpoint
 
-The deployment embeds through an OpenAI-compatible endpoint by declaring
-`[embedder.fallback]`. There is **no default endpoint and no base URL compiled
-in**. The table names its own host, which may be OpenAI, a forwarding or
-rate-limiting proxy, a gateway, or a local vLLM or Ollama — whatever answers
-there must answer the OpenAI embeddings shape. 384 dimensions are asked for so
-every storage layer keeps the width it has. Omit the table and the deployment
-embeds on the built-in model.
+**`[embedder]` is required and it is the whole of the embedder.** There is no
+default endpoint and no base URL compiled in. The table names its own host,
+which may be OpenAI, a forwarding or rate-limiting proxy, a gateway, or a local
+vLLM or Ollama — whatever answers there must answer the OpenAI embeddings
+shape. 1024 lanes are asked for, because that is the width the arena slot,
+`memory_vectors`, the HNSW graph and the `ENCODE_VECTOR_DIRECT` contract are all
+built for.
 
 ```toml
 [embedder]
-model = "bge-small-en-v1.5"   # unread while a fallback endpoint is declared
-
-[embedder.fallback]
-base_url   = "https://api.betterrate.staging.scalerailabs.com/v1"
+kind       = "openai"
+base_url   = "https://api.openai.com/v1"
 model      = "text-embedding-3-small"
-dimensions = 384              # must be 384; refused at load otherwise
-key_env    = "BRAIN_EMBED_FALLBACK_KEY"
+dimensions = 1024             # must be 1024; refused at load otherwise
+key_env    = "BRAIN_EMBED_OPENAI_KEY"
 # key_file = "/run/secrets/embed-key"   # or the key's file, not both
 ```
+
+Those are every key the table has. The section is `deny_unknown_fields`, so an
+invented key is a boot failure rather than a value nothing reads, and `kind` has
+one accepted value: a deployment naming another is refused at load with the
+endpoint it must declare instead.
+
+The table holds no credential. `key_env` is the name of an environment variable
+and `key_file` a path; exactly one must be set. Neither is key material, so a
+leaked config file leaks neither, and `GET /v1/config` — which serialises this
+table — has nothing to redact.
+
+**Every write pays a round trip, and every write is billed.** The cue cache
+absorbs repeated `RECALL` / `PLAN` / `REASON` cues, but `ENCODE` embeds through
+the batch window, which is an uncached pass-through: a memory's embed reaches
+the endpoint before its ack. Size the endpoint's rate limit against the write
+rate, not the read rate.
 
 The table is checked at load, before any key is read.
 
@@ -274,8 +268,7 @@ The image bakes defaults at `/etc/brain/config.toml`. Two override paths:
 
    | Env var | Effect |
    |---|---|
-   | `BRAIN_EMBED_MODEL_DIR` | absolute path to the embedder, first branch of the model-path cascade (shown above) |
-   | the variable `[embedder.fallback] key_env` names | the hosted embedder's key. Brain reads whatever name is configured; it has no default |
+   | the variable `[embedder] key_env` names | the embedding endpoint's key. Brain reads whatever name is configured; it has no default |
    | `BRAIN_LOG` | tracing filter, overriding `[monitoring.logging] level`. `RUST_LOG` is deliberately ignored so there is one way to set the level |
 
    Everything else goes through `BRAIN__SECTION__FIELD` or the file. **Every
@@ -372,7 +365,7 @@ docker compose exec brain \
 ```python
 # pip install brain-db-sdk  — illustrative; the SDK repo README is authoritative
 from brain_db_sdk import BrainClient
-client = BrainClient("localhost:8080", api_key="brn_...")
+client = BrainClient("localhost:8080", api_key="brain_...")
 client.encode("Ada prefers dark roast coffee.")
 print(client.recall("what coffee does Ada like?"))
 ```

@@ -44,7 +44,7 @@ fn fixture(n_shards: usize) -> (Arc<Vec<ShardHandle>>, Vec<ShardJoiner>, TempDir
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(dir.path(), stub_dispatcher());
+        let cfg = ShardSpawnConfig::new(dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(j);

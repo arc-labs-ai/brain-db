@@ -1,0 +1,3150 @@
+//! Physical erasure of one space.
+//!
+//! A space erase removes every row the `(namespace, space)` scope owns: the
+//! memories and their text, vectors, artifacts and audit trail; the entities,
+//! statements and relations of the typed graph with every index that addresses
+//! them; the space's own declarations; and the registry rows that record the
+//! space exists.
+//!
+//! Each table is reached either by a range over the scope's own leading key
+//! prefix or by a point delete of an id such a range yielded, so the work is
+//! proportional to the space's own data and a scan never traverses another
+//! tenant's rows.
+//!
+//! ## What a caller may rely on
+//!
+//! - A space with no registry row is left untouched. The registry row is the
+//!   space's existence proof, so a selector naming a space that was never
+//!   provisioned erases nothing.
+//! - No index entry outlives the row it addresses: an id is collected from the
+//!   union of every scoped index that can name it, so a row reachable from any
+//!   one index is erased along with all of them.
+//! - A row with no evidence link is erased like any other. Membership in the
+//!   space, not derivation from a memory, is what makes a row the space's.
+//! - A forgotten memory is erased like any other. The membership index names
+//!   every memory the space holds until its row is deleted, so neither a soft
+//!   nor a hard forget can leave a memory's metadata or its plaintext behind.
+//! - A declaration the space itself made is erased with it, while the
+//!   namespace-wide base declarations stay.
+//! - The erase is one transaction. It either erases the space completely or
+//!   changes nothing, and re-running it erases nothing more.
+//! - The space's resident charge is released with it. The namespace's budget
+//!   stops counting the erased space's bytes and stops holding its slot in the
+//!   same transaction that removes its rows, so a purge cannot leave a
+//!   namespace paying for space it no longer holds.
+//!
+//! The vector and lexical indexes are built from these rows rather than
+//! holding the truth, so the erase retires them by removing what they are
+//! built from: a rebuild yields an index with no trace of the space. A live
+//! process's in-memory index keeps the space's nodes until its next rebuild,
+//! and a read drops a node whose row is gone.
+
+use std::collections::BTreeSet;
+
+use brain_core::{EntityId, MemoryId, NamespaceId, NodeRef, StatementId};
+use redb::{ReadableTable, WriteTransaction};
+
+use crate::aids::hype::hype_vectors_delete_memory;
+use crate::aids::question::statement_question_delete;
+use crate::aids::AidsCache;
+use crate::namespace::namespace_name_wtxn;
+use crate::tables::audit::{
+    ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
+    EXTRACTOR_AUDIT_BY_MEMORY_TABLE, EXTRACTOR_AUDIT_BY_TIME_TABLE, EXTRACTOR_AUDIT_TABLE,
+};
+use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
+use crate::tables::edge::{self, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::entity::{
+    ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
+    ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+};
+use crate::tables::entity_mention::{
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, RELATIONS_BY_SUBJECT_TABLE,
+};
+use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
+use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+use crate::tables::extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE};
+use crate::tables::extractor_audit::EXTRACTOR_PIPELINE_AUDIT_TABLE;
+use crate::tables::fingerprint::{DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE};
+use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
+use crate::tables::id_cursor::ENTITY_TYPE_ID_CURSOR_TABLE;
+use crate::tables::llm_credential::LLM_CREDENTIALS_TABLE;
+use crate::tables::memory::{
+    space_timeline_prefix_space, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+    MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
+};
+use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
+use crate::tables::merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
+use crate::tables::merge_review_queue::{
+    proposal_status, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
+};
+use crate::tables::predicate::{
+    PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
+    PREDICATE_REVIEW_QUEUE_TABLE,
+};
+use crate::tables::relation::{
+    RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
+    RELATION_TYPE_EMBEDDINGS_TABLE,
+};
+use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
+use crate::tables::residency::{
+    budget_get_in_write, budget_write, residency_get_in_write, residency_remove, ResidencyError,
+};
+use crate::tables::schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE};
+use crate::tables::session::{
+    session_range_bounds, session_scope_range_bounds, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
+};
+use crate::tables::space::{space_key, SPACES_TABLE};
+use crate::tables::statement::{
+    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
+    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
+    STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENT_EMBED_QUEUE_TABLE,
+};
+use crate::tables::text::TEXTS_TABLE;
+
+/// What one space erase removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpacePurgeReport {
+    /// Whether the space had a registry row. `false` means nothing was erased.
+    pub existed: bool,
+    /// Memories erased.
+    pub memories: u64,
+    /// Entities erased.
+    pub entities: u64,
+    /// Statements erased.
+    pub statements: u64,
+    /// Relations erased.
+    pub relations: u64,
+    /// Session registry rows erased.
+    pub sessions: u64,
+    /// Retrieval-aid rows dropped from `aids.cache`. Zero when no cache is
+    /// attached, which is a cold cache and not a residue.
+    pub aids: u64,
+}
+
+/// Why a space erase could not complete. The caller abandons the transaction,
+/// which leaves the space whole.
+#[derive(thiserror::Error, Debug)]
+pub enum SpacePurgeError {
+    /// The resident charge could not be released, so the purge is refused
+    /// rather than committed with the namespace still paying for a space that
+    /// is gone.
+    #[error("resident budget: {0}")]
+    Residency(#[from] ResidencyError),
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("hype vectors: {0}")]
+    Hype(#[from] crate::aids::hype::HypeOpError),
+    #[error("statement question vectors: {0}")]
+    StatementQuestion(#[from] crate::aids::question::StatementQuestionOpError),
+    /// The retrieval aids could not be dropped, so the purge is refused
+    /// rather than reported with plaintext vectors still on disk: an aid
+    /// vector is plaintext and §14's physics is that a stored embedding
+    /// reconstructs an approximation of its source text, so a purge that
+    /// destroyed the space key and left the aids behind would leave readable
+    /// content under a destroyed key.
+    #[error("retrieval aids: {0}")]
+    Aids(#[from] crate::aids::AidsCacheError),
+    #[error("namespace registry: {0}")]
+    Namespace(#[from] crate::namespace::NamespaceOpError),
+    /// The space key could not be destroyed, so nothing was released. A
+    /// purge that unlinked rows without destroying the key first would
+    /// leave every backup of them decryptable.
+    #[error("space key: {0}")]
+    SpaceKey(#[from] crate::registry::keys::SpaceKeyError),
+}
+
+/// Erases every row the `(namespace, space)` scope owns, in the caller's write
+/// transaction, and reports what went.
+///
+/// **The space key is destroyed first**, before a single row is released.
+/// A purge that only unlinked would leave every backup and every
+/// snapshot of those rows decryptable — strictly weaker on backups than
+/// the key destruction a purge is offered as an alternative to. After
+/// this step no name tag in the space is computable and no subject data
+/// key in it unwraps, so nothing that survives the release anywhere is
+/// readable or findable. The destruction is here, in the one function
+/// every purge goes through, rather than in each caller: an ordering a
+/// caller could get wrong is an ordering that will be.
+///
+/// A destruction that cannot be recorded and replicated **refuses the
+/// purge**, and nothing is released: a purge the engine cannot prove is
+/// one it must not perform, and the space stands so a retry can still
+/// make the guarantee.
+///
+/// Erases nothing for a space with no registry row: the report carries
+/// `existed = false`, the transaction is left unchanged, and **no key is
+/// destroyed** — a no-op must not append a destruction record for a key
+/// that never existed. Re-running the erase on an already-erased space
+/// is that same no-op, which is what makes a replay of the durable
+/// delete record safe.
+///
+/// # Errors
+/// Returns the redb or sub-operation failure that stopped the erase. A reported
+/// error means the space is whole, not partly erased.
+pub fn space_purge(
+    wtxn: &WriteTransaction,
+    aids: Option<&AidsCache>,
+    space_keys: &dyn crate::registry::keys::SpaceKeys,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    now_unix_ms: u64,
+) -> Result<SpacePurgeReport, SpacePurgeError> {
+    {
+        let spaces = wtxn.open_table(SPACES_TABLE)?;
+        if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
+            return Ok(SpacePurgeReport::default());
+        }
+    }
+
+    // First, before anything is released.
+    {
+        let (namespace, space) = crate::registry::keys::keystore_names(
+            crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+        );
+        space_keys.destroy_space_key(&namespace, &space, now_unix_ms)?;
+    }
+
+    let mut report = SpacePurgeReport {
+        existed: true,
+        ..SpacePurgeReport::default()
+    };
+
+    let (memory_ids, timeline_keys) = collect_memories(wtxn, namespace_id, space_id)?;
+    let entity_ids = collect_entities(wtxn, namespace_id, space_id)?;
+    let statement_ids = collect_statements(wtxn, namespace_id, space_id)?;
+    let relation_ids = collect_relations(wtxn, namespace_id, space_id)?;
+
+    // The aids go FIRST, and in their own file's own transaction (§2's
+    // `aids.cache`, `crate::aids`). First because they are plaintext under a
+    // key that was just destroyed: an ordering that dropped them last would
+    // leave a window, and a failure here refuses the purge rather than
+    // reporting one that left readable vectors behind. Their own transaction
+    // because the cache is a different file — so if the caller's row-store
+    // transaction later aborts, some aid rows are gone for a space that still
+    // exists, which is a cache miss and the only direction this ordering can
+    // fail in.
+    report.aids = purge_aids(aids, &memory_ids, &statement_ids)?;
+
+    report.memories = purge_memories(wtxn, space_id, &memory_ids, &timeline_keys)?;
+    report.statements = purge_statements(wtxn, space_id, &statement_ids)?;
+    report.relations = purge_relations(wtxn, space_id, &relation_ids)?;
+    report.entities = purge_entities(wtxn, space_id, &entity_ids)?;
+
+    purge_scoped_indexes(wtxn, namespace_id, space_id)?;
+    purge_audit_trail(wtxn, namespace_id, space_id)?;
+    purge_fingerprints(wtxn, space_id)?;
+    purge_declarations(wtxn, namespace_id, space_id)?;
+    release_residency(wtxn, namespace_id, space_id)?;
+    report.sessions = purge_registry(wtxn, namespace_id, space_id)?;
+
+    Ok(report)
+}
+
+/// Drop every retrieval aid the purged space owned, in the aid cache's own
+/// transaction, and commit it.
+///
+/// `None` is a cold cache: there is no file, so there is nothing plaintext to
+/// reach and the purge proceeds. A cache that is attached and will not write
+/// fails the purge.
+///
+/// The per-memory and per-statement deletes are by id rather than a whole-file
+/// [`AidsCache::clear`], because this build's cache is per NAMESPACE while a
+/// purge is per space: clearing the file would drop a sibling space's aids
+/// too. That would cost only ranking, but it would be a bigger hammer than
+/// the purge is allowed to be.
+fn purge_aids(
+    aids: Option<&AidsCache>,
+    memory_ids: &IdSet,
+    statement_ids: &IdSet,
+) -> Result<u64, SpacePurgeError> {
+    let Some(aids) = aids else {
+        return Ok(0);
+    };
+    let wtxn = aids.write_txn()?;
+    let mut dropped = 0u64;
+    // A memory's question vectors and the generation record that gates them go
+    // together, and the count covers both.
+    for id in memory_ids {
+        dropped += hype_vectors_delete_memory(&wtxn, MemoryId::from_be_bytes(*id))? as u64;
+    }
+    for id in statement_ids {
+        dropped += statement_question_delete(&wtxn, StatementId::from_bytes(*id))? as u64;
+    }
+    wtxn.commit()?;
+    Ok(dropped)
+}
+
+// ---------------------------------------------------------------------------
+// Id collection.
+//
+// Every collector unions the ids named by EVERY scoped index that can carry
+// them, so an id reachable from one index is erased along with all of them.
+// Each scan starts at the scope's low key and stops at the first row whose
+// leading `(namespace, space)` columns leave the scope: the whole scope, and
+// nothing outside it.
+// ---------------------------------------------------------------------------
+
+type IdSet = BTreeSet<[u8; 16]>;
+
+/// Collect every memory id the space holds, forgotten or not, together with
+/// the timeline keys the space's un-forgotten memories occupy. The membership
+/// index names a memory until its row is deleted, so a forgotten memory is
+/// erased with the space like any other.
+fn collect_memories(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(IdSet, Vec<[u8; SPACE_TIMELINE_KEY_LEN]>), SpacePurgeError> {
+    let mut ids = IdSet::new();
+    let mut keys = Vec::new();
+    {
+        let table = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.2);
+        }
+    }
+    let prefix = space_timeline_prefix_space(namespace_id, space_id);
+    let table = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    for entry in table.range(prefix.as_slice()..)? {
+        let (key, _) = entry?;
+        let key = key.value();
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        let mut whole = [0u8; SPACE_TIMELINE_KEY_LEN];
+        whole.copy_from_slice(key);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&whole[36..52]);
+        ids.insert(id);
+        keys.push(whole);
+    }
+    Ok((ids, keys))
+}
+
+fn collect_entities(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<IdSet, SpacePurgeError> {
+    let mut ids = IdSet::new();
+    {
+        let table = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, [0u8; 32])..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(value.value());
+        }
+    }
+    {
+        let table = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, [0u8; 32], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.4);
+        }
+    }
+    {
+        let table = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, [0u8; 3], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.4);
+        }
+    }
+    Ok(ids)
+}
+
+fn collect_statements(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<IdSet, SpacePurgeError> {
+    let mut ids = IdSet::new();
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
+        let low = (namespace_id, space_id, [0u8; 16], 0u8, 0u32, 0u8, [0u8; 16]);
+        for entry in table.range(low..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.6);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, 0u8, 0u8, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.5);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u32, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16], 0u8, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.4);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u64, [0u8; 16], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.4);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENTS_BY_SESSION_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u64, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16], 0u32)..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(value.value());
+        }
+    }
+    Ok(ids)
+}
+
+fn collect_relations(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<IdSet, SpacePurgeError> {
+    let mut ids = IdSet::new();
+    {
+        let table = wtxn.open_table(RELATIONS_BY_SESSION_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u64, [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    {
+        let table = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, [0u8; 16], [0u8; 16])..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            ids.insert(key.3);
+        }
+    }
+    Ok(ids)
+}
+
+// ---------------------------------------------------------------------------
+// Primary-row erasure.
+// ---------------------------------------------------------------------------
+
+/// Erase every row addressed by a memory id: the memory, its plaintext, its
+/// vector, its artifact bundle, its queue and audit rows, its HyPE vectors and
+/// every edge at it. A memory owned by another space is left alone — the tenant
+/// wall holds inside the erase.
+fn purge_memories(
+    wtxn: &WriteTransaction,
+    space_id: [u8; 16],
+    ids: &IdSet,
+    timeline_keys: &[[u8; SPACE_TIMELINE_KEY_LEN]],
+) -> Result<u64, SpacePurgeError> {
+    let mut erased = 0u64;
+    for id in ids {
+        let owned = {
+            let table = wtxn.open_table(MEMORIES_TABLE)?;
+            let hit = table.get(id)?;
+            let owned = hit
+                .map(|row| row.value().space_id_bytes == space_id)
+                .unwrap_or(false);
+            owned
+        };
+        if !owned {
+            continue;
+        }
+        wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
+        wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
+        wtxn.open_table(MEMORY_VECTORS_TABLE)?.remove(id)?;
+        wtxn.open_table(MEMORY_ARTIFACTS_TABLE)?.remove(id)?;
+        wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
+        wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
+            .remove(id)?;
+        purge_forget_undo(wtxn, *id)?;
+        purge_extraction_audit(wtxn, *id)?;
+        purge_node_edges(wtxn, NodeRef::Memory(MemoryId::from_be_bytes(*id)))?;
+        erased += 1;
+    }
+    let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    for key in timeline_keys {
+        timeline.remove(key.as_slice())?;
+    }
+    Ok(erased)
+}
+
+/// Erase every row addressed by a statement id. The derived embed-queue and
+/// question-vector rows go for every collected id, so a statement whose primary
+/// row is already gone leaves none of them behind.
+fn purge_statements(
+    wtxn: &WriteTransaction,
+    space_id: [u8; 16],
+    ids: &IdSet,
+) -> Result<u64, SpacePurgeError> {
+    let mut erased = 0u64;
+    for id in ids {
+        wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?.remove(id)?;
+        let row = {
+            let table = wtxn.open_table(STATEMENTS_TABLE)?;
+            let hit = table.get(id)?;
+            let row = hit.map(|guard| guard.value());
+            row
+        };
+        let Some(row) = row else {
+            continue;
+        };
+        if row.space_id_bytes != space_id {
+            continue;
+        }
+        if let Some(overflow) = row.evidence_overflow_id_bytes {
+            wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?
+                .remove(&overflow)?;
+        }
+        wtxn.open_table(STATEMENTS_TABLE)?.remove(id)?;
+        erased += 1;
+    }
+    Ok(erased)
+}
+
+/// Erase each relation's sidecar. A relation's edge rows are anchored at its
+/// endpoint entities and go with them.
+fn purge_relations(
+    wtxn: &WriteTransaction,
+    space_id: [u8; 16],
+    ids: &IdSet,
+) -> Result<u64, SpacePurgeError> {
+    let mut erased = 0u64;
+    for id in ids {
+        let owned = {
+            let table = wtxn.open_table(RELATION_METADATA_TABLE)?;
+            let hit = table.get(id)?;
+            let owned = hit
+                .map(|row| row.value().space_id_bytes == space_id)
+                .unwrap_or(false);
+            owned
+        };
+        if !owned {
+            continue;
+        }
+        wtxn.open_table(RELATION_METADATA_TABLE)?.remove(id)?;
+        erased += 1;
+    }
+    Ok(erased)
+}
+
+/// Erase each entity's primary row, its stored vector, and every edge at it.
+fn purge_entities(
+    wtxn: &WriteTransaction,
+    space_id: [u8; 16],
+    ids: &IdSet,
+) -> Result<u64, SpacePurgeError> {
+    let mut erased = 0u64;
+    for id in ids {
+        let owned = {
+            let table = wtxn.open_table(ENTITIES_TABLE)?;
+            let hit = table.get(id)?;
+            let owned = hit
+                .map(|row| row.value().space_id_bytes == space_id)
+                .unwrap_or(false);
+            owned
+        };
+        if !owned {
+            continue;
+        }
+        wtxn.open_table(ENTITIES_TABLE)?.remove(id)?;
+        wtxn.open_table(ENTITY_VECTORS_TABLE)?.remove(id)?;
+        purge_node_edges(wtxn, NodeRef::Entity(EntityId::from_bytes(*id)))?;
+        erased += 1;
+    }
+    Ok(erased)
+}
+
+// ---------------------------------------------------------------------------
+// Per-id satellite ranges.
+// ---------------------------------------------------------------------------
+
+/// Remove every edge row that names `node` in its leading position, in both the
+/// forward and the reverse table. Each edge writes its forward key under one
+/// endpoint and its reverse key under the other, so visiting every node in the
+/// space removes both halves of every edge inside it.
+fn purge_node_edges(wtxn: &WriteTransaction, node: NodeRef) -> Result<(), SpacePurgeError> {
+    let (low, high) = edge::range_bounds(node, None);
+    for definition in [EDGES_TABLE, EDGES_REVERSE_TABLE] {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let table = wtxn.open_table(definition)?;
+            for entry in table.range(low.as_slice()..=high.as_slice())? {
+                let (key, _) = entry?;
+                keys.push(key.value().to_vec());
+            }
+        }
+        let mut table = wtxn.open_table(definition)?;
+        for key in keys {
+            table.remove(key.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+fn purge_forget_undo(wtxn: &WriteTransaction, memory_id: [u8; 16]) -> Result<(), SpacePurgeError> {
+    let mut keys = Vec::new();
+    {
+        let table = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
+        for entry in table.range((memory_id, [0u8; 16])..=(memory_id, [0xFFu8; 16]))? {
+            keys.push(entry?.0.value());
+        }
+    }
+    let mut table = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
+    for key in keys {
+        table.remove(&key)?;
+    }
+    Ok(())
+}
+
+/// Remove the memory's extraction-audit rows together with all three audit
+/// indexes, so no index row addresses a removed audit.
+fn purge_extraction_audit(
+    wtxn: &WriteTransaction,
+    memory_id: [u8; 16],
+) -> Result<(), SpacePurgeError> {
+    let mut audit_ids = Vec::new();
+    {
+        let table = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;
+        for entry in table.range((memory_id, [0u8; 16])..=(memory_id, [0xFFu8; 16]))? {
+            audit_ids.push(entry?.0.value().1);
+        }
+    }
+    for audit_id in audit_ids {
+        let row = {
+            let table = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
+            let hit = table.get(&audit_id)?;
+            let row = hit.map(|guard| guard.value());
+            row
+        };
+        if let Some(row) = row {
+            wtxn.open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?
+                .remove(&(row.extractor_id, audit_id))?;
+            wtxn.open_table(EXTRACTOR_AUDIT_BY_TIME_TABLE)?
+                .remove(&(row.started_at_unix_nanos, audit_id))?;
+            wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?.remove(&audit_id)?;
+        }
+        wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?
+            .remove(&(memory_id, audit_id))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scope-prefix ranges.
+// ---------------------------------------------------------------------------
+
+/// Removes every row of a table whose key lies in the inclusive range.
+macro_rules! purge_range {
+    ($wtxn:expr, $definition:expr, $low:expr, $high:expr) => {{
+        let mut keys = Vec::new();
+        {
+            let table = $wtxn.open_table($definition)?;
+            for entry in table.range($low..=$high)? {
+                keys.push(entry?.0.value());
+            }
+        }
+        let mut table = $wtxn.open_table($definition)?;
+        for key in keys {
+            table.remove(&key)?;
+        }
+    }};
+}
+
+/// Remove every scoped index row the space owns. Runs after the primary rows
+/// are gone, so no state exists in which an index addresses a removed row.
+fn purge_scoped_indexes(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), SpacePurgeError> {
+    let ns = namespace_id;
+    let sp = space_id;
+
+    // The contest index. Ranged by scope rather than walked per entity: a
+    // contest row names a subject id and a predicate id, so a row the
+    // entity lifecycle had already collected the subject of would otherwise
+    // outlive the space that produced it.
+    {
+        let (lo, hi) = crate::tables::contradiction::contest_index_scope_bounds(
+            crate::tables::scope::RowScope::from_bytes(ns, sp),
+        );
+        purge_range!(wtxn, STATEMENT_CONTRADICTION_AUDIT_TABLE, lo, hi);
+    }
+
+    purge_range!(
+        wtxn,
+        crate::tables::statement::STATEMENTS_BY_CELL_TABLE,
+        (ns, sp, [0u8; 16], 0u32, 0u8, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], u32::MAX, u8::MAX, [0xFFu8; 16])
+    );
+
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_SUBJECT_TABLE,
+        (ns, sp, [0u8; 16], 0u8, 0u32, 0u8, [0u8; 16]),
+        (
+            ns,
+            sp,
+            [0xFFu8; 16],
+            u8::MAX,
+            u32::MAX,
+            u8::MAX,
+            [0xFFu8; 16]
+        )
+    );
+    purge_range!(
+        wtxn,
+        MEMORIES_BY_SCOPE_TABLE,
+        (ns, sp, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_SUBJECT_ID_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_PREDICATE_TABLE,
+        (ns, sp, 0u32, 0u8, 0u8, [0u8; 16]),
+        (ns, sp, u32::MAX, u8::MAX, u8::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_PREDICATE_ID_TABLE,
+        (ns, sp, 0u32, [0u8; 16]),
+        (ns, sp, u32::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+        (ns, sp, [0u8; 16], 0u8, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], u8::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_EVENT_TIME_TABLE,
+        (ns, sp, 0u64, [0u8; 16], [0u8; 16]),
+        (ns, sp, u64::MAX, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_EVIDENCE_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENTS_BY_SESSION_TABLE,
+        (ns, sp, 0u64, [0u8; 16]),
+        (ns, sp, u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        STATEMENT_CHAIN_TABLE,
+        (ns, sp, [0u8; 16], 0u32),
+        (ns, sp, [0xFFu8; 16], u32::MAX)
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_BY_TYPE_TABLE,
+        (ns, sp, 0u32, [0u8; 16]),
+        (ns, sp, u32::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_TRIGRAMS_TABLE,
+        (ns, sp, 0u32, [0u8; 3], [0u8; 16]),
+        (ns, sp, u32::MAX, [0xFFu8; 3], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        RELATIONS_BY_SESSION_TABLE,
+        (ns, sp, 0u64, [0u8; 16]),
+        (ns, sp, u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        RELATION_BY_EVIDENCE_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+
+    // The two tag-keyed entity indexes carry fixed-width keys, so the
+    // range bounds delete them directly.
+    purge_range!(
+        wtxn,
+        ENTITY_BY_NAME_TAG_TABLE,
+        (ns, sp, 0u32, [0u8; 32]),
+        (ns, sp, u32::MAX, [0xFFu8; 32])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_ALIAS_TAGS_TABLE,
+        (ns, sp, 0u32, [0u8; 32], [0u8; 16]),
+        (ns, sp, u32::MAX, [0xFFu8; 32], [0xFFu8; 16])
+    );
+    // The mention enumeration indexes and the relation-by-subject index
+    // are scope-prefixed, so the space's rows go with the space. The
+    // mentions themselves are keyed by entity id and are removed with
+    // their entity rows, which this purge already enumerated.
+    purge_range!(
+        wtxn,
+        ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16], 0u64, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16], u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MENTIONS_BY_MEMORY_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16], 0u64, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16], u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        RELATIONS_BY_SUBJECT_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    Ok(())
+}
+
+/// Remove the space's audit and review trail: the resolver's record of the
+/// surface forms it was asked to resolve, the entity-merge history and its
+/// overflow, and the merge proposals parked for review. Every row names rows
+/// inside the space, so none of it outlives the space.
+/// Remove the space's audit and review trail: the resolver's record of the
+/// surface forms it was asked to resolve, the entity-merge history with its
+/// overflow chunks, and the merge proposals parked for review.
+///
+/// Every row here names rows inside the space — a surface form, a merged
+/// entity, a proposal's pair — so none of it outlives the space. The
+/// by-status index is ranged for every status a proposal can hold, so the
+/// index is cleared without depending on what the primary rows carry.
+fn purge_audit_trail(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), SpacePurgeError> {
+    purge_range!(
+        wtxn,
+        ENTITY_RESOLUTION_AUDIT_TABLE,
+        (namespace_id, space_id, [0u8; 16]),
+        (namespace_id, space_id, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        MERGE_LOG_TABLE,
+        (namespace_id, space_id, 0u64, [0u8; 16]),
+        (namespace_id, space_id, u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MERGE_AUDIT_OVERFLOW,
+        (namespace_id, space_id, [0u8; 16], 0u32),
+        (namespace_id, space_id, [0xFFu8; 16], u32::MAX)
+    );
+    purge_range!(
+        wtxn,
+        MERGE_REVIEW_QUEUE_TABLE,
+        (namespace_id, space_id, [0u8; 16]),
+        (namespace_id, space_id, [0xFFu8; 16])
+    );
+    for status in [
+        proposal_status::PENDING,
+        proposal_status::AUTO_APPLIED,
+        proposal_status::APPROVED,
+        proposal_status::REJECTED,
+        proposal_status::EXPIRED,
+    ] {
+        purge_range!(
+            wtxn,
+            MERGE_REVIEW_BY_STATUS_TABLE,
+            (status, namespace_id, space_id, [0u8; 16]),
+            (status, namespace_id, space_id, [0xFFu8; 16])
+        );
+    }
+    Ok(())
+}
+
+/// The dedup index and the MAC keys its digests are computed under are both
+/// keyed by the space first: a space id folds its namespace, so one space's
+/// rows are a contiguous keyspace in each.
+///
+/// The keys go with the entries. A purge that kept them would leave material
+/// able to recompute a probe for the content the purge was meant to remove.
+fn purge_fingerprints(wtxn: &WriteTransaction, space_id: [u8; 16]) -> Result<(), SpacePurgeError> {
+    let mut low = [0u8; 64];
+    low[..16].copy_from_slice(&space_id);
+    let mut high = [0xFFu8; 64];
+    high[..16].copy_from_slice(&space_id);
+    purge_range!(wtxn, FINGERPRINTS_TABLE, low, high);
+
+    let mut key_low = [0u8; 32];
+    key_low[..16].copy_from_slice(&space_id);
+    let mut key_high = [0xFFu8; 32];
+    key_high[..16].copy_from_slice(&space_id);
+    purge_range!(wtxn, DEDUP_MAC_KEYS_TABLE, key_low, key_high);
+    Ok(())
+}
+
+/// Remove the vocabulary and credentials the space itself declared. The
+/// namespace-wide base declarations every space in the tenant resolves are a
+/// different scope and stay.
+fn purge_declarations(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), SpacePurgeError> {
+    let mut types: Vec<(String, u32)> = Vec::new();
+    {
+        let table = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        for entry in table.range((namespace_id, space_id, "")..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != namespace_id || key.1 != space_id {
+                break;
+            }
+            types.push((key.2.to_owned(), value.value()));
+        }
+    }
+    if !types.is_empty() {
+        // The entity-type cursor seeds itself from the highest id the registry
+        // holds. Seeding it before any row goes keeps every id this store
+        // issues from here on above every id it has ever issued.
+        let mut cursor = wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?;
+        let seeded = {
+            let hit = cursor.get(&())?;
+            hit.is_some()
+        };
+        if !seeded {
+            let types_table = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+            let high = {
+                let last = types_table.last()?;
+                last.map(|(key, _)| key.value()).unwrap_or(0)
+            };
+            cursor.insert(&(), &high)?;
+        }
+        drop(cursor);
+        for (name, type_id) in &types {
+            wtxn.open_table(ENTITY_TYPES_TABLE)?.remove(type_id)?;
+            wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?.remove(&(
+                namespace_id,
+                space_id,
+                name.as_str(),
+            ))?;
+        }
+    }
+
+    // The review queue records which coined predicate names a space keeps
+    // inventing. A sighting the space made is the space's; the namespace-wide
+    // base rows every space in the tenant resolves are a different scope and
+    // stay.
+    let mut coined: Vec<String> = Vec::new();
+    {
+        let table = wtxn.open_table(PREDICATE_REVIEW_QUEUE_TABLE)?;
+        for entry in table.range((space_id, "")..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != space_id {
+                break;
+            }
+            coined.push(key.1.to_owned());
+        }
+    }
+    {
+        let mut review = wtxn.open_table(PREDICATE_REVIEW_QUEUE_TABLE)?;
+        for qname in &coined {
+            review.remove(&(space_id, qname.as_str()))?;
+        }
+    }
+
+    // The predicate, relation-type and extractor declarations the space made
+    // for itself. Each names text the space's own schema document wrote, and
+    // only that space resolves it, so the declaration and the registry row it
+    // points at both go. The namespace-wide base declarations every space in
+    // the tenant resolves are a different scope and stay: sibling spaces'
+    // statements and edges still name them.
+    let mut predicates: Vec<(String, u32)> = Vec::new();
+    {
+        let table = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+        for entry in table.range((space_id, "")..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != space_id {
+                break;
+            }
+            predicates.push((key.1.to_owned(), value.value()));
+        }
+    }
+    for (qname, id) in &predicates {
+        wtxn.open_table(PREDICATES_TABLE)?.remove(id)?;
+        wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?.remove(id)?;
+        wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
+            .remove(&(space_id, qname.as_str()))?;
+    }
+
+    let mut relation_types: Vec<(String, u32)> = Vec::new();
+    {
+        let table = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+        for entry in table.range((space_id, "")..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != space_id {
+                break;
+            }
+            relation_types.push((key.1.to_owned(), value.value()));
+        }
+    }
+    for (qname, id) in &relation_types {
+        wtxn.open_table(RELATION_TYPES_TABLE)?.remove(id)?;
+        wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?
+            .remove(id)?;
+        wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?
+            .remove(&(space_id, qname.as_str()))?;
+    }
+
+    let mut extractors: Vec<(String, u32)> = Vec::new();
+    {
+        let table = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
+        for entry in table.range((space_id, "")..)? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.0 != space_id {
+                break;
+            }
+            extractors.push((key.1.to_owned(), value.value()));
+        }
+    }
+    for (qname, id) in &extractors {
+        wtxn.open_table(EXTRACTORS_TABLE)?.remove(id)?;
+        wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?
+            .remove(&(space_id, qname.as_str()))?;
+    }
+
+    let Some(namespace) = namespace_name_wtxn(wtxn, NamespaceId::from(namespace_id))? else {
+        return Ok(());
+    };
+    let name = namespace.as_str();
+    let mut versions: Vec<u32> = Vec::new();
+    {
+        let table = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+        for entry in table.range((name, space_id, 0u32)..=(name, space_id, u32::MAX))? {
+            let (key, _) = entry?;
+            versions.push(key.value().2);
+        }
+    }
+    {
+        let mut table = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+        for version in versions {
+            table.remove(&(name, space_id, version))?;
+        }
+    }
+    wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?
+        .remove(&(name, space_id))?;
+    let mut purposes: Vec<u8> = Vec::new();
+    {
+        let table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+        for entry in table.range((name, space_id, 0u8)..=(name, space_id, u8::MAX))? {
+            let (key, _) = entry?;
+            purposes.push(key.value().2);
+        }
+    }
+    {
+        let mut table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+        for purpose in purposes {
+            table.remove(&(name, space_id, purpose))?;
+        }
+    }
+    Ok(())
+}
+
+/// Release the space's resident charge and drop its accounting row.
+///
+/// A namespace's budget carries `charged_bytes` as the sum, and
+/// `charged_spaces` as the count, of what its Active spaces hold. Removing a
+/// space's rows without releasing its charge leaves the namespace paying for
+/// a space that no longer exists, and nothing recomputes the budget on its
+/// own: it drifts up until the namespace refuses activations for space it does
+/// not hold.
+///
+/// The release and the row removal are in the purge's own transaction, so they
+/// commit together or not at all. A release committed separately can be lost
+/// while the rows are already gone, which is the same drift in the other
+/// direction.
+///
+/// A space with no residency row has no charge to release, and a namespace
+/// with no budget row has nothing to release against. Neither refuses the
+/// purge: a space that was never made resident is erased like any other. A
+/// charge of zero bytes releases nothing and gives up no slot, which is the
+/// state an eviction already left the space in.
+fn release_residency(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), SpacePurgeError> {
+    let charged =
+        residency_get_in_write(wtxn, namespace_id, space_id)?.map_or(0, |row| row.charged_bytes);
+    if charged > 0 {
+        if let Some(mut budget) = budget_get_in_write(wtxn, namespace_id)?.provisioned() {
+            budget.charged_bytes = budget.charged_bytes.saturating_sub(charged);
+            budget.charged_spaces = budget.charged_spaces.saturating_sub(1);
+            budget_write(wtxn, namespace_id, &budget)?;
+        }
+    }
+    residency_remove(wtxn, namespace_id, space_id)?;
+    Ok(())
+}
+
+/// Remove the space's session rows, its activity index and its own registry
+/// row. The registry row goes last: while it is present the erase is resumable,
+/// and once it is gone the space is erased.
+fn purge_registry(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<u64, SpacePurgeError> {
+    let (low, high) = session_range_bounds(namespace_id, space_id);
+    let mut keys = Vec::new();
+    {
+        let table = wtxn.open_table(SESSIONS_TABLE)?;
+        for entry in table.range(low..=high)? {
+            keys.push(entry?.0.value());
+        }
+    }
+    let sessions = keys.len() as u64;
+    {
+        let mut table = wtxn.open_table(SESSIONS_TABLE)?;
+        for key in keys {
+            table.remove(&key)?;
+        }
+    }
+    let (scope_low, scope_high) = session_scope_range_bounds(namespace_id, space_id);
+    purge_range!(wtxn, SESSION_BY_SCOPE_TABLE, scope_low, scope_high);
+    wtxn.open_table(SPACES_TABLE)?
+        .remove(&space_key(namespace_id, space_id))?;
+    Ok(sessions)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::aids::hype::{hype_generation_put, hype_vector_put, HypeGeneration};
+    use crate::aids::question::statement_question_put;
+    use crate::audit::ops::resolution_audit_write;
+    use crate::entity::ops::{entity_put_named, entity_vector_put, normalize_name};
+    use crate::entity::review::{enqueue_merge_proposal, update_proposal_status};
+    use crate::entity::types::entity_type_intern;
+    use crate::extractor::ops::extractor_intern;
+    use crate::namespace::namespace_intern_or_get;
+    use crate::registry::{session_create, space_create};
+    use crate::relation::ops::relation_create;
+    use crate::relation::types::relation_type_intern;
+    use crate::schema::predicate::{predicate_intern, predicate_review_record};
+    use crate::statement::crud::statement_create;
+    use crate::tables::audit::resolution_outcome;
+    use crate::tables::edge::{self, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
+    use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+    use crate::tables::extractor::{EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE};
+    use crate::tables::fingerprint::fingerprint_key;
+    use crate::tables::memory::{
+        memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
+    };
+    use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
+    use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
+    use crate::tables::merge::{actor_kind, MergeAuditOverflow, MergeRecord};
+    use crate::tables::merge_review_queue::proposal_tier;
+    use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
+    use crate::tables::relation::RelationAttribution;
+    use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
+    use crate::tables::residency::{
+        budget_get, budget_provision, residency_get, residency_write, BudgetRead, ResidencyRow,
+    };
+    use crate::tables::schema_version::{SchemaVersionRow, VALIDATOR_VERSION};
+    use crate::tables::scope::{DeclScope, RowScope, TypeScope};
+    use crate::MetadataDb;
+    use brain_core::{
+        AuditId, Cardinality, EdgeKind, EdgeKindRef, Entity, EntityType, EvidenceEntry,
+        EvidenceRef, ExtractorId, MemoryId, MemoryKind, MergeId, NamespaceId, Relation, RelationId,
+        RequestId, SessionId, Slot, SpaceId, Statement, StatementKind, StatementObject,
+        StatementValue, SubjectRef, VECTOR_DIM,
+    };
+    use brain_storage::recovery::MetadataSink;
+    use brain_storage::wal::payload::{
+        EncodePayload, ForgetMode, ForgetPayload, ForgetReason, ReclaimPayload, WalPayload,
+    };
+    use redb::ReadableTableMetadata;
+
+    const T0: u64 = 1_700_000_000_000_000_000;
+
+    /// Everything one seeded space owns, so a test can name the rows it
+    /// expects to be gone.
+    struct Seeded {
+        namespace_id: u32,
+        space: [u8; 16],
+        memories: Vec<[u8; 16]>,
+        entities: Vec<[u8; 16]>,
+        statements: Vec<[u8; 16]>,
+        relations: Vec<[u8; 16]>,
+        entity_type: u32,
+        predicate: u32,
+        relation_type: u32,
+        extractor: u32,
+        resolution_audit: [u8; 16],
+        merge_id: [u8; 16],
+        proposal_id: [u8; 16],
+        resolved_proposal_id: [u8; 16],
+        coined_qname: String,
+    }
+
+    /// A fixture store with key material attached.
+    ///
+    /// Every per-memory payload is sealed, so a store with no key source
+    /// writes none — which is the state to be in, and the wrong state for a
+    /// purge fixture whose whole subject is rows that exist. The memories
+    /// these tests replay name no subject, so their payloads go under the
+    /// space-level payload key (§3c).
+    fn open_db() -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("m.redb"))
+            .expect("open")
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ))
+            // The aid cache is a sibling file, attached by whoever opened the
+            // store. A purge must reach it: the aid vectors are plaintext, and
+            // a purge destroys the space key before releasing anything, so an
+            // aid left behind would be readable content under a destroyed key.
+            .with_aids(std::sync::Arc::new(
+                crate::AidsCache::open(dir.path().join(crate::AIDS_CACHE_FILE)).expect("aids"),
+            ));
+        (dir, db)
+    }
+
+    /// The aid cache attached to a test store. Every test here opens one.
+    fn aids(db: &MetadataDb) -> &crate::AidsCache {
+        db.aids().expect("the fixture attaches an aid cache")
+    }
+
+    /// One memory's text, opened the way a read opens it.
+    fn read_text(db: &MetadataDb, id: MemoryId) -> Option<String> {
+        let rtxn = db.read_txn().expect("read txn");
+        let row = rtxn
+            .open_table(crate::tables::memory::MEMORIES_TABLE)
+            .expect("memories")
+            .get(&id.to_be_bytes())
+            .expect("memory get")?
+            .value();
+        crate::TextReader::open(
+            &rtxn,
+            db.subject_keys(),
+            RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+        )
+        .expect("text reader")
+        .get_string_of_row(&row)
+        .expect("text opens")
+    }
+
+    fn vector() -> [f32; VECTOR_DIM] {
+        [0.25; VECTOR_DIM]
+    }
+
+    /// A request id distinct per `(kind, slot)`, so two replayed records never
+    /// collide in the idempotency cache.
+    fn request_id(kind: u8, slot: u64) -> RequestId {
+        let mut bytes = [0u8; 16];
+        bytes[7] = kind;
+        bytes[8..16].copy_from_slice(&slot.to_be_bytes());
+        RequestId::from(bytes)
+    }
+
+    /// Replay an `Encode` followed by a `Forget` of `mode` for one memory in
+    /// `(namespace_id, space)`, the way recovery rebuilds a shard, and return
+    /// the memory's id. The encode's registry touch provisions the space, so
+    /// an erase of it finds the registry row that proves it exists.
+    fn replay_forgotten_memory(
+        db: &mut MetadataDb,
+        namespace_id: u32,
+        space: SpaceId,
+        mode: ForgetMode,
+        slot: u64,
+        text: &str,
+    ) -> MemoryId {
+        let id = MemoryId::pack(namespace_id, slot, 1);
+        // The record carries its text SEALED, because the encode path seals
+        // before it appends and the recovery sink copies the ciphertext in
+        // rather than re-sealing it. This memory names no subject, so the
+        // seal is under the space-level payload key — which is the key a
+        // purge destroys, and the reason this fixture is the right shape for
+        // a purge test.
+        let sealed = crate::recovery::memory::seal_encode_payloads(
+            db.subject_keys(),
+            crate::tables::scope::RowScope::new(NamespaceId::from(namespace_id), space),
+            id,
+            None,
+            text,
+            &[],
+        )
+        .expect("the fixture store holds the space-level payload key");
+        let encode = EncodePayload {
+            memory_id: id,
+            request_id: request_id(1, slot),
+            space_id: space,
+            namespace_id: NamespaceId::from(namespace_id),
+            session_id: SessionId(1),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.5,
+            embedding_model_fp: [0xAA; 16],
+            sealed_text: sealed.sealed_text,
+            text_len: sealed.text_len,
+            sealed_vector: sealed.sealed_vector,
+            vector_dims: sealed.vector_dims,
+            edges: Vec::new(),
+            request_hash: [0u8; 32],
+            response_payload: Vec::new(),
+            deduplicate: false,
+            content_hash: None,
+            occurred_at_unix_nanos: None,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
+        };
+        MetadataSink::apply(db, slot * 2, T0, &WalPayload::Encode(encode)).unwrap();
+        let forget = ForgetPayload {
+            memory_id: id,
+            request_id: request_id(2, slot),
+            space_id: space,
+            namespace_id: NamespaceId::from(namespace_id),
+            mode,
+            reason: ForgetReason::ClientRequest,
+        };
+        MetadataSink::apply(db, slot * 2 + 1, T0 + 1, &WalPayload::Forget(forget)).unwrap();
+        id
+    }
+
+    /// Provision one space and fill it with a row in every table a space
+    /// erase must reach: memories with their text, vector, artifact, queue
+    /// and HyPE rows; entities with aliases and a stored vector; a statement
+    /// created directly with NO evidence link; a relation; a memory-anchored
+    /// edge; sessions; and a space-scoped declaration.
+    fn seed(db: &MetadataDb, namespace: &str, space_string: &str) -> Seeded {
+        let wtxn = db.write_txn().expect("write txn");
+        let namespace_id = namespace_intern_or_get(&wtxn, namespace, T0)
+            .expect("intern namespace")
+            .raw();
+        let space_id = SpaceId::derive_from_string(namespace, space_string);
+        let space: [u8; 16] = space_id.into();
+        let scope = RowScope::from_bytes(namespace_id, space);
+        let space_keys = crate::registry::keys::InMemorySpaceKeys::new();
+        space_create(
+            &wtxn,
+            &space_keys,
+            namespace_id,
+            space,
+            space_string.into(),
+            T0,
+            None,
+        )
+        .expect("space create");
+        session_create(&wtxn, &space_keys, namespace_id, space, 1, T0, None).expect("session 1");
+        session_create(&wtxn, &space_keys, namespace_id, space, 2, T0 + 1, None)
+            .expect("session 2");
+
+        // Memories, with every derived row a memory owns.
+        let mut memories = Vec::new();
+        // The slot run is derived from the space so two spaces in one
+        // namespace never collide on a memory id.
+        let slot_base = u64::from(u32::from_be_bytes([space[0], space[1], space[2], space[3]]));
+        for (index, text) in [(0u8, "the first memory"), (1u8, "the second memory")] {
+            let id = brain_core::MemoryId::pack(namespace_id, slot_base + u64::from(index), 1);
+            let bytes = id.to_be_bytes();
+            let hash = [index; 32];
+            let row = MemoryMetadata::new_active(
+                id,
+                brain_core::NamespaceId::from(namespace_id),
+                space_id,
+                SessionId(1),
+                slot_base + u64::from(index),
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0xAB; 16],
+                0.5,
+                text.len() as u32,
+                T0,
+            )
+            .with_content_hash(hash);
+            wtxn.open_table(MEMORIES_TABLE)
+                .expect("memories")
+                .insert(&bytes, &row)
+                .expect("memory row");
+            wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                .expect("timeline")
+                .insert(
+                    space_timeline_key(namespace_id, space, T0, 1, bytes).as_slice(),
+                    &(),
+                )
+                .expect("timeline row");
+            memory_scope_index_put(&wtxn, namespace_id, space, bytes).expect("memory scope row");
+            // All three per-memory payloads, sealed against the row just
+            // written: the row's subject column is what picks the key.
+            {
+                use crate::tables::memory_payload as payload;
+                let keying = payload::keying_of_row_in_write(&wtxn, MemoryId::from_be_bytes(bytes))
+                    .expect("keying");
+                let keys = db.subject_keys();
+                let id = MemoryId::from_be_bytes(bytes);
+                payload::put_text_keyed(&wtxn, keys, &keying, id, text.as_bytes())
+                    .expect("text row");
+                payload::put_vector_keyed(&wtxn, keys, &keying, id, &[0u8; VECTOR_DIM * 4])
+                    .expect("vector row");
+                payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}")
+                    .expect("artifact row");
+            }
+            wtxn.open_table(EXTRACTION_QUEUE_TABLE)
+                .expect("queue")
+                .insert(&bytes, &T0)
+                .expect("queue row");
+            wtxn.open_table(FINGERPRINTS_TABLE)
+                .expect("fingerprints")
+                .insert(
+                    &fingerprint_key(space_id, None, &hash),
+                    &crate::tables::fingerprint::FingerprintEntry {
+                        memory_id_bytes: bytes,
+                        inserted_at_unix_nanos: T0,
+                    },
+                )
+                .expect("fingerprint row");
+            {
+                let aid_wtxn = aids(db).write_txn().expect("aid write txn");
+                hype_vector_put(&aid_wtxn, id, 0, &vector()).expect("hype vector");
+                hype_generation_put(&aid_wtxn, id, HypeGeneration::current([index; 32]))
+                    .expect("hype generation");
+                aid_wtxn.commit().expect("aid commit");
+            }
+            memories.push(bytes);
+        }
+
+        // A space-scoped entity type declaration.
+        let entity_type = entity_type_intern(
+            &wtxn,
+            TypeScope::space(namespace_id, space),
+            "Widget",
+            Vec::new(),
+            T0,
+        )
+        .expect("entity type")
+        .raw();
+
+        let space_predicate = predicate_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "space_owns",
+            Some(StatementKind::Fact),
+            0,
+            0,
+            "",
+            false,
+            T0,
+        )
+        .expect("space predicate")
+        .raw();
+        let space_relation_type = relation_type_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "space_links",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            T0,
+        )
+        .expect("space relation type")
+        .raw();
+        let space_extractor = extractor_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "space_reader",
+            brain_core::ExtractorKind::Pattern,
+            1,
+            Vec::new(),
+            T0,
+        )
+        .expect("space extractor")
+        .raw();
+
+        // A schema version owned by this space.
+        let schema_row = SchemaVersionRow {
+            namespace: namespace.into(),
+            version: 1,
+            uploaded_at_unix_nanos: T0,
+            source: b"{}".to_vec(),
+            source_text: None,
+            validator_version: VALIDATOR_VERSION,
+        };
+        wtxn.open_table(SCHEMA_VERSIONS_TABLE)
+            .expect("schema versions")
+            .insert(&(namespace, space, 1u32), &schema_row)
+            .expect("schema version row");
+        wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)
+            .expect("schema active")
+            .insert(&(namespace, space), &1u32)
+            .expect("schema active row");
+
+        // Entities, created directly, with an alias so the alias and trigram
+        // indexes carry rows too.
+        let mut entities = Vec::new();
+        for name in ["Ada Lovelace", "Alan Turing"] {
+            let id = brain_core::EntityId::new();
+            let entity = Entity::new_active(
+                id,
+                EntityType::PERSON_ID,
+                name.to_string(),
+                normalize_name(name),
+                T0,
+            );
+            entity_put_named(
+                &wtxn,
+                &crate::tables::entity_mention::fixture_entity_keys(),
+                scope,
+                &entity,
+                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                SessionId(1),
+                brain_core::MemoryId::from_raw(1),
+                0,
+            )
+            .expect("entity put");
+            // A second mention, spelled differently, so the alias-tag
+            // index has a row of the space's own for the purge to remove.
+            crate::entity::ops::entity_mention_record(
+                &wtxn,
+                &crate::tables::entity_mention::fixture_entity_keys(),
+                id,
+                &crate::entity::ops::MentionWrite::named(
+                    crate::tables::entity_mention::FIXTURE_SUBJECT,
+                    SessionId(1),
+                    brain_core::MemoryId::from_raw(2),
+                    1,
+                    format!("{name} the pioneer"),
+                ),
+            )
+            .expect("entity alias mention");
+            entity_vector_put(&wtxn, id, &vector()).expect("entity vector");
+            entities.push(id.to_bytes());
+        }
+        let subject = brain_core::EntityId::from(entities[0]);
+        let object = brain_core::EntityId::from(entities[1]);
+
+        // A statement created directly: no evidence link, so nothing could
+        // reach it from a memory.
+        let predicate = predicate_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "admires",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            T0,
+        )
+        .expect("predicate");
+        let statement = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text("the analytical engine".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let statement_id =
+            statement_create(&wtxn, scope, SessionId(1), &statement, T0).expect("statement create");
+        {
+            let aid_wtxn = aids(db).write_txn().expect("aid write txn");
+            statement_question_put(&aid_wtxn, statement_id, 0, Slot::Object, &vector())
+                .expect("statement question");
+            aid_wtxn.commit().expect("aid commit");
+        }
+
+        // A statement whose object is an entity, so the object-side index
+        // carries a row.
+        let about_predicate = predicate_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "worked_with",
+            Some(StatementKind::Fact),
+            1,
+            1,
+            "",
+            false,
+            T0,
+        )
+        .expect("object predicate");
+        let entity_object = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            about_predicate,
+            StatementObject::Entity(object),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let entity_object_id = statement_create(&wtxn, scope, SessionId(1), &entity_object, T0)
+            .expect("entity-object statement");
+
+        // A statement extracted from a memory, so the reverse-evidence index
+        // carries a row alongside the directly-created ones.
+        let extracted_predicate = predicate_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "recalled",
+            Some(StatementKind::Fact),
+            2,
+            1,
+            "",
+            false,
+            T0,
+        )
+        .expect("evidence predicate");
+        let extracted = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            extracted_predicate,
+            StatementObject::Value(StatementValue::Text("the engine notes".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.8,
+            EvidenceRef::Inline(Box::new(smallvec::smallvec![EvidenceEntry {
+                memory_id: MemoryId::from_be_bytes(memories[0]),
+                writer: brain_core::WriterIdentity::from_key_id(1),
+                confidence_milli: 900,
+                timestamp_unix_nanos: T0,
+                extractor_id: ExtractorId::from(0),
+            }])),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let extracted_id = statement_create(&wtxn, scope, SessionId(1), &extracted, T0)
+            .expect("evidence statement");
+
+        // An Event statement, so the event-time index carries a row.
+        let event_predicate = predicate_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "met",
+            Some(StatementKind::Event),
+            2,
+            1,
+            "",
+            false,
+            T0,
+        )
+        .expect("event predicate");
+        let mut event = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Event,
+            SubjectRef::Entity(subject),
+            event_predicate,
+            StatementObject::Value(StatementValue::Text("at the exhibition".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        event.event_at_unix_nanos = Some(T0);
+        let event_id =
+            statement_create(&wtxn, scope, SessionId(1), &event, T0).expect("event statement");
+
+        // A relation, which writes the edge rows at both endpoints.
+        let relation_type = relation_type_intern(
+            &wtxn,
+            DeclScope::space(namespace, space),
+            "collaborated_with",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            T0,
+        )
+        .expect("relation type");
+        let relation = Relation::new_root(
+            RelationId::new(),
+            relation_type,
+            subject,
+            object,
+            0.9,
+            vec![MemoryId::from_be_bytes(memories[0])],
+            ExtractorId::from(0),
+            T0,
+            false,
+        );
+        let relation_id = relation_create(
+            &wtxn,
+            scope,
+            &RelationAttribution::Unattributed,
+            SessionId(1),
+            &relation,
+            T0,
+        )
+        .expect("relation create");
+
+        // A memory-anchored edge, so the purge must reach edges from a memory
+        // node as well as from an entity node.
+        {
+            let mut edges = wtxn.open_table(EDGES_TABLE).expect("edges");
+            let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE).expect("edges reverse");
+            edge::link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(MemoryId::from_be_bytes(memories[0])),
+                EdgeKindRef::Mentions,
+                NodeRef::Entity(subject),
+                edge::zero_disambiguator(),
+                &EdgeData::new(1.0, 0, 0, T0),
+            )
+            .expect("mention edge");
+            edge::link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(MemoryId::from_be_bytes(memories[0])),
+                EdgeKindRef::Builtin(EdgeKind::Caused),
+                NodeRef::Memory(MemoryId::from_be_bytes(memories[1])),
+                edge::zero_disambiguator(),
+                &EdgeData::new(1.0, 0, 0, T0),
+            )
+            .expect("caused edge");
+        }
+
+        // Each of the three ids below is the highest its type can hold, so
+        // the erase's range over that table is driven to its upper bound: a
+        // range that stopped short of it would leave these rows behind.
+        let resolution_audit_id = AuditId::from_bytes([0xFFu8; 16]);
+        let mut resolution = crate::tables::audit::ResolutionAudit::new(
+            resolution_audit_id,
+            format!("{space_string} surface form"),
+            brain_core::EntityType::PERSON_ID.raw(),
+            resolution_outcome::CREATED,
+            1.0,
+            T0,
+        );
+        resolution.resolved_entity_bytes = Some(entities[0]);
+        resolution_audit_write(&wtxn, scope, &resolution).expect("resolution audit");
+
+        let merge_id = MergeId::from_bytes([0xFFu8; 16]);
+        let mut merge = MergeRecord::new(
+            merge_id,
+            EntityId::from(entities[0]),
+            EntityId::from(entities[1]),
+            T0,
+            T0 + 1,
+            0.75,
+            format!("{space_string} merge"),
+            actor_kind::SYSTEM,
+            [0u8; 16],
+        );
+        merge.reason = format!("{space_string} merge of a duplicate");
+        wtxn.open_table(MERGE_LOG_TABLE)
+            .expect("merge log")
+            .insert(&(namespace_id, space, T0, merge_id.to_bytes()), &merge)
+            .expect("merge row");
+        wtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW)
+            .expect("merge overflow")
+            .insert(
+                &(namespace_id, space, merge_id.to_bytes(), 0u32),
+                &MergeAuditOverflow {
+                    rerouted_statement_ids: vec![statement_id.to_bytes()],
+                    rerouted_relation_ids: vec![relation_id.to_bytes()],
+                },
+            )
+            .expect("merge overflow row");
+
+        let proposal_id = MergeId::new();
+        enqueue_merge_proposal(
+            &wtxn,
+            scope,
+            proposal_id,
+            EntityId::from(entities[0]),
+            EntityId::from(entities[1]),
+            0.75,
+            proposal_tier::EMBEDDING,
+            T0,
+        )
+        .expect("merge proposal");
+
+        // A proposal already resolved, so the by-status index carries this
+        // space's rows under a terminal status as well as under Pending.
+        let resolved_proposal_id = MergeId::from_bytes([0xFFu8; 16]);
+        enqueue_merge_proposal(
+            &wtxn,
+            scope,
+            resolved_proposal_id,
+            EntityId::from(entities[1]),
+            EntityId::from(entities[0]),
+            0.72,
+            proposal_tier::EMBEDDING,
+            T0,
+        )
+        .expect("resolved proposal");
+        update_proposal_status(
+            &wtxn,
+            scope,
+            resolved_proposal_id,
+            proposal_status::REJECTED,
+            0.5,
+            T0 + 1,
+        )
+        .expect("resolve proposal");
+        let coined_qname = format!("{namespace}:{space_string}_coined");
+        predicate_review_record(&wtxn, space, &coined_qname).expect("predicate review");
+
+        wtxn.commit().expect("commit seed");
+        Seeded {
+            namespace_id,
+            space,
+            memories,
+            entities,
+            statements: vec![
+                statement_id.to_bytes(),
+                entity_object_id.to_bytes(),
+                extracted_id.to_bytes(),
+                event_id.to_bytes(),
+            ],
+            relations: vec![relation_id.to_bytes()],
+            entity_type,
+            predicate: space_predicate,
+            relation_type: space_relation_type,
+            extractor: space_extractor,
+            resolution_audit: resolution_audit_id.to_bytes(),
+            merge_id: merge_id.to_bytes(),
+            proposal_id: proposal_id.to_bytes(),
+            resolved_proposal_id: resolved_proposal_id.to_bytes(),
+            coined_qname,
+        }
+    }
+
+    fn purge(db: &MetadataDb, namespace_id: u32, space: [u8; 16]) -> SpacePurgeReport {
+        let wtxn = db.write_txn().expect("write txn");
+        let report = space_purge(
+            &wtxn,
+            db.aids(),
+            db.space_keys(),
+            namespace_id,
+            space,
+            T0 / 1_000_000,
+        )
+        .expect("purge");
+        wtxn.commit().expect("commit purge");
+        report
+    }
+
+    #[test]
+    fn a_purge_releases_the_spaces_resident_charge() {
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let space = [1; 16];
+        let wtxn = db.write_txn().expect("write txn");
+        budget_provision(&wtxn, ns, 16384, 4, 0).expect("provision budget");
+        space_create(
+            &wtxn,
+            db.space_keys(),
+            ns,
+            space,
+            "charged".to_string(),
+            T0,
+            None,
+        )
+        .expect("create space");
+        residency_write(
+            &wtxn,
+            ns,
+            space,
+            &ResidencyRow {
+                charged_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .expect("write residency");
+        let mut budget = budget_get_in_write(&wtxn, ns)
+            .expect("read budget")
+            .provisioned()
+            .expect("provisioned budget");
+        budget.charged_bytes = 4096;
+        budget.charged_spaces = 1;
+        budget_write(&wtxn, ns, &budget).expect("charge budget");
+        wtxn.commit().expect("commit seed");
+
+        let report = purge(&db, ns, space);
+        assert!(report.existed);
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(residency_get(&rtxn, ns, space)
+            .expect("read residency")
+            .is_none());
+        let remaining = budget_get(&rtxn, ns)
+            .expect("read budget")
+            .provisioned()
+            .expect("provisioned budget");
+        assert_eq!(remaining.charged_bytes, 0);
+        assert_eq!(remaining.charged_spaces, 0);
+        assert_eq!(remaining.bytes_limit, budget.bytes_limit);
+        assert_eq!(remaining.space_limit, budget.space_limit);
+    }
+
+    #[test]
+    fn a_purge_of_a_never_resident_space_leaves_the_budget_alone() {
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let space = [2; 16];
+        let wtxn = db.write_txn().expect("write txn");
+        budget_provision(&wtxn, ns, 16384, 4, 0).expect("provision budget");
+        space_create(
+            &wtxn,
+            db.space_keys(),
+            ns,
+            space,
+            "never-resident".to_string(),
+            T0,
+            None,
+        )
+        .expect("create space");
+        let mut budget = budget_get_in_write(&wtxn, ns)
+            .expect("read budget")
+            .provisioned()
+            .expect("provisioned budget");
+        budget.charged_bytes = 8192;
+        budget.charged_spaces = 2;
+        budget_write(&wtxn, ns, &budget).expect("charge budget");
+        wtxn.commit().expect("commit seed");
+
+        let report = purge(&db, ns, space);
+        assert!(report.existed);
+        let rtxn = db.read_txn().expect("read txn");
+        let remaining = budget_get(&rtxn, ns)
+            .expect("read budget")
+            .provisioned()
+            .expect("provisioned budget");
+        assert_eq!(remaining.charged_bytes, budget.charged_bytes);
+        assert_eq!(remaining.charged_spaces, budget.charged_spaces);
+    }
+
+    #[test]
+    fn a_purge_releases_nothing_for_a_namespace_with_no_budget() {
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let space = [3; 16];
+        let wtxn = db.write_txn().expect("write txn");
+        space_create(
+            &wtxn,
+            db.space_keys(),
+            ns,
+            space,
+            "no-budget".to_string(),
+            T0,
+            None,
+        )
+        .expect("create space");
+        residency_write(
+            &wtxn,
+            ns,
+            space,
+            &ResidencyRow {
+                charged_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .expect("write residency");
+        wtxn.commit().expect("commit seed");
+
+        let report = purge(&db, ns, space);
+        assert!(report.existed);
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(residency_get(&rtxn, ns, space)
+            .expect("read residency")
+            .is_none());
+        assert_eq!(
+            budget_get(&rtxn, ns).expect("read budget"),
+            BudgetRead::Unprovisioned
+        );
+    }
+
+    /// Opening a store creates every table it owns, so a reader finds the
+    /// membership index before anything has written to it.
+    #[test]
+    fn opening_a_store_creates_the_membership_index() {
+        let (_dir, db) = open_db();
+        let rtxn = db.read_txn().expect("read txn");
+        rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)
+            .expect("the membership index is created when the store opens");
+    }
+
+    /// A soft forget leaves the space holding the memory, so the erase takes
+    /// both its metadata row and its plaintext.
+    #[test]
+    fn a_soft_forgotten_memorys_plaintext_does_not_survive_a_space_erase() {
+        let (_dir, mut db) = open_db();
+        let space = SpaceId::derive_from_string("acme", "u:1");
+        let id = replay_forgotten_memory(&mut db, 10, space, ForgetMode::Soft, 101, "secret-soft");
+        let report = purge(&db, 10, space.into());
+        assert_eq!(report.memories, 1);
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(MEMORIES_BY_SCOPE_TABLE)
+            .unwrap()
+            .get(&(10, <[u8; 16]>::from(space), id.to_be_bytes()))
+            .unwrap()
+            .is_none());
+        // The row is gone from the table, not merely unreachable by id. The
+        // scan is over KEYS now rather than over values: a payload is
+        // ciphertext, so scanning values for the plaintext would pass on a
+        // row that is still there and still openable.
+        for entry in rtxn.open_table(TEXTS_TABLE).unwrap().iter().unwrap() {
+            let (key, _) = entry.unwrap();
+            assert_ne!(
+                key.value(),
+                id.to_be_bytes(),
+                "a purged memory's payload row must not survive under its own key"
+            );
+        }
+    }
+
+    /// A hard forget leaves the space holding the memory's metadata row, so
+    /// the erase takes it.
+    #[test]
+    fn a_hard_forgotten_memorys_metadata_does_not_survive_a_space_erase() {
+        let (_dir, mut db) = open_db();
+        let space = SpaceId::derive_from_string("acme", "u:1");
+        let id = replay_forgotten_memory(&mut db, 11, space, ForgetMode::Hard, 102, "secret-hard");
+        let report = purge(&db, 11, space.into());
+        assert_eq!(report.memories, 1);
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(MEMORIES_BY_SCOPE_TABLE)
+            .unwrap()
+            .get(&(11, <[u8; 16]>::from(space), id.to_be_bytes()))
+            .unwrap()
+            .is_none());
+    }
+
+    /// A forgotten memory belongs to the space that holds it: a sibling space
+    /// in the same namespace, and a space in another namespace, keep theirs.
+    #[test]
+    fn a_forgotten_memory_in_another_space_survives_an_erase() {
+        let (_dir, mut db) = open_db();
+        let a1 = SpaceId::derive_from_string("acme", "u:1");
+        let a2 = SpaceId::derive_from_string("acme", "u:2");
+        let b1 = SpaceId::derive_from_string("other", "u:1");
+        let erased = replay_forgotten_memory(&mut db, 20, a1, ForgetMode::Soft, 201, "erase");
+        let sibling = replay_forgotten_memory(&mut db, 20, a2, ForgetMode::Soft, 202, "sibling");
+        let stranger = replay_forgotten_memory(&mut db, 21, b1, ForgetMode::Soft, 203, "stranger");
+        purge(&db, 20, a1.into());
+        let rtxn = db.read_txn().unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let texts = rtxn.open_table(TEXTS_TABLE).unwrap();
+        let scopes = rtxn.open_table(MEMORIES_BY_SCOPE_TABLE).unwrap();
+        for (id, space, ns, text) in [(sibling, a2, 20, "sibling"), (stranger, b1, 21, "stranger")]
+        {
+            assert!(memories.get(&id.to_be_bytes()).unwrap().is_some());
+            assert!(texts.get(&id.to_be_bytes()).unwrap().is_some());
+            assert_eq!(
+                read_text(&db, id).as_deref(),
+                Some(text),
+                "a memory in another space keeps a payload that still opens"
+            );
+            assert!(scopes
+                .get(&(ns, space.into(), id.to_be_bytes()))
+                .unwrap()
+                .is_some());
+        }
+        assert!(memories.get(&erased.to_be_bytes()).unwrap().is_none());
+        assert!(texts.get(&erased.to_be_bytes()).unwrap().is_none());
+        assert!(scopes
+            .get(&(20, a1.into(), erased.to_be_bytes()))
+            .unwrap()
+            .is_none());
+    }
+
+    /// The space names a forgotten memory for as long as its row exists, and
+    /// stops naming it the moment reclamation deletes that row.
+    #[test]
+    fn the_membership_index_names_a_forgotten_memory_until_its_row_is_reclaimed() {
+        let (_dir, mut db) = open_db();
+        let space = SpaceId::derive_from_string("acme", "u:1");
+        let id = replay_forgotten_memory(&mut db, 30, space, ForgetMode::Soft, 301, "reclaim");
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(MEMORIES_BY_SCOPE_TABLE)
+            .unwrap()
+            .get(&(30, space.into(), id.to_be_bytes()))
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(rtxn);
+        MetadataSink::apply(
+            &db,
+            604,
+            T0 + 2,
+            &WalPayload::Reclaim(ReclaimPayload {
+                memory_id: id,
+                slot_id: id.slot(),
+                old_version: id.version(),
+                new_version: id.version() + 1,
+            }),
+        )
+        .unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(MEMORIES_BY_SCOPE_TABLE)
+            .unwrap()
+            .get(&(30, space.into(), id.to_be_bytes()))
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+    }
+
+    /// A memory rebuilt from the WAL and then forgotten is erased with its
+    /// space, in a store that did not write it.
+    #[test]
+    fn a_memory_recovered_from_the_wal_and_then_forgotten_is_erased_with_its_space() {
+        let (dir, mut db) = open_db();
+        let path = dir.path().join("m.redb");
+        let space = SpaceId::derive_from_string("acme", "u:1");
+        let id = replay_forgotten_memory(&mut db, 40, space, ForgetMode::Soft, 401, "reopen");
+        drop(db);
+        let db = MetadataDb::open(path)
+            .unwrap()
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        purge(&db, 40, space.into());
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(TEXTS_TABLE)
+            .unwrap()
+            .get(&id.to_be_bytes())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(MEMORIES_BY_SCOPE_TABLE)
+            .unwrap()
+            .get(&(40, space.into(), id.to_be_bytes()))
+            .unwrap()
+            .is_none());
+    }
+
+    /// Row counts of every table a space erase touches, for a whole-database
+    /// assertion that nothing the erased space owned is left anywhere.
+    fn total_rows(db: &MetadataDb) -> Vec<(&'static str, u64)> {
+        let rtxn = db.read_txn().expect("read txn");
+        // The three aid tables are counted out of `aids.cache`, not out of the
+        // row store, because that is where they live now (§2). Keeping them in
+        // this list is what makes "purging a space leaves no row in any table
+        // it owns" cover the aid cache too — a purge that destroyed the space
+        // key and left a plaintext aid vector behind would be a residue §9a
+        // does not allow.
+        let aid_rtxn = aids(db).read_txn().expect("aid read txn");
+        macro_rules! count_aid {
+            ($name:expr, $definition:expr) => {{
+                let rows = match aid_rtxn.inner().open_table($definition) {
+                    Ok(table) => table.len().expect("len"),
+                    Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                    Err(error) => panic!("open aid table {}: {error}", $name),
+                };
+                ($name, rows)
+            }};
+        }
+        macro_rules! count {
+            ($name:expr, $definition:expr) => {{
+                let rows = match rtxn.open_table($definition) {
+                    Ok(table) => table.len().expect("len"),
+                    // A table nothing has written yet holds no rows.
+                    Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                    Err(error) => panic!("open table {}: {error}", $name),
+                };
+                ($name, rows)
+            }};
+        }
+        vec![
+            count!("memories", MEMORIES_TABLE),
+            count!(
+                "memories_by_space_timeline",
+                MEMORIES_BY_SPACE_TIMELINE_TABLE
+            ),
+            count!("memories_by_scope", MEMORIES_BY_SCOPE_TABLE),
+            count!("texts", TEXTS_TABLE),
+            count!("memory_vectors", MEMORY_VECTORS_TABLE),
+            count!("memory_artifacts", MEMORY_ARTIFACTS_TABLE),
+            count!("extraction_queue", EXTRACTION_QUEUE_TABLE),
+            count_aid!(
+                "hype_question_vectors",
+                crate::aids::tables::HYPE_QUESTION_VECTORS_TABLE
+            ),
+            count_aid!(
+                "hype_generation",
+                crate::aids::tables::HYPE_GENERATION_TABLE
+            ),
+            count!("fingerprints", FINGERPRINTS_TABLE),
+            count!("entities", ENTITIES_TABLE),
+            count!("entity_vectors", ENTITY_VECTORS_TABLE),
+            count!("entity_by_name_tag", ENTITY_BY_NAME_TAG_TABLE),
+            count!("entity_alias_tags", ENTITY_ALIAS_TAGS_TABLE),
+            count!(
+                "entity_mentions_by_subject",
+                crate::tables::entity_mention::ENTITY_MENTIONS_BY_SUBJECT_TABLE
+            ),
+            count!(
+                "entity_mentions_by_memory",
+                crate::tables::entity_mention::ENTITY_MENTIONS_BY_MEMORY_TABLE
+            ),
+            count!("entity_trigrams", ENTITY_TRIGRAMS_TABLE),
+            count!("entity_by_type", ENTITY_BY_TYPE_TABLE),
+            count!("entity_resolution_audit", ENTITY_RESOLUTION_AUDIT_TABLE),
+            count!("merge_log", MERGE_LOG_TABLE),
+            count!("entity_merge_audit_overflow", ENTITY_MERGE_AUDIT_OVERFLOW),
+            count!("merge_review_queue", MERGE_REVIEW_QUEUE_TABLE),
+            count!("merge_review_by_status", MERGE_REVIEW_BY_STATUS_TABLE),
+            count!("predicate_review_queue", PREDICATE_REVIEW_QUEUE_TABLE),
+            count!("predicates", PREDICATES_TABLE),
+            count!("predicates_by_scope", PREDICATES_BY_SCOPE_TABLE),
+            count!("relation_types", RELATION_TYPES_TABLE),
+            count!("relation_types_by_scope", RELATION_TYPES_BY_SCOPE_TABLE),
+            count!("extractors", EXTRACTORS_TABLE),
+            count!("extractors_by_scope", EXTRACTORS_BY_SCOPE_TABLE),
+            count!("statements", STATEMENTS_TABLE),
+            count!("statements_by_subject", STATEMENTS_BY_SUBJECT_TABLE),
+            count!(
+                "statements_by_cell",
+                crate::tables::statement::STATEMENTS_BY_CELL_TABLE
+            ),
+            count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
+            count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
+            count!(
+                "statements_by_predicate_id",
+                STATEMENTS_BY_PREDICATE_ID_TABLE
+            ),
+            count!(
+                "statements_by_object_entity",
+                STATEMENTS_BY_OBJECT_ENTITY_TABLE
+            ),
+            count!("statements_by_event_time", STATEMENTS_BY_EVENT_TIME_TABLE),
+            count!("statements_by_evidence", STATEMENTS_BY_EVIDENCE_TABLE),
+            count!("statements_by_session", STATEMENTS_BY_SESSION_TABLE),
+            count!("statement_chain", STATEMENT_CHAIN_TABLE),
+            count!("statement_embed_queue", STATEMENT_EMBED_QUEUE_TABLE),
+            count_aid!(
+                "statement_question_vectors",
+                crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE
+            ),
+            count!("relation_metadata", RELATION_METADATA_TABLE),
+            count!("relations_by_session", RELATIONS_BY_SESSION_TABLE),
+            count!("relation_by_evidence", RELATION_BY_EVIDENCE_TABLE),
+            count!("edges", EDGES_TABLE),
+            count!("edges_reverse", EDGES_REVERSE_TABLE),
+            count!("entity_types_by_scope", ENTITY_TYPES_BY_SCOPE_TABLE),
+            count!("schema_versions", SCHEMA_VERSIONS_TABLE),
+            count!("schema_active_versions", SCHEMA_ACTIVE_VERSIONS_TABLE),
+            count!("sessions", SESSIONS_TABLE),
+            count!("session_by_scope", SESSION_BY_SCOPE_TABLE),
+            count!("spaces", SPACES_TABLE),
+        ]
+    }
+
+    /// Erasing the only space in the store leaves every table it owns empty.
+    #[test]
+    fn purging_a_space_leaves_no_row_in_any_table_it_owns() {
+        let (_dir, db) = open_db();
+        // A freshly opened store is what the erase must leave behind: the
+        // deployment's own built-in rows and nothing of the space's.
+        let (_fresh_dir, fresh_db) = open_db();
+        let fresh = total_rows(&fresh_db);
+
+        let seeded = seed(&db, "acme", "u:1");
+        for ((name, fresh_rows), (_, seeded_rows)) in fresh.iter().zip(total_rows(&db)) {
+            assert!(
+                seeded_rows > *fresh_rows,
+                "fixture seeded no row of its own in {name}"
+            );
+        }
+
+        let report = purge(&db, seeded.namespace_id, seeded.space);
+        assert!(report.existed);
+        assert_eq!(report.memories, seeded.memories.len() as u64);
+        assert_eq!(report.entities, seeded.entities.len() as u64);
+        assert_eq!(report.statements, seeded.statements.len() as u64);
+        assert_eq!(report.relations, seeded.relations.len() as u64);
+        assert_eq!(report.sessions, 2);
+
+        for ((name, want), (_, got)) in fresh.iter().zip(total_rows(&db)) {
+            assert_eq!(*want, got, "{name} still holds rows the erased space owned");
+        }
+        let rtxn = db.read_txn().expect("read txn");
+        let types = rtxn.open_table(ENTITY_TYPES_TABLE).expect("entity types");
+        assert!(
+            types
+                .get(&seeded.entity_type)
+                .expect("get entity type")
+                .is_none(),
+            "the space's own entity type declaration survived"
+        );
+    }
+
+    /// A predicate, relation type or extractor the space declared for itself
+    /// names text the space's own schema document wrote, and only that space
+    /// resolves it. An erase leaves neither the declaration nor its registry
+    /// row.
+    #[test]
+    fn a_space_scoped_declaration_does_not_survive_a_space_erase() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        purge(&db, seeded.namespace_id, seeded.space);
+        let rtxn = db.read_txn().expect("read transaction");
+        assert!(
+            rtxn.open_table(PREDICATES_TABLE)
+                .expect("predicates")
+                .get(&seeded.predicate)
+                .expect("predicate row")
+                .is_none(),
+            "the erased space's predicate registry row survived"
+        );
+        assert!(
+            rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                .expect("predicate index")
+                .get(&(seeded.space, "acme:space_owns"))
+                .expect("predicate index row")
+                .is_none(),
+            "the erased space's predicate declaration survived"
+        );
+        assert!(
+            rtxn.open_table(RELATION_TYPES_TABLE)
+                .expect("relation types")
+                .get(&seeded.relation_type)
+                .expect("relation type row")
+                .is_none(),
+            "the erased space's relation-type registry row survived"
+        );
+        assert!(
+            rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                .expect("relation type index")
+                .get(&(seeded.space, "acme:space_links"))
+                .expect("relation type index row")
+                .is_none(),
+            "the erased space's relation-type declaration survived"
+        );
+        assert!(
+            rtxn.open_table(EXTRACTORS_TABLE)
+                .expect("extractors")
+                .get(&seeded.extractor)
+                .expect("extractor row")
+                .is_none(),
+            "the erased space's extractor registry row survived"
+        );
+        assert!(
+            rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)
+                .expect("extractor index")
+                .get(&(seeded.space, "acme:space_reader"))
+                .expect("extractor index row")
+                .is_none(),
+            "the erased space's extractor declaration survived"
+        );
+    }
+
+    /// A statement written directly, with no evidence linking it to any
+    /// memory, is erased with the space that owns it.
+    #[test]
+    fn a_statement_with_no_evidence_link_is_erased() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        {
+            let rtxn = db.read_txn().expect("read txn");
+            let evidence = rtxn
+                .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+                .expect("by evidence");
+            let cited = evidence
+                .iter()
+                .expect("iter")
+                .filter_map(|entry| entry.ok())
+                .any(|(key, _)| key.value().3 == seeded.statements[0]);
+            assert!(
+                !cited,
+                "the fixture's directly-created statement must carry no evidence link"
+            );
+        }
+        purge(&db, seeded.namespace_id, seeded.space);
+        let rtxn = db.read_txn().expect("read txn");
+        let statements = rtxn.open_table(STATEMENTS_TABLE).expect("statements");
+        assert!(statements
+            .get(&seeded.statements[0])
+            .expect("get statement")
+            .is_none());
+    }
+
+    /// The resolver's audit records the surface form it was asked to
+    /// resolve, which is text the caller wrote. An erase leaves none of it.
+    #[test]
+    fn an_erased_space_leaves_no_resolution_audit_text() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
+        for entry in table.iter().unwrap() {
+            let (key, value) = entry.unwrap();
+            assert_ne!(
+                key.value().1,
+                doomed.space,
+                "a resolution audit row of the erased space survived"
+            );
+            assert!(
+                !value.value().candidate_name.contains("u:1 surface form"),
+                "the erased space's surface form survived in a resolution audit"
+            );
+        }
+        assert!(
+            table
+                .get(&(
+                    sibling.namespace_id,
+                    sibling.space,
+                    sibling.resolution_audit
+                ))
+                .unwrap()
+                .is_some(),
+            "a surviving space's resolution audit was erased"
+        );
+    }
+
+    /// The merge log carries the aliases and operator reason a merge folded
+    /// in, and names the entities it merged. An erase leaves neither the
+    /// record nor its overflow chunks.
+    #[test]
+    fn an_erased_space_leaves_no_merge_history() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().unwrap();
+        let log = rtxn.open_table(MERGE_LOG_TABLE).unwrap();
+        assert!(
+            log.get(&(sibling.namespace_id, sibling.space, T0, sibling.merge_id))
+                .unwrap()
+                .is_some(),
+            "a surviving space's merge record was erased"
+        );
+        for entry in log.iter().unwrap() {
+            let (key, value) = entry.unwrap();
+            assert_ne!(
+                key.value().1,
+                doomed.space,
+                "a merge record of the erased space survived"
+            );
+            assert!(
+                !value.value().reason.contains("u:1"),
+                "the erased space's own string survived in a merge record"
+            );
+        }
+        let overflow = rtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW).unwrap();
+        assert!(
+            overflow
+                .get(&(sibling.namespace_id, sibling.space, sibling.merge_id, 0u32))
+                .unwrap()
+                .is_some(),
+            "a surviving space's merge overflow chunk was erased"
+        );
+        for entry in overflow.iter().unwrap() {
+            assert_ne!(
+                entry.unwrap().0.value().1,
+                doomed.space,
+                "a merge overflow chunk of the erased space survived"
+            );
+        }
+    }
+
+    /// A merge proposal names the pair of entities it would merge, both of
+    /// which the erase deletes. The proposals go with them, under every
+    /// status, so nothing is left to dereference a deleted entity.
+    #[test]
+    fn an_erased_space_leaves_no_merge_proposal() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().unwrap();
+        let primary = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE).unwrap();
+        for entry in primary.iter().unwrap() {
+            assert_ne!(
+                entry.unwrap().0.value().1,
+                doomed.space,
+                "a merge proposal of the erased space survived"
+            );
+        }
+        let index = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE).unwrap();
+        for entry in index.iter().unwrap() {
+            assert_ne!(
+                entry.unwrap().0.value().2,
+                doomed.space,
+                "a by-status index row of the erased space survived"
+            );
+        }
+        // Both the erased space's proposals are gone: the pending one and
+        // the one already stamped terminal.
+        for id in [doomed.proposal_id, doomed.resolved_proposal_id] {
+            assert!(
+                primary
+                    .get(&(doomed.namespace_id, doomed.space, id))
+                    .unwrap()
+                    .is_none(),
+                "an erased space's proposal is still addressable"
+            );
+        }
+        for id in [sibling.proposal_id, sibling.resolved_proposal_id] {
+            assert!(
+                primary
+                    .get(&(sibling.namespace_id, sibling.space, id))
+                    .unwrap()
+                    .is_some(),
+                "a surviving space's proposal was erased"
+            );
+        }
+        let pending =
+            crate::entity::review::list_proposals_by_status(&rtxn, proposal_status::PENDING, 10)
+                .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending.iter().all(|p| p.space_id_bytes == sibling.space));
+    }
+
+    /// A coined predicate qname is text an extractor derived from a memory.
+    /// The space's own sightings of one go with the space, and a sibling's
+    /// sightings of the identical name stay.
+    #[test]
+    fn an_erased_space_leaves_no_coined_predicate_sighting() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let shared = "acme:shared_coined";
+        // A space id is a UUIDv5, whose version nibble keeps it below the
+        // all-ones id and above the all-zero base. Recording the same coined
+        // name under both bounds pins the erase to its own space whichever
+        // side a sibling's id happens to fall on.
+        let sorts_after: [u8; 16] = [0xFFu8; 16];
+        let wtxn = db.write_txn().unwrap();
+        predicate_review_record(&wtxn, doomed.space, shared).unwrap();
+        predicate_review_record(&wtxn, sibling.space, shared).unwrap();
+        predicate_review_record(&wtxn, crate::tables::scope::SPACE_BASE, shared).unwrap();
+        predicate_review_record(&wtxn, sorts_after, shared).unwrap();
+        wtxn.commit().unwrap();
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(PREDICATE_REVIEW_QUEUE_TABLE).unwrap();
+        assert!(
+            table.get(&(doomed.space, shared)).unwrap().is_none(),
+            "the erased space's sighting of a coined name survived"
+        );
+        assert_eq!(
+            table
+                .get(&(sibling.space, shared))
+                .unwrap()
+                .unwrap()
+                .value(),
+            1,
+            "a sibling space's sighting of the same coined name was erased"
+        );
+        assert!(
+            table
+                .get(&(doomed.space, doomed.coined_qname.as_str()))
+                .unwrap()
+                .is_none(),
+            "the erased space's own coined name survived"
+        );
+        assert!(
+            table
+                .get(&(sibling.space, sibling.coined_qname.as_str()))
+                .unwrap()
+                .is_some(),
+            "a sibling space's own coined name was erased"
+        );
+        assert!(
+            table
+                .get(&(crate::tables::scope::SPACE_BASE, shared))
+                .unwrap()
+                .is_some(),
+            "the namespace-wide sighting of a coined name was erased with one space"
+        );
+        assert!(
+            table.get(&(sorts_after, shared)).unwrap().is_some(),
+            "a sighting under a space id above the erased one was erased"
+        );
+    }
+
+    /// Two spaces may declare the same local name, each getting its own row.
+    /// An erase takes exactly the declaration of the space it names, on either
+    /// side of that space's key range and in either namespace.
+    #[test]
+    fn a_sibling_spaces_declarations_survive_another_spaces_erase() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let other = seed(&db, "other", "u:1");
+        let (doomed_id, sibling_id, other_id, all_ff_id) = {
+            let wtxn = db.write_txn().expect("write transaction");
+            let doomed_id = predicate_intern(
+                &wtxn,
+                DeclScope::space("acme", doomed.space),
+                "shared",
+                Some(StatementKind::Fact),
+                0,
+                0,
+                "",
+                false,
+                T0,
+            )
+            .expect("doomed predicate")
+            .raw();
+            let sibling_id = predicate_intern(
+                &wtxn,
+                DeclScope::space("acme", sibling.space),
+                "shared",
+                Some(StatementKind::Fact),
+                0,
+                0,
+                "",
+                false,
+                T0,
+            )
+            .expect("sibling predicate")
+            .raw();
+            let other_id = predicate_intern(
+                &wtxn,
+                DeclScope::space("other", other.space),
+                "shared",
+                Some(StatementKind::Fact),
+                0,
+                0,
+                "",
+                false,
+                T0,
+            )
+            .expect("other namespace predicate")
+            .raw();
+            let all_ff_id = predicate_intern(
+                &wtxn,
+                DeclScope::space("acme", [0xFF; 16]),
+                "shared_ff",
+                Some(StatementKind::Fact),
+                0,
+                0,
+                "",
+                false,
+                T0,
+            )
+            .expect("all-FF predicate")
+            .raw();
+            wtxn.commit().expect("commit declarations");
+            (doomed_id, sibling_id, other_id, all_ff_id)
+        };
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().expect("read transaction");
+        let idx = rtxn
+            .open_table(PREDICATES_BY_SCOPE_TABLE)
+            .expect("predicate index");
+        let rows = rtxn.open_table(PREDICATES_TABLE).expect("predicates");
+        assert!(
+            idx.get(&(doomed.space, "acme:shared"))
+                .expect("doomed index")
+                .is_none(),
+            "the erased space's shared predicate declaration survived"
+        );
+        assert!(
+            rows.get(&doomed_id).expect("doomed row").is_none(),
+            "the erased space's shared predicate row survived"
+        );
+        assert_ne!(
+            doomed_id, sibling_id,
+            "sibling predicate reused the erased id"
+        );
+        assert_eq!(
+            idx.get(&(sibling.space, "acme:shared"))
+                .expect("sibling index")
+                .unwrap()
+                .value(),
+            sibling_id,
+            "the sibling space's predicate declaration changed"
+        );
+        assert!(
+            rows.get(&sibling_id).expect("sibling row").is_some(),
+            "the sibling space's predicate row was erased"
+        );
+        assert_eq!(
+            idx.get(&(other.space, "other:shared"))
+                .expect("other index")
+                .unwrap()
+                .value(),
+            other_id,
+            "the other namespace's predicate declaration changed"
+        );
+        assert!(
+            rows.get(&other_id).expect("other row").is_some(),
+            "the other namespace's predicate row was erased"
+        );
+        assert_eq!(
+            idx.get(&([0xFF; 16], "acme:shared_ff"))
+                .expect("all-FF index")
+                .unwrap()
+                .value(),
+            all_ff_id,
+            "the all-FF space's predicate declaration was erased"
+        );
+        assert!(
+            rows.get(&all_ff_id).expect("all-FF row").is_some(),
+            "the all-FF space's predicate row was erased"
+        );
+    }
+
+    /// Erasing one space leaves a sibling space in the same namespace, and a
+    /// space in another namespace, whole.
+    #[test]
+    fn purging_one_space_leaves_every_other_space_whole() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let stranger = seed(&db, "other", "u:1");
+
+        // A store that only ever held the two survivors is what the erase
+        // must leave behind, table by table.
+        let (_expected_dir, expected_db) = open_db();
+        seed(&expected_db, "acme", "u:2");
+        seed(&expected_db, "other", "u:1");
+        let expected = total_rows(&expected_db);
+
+        purge(&db, doomed.namespace_id, doomed.space);
+
+        for ((name, want), (_, got)) in expected.iter().zip(total_rows(&db)) {
+            assert_eq!(
+                *want, got,
+                "{name} does not match a store without the erased space"
+            );
+        }
+        let rtxn = db.read_txn().expect("read txn");
+        let spaces = rtxn.open_table(SPACES_TABLE).expect("spaces");
+        assert!(spaces
+            .get(&space_key(sibling.namespace_id, sibling.space))
+            .expect("get sibling")
+            .is_some());
+        assert!(spaces
+            .get(&space_key(stranger.namespace_id, stranger.space))
+            .expect("get stranger")
+            .is_some());
+        let entities = rtxn.open_table(ENTITIES_TABLE).expect("entities");
+        for id in sibling.entities.iter().chain(stranger.entities.iter()) {
+            assert!(
+                entities.get(id).expect("get entity").is_some(),
+                "a surviving space's entity was erased"
+            );
+        }
+        let statements = rtxn.open_table(STATEMENTS_TABLE).expect("statements");
+        for id in sibling.statements.iter().chain(stranger.statements.iter()) {
+            assert!(
+                statements.get(id).expect("get statement").is_some(),
+                "a surviving space's statement was erased"
+            );
+        }
+    }
+
+    /// A space that was never provisioned erases nothing and reports that it
+    /// did not exist.
+    #[test]
+    fn purging_an_unprovisioned_space_erases_nothing() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        let before = total_rows(&db);
+        let unknown: [u8; 16] = SpaceId::derive_from_string("acme", "never-provisioned").into();
+
+        let report = purge(&db, seeded.namespace_id, unknown);
+        assert_eq!(report, SpacePurgeReport::default());
+        assert!(!report.existed);
+        assert_eq!(before, total_rows(&db));
+    }
+
+    /// Erasing an already-erased space is the no-op a replay of the durable
+    /// delete record depends on.
+    #[test]
+    fn purging_an_already_erased_space_erases_nothing_more() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        assert!(purge(&db, seeded.namespace_id, seeded.space).existed);
+        let after_first = total_rows(&db);
+
+        let second = purge(&db, seeded.namespace_id, seeded.space);
+        assert_eq!(second, SpacePurgeReport::default());
+        assert_eq!(after_first, total_rows(&db));
+    }
+
+    /// Erasing a space's entity-type declarations keeps every entity-type id
+    /// the store issues afterwards above every id it has ever issued.
+    #[test]
+    fn erasing_entity_types_keeps_future_ids_above_every_issued_id() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        // A store that has never advanced the cursor derives its next id from
+        // the highest declaration row, so clear it to reach that state.
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)
+                .expect("cursor")
+                .remove(&())
+                .expect("clear cursor");
+            wtxn.commit().expect("commit");
+        }
+        purge(&db, seeded.namespace_id, seeded.space);
+
+        let wtxn = db.write_txn().expect("write txn");
+        let reissued = entity_type_intern(
+            &wtxn,
+            TypeScope::base(seeded.namespace_id),
+            "Gadget",
+            Vec::new(),
+            T0,
+        )
+        .expect("intern after erase")
+        .raw();
+        wtxn.commit().expect("commit");
+        assert!(
+            reissued > seeded.entity_type,
+            "entity-type id {reissued} was reissued at or below the erased id {}",
+            seeded.entity_type
+        );
+    }
+
+    /// The namespace-wide declarations every space in the tenant resolves are
+    /// a different scope and survive a space erase.
+    #[test]
+    fn purging_a_space_leaves_the_namespace_base_declarations() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        let base = {
+            let wtxn = db.write_txn().expect("write txn");
+            let id = entity_type_intern(
+                &wtxn,
+                TypeScope::base(seeded.namespace_id),
+                "Gadget",
+                Vec::new(),
+                T0,
+            )
+            .expect("base entity type");
+            let base_predicate = predicate_intern(
+                &wtxn,
+                DeclScope::base("acme"),
+                "base_owns",
+                Some(StatementKind::Fact),
+                0,
+                0,
+                "",
+                false,
+                T0,
+            )
+            .expect("base predicate");
+            let base_relation_type = relation_type_intern(
+                &wtxn,
+                DeclScope::base("acme"),
+                "base_links",
+                None,
+                None,
+                Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                T0,
+            )
+            .expect("base relation type");
+            let base_extractor = extractor_intern(
+                &wtxn,
+                DeclScope::base("acme"),
+                "base_reader",
+                brain_core::ExtractorKind::Pattern,
+                1,
+                Vec::new(),
+                T0,
+            )
+            .expect("base extractor");
+            wtxn.open_table(SCHEMA_VERSIONS_TABLE)
+                .expect("schema versions")
+                .insert(
+                    &("acme", crate::tables::scope::SPACE_BASE, 1u32),
+                    &SchemaVersionRow {
+                        namespace: "acme".into(),
+                        version: 1,
+                        uploaded_at_unix_nanos: T0,
+                        source: b"{}".to_vec(),
+                        source_text: None,
+                        validator_version: VALIDATOR_VERSION,
+                    },
+                )
+                .expect("base schema version");
+            wtxn.commit().expect("commit");
+            (
+                id.raw(),
+                base_predicate.raw(),
+                base_relation_type.raw(),
+                base_extractor.raw(),
+            )
+        };
+
+        purge(&db, seeded.namespace_id, seeded.space);
+
+        let rtxn = db.read_txn().expect("read txn");
+        let types = rtxn.open_table(ENTITY_TYPES_TABLE).expect("entity types");
+        assert!(
+            types.get(&base.0).expect("get base type").is_some(),
+            "a namespace-wide entity type was erased with one space"
+        );
+        let by_scope = rtxn
+            .open_table(ENTITY_TYPES_BY_SCOPE_TABLE)
+            .expect("by scope");
+        assert!(by_scope
+            .get(&(
+                seeded.namespace_id,
+                crate::tables::scope::SPACE_BASE,
+                "Gadget"
+            ))
+            .expect("get base scope row")
+            .is_some());
+        let versions = rtxn.open_table(SCHEMA_VERSIONS_TABLE).expect("versions");
+        assert!(versions
+            .get(&("acme", crate::tables::scope::SPACE_BASE, 1u32))
+            .expect("get base version")
+            .is_some());
+        assert!(
+            rtxn.open_table(PREDICATES_TABLE)
+                .expect("predicates")
+                .get(&base.1)
+                .expect("base predicate")
+                .is_some(),
+            "a namespace-wide predicate was erased with one space"
+        );
+        assert!(
+            rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                .expect("predicate index")
+                .get(&(crate::tables::scope::SPACE_BASE, "acme:base_owns"))
+                .expect("base predicate index")
+                .is_some(),
+            "a namespace-wide predicate declaration was erased with one space"
+        );
+        assert!(
+            rtxn.open_table(RELATION_TYPES_TABLE)
+                .expect("relation types")
+                .get(&base.2)
+                .expect("base relation type")
+                .is_some(),
+            "a namespace-wide relation type was erased with one space"
+        );
+        assert!(
+            rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                .expect("relation type index")
+                .get(&(crate::tables::scope::SPACE_BASE, "acme:base_links"))
+                .expect("base relation type index")
+                .is_some(),
+            "a namespace-wide relation-type declaration was erased with one space"
+        );
+        assert!(
+            rtxn.open_table(EXTRACTORS_TABLE)
+                .expect("extractors")
+                .get(&base.3)
+                .expect("base extractor")
+                .is_some(),
+            "a namespace-wide extractor was erased with one space"
+        );
+        assert!(
+            rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)
+                .expect("extractor index")
+                .get(&(crate::tables::scope::SPACE_BASE, "acme:base_reader"))
+                .expect("base extractor index")
+                .is_some(),
+            "a namespace-wide extractor declaration was erased with one space"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Entity fixtures.
+    //
+    // An entity is created BY a mention: the identity row carries only
+    // the name tag, and the spelling is sealed under the writing
+    // subject's data key. A fixture needs a key source and a
+    // contributing subject even when all it wants is for an entity to
+    // exist.
+}

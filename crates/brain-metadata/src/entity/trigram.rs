@@ -132,6 +132,53 @@ pub fn remove_entity_trigrams(
     Ok(())
 }
 
+/// Remove **every** `entity_trigrams` row for one entity under
+/// `(scope, type_id)`, without needing to know which trigrams it had.
+///
+/// The trigram set is derived from the entity's mentions, so once no
+/// mention is readable there is nothing left to derive it from and the
+/// set cannot be reconstructed to subtract. Name-derived structure at
+/// space scope is removed by rebuilding it away, never by a key — an
+/// index cannot be both encrypted and searchable.
+pub fn remove_all_entity_trigrams(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    entity_id: EntityId,
+) -> Result<(), TrigramOpError> {
+    let mut t = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+    let id_bytes = entity_id.to_bytes();
+    let lo = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        [0u8; 3],
+        [0u8; 16],
+    );
+    let hi = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        type_id.raw(),
+        [0xFFu8; 3],
+        [0xFFu8; 16],
+    );
+    let mut victims = Vec::new();
+    {
+        use redb::ReadableTable;
+        for entry in t.range(lo..=hi)? {
+            let (k, _) = entry?;
+            let key = k.value();
+            if key.4 == id_bytes {
+                victims.push(key);
+            }
+        }
+    }
+    for v in victims {
+        t.remove(&v)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // redb reads.
 // ---------------------------------------------------------------------------

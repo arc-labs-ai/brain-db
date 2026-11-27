@@ -184,7 +184,7 @@ A client names a space with a structured string; Brain folds the namespace into 
 
 **Do not confuse this with the control plane's space id.** The hosted control plane keys its own records on a UUIDv7 for the same space; that id is the control plane's and must never be used as, or compared against, Brain's derived id.
 
-**The zero SpaceId.** The all-zero `SpaceId` is the stable anonymous sentinel (`SpaceId::NIL`) rather than a client-reachable value: it is what background workers act under and what an unauthenticated connection carries. No authenticated write lands under it, because a write's space is derived from the caller's own space string.
+**The zero SpaceId.** A write's scope is the pair `(namespace_id, space_id)`, and the all-zero space id is byte-identical in every namespace — so it can never be the half that separates tenants. It is therefore reserved rather than a client-reachable value: the admin key mint refuses it, no API key may be bound to it, and no authenticated write lands under it. What carries `SpaceId::NIL` is background work and an unauthenticated connection. Note that the reason is the mint's refusal, not the derivation: a space id alone does not distinguish a foreign namespace, which is why every ownership check compares both halves.
 
 ### 7.3 SessionId
 

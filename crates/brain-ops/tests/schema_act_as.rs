@@ -3,16 +3,18 @@
 //! The shared-pool gateway authenticates ONE service principal and runs each
 //! tenant's op under a per-request `act_as`. The server materializes the
 //! effective caller (`RequestScope::to_effective_caller`): namespace/space of
-//! the tenant, permissions `STANDARD_SPACE | (grant & delegator & DELEGABLE)`.
-//! This file drives the real `dispatch` → handler path with exactly those
-//! effective callers on ONE shard's metadata and proves:
+//! the tenant, permissions `grant & delegator & DELEGABLE`. There is no floor,
+//! so the grant is the whole of what the delegate holds. This file drives the
+//! real `dispatch` → handler path with exactly those effective callers on ONE
+//! shard's metadata and proves:
 //!
 //!   - schema GET / VALIDATE / UPLOAD / REPLACE bind to the effective
 //!     (tenant) namespace, and a delegated caller cannot read or write another
 //!     tenant's schema;
-//!   - without a grant a delegated caller keeps the historical
-//!     `STANDARD_SPACE` rights (reads + validate only — no UPLOAD / REPLACE);
-//!     with `SCHEMA_UPLOAD` / `ADMIN` granted it may upload / replace;
+//!   - a grant that names nothing receives nothing, so even a read is refused;
+//!     a grant naming `RECALL` reads, one naming `SCHEMA_UPLOAD` uploads, and
+//!     `ADMIN` — which `SCHEMA_REPLACE` needs — never survives the hop at all,
+//!     so `SCHEMA_REPLACE` is unreachable under delegation;
 //!   - `GET_CAPABILITIES.schema_namespaces` lists only the caller's own
 //!     namespace — never the roster of tenants on the shard.
 //!
@@ -68,12 +70,12 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext) {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
-        metadata,
-        writer as Arc<dyn WriterHandle>,
+        hnsw_writer,
+        metadata.clone(),
+        dir.path(),
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
     (dir, ctx)
@@ -89,18 +91,20 @@ fn act_as(namespace: &str, grant: u32) -> Option<ActAs> {
 }
 
 /// The effective caller the server materializes for `act_as(namespace,
-/// grant)` from a delegator holding every delegable bit — mirrors
-/// `RequestScope::to_effective_caller` + `delegated_permissions`.
+/// grant)` from a service principal holding every bit the engine defines —
+/// mirrors `RequestScope::to_effective_caller`, which is
+/// `bits::delegated_permissions` and nothing else.
 fn delegated(namespace: &str, grant: u32) -> RequestCaller {
     let space = format!("{namespace}:gateway-user");
     RequestCaller::from_scope(
         SpaceId::derive_from_string(namespace, &space),
         [0x6A; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.into(),
-        bits::STANDARD_SPACE | (grant & bits::DELEGABLE),
+        bits::delegated_permissions(bits::ALL, grant),
     )
     .with_space_string(space)
+    .delegated()
 }
 
 async fn upload(
@@ -139,7 +143,7 @@ async fn get(ctx: &OpsContext, caller: RequestCaller, namespace: &str) -> Result
         RequestBody::SchemaGet(SchemaGetRequest {
             namespace: namespace.into(),
             version: 0,
-            act_as: act_as(&ns, 0),
+            act_as: act_as(&ns, bits::RECALL),
         }),
         caller,
         ctx,
@@ -158,7 +162,11 @@ async fn capabilities(ctx: &OpsContext, caller: RequestCaller) -> Vec<String> {
     let ns = caller.namespace.clone();
     let out = dispatch(
         RequestBody::GetCapabilities(GetCapabilitiesRequest {
-            act_as: if ns.is_empty() { None } else { act_as(&ns, 0) },
+            act_as: if ns.is_empty() {
+                None
+            } else {
+                act_as(&ns, bits::RECALL)
+            },
         }),
         caller,
         ctx,
@@ -183,15 +191,16 @@ fn assert_unauthorized<T: std::fmt::Debug>(r: Result<T, OpError>, what: &str) {
 }
 
 #[test]
-fn delegated_schema_ops_without_grant_keep_standard_rights() {
+fn a_delegation_that_names_nothing_can_do_nothing() {
     run_in_glommio(|| async {
         let (_dir, ctx) = build_ctx();
 
-        // No grant → STANDARD_SPACE: no SCHEMA_UPLOAD, no ADMIN. Exactly
-        // the pre-grant behaviour.
+        // A grant naming nothing receives nothing. The write is refused, and
+        // so is the read the removed floor used to cover.
+        assert_eq!(delegated("acme", 0).permissions, 0);
         assert_unauthorized(
             upload(&ctx, delegated("acme", 0), ACME_V1, 0, 1).await,
-            "upload without grant",
+            "upload under a grant that names nothing",
         );
         let replace = dispatch(
             RequestBody::SchemaReplace(SchemaReplaceRequest {
@@ -205,21 +214,26 @@ fn delegated_schema_ops_without_grant_keep_standard_rights() {
             &ctx,
         )
         .await;
-        assert_unauthorized(replace, "replace without grant");
+        assert_unauthorized(replace, "replace under a grant that names nothing");
 
-        // Reads + validate ride RECALL, which STANDARD_SPACE holds, and bind
-        // to the effective namespace.
+        assert_unauthorized(
+            get(&ctx, delegated("acme", 0), "acme").await,
+            "read under a grant that names nothing",
+        );
+
+        // Naming RECALL is how a delegation reads, and the read binds to the
+        // effective namespace.
         let validate = dispatch(
             RequestBody::SchemaValidate(SchemaValidateRequest {
                 schema_document: ACME_V1.into(),
-                act_as: act_as("acme", 0),
+                act_as: act_as("acme", bits::RECALL),
                 scope: SchemaScope::Namespace,
             }),
-            delegated("acme", 0),
+            delegated("acme", bits::RECALL),
             &ctx,
         )
         .await
-        .expect("delegated validate of own namespace");
+        .expect("delegated validate of own namespace under a RECALL grant");
         match single_body(validate) {
             ResponseBody::SchemaValidate(r) => {
                 assert!(r.validation_errors.is_empty());
@@ -255,25 +269,34 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
         // Own-namespace read works; a foreign namespace is refused by the
         // dispatch namespace gate (bound to the EFFECTIVE namespace) before
         // the handler ever reads it.
-        assert_eq!(get(&ctx, delegated("acme", 0), "acme").await.unwrap(), 1);
+        assert_eq!(
+            get(&ctx, delegated("acme", bits::RECALL), "acme")
+                .await
+                .unwrap(),
+            1
+        );
         assert_unauthorized(
-            get(&ctx, delegated("acme", 0), "globex").await,
+            get(&ctx, delegated("acme", bits::RECALL), "globex").await,
             "cross-tenant get",
         );
         // Validate of a foreign DSL is rejected too (no version oracle).
         let foreign_validate = dispatch(
             RequestBody::SchemaValidate(SchemaValidateRequest {
                 schema_document: GLOBEX_V1.into(),
-                act_as: act_as("acme", 0),
+                act_as: act_as("acme", bits::RECALL),
                 scope: SchemaScope::Namespace,
             }),
-            delegated("acme", 0),
+            delegated("acme", bits::RECALL),
             &ctx,
         )
         .await;
         assert_unauthorized(foreign_validate, "cross-tenant validate");
 
-        // REPLACE needs ADMIN: SCHEMA_UPLOAD alone is not enough ...
+        // SCHEMA_REPLACE is the destructive namespace wipe and needs ADMIN,
+        // which is non-delegable: a delegate holding it could mint itself a
+        // credential its delegator never authorized. So REPLACE is
+        // unreachable under delegation whatever the grant names — including
+        // the maximal delegable grant.
         let replace = |grant: u32, doc: &'static str, rid: u8| {
             dispatch(
                 RequestBody::SchemaReplace(SchemaReplaceRequest {
@@ -287,27 +310,30 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
                 &ctx,
             )
         };
-        assert_unauthorized(replace(su, ACME_V2, 20).await, "replace with only SU");
-        // ... granted ADMIN may replace its own namespace ...
-        let out = replace(bits::ADMIN, ACME_V2, 21)
-            .await
-            .expect("replace with ADMIN grant");
-        match single_body(out) {
-            ResponseBody::SchemaReplace(r) => {
-                assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
-                assert_eq!(r.namespace, "acme");
-                assert!(r.schema_version >= 2, "replace bumps the version");
-            }
-            other => panic!("expected SchemaReplace, got {other:?}"),
+        for (grant, label) in [
+            (su, "replace with only SCHEMA_UPLOAD"),
+            (bits::ADMIN, "replace under a grant naming ADMIN"),
+            (bits::ALL, "replace under a grant naming every bit"),
+        ] {
+            assert_eq!(
+                delegated("acme", grant).permissions & bits::ADMIN,
+                0,
+                "{label}: ADMIN must not survive the hop"
+            );
+            assert_unauthorized(replace(grant, ACME_V2, 20).await, label);
         }
-        // ... but never another tenant's, even with ADMIN.
-        assert_unauthorized(
-            replace(bits::ADMIN, GLOBEX_V1, 22).await,
-            "cross-tenant replace",
+        // acme's schema is therefore still at the version its upload left.
+        assert_eq!(
+            get(&ctx, delegated("acme", bits::RECALL), "acme")
+                .await
+                .unwrap(),
+            1
         );
         // globex is untouched.
         assert_eq!(
-            get(&ctx, delegated("globex", 0), "globex").await.unwrap(),
+            get(&ctx, delegated("globex", bits::RECALL), "globex")
+                .await
+                .unwrap(),
             1
         );
     })
@@ -326,25 +352,38 @@ fn capabilities_list_only_the_callers_own_schema_namespace() {
             .unwrap();
 
         // Delegated callers see only their own tenant.
-        assert_eq!(capabilities(&ctx, delegated("acme", 0)).await, ["acme"]);
-        assert_eq!(capabilities(&ctx, delegated("globex", 0)).await, ["globex"]);
+        assert_eq!(
+            capabilities(&ctx, delegated("acme", bits::RECALL)).await,
+            ["acme"]
+        );
+        assert_eq!(
+            capabilities(&ctx, delegated("globex", bits::RECALL)).await,
+            ["globex"]
+        );
         // A tenant with no schema learns nothing about the others.
-        assert!(capabilities(&ctx, delegated("initech", 0)).await.is_empty());
+        assert!(capabilities(&ctx, delegated("initech", bits::RECALL))
+            .await
+            .is_empty());
 
         // A direct (non-delegated) key-bound caller is filtered the same way.
         let direct = RequestCaller::from_scope(
             SpaceId::derive_from_string("globex", "direct"),
             [0u8; 16],
-            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             "globex".into(),
             bits::STANDARD_SPACE,
         );
         assert_eq!(capabilities(&ctx, direct).await, ["globex"]);
 
-        // The test-only no-namespace-lock caller still sees the full list.
-        assert_eq!(
-            capabilities(&ctx, RequestCaller::for_tests()).await,
-            ["acme", "globex"]
-        );
+        // CHANGED ASSERTION. The list used to be the shard's, filtered by
+        // name, and a caller carrying no namespace lock saw every tenant that
+        // had declared schema. A declaration now lives in its own tenant's
+        // store, so there is no shard-wide list to see: this caller resolves
+        // the system namespace's store, which holds no user declaration.
+        // The roster is unreachable from any caller rather than from all but
+        // one.
+        assert!(capabilities(&ctx, RequestCaller::for_tests())
+            .await
+            .is_empty());
     })
 }

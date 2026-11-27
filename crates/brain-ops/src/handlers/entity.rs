@@ -24,11 +24,12 @@ use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
     entity_get, entity_get_resolved_with_chain, entity_list_by_type_page, entity_lookup_by_alias,
-    entity_lookup_by_canonical_name, EntityListFilter,
+    entity_lookup_by_name_tag, EntityListFilter,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_components,
 };
+use brain_metadata::tables::entity_mention::SubjectId;
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -78,7 +79,11 @@ const EMBEDDING_LEXICAL_CORROBORATION: f32 = 0.3;
 /// a missing row or any read error — fail-closed.
 fn entity_id_in_caller_scope(ctx: &OpsContext, id: EntityId) -> bool {
     use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-    let Ok(rtxn) = ctx.executor.metadata.read_txn() else {
+    let Ok(rtxn) = ctx
+        .executor
+        .tenant_store()
+        .and_then(|store| store.read_txn().map_err(Into::into))
+    else {
         return false;
     };
     let Ok(t) = rtxn.open_table(ENTITIES_TABLE) else {
@@ -116,9 +121,27 @@ fn entity_scope_and_type(
 /// alias set.
 pub const MAX_ENTITY_ALIASES: usize = 256;
 
+/// The subject this request's entity mentions belong to (§3c).
+///
+/// Every spelling of an entity's name is sealed under one subject's data
+/// key, so an entity write names a subject or it does not happen. A
+/// delegated (`act_as`) request names none — `act_as` selects a namespace
+/// and a space, never an end user — and is refused here rather than having
+/// its mention filed under the delegating credential, which would put every
+/// end user's names on one identity and out of reach of any one erasure.
+fn mention_subject(ctx: &OpsContext) -> Result<SubjectId, OpError> {
+    ctx.caller_subject.ok_or_else(|| {
+        OpError::InvalidRequest(
+            "this write names no subject: an entity name is stored per subject, \
+             and a delegated request carries no subject id to store it under"
+                .into(),
+        )
+    })
+}
+
 fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpError> {
     check_entity_name("canonical_name", &req.canonical_name)?;
-    check_entity_aliases(&req.aliases)?;
+    refuse_alias_list(&req.aliases)?;
     check_byte_len(
         "attributes_blob",
         req.attributes_blob.len(),
@@ -128,7 +151,7 @@ fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpErr
 
 fn validate_entity_update_request(req: &EntityUpdateRequest) -> Result<(), OpError> {
     check_entity_name("canonical_name", &req.canonical_name)?;
-    check_entity_aliases(&req.aliases)?;
+    refuse_alias_list(&req.aliases)?;
     check_byte_len(
         "attributes_blob",
         req.attributes_blob.len(),
@@ -145,6 +168,25 @@ fn check_entity_name(field: &str, value: &str) -> Result<(), OpError> {
     check_byte_len(field, value.len(), ENTITY_NAME_MAX_BYTES)
 }
 
+/// Every spelling of an entity's name is a mention of its own, sealed under
+/// one subject's data key. A create or an update records exactly one, which
+/// is also all the WAL body a replay re-decides from carries — so a list of
+/// alternate names submitted alongside the canonical one has nowhere to go
+/// and is refused rather than dropped. A caller that knows a thing by two
+/// names says so twice.
+fn refuse_alias_list(aliases: &[String]) -> Result<(), OpError> {
+    if aliases.is_empty() {
+        Ok(())
+    } else {
+        Err(OpError::InvalidRequest(
+            "aliases must be empty: each spelling of a name is its own write, \
+             so send one ENTITY_UPDATE per alternate name"
+                .into(),
+        ))
+    }
+}
+
+#[allow(dead_code)]
 fn check_entity_aliases(aliases: &[String]) -> Result<(), OpError> {
     if aliases.len() > MAX_ENTITY_ALIASES {
         return Err(OpError::InvalidRequest(format!(
@@ -175,7 +217,7 @@ pub async fn handle_entity_create(
     {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
@@ -193,8 +235,8 @@ pub async fn handle_entity_create(
     // idempotency cache and recover the *original* id via the ack — see
     // `match ack.single_phase()` below.)
     let id = EntityId::new();
-    let normalized = normalize_name(&req.canonical_name);
     let attributes = EntityAttributes::from(req.attributes_blob.clone());
+    let subject = mention_subject(ctx)?;
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -204,10 +246,9 @@ pub async fn handle_entity_create(
     let phase = Phase::UpsertEntity {
         id,
         ty: entity_type,
+        subject,
         session: brain_core::SessionId::from(req.session_id),
         canonical: req.canonical_name.clone(),
-        normalized,
-        aliases: req.aliases.clone(),
         attributes,
         created_at_unix_nanos: now,
     };
@@ -256,15 +297,17 @@ pub async fn handle_entity_get(
 ) -> Result<EntityGetResponse, OpError> {
     let id = EntityId::from(req.entity_id);
     let resolved = {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         // Follow the `merged_into` redirect: a GET on a merged entity's id
         // returns the surviving entity (multi-hop chains collapsed), plus the
-        // audit trail of redirect hops walked to reach it.
-        entity_get_resolved_with_chain(&rtxn, id).map_err(OpError::from)?
+        // audit trail of redirect hops walked to reach it. The name comes
+        // from the surviving entity's earliest readable mention; an entity
+        // with none is returned unnamed.
+        entity_get_resolved_with_chain(&rtxn, keys, id).map_err(OpError::from)?
     };
     let (entity, chain) = resolved.ok_or_else(|| OpError::NotFound {
         what: "entity",
@@ -315,8 +358,12 @@ pub async fn handle_entity_update(
 
     let phase = Phase::UpdateEntity {
         id,
-        canonical_name: req.canonical_name.clone(),
-        aliases: req.aliases.clone(),
+        subject: mention_subject(ctx)?,
+        // `ENTITY_UPDATE` carries no session: an entity's identity is
+        // session-agnostic, and the mention's session column is provenance
+        // only. A directly-asserted name belongs to no conversation.
+        session: brain_core::SessionId::DEFAULT,
+        spelling: req.canonical_name.clone(),
         attributes_blob: req.attributes_blob.clone(),
         at_unix_nanos: now,
     };
@@ -387,14 +434,16 @@ pub async fn handle_entity_rename(
 
     let phase = Phase::RenameEntity {
         id,
-        new_canonical_name: req.new_canonical_name.clone(),
+        subject: mention_subject(ctx)?,
+        session: brain_core::SessionId::DEFAULT,
+        new_spelling: req.new_canonical_name.clone(),
         at_unix_nanos: now,
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
         .with_namespace(ctx.executor.caller_namespace)
         .with_request_hash(request_hash);
     let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    let (old_canonical_name, after) = match ack.single_phase() {
+    let (rendered_before, after) = match ack.single_phase() {
         PhaseAck::EntityRenamed {
             old_canonical_name,
             snapshot,
@@ -410,19 +459,95 @@ pub async fn handle_entity_rename(
     emit_graph_event(
         ctx,
         EventType::EntityRenamed,
-        GraphEventPayload::EntityRenamed(EntityRenamedEvent {
-            entity_id: id.to_bytes(),
-            old_canonical_name,
-            new_canonical_name: req.new_canonical_name,
-            old_moved_to_alias: req.move_to_alias,
-        }),
+        GraphEventPayload::EntityRenamed(entity_renamed_event(
+            id,
+            rendered_before,
+            &after.canonical_name,
+            req.move_to_alias,
+        )),
         now,
     )
     .await;
 
+    // The response reports the name a read renders: the entity's earliest
+    // surviving mention (§6b). A rename promotes `new_canonical_name` to the
+    // entity's identity tag — what resolution and the per-type uniqueness
+    // constraint key on — and records it as one more mention, so the promoted
+    // spelling reaches the caller among `aliases` and never as
+    // `canonical_name`. No field on this response names which spelling holds
+    // the identity tag.
     Ok(EntityRenameResponse {
         entity: entity_to_view(&after),
     })
+}
+
+/// The event an `ENTITY_RENAME` publishes.
+///
+/// Both names are names a read renders: the entity's earliest surviving
+/// mention before the write, and after it. A rename promotes a spelling to the
+/// entity's identity tag and demotes the displaced tag to an alias tag; it
+/// does not change which mention is earliest, so the two names differ only
+/// when the rename's own mention becomes the earliest surviving one — an
+/// entity that rendered unnamed, or one whose earlier mentions are gone.
+///
+/// The promoted spelling is not reported here. No read renders it as a
+/// canonical name, so a subscriber that treated it as one would display a name
+/// the engine never returns.
+fn entity_renamed_event(
+    entity_id: EntityId,
+    rendered_before: String,
+    rendered_after: &str,
+    old_moved_to_alias: bool,
+) -> EntityRenamedEvent {
+    EntityRenamedEvent {
+        entity_id: entity_id.to_bytes(),
+        old_canonical_name: rendered_before,
+        new_canonical_name: rendered_after.to_owned(),
+        old_moved_to_alias,
+    }
+}
+
+#[cfg(test)]
+mod rename_event_tests {
+    use super::entity_renamed_event;
+    use brain_core::EntityId;
+
+    /// The event's new name comes from the post-write snapshot, not from the
+    /// request: the promoted spelling never appears as a canonical name.
+    #[test]
+    fn the_rename_event_reports_the_rendered_name_not_the_promoted_spelling() {
+        let id = EntityId::from([3u8; 16]);
+        let promoted = "Alice Cooper";
+        // The earliest surviving mention still says "Alice", so that is what
+        // a read renders before and after the rename.
+        let rendered = "Alice";
+        let event = entity_renamed_event(id, rendered.to_owned(), rendered, true);
+        assert_eq!(event.entity_id, id.to_bytes());
+        assert_eq!(event.old_canonical_name, rendered);
+        assert_eq!(
+            event.new_canonical_name, rendered,
+            "the event reports what a read renders, which the rename left alone",
+        );
+        assert_ne!(
+            event.new_canonical_name, promoted,
+            "the promoted spelling is not a canonical name: no read renders it",
+        );
+    }
+
+    /// When the rename's own mention becomes the earliest surviving one the
+    /// rendered name does move, and the event reports the move.
+    #[test]
+    fn a_rename_that_moves_the_rendered_name_reports_both_names() {
+        let id = EntityId::from([4u8; 16]);
+        // No earlier mention is readable, so the entity rendered unnamed.
+        let event = entity_renamed_event(id, String::new(), "Alice Cooper", true);
+        assert_eq!(event.old_canonical_name, "");
+        assert_eq!(
+            event.new_canonical_name, "Alice Cooper",
+            "the rename's mention is now the earliest surviving one, so a read \
+             renders it",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -783,13 +908,14 @@ pub async fn handle_entity_list(
     // costs one page — not the whole (scope, type) bucket re-scanned per
     // request. Ascending EntityId order matches the cursor's resume order.
     let page = {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         entity_list_by_type_page(
             &rtxn,
+            keys,
             scope,
             type_id,
             &filter,
@@ -866,17 +992,26 @@ pub async fn handle_entity_resolve(
     let scope =
         brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     if req.entity_type_hint == 0 {
-        let rtxn = ctx
-            .executor
-            .metadata
+        let store = ctx.executor.tenant_store()?;
+        let keys = store.entity_keys()?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let mut ids =
-            brain_metadata::entity_resolve_canonical_all_types(&rtxn, scope, &req.candidate_name)
-                .map_err(OpError::from)?;
+        let mut ids = brain_metadata::entity_resolve_canonical_all_types(
+            &rtxn,
+            keys,
+            scope,
+            &req.candidate_name,
+        )
+        .map_err(OpError::from)?;
         if ids.is_empty() {
-            ids = brain_metadata::entity_resolve_alias_all_types(&rtxn, scope, &req.candidate_name)
-                .map_err(OpError::from)?;
+            ids = brain_metadata::entity_resolve_alias_all_types(
+                &rtxn,
+                keys,
+                scope,
+                &req.candidate_name,
+            )
+            .map_err(OpError::from)?;
         }
         drop(rtxn);
         return Ok(match ids.as_slice() {
@@ -909,14 +1044,16 @@ pub async fn handle_entity_resolve(
     let type_id = EntityTypeId(req.entity_type_hint);
     let candidate_norm = brain_metadata::entity::ops::normalize_name(&req.candidate_name);
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
-    // Tier 1: exact canonical_name match.
-    if let Some(eid) = entity_lookup_by_canonical_name(&rtxn, scope, type_id, &req.candidate_name)
+    // Tier 1: exact identity-tag match — the keyed digest of
+    // `(type, normalised name)`, which is where the uniqueness constraint
+    // lives now that the row carries no name.
+    if let Some(eid) = entity_lookup_by_name_tag(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?
     {
         return Ok(EntityResolveResponse {
@@ -930,7 +1067,7 @@ pub async fn handle_entity_resolve(
     }
 
     // Tier 1b: alias match.
-    let alias_hits = entity_lookup_by_alias(&rtxn, scope, type_id, &req.candidate_name)
+    let alias_hits = entity_lookup_by_alias(&rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?;
     if alias_hits.len() == 1 {
         return Ok(EntityResolveResponse {
@@ -950,7 +1087,7 @@ pub async fn handle_entity_resolve(
 
     let mut scored: Vec<(EntityId, f32)> = Vec::new();
     for cand_id in trigram_candidates {
-        if let Some(cand_entity) = entity_get(&rtxn, cand_id).map_err(OpError::from)? {
+        if let Some(cand_entity) = entity_get(&rtxn, keys, cand_id).map_err(OpError::from)? {
             let cand_trigrams =
                 trigrams_of_components(&cand_entity.canonical_name, &cand_entity.aliases);
             let score = jaccard(&candidate_trigrams, &cand_trigrams);
@@ -1029,7 +1166,6 @@ async fn create_fallback_entity(
     let now = now_unix_nanos();
     let id = EntityId::new();
     let entity_type = EntityTypeId(req.entity_type_hint);
-    let normalized = normalize_name(&req.candidate_name);
 
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
@@ -1037,10 +1173,9 @@ async fn create_fallback_entity(
     let phase = Phase::UpsertEntity {
         id,
         ty: entity_type,
-        session: brain_core::SessionId::from(0u64),
+        subject: mention_subject(ctx)?,
+        session: brain_core::SessionId::DEFAULT,
         canonical: req.candidate_name.clone(),
-        normalized,
-        aliases: Vec::new(),
         attributes: EntityAttributes::from(Vec::new()),
         created_at_unix_nanos: now,
     };
@@ -1125,9 +1260,9 @@ async fn resolve_via_embedding(
     let type_hint = req.entity_type_hint; // 0 == no hint (accept any type)
     let candidate_norm = normalize_name(&req.candidate_name);
     let candidate_trigrams = extract_trigrams(&candidate_norm);
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("resolver read_txn: {e}")))?;
     let mut in_band: Vec<(EntityId, f32)> = Vec::with_capacity(EMBEDDING_TOP_K);
@@ -1146,7 +1281,7 @@ async fn resolve_via_embedding(
         // Lexical corroboration: a raw-embedding hit alone aliases unrelated
         // short names, so require the candidate to also share trigrams with the
         // matched entity's surface forms. Missing row → fail-closed (drop).
-        let Some(cand_entity) = entity_get(&rtxn, id).map_err(OpError::from)? else {
+        let Some(cand_entity) = entity_get(&rtxn, keys, id).map_err(OpError::from)? else {
             continue;
         };
         let cand_trigrams =
@@ -1231,7 +1366,7 @@ pub async fn handle_entity_type_list(
 ) -> Result<EntityTypeListResponseFrame, OpError> {
     let rtxn = ctx
         .executor
-        .metadata
+        .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 

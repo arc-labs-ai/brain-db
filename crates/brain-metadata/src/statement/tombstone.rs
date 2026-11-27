@@ -2,18 +2,62 @@
 //!
 //! Physical reclamation lives in [`crate::extractor::sweep`].
 
+use brain_core::Currency;
 use brain_core::StatementId;
 use brain_core::TombstoneReason;
 use redb::{ReadableTable, WriteTransaction};
 
-use crate::statement_question::ops::{statement_question_delete, StatementQuestionOpError};
 use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE, STATEMENT_EMBED_QUEUE_TABLE};
 
 use super::StatementOpError;
 
-/// Soft delete. Sets `tombstoned / tombstoned_at / tombstone_reason`
-/// and flips the by-subject `is_current` bit. Re-tombstoning an
-/// already-tombstoned row is a no-op (returns `Ok`).
+/// The stored state a tombstone for `reason` leaves the claim in.
+///
+/// The reason names the state, because the two are not the same fact:
+/// `Retracted` is withdrawal by an operation naming the claim, while
+/// `Unsupported` is a claim whose evidence is all gone — not current, not
+/// deleted, revivable (**I7**). A FORGET of the last memory that evidenced a
+/// generated claim produces the second and never the first, or a `FORGET`
+/// would be indistinguishable from a retraction and §9's cascade could not
+/// report what it did.
+///
+/// `Stale` has no reason byte, and that is not an omission: a claim that lost
+/// only *some* of its evidence is not tombstoned at all — the cascade leaves
+/// it on record with its confidence recomputed — so no tombstone can name
+/// that state.
+///
+/// The reason is what names the state, rather than a separate argument,
+/// because the reason byte is what the WAL record carries: a state a caller
+/// passed in beside it would be a rule replay reads from an input the record
+/// does not have (**I3**), and a live tombstone and its replay would then be
+/// free to disagree about the stored state.
+#[must_use]
+pub const fn tombstone_currency(reason: TombstoneReason) -> Currency {
+    match reason {
+        TombstoneReason::SourceMemoryForgotten => Currency::Unsupported,
+        TombstoneReason::UserRequest
+        | TombstoneReason::SchemaInvalidation
+        | TombstoneReason::ExtractorRetraction
+        | TombstoneReason::Retract
+        | TombstoneReason::RetentionExpired => Currency::Retracted,
+    }
+}
+
+/// Soft delete. Sets `tombstoned / tombstoned_at / tombstone_reason`, moves
+/// the claim's stored state to the one [`tombstone_currency`] names for the
+/// reason with the instant it entered it, and flips the by-subject
+/// `is_current` bit. Re-tombstoning an already-tombstoned row is a no-op
+/// (returns `Ok`).
+///
+/// The state carries `state_since` so a read at an earlier record time still
+/// reports the state the claim was in then.
+///
+/// **An evidence state applies only to a claim that was current.** Where two
+/// stored states could both apply — a `Superseded` claim whose last evidence
+/// is then forgotten — the evidence state loses and the claim keeps the state
+/// it had, because `Unsupported` says that a claim which *was* current no
+/// longer has grounds (**I7**). A withdrawal by operation is not an evidence
+/// state and always applies: retracting a displaced claim withdraws it.
 pub fn statement_tombstone(
     wtxn: &WriteTransaction,
     id: StatementId,
@@ -44,6 +88,11 @@ pub fn statement_tombstone(
     // queries, but a tombstoned row is still tombstoned at any later
     // as_of).
     row.record_invalidated_at_unix_nanos = Some(now_unix_nanos);
+    let state = tombstone_currency(reason);
+    if !state.is_evidence_state() || was_current {
+        row.currency = super::resolve::currency_to_byte(state);
+        row.state_since_unix_nanos = now_unix_nanos;
+    }
     row.is_current = 0;
 
     {
@@ -80,15 +129,17 @@ pub fn statement_tombstone(
         let mut q = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
         q.remove(&row.statement_id_bytes)?;
     }
-    // A tombstoned statement is no longer a probe target for the question
-    // bridge, so its question vectors go. The bridge is rebuilt from these
-    // rows, so a surviving row would come back as a probe target after the
-    // statement was retired. The delete is idempotent, so a replay is a
-    // no-op.
-    statement_question_delete(wtxn, id).map_err(|err| match err {
-        StatementQuestionOpError::Storage(err) => StatementOpError::Storage(err),
-        StatementQuestionOpError::Table(err) => StatementOpError::Table(err),
-    })?;
+    // A tombstoned statement stops being a probe target for the question
+    // bridge, and its question vectors go with it — but not here and not in
+    // this transaction. The aid vectors are rows in `aids.cache`
+    // (`crate::aids`), a separate file this transaction cannot reach, and the
+    // retirement happens where the IN-RAM retirement already happens: the
+    // writer's post-commit side effects, the one site that enumerates every
+    // tombstoned and superseded statement and holds the store the cache hangs
+    // off. Until it runs, a retired statement's aid row survives, and two
+    // things make that a cache miss rather than a wrong answer: a bridge hit
+    // is validated against the statement row before it reaches a reader, and
+    // the boot rebuild drops a row whose statement is gone or retired.
     Ok(())
 }
 
@@ -112,11 +163,11 @@ pub fn statement_retract(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::entity::ops::{entity_put, normalize_name};
+    use crate::aids::question::statement_question_put;
+    use crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE;
+    use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
-    use crate::statement_question::ops::statement_question_put;
-    use crate::tables::statement_question::STATEMENT_QUESTION_VECTORS_TABLE;
     use brain_core::{
         Entity, EntityType, EvidenceRef, Slot, Statement, StatementKind, StatementObject,
         StatementValue, SubjectRef,
@@ -146,7 +197,17 @@ mod tests {
             1_700_000_000_000_000_000,
         );
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            test_scope(),
+            &e,
+            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -176,6 +237,9 @@ mod tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Value(StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
@@ -184,9 +248,12 @@ mod tests {
         )
     }
 
-    fn question_rows(db: &crate::MetadataDb, id: StatementId) -> usize {
-        let rtxn = db.read_txn().unwrap();
-        let table = rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE).unwrap();
+    fn question_rows(aids: &crate::AidsCache, id: StatementId) -> usize {
+        let rtxn = aids.read_txn().unwrap();
+        let table = rtxn
+            .inner()
+            .open_table(STATEMENT_QUESTION_VECTORS_TABLE)
+            .unwrap();
         let prefix = id.to_bytes();
         table
             .iter()
@@ -196,6 +263,30 @@ mod tests {
                 key.value()[..16] == prefix
             })
             .count()
+    }
+
+    /// One reason names an evidence state and the rest name a withdrawal, so
+    /// a read can tell a claim that lost its grounds from one somebody
+    /// withdrew (**I7**). Enumerated over every reason byte, because the
+    /// defect this protects against was one state hard-coded for all of them.
+    #[test]
+    fn only_a_forgotten_source_names_an_evidence_state() {
+        for reason in [
+            TombstoneReason::SourceMemoryForgotten,
+            TombstoneReason::UserRequest,
+            TombstoneReason::SchemaInvalidation,
+            TombstoneReason::ExtractorRetraction,
+            TombstoneReason::Retract,
+            TombstoneReason::RetentionExpired,
+        ] {
+            let state = tombstone_currency(reason);
+            assert_eq!(
+                state.is_evidence_state(),
+                reason == TombstoneReason::SourceMemoryForgotten,
+                "{reason:?} names {state:?}"
+            );
+            assert!(!state.reportable(), "{reason:?} must leave no readable row");
+        }
     }
 
     #[test]
@@ -322,145 +413,62 @@ mod tests {
         assert_eq!(got.record_invalidated_at_unix_nanos, Some(first));
     }
 
+    /// A tombstone does NOT remove the statement's question vectors, and it
+    /// cannot: they are rows in `aids.cache` (`crate::aids`) and this
+    /// transaction is the row store's.
+    ///
+    /// Pinned as an intended absence because the opposite was true until §2's
+    /// file was built, and because the two mechanisms that make it safe live
+    /// elsewhere and must not be removed: `brain_ops`'s semantic retriever
+    /// validates every bridge hit against the statement row before returning
+    /// it, and the boot rebuild drops an aid row whose statement is gone or
+    /// retired rather than inserting it as a probe target. The retirement
+    /// itself happens in the writer's post-commit side effects, beside the
+    /// in-RAM retirement of the same points.
     #[test]
-    fn tombstone_removes_the_statements_question_vectors() {
-        let (_dir, mut db) = open_db();
-        let first_subject = make_entity(&mut db, "tombstone-first");
-        let second_subject = make_entity(&mut db, "tombstone-second");
-        let first_predicate = intern_fact(&mut db, "tombstone-first-predicate");
-        let second_predicate = intern_fact(&mut db, "tombstone-second-predicate");
-        let first = fresh_fact(first_subject, first_predicate, "first");
-        let second = fresh_fact(second_subject, second_predicate, "second");
+    fn a_tombstone_leaves_the_aid_cache_alone_because_it_is_another_file() {
+        let (dir, mut db) = open_db();
+        let aids = crate::AidsCache::open(dir.path().join(crate::AIDS_CACHE_FILE)).unwrap();
+        let subject = make_entity(&mut db, "tombstone-aid-cache");
+        let predicate = intern_fact(&mut db, "tombstone-aid-cache-p");
+        let claim = fresh_fact(subject, predicate, "paris");
         {
             let wtxn = db.write_txn().unwrap();
             statement_create(
                 &wtxn,
                 test_scope(),
                 brain_core::SessionId::DEFAULT,
-                &first,
+                &claim,
                 1,
             )
             .unwrap();
-            statement_create(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &second,
-                1,
-            )
-            .unwrap();
-            for (index, slot) in [Slot::Object, Slot::Subject, Slot::Time]
-                .into_iter()
-                .enumerate()
-            {
-                statement_question_put(&wtxn, first.id, index as u8, slot, &[0.0; 384]).unwrap();
-            }
-            for index in 0..2 {
-                statement_question_put(&wtxn, second.id, index, Slot::Object, &[0.0; 384]).unwrap();
+            wtxn.commit().unwrap();
+        }
+        {
+            let wtxn = aids.write_txn().unwrap();
+            for index in 0..2u8 {
+                statement_question_put(
+                    &wtxn,
+                    claim.id,
+                    index,
+                    Slot::Object,
+                    &[0.0; brain_core::VECTOR_DIM],
+                )
+                .unwrap();
             }
             wtxn.commit().unwrap();
         }
 
         let wtxn = db.write_txn().unwrap();
-        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
-        wtxn.commit().unwrap();
-
-        // A tombstoned statement must not remain a probe target in the question bridge.
-        assert_eq!(question_rows(&db, first.id), 0);
-        assert_eq!(question_rows(&db, second.id), 2);
-        let rtxn = db.read_txn().unwrap();
-        assert!(statement_get(&rtxn, first.id).unwrap().unwrap().tombstoned);
-    }
-
-    #[test]
-    fn tombstone_of_a_statement_without_question_vectors_is_clean() {
-        let (_dir, mut db) = open_db();
-        let first_subject = make_entity(&mut db, "tombstone-empty");
-        let second_subject = make_entity(&mut db, "tombstone-neighbour");
-        let first = fresh_fact(
-            first_subject,
-            intern_fact(&mut db, "tombstone-empty-p"),
-            "first",
-        );
-        let second = fresh_fact(
-            second_subject,
-            intern_fact(&mut db, "tombstone-neighbour-p"),
-            "second",
-        );
-        let wtxn = db.write_txn().unwrap();
-        statement_create(
-            &wtxn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &first,
-            1,
-        )
-        .unwrap();
-        statement_create(
-            &wtxn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &second,
-            1,
-        )
-        .unwrap();
-        statement_question_put(&wtxn, second.id, 0, Slot::Object, &[0.0; 384]).unwrap();
-        wtxn.commit().unwrap();
-
-        let wtxn = db.write_txn().unwrap();
-        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
+        statement_tombstone(&wtxn, claim.id, TombstoneReason::UserRequest, 2).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        assert!(statement_get(&rtxn, first.id).unwrap().unwrap().tombstoned);
-        assert_eq!(question_rows(&db, first.id), 0);
-        assert_eq!(question_rows(&db, second.id), 1);
-    }
-
-    #[test]
-    fn re_tombstoning_leaves_the_question_table_untouched() {
-        let (_dir, mut db) = open_db();
-        let first = fresh_fact(
-            make_entity(&mut db, "retombstone-first"),
-            intern_fact(&mut db, "retombstone-first-p"),
-            "first",
+        assert!(statement_get(&rtxn, claim.id).unwrap().unwrap().tombstoned);
+        assert_eq!(
+            question_rows(&aids, claim.id),
+            2,
+            "the row store cannot reach the aid cache, and does not pretend to",
         );
-        let second = fresh_fact(
-            make_entity(&mut db, "retombstone-second"),
-            intern_fact(&mut db, "retombstone-second-p"),
-            "second",
-        );
-        let wtxn = db.write_txn().unwrap();
-        statement_create(
-            &wtxn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &first,
-            1,
-        )
-        .unwrap();
-        statement_create(
-            &wtxn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &second,
-            1,
-        )
-        .unwrap();
-        for index in 0..2 {
-            statement_question_put(&wtxn, first.id, index, Slot::Object, &[0.0; 384]).unwrap();
-            statement_question_put(&wtxn, second.id, index, Slot::Object, &[0.0; 384]).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let wtxn = db.write_txn().unwrap();
-        statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 2).unwrap();
-        wtxn.commit().unwrap();
-        let wtxn = db.write_txn().unwrap();
-        assert!(statement_tombstone(&wtxn, first.id, TombstoneReason::UserRequest, 3).is_ok());
-        wtxn.commit().unwrap();
-
-        assert_eq!(question_rows(&db, first.id), 0);
-        assert_eq!(question_rows(&db, second.id), 2);
     }
 }

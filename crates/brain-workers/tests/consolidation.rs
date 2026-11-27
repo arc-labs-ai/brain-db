@@ -15,12 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::edge::list_memory_edges_from;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{
     cluster_by_similarity, cosine, deterministic_request_id, ClusterCandidate, ConsolidationWorker,
     DisabledSummarizer, Summarizer, SummarizerError, Worker, WorkerContext,
@@ -62,25 +61,40 @@ impl Dispatcher for MockDispatcher {
 
 struct Fixture {
     ctx: Arc<OpsContext>,
+    /// The caller namespace's own store — the one the sweep reaches for a
+    /// memory written under `NamespaceId::SYSTEM`.
     metadata: SharedMetadataDb,
+    stores: NamespaceStores,
     _tempdir: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// The store `namespace`'s memories live in.
+    ///
+    /// A row carrying a namespace column is only reachable from that
+    /// namespace's own database, and the worker writes each summary back
+    /// through the source row's namespace — so a multi-namespace test has to
+    /// seed and read here rather than through [`Self::metadata`].
+    fn store(&self, namespace: brain_core::NamespaceId) -> SharedMetadataDb {
+        self.stores.get(namespace).unwrap()
+    }
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let stores = fx.executor.stores.clone();
+    let executor = fx.executor;
+
     Fixture {
         ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
+        stores,
         _tempdir: tempdir,
     }
 }
@@ -120,6 +134,8 @@ fn seed_memory(
             SessionId(session_id),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             kind,
             [0; 16],
             salience,
@@ -135,7 +151,14 @@ fn seed_memory(
     // unit vector so memories in one context are cosine-1.0 and cluster
     // together (session bucketing, not the vector, keeps different sessions
     // apart).
-    brain_ops::memory_artifact::put_memory_vector(&wtxn, id.to_be_bytes(), &unit_vec(0)).unwrap();
+    brain_ops::memory_artifact::put_memory_vector(
+        &wtxn,
+        metadata.subject_keys(),
+        &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
+        id.to_be_bytes(),
+        &unit_vec(0),
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -211,6 +234,7 @@ fn make_candidate(slot: u64, vector_seed: f32) -> ClusterCandidate {
         memory_id: make_id(slot),
         vector: v,
         created_at_unix_nanos: 0,
+        subject: None,
     }
 }
 
@@ -242,11 +266,13 @@ fn orthogonal_memories_do_not_cluster() {
         memory_id: make_id(1),
         vector: v_a,
         created_at_unix_nanos: 0,
+        subject: None,
     };
     let b = ClusterCandidate {
         memory_id: make_id(2),
         vector: v_b,
         created_at_unix_nanos: 0,
+        subject: None,
     };
     let clusters = cluster_by_similarity(&[a, b], 0.6, 2);
     assert!(clusters.is_empty(), "orthogonal vectors must not cluster");
@@ -284,20 +310,61 @@ fn isolated_memory_is_dropped() {
             memory_id: make_id(1),
             vector: v_a,
             created_at_unix_nanos: 0,
+            subject: None,
         },
         ClusterCandidate {
             memory_id: make_id(2),
             vector: v_b,
             created_at_unix_nanos: 0,
+            subject: None,
         },
         ClusterCandidate {
             memory_id: make_id(3),
             vector: v_c,
             created_at_unix_nanos: 0,
+            subject: None,
         },
     ];
     let clusters = cluster_by_similarity(&cs, 0.6, 2);
     assert!(clusters.is_empty(), "no pair clears the threshold");
+}
+
+#[test]
+fn two_subjects_never_merge_however_similar() {
+    let mut a = make_candidate(10, 1.0);
+    let mut b = make_candidate(10, 1.0);
+    a.subject = Some([1u8; 16]);
+    b.subject = Some([2u8; 16]);
+    assert!(
+        cluster_by_similarity(&[a, b], 0.6, 2).is_empty(),
+        "a cluster spanning two subjects attributes one subject's claim to another"
+    );
+}
+
+#[test]
+fn a_named_memory_never_merges_with_a_subjectless_one() {
+    let mut named = make_candidate(10, 1.0);
+    let subjectless = make_candidate(10, 1.0);
+    named.subject = Some([1u8; 16]);
+    assert!(
+        cluster_by_similarity(&[named, subjectless], 0.6, 2).is_empty(),
+        "merging an unattributed claim into a named one attributes it to that subject"
+    );
+}
+
+#[test]
+fn memories_of_one_subject_still_cluster() {
+    let mut a = make_candidate(10, 1.0);
+    let mut b = make_candidate(10, 0.9);
+    a.subject = Some([7u8; 16]);
+    b.subject = Some([7u8; 16]);
+    let clusters = cluster_by_similarity(&[a, b], 0.6, 2);
+    assert_eq!(
+        clusters.len(),
+        1,
+        "the subject boundary must not refuse every pair"
+    );
+    assert_eq!(clusters[0].len(), 2);
 }
 
 // ===========================================================================
@@ -674,6 +741,8 @@ fn seed_packed(
             SessionId(session_id),
             slot,
             version,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -683,7 +752,14 @@ fn seed_packed(
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
     if let Some(v) = vector {
-        brain_ops::memory_artifact::put_memory_vector(&wtxn, id.to_be_bytes(), &v).unwrap();
+        brain_ops::memory_artifact::put_memory_vector(
+            &wtxn,
+            metadata.subject_keys(),
+            &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
+            id.to_be_bytes(),
+            &v,
+        )
+        .unwrap();
     }
     wtxn.commit().unwrap();
     id
@@ -713,6 +789,8 @@ fn seed_scoped(
             SessionId(session_id),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -721,7 +799,14 @@ fn seed_scoped(
         );
         table.insert(id.to_be_bytes(), meta).unwrap();
     }
-    brain_ops::memory_artifact::put_memory_vector(&wtxn, id.to_be_bytes(), &vector).unwrap();
+    brain_ops::memory_artifact::put_memory_vector(
+        &wtxn,
+        metadata.subject_keys(),
+        &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id).unwrap(),
+        id.to_be_bytes(),
+        &vector,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -852,11 +937,15 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         let space_a = SpaceId::derive_from_string("tenant7", "space-a");
         let space_b = SpaceId::derive_from_string("tenant7", "space-b");
         assert_ne!(space_a, space_b);
+        // Namespace 7's own store: a row claiming namespace 7 is only
+        // reachable from there, and the summary the worker writes back lands
+        // there too.
+        let store = fix.store(ns);
         for slot in 1..=5 {
-            seed_scoped(&fix.metadata, slot, ns, space_a, 1, now, unit_vec(0));
+            seed_scoped(&store, slot, ns, space_a, 1, now, unit_vec(0));
         }
         for slot in 6..=10 {
-            seed_scoped(&fix.metadata, slot, ns, space_b, 1, now, unit_vec(0));
+            seed_scoped(&store, slot, ns, space_b, 1, now, unit_vec(0));
         }
 
         let worker = ConsolidationWorker::new(Arc::new(EchoSummarizer))
@@ -869,7 +958,7 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         );
 
         // Collect the consolidated rows and check where they landed.
-        let rtxn = fix.metadata.read_txn().unwrap();
+        let rtxn = store.read_txn().unwrap();
         let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let mut consolidated_spaces = std::collections::HashSet::new();
         for entry in table.iter().unwrap() {

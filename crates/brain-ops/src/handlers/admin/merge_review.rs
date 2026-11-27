@@ -1,21 +1,21 @@
-//! Merge-review-queue admin handlers — list pending proposals, approve,
-//! reject.
+//! Operator surface for the merge-review queue, reachable through
+//! `ADMIN_LIST_MERGE_PROPOSALS`, `ADMIN_APPROVE_MERGE`, and
+//! `ADMIN_REJECT_MERGE`. Dispatch requires ADMIN permission; each handler
+//! scopes proposals to the caller's `(namespace, space)`.
 //!
-//! There are no wire opcodes for these, and no production call site
-//! either: nothing in the tree invokes the three functions. The
-//! ambiguity-resolver worker, which is what actually promotes a
-//! proposal, stamps `AutoApplied` through its own write path and never
-//! comes through here.
+//! Approve and reject submit `Phase::ApproveMerge` / `Phase::RejectMerge`
+//! through the unified writer. Approval commits the underlying
+//! `merge_entity` and the proposal's terminal stamp in one redb transaction;
+//! rejection stamps the proposal without changing its entities. Listing
+//! is a plain read.
 //!
-//! The approve / reject functions submit a `Phase::ApproveMerge` /
-//! `Phase::RejectMerge` through the unified writer, so the underlying
-//! `merge_entity` call would land in one redb transaction with the
-//! proposal's terminal stamp; the list path is a plain read.
+//! The ambiguity-resolver worker promotes proposals on its own cadence
+//! through its own write path, stamping `AutoApplied`.
 
 use crate::clock::now_unix_nanos;
 use brain_core::MergeId;
 use brain_metadata::entity::merge::{MergeActor, DEFAULT_MERGE_GRACE_NANOS};
-use brain_metadata::entity::review::{list_proposals_by_status, proposal_get};
+use brain_metadata::entity::review::{list_proposals_by_status_in_scope, proposal_get};
 use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewProposal};
 
 use crate::context::OpsContext;
@@ -73,20 +73,24 @@ pub struct ApproveMergeAck {
     pub audit_id: [u8; 16],
 }
 
-/// List Pending proposals on the merge-review queue, up to `limit`.
-/// Pass `None` for the spec default.
+/// List the caller's Pending proposals on the merge-review queue, up to
+/// `limit`. Pass `None` for the spec default. A proposal belongs to the
+/// `(namespace, space)` the resolver parked it under, so the listing covers
+/// the caller's own scope and no other tenant's.
 pub async fn handle_admin_list_merge_proposals(
     limit: Option<usize>,
     ctx: &OpsContext,
 ) -> Result<Vec<MergeProposalView>, OpError> {
     let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    let scope =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let rows = {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        list_proposals_by_status(&rtxn, proposal_status::PENDING, limit)
+        list_proposals_by_status_in_scope(&rtxn, scope, proposal_status::PENDING, limit)
             .map_err(|e| OpError::Internal(format!("list_proposals: {e}")))?
     };
     Ok(rows.into_iter().map(MergeProposalView::from).collect())
@@ -97,6 +101,7 @@ pub async fn handle_admin_list_merge_proposals(
 /// lands in one wtxn alongside the proposal's terminal stamp.
 pub async fn handle_admin_approve_merge(
     proposal_id: MergeId,
+    request_id: brain_core::RequestId,
     ctx: &OpsContext,
 ) -> Result<ApproveMergeAck, OpError> {
     // Cheap pre-check so operators see "not found" instead of a generic
@@ -104,10 +109,12 @@ pub async fn handle_admin_approve_merge(
     {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let row = proposal_get(&rtxn, proposal_id)
+        let scope =
+            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+        let row = proposal_get(&rtxn, scope, proposal_id)
             .map_err(|e| OpError::Internal(format!("proposal_get: {e}")))?;
         let Some(row) = row else {
             return Err(OpError::NotFound {
@@ -131,7 +138,13 @@ pub async fn handle_admin_approve_merge(
         grace_seconds: DEFAULT_ADMIN_APPROVE_GRACE_SECS,
         at_unix_nanos: now,
     };
-    let write = Write::single(WriteId::new(), ctx.executor.caller_space, phase);
+    let write = Write::single(
+        WriteId::from_request(request_id, ctx.executor.caller_space),
+        ctx.executor.caller_space,
+        phase,
+    )
+    .with_namespace(ctx.executor.caller_namespace)
+    .with_request_hash(hash_approve_merge_request(proposal_id));
     let real_writer = real_writer_handle(ctx)?;
     let ack = real_writer
         .submit(write)
@@ -155,15 +168,18 @@ pub async fn handle_admin_approve_merge(
 /// source / candidate entities.
 pub async fn handle_admin_reject_merge(
     proposal_id: MergeId,
+    request_id: brain_core::RequestId,
     ctx: &OpsContext,
 ) -> Result<(), OpError> {
     {
         let rtxn = ctx
             .executor
-            .metadata
+            .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let row = proposal_get(&rtxn, proposal_id)
+        let scope =
+            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+        let row = proposal_get(&rtxn, scope, proposal_id)
             .map_err(|e| OpError::Internal(format!("proposal_get: {e}")))?;
         let Some(row) = row else {
             return Err(OpError::NotFound {
@@ -184,7 +200,13 @@ pub async fn handle_admin_reject_merge(
         proposal_id,
         at_unix_nanos: now,
     };
-    let write = Write::single(WriteId::new(), ctx.executor.caller_space, phase);
+    let write = Write::single(
+        WriteId::from_request(request_id, ctx.executor.caller_space),
+        ctx.executor.caller_space,
+        phase,
+    )
+    .with_namespace(ctx.executor.caller_namespace)
+    .with_request_hash(hash_reject_merge_request(proposal_id));
     let real_writer = real_writer_handle(ctx)?;
     let ack = real_writer
         .submit(write)
@@ -196,4 +218,25 @@ pub async fn handle_admin_reject_merge(
             "unexpected phase ack for RejectMerge: {other:?}"
         ))),
     }
+}
+
+/// BLAKE3 over the canonical approve fields. Excludes `request_id` (the
+/// cache key) and the apply timestamp, which varies per retry: a retry of
+/// the same approval must hash identically or the writer reads it as a
+/// different request.
+fn hash_approve_merge_request(proposal_id: MergeId) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"admin_approve_merge:");
+    h.update(&proposal_id.to_bytes());
+    h.update(&DEFAULT_ADMIN_APPROVE_GRACE_SECS.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// BLAKE3 over the canonical reject fields. Excludes `request_id` (the
+/// cache key) and the apply timestamp so retries hash identically.
+fn hash_reject_merge_request(proposal_id: MergeId) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"admin_reject_merge:");
+    h.update(&proposal_id.to_bytes());
+    *h.finalize().as_bytes()
 }

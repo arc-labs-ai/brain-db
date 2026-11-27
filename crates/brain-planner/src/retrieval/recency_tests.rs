@@ -26,6 +26,8 @@ fn put_memory(metadata: &MetadataDb, id: MemoryId, occurred_at: Option<u64>, cre
         SessionId::from(0),
         id.slot(),
         id.version(),
+        None,
+        brain_core::TrustTier::Observed,
         MemoryKind::Episodic,
         [0u8; 16],
         0.5,

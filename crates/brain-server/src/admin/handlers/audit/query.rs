@@ -2,8 +2,7 @@
 //!
 //! With `?shard=N` omitted the query is deployment-wide: it fans out to
 //! every shard and merges their pages into the global order the selected
-//! index implies (compound cursor). `?shard=N` slices a single shard, and
-//! `by=memory` always routes to the one shard the `MemoryId` owns.
+//! index implies (compound cursor). `?shard=N` slices a single shard.
 
 use std::sync::Arc;
 
@@ -14,12 +13,12 @@ use tracing::warn;
 
 use crate::admin::handlers::audit::{
     decode_compound_cursor, decode_cursor, deployment_wide_page, encode_compound_cursor,
-    encode_cursor, owning_shard, page_to_json, parse_params, AuditParams, ShardPos,
-    DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
+    encode_cursor, page_to_json, parse_params, AuditParams, ShardPos, DEFAULT_QUERY_LIMIT,
+    MAX_QUERY_LIMIT,
 };
 use crate::admin::util::{json_response, text_response};
 use crate::admin::AdminState;
-use crate::shard::{AuditPage, AuditSelector};
+use crate::shard::AuditPage;
 
 pub async fn query(
     req: Request<Incoming>,
@@ -31,20 +30,14 @@ pub async fn query(
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
-    // `by=memory` is inherently single-shard (a MemoryId encodes its owner);
-    // an explicit `?shard=N` slices one shard; otherwise fan out.
-    match params.selector {
-        AuditSelector::Memory(bytes) => single_shard(state, owning_shard(bytes), params).await,
-        _ => match params.shard {
-            Some(shard_id) => single_shard(state, shard_id, params).await,
-            None => deployment_wide(state, params).await,
-        },
+    match params.shard {
+        Some(shard_id) => single_shard(state, shard_id, params).await,
+        None => deployment_wide(state, params).await,
     }
 }
 
 /// One page from a single shard, using the simple 24-byte cursor. An
-/// owning shard that routed out of range (a `by=memory` id foreign to this
-/// deployment) has no local rows: return an empty page, not an error.
+/// out-of-range shard is a not-found response for every selector.
 async fn single_shard(
     state: Arc<AdminState>,
     shard_id: usize,
@@ -55,15 +48,6 @@ async fn single_shard(
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        // A `by=memory` id that routes off this deployment simply has no
-        // audit rows here; an explicit out-of-range `?shard=N` is a 404.
-        if matches!(params.selector, AuditSelector::Memory(_)) {
-            let empty = AuditPage::Extraction {
-                rows: Vec::new(),
-                next: None,
-            };
-            return Ok(json_response(StatusCode::OK, page_to_json(&empty, None)));
-        }
         return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
     };
 

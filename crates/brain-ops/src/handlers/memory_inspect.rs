@@ -21,8 +21,7 @@
 use brain_core::{EdgeKind, MemoryId};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to, MemoryEdgePage};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
+use brain_metadata::{ArtifactReader, TextReader};
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{
@@ -88,11 +87,14 @@ pub async fn handle_memory_inspect(
     let caller_ns = u32::from(ctx.executor.caller_namespace);
     let caller_space: [u8; 16] = ctx.executor.caller_space.into();
 
-    let rtxn = ctx
-        .executor
-        .metadata
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    // Both the text and the bundle are sealed under the memory's own
+    // subject's data key. A store with no key source inspects nothing.
+    let subject_keys = store.subject_keys();
+    let scope = ctx.executor.caller_scope();
 
     // Tenancy and liveness. A memory id that belongs to another
     // `(namespace, space)` is indistinguishable from a missing one to this
@@ -124,34 +126,37 @@ pub async fn handle_memory_inspect(
         }
     }
 
-    let text = {
-        let texts = rtxn
-            .open_table(TEXTS_TABLE)
-            .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
-        texts
-            .get(&memory_key)
-            .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-            .and_then(|g| String::from_utf8(g.value().to_vec()).ok())
-            .unwrap_or_default()
-    };
+    // A text that exists and does not open is an error, not an empty string:
+    // this verb's empty-artifact success exists to distinguish a bundle not
+    // yet written from a memory that is gone, and an unreadable payload is
+    // neither.
+    let text = TextReader::open(&rtxn, subject_keys, scope)
+        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?
+        .get_string(brain_core::MemoryId::from(memory_id))
+        .map_err(|e| OpError::Internal(format!("text read: {e}")))?
+        .unwrap_or_default();
 
     let artifact = {
-        let bundles = rtxn
-            .open_table(MEMORY_ARTIFACTS_TABLE)
-            .map_err(|e| OpError::Internal(format!("open memory_artifacts: {e}")))?;
-        let mut artifact = bundles
-            .get(&memory_key)
+        let mut artifact = ArtifactReader::open(&rtxn, subject_keys, scope)
+            .map_err(|e| OpError::Internal(format!("open memory_artifacts: {e}")))?
+            .get(brain_core::MemoryId::from(memory_id))
             .map_err(|e| OpError::Internal(format!("artifact read: {e}")))?
-            .and_then(|g| serde_json::from_str::<EncodeStageArtifact>(g.value()).ok())
+            .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
             .unwrap_or_default();
         // The embedding is stored once, in the by-id vector table, not inside
         // the bundle — see `brain_ops::memory_artifact`. The inspect view is
         // the per-stage picture of the write, so the `embed` stage's output is
         // read from its own home and folded back in here. One point lookup on
         // a read path, where the bundle is being parsed anyway.
-        artifact.vector = crate::memory_artifact::get_artifact_vector(&rtxn, memory_key)
-            .map(|v| v.to_vec())
-            .unwrap_or_default();
+        // A vector that exists and does not open is an error, exactly as the
+        // text above is: this verb's empty-artifact success distinguishes a
+        // bundle not yet written from a memory that is gone, and an
+        // unreadable embedding is neither.
+        artifact.vector =
+            crate::memory_artifact::get_artifact_vector(&rtxn, subject_keys, memory_key)
+                .map_err(|e| OpError::Internal(format!("vector read: {e}")))?
+                .map(|v| v.to_vec())
+                .unwrap_or_default();
         artifact
     };
 

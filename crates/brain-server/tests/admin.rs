@@ -108,6 +108,7 @@ async fn start_admin_only() -> Bringup {
         Arc::new(config::Config::for_tests()),
         Arc::new(metrics::request::RequestMetrics::new()),
         auth_store,
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound = admin.bind().await.expect("bind admin");
@@ -134,7 +135,8 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg =
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -182,6 +184,7 @@ async fn start_admin_with_shards(n_shards: usize) -> Bringup {
         Arc::new(config::Config::for_tests()),
         request_metrics,
         __auth_store.clone(),
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");
@@ -764,10 +767,15 @@ struct AuditSeed {
     extraction_count: usize,
 }
 
-/// Seed `count` extraction-audit rows (+ two resolution rows) into shard
-/// 0's `metadata.redb`, then bring up a 1-shard deployment over that data
-/// dir so the admin `/v1/audit` route reads them back. Audit ids are
+/// Seed `count` extraction-audit rows (+ two resolution rows) into the store
+/// of the namespace that owns them, then bring up a 1-shard deployment over
+/// that data dir so the admin `/v1/audit` route reads them back. Audit ids are
 /// `[1;16]..[count;16]` so index order is deterministic for pagination.
+///
+/// The rows go in `ns/<id>/metadata.redb`, not the shard root's, because an
+/// audit row is written in the transaction that extracted the memory it
+/// describes and that transaction runs in the memory's own namespace store.
+/// Seeding the shard store would test a path production never writes.
 async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     use brain_metadata::tables::audit::{
         output_kind, resolution_outcome, ExtractionAudit, OutputRef, ResolutionAudit,
@@ -778,8 +786,8 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     let data_dir = TempDir::new().expect("tmp");
     let shard0 = data_dir.path().join("0");
     std::fs::create_dir_all(&shard0).expect("mkdir shard0");
-    // High 16 bits = owning shard; zero them so `by=memory` routes to
-    // shard 0 (where these rows are seeded).
+    // Use a namespace value accepted by the deployment-wide selector; these
+    // audit rows are seeded on shard 0.
     let mut mbytes = [0xAA; 16];
     mbytes[0] = 0;
     mbytes[1] = 0;
@@ -793,7 +801,8 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
         .as_nanos() as u64;
 
     {
-        let db = brain_metadata::MetadataDb::open(shard0.join("metadata.redb")).expect("open md");
+        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard0, mbytes))
+            .expect("open md");
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
@@ -824,25 +833,39 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
                 by_time.insert(&(started, aid), &()).unwrap();
             }
 
+            // Two resolution rows in two different spaces, the earlier one
+            // carrying the higher audit id. The audit is keyed by owning
+            // scope, so a scan reaches them in an order that disagrees with
+            // their creation order — which is the order a page is returned
+            // in. Seeding the disagreement keeps paging honest about rows in
+            // a scope the scan has not reached yet.
             let mut res = wtxn.open_table(ENTITY_RESOLUTION_AUDIT_TABLE).unwrap();
-            for i in 0u8..2 {
-                let audit_id = brain_core::AuditId::from_bytes([0xB0 + i; 16]);
+            for (i, space, audit_byte) in [(0u8, [0x11u8; 16], 0xB9u8), (1u8, [0x22u8; 16], 0xB0u8)]
+            {
                 let row = ResolutionAudit::new(
-                    audit_id,
+                    brain_core::AuditId::from_bytes([audit_byte; 16]),
                     format!("cand{i}"),
                     1,
                     resolution_outcome::TIER_1_EXACT,
                     0.9,
                     now_nanos + 1_000 + i as u64,
                 );
-                res.insert(&row.audit_id_bytes, &row).unwrap();
+                res.insert(
+                    &(
+                        brain_core::NamespaceId::SYSTEM.raw(),
+                        space,
+                        row.audit_id_bytes,
+                    ),
+                    &row,
+                )
+                .unwrap();
             }
         }
         wtxn.commit().unwrap();
     }
 
     // Bring up a single shard over the seeded data dir.
-    let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+    let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
     let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
     let handles = vec![handle];
     let shards: Arc<Vec<ShardHandle>> = Arc::new(handles.clone());
@@ -864,6 +887,7 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
         Arc::new(config::Config::for_tests()),
         request_metrics,
         auth_store,
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");
@@ -1020,6 +1044,46 @@ async fn audit_query_by_resolution_returns_rows() {
     server.stop().await;
 }
 
+/// Paging the resolution audit returns every row in the window exactly
+/// once, including rows owned by a space the scan reaches after the one the
+/// cursor came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_query_by_resolution_pagination_returns_every_row() {
+    let (server, _seed) = start_admin_with_seeded_audit(1).await;
+
+    let (code, body) = http_get_authed(server.admin_addr, "/v1/audit?by=resolution&limit=1").await;
+    assert_eq!(code, 200, "page1 body:\n{body}");
+    assert_eq!(rows_len(&body), 1, "page1 body:\n{body}");
+    let first = body.clone();
+    let cursor = next_cursor(&body).expect("page1 cursor");
+
+    let (code, body) = http_get_authed(
+        server.admin_addr,
+        &format!("/v1/audit?by=resolution&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(code, 200, "page2 body:\n{body}");
+    assert_eq!(
+        rows_len(&body),
+        1,
+        "the second space's row must be returned, not skipped:\n{body}"
+    );
+    assert!(
+        next_cursor(&body).is_none(),
+        "final page → null cursor:\n{body}"
+    );
+
+    // Both seeded surface forms came back, each on exactly one page.
+    for cand in ["cand0", "cand1"] {
+        assert_ne!(
+            first.contains(cand),
+            body.contains(cand),
+            "{cand} must appear on exactly one of the two pages"
+        );
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_export_returns_all_rows_single_array() {
     let (server, seed) = start_admin_with_seeded_audit(4).await;
@@ -1052,12 +1116,23 @@ struct MultiSeed {
     extractor_id: u32,
     /// Total extraction rows across all shards.
     total: usize,
-    /// Per-shard owning-memory hex — routes `by=memory` to that shard.
+    /// Memory ids for rows seeded on each shard; deployment-wide `by=memory`
+    /// returns the rows, and `?shard=N` narrows the search.
     memory_hex: Vec<String>,
 }
 
-/// The memory a shard's rows are attributed to. High 16 bits = owning
-/// shard, so `by=memory` on this id routes straight to shard `s`.
+/// The memory id attributed to rows seeded on shard `s`.
+/// The store that owns `memory`'s rows, with its directory created.
+///
+/// A memory id carries its namespace in the leading four bytes, and every row
+/// about that memory — audit rows included — lives in that namespace's store.
+fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::path::PathBuf {
+    let raw = u32::from_be_bytes([memory[0], memory[1], memory[2], memory[3]]);
+    let namespace = brain_core::NamespaceId::from(raw);
+    brain_storage::ensure_namespace_dirs(shard_dir, namespace).expect("mkdir namespace store");
+    brain_storage::NamespacePaths::at(shard_dir, namespace).metadata_db()
+}
+
 fn shard_memory_bytes(s: usize) -> [u8; 16] {
     let mut b = [0xCD; 16];
     b[0] = (s >> 8) as u8;
@@ -1090,8 +1165,8 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         let mem_bytes = shard_memory_bytes(s);
         let memory = brain_core::MemoryId::from_be_bytes(mem_bytes);
 
-        let db =
-            brain_metadata::MetadataDb::open(shard_dir.join("metadata.redb")).expect("open md");
+        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard_dir, mem_bytes))
+            .expect("open md");
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
@@ -1132,7 +1207,15 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
                 0.9,
                 base + 1_000 + s as u64,
             );
-            res.insert(&row.audit_id_bytes, &row).unwrap();
+            res.insert(
+                &(
+                    brain_core::NamespaceId::SYSTEM.raw(),
+                    [0u8; 16],
+                    row.audit_id_bytes,
+                ),
+                &row,
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
     }
@@ -1140,7 +1223,8 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for s in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(data_dir.path(), stub_dispatcher());
+        let cfg =
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(s as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(Some(j));
@@ -1161,6 +1245,7 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         Arc::new(config::Config::for_tests()),
         Arc::new(metrics::request::RequestMetrics::new()),
         auth_store,
+        None,
     ));
     let admin = AdminServer::new("127.0.0.1:0".parse().unwrap(), state, signal);
     let bound_admin = admin.bind().await.expect("bind admin");

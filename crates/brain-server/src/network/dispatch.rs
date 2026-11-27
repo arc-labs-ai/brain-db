@@ -6,7 +6,8 @@
 //!   → Established → Closing).
 //! - Inline handlers for connection-management opcodes (HELLO, AUTH,
 //!   PING, CLIENT_PONG, BYE).
-//! - Op routing: BLAKE3(space_id) or MemoryId::shard() picks the shard;
+//! - Op routing: the request's NAMESPACE picks the shard — a namespace
+//!   lives on exactly one shard (architecture §3a);
 //!   `ShardHandle::dispatch_op` runs `brain_ops::dispatch` on the
 //!   target shard's Glommio executor.
 //! - Wire-error mapping: `OpError` → `ErrorResponse`.
@@ -40,7 +41,7 @@ use brain_protocol::envelope::response::{
 };
 use brain_protocol::{Frame, ProtocolError, MAX_PAYLOAD_BYTES};
 
-use crate::routing::{shard_for_memory, RoutingTable};
+use crate::routing::RoutingTable;
 use crate::shard::{DispatchError, ShardHandle};
 
 // ---------------------------------------------------------------------------
@@ -377,6 +378,13 @@ pub(crate) struct SubscribeStart {
     /// Used to space-wall the one-time `similar_to` reference-vector
     /// lookup against the owning shard.
     pub(crate) space: SpaceId,
+    /// Effective namespace, chosen the same way as `space`: the `act_as`
+    /// target when present, else the connection's own. The reference-vector
+    /// lookup resolves one memory from a bare id, so it needs the owning
+    /// namespace to pick that tenant's store — without it the shard would have
+    /// to search every store and take the first match, which is a cross-tenant
+    /// read once stores are per-namespace.
+    pub(crate) namespace: String,
 }
 
 pub(crate) enum CancelSubscribe {
@@ -511,7 +519,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
             // routing they gate — are the exact same logic the normal
             // path runs; see `check_act_as` and `pick_target_shard`'s
             // `act_as` branch.
-            let (effective_space, target_shard) = match &sub_req.act_as {
+            let (effective_space, effective_namespace, target_shard) = match &sub_req.act_as {
                 Some(a) => {
                     if let Err((code, message)) = check_act_as(&scope, a) {
                         return Action::Inline(error_frame(stream_id, code, message));
@@ -526,9 +534,13 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
                     } else {
                         SpaceId::derive_from_string(&a.namespace, &a.space)
                     };
-                    (eff, routing.shard_for_space(eff))
+                    (
+                        eff,
+                        a.namespace.clone(),
+                        pick_target_shard(bound_shard, &routing, Some(a)).unwrap_or(bound_shard),
+                    )
                 }
-                None => (scope.space_id, bound_shard),
+                None => (scope.space_id, scope.namespace.clone(), bound_shard),
             };
             // Under scoped API-key auth, a subscriber may only receive its
             // own (effective) space's events. `filter.spaces == None`/empty
@@ -551,6 +563,7 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
                 req: sub_req,
                 target_shard,
                 space: effective_space,
+                namespace: effective_namespace,
             });
         }
         RequestBody::Unsubscribe(un_req) => {
@@ -581,13 +594,14 @@ pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Top
         }
     }
 
-    // Route + dispatch. `act_as` ops route to the TARGET space's shard so
-    // the impersonated op lands on that identity's real timeline /
-    // idempotency domain; memory-bearing requests route to the memory's
-    // shard; everything else lands on the principal's bound shard.
+    // Route + dispatch. An `act_as` request lands on the target identity's
+    // shard so the impersonated write joins that identity's timeline and
+    // idempotency domain. Every other request uses its own namespace's bound
+    // shard; memories a caller may act on belong to a space of that namespace,
+    // and a namespace lives on exactly one shard (architecture §3a).
     let routing = topology.routing.load_full();
     let mut target_shard =
-        pick_target_shard(&req, bound_shard, &routing, brain_protocol::act_as_of(&req))
+        pick_target_shard(bound_shard, &routing, brain_protocol::act_as_of(&req))
             .unwrap_or(bound_shard);
     // Transaction shard affinity. A txn's `TxnStore` lives on the shard the
     // `TXN_BEGIN` landed on; a delegated begin routes to the target space's
@@ -747,7 +761,7 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
                     ErrorCode::Unauthenticated
                 }
                 AuthError::UnsupportedMethod => ErrorCode::NoSuchAuthMethod,
-                AuthError::Storage(_) => ErrorCode::Internal,
+                AuthError::Storage(_) => ErrorCode::AuthBackendUnavailable,
             };
             return Action::CloseWith(error_frame(0, code, &e.to_string()));
         }
@@ -757,7 +771,10 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     // Refcount-bump load. The published table may swap between AUTH
     // and a later request; both observers see a coherent snapshot.
     let routing = topology.routing.load_full();
-    let bound_shard = routing.shard_for_space(space);
+    // The connection binds to the shard that owns its key's NAMESPACE: a
+    // namespace lives on exactly one shard, so every space the key can
+    // reach is on that shard (architecture §3a).
+    let bound_shard = routing.shard_for_namespace(&scope.namespace);
     let permissions = scope.to_space_permissions();
     state.phase = ConnPhase::Established {
         bound_shard,
@@ -1265,50 +1282,34 @@ fn enforce_live_revocation(
             );
             Some(Action::CloseWith(error_frame(
                 stream_id,
-                ErrorCode::Internal,
+                ErrorCode::AuthBackendUnavailable,
                 "api-key store unavailable; closing connection",
             )))
         }
     }
 }
 
+/// Selects the shard for a request. An `act_as` request lands on the target
+/// identity's shard so its impersonated write joins that identity's timeline
+/// and idempotency domain. Every other request lands on its own namespace's
+/// shard; memories a caller may act on belong to a space of that namespace,
+/// and a namespace lives on exactly one shard (architecture §3a).
 fn pick_target_shard(
-    req: &RequestBody,
     bound_shard: u16,
     routing: &RoutingTable,
     act_as: Option<&brain_protocol::ActAs>,
 ) -> Option<u16> {
-    // `act_as` ops route to the TARGET space's shard, unconditionally and
-    // generically over every act-as-capable op — the impersonated op must
-    // land on the target identity's timeline / idempotency domain, not the
-    // memory's or the principal's. This takes precedence over the
-    // memory-shard routing below; for a target's own memories the two
-    // agree (the MemoryId was minted on that same shard at write time).
+    // An impersonated write joins the target identity's timeline and
+    // idempotency domain.
     if let Some(a) = act_as {
-        // A non-empty selector routes to the derived target space's shard;
-        // an empty selector (key-bound space) falls through to the
-        // memory/space routing below. Must match `to_effective_caller`.
+        // A non-empty selector names a space of the target NAMESPACE, which
+        // is owned by one shard. An empty selector means the connection's own
+        // key-bound space, which is already on the bound shard.
         if !a.space.is_empty() {
-            return Some(
-                routing.shard_for_space(SpaceId::derive_from_string(&a.namespace, &a.space)),
-            );
+            return Some(routing.shard_for_namespace(&a.namespace));
         }
     }
-    // Requests carrying a target MemoryId route by memory shard; other
-    // requests use the space's bound shard. The `source` end of LINK /
-    // UNLINK is the routing anchor; the `target`
-    // memory's shard may differ (cross-shard edges land later).
-    match req {
-        RequestBody::Forget(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(
-            r.memory_id,
-        ))),
-        RequestBody::Link(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(r.source))),
-        RequestBody::Unlink(r) => Some(shard_for_memory(brain_core::MemoryId::from_raw(r.source))),
-        _ => {
-            let _ = routing; // bound_shard already came from routing
-            Some(bound_shard)
-        }
-    }
+    Some(bound_shard)
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,7 +1828,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Within the freshly-anchored window: the op is admitted.
         match dispatch_frame(encode_op_frame(), &mut state, &topo) {
@@ -1867,7 +1868,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Force the window to have elapsed without revoking the key.
         state.last_revocation_check = Instant::now()
@@ -1882,17 +1883,34 @@ mod tests {
         assert!(state.last_revocation_check.elapsed() < REVOCATION_RECHECK_WINDOW);
     }
 
-    /// A delegated (`act_as`) transaction whose target space lands on a
-    /// different shard than the connection's bound shard: the `TXN_BEGIN`
-    /// routes to the target space's shard, and the subsequent
-    /// `TXN_COMMIT` / `TXN_ABORT` — which carry no `act_as` — must be
-    /// pinned to that same shard rather than falling back to the bound
-    /// shard (where the txn was never begun, yielding `TxnNotFound`).
+    /// The wire code carried by an ERROR frame.
+    fn error_code_of(frame: &Frame) -> u16 {
+        assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+        match ResponseBody::decode(Opcode::Error, &frame.payload).expect("error body decodes") {
+            ResponseBody::Error(e) => e.code,
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
+    /// Drop the primary key table, so every lookup against the store fails
+    /// the way an unreachable auth backend does.
+    fn break_key_store(topo: &Topology) {
+        topo.auth_store
+            .write(|db| {
+                let wtxn = db.write_txn()?;
+                wtxn.delete_table(brain_metadata::tables::api_keys::API_KEYS_TABLE)?;
+                wtxn.commit()?;
+                Ok(())
+            })
+            .expect("drop the api-key table");
+    }
+
+    /// A store it cannot read leaves AUTH unable to judge the credential at
+    /// all, so the server names the backend as unavailable rather than
+    /// reporting a credential it never checked as rejected.
     #[test]
-    fn delegated_txn_commit_abort_pin_to_begin_shard() {
-        const SHARDS: u16 = 8;
-        let topo = test_topology_shards(SHARDS);
-        // Mint a key that holds ACT_AS and may act as "target-ns".
+    fn auth_reports_backend_unavailable_when_key_store_is_unreadable() {
+        let topo = test_topology();
         let minted = topo
             .auth_store
             .mint(
@@ -1900,39 +1918,124 @@ mod tests {
                 [0u8; 16],
                 "acme".into(),
                 space_id_bytes(7),
-                bits::STANDARD_SPACE | bits::ACT_AS,
-                vec!["target-ns".to_owned()],
+                bits::STANDARD_SPACE,
+                Vec::new(),
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        break_key_store(&topo);
+
+        let mut state = ConnState::new(true);
+        let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
+        let auth = AuthPayload {
+            method: AuthMethod::Token,
+            credentials: AuthCredentials::Token(minted.secret_bytes.to_vec()),
+        };
+        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
+        match dispatch_frame(frame, &mut state, &topo) {
+            Action::CloseWith(f) => assert_eq!(
+                error_code_of(&f),
+                ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
+            ),
+            _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
+        }
+        assert!(!matches!(state.phase, ConnPhase::Established { .. }));
+    }
+
+    /// The live re-check names the same unavailability: an established
+    /// connection whose store stops answering can no longer prove its key
+    /// is active, so it is denied and closed.
+    #[test]
+    fn live_recheck_reports_backend_unavailable_when_key_store_is_unreadable() {
+        let topo = test_topology();
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+
+        break_key_store(&topo);
+        state.last_revocation_check = Instant::now()
+            .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+            .unwrap();
+
+        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+            Action::CloseWith(f) => assert_eq!(
+                error_code_of(&f),
+                ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
+            ),
+            _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
+        }
+    }
+
+    /// A delegated (`act_as`) transaction whose target NAMESPACE lands on a
+    /// different shard than the connection's bound shard: the `TXN_BEGIN`
+    /// routes to the target namespace's shard, and the subsequent
+    /// `TXN_COMMIT` / `TXN_ABORT` — which carry no `act_as` — must be
+    /// pinned to that same shard rather than falling back to the bound
+    /// shard (where the txn was never begun, yielding `TxnNotFound`).
+    #[test]
+    fn delegated_txn_commit_abort_pin_to_begin_shard() {
+        const SHARDS: u16 = 8;
+        let topo = test_topology_shards(SHARDS);
+        // A namespace lives on exactly one shard (§3a), so the shard a
+        // delegated op lands on is fixed by the target NAMESPACE. Pick one
+        // that is not the connection namespace's own shard, or the test
+        // exercises nothing.
+        let routing = topo.routing.load_full();
+        let bound_namespace = "acme";
+        let namespace: String = (0..10_000)
+            .map(|i| format!("target-ns-{i}"))
+            .find(|ns| {
+                routing.shard_for_namespace(ns) != routing.shard_for_namespace(bound_namespace)
+            })
+            .expect("some namespace must hash to a non-bound shard across 8 shards");
+        let target_shard = routing.shard_for_namespace(&namespace);
+
+        // Mint a key that holds ACT_AS and may act as that namespace.
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                bound_namespace.into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                vec![namespace.clone()],
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
         };
-
-        // Find an act_as target space that routes to a shard other than
-        // the connection's bound shard, so the bug is actually exercised.
-        let routing = topo.routing.load_full();
-        let namespace = "target-ns";
-        let (space_sel, target_shard) = (0..10_000)
-            .map(|i| format!("space-{i}"))
-            .map(|s| {
-                let shard = routing.shard_for_space(SpaceId::derive_from_string(namespace, &s));
-                (s, shard)
-            })
-            .find(|(_, shard)| *shard != bound_shard)
-            .expect("some target space must hash to a non-bound shard across 8 shards");
+        assert_eq!(
+            bound_shard,
+            routing.shard_for_namespace(bound_namespace),
+            "AUTH must bind the connection to its key namespace's shard"
+        );
         assert_ne!(
             target_shard, bound_shard,
             "test precondition: target must differ from bound shard"
         );
+        let space_sel = "space-0".to_owned();
 
         let txn_id = [0x5a; 16];
         let act_as = brain_protocol::ActAs {
-            namespace: namespace.to_owned(),
+            namespace: namespace.clone(),
             space: space_sel,
-            grant: 0,
+            // Delegation has no floor: a selector that drives ordinary tenant
+            // work names the standard set.
+            grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
         };
 
         // TXN_BEGIN with act_as → routes to the target space's shard and
@@ -1994,6 +2097,114 @@ mod tests {
             }
             _ => panic!("expected OpDispatch for TXN_ABORT"),
         }
+    }
+
+    /// §3a's rule, stated as a test: **a namespace lives on exactly one
+    /// shard, so two spaces of ONE namespace dispatch to the SAME shard.**
+    ///
+    /// This is the property whose absence minted byte-identical `MemoryId`s.
+    /// `MemoryId` is `namespace | slot | version` with no shard and no
+    /// `space_ord`, and each shard allocates arena slots from its own
+    /// shard-root cursor, so two spaces of one namespace on two shards both
+    /// receive slot 1 — and the cross-shard pool merge, which dedups by
+    /// memory id, keeps whichever arrives first and silently drops the other
+    /// space's memory. Two spaces on ONE shard draw from ONE cursor, so the
+    /// slots differ and the ids differ.
+    ///
+    /// Asserted on the dispatcher's own routing decision, not on the routing
+    /// table in isolation: the hazard was a call site that keyed on something
+    /// space-derived, which a table-level test cannot see.
+    #[test]
+    fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
+        const SHARDS: u16 = 8;
+        let topo = test_topology_shards(SHARDS);
+        let routing = topo.routing.load_full();
+        let tenant = "acme";
+
+        // A key in `tenant` that may also act as `tenant` (so a delegated op
+        // names a second space of the SAME namespace).
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                tenant.into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                vec![tenant.to_owned()],
+                1,
+            )
+            .unwrap();
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let bound_shard = match &state.phase {
+            ConnPhase::Established { bound_shard, .. } => *bound_shard,
+            _ => panic!("not established"),
+        };
+
+        // Two space selectors whose DERIVED ids would have hashed to
+        // different shards under the old space-keyed router — otherwise this
+        // test does not reach the hazard it exists to pin.
+        let mut pair: Option<(String, String)> = None;
+        let space_hash = |sel: &str| -> u16 {
+            let id = SpaceId::derive_from_string(tenant, sel);
+            let h = blake3::hash(id.0.as_bytes());
+            let prefix: [u8; 8] = h.as_bytes()[..8].try_into().unwrap();
+            (u64::from_le_bytes(prefix) % u64::from(SHARDS)) as u16
+        };
+        let first = "space-0".to_owned();
+        for i in 1..10_000 {
+            let candidate = format!("space-{i}");
+            if space_hash(&candidate) != space_hash(&first) {
+                pair = Some((first.clone(), candidate));
+                break;
+            }
+        }
+        let (space_a, space_b) = pair.expect("two space selectors must hash apart across 8 shards");
+
+        // Both spaces dispatch to the namespace's one shard.
+        let mut shards_reached = std::collections::HashSet::new();
+        for (stream, sel) in [(11u32, &space_a), (13, &space_b)] {
+            let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
+                text: "hello".into(),
+                session_id: 0,
+                request_id: [stream as u8; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: None,
+                act_as: Some(brain_protocol::ActAs {
+                    namespace: tenant.to_owned(),
+                    space: sel.clone(),
+                    grant: bits::STANDARD_SPACE,
+                }),
+                wait: brain_protocol::WaitMode::Ack,
+                allow_duplicates: false,
+            });
+            let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, stream, body.encode());
+            match dispatch_frame(frame, &mut state, &topo) {
+                Action::OpDispatch(op) => {
+                    shards_reached.insert(op.target_shard);
+                }
+                _ => panic!("expected OpDispatch for ENCODE on space selector {sel}"),
+            }
+        }
+        assert_eq!(
+            shards_reached.len(),
+            1,
+            "two spaces of namespace {tenant:?} straddled shards {shards_reached:?} — \
+             §3a forbids it, and a straddling namespace mints colliding MemoryIds \
+             because each shard allocates arena slots from its own cursor"
+        );
+        let owner = *shards_reached.iter().next().unwrap();
+        assert_eq!(
+            owner,
+            routing.shard_for_namespace(tenant),
+            "the shard both spaces reached must be the one the routing table \
+             assigns to the namespace"
+        );
+        assert_eq!(
+            owner, bound_shard,
+            "the connection's bound shard is its namespace's shard, so a \
+             sibling space of the same namespace needs no cross-shard hop"
+        );
     }
 
     /// Regression: the per-connection txn→shard router must not grow without
@@ -2129,7 +2340,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -2291,7 +2502,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -2363,7 +2574,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.clone());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec());
         let txn_id = [0x7e; 16];
 
         let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {

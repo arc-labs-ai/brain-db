@@ -1,4 +1,12 @@
 //! Unit tests for `BrainSemanticRetriever`.
+//!
+//! The single-space lanes — the exact scan and a space's own HNSW graph — are
+//! built over an EMPTY shared HNSW wherever a test asserts a hit, so any hit
+//! returned was served by that space's own lane and not by the shared graph,
+//! which has nothing to return. `register_space` declares a row count
+//! independently of the rows planted, which is how the routing gate is reached
+//! without planting twenty thousand memories: the gate reads the registry, the
+//! coverage proof reads the timeline.
 
 use brain_metadata::DeclScope;
 use std::sync::Arc;
@@ -6,12 +14,16 @@ use std::sync::Arc;
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
-    IndexParams, RankedItemId, SemanticError, SemanticFilters, SemanticFiltersConfigSlot,
-    SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope, SharedHnsw,
-    SEMANTIC_EF_SEARCH_MAX,
+    IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
+    SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
+    SemanticScope, SharedHnsw, SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
 };
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{
+    space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+};
+use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
 use brain_metadata::MetadataDb;
+use brain_planner::executor::context::NamespaceStores;
 use tempfile::TempDir;
 
 use super::BrainSemanticRetriever;
@@ -19,6 +31,12 @@ use super::BrainSemanticRetriever;
 // ---------------------------------------------------------------------------
 // Fixtures.
 // ---------------------------------------------------------------------------
+
+/// Every fixture row lives in the system namespace unless a test names
+/// another.
+fn ns() -> u32 {
+    brain_core::NamespaceId::SYSTEM.raw()
+}
 
 /// Embedder that returns the provided vector when asked for any
 /// text; ignores the input. Lets tests pretend the query text
@@ -50,14 +68,67 @@ fn one_hot(slot: usize) -> [f32; VECTOR_DIM] {
     v
 }
 
-fn fresh_metadata() -> (TempDir, MetadataDb) {
+/// A corpus with real distance structure: every vector shares one axis
+/// with `graded(0)` and tilts away from it by a distinct amount, so cosine
+/// similarity is strictly decreasing in `n` and every pair is
+/// distinguishable. Mutually orthogonal one-hot vectors leave a graph walk
+/// no gradient to follow and make the result rest on how `hnsw_rs`
+/// happened to seed its layer assignment, which is fresh on every run.
+/// Unit norm holds exactly, since `(1 - t^2) + t^2 == 1`.
+fn graded(n: usize) -> [f32; VECTOR_DIM] {
+    let mut v = [0.0; VECTOR_DIM];
+    let t = n as f32 / 256.0;
+    v[0] = (1.0 - t * t).sqrt();
+    v[1 + (n % (VECTOR_DIM - 1))] = t;
+    v
+}
+
+/// A shard root with its shard store and its namespace resolver, plus the
+/// SYSTEM namespace's own store — the file every fixture row is planted in,
+/// and the one the retriever must resolve to for a query in that namespace.
+///
+/// The resolver is returned rather than rebuilt per retriever: two resolvers
+/// over one shard root each open the same per-namespace file and redb refuses
+/// the second open.
+fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
     let dir = TempDir::new().expect("tempdir");
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
-    (dir, db)
+    let shard = MetadataDb::open(dir.path().join("metadata.redb")).expect("open shard metadata");
+    // Every per-memory payload is sealed, including the embedding this file
+    // plants, so the resolver has to hand each namespace store a key source.
+    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf()).with_key_sources(
+        Arc::new(brain_planner::executor::context::FixtureKeySources),
+    );
+    let tenant = stores
+        .get(brain_core::NamespaceId::SYSTEM)
+        .expect("open the system namespace store");
+    (dir, stores, tenant)
+}
+
+/// The store holding `namespace`'s rows, from the same resolver the retriever
+/// under test holds — so a row planted here is one the retriever can reach
+/// only by resolving that namespace.
+fn store_for(stores: &NamespaceStores, namespace: u32) -> Arc<MetadataDb> {
+    stores
+        .get(brain_core::NamespaceId::from(namespace))
+        .expect("open namespace store")
+}
+
+/// Empty `SpaceVectorSource`: the single-space lanes resolve vectors from the
+/// live redb artifact store, never from the arena (whose mmap holds only
+/// WAL-recovered vectors, so it is empty for same-run encodes). This mock
+/// exists only to satisfy the shard-read-path gate (`arena.is_some()`);
+/// returning `None` for every slot proves the lanes depend on no arena
+/// content.
+struct EmptyArena;
+
+impl SpaceVectorSource for EmptyArena {
+    fn vector_at(&self, _slot: u64, _expected_version: u32) -> Option<[f32; VECTOR_DIM]> {
+        None
+    }
 }
 
 fn write_memory_row(
-    metadata: &mut MetadataDb,
+    metadata: &MetadataDb,
     id: MemoryId,
     space: SpaceId,
     kind: MemoryKind,
@@ -77,7 +148,7 @@ fn write_memory_row(
 /// tenant-wall cases can seed a row that must be excluded for a caller
 /// scoped to a different namespace.
 fn write_memory_row_ns(
-    metadata: &mut MetadataDb,
+    metadata: &MetadataDb,
     id: MemoryId,
     namespace: brain_core::NamespaceId,
     space: SpaceId,
@@ -91,6 +162,8 @@ fn write_memory_row_ns(
         SessionId::from(0),
         id.slot(),
         id.version(),
+        None,
+        brain_core::TrustTier::Observed,
         kind,
         [0u8; 16],
         0.5,
@@ -109,7 +182,7 @@ fn write_memory_row_ns(
 /// Its HNSW node lingers, so the semantic lane must exclude it at source
 /// unless `include_tombstoned` is set.
 fn write_tombstoned_row(
-    metadata: &mut MetadataDb,
+    metadata: &MetadataDb,
     id: MemoryId,
     space: SpaceId,
     kind: MemoryKind,
@@ -123,6 +196,8 @@ fn write_tombstoned_row(
         SessionId::from(0),
         id.slot(),
         id.version(),
+        None,
+        brain_core::TrustTier::Observed,
         kind,
         [0u8; 16],
         0.5,
@@ -138,19 +213,252 @@ fn write_tombstoned_row(
     wtxn.commit().expect("commit");
 }
 
-fn build_retriever(metadata: MetadataDb) -> BrainSemanticRetriever {
+/// Plant a memory: its `MEMORIES_TABLE` row, its
+/// `MEMORIES_BY_SPACE_TIMELINE_TABLE` key (which both single-space lanes
+/// range-scan), and its live artifact vector (the by-id store the lanes
+/// resolve against). `tombstoned` flips the row's `ACTIVE` flag off, which is
+/// what a soft FORGET leaves behind.
+// Test fixture: the params map 1:1 onto the row/timeline/artifact fields a
+// planted memory needs; bundling them into a struct would only obscure them.
+#[allow(clippy::too_many_arguments)]
+fn plant_memory(
+    metadata: &MetadataDb,
+    slot: u64,
+    version: u32,
+    space: SpaceId,
+    session_id: u64,
+    created_ms: u64,
+    vector: [f32; VECTOR_DIM],
+    tombstoned: bool,
+) -> MemoryId {
+    plant(
+        metadata,
+        slot,
+        version,
+        space,
+        session_id,
+        created_ms,
+        Some(vector),
+        tombstoned,
+    )
+}
+
+/// `plant_memory` for the space lanes, where the slot version and the session
+/// never vary: version 1, the default session.
+fn plant_space_memory(
+    metadata: &MetadataDb,
+    slot: u64,
+    space: SpaceId,
+    created_ms: u64,
+    vector: [f32; VECTOR_DIM],
+    tombstoned: bool,
+) -> MemoryId {
+    plant_memory(metadata, slot, 1, space, 0, created_ms, vector, tombstoned)
+}
+
+/// Plant a memory's row and timeline key with no stored vector — what a space
+/// looks like when the artifact store is momentarily behind its timeline
+/// index.
+fn plant_row_only(metadata: &MetadataDb, slot: u64, space: SpaceId, created_ms: u64) -> MemoryId {
+    plant(metadata, slot, 1, space, 0, created_ms, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plant(
+    metadata: &MetadataDb,
+    slot: u64,
+    version: u32,
+    space: SpaceId,
+    session_id: u64,
+    created_ms: u64,
+    vector: Option<[f32; VECTOR_DIM]>,
+    tombstoned: bool,
+) -> MemoryId {
+    use brain_metadata::tables::memory::flags;
+    let id = MemoryId::pack(0, slot, version);
+    let namespace = brain_core::NamespaceId::SYSTEM;
+    let mut mem = MemoryMetadata::new_active(
+        id,
+        namespace,
+        space,
+        SessionId::from(session_id),
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        MemoryKind::Semantic,
+        [0u8; 16],
+        0.5,
+        0,
+        created_ms.saturating_mul(1_000_000),
+    );
+    if tombstoned {
+        mem.set_flag(flags::ACTIVE, false);
+    }
+    let space_bytes: [u8; 16] = space.into();
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+        t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
+        let mut tl = wtxn
+            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+            .expect("open timeline");
+        let key = space_timeline_key(
+            namespace.raw(),
+            space_bytes,
+            created_ms.saturating_mul(1_000_000),
+            session_id,
+            id.raw().to_be_bytes(),
+        );
+        tl.insert(&key[..], &()).expect("insert timeline");
+    }
+    // Outside the block: the vector seals against the memory row, so this
+    // reads MEMORIES and the table above must be closed first.
+    if let Some(v) = vector.as_ref() {
+        plant_vector(&wtxn, id, v);
+    }
+    wtxn.commit().expect("commit");
+    id
+}
+
+/// `plant_space_memory` in a chosen namespace: the id is packed with that
+/// namespace, the row and timeline key carry it, and the caller passes the
+/// store that namespace owns. Lets a test give two namespaces rows in the same
+/// space name.
+fn plant_ns(
+    metadata: &MetadataDb,
+    namespace: u32,
+    slot: u64,
+    space: SpaceId,
+    created_ms: u64,
+    vector: [f32; VECTOR_DIM],
+) -> MemoryId {
+    let id = MemoryId::pack(namespace, slot, 1);
+    let ns_id = brain_core::NamespaceId::from(namespace);
+    let mem = MemoryMetadata::new_active(
+        id,
+        ns_id,
+        space,
+        SessionId::from(0),
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        MemoryKind::Semantic,
+        [0u8; 16],
+        0.5,
+        0,
+        created_ms.saturating_mul(1_000_000),
+    );
+    let space_bytes: [u8; 16] = space.into();
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+        t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
+        let mut tl = wtxn
+            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+            .expect("open timeline");
+        let key = space_timeline_key(
+            namespace,
+            space_bytes,
+            created_ms.saturating_mul(1_000_000),
+            0,
+            id.raw().to_be_bytes(),
+        );
+        tl.insert(&key[..], &()).expect("insert timeline");
+    }
+    // Outside the block: the vector seals against the memory row, so this
+    // reads MEMORIES and the table above must be closed first.
+    plant_vector(&wtxn, id, &vector);
+    wtxn.commit().expect("commit");
+    id
+}
+
+/// Seed a memory's ENCODE-time embedding where the live write path puts it:
+/// the by-id `memory_vectors` table, **sealed** under whichever key the
+/// memory row's subject column names, with the little-endian run as the
+/// plaintext. The row must already be in this transaction — the write path's
+/// own rule, not a test convenience.
+/// The memory row a vector belongs to, with nothing else: no text, no
+/// timeline entry, no space registration.
+///
+/// A vector is a payload under the key its memory row names, so **there is no
+/// vector row without a memory row** — the write path's rule, not a test
+/// convenience. A test that wants only a vector still has to say whose it is.
+fn plant_bare_row(wtxn: &redb::WriteTransaction, id: MemoryId) {
+    let mem = MemoryMetadata::new_active(
+        id,
+        brain_core::NamespaceId::from(id.namespace()),
+        SpaceId::from([0u8; 16]),
+        SessionId::from(0),
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        MemoryKind::Semantic,
+        [0u8; 16],
+        0.5,
+        0,
+        1_000,
+    );
+    wtxn.open_table(MEMORIES_TABLE)
+        .expect("open memories")
+        .insert(&id.raw().to_be_bytes(), &mem)
+        .expect("insert row");
+}
+
+fn plant_vector(wtxn: &redb::WriteTransaction, id: MemoryId, vector: &[f32; VECTOR_DIM]) {
+    let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
+    for f in vector {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    brain_metadata::tables::memory_payload::put_vector_self_scoped(
+        wtxn,
+        Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+        id,
+        &bytes,
+    )
+    .expect("plant vector");
+}
+
+/// Register a space in the SPACES table with an explicit `memory_count` —
+/// the routing input that chooses between the exact scan, the space's own
+/// graph, and the shared graph.
+fn register_space(metadata: &MetadataDb, space: SpaceId, memory_count: u64) {
+    let space_bytes: [u8; 16] = space.into();
+    let mut meta = SpaceMetadata::new(0, String::new(), None);
+    meta.memory_count = memory_count;
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut t = wtxn.open_table(SPACES_TABLE).expect("open spaces");
+        t.insert(&space_key(ns(), space_bytes), &meta)
+            .expect("insert space");
+    }
+    wtxn.commit().expect("commit");
+}
+
+fn build_retriever(stores: NamespaceStores) -> BrainSemanticRetriever {
+    build_retriever_for_query(stores, one_hot(0))
+}
+
+/// Retriever whose embedder answers every text with `query`, so a test can
+/// aim the cue at a known planted memory.
+fn build_retriever_for_query(
+    stores: NamespaceStores,
+    query: [f32; VECTOR_DIM],
+) -> BrainSemanticRetriever {
     let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
-        vector: one_hot(0),
+        vector: query,
         fingerprint: [0u8; 16],
     });
-    BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata))
+    BrainSemanticRetriever::new(embedder, reader, None, stores)
 }
 
 /// Retriever whose embedder reports `embedder_fp` and whose indexes are
 /// built from `index_fp`.
 fn build_retriever_with_models(
-    metadata: MetadataDb,
+    stores: NamespaceStores,
     embedder_fp: [u8; 16],
     index_fp: [u8; 16],
 ) -> BrainSemanticRetriever {
@@ -159,8 +467,89 @@ fn build_retriever_with_models(
         vector: one_hot(0),
         fingerprint: embedder_fp,
     });
-    BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata))
-        .with_active_model_fp(index_fp)
+    BrainSemanticRetriever::new(embedder, reader, None, stores).with_active_model_fp(index_fp)
+}
+
+fn ids(result: &[RankedItem]) -> Vec<MemoryId> {
+    result
+        .iter()
+        .filter_map(|item| match item.id {
+            RankedItemId::Memory(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Run a single-space memory query through the shard read path.
+fn retrieve_space(
+    retriever: &BrainSemanticRetriever,
+    config: &SemanticRetrieverConfig,
+    query: [f32; VECTOR_DIM],
+) -> Vec<RankedItem> {
+    retriever
+        .retrieve(
+            &SemanticQuery::Vector(Box::new(query)),
+            SemanticScope::Memory,
+            config,
+            Some(&EmptyArena),
+        )
+        .expect("retrieve")
+}
+
+/// One warm call, through the `SemanticRetriever` trait object the background
+/// driver holds — so the wiring the driver depends on is exercised, not only
+/// the inherent method.
+fn warm_once(retriever: &BrainSemanticRetriever, budget: usize) -> usize {
+    let driver: &dyn SemanticRetriever = retriever;
+    driver.warm_space_graphs(budget)
+}
+
+/// Drive the warm pass to completion and return the vectors it folded. One
+/// call folds at most `SPACE_GRAPH_WARM_BUDGET`, so a space wider than one
+/// budget takes several.
+fn warm(retriever: &BrainSemanticRetriever) -> usize {
+    let mut total = 0usize;
+    for _ in 0..100_000 {
+        let folded = warm_once(retriever, super::SPACE_GRAPH_WARM_BUDGET);
+        if folded == 0 {
+            return total;
+        }
+        total += folded;
+    }
+    panic!("warm pass never drained: folded {total}");
+}
+
+fn bruteforce_config(threshold: f32) -> SemanticRetrieverConfig {
+    SemanticRetrieverConfig {
+        similarity_threshold: threshold,
+        top_k: 10,
+        ..Default::default()
+    }
+}
+
+fn filters_for(space: SpaceId, sessions: Vec<u64>) -> SemanticRetrieverConfig {
+    let mut cfg = bruteforce_config(0.5);
+    cfg.filters = SemanticFiltersConfigSlot(SemanticFilters {
+        namespace_id: ns(),
+        space_ids: vec![space],
+        session_ids: sessions,
+        ..Default::default()
+    });
+    cfg
+}
+
+/// A single-space config that admits every cosine, so a graded corpus's whole
+/// ordering is observable rather than truncated by a threshold.
+fn space_config(space: SpaceId) -> SemanticRetrieverConfig {
+    SemanticRetrieverConfig {
+        top_k: 10,
+        filters: SemanticFiltersConfigSlot(SemanticFilters {
+            namespace_id: ns(),
+            space_ids: vec![space],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,8 +558,8 @@ fn build_retriever_with_models(
 
 #[test]
 fn a_cue_from_another_model_is_refused() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever_with_models(metadata, [0xAB; 16], [0xCD; 16]);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever_with_models(stores, [0xAB; 16], [0xCD; 16]);
 
     let err = retriever
         .retrieve(
@@ -188,8 +577,8 @@ fn a_cue_from_another_model_is_refused() {
 
 #[test]
 fn a_cue_from_the_indexed_model_is_served() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever_with_models(metadata, [0xAB; 16], [0xAB; 16]);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever_with_models(stores, [0xAB; 16], [0xAB; 16]);
 
     retriever
         .retrieve(
@@ -207,8 +596,8 @@ fn a_cue_from_the_indexed_model_is_served() {
 
 #[test]
 fn statement_scope_without_handle_returns_empty() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever(metadata);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever(stores);
 
     let result = retriever
         .retrieve(
@@ -223,8 +612,8 @@ fn statement_scope_without_handle_returns_empty() {
 
 #[test]
 fn ef_search_above_max_errors() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever(metadata);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever(stores);
 
     let cfg = SemanticRetrieverConfig {
         ef_search: SEMANTIC_EF_SEARCH_MAX + 1,
@@ -243,12 +632,12 @@ fn ef_search_above_max_errors() {
 
 #[test]
 fn wrong_scope_filter_errors() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever(metadata);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever(stores);
 
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
+            namespace_id: ns(),
             predicate_id: Some(brain_core::PredicateId::from(7)),
             ..Default::default()
         }),
@@ -267,8 +656,8 @@ fn wrong_scope_filter_errors() {
 
 #[test]
 fn empty_memory_corpus_returns_no_hits() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever(metadata);
+    let (_dir, stores, metadata) = fresh_metadata();
+    let retriever = build_retriever(stores);
 
     let result = retriever
         .retrieve(
@@ -287,7 +676,7 @@ fn empty_memory_corpus_returns_no_hits() {
 
 #[test]
 fn memory_scope_returns_ranked_hits() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
@@ -296,14 +685,14 @@ fn memory_scope_returns_ranked_hits() {
     writer.insert(id1, &one_hot(0)).expect("insert id1");
     writer.insert(id2, &one_hot(10)).expect("insert id2");
 
-    write_memory_row(&mut metadata, id1, space, MemoryKind::Episodic, 1_000);
-    write_memory_row(&mut metadata, id2, space, MemoryKind::Episodic, 2_000);
+    write_memory_row(&metadata, id1, space, MemoryKind::Episodic, 1_000);
+    write_memory_row(&metadata, id2, space, MemoryKind::Episodic, 2_000);
 
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     let result = retriever
         .retrieve(
@@ -325,7 +714,7 @@ fn memory_scope_returns_ranked_hits() {
 
 #[test]
 fn space_id_filter_narrows() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space_a = SpaceId::new();
     let space_b = SpaceId::new();
@@ -335,18 +724,18 @@ fn space_id_filter_narrows() {
     writer.insert(id1, &one_hot(0)).expect("ins1");
     writer.insert(id2, &one_hot(1)).expect("ins2");
 
-    write_memory_row(&mut metadata, id1, space_a, MemoryKind::Episodic, 0);
-    write_memory_row(&mut metadata, id2, space_b, MemoryKind::Episodic, 0);
+    write_memory_row(&metadata, id1, space_a, MemoryKind::Episodic, 0);
+    write_memory_row(&metadata, id2, space_b, MemoryKind::Episodic, 0);
 
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
+            namespace_id: ns(),
             space_ids: vec![space_a],
             ..Default::default()
         }),
@@ -373,28 +762,44 @@ fn space_id_filter_narrows() {
 
 #[test]
 fn namespace_filter_excludes_foreign_namespace() {
-    // The tenant wall: two memories sit in the HNSW with identical (top-hit)
-    // vectors, one in the caller's namespace and one in a foreign namespace.
-    // A recall scoped to the caller's namespace must return ONLY the
-    // same-namespace memory — the foreign-namespace row is never visible,
-    // regardless of how strong its vector match is.
-    let (_dir, mut metadata) = fresh_metadata();
+    // The tenant wall, both halves. Three memories sit in the shared HNSW at
+    // the exact query vector, so no vector match can explain an exclusion:
+    //   `mine`     — the caller's namespace, in that namespace's own store
+    //   `theirs`   — a foreign namespace, in ITS own store, which is the file
+    //                the write path puts it in and the one the lane must not
+    //                resolve for this caller
+    //   `stowaway` — a foreign-namespace row sitting in the CALLER's store,
+    //                which is what the row-level wall exists for: resolving
+    //                the right store is not on its own enough
+    let (_dir, stores, _system) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
     let own_ns = brain_core::NamespaceId::from(7u32);
     let foreign_ns = brain_core::NamespaceId::from(9u32);
-    let mine = MemoryId::pack(0, 1, 0);
-    let theirs = MemoryId::pack(0, 2, 0);
+    let own_store = store_for(&stores, own_ns.raw());
+    let foreign_store = store_for(&stores, foreign_ns.raw());
+    // An id carries its own namespace (I1), so each is packed with the
+    // namespace whose store holds it.
+    let mine = MemoryId::pack(own_ns.raw(), 1, 0);
+    let theirs = MemoryId::pack(foreign_ns.raw(), 2, 0);
+    let stowaway = MemoryId::pack(foreign_ns.raw(), 3, 0);
 
-    // Both index at the exact query vector so vector match cannot explain
-    // the exclusion — only the namespace wall can.
-    writer.insert(mine, &one_hot(0)).expect("insert mine");
-    writer.insert(theirs, &one_hot(0)).expect("insert theirs");
+    for id in [mine, theirs, stowaway] {
+        writer.insert(id, &one_hot(0)).expect("insert");
+    }
 
-    write_memory_row_ns(&mut metadata, mine, own_ns, space, MemoryKind::Episodic, 0);
+    write_memory_row_ns(&own_store, mine, own_ns, space, MemoryKind::Episodic, 0);
     write_memory_row_ns(
-        &mut metadata,
+        &foreign_store,
         theirs,
+        foreign_ns,
+        space,
+        MemoryKind::Episodic,
+        0,
+    );
+    write_memory_row_ns(
+        &own_store,
+        stowaway,
         foreign_ns,
         space,
         MemoryKind::Episodic,
@@ -405,7 +810,7 @@ fn namespace_filter_excludes_foreign_namespace() {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
@@ -425,26 +830,25 @@ fn namespace_filter_excludes_foreign_namespace() {
         )
         .expect("retrieve");
 
-    let ids: Vec<MemoryId> = result
-        .iter()
-        .filter_map(|r| match r.id {
-            RankedItemId::Memory(id) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let found = ids(&result);
     assert!(
-        ids.contains(&mine),
-        "own-namespace memory must be returned, got {ids:?}"
+        found.contains(&mine),
+        "own-namespace memory must be returned, got {found:?}"
     );
     assert!(
-        !ids.contains(&theirs),
-        "foreign-namespace memory must be excluded by the tenant wall, got {ids:?}"
+        !found.contains(&theirs),
+        "a foreign namespace's own store is never resolved for this caller, got {found:?}"
+    );
+    assert!(
+        !found.contains(&stowaway),
+        "the row-level wall must exclude a foreign-namespace row even in the caller's own \
+         store, got {found:?}"
     );
 }
 
 #[test]
 fn created_at_range_filter_narrows() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
@@ -455,19 +859,19 @@ fn created_at_range_filter_narrows() {
     writer.insert(id2, &one_hot(1)).expect("ins2");
     writer.insert(id3, &one_hot(2)).expect("ins3");
 
-    write_memory_row(&mut metadata, id1, space, MemoryKind::Episodic, 100);
-    write_memory_row(&mut metadata, id2, space, MemoryKind::Episodic, 500);
-    write_memory_row(&mut metadata, id3, space, MemoryKind::Episodic, 900);
+    write_memory_row(&metadata, id1, space, MemoryKind::Episodic, 100);
+    write_memory_row(&metadata, id2, space, MemoryKind::Episodic, 500);
+    write_memory_row(&metadata, id3, space, MemoryKind::Episodic, 900);
 
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
+            namespace_id: ns(),
             created_at_ms: Some(200..=800),
             ..Default::default()
         }),
@@ -489,14 +893,14 @@ fn created_at_range_filter_narrows() {
 
 #[test]
 fn text_query_path_routes_through_embedder() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id = MemoryId::pack(0, 1, 0);
 
     writer.insert(id, &one_hot(0)).expect("ins");
 
-    write_memory_row(&mut metadata, id, space, MemoryKind::Episodic, 0);
+    write_memory_row(&metadata, id, space, MemoryKind::Episodic, 0);
 
     // The embedder ignores its input and always returns one_hot(0).
     // Querying for an unrelated text still matches.
@@ -504,7 +908,7 @@ fn text_query_path_routes_through_embedder() {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     let result = retriever
         .retrieve(
@@ -520,7 +924,7 @@ fn text_query_path_routes_through_embedder() {
 
 #[test]
 fn similarity_threshold_drops_low_scores() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
     let id1 = MemoryId::pack(0, 1, 0);
@@ -529,14 +933,14 @@ fn similarity_threshold_drops_low_scores() {
     writer.insert(id1, &one_hot(0)).expect("ins1");
     writer.insert(id2, &one_hot(100)).expect("ins2");
 
-    write_memory_row(&mut metadata, id1, space, MemoryKind::Episodic, 0);
-    write_memory_row(&mut metadata, id2, space, MemoryKind::Episodic, 0);
+    write_memory_row(&metadata, id1, space, MemoryKind::Episodic, 0);
+    write_memory_row(&metadata, id2, space, MemoryKind::Episodic, 0);
 
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     // Threshold so high only the exact match survives.
     let cfg = SemanticRetrieverConfig {
@@ -558,175 +962,34 @@ fn similarity_threshold_drops_low_scores() {
 }
 
 // ---------------------------------------------------------------------------
-// Single-space brute-force lane.
+// Single-space exact-scan lane.
 // ---------------------------------------------------------------------------
-
-use brain_index::SpaceVectorSource;
-use brain_metadata::tables::memory::{space_timeline_key, MEMORIES_BY_SPACE_TIMELINE_TABLE};
-use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
-
-/// Empty `SpaceVectorSource`: the brute-force lane does not resolve vectors
-/// from the arena (its mmap holds only WAL-recovered vectors, so it is empty
-/// for same-run encodes) — it reads the live redb artifact store
-/// instead. This mock exists only to satisfy the shard-read-path gate
-/// (`arena.is_some()`); returning `None` for every slot proves the lane
-/// never depends on arena content.
-struct EmptyArena;
-
-impl SpaceVectorSource for EmptyArena {
-    fn vector_at(&self, _slot: u64, _expected_version: u32) -> Option<[f32; VECTOR_DIM]> {
-        None
-    }
-}
-
-/// Plant a memory: its `MEMORIES_TABLE` row, its
-/// `MEMORIES_BY_SPACE_TIMELINE_TABLE` key (which the brute-force lane
-/// range-scans), and its live artifact vector (the by-id store the lane
-/// resolves against). `tombstoned` flips the row's `ACTIVE` flag off.
-/// Returns the `MemoryId`.
-// Test fixture: the params map 1:1 onto the row/timeline/artifact fields a
-// planted memory needs; bundling them into a struct would only obscure them.
-#[allow(clippy::too_many_arguments)]
-fn plant_memory(
-    metadata: &mut MetadataDb,
-    slot: u64,
-    version: u32,
-    space: SpaceId,
-    session_id: u64,
-    created_ms: u64,
-    vector: [f32; VECTOR_DIM],
-    tombstoned: bool,
-) -> MemoryId {
-    use brain_metadata::tables::memory::flags;
-    let id = MemoryId::pack(0, slot, version);
-    let ns = brain_core::NamespaceId::SYSTEM;
-    let mut mem = MemoryMetadata::new_active(
-        id,
-        ns,
-        space,
-        SessionId::from(session_id),
-        id.slot(),
-        id.version(),
-        MemoryKind::Semantic,
-        [0u8; 16],
-        0.5,
-        0,
-        created_ms.saturating_mul(1_000_000),
-    );
-    if tombstoned {
-        mem.set_flag(flags::ACTIVE, false);
-    }
-    let space_bytes: [u8; 16] = space.into();
-    let wtxn = metadata.write_txn().expect("wtxn");
-    {
-        let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-        t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
-        let mut tl = wtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .expect("open timeline");
-        let key = space_timeline_key(
-            ns.raw(),
-            space_bytes,
-            created_ms.saturating_mul(1_000_000),
-            session_id,
-            id.raw().to_be_bytes(),
-        );
-        tl.insert(&key[..], &()).expect("insert timeline");
-        plant_vector(&wtxn, id, &vector);
-    }
-    wtxn.commit().expect("commit");
-    id
-}
-
-/// Seed a memory's ENCODE-time embedding where the live write path puts it:
-/// the by-id `memory_vectors` table, as a flat little-endian `f32` run.
-fn plant_vector(wtxn: &redb::WriteTransaction, id: MemoryId, vector: &[f32; VECTOR_DIM]) {
-    use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
-    let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
-    for f in vector {
-        bytes.extend_from_slice(&f.to_le_bytes());
-    }
-    let mut t = wtxn
-        .open_table(MEMORY_VECTORS_TABLE)
-        .expect("open memory_vectors");
-    t.insert(&id.to_be_bytes(), bytes.as_slice())
-        .expect("plant vector");
-}
-
-/// Register a space in the SPACES table with an explicit `memory_count`
-/// (the brute-force routing gate reads this).
-fn register_space(metadata: &mut MetadataDb, space: SpaceId, memory_count: u64) {
-    let space_bytes: [u8; 16] = space.into();
-    let mut meta = SpaceMetadata::new(0, String::new(), None);
-    meta.memory_count = memory_count;
-    let wtxn = metadata.write_txn().expect("wtxn");
-    {
-        let mut t = wtxn.open_table(SPACES_TABLE).expect("open spaces");
-        t.insert(
-            &space_key(brain_core::NamespaceId::SYSTEM.raw(), space_bytes),
-            &meta,
-        )
-        .expect("insert space");
-    }
-    wtxn.commit().expect("commit");
-}
-
-fn bruteforce_config(threshold: f32) -> SemanticRetrieverConfig {
-    SemanticRetrieverConfig {
-        similarity_threshold: threshold,
-        top_k: 10,
-        ..Default::default()
-    }
-}
-
-fn filters_for(space: SpaceId, sessions: Vec<u64>) -> SemanticRetrieverConfig {
-    let mut cfg = bruteforce_config(0.5);
-    cfg.filters = SemanticFiltersConfigSlot(SemanticFilters {
-        namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
-        space_ids: vec![space],
-        session_ids: sessions,
-        ..Default::default()
-    });
-    cfg
-}
 
 #[test]
 fn bruteforce_returns_planted_space_exact_topk() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
 
     let space_a = SpaceId::new();
     let space_b = SpaceId::new();
 
     // Space A (sparse, planted): three memories, distinct one-hot vectors.
     // Slot 10 == query; slots 11/12 orthogonal.
-    let id_match = plant_memory(&mut metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
-    plant_memory(&mut metadata, 11, 1, space_a, 0, 101, one_hot(1), false);
-    plant_memory(&mut metadata, 12, 1, space_a, 0, 102, one_hot(2), false);
-    register_space(&mut metadata, space_a, 3);
+    let id_match = plant_memory(&metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
+    plant_memory(&metadata, 11, 1, space_a, 0, 101, one_hot(1), false);
+    plant_memory(&metadata, 12, 1, space_a, 0, 102, one_hot(2), false);
+    register_space(&metadata, space_a, 3);
 
     // Space B (decoy-heavy): many memories at the exact query vector. If
     // the lane leaked across spaces these would flood the result.
     for slot in 100..200u64 {
-        plant_memory(&mut metadata, slot, 1, space_b, 0, 50, one_hot(0), false);
+        plant_memory(&metadata, slot, 1, space_b, 0, 50, one_hot(0), false);
     }
-    register_space(&mut metadata, space_b, 100);
-
-    // Empty arena (same-run: the mmap has nothing). The lane must resolve
-    // vectors from the redb artifact store planted above, not the arena.
-    let arena = EmptyArena;
+    register_space(&metadata, space_b, 100);
 
     // HNSW is empty (never built), so any non-empty result proves the
-    // brute-force lane ran, not the shared graph.
-    let retriever = build_retriever(metadata);
-    let cfg = filters_for(space_a, vec![]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
+    // exact-scan lane ran, not the shared graph.
+    let retriever = build_retriever(stores);
+    let result = retrieve_space(&retriever, &filters_for(space_a, vec![]), one_hot(0));
 
     // Exact recall: only space A's slot-10 clears the 0.5 threshold
     // (cosine 1.0); slots 11/12 are orthogonal; space B never scanned.
@@ -737,85 +1000,59 @@ fn bruteforce_returns_planted_space_exact_topk() {
 
 #[test]
 fn bruteforce_respects_threshold_on_nonsense_query() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let space_a = SpaceId::new();
-    plant_memory(&mut metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
-    plant_memory(&mut metadata, 11, 1, space_a, 0, 101, one_hot(1), false);
-    register_space(&mut metadata, space_a, 2);
+    plant_memory(&metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
+    plant_memory(&metadata, 11, 1, space_a, 0, 101, one_hot(1), false);
+    register_space(&metadata, space_a, 2);
 
-    let arena = EmptyArena;
-    let retriever = build_retriever(metadata);
-    let cfg = filters_for(space_a, vec![]);
+    let retriever = build_retriever(stores);
     // Orthogonal to every planted vector → cosine 0 everywhere. All
     // candidates resolve a vector, so the lane runs (no fallthrough) and
     // simply returns nothing above threshold.
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(50))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
+    let result = retrieve_space(&retriever, &filters_for(space_a, vec![]), one_hot(50));
     assert!(result.is_empty(), "no vector clears the 0.5 threshold");
 }
 
 #[test]
 fn bruteforce_session_filter_applies_inline() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let space_a = SpaceId::new();
     // Two memories, same vector, different sessions.
-    let id_s1 = plant_memory(&mut metadata, 10, 1, space_a, 1, 100, one_hot(0), false);
-    plant_memory(&mut metadata, 11, 1, space_a, 2, 101, one_hot(0), false);
-    register_space(&mut metadata, space_a, 2);
+    let id_s1 = plant_memory(&metadata, 10, 1, space_a, 1, 100, one_hot(0), false);
+    plant_memory(&metadata, 11, 1, space_a, 2, 101, one_hot(0), false);
+    register_space(&metadata, space_a, 2);
 
-    let arena = EmptyArena;
-    let retriever = build_retriever(metadata);
-    let cfg = filters_for(space_a, vec![1]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
+    let retriever = build_retriever(stores);
+    let result = retrieve_space(&retriever, &filters_for(space_a, vec![1]), one_hot(0));
     assert_eq!(result.len(), 1, "only session 1 survives the inline filter");
     assert_eq!(result[0].id, RankedItemId::Memory(id_s1));
 }
 
 #[test]
-fn bruteforce_falls_through_when_space_too_large() {
-    let (_dir, mut metadata) = fresh_metadata();
+fn a_space_too_large_to_scan_is_served_by_its_own_graph() {
+    let (_dir, stores, metadata) = fresh_metadata();
     let space_a = SpaceId::new();
-    let id = plant_memory(&mut metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
-    // memory_count above the cap → the lane must decline and fall through
-    // to the (empty) shared HNSW path, yielding no results.
-    register_space(&mut metadata, space_a, super::SPACE_BRUTEFORCE_MAX + 1);
-    let _ = id;
+    let id = plant_memory(&metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
+    // memory_count above the cap → the exact scan declines and the space is
+    // served by its own HNSW graph instead.
+    register_space(&metadata, space_a, super::SPACE_BRUTEFORCE_MAX + 1);
 
-    let arena = EmptyArena;
-    let retriever = build_retriever(metadata);
-    let cfg = filters_for(space_a, vec![]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
-    // Shared HNSW is empty, so fallthrough yields nothing — proving the
-    // large-space gate declined the brute-force scan.
-    assert!(
-        result.is_empty(),
-        "oversized space falls through to shared HNSW"
+    let retriever = build_retriever(stores);
+    let result = retrieve_space(&retriever, &filters_for(space_a, vec![]), one_hot(0));
+    // The shared HNSW is empty, so the hit can only have come from the
+    // space's own graph.
+    assert_eq!(
+        result.len(),
+        1,
+        "the space's own graph serves the oversized space"
     );
+    assert_eq!(result[0].id, RankedItemId::Memory(id));
 }
 
 // ---------------------------------------------------------------------------
-// Bug #6: same-run encodes resolve via the artifact store, and an
-// unresolvable brute-force lane falls through to the shared HNSW.
+// Same-run encodes resolve via the artifact store, and an unresolvable
+// exact-scan lane falls through to the shared HNSW.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -825,22 +1062,13 @@ fn bruteforce_resolves_same_run_encodes_via_artifact_store() {
     // populated solely by WAL recovery on restart). A space-scoped RECALL
     // must still find them — the lane resolves from the artifact store, not
     // the empty arena.
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    let id = plant_memory(&mut metadata, 10, 1, space, 0, 100, one_hot(0), false);
-    register_space(&mut metadata, space, 1);
+    let id = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
+    register_space(&metadata, space, 1);
 
-    let arena = EmptyArena; // arena has nothing — same-run encode
-    let retriever = build_retriever(metadata);
-    let cfg = filters_for(space, vec![]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
+    let retriever = build_retriever(stores);
+    let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
 
     assert_eq!(result.len(), 1, "same-run encode must be recalled");
     assert_eq!(result[0].id, RankedItemId::Memory(id));
@@ -852,47 +1080,13 @@ fn bruteforce_falls_through_when_no_vector_resolves() {
     // artifact vector is absent (artifact store momentarily behind the
     // index). The lane must decline (return None) so the shared HNSW —
     // which carries the live vector — serves the query.
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
-    let id = MemoryId::pack(0, 10, 1);
 
     // Timeline row + metadata row, but DELIBERATELY no artifact vector.
-    {
-        let ns = brain_core::NamespaceId::SYSTEM;
-        let mem = MemoryMetadata::new_active(
-            id,
-            ns,
-            space,
-            SessionId::from(0),
-            id.slot(),
-            id.version(),
-            MemoryKind::Semantic,
-            [0u8; 16],
-            0.5,
-            0,
-            100 * 1_000_000,
-        );
-        let space_bytes: [u8; 16] = space.into();
-        let wtxn = metadata.write_txn().expect("wtxn");
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-            t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
-            let mut tl = wtxn
-                .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                .expect("open timeline");
-            let key = space_timeline_key(
-                ns.raw(),
-                space_bytes,
-                100 * 1_000_000,
-                0,
-                id.raw().to_be_bytes(),
-            );
-            tl.insert(&key[..], &()).expect("insert timeline");
-        }
-        wtxn.commit().expect("commit");
-    }
-    register_space(&mut metadata, space, 1);
+    let id = plant_row_only(&metadata, 10, space, 100);
+    register_space(&metadata, space, 1);
 
     // The shared HNSW DOES carry the live vector.
     writer.insert(id, &one_hot(0)).expect("insert hnsw");
@@ -901,86 +1095,79 @@ fn bruteforce_falls_through_when_no_vector_resolves() {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
-    let arena = EmptyArena;
-    let cfg = filters_for(space, vec![]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
+    let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
 
     // Fallthrough reached the shared HNSW, which returned the live hit.
     assert_eq!(result.len(), 1, "fallthrough must serve via shared HNSW");
     assert_eq!(result[0].id, RankedItemId::Memory(id));
 }
 
+/// `include_tombstoned` does not widen a read scoped to a single space.
+///
+/// Both single-space lanes enumerate the space's own timeline, and a FORGET
+/// removes a memory's timeline row, so a forgotten memory is outside what the
+/// space lists and neither lane can reach it. The same planted space is read
+/// twice — once small enough for the exact scan, once large enough that its
+/// own graph serves it — under both settings of the flag, and the lane that
+/// served is pinned, so the test fails if either lane admits the forgotten row
+/// or if routing stops exercising both.
 #[test]
-fn bruteforce_excludes_tombstoned_but_admits_when_requested() {
-    // Bug #7 in the brute-force lane: a soft-tombstoned memory must not
-    // surface by default, but must when include_tombstoned is set.
-    let (_dir, mut metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    let live = plant_memory(&mut metadata, 10, 1, space, 0, 100, one_hot(0), false);
-    let dead = plant_memory(&mut metadata, 11, 1, space, 0, 101, one_hot(0), true);
-    register_space(&mut metadata, space, 2);
+fn include_tombstoned_never_widens_a_single_space_read() {
+    for rows in [2u64, super::SPACE_BRUTEFORCE_MAX + 1] {
+        for requested in [false, true] {
+            let (_dir, stores, metadata) = fresh_metadata();
+            let space = SpaceId::new();
+            // Both at the exact cue, so only the tombstone gate can separate
+            // them.
+            let live = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
+            let dead = plant_memory(&metadata, 11, 1, space, 0, 101, one_hot(0), true);
+            register_space(&metadata, space, rows);
+            let retriever = build_retriever(stores);
 
-    let arena = EmptyArena;
-    let retriever = build_retriever(metadata);
+            let mut cfg = filters_for(space, vec![]);
+            let SemanticFiltersConfigSlot(ref mut f) = cfg.filters;
+            f.include_tombstoned = requested;
 
-    // Default: tombstoned excluded.
-    let cfg = filters_for(space, vec![]);
-    let result = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg,
-            Some(&arena),
-        )
-        .expect("retrieve");
-    let ids: Vec<RankedItemId> = result.iter().map(|r| r.id).collect();
-    assert!(
-        ids.contains(&RankedItemId::Memory(live)),
-        "live must surface"
-    );
-    assert!(
-        !ids.contains(&RankedItemId::Memory(dead)),
-        "tombstoned must be excluded by default"
-    );
+            let found = ids(&retrieve_space(&retriever, &cfg, one_hot(0)));
 
-    // include_tombstoned: both surface.
-    let mut cfg2 = filters_for(space, vec![]);
-    let SemanticFiltersConfigSlot(ref mut f) = cfg2.filters;
-    f.include_tombstoned = true;
-    let result2 = retriever
-        .retrieve(
-            &SemanticQuery::Vector(Box::new(one_hot(0))),
-            SemanticScope::Memory,
-            &cfg2,
-            Some(&arena),
-        )
-        .expect("retrieve");
-    let ids2: Vec<RankedItemId> = result2.iter().map(|r| r.id).collect();
-    assert!(ids2.contains(&RankedItemId::Memory(live)));
-    assert!(
-        ids2.contains(&RankedItemId::Memory(dead)),
-        "tombstoned admitted when requested"
-    );
+            let graph = retriever.space_graph_nodes(ns(), space.into());
+            if rows <= super::SPACE_BRUTEFORCE_MAX {
+                assert_eq!(
+                    graph, None,
+                    "a space at or below the cap is exact-scanned, holding no graph"
+                );
+            } else {
+                assert_eq!(
+                    graph,
+                    Some(2),
+                    "a space past the cap is served by its own graph"
+                );
+            }
+            assert!(
+                found.contains(&live),
+                "the live memory must surface ({rows} rows, include_tombstoned={requested}): {found:?}"
+            );
+            assert!(
+                !found.contains(&dead),
+                "a forgotten memory is outside a single-space read ({rows} rows, include_tombstoned={requested}): {found:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Bug #7: the shared-HNSW lane excludes tombstoned rows at source, so live
-// matches sitting below tombstoned candidates in the ef window are not
-// starved. With include_tombstoned=true the tombstoned rows are admitted.
+// The shared-HNSW lane excludes tombstoned rows at source, so live matches
+// sitting below tombstoned candidates in the ef window are not starved. With
+// include_tombstoned=true the tombstoned rows are admitted — the lane serves
+// namespace-wide reads, where the shared graph still carries a forgotten
+// memory's node.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
-    let (_dir, mut metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
     let space = SpaceId::new();
 
@@ -992,14 +1179,14 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
     for slot in 1..=3u64 {
         let id = MemoryId::pack(0, slot, 1);
         writer.insert(id, &one_hot(0)).expect("insert live");
-        write_memory_row(&mut metadata, id, space, MemoryKind::Episodic, slot);
+        write_memory_row(&metadata, id, space, MemoryKind::Episodic, slot);
         live_ids.push(id);
     }
     let mut dead_ids = Vec::new();
     for slot in 10..=12u64 {
         let id = MemoryId::pack(0, slot, 1);
         writer.insert(id, &one_hot(0)).expect("insert dead");
-        write_tombstoned_row(&mut metadata, id, space, MemoryKind::Episodic, slot);
+        write_tombstoned_row(&metadata, id, space, MemoryKind::Episodic, slot);
         dead_ids.push(id);
     }
 
@@ -1007,13 +1194,13 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(embedder, reader, None, Arc::new(metadata));
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
     // Default RECALL: tombstoned excluded. Use a namespace-only filter (no
-    // space scope) so the shared-HNSW lane runs, not the brute-force lane.
+    // space scope) so the shared-HNSW lane runs, not a single-space lane.
     let cfg = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
+            namespace_id: ns(),
             ..Default::default()
         }),
         top_k: 3,
@@ -1027,25 +1214,23 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
             None,
         )
         .expect("retrieve");
-    let ids: Vec<MemoryId> = result
-        .iter()
-        .filter_map(|r| match r.id {
-            RankedItemId::Memory(id) => Some(id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ids.len(), 3, "top_k live rows, none starved by tombstoned");
+    let found = ids(&result);
+    assert_eq!(
+        found.len(),
+        3,
+        "top_k live rows, none starved by tombstoned"
+    );
     for id in &live_ids {
-        assert!(ids.contains(id), "live {id:?} must be present");
+        assert!(found.contains(id), "live {id:?} must be present");
     }
     for id in &dead_ids {
-        assert!(!ids.contains(id), "tombstoned {id:?} must be excluded");
+        assert!(!found.contains(id), "tombstoned {id:?} must be excluded");
     }
 
     // include_tombstoned: tombstoned admitted.
     let cfg2 = SemanticRetrieverConfig {
         filters: SemanticFiltersConfigSlot(SemanticFilters {
-            namespace_id: brain_core::NamespaceId::SYSTEM.raw(),
+            namespace_id: ns(),
             include_tombstoned: true,
             ..Default::default()
         }),
@@ -1060,16 +1245,453 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
             None,
         )
         .expect("retrieve");
-    let ids2: Vec<MemoryId> = result2
-        .iter()
-        .filter_map(|r| match r.id {
-            RankedItemId::Memory(id) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let found2 = ids(&result2);
     for id in dead_ids.iter().chain(live_ids.iter()) {
-        assert!(ids2.contains(id), "{id:?} admitted with include_tombstoned");
+        assert!(
+            found2.contains(id),
+            "{id:?} admitted with include_tombstoned"
+        );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-space HNSW lane: routing, the build's home, and coverage.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_space_over_the_threshold_is_served_by_its_own_graph() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    for slot in 1..=5usize {
+        plant_space_memory(
+            &metadata,
+            slot as u64,
+            space,
+            slot as u64,
+            one_hot(slot),
+            false,
+        );
+    }
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores, one_hot(1));
+    let config = space_config(space);
+
+    retrieve_space(&retriever, &config, one_hot(1));
+    warm(&retriever);
+    let result = retrieve_space(&retriever, &config, one_hot(1));
+
+    assert_eq!(
+        result[0].id,
+        RankedItemId::Memory(MemoryId::pack(0, 1, 1)),
+        "the space's own graph must rank the exact match first"
+    );
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        Some(5),
+        "every row the space's timeline lists must be in its graph"
+    );
+}
+
+/// The recall the lane actually delivers, against an exhaustive scan of
+/// the same space. `graded` makes the exhaustive top-10 the ten lowest
+/// `n`, so the truth set needs no second scan to compute. The walk is
+/// approximate, so the bar is a recall floor plus an exact top-1 — not an
+/// identity assertion, which would pass on one layer seeding and fail on
+/// the next.
+#[test]
+fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    for n in 1..=200usize {
+        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
+    }
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+
+    assert!(
+        retrieve_space(&retriever, &config, graded(0)).is_empty(),
+        "the first query marks the space; it does not build it"
+    );
+    assert_eq!(
+        warm(&retriever),
+        200,
+        "the warm pass folds every row the space's timeline lists"
+    );
+
+    let result = retrieve_space(&retriever, &config, graded(0));
+
+    assert_eq!(result.len(), 10, "the lane must fill top_k");
+    let truth: std::collections::HashSet<MemoryId> =
+        (1..=10).map(|n| MemoryId::pack(0, n, 1)).collect();
+    let found = ids(&result);
+    let hit = found.iter().filter(|id| truth.contains(id)).count();
+    let recall = hit as f32 / truth.len() as f32;
+    println!("per-space graph recall@10 over a 200-row space: {recall:.3}");
+    assert!(
+        recall >= 0.9,
+        "recall@10 against an exhaustive scan was {recall:.3}, found {found:?}"
+    );
+    assert_eq!(
+        found[0],
+        MemoryId::pack(0, 1, 1),
+        "the nearest row must rank first"
+    );
+    assert!(
+        result.windows(2).all(|pair| pair[0].score >= pair[1].score),
+        "similarity must be non-increasing: {result:?}"
+    );
+}
+
+#[test]
+fn a_space_under_the_threshold_still_takes_brute_force() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let top = plant_space_memory(&metadata, 1, space, 1, one_hot(1), false);
+    plant_space_memory(&metadata, 2, space, 2, one_hot(2), false);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX);
+    let retriever = build_retriever_for_query(stores, one_hot(1));
+
+    let result = retrieve_space(&retriever, &space_config(space), one_hot(1));
+
+    assert_eq!(result[0].id, RankedItemId::Memory(top));
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        None,
+        "a space at or below the exact-scan cap must hold no graph"
+    );
+}
+
+/// The build belongs to the warm pass, not to a caller. A space with more
+/// rows outstanding than a query absorbs is served by the shared graph —
+/// empty here — however many times it is queried, and a part-folded graph
+/// never answers as if it covered the space.
+#[test]
+fn a_cold_space_is_built_by_the_warm_pass_not_by_its_queries() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let rows = super::SPACE_GRAPH_WARM_BUDGET + super::SPACE_GRAPH_CATCHUP_MAX + 1;
+    for n in 1..=rows {
+        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
+    }
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+
+    for n in 1..=3 {
+        assert!(
+            retrieve_space(&retriever, &config, graded(0)).is_empty(),
+            "query {n} must not build the space's graph"
+        );
+    }
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        Some(0),
+        "the space holds an empty graph, waiting on the warm pass"
+    );
+
+    assert_eq!(
+        warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET),
+        super::SPACE_GRAPH_WARM_BUDGET,
+        "one warm call folds exactly its budget"
+    );
+    assert!(
+        retrieve_space(&retriever, &config, graded(0)).is_empty(),
+        "a graph that does not cover its space must not answer"
+    );
+
+    warm(&retriever);
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        Some(rows),
+        "the warm pass covers the space"
+    );
+    assert_eq!(
+        found.first(),
+        Some(&MemoryId::pack(0, 1, 1)),
+        "the covered graph ranks the nearest row first: {found:?}"
+    );
+}
+
+/// A write that lands behind where the warm pass had reached is folded in
+/// like any other. The warm pass resumes from a cursor, so a row whose
+/// timeline key sorts before it would otherwise be skipped forever; the
+/// coverage proof scans the whole timeline and sends the space back to the
+/// start. A backdated write, a clock step, and a restored row all look like
+/// this.
+#[test]
+fn a_write_behind_the_warm_cursor_is_folded_in() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    // Wide enough that one warm call leaves the cursor partway through.
+    let ahead = super::SPACE_GRAPH_WARM_BUDGET + 4;
+    for n in 1..=ahead {
+        plant_space_memory(&metadata, n as u64, space, 100 + n as u64, graded(n), false);
+    }
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let config = space_config(space);
+
+    retrieve_space(&retriever, &config, graded(0));
+    assert_eq!(
+        warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET),
+        super::SPACE_GRAPH_WARM_BUDGET,
+        "the cursor is left partway through the space"
+    );
+
+    // More rows than a query's catch-up absorbs, every one timestamped
+    // before the cursor.
+    let behind = super::SPACE_GRAPH_CATCHUP_MAX + 1;
+    for n in 1..=behind {
+        plant_space_memory(
+            &metadata,
+            (ahead + n) as u64,
+            space,
+            n as u64,
+            graded(ahead + n),
+            false,
+        );
+    }
+
+    assert!(
+        retrieve_space(&retriever, &config, graded(0)).is_empty(),
+        "the space is uncovered again, so it must not be read"
+    );
+    warm(&retriever);
+
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        Some(ahead + behind),
+        "every row the timeline lists must be folded, including those behind the cursor"
+    );
+    assert!(
+        !retrieve_space(&retriever, &config, graded(0)).is_empty(),
+        "a covered graph must serve the query"
+    );
+}
+
+#[test]
+fn a_space_graph_never_surfaces_a_forgotten_memory() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    for n in 1..=4u64 {
+        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
+    }
+    // Its vector is the query itself, so only the tombstone can keep it
+    // out of the result.
+    let dead = plant_space_memory(&metadata, 5, space, 5, graded(0), true);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+
+    retrieve_space(&retriever, &config, graded(0));
+    warm(&retriever);
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+
+    assert!(
+        !found.contains(&dead),
+        "a forgotten memory must not surface: {found:?}"
+    );
+    for n in 1..=4 {
+        assert!(
+            found.contains(&MemoryId::pack(0, n, 1)),
+            "live row {n} missing from {found:?}"
+        );
+    }
+}
+
+/// A memory written after the graph already covered the space is absorbed by
+/// the next query's catch-up, so no write is ever invisible to the lane.
+#[test]
+fn a_write_after_the_graph_completed_is_folded_in() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    for n in 1..=3u64 {
+        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
+    }
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let config = space_config(space);
+    assert!(!retrieve_space(&retriever, &config, graded(0)).is_empty());
+
+    let late = plant_space_memory(&metadata, 4, space, 4, graded(0), false);
+
+    let result = retrieve_space(&retriever, &config, graded(0));
+    assert_eq!(
+        result[0].id,
+        RankedItemId::Memory(late),
+        "the later write must rank first on its own vector"
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(4));
+}
+
+/// The space's own graph applies the same HyPE union the shared and
+/// exact-scan lanes apply, so a memory the cue matches only through a
+/// generated question still joins the lane.
+#[test]
+fn a_space_graph_unions_hype_hits() {
+    use brain_index::entity_hnsw::EntityHnswParams;
+    use brain_index::hype_hnsw::HypeHnswIndex;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    // Its own vector is orthogonal to the cue, so at a 0.3 threshold the
+    // direct lane cannot reach it; only a question-vector hit can.
+    let bridged = plant_space_memory(&metadata, 1, space, 1, one_hot(7), false);
+    plant_space_memory(&metadata, 2, space, 2, graded(40), false);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let mut config = space_config(space);
+    config.similarity_threshold = 0.3;
+
+    let unbridged = build_retriever_for_query(stores.clone(), graded(0));
+    assert!(
+        !ids(&retrieve_space(&unbridged, &config, graded(0))).contains(&bridged),
+        "the direct lane must not reach an orthogonal memory on its own"
+    );
+
+    let mut hype = HypeHnswIndex::new(EntityHnswParams::default()).unwrap();
+    hype.insert(bridged, &graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_hype_index(Arc::new(parking_lot::RwLock::new(hype)));
+
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+
+    assert!(
+        found.contains(&bridged),
+        "a question-bridge hit must join the space lane: {found:?}"
+    );
+    assert!(
+        found.contains(&MemoryId::pack(0, 2, 1)),
+        "the direct hit must survive the union: {found:?}"
+    );
+}
+
+#[test]
+fn a_space_beyond_the_node_budget_keeps_the_shared_path() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    for n in 1..=3u64 {
+        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
+    }
+    register_space(&metadata, space, super::space_hnsw_max_nodes() as u64 + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+
+    assert!(
+        retrieve_space(&retriever, &space_config(space), graded(0)).is_empty(),
+        "a space past the resident node budget must fall through"
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+}
+
+/// A space that can never hold a graph takes none of the budget from the
+/// spaces that can: it is refused before any resident graph is considered
+/// for eviction.
+#[test]
+fn a_space_beyond_the_node_budget_evicts_nobody() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let served = SpaceId::new();
+    plant_space_memory(&metadata, 1, served, 1, graded(1), false);
+    register_space(&metadata, served, super::SPACE_BRUTEFORCE_MAX + 1);
+    let huge = SpaceId::new();
+    plant_space_memory(&metadata, 2, huge, 1, graded(2), false);
+    register_space(&metadata, huge, super::space_hnsw_max_nodes() as u64 + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    retrieve_space(&retriever, &space_config(served), graded(0));
+    assert_eq!(retriever.space_graph_nodes(ns(), served.into()), Some(1));
+
+    retrieve_space(&retriever, &space_config(huge), graded(0));
+
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), served.into()),
+        Some(1),
+        "the refused space must leave the resident graph standing"
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), huge.into()), None);
+}
+
+/// The resident graphs are bounded by space count, and the space that
+/// went longest without a query is the one dropped.
+#[test]
+fn the_least_recently_queried_space_is_the_one_evicted() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let spaces: Vec<SpaceId> = (0..=super::SPACE_HNSW_MAX_SPACES)
+        .map(|_| SpaceId::new())
+        .collect();
+    for (n, space) in spaces.iter().enumerate() {
+        plant_space_memory(&metadata, n as u64 + 1, *space, 1, graded(n + 1), false);
+        register_space(&metadata, *space, super::SPACE_BRUTEFORCE_MAX + 1);
+    }
+    let retriever = build_retriever_for_query(stores, graded(0));
+
+    // Fill the cache, then query every space but the first again, so the
+    // first is the one that went longest without a query.
+    for space in &spaces[..super::SPACE_HNSW_MAX_SPACES] {
+        retrieve_space(&retriever, &space_config(*space), graded(0));
+    }
+    for space in &spaces[1..super::SPACE_HNSW_MAX_SPACES] {
+        retrieve_space(&retriever, &space_config(*space), graded(0));
+    }
+    // The extra space needs a slot.
+    retrieve_space(
+        &retriever,
+        &space_config(spaces[super::SPACE_HNSW_MAX_SPACES]),
+        graded(0),
+    );
+
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), spaces[0].into()),
+        None,
+        "the longest-idle space must be the one dropped"
+    );
+    for space in &spaces[1..] {
+        assert_eq!(
+            retriever.space_graph_nodes(ns(), (*space).into()),
+            Some(1),
+            "a recently queried space must keep its graph"
+        );
+    }
+}
+
+/// A row the artifact store has no vector for leaves the graph short of
+/// the space, so the lane declines rather than answer from a partial
+/// graph — and picks the row up once its vector lands.
+#[test]
+fn a_row_without_a_stored_vector_declines_the_lane() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    plant_space_memory(&metadata, 1, space, 1, graded(1), false);
+    let late = plant_row_only(&metadata, 2, space, 2);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let config = space_config(space);
+
+    assert!(
+        retrieve_space(&retriever, &config, graded(0)).is_empty(),
+        "a graph that cannot cover the space must not be read"
+    );
+    assert_eq!(
+        retriever.space_graph_nodes(ns(), space.into()),
+        Some(1),
+        "the row that has a vector is folded; the vectorless row leaves the space uncovered"
+    );
+    assert_eq!(
+        warm(&retriever),
+        0,
+        "the warm pass cannot fold a row with no stored vector either"
+    );
+
+    let wtxn = metadata.write_txn().unwrap();
+    plant_vector(&wtxn, late, &graded(0));
+    wtxn.commit().unwrap();
+
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+    assert_eq!(
+        found.first(),
+        Some(&late),
+        "the row must join the graph once its vector lands: {found:?}"
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,7 +1712,7 @@ fn stored_vec() -> [f32; VECTOR_DIM] {
 
 #[test]
 fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
-    let (_dir, metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let id = MemoryId::pack(0, 1, 0);
     // Persist the exact ENCODE-time vector by id (the `memory_vectors` row,
     // which `get_artifact_vector` resolves). No TEXTS row is written, so the
@@ -1098,11 +1720,15 @@ fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
     // to read anyway, and would return `one_hot(0)` if it fell through.
     {
         let wtxn = metadata.write_txn().expect("wtxn");
+        plant_bare_row(&wtxn, id);
         plant_vector(&wtxn, id, &stored_vec());
         wtxn.commit().expect("commit");
     }
-    let retriever = build_retriever(metadata);
-    let got = retriever.vector_for(id).expect("vector resolves by id");
+    let retriever = build_retriever(stores);
+    let got = retriever
+        .vector_for(id)
+        .expect("a stored vector that opens is not a refusal")
+        .expect("vector resolves by id");
     assert_eq!(
         got,
         stored_vec(),
@@ -1118,23 +1744,52 @@ fn vector_for_resolves_stored_vector_by_id_not_by_embedding() {
 #[test]
 fn vector_for_falls_back_to_embedding_when_artifact_absent() {
     use brain_metadata::tables::text::TEXTS_TABLE;
-    let (_dir, metadata) = fresh_metadata();
+    let (_dir, stores, metadata) = fresh_metadata();
     let id = MemoryId::pack(0, 2, 0);
-    // No artifact vector for this id — only a TEXTS row. This is the
-    // fresh-this-run miss: the by-id store has nothing yet, so vector_for
-    // reconstructs from the stored text via the embedder.
+    // No artifact vector for this id — only a memory row and its text. This
+    // is the fresh-this-run miss: the by-id store has nothing yet, so
+    // vector_for reconstructs from the stored text via the embedder.
+    //
+    // The row is part of the fixture now, not scenery: a text is sealed under
+    // its memory's own subject, and the row is the only thing that names it.
     {
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
         let wtxn = metadata.write_txn().expect("wtxn");
         {
-            let mut t = wtxn.open_table(TEXTS_TABLE).expect("open texts");
-            t.insert(&id.to_be_bytes(), b"some passage".as_slice())
-                .expect("insert text");
+            let mut m = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
+            m.insert(
+                &id.to_be_bytes(),
+                MemoryMetadata::new_active(
+                    id,
+                    brain_core::NamespaceId::SYSTEM,
+                    brain_core::SpaceId::from([0u8; 16]),
+                    brain_core::SessionId::from(0),
+                    id.slot(),
+                    id.version(),
+                    None,
+                    brain_core::TrustTier::Observed,
+                    brain_core::MemoryKind::Episodic,
+                    [0u8; 16],
+                    0.5,
+                    12,
+                    1_000,
+                ),
+            )
+            .expect("insert row");
         }
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+            id,
+            b"some passage",
+        )
+        .expect("insert text");
         wtxn.commit().expect("commit");
     }
-    let retriever = build_retriever(metadata);
+    let retriever = build_retriever(stores);
     let got = retriever
         .vector_for(id)
+        .expect("a text that opens is not a refusal")
         .expect("vector resolves via fallback");
     assert_eq!(
         got,
@@ -1144,15 +1799,47 @@ fn vector_for_falls_back_to_embedding_when_artifact_absent() {
 }
 
 #[test]
-fn vector_for_returns_none_when_neither_artifact_nor_text_present() {
-    let (_dir, metadata) = fresh_metadata();
-    let retriever = build_retriever(metadata);
+fn an_absent_vector_answers_absent_and_an_unopenable_one_answers_refused() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    // A row whose vector was sealed under key material this store does not
+    // hold: the payload IS there and will not open, which is what a destroyed
+    // subject key looks like to a reader.
+    let sealed_elsewhere = MemoryId::pack(0, 8, 0);
+    {
+        let wtxn = metadata.write_txn().expect("wtxn");
+        plant_bare_row(&wtxn, sealed_elsewhere);
+        let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
+        for f in &stored_vec() {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        brain_metadata::tables::memory_payload::put_vector_self_scoped(
+            &wtxn,
+            Some(&brain_metadata::tables::entity_mention::InMemoryEntityKeys::new([0xA5; 32])),
+            sealed_elsewhere,
+            &bytes,
+        )
+        .expect("plant a vector under foreign key material");
+        wtxn.commit().expect("commit");
+    }
+    let retriever = build_retriever(stores);
+
     // An id with no artifact vector and no TEXTS row: nothing to resolve or
-    // embed, so the candidate keeps its structural graph score (caller's
-    // decision) rather than a fabricated vector.
+    // embed. That is an ABSENCE, and the caller decides what an unscored
+    // candidate is worth.
     assert!(
-        retriever.vector_for(MemoryId::pack(0, 9, 0)).is_none(),
-        "no by-id vector and no text ⇒ None",
+        matches!(retriever.vector_for(MemoryId::pack(0, 9, 0)), Ok(None)),
+        "no by-id vector and no text is an absence",
+    );
+
+    // The sealed-elsewhere row is the other answer, and the distinction is
+    // the property: a reader that returned `Ok(None)` for both would make a
+    // sealed embedding indistinguishable from one that was never written.
+    assert!(
+        matches!(
+            retriever.vector_for(sealed_elsewhere),
+            Err(SemanticError::PayloadUnreadable)
+        ),
+        "a vector that is there and will not open is a refusal the caller can see",
     );
 }
 
@@ -1178,32 +1865,36 @@ fn statement_wall_fixture() -> (
     use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
     use parking_lot::RwLock;
 
-    let (dir, metadata) = fresh_metadata();
+    let (dir, stores, _system) = fresh_metadata();
     let my_ns = brain_core::NamespaceId::from(7u32);
     let foreign_ns = brain_core::NamespaceId::from(9u32);
     let my_space = SpaceId::from([0xA1; 16]);
+    // Each row lands in its OWN namespace's store, as the write path puts it.
+    // The foreign row is therefore in a different file, and the lane reaches
+    // it only by resolving the wrong namespace.
     let scopes = [
         brain_metadata::RowScope::from_bytes(my_ns.raw(), my_space.into()),
         brain_metadata::RowScope::from_bytes(my_ns.raw(), [0xB2; 16]),
         brain_metadata::RowScope::from_bytes(foreign_ns.raw(), my_space.into()),
     ];
 
-    let wtxn = metadata.write_txn().unwrap();
-    let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
-        &wtxn,
-        DeclScope::base("test"),
-        "joined",
-        0,
-        1,
-    )
-    .unwrap();
     let mut ids = Vec::new();
     for scope in scopes {
-        let subject = EntityId::new();
-        brain_metadata::entity::ops::entity_put(
+        let store = store_for(&stores, scope.namespace().raw());
+        let wtxn = store.write_txn().unwrap();
+        let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
             &wtxn,
+            DeclScope::base("test"),
+            "joined",
+            0,
+            1,
+        )
+        .unwrap();
+        let subject = EntityId::new();
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope,
-            SessionId::DEFAULT,
             &Entity::new_active(
                 subject,
                 EntityType::PERSON_ID,
@@ -1211,6 +1902,10 @@ fn statement_wall_fixture() -> (
                 "Diego".into(),
                 1,
             ),
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            1,
         )
         .unwrap();
         let st = Statement::new_root(
@@ -1219,6 +1914,9 @@ fn statement_wall_fixture() -> (
             SubjectRef::Entity(subject),
             pid,
             StatementObject::Value(StatementValue::Text("billing team".into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             brain_core::ExtractorId::from(0),
@@ -1227,9 +1925,9 @@ fn statement_wall_fixture() -> (
         );
         brain_metadata::statement::crud::statement_create(&wtxn, scope, SessionId::DEFAULT, &st, 1)
             .unwrap();
+        wtxn.commit().unwrap();
         ids.push(st.id);
     }
-    wtxn.commit().unwrap();
 
     let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
     for id in &ids {
@@ -1240,12 +1938,8 @@ fn statement_wall_fixture() -> (
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever = BrainSemanticRetriever::new(
-        embedder,
-        reader,
-        Some(Arc::new(RwLock::new(index))),
-        Arc::new(metadata),
-    );
+    let retriever =
+        BrainSemanticRetriever::new(embedder, reader, Some(Arc::new(RwLock::new(index))), stores);
     (dir, retriever, my_ns, my_space, [ids[0], ids[1], ids[2]])
 }
 
@@ -1296,6 +1990,204 @@ fn statement_lane_namespace_wide_never_crosses_namespaces() {
         !hits.contains(&foreign),
         "a foreign namespace never surfaces"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Statement lane session scope.
+// ---------------------------------------------------------------------------
+
+/// Three statements that embed identically, in ONE `(namespace, space)` scope,
+/// in sessions 7, 9 and the default (0). The lane sees one indistinguishable
+/// vector per statement — the statement HNSW is shard-global and carries no
+/// session — so only the metadata rows' session column can narrow the result.
+/// Each carries a distinct object: `statement_create` collapses a
+/// byte-identical repeat of an active `(subject, predicate, object)` into the
+/// existing row, which would leave the fixture with one statement.
+fn statement_session_fixture() -> (
+    TempDir,
+    BrainSemanticRetriever,
+    brain_core::NamespaceId,
+    SpaceId,
+    [brain_core::StatementId; 3],
+) {
+    use brain_core::{
+        Entity, EntityId, EntityType, EvidenceRef, Statement, StatementKind, StatementObject,
+        StatementValue, SubjectRef,
+    };
+    use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
+    use parking_lot::RwLock;
+
+    let (dir, stores, _system) = fresh_metadata();
+    let my_ns = brain_core::NamespaceId::from(7u32);
+    let my_space = SpaceId::from([0xA1; 16]);
+    let scope = brain_metadata::RowScope::from_bytes(my_ns.raw(), my_space.into());
+
+    // The rows belong to namespace 7, so they are written to namespace 7's
+    // own store — the file the lane resolves for a query in that namespace.
+    let metadata = store_for(&stores, my_ns.raw());
+    let wtxn = metadata.write_txn().unwrap();
+    let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
+        &wtxn,
+        DeclScope::base("test"),
+        "joined",
+        0,
+        1,
+    )
+    .unwrap();
+    let subject = EntityId::new();
+    brain_metadata::entity::ops::entity_put_named(
+        &wtxn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        scope,
+        &Entity::new_active(
+            subject,
+            EntityType::PERSON_ID,
+            "Diego".into(),
+            "Diego".into(),
+            1,
+        ),
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        SessionId::DEFAULT,
+        brain_core::MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    for (session, team) in [(7u64, "billing"), (9u64, "platform"), (0u64, "infra")] {
+        let st = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            pid,
+            StatementObject::Value(StatementValue::Text(format!("{team} team"))),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            brain_core::ExtractorId::from(0),
+            1,
+            1,
+        );
+        brain_metadata::statement::crud::statement_create(
+            &wtxn,
+            scope,
+            SessionId::from(session),
+            &st,
+            1,
+        )
+        .unwrap();
+        ids.push(st.id);
+    }
+    wtxn.commit().unwrap();
+
+    let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+    for id in &ids {
+        index.insert(*id, &one_hot(0)).unwrap();
+    }
+    let (reader, _writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new");
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: one_hot(0),
+        fingerprint: [0u8; 16],
+    });
+    let retriever =
+        BrainSemanticRetriever::new(embedder, reader, Some(Arc::new(RwLock::new(index))), stores);
+    (dir, retriever, my_ns, my_space, [ids[0], ids[1], ids[2]])
+}
+
+fn statement_hits_in_sessions(
+    retriever: &BrainSemanticRetriever,
+    namespace: brain_core::NamespaceId,
+    space_ids: Vec<SpaceId>,
+    session_ids: Vec<u64>,
+) -> Vec<brain_core::StatementId> {
+    let cfg = SemanticRetrieverConfig {
+        top_k: 10,
+        similarity_threshold: 0.0,
+        filters: SemanticFiltersConfigSlot(SemanticFilters {
+            namespace_id: namespace.raw(),
+            space_ids,
+            session_ids,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    retriever
+        .retrieve(
+            &SemanticQuery::Vector(Box::new(one_hot(0))),
+            SemanticScope::Statement,
+            &cfg,
+            None,
+        )
+        .expect("retrieve")
+        .into_iter()
+        .map(|r| match r.id {
+            RankedItemId::Statement(id) => id,
+            other => panic!("statement lane returned {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn statement_lane_narrows_to_the_named_session() {
+    let (_dir, retriever, ns, space, [s7, s9, s0]) = statement_session_fixture();
+    assert_eq!(
+        statement_hits_in_sessions(&retriever, ns, vec![space], vec![7]),
+        vec![s7],
+        "only the named session's statement is returned"
+    );
+    assert_eq!(
+        statement_hits_in_sessions(&retriever, ns, vec![space], vec![9]),
+        vec![s9]
+    );
+    let both = statement_hits_in_sessions(&retriever, ns, vec![space], vec![7, 9]);
+    assert_eq!(both.len(), 2, "two sessions named: {both:?}");
+    assert!(both.contains(&s7) && both.contains(&s9));
+    assert!(!both.contains(&s0), "a session nobody named never surfaces");
+}
+
+#[test]
+fn statement_lane_default_session_is_selectable_not_a_wildcard() {
+    let (_dir, retriever, ns, space, [s7, s9, s0]) = statement_session_fixture();
+    // Session 0 means "the statement carries no session" — a selectable value.
+    assert_eq!(
+        statement_hits_in_sessions(&retriever, ns, vec![space], vec![0]),
+        vec![s0],
+        "naming session 0 selects only the statements carrying no session"
+    );
+    // And it is not a wildcard in the other direction either: a statement
+    // carrying no session is outside a filter naming a real session.
+    let s7_only = statement_hits_in_sessions(&retriever, ns, vec![space], vec![7]);
+    assert!(!s7_only.contains(&s0));
+    // An empty filter admits every session in the caller's scope.
+    let all = statement_hits_in_sessions(&retriever, ns, vec![space], Vec::new());
+    assert_eq!(all.len(), 3, "an empty session filter admits all: {all:?}");
+    assert!(all.contains(&s7) && all.contains(&s9) && all.contains(&s0));
+}
+
+#[test]
+fn statement_lane_returns_nothing_for_a_session_with_no_statements() {
+    let (_dir, retriever, ns, space, _) = statement_session_fixture();
+    let hits = statement_hits_in_sessions(&retriever, ns, vec![space], vec![999]);
+    assert!(
+        hits.is_empty(),
+        "a session with no statements narrows to nothing, it does not widen: {hits:?}"
+    );
+}
+
+#[test]
+fn statement_lane_session_never_widens_the_tenant_wall() {
+    // Session narrows WITHIN `(namespace, space)`. A namespace-wide read in
+    // another namespace sees nothing, whatever session it names.
+    let (_dir, retriever, _ns, _space, _) = statement_session_fixture();
+    let foreign = brain_core::NamespaceId::from(9u32);
+    for sessions in [Vec::new(), vec![0u64], vec![7u64]] {
+        let hits = statement_hits_in_sessions(&retriever, foreign, Vec::new(), sessions.clone());
+        assert!(
+            hits.is_empty(),
+            "a foreign namespace stays walled for {sessions:?}: {hits:?}"
+        );
+    }
 }
 
 /// `ef_factor` must be a real lever on the probe beam.
@@ -1378,5 +2270,234 @@ fn ef_factor_cannot_exceed_the_hard_cap() {
     assert_eq!(
         v, SEMANTIC_EF_SEARCH_MAX,
         "the cap binds regardless of k * ef_factor"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Store resolution. Every read resolves the store of the namespace the call
+// already names, and a row in the shard store is reachable by no read at all.
+// ---------------------------------------------------------------------------
+
+/// Register a space in a chosen store under a chosen namespace, so a test can
+/// put the SAME space's registry row in two files with different counts.
+fn register_space_in(metadata: &MetadataDb, namespace: u32, space: SpaceId, memory_count: u64) {
+    let space_bytes: [u8; 16] = space.into();
+    let mut meta = SpaceMetadata::new(0, String::new(), None);
+    meta.memory_count = memory_count;
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut t = wtxn.open_table(SPACES_TABLE).expect("open spaces");
+        t.insert(&space_key(namespace, space_bytes), &meta)
+            .expect("insert space");
+    }
+    wtxn.commit().expect("commit");
+}
+
+#[test]
+fn the_namespace_wide_lane_reads_the_namespaces_own_store_not_the_shard_store() {
+    let (_dir, stores, tenant) = fresh_metadata();
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
+    let space = SpaceId::new();
+    let mine = MemoryId::pack(0, 1, 0);
+    let decoy = MemoryId::pack(0, 2, 0);
+
+    // Both ids are in the shared graph, so the walk reaches both and only the
+    // metadata read decides which survives.
+    writer.insert(mine, &one_hot(0)).expect("insert mine");
+    writer.insert(decoy, &one_hot(0)).expect("insert decoy");
+
+    // One row in the namespace's own store — where the write path puts it.
+    write_memory_row(&tenant, mine, space, MemoryKind::Episodic, 1_000);
+    // One in the shard store, which holds no tenant row. A retriever bound
+    // there answers out of this row and misses the one above.
+    write_memory_row(stores.shared(), decoy, space, MemoryKind::Episodic, 2_000);
+
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: one_hot(0),
+        fingerprint: [0u8; 16],
+    });
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
+
+    let cfg = SemanticRetrieverConfig {
+        top_k: 10,
+        similarity_threshold: 0.0,
+        filters: SemanticFiltersConfigSlot(SemanticFilters {
+            namespace_id: ns(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let hits = ids(&retriever
+        .retrieve(
+            &SemanticQuery::Vector(Box::new(one_hot(0))),
+            SemanticScope::Memory,
+            &cfg,
+            None,
+        )
+        .expect("retrieve"));
+    assert_eq!(
+        hits,
+        vec![mine],
+        "the lane must admit the row in the namespace's own store and nothing from the shard store"
+    );
+}
+
+#[test]
+fn the_space_registry_row_is_read_from_the_namespaces_own_store() {
+    let (_dir, stores, tenant) = fresh_metadata();
+    let space = SpaceId::new();
+    // The same space, registered in both files with different counts. Only
+    // the namespace's own count is the routing input.
+    register_space_in(&tenant, ns(), space, 9);
+    register_space_in(stores.shared(), ns(), space, 1);
+
+    let retriever = build_retriever(stores);
+    assert_eq!(
+        retriever
+            .space_row_count(ns(), space.into())
+            .expect("space_row_count"),
+        Some(9),
+        "the count must come from the namespace's own registry row, not the shard store's",
+    );
+}
+
+#[test]
+fn the_brute_force_fallthrough_does_not_fire_when_the_registry_row_is_where_it_belongs() {
+    let (_dir, stores, tenant) = fresh_metadata();
+    let space = SpaceId::new();
+    register_space_in(&tenant, ns(), space, 3);
+
+    let retriever = build_retriever(stores);
+    assert_eq!(
+        retriever
+            .space_row_count(ns(), space.into())
+            .expect("space_row_count"),
+        Some(3),
+        "a registry row in the namespace's own store is found, so the routing gate reads a \
+         count instead of falling through to a scan of a store with nothing in it",
+    );
+}
+
+#[test]
+fn the_brute_force_fallthrough_fires_when_the_namespace_has_no_registry_row() {
+    let (_dir, stores, _tenant) = fresh_metadata();
+    let space = SpaceId::new();
+    // Registered ONLY in the shard store: from the namespace's point of view
+    // the space has no row at all, which is the one case the fallthrough is
+    // for.
+    register_space_in(stores.shared(), ns(), space, 7);
+
+    let retriever = build_retriever(stores);
+    assert_eq!(
+        retriever
+            .space_row_count(ns(), space.into())
+            .expect("space_row_count"),
+        None,
+        "a row only in the shard store is not this namespace's row",
+    );
+}
+
+#[test]
+fn a_single_space_query_is_served_from_the_namespaces_own_rows() {
+    let (_dir, stores, tenant) = fresh_metadata();
+    let space = SpaceId::new();
+    // Small enough for the exact scan.
+    register_space_in(&tenant, ns(), space, 2);
+    let mine = plant_space_memory(&tenant, 1, space, 1_000, graded(0), false);
+
+    // The shared HNSW is empty, so any hit was served by the space's own
+    // lane reading the namespace's own store.
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let hits = ids(&retrieve_space(&retriever, &space_config(space), graded(0)));
+    assert_eq!(
+        hits,
+        vec![mine],
+        "the exact scan must range the namespace's own timeline and resolve its own vectors",
+    );
+}
+
+#[test]
+fn vector_for_resolves_the_store_from_the_ids_own_namespace() {
+    // A MemoryId carries its namespace in its top 32 bits (I1), so the only
+    // input `vector_for` has is the id — and it must still reach the right
+    // file. A different vector is planted for the SAME id in the shard store;
+    // reading that one would be a cross-store answer with no error.
+    let (_dir, stores, _system) = fresh_metadata();
+    let namespace = 7u32;
+    let id = MemoryId::pack(namespace, 1, 0);
+    let owner = store_for(&stores, namespace);
+    {
+        let wtxn = owner.write_txn().expect("wtxn");
+        plant_bare_row(&wtxn, id);
+        plant_vector(&wtxn, id, &stored_vec());
+        wtxn.commit().expect("commit");
+    }
+    {
+        let wtxn = stores.shared().write_txn().expect("wtxn");
+        plant_bare_row(&wtxn, id);
+        plant_vector(&wtxn, id, &one_hot(3));
+        wtxn.commit().expect("commit");
+    }
+
+    let retriever = build_retriever(stores);
+    let got = retriever
+        .vector_for(id)
+        .expect("a stored vector that opens is not a refusal")
+        .expect("vector resolves by id");
+    assert_eq!(
+        got,
+        stored_vec(),
+        "the vector must come from the store the id's namespace names",
+    );
+    assert_ne!(got, one_hot(3), "the shard store's row must be unreachable");
+}
+
+#[test]
+fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
+    // The warm pass keys its graphs on (namespace, space), so the rows it
+    // folds come from that namespace's store. Two namespaces each hold a
+    // same-named space with rows of their own; neither graph may fold the
+    // other's.
+    let (_dir, stores, _system) = fresh_metadata();
+    let space = SpaceId::new();
+    let left = 7u32;
+    let right = 9u32;
+    let left_store = store_for(&stores, left);
+    let right_store = store_for(&stores, right);
+    // Above the exact-scan cap, so the query routes to the space's own graph
+    // and the warm pass is what builds it.
+    register_space_in(&left_store, left, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    register_space_in(&right_store, right, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    for slot in 1..=3u64 {
+        plant_ns(
+            &left_store,
+            left,
+            slot,
+            space,
+            1_000 + slot,
+            graded(slot as usize),
+        );
+    }
+    plant_ns(&right_store, right, 1, space, 1_000, graded(1));
+
+    let retriever = build_retriever_for_query(stores, graded(1));
+    // Each namespace's own query marks its own graph resident.
+    let mut left_cfg = space_config(space);
+    left_cfg.filters.0.namespace_id = left;
+    let _ = retrieve_space(&retriever, &left_cfg, graded(1));
+    let mut right_cfg = space_config(space);
+    right_cfg.filters.0.namespace_id = right;
+    let _ = retrieve_space(&retriever, &right_cfg, graded(1));
+
+    warm(&retriever);
+    assert_eq!(
+        retriever.space_graph_nodes(left, space.into()),
+        Some(3),
+        "the left namespace's graph holds exactly its own three rows",
+    );
+    assert_eq!(
+        retriever.space_graph_nodes(right, space.into()),
+        Some(1),
+        "the right namespace's graph holds exactly its own one row",
     );
 }

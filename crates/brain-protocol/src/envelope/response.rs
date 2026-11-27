@@ -107,6 +107,9 @@ pub enum ResponseBody {
     AdminMoveMemory(AdminMoveMemoryResponse),
     AdminReclassify(AdminReclassifyResponse),
     AdminListTombstoned(AdminListTombstonedResponseFrame),
+    AdminListMergeProposals(AdminListMergeProposalsResponse),
+    AdminApproveMerge(AdminApproveMergeResponse),
+    AdminRejectMerge(AdminRejectMergeResponse),
     AdminListPendingContradictions(AdminListPendingContradictionsResponse),
     AdminBackfill(AdminBackfillResponse),
     AdminBackfillCancel(AdminBackfillCancelResponse),
@@ -135,6 +138,9 @@ pub enum ResponseBody {
     StatementHistory(StatementHistoryResponseFrame),
     /// Single-frame snapshot in v1; a later cut splits into streaming.
     StatementList(StatementListResponseFrame),
+    StatementResolveConflict(StatementResolveConflictResponse),
+    StatementVoid(StatementVoidResponse),
+    StatementRetier(StatementRetierResponse),
 
     // Relation ops.
     RelationCreate(RelationCreateResponse),
@@ -228,6 +234,9 @@ impl ResponseBody {
             Self::AdminMoveMemory(_) => Opcode::AdminMoveMemoryResp,
             Self::AdminReclassify(_) => Opcode::AdminReclassifyResp,
             Self::AdminListTombstoned(_) => Opcode::AdminListTombstonedResp,
+            Self::AdminListMergeProposals(_) => Opcode::AdminListMergeProposalsResp,
+            Self::AdminApproveMerge(_) => Opcode::AdminApproveMergeResp,
+            Self::AdminRejectMerge(_) => Opcode::AdminRejectMergeResp,
             Self::AdminListPendingContradictions(_) => Opcode::AdminListPendingContradictionsResp,
             Self::AdminBackfill(_) => Opcode::AdminBackfillResp,
             Self::AdminBackfillCancel(_) => Opcode::AdminBackfillCancelResp,
@@ -248,6 +257,9 @@ impl ResponseBody {
             Self::StatementRetract(_) => Opcode::StatementRetractResp,
             Self::StatementHistory(_) => Opcode::StatementHistoryResp,
             Self::StatementList(_) => Opcode::StatementListResp,
+            Self::StatementResolveConflict(_) => Opcode::StatementResolveConflictResp,
+            Self::StatementVoid(_) => Opcode::StatementVoidResp,
+            Self::StatementRetier(_) => Opcode::StatementRetierResp,
             Self::RelationCreate(_) => Opcode::RelationCreateResp,
             Self::RelationGet(_) => Opcode::RelationGetResp,
             Self::RelationSupersede(_) => Opcode::RelationSupersedeResp,
@@ -344,6 +356,9 @@ impl ResponseBody {
             Self::AdminMoveMemory(r) => to_cbor_bytes(r),
             Self::AdminReclassify(r) => to_cbor_bytes(r),
             Self::AdminListTombstoned(r) => to_cbor_bytes(r),
+            Self::AdminListMergeProposals(r) => to_cbor_bytes(r),
+            Self::AdminApproveMerge(r) => to_cbor_bytes(r),
+            Self::AdminRejectMerge(r) => to_cbor_bytes(r),
             Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
             Self::AdminBackfill(r) => to_cbor_bytes(r),
             Self::AdminBackfillCancel(r) => to_cbor_bytes(r),
@@ -364,6 +379,9 @@ impl ResponseBody {
             Self::StatementRetract(r) => to_cbor_bytes(r),
             Self::StatementHistory(r) => to_cbor_bytes(r),
             Self::StatementList(r) => to_cbor_bytes(r),
+            Self::StatementResolveConflict(r) => to_cbor_bytes(r),
+            Self::StatementVoid(r) => to_cbor_bytes(r),
+            Self::StatementRetier(r) => to_cbor_bytes(r),
             Self::RelationCreate(r) => to_cbor_bytes(r),
             Self::RelationGet(r) => to_cbor_bytes(r),
             Self::RelationSupersede(r) => to_cbor_bytes(r),
@@ -437,6 +455,11 @@ impl ResponseBody {
             Opcode::AdminMoveMemoryResp => Self::AdminMoveMemory(from_cbor_bytes(bytes)?),
             Opcode::AdminReclassifyResp => Self::AdminReclassify(from_cbor_bytes(bytes)?),
             Opcode::AdminListTombstonedResp => Self::AdminListTombstoned(from_cbor_bytes(bytes)?),
+            Opcode::AdminListMergeProposalsResp => {
+                Self::AdminListMergeProposals(from_cbor_bytes(bytes)?)
+            }
+            Opcode::AdminApproveMergeResp => Self::AdminApproveMerge(from_cbor_bytes(bytes)?),
+            Opcode::AdminRejectMergeResp => Self::AdminRejectMerge(from_cbor_bytes(bytes)?),
             Opcode::AdminListPendingContradictionsResp => {
                 Self::AdminListPendingContradictions(from_cbor_bytes(bytes)?)
             }
@@ -459,6 +482,11 @@ impl ResponseBody {
             Opcode::StatementRetractResp => Self::StatementRetract(from_cbor_bytes(bytes)?),
             Opcode::StatementHistoryResp => Self::StatementHistory(from_cbor_bytes(bytes)?),
             Opcode::StatementListResp => Self::StatementList(from_cbor_bytes(bytes)?),
+            Opcode::StatementResolveConflictResp => {
+                Self::StatementResolveConflict(from_cbor_bytes(bytes)?)
+            }
+            Opcode::StatementVoidResp => Self::StatementVoid(from_cbor_bytes(bytes)?),
+            Opcode::StatementRetierResp => Self::StatementRetier(from_cbor_bytes(bytes)?),
             Opcode::RelationCreateResp => Self::RelationCreate(from_cbor_bytes(bytes)?),
             Opcode::RelationGetResp => Self::RelationGet(from_cbor_bytes(bytes)?),
             Opcode::RelationSupersedeResp => Self::RelationSupersede(from_cbor_bytes(bytes)?),
@@ -580,7 +608,27 @@ mod tests {
     fn recall_response_round_trips() {
         round_trip(ResponseBody::Recall(RecallResponseFrame {
             trace: None,
-            answer_kind: AnswerKindWire::Single,
+            shape: AnswerShapeWire::Singular,
+            shape_disposition: ShapeDispositionWire::Honoured,
+            empty_reason: None,
+            emptied_by_state: None,
+            cell: Some(ResolvedCell {
+                subject: sample_uuid(7),
+                predicate: "acme:deploy_command".into(),
+            }),
+            claims: vec![ClaimView {
+                statement_id: sample_uuid(11),
+                object_label: "just deploy".into(),
+                object_entity_id: None,
+                state: ClaimStateWire::Current,
+                tier: 2,
+                confidence: 0.91,
+                valid_from_unix_nanos: 1_700_000_000_000_000_000,
+                valid_to_unix_nanos: 0,
+                evidence: vec![sample_memory_id()],
+            }],
+            claims_next_cursor: Vec::new(),
+            evidence_complete: true,
             memories: vec![MemoryResult {
                 memory_id: sample_memory_id(),
                 text: "first result".into(),
@@ -626,7 +674,14 @@ mod tests {
             RecallTraceRerank, RecallTraceRetriever, RecallTraceRetrieverStatus,
         };
         round_trip(ResponseBody::Recall(RecallResponseFrame {
-            answer_kind: AnswerKindWire::None,
+            shape: AnswerShapeWire::Empty,
+            shape_disposition: ShapeDispositionWire::Honoured,
+            empty_reason: Some(EmptyReasonWire::NoCell),
+            emptied_by_state: None,
+            cell: None,
+            claims: Vec::new(),
+            claims_next_cursor: Vec::new(),
+            evidence_complete: true,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,
@@ -967,6 +1022,29 @@ mod tests {
                 is_final: false,
             },
         ));
+        round_trip(ResponseBody::AdminListMergeProposals(
+            AdminListMergeProposalsResponse {
+                proposals: vec![MergeProposalView {
+                    proposal_id: [7u8; 16],
+                    source_entity: [8u8; 16],
+                    candidate_entity: [9u8; 16],
+                    confidence: 0.75,
+                    tier_that_proposed: 2,
+                    status: 0,
+                    proposed_at_unix_nanos: 1_000,
+                    last_recheck_confidence: 0.625,
+                    last_recheck_unix_nanos: 2_000,
+                    resolved_at_unix_nanos: 0,
+                }],
+            },
+        ));
+        round_trip(ResponseBody::AdminApproveMerge(AdminApproveMergeResponse {
+            proposal_id: [7u8; 16],
+            audit_id: [8u8; 16],
+        }));
+        round_trip(ResponseBody::AdminRejectMerge(AdminRejectMergeResponse {
+            proposal_id: [7u8; 16],
+        }));
         round_trip(ResponseBody::AdminListPendingContradictions(
             AdminListPendingContradictionsResponse {
                 contradictions: vec![ContradictionAuditView {
@@ -1039,7 +1117,14 @@ mod tests {
         let seq: Vec<ResponseBody> = vec![
             ResponseBody::Recall(RecallResponseFrame {
                 trace: None,
-                answer_kind: AnswerKindWire::None,
+                shape: AnswerShapeWire::Passages,
+                shape_disposition: ShapeDispositionWire::NotDeclared,
+                empty_reason: None,
+                emptied_by_state: None,
+                cell: None,
+                claims: Vec::new(),
+                claims_next_cursor: Vec::new(),
+                evidence_complete: true,
                 memories: vec![],
                 is_final: false,
                 cumulative_count: 0,
@@ -1047,7 +1132,14 @@ mod tests {
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 trace: None,
-                answer_kind: AnswerKindWire::None,
+                shape: AnswerShapeWire::Passages,
+                shape_disposition: ShapeDispositionWire::NotDeclared,
+                empty_reason: None,
+                emptied_by_state: None,
+                cell: None,
+                claims: Vec::new(),
+                claims_next_cursor: Vec::new(),
+                evidence_complete: true,
                 memories: vec![],
                 is_final: false,
                 cumulative_count: 5,
@@ -1055,7 +1147,14 @@ mod tests {
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 trace: None,
-                answer_kind: AnswerKindWire::None,
+                shape: AnswerShapeWire::Passages,
+                shape_disposition: ShapeDispositionWire::NotDeclared,
+                empty_reason: None,
+                emptied_by_state: None,
+                cell: None,
+                claims: Vec::new(),
+                claims_next_cursor: Vec::new(),
+                evidence_complete: true,
                 memories: vec![],
                 is_final: true,
                 cumulative_count: 10,
@@ -1084,7 +1183,14 @@ mod tests {
         assert_eq!(
             ResponseBody::Recall(RecallResponseFrame {
                 trace: None,
-                answer_kind: AnswerKindWire::None,
+                shape: AnswerShapeWire::Passages,
+                shape_disposition: ShapeDispositionWire::NotDeclared,
+                empty_reason: None,
+                emptied_by_state: None,
+                cell: None,
+                claims: Vec::new(),
+                claims_next_cursor: Vec::new(),
+                evidence_complete: true,
                 memories: vec![],
                 is_final: true,
                 cumulative_count: 0,
@@ -1172,6 +1278,7 @@ mod tests {
                 can_forget: true,
                 can_admin: false,
                 can_act_as: false,
+                can_resolve: false,
             },
             namespace: "acme".to_string(),
             server_time_unix_nanos: 1_700_000_000_000_000_000,

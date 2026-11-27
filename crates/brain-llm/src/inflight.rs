@@ -63,6 +63,23 @@ pub fn global() -> &'static InFlight {
     &GLOBAL
 }
 
+/// Holds the process-global meter to one test for the duration of a guard.
+///
+/// The meter is one counter for the whole process, so a test that reads it as
+/// a before/after delta is reading every concurrently running test's
+/// reservations too, and a test that admits work is what perturbs another's
+/// baseline. Every test that touches this meter — whether it reads a delta or
+/// only bumps it — takes this guard, which is what makes a delta mean the
+/// holder's own work.
+///
+/// Poison is ignored: one failing test must not turn every other measurement
+/// into a second failure that reports nothing.
+#[cfg(test)]
+pub(crate) fn meter_exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static SOLE_READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SOLE_READER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// How much a request holds while it is outstanding.
 ///
 /// The request body as the caller built it: prompt text, system blocks, and
@@ -270,6 +287,7 @@ mod tests {
 
     #[test]
     fn occupancy_is_released_on_drop() {
+        let _sole = meter_exclusive();
         let m = global();
         let before_holds = m.llm().holds();
         let before_bytes = m.llm().bytes();
@@ -288,6 +306,7 @@ mod tests {
 
     #[test]
     fn peaks_do_not_fall_back() {
+        let _sole = meter_exclusive();
         // The peak is what a budget is sized against, so it must survive the
         // calls that set it.
         let m = global();
@@ -304,6 +323,7 @@ mod tests {
         // The whole reason for two pools: an operator must be able to say
         // which shape is eating the budget, while the budget itself is still
         // spent on the sum.
+        let _sole = meter_exclusive();
         let m = global();
         let before_llm = m.llm().bytes();
         let before_prep = m.prep().bytes();
@@ -328,6 +348,7 @@ mod tests {
 
     #[test]
     fn the_total_peak_spans_both_pools() {
+        let _sole = meter_exclusive();
         // A peak taken per pool would under-report the moment that actually
         // stressed the machine, when prep and payloads were resident at once.
         let m = global();

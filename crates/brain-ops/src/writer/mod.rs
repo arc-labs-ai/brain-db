@@ -36,7 +36,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use brain_core::{MemoryId, ShardId, SpaceId};
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
@@ -50,12 +50,16 @@ use crate::subscribe::EventBus;
 /// and the derivation-worker channels; each of those is optional so a
 /// unit-test writer can run without a shard around it.
 pub struct RealWriterHandle {
-    metadata: SharedMetadataDb,
+    /// Namespace→store resolver. A write is applied to the store its own
+    /// [`Write::namespace`] names, so a batch can never land in another
+    /// tenant's database.
+    stores: brain_planner::executor::context::NamespaceStores,
     hnsw_writer: Mutex<HnswWriter>,
-    /// In-process arena-slot counter. Starts at 1 and is raised to the
-    /// persisted high-water mark at boot by
-    /// [`RealWriterHandle::seed_next_slot`].
-    next_slot: AtomicU64,
+    /// The run of arena slots this writer may still hand out, as a half-open
+    /// `[next, end)` of slot indices reserved from the store's persisted cursor.
+    /// A slot is never handed out before the cursor has already moved past it, so
+    /// a crash loses the rest of the run instead of re-issuing a live slot.
+    slots: Mutex<SlotRun>,
     /// The embedding model this shard's vectors were produced by,
     /// read from the arena header at boot by
     /// [`RealWriterHandle::seed_embedding_model`]. Every vector-bearing
@@ -70,14 +74,6 @@ pub struct RealWriterHandle {
     /// not from here. No production caller sets it, so on a running
     /// shard it stays nil and only tests pin it.
     space_id: SpaceId,
-    /// Shard id stamped into every `MemoryId` this writer issues.
-    /// Routing back to the owning shard (LINK / UNLINK / FORGET in
-    /// `brain-server::network::dispatch::shard_for_memory`) reads
-    /// the shard prefix from the `MemoryId`, so stamping the wrong
-    /// shard here silently steers follow-up ops to the wrong shard
-    /// and surfaces as `NotFound`. Defaults to `0`; production
-    /// callers must override via [`Self::with_shard_id`].
-    shard_id: ShardId,
     /// Change-feed publisher. Single-op encode/forget
     /// commits and TXN_COMMIT batches publish here *after* the redb
     /// commit() succeeds. Optional so existing callers don't break
@@ -586,16 +582,58 @@ pub struct SchemaFlagSweepJob {
     pub enqueued_at_unix_nanos: u64,
 }
 
+/// Arena slots reserved for this writer but not yet handed out.
+struct SlotRun {
+    next: u64,
+    end: u64,
+}
+
 impl RealWriterHandle {
+    /// A writer over `metadata` as the shard store, rooted **beside that
+    /// store** and keyed with the in-process fixture key sources.
+    ///
+    /// Test-only, and two things about it decide whether a write lands:
+    ///
+    /// - The per-namespace store the writer writes through is opened by
+    ///   [`NamespaceStores`] under the shard root, so a test holding only
+    ///   `metadata` holds the shard store and **not** the one the write lands
+    ///   in. The root is the store's own directory, so an executor built over
+    ///   the same `metadata` resolves the same files — a root of this
+    ///   writer's own making put the write in a directory nothing else
+    ///   opened.
+    /// - A keyless store refuses every entity write and every space
+    ///   provisioning, so the fixture key sources are attached here. A test
+    ///   pairing this writer with an `ExecutorContext` must still share
+    ///   **one** resolver with it (`test_support::keyed_executor_for_tests`):
+    ///   redb refuses a second open of the same per-namespace file.
+    #[doc(hidden)]
     #[must_use]
-    pub fn new(metadata: SharedMetadataDb, hnsw_writer: HnswWriter) -> Self {
+    pub fn for_tests(metadata: SharedMetadataDb, hnsw_writer: HnswWriter) -> Self {
+        let root = metadata
+            .path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        Self::new(
+            brain_planner::executor::context::NamespaceStores::new(metadata, root)
+                .with_key_sources(std::sync::Arc::new(
+                    brain_planner::executor::context::FixtureKeySources,
+                )),
+            hnsw_writer,
+        )
+    }
+
+    #[must_use]
+    pub fn new(
+        stores: brain_planner::executor::context::NamespaceStores,
+        hnsw_writer: HnswWriter,
+    ) -> Self {
         Self {
-            metadata,
+            stores,
             hnsw_writer: Mutex::new(hnsw_writer),
-            next_slot: AtomicU64::new(1),
+            slots: Mutex::new(SlotRun { next: 1, end: 1 }),
             embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
-            shard_id: 0,
             events: None,
             wal_sink: None,
             auto_edge_tx: None,
@@ -635,15 +673,51 @@ impl RealWriterHandle {
         &self.redb_committed_watermark
     }
 
-    /// Seed the in-process slot counter from the persisted high-water mark at
-    /// boot. The counter resets to `1` in [`Self::new`], so without this a
-    /// restart on a non-empty shard re-issues live arena slots — colliding
-    /// `memory_id`s (silently overwriting rows AND tripping the extractor's
-    /// `has_extracted` gate so new writes never extract). `fetch_max` keeps
-    /// the counter monotonic: it only ever moves forward, never below `1`.
-    pub fn seed_next_slot(&self, next_slot: u64) {
-        self.next_slot
-            .fetch_max(next_slot.max(1), Ordering::Relaxed);
+    /// Reserve the next run of arena slots from the store's persisted cursor.
+    ///
+    /// # Errors
+    /// Refuses a store that holds memories no cursor accounts for: handing out
+    /// slots from the start of the space would overwrite live memories.
+    pub fn open_slot_run(&self) -> Result<(), WriterError> {
+        let wtxn = self
+            .shared_store()
+            .write_txn()
+            .map_err(|e| WriterError::Internal(format!("arena slot run: {e:?}")))?;
+        let (first, last) = brain_metadata::tables::id_cursor::reserve_arena_slot_run(
+            &wtxn,
+            brain_metadata::tables::id_cursor::ARENA_SLOT_RUN_LEN,
+        )
+        .map_err(|e| WriterError::Internal(format!("arena slot run: {e}")))?;
+        wtxn.commit()
+            .map_err(|e| WriterError::Internal(format!("arena slot run commit: {e:?}")))?;
+        let mut run = self.slots.lock();
+        run.next = first;
+        run.end = last + 1;
+        Ok(())
+    }
+
+    /// Hand out the next arena slot, reserving a fresh run when this writer's
+    /// run is spent. The slot is above every slot the store has assigned under
+    /// any tenant, so it holds no live memory.
+    fn take_arena_slot(&self) -> Result<u64, WriterError> {
+        {
+            let mut run = self.slots.lock();
+            if run.next < run.end {
+                let slot = run.next;
+                run.next += 1;
+                return Ok(slot);
+            }
+        }
+        self.open_slot_run()?;
+        let mut run = self.slots.lock();
+        if run.next >= run.end {
+            return Err(WriterError::Internal(
+                "arena slot space exhausted".to_string(),
+            ));
+        }
+        let slot = run.next;
+        run.next += 1;
+        Ok(slot)
     }
 
     /// Bind this writer to the embedding model the shard's arena is
@@ -712,16 +786,43 @@ impl RealWriterHandle {
         request_hash: Option<[u8; 32]>,
     ) -> submit::CacheLookup {
         self.write_idempotency
-            .lookup_with_hash(&self.metadata, write_id, request_hash)
+            .lookup_with_hash(self.stores.shared(), write_id, request_hash)
     }
 
-    /// Accessor for the shared metadata DB. Lets [`submit::submit`]
-    /// lock + open wtxns; lets tests inspect post-commit state. Kept
-    /// pub(crate) so external code goes through the writer's submit
-    /// methods rather than the metadata directly.
+    /// The store a write belongs in, chosen by the write's own namespace.
+    ///
+    /// Every apply phase opens its transaction here, which is what makes a
+    /// cross-tenant write unrepresentable rather than merely unlikely. Kept
+    /// `pub(crate)` so external code goes through the writer's submit methods
+    /// rather than reaching a store directly.
+    pub(crate) fn store_for(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.get(namespace)
+    }
+
+    /// [`Self::store_for`] for a fixture that holds only this writer.
+    ///
+    /// Test-only. A writer-only fixture has no `ExecutorContext` to resolve
+    /// through, and the shard store it opened holds the namespace registry
+    /// and none of the rows its submits wrote.
+    ///
+    /// # Errors
+    /// Propagates a store that will not open.
+    #[doc(hidden)]
+    pub fn store_for_tests(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.store_for(namespace)
+    }
+
+    /// The shard-level store: the namespace registry and anything a boot must
+    /// read before it knows which namespaces exist. Never tenant rows.
     #[must_use]
-    pub(crate) fn metadata(&self) -> &SharedMetadataDb {
-        &self.metadata
+    pub(crate) fn shared_store(&self) -> &SharedMetadataDb {
+        self.stores.shared()
     }
 
     /// Accessor for the optional EventBus. Lets [`submit::submit`]
@@ -751,17 +852,6 @@ impl RealWriterHandle {
     #[must_use]
     pub fn with_space_id(mut self, space_id: SpaceId) -> Self {
         self.space_id = space_id;
-        self
-    }
-
-    /// Stamp the shard prefix on every `MemoryId` this writer issues.
-    /// Production must call this with the owning shard's id;
-    /// otherwise LINK / UNLINK / FORGET route to the wrong shard and
-    /// return `NotFound`. Tests on a single shard can keep the
-    /// default (`0`).
-    #[must_use]
-    pub fn with_shard_id(mut self, shard_id: ShardId) -> Self {
-        self.shard_id = shard_id;
         self
     }
 
@@ -972,27 +1062,35 @@ impl RealWriterHandle {
 impl WriterHandle for RealWriterHandle {
     fn reserve_memory_id<'a>(
         &'a self,
+        namespace: NamespaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>> {
         Box::pin(async move {
-            let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
-            // Lookup the persisted version for this slot — fresh slots
-            // have no row (mint as version 1); recycled slots carry
-            // the post-reclaim bumped version. Stale references to the
-            // prior occupant then mismatch on every read path.
+            let slot = self.take_arena_slot()?;
+            // The version a slot's next occupant carries is read from the store
+            // that holds `namespace`'s rows, because that is the one store a
+            // retirement can commit in: it commits in the same transaction that
+            // removes the memory row it retires, and that row is
+            // namespace-local. The shard-level store holds no memory row, so
+            // every slot reads there as having no retired occupant and this
+            // mint would re-issue the identifier the slot's previous occupant
+            // still answers to.
+            //
+            // A slot the namespace still holds a memory at is refused rather
+            // than minted, so the cursor handing out a live slot surfaces here
+            // instead of overwriting that memory's identity.
             let version: u32 = {
-                let rtxn = self
-                    .metadata
+                let store = self.store_for(namespace).map_err(|e| {
+                    WriterError::Internal(format!("reserve slot version store: {e}"))
+                })?;
+                let rtxn = store
                     .read_txn()
                     .map_err(|e| WriterError::Internal(format!("reserve slot ver read: {e:?}")))?;
-                let table = rtxn
-                    .open_table(brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE)
-                    .map_err(|e| WriterError::Internal(format!("reserve slot ver open: {e:?}")))?;
-                table
-                    .get(&slot)
-                    .map_err(|e| WriterError::Internal(format!("reserve slot ver get: {e:?}")))?
-                    .map_or(1, |a| a.value())
+                brain_metadata::tables::slot_version::version_for_next_occupant(
+                    &rtxn, namespace, slot,
+                )
+                .map_err(|e| WriterError::Internal(format!("reserve slot version: {e}")))?
             };
-            Ok(MemoryId::pack(self.shard_id, slot, version))
+            Ok(MemoryId::pack(namespace.raw(), slot, version))
         })
     }
 
@@ -1299,5 +1397,263 @@ pub(crate) fn try_enqueue_schema_flag_sweep(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use brain_core::{MemoryKind, NamespaceId, SessionId};
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::slot_version::{retire_slot, SLOT_VERSIONS_TABLE};
+    use brain_planner::WriterHandle;
+    use futures_lite::future::block_on;
+
+    fn writer(metadata: brain_planner::SharedMetadataDb) -> RealWriterHandle {
+        let (_shared, hnsw_writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        RealWriterHandle::for_tests(metadata, hnsw_writer)
+    }
+
+    fn put_memory(db: &brain_metadata::MetadataDb, id: MemoryId) {
+        let memory = MemoryMetadata::new_active(
+            id,
+            id.namespace(),
+            brain_core::SpaceId::NIL,
+            SessionId(0),
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            1,
+            1_700_000_000_000,
+        );
+        let txn = db.write_txn().unwrap();
+        let memory_key = memory.memory_id_bytes;
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&memory_key, memory)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_restarted_writer_never_re_issues_an_arena_slot() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let a = writer(metadata.clone());
+        a.open_slot_run().unwrap();
+        let ids: Vec<_> = (0..3)
+            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .collect();
+        for id in ids.iter().copied() {
+            put_memory(&metadata, id);
+        }
+        let reclaimed = *ids.iter().max_by_key(|id| id.slot()).unwrap();
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(&reclaimed.to_be_bytes())
+            .unwrap();
+        {
+            let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+            retire_slot(&mut versions, reclaimed.slot(), reclaimed.version()).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(a);
+        let b = writer(metadata.clone());
+        b.open_slot_run().unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(1))).unwrap();
+        assert!(next.slot() > ids.iter().map(|id| id.slot()).max().unwrap());
+        assert!(ids.iter().all(|id| *id != next));
+    }
+
+    /// Arena slots are unique across every tenant the store serves, so a
+    /// restart must resume above the highest slot the store has assigned —
+    /// not above the highest slot of whichever tenant happens to sort last.
+    /// A slot re-issued under one tenant while another still holds it
+    /// overwrites that tenant's memory.
+    #[test]
+    fn a_restart_never_re_issues_a_slot_another_namespace_holds() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let a = writer(metadata.clone());
+        a.open_slot_run().unwrap();
+        // The tenant that sorts last takes the lowest slot, so the last row in
+        // the table is the one that has assigned the least.
+        let trailing = block_on(a.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        put_memory(&metadata, trailing);
+        let leading: Vec<_> = (0..40)
+            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .collect();
+        for id in leading.iter().copied() {
+            put_memory(&metadata, id);
+        }
+        let highest = leading.iter().map(|id| id.slot()).max().unwrap();
+        assert!(
+            highest > trailing.slot(),
+            "the trailing tenant must hold the lower slot"
+        );
+        drop(a);
+
+        let b = writer(metadata.clone());
+        b.open_slot_run().unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        assert!(
+            next.slot() > highest,
+            "resumed at slot {} which another tenant already holds (highest assigned {highest})",
+            next.slot(),
+        );
+    }
+
+    #[test]
+    fn an_exhausted_run_refills_without_repeating_a_slot() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata);
+        let slots: Vec<_> = (0..brain_metadata::tables::id_cursor::ARENA_SLOT_RUN_LEN + 5)
+            .map(|_| {
+                block_on(w.reserve_memory_id(NamespaceId::from(1)))
+                    .unwrap()
+                    .slot()
+            })
+            .collect();
+        assert!(slots.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// Point the shard's arena cursor so the next run opens at `slot`, letting
+    /// a test plant rows at the slot the next mint will land on.
+    ///
+    /// The cursor stays in the shard store, which is the one thing about this
+    /// area's placement that is deliberate: a slot is unique across every
+    /// tenant the shard serves. The witness is written alongside it, because a
+    /// cursor present without one is a store that is about to be refused.
+    fn seed_next_slot(shared: &brain_metadata::MetadataDb, slot: u64) {
+        use brain_metadata::tables::id_cursor::{
+            ARENA_SLOT_CURSOR_TABLE, ARENA_SLOT_CURSOR_WITNESS_TABLE,
+        };
+        let mark = slot - 1;
+        let txn = shared.write_txn().unwrap();
+        txn.open_table(ARENA_SLOT_CURSOR_TABLE)
+            .unwrap()
+            .insert(&(), &mark)
+            .unwrap();
+        txn.open_table(ARENA_SLOT_CURSOR_WITNESS_TABLE)
+            .unwrap()
+            .insert(&(), &mark)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// The reclaim worker retires a vacated slot in the store it removed the
+    /// memory row from — the store that holds the namespace's rows. The minter
+    /// must read that same store, and this asserts it directly rather than
+    /// inferring it from a version number: the retirement is written to the
+    /// namespace store only, and the version the minter hands out is the one
+    /// standing there.
+    #[test]
+    fn the_minter_reads_the_store_the_reclaim_worker_writes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let ns_store = w.store_for_tests(namespace).unwrap();
+            let txn = ns_store.write_txn().unwrap();
+            {
+                let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                retire_slot(&mut versions, slot, 7).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        w.open_slot_run().unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        assert_eq!(minted.slot(), slot);
+        assert_eq!(
+            minted.version(),
+            8,
+            "the mint must carry the retirement the worker wrote in the \
+             namespace store, not the version a fresh slot would get",
+        );
+    }
+
+    /// The shard-level store is not a home for this table. A retirement
+    /// planted there reaches nothing, so the namespace store is the single
+    /// authority rather than one of two that can disagree about a slot.
+    #[test]
+    fn a_retirement_in_the_shard_store_does_not_reach_the_minter() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let txn = metadata.write_txn().unwrap();
+            {
+                let mut versions = txn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                retire_slot(&mut versions, slot, 7).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        w.open_slot_run().unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        assert_eq!(minted.slot(), slot);
+        assert_eq!(
+            minted.version(),
+            1,
+            "a slot version in the shard store must not decide a mint; the \
+             store that holds the memory rows is the only authority",
+        );
+    }
+
+    /// A slot the namespace still holds a memory at is refused rather than
+    /// minted over.
+    ///
+    /// This is the state a lost arena cursor produces, and the shard store
+    /// cannot detect it: the rows that prove the slot is taken are the memories
+    /// themselves, and they are in the namespace store. Reading the slot
+    /// version there is what puts the refusal within reach.
+    #[test]
+    fn the_minter_refuses_a_slot_its_namespace_still_holds() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
+            brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
+        );
+        let w = writer(metadata.clone());
+        let namespace = NamespaceId::from(1);
+        let slot = 4096u64;
+        seed_next_slot(&metadata, slot);
+
+        {
+            let ns_store = w.store_for_tests(namespace).unwrap();
+            put_memory(&ns_store, MemoryId::pack(namespace.raw(), slot, 1));
+        }
+
+        w.open_slot_run().unwrap();
+        assert!(
+            block_on(w.reserve_memory_id(namespace)).is_err(),
+            "minting onto a slot the namespace still holds would hand out an \
+             identifier that already names a live memory",
+        );
     }
 }

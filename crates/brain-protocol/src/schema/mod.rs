@@ -15,9 +15,10 @@ pub mod validator;
 pub use ast::{
     AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
     ConditionValue, CostExpr, CostUnit, DurationAst, DurationUnit, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, KindCardinalityAst, KindDef, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef, ResolverConfig, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst, TriggerExpr,
+    ExtractorField, ExtractorKindAst, ExtractorTarget, HierarchyTierAst, KindCardinalityAst,
+    KindDef, LiteralValue, ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef,
+    ResolverConfig, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    TriggerExpr,
 };
 pub use locate::{locate_spans, validate_located, validate_located_with};
 pub use parse_error::ParseError;

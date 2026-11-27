@@ -36,7 +36,7 @@ use std::path::Path;
 /// bytes — the full BLAKE3 output, NOT truncated). Caller computes it
 /// via [`blake3_hash_file`] or equivalent.
 ///
-/// `vector_dim` is the model's output dim (= 384 for BGE-small).
+/// `vector_dim` is the engine's stored vector width.
 /// `normalize` is `true` for Brain (we always L2-normalise).
 ///
 /// Returns the 16-byte truncated BLAKE3.

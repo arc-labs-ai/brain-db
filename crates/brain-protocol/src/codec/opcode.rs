@@ -257,6 +257,12 @@ pub enum Opcode {
     StatementHistoryResp = 0x01C5,
     StatementListReq = 0x0146,
     StatementListResp = 0x01C6,
+    StatementResolveConflictReq = 0x0147,
+    StatementResolveConflictResp = 0x01C7,
+    StatementVoidReq = 0x0148,
+    StatementVoidResp = 0x01C8,
+    StatementRetierReq = 0x0149,
+    StatementRetierResp = 0x01C9,
 
     // Relation operations (0x0150-0x015F low-byte range).
     RelationCreateReq = 0x0150,
@@ -290,8 +296,18 @@ pub enum Opcode {
     MaterializeProceduralResp = 0x01E4,
 
     // Typed-graph admin operations (0x0170-0x017F req / 0x01F0-0x01FF
-    // resp). Operator-facing reconciliation surface. Only the
-    // contradiction list is implemented; 0x0170-0x0177 remain spec-only.
+    // resp). Operator-facing reconciliation surface: the merge-review
+    // queue and the contradiction audit. 0x0173-0x0177 are unallocated.
+    //
+    // The merge-review trio is the operator half of entity-ambiguity
+    // resolution: the resolver parks a proposal it is neither confident
+    // enough to apply nor willing to discard, and these decide it.
+    AdminListMergeProposalsReq = 0x0170,
+    AdminListMergeProposalsResp = 0x01F0,
+    AdminApproveMergeReq = 0x0171,
+    AdminApproveMergeResp = 0x01F1,
+    AdminRejectMergeReq = 0x0172,
+    AdminRejectMergeResp = 0x01F2,
     AdminListPendingContradictionsReq = 0x0178,
     AdminListPendingContradictionsResp = 0x01F8,
 }
@@ -450,6 +466,12 @@ impl Opcode {
             0x01C5 => Self::StatementHistoryResp,
             0x0146 => Self::StatementListReq,
             0x01C6 => Self::StatementListResp,
+            0x0147 => Self::StatementResolveConflictReq,
+            0x01C7 => Self::StatementResolveConflictResp,
+            0x0148 => Self::StatementVoidReq,
+            0x01C8 => Self::StatementVoidResp,
+            0x0149 => Self::StatementRetierReq,
+            0x01C9 => Self::StatementRetierResp,
 
             // Relation operations.
             0x0150 => Self::RelationCreateReq,
@@ -477,6 +499,12 @@ impl Opcode {
             0x0164 => Self::MaterializeProceduralReq,
             0x01E4 => Self::MaterializeProceduralResp,
 
+            0x0170 => Self::AdminListMergeProposalsReq,
+            0x01F0 => Self::AdminListMergeProposalsResp,
+            0x0171 => Self::AdminApproveMergeReq,
+            0x01F1 => Self::AdminApproveMergeResp,
+            0x0172 => Self::AdminRejectMergeReq,
+            0x01F2 => Self::AdminRejectMergeResp,
             0x0178 => Self::AdminListPendingContradictionsReq,
             0x01F8 => Self::AdminListPendingContradictionsResp,
 
@@ -772,6 +800,12 @@ mod tests {
         (0x01C5, Opcode::StatementHistoryResp),
         (0x0146, Opcode::StatementListReq),
         (0x01C6, Opcode::StatementListResp),
+        (0x0147, Opcode::StatementResolveConflictReq),
+        (0x01C7, Opcode::StatementResolveConflictResp),
+        (0x0148, Opcode::StatementVoidReq),
+        (0x01C8, Opcode::StatementVoidResp),
+        (0x0149, Opcode::StatementRetierReq),
+        (0x01C9, Opcode::StatementRetierResp),
         // Typed-graph — relation
         (0x0150, Opcode::RelationCreateReq),
         (0x01D0, Opcode::RelationCreateResp),
@@ -797,6 +831,13 @@ mod tests {
         // Typed-graph — procedural memory materialization
         (0x0164, Opcode::MaterializeProceduralReq),
         (0x01E4, Opcode::MaterializeProceduralResp),
+        // Typed-graph — admin (merge review)
+        (0x0170, Opcode::AdminListMergeProposalsReq),
+        (0x01F0, Opcode::AdminListMergeProposalsResp),
+        (0x0171, Opcode::AdminApproveMergeReq),
+        (0x01F1, Opcode::AdminApproveMergeResp),
+        (0x0172, Opcode::AdminRejectMergeReq),
+        (0x01F2, Opcode::AdminRejectMergeResp),
         // Typed-graph — admin (contradiction reconciliation)
         (0x0178, Opcode::AdminListPendingContradictionsReq),
         (0x01F8, Opcode::AdminListPendingContradictionsResp),
@@ -863,6 +904,12 @@ mod tests {
         // Typed-graph *data* ops are never admin...
         assert!(!Opcode::EntityCreateReq.is_admin());
         // ...but typed-graph admin ops (0x017x / 0x01Fx) are.
+        assert!(Opcode::AdminListMergeProposalsReq.is_admin());
+        assert!(Opcode::AdminListMergeProposalsResp.is_admin());
+        assert!(Opcode::AdminApproveMergeReq.is_admin());
+        assert!(Opcode::AdminApproveMergeResp.is_admin());
+        assert!(Opcode::AdminRejectMergeReq.is_admin());
+        assert!(Opcode::AdminRejectMergeResp.is_admin());
         assert!(Opcode::AdminListPendingContradictionsReq.is_admin());
         assert!(Opcode::AdminListPendingContradictionsResp.is_admin());
     }

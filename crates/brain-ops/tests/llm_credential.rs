@@ -59,12 +59,12 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        dir.path(),
     );
 
     let ring = brain_crypto::load_or_create(dir.path()).expect("sealing key");
@@ -90,7 +90,7 @@ fn caller(namespace: &str, permissions: u32) -> RequestCaller {
     RequestCaller::from_scope(
         SpaceId::derive_from_string(namespace, "default"),
         [0u8; 16],
-        [0u8; 16],
+        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
         namespace.into(),
         permissions,
     )
@@ -192,9 +192,9 @@ fn the_bit_is_not_part_of_an_ordinary_write_key() {
 
 #[test]
 fn a_delegated_op_can_never_register_a_credential() {
-    // A delegated caller's permissions are `STANDARD_SPACE | (grant &
-    // delegator & DELEGABLE)`, and LLM_CREDENTIAL is not delegable — so no
-    // grant a trusted front door can send produces the bit.
+    // A delegated caller's permissions are `grant & delegator & DELEGABLE`
+    // and nothing else, and LLM_CREDENTIAL is not delegable — so no grant a
+    // trusted front door can send produces the bit.
     assert_eq!(bits::DELEGABLE & bits::LLM_CREDENTIAL, 0);
 }
 
@@ -211,7 +211,7 @@ fn a_plaintext_key_is_refused_over_an_unprotected_transport() {
         let cleartext = RequestCaller::from_scope(
             SpaceId::derive_from_string(NS, "default"),
             [0u8; 16],
-            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             NS.into(),
             bits::FULL,
         ); // no `with_confidential_transport`
@@ -234,7 +234,7 @@ fn the_reads_do_not_require_a_protected_transport() {
         let cleartext = RequestCaller::from_scope(
             SpaceId::derive_from_string(NS, "default"),
             [0u8; 16],
-            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             NS.into(),
             bits::FULL,
         );
@@ -461,12 +461,12 @@ fn a_deployment_with_no_store_refuses_rather_than_pretending() {
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-        let executor = ExecutorContext::new(
+        let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
             shared,
+            hnsw_writer,
             metadata.clone(),
-            writer as Arc<dyn WriterHandle>,
+            dir.path(),
         );
         // No `with_llm_credentials`.
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());

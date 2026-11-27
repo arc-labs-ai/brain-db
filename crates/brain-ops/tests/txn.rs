@@ -77,7 +77,7 @@ impl Fixture {
     fn reindex_lexical(&mut self) {
         self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
             self.tempdir.path(),
-            &self.metadata,
+            &self.ctx,
         );
     }
 }
@@ -87,15 +87,20 @@ fn build_fixture() -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         shared,
+        hnsw_writer,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        tempdir.path(),
     );
+    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
+    // The store the writes land in. Rebuilding the lexical lane from the
+    // shard store would index an empty file and every lexical lane would
+    // stay dark.
+    let metadata = brain_ops::test_support::default_tenant_store(&ctx);
     Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
+        ctx,
         tempdir,
         metadata,
     }
@@ -183,6 +188,9 @@ fn recall_req(cue: &str, max_results: u32, txn: Option<[u8; 16]>) -> RecallReque
         request_id: None,
         txn_id: txn,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
     }
 }
 
