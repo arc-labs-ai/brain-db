@@ -235,13 +235,17 @@ async fn arena_uuid_persists_across_restarts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn take_snapshot_succeeds_on_empty_hnsw_after_pq_pivot() {
     let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
     {
         let (handle, joiner) = spawn_shard(
             0,
             ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
         )
         .expect("spawn 1");
-        handle.append_wal_record(encode_record(0, 1)).await.unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 0, 1))
+            .await
+            .unwrap();
         // The PQ save_snapshot succeeds here rather than returning
         // `SnapshotNotYetImplemented`: a no-op on the empty HNSW, a full write
         // when the index is populated (see brain-index round-trip test).
@@ -305,6 +309,7 @@ async fn take_snapshot_succeeds_on_empty_hnsw_after_pq_pivot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_hnsw_reseeds_from_arena_after_restart() {
     let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
 
     // Run 1: append three ENCODE records to the WAL, then shut down cleanly.
     // `append_wal_record` only logs; the arena is populated by replay on the
@@ -315,9 +320,18 @@ async fn memory_hnsw_reseeds_from_arena_after_restart() {
             ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
         )
         .expect("spawn 1");
-        handle.append_wal_record(encode_record(0, 1)).await.unwrap();
-        handle.append_wal_record(encode_record(1, 2)).await.unwrap();
-        handle.append_wal_record(encode_record(2, 3)).await.unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 0, 1))
+            .await
+            .unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 1, 2))
+            .await
+            .unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 2, 3))
+            .await
+            .unwrap();
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
@@ -417,6 +431,26 @@ use brain_storage::wal::payload::{EncodePayload, WalPayload};
 use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
+/// Register a tenant on shard 0 under `data_dir`, before the shard first
+/// opens, and return its id.
+///
+/// A real write is only ever made for a namespace the shard already knows, and
+/// replay holds a WAL record to that: it refuses one whose namespace is not in
+/// the shard's registry rather than land it where no tenant read could see it.
+/// The registry lives in the shard-level store, so it is written there directly
+/// while no shard holds the file open.
+fn register_tenant(data_dir: &std::path::Path) -> brain_core::NamespaceId {
+    let shard_dir = data_dir.join("0");
+    std::fs::create_dir_all(&shard_dir).expect("shard dir");
+    let store =
+        brain_metadata::MetadataDb::open(shard_dir.join("metadata.redb")).expect("shard store");
+    let wtxn = store.write_txn().expect("write txn");
+    let namespace =
+        brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 1).expect("intern");
+    wtxn.commit().expect("commit");
+    namespace
+}
+
 /// One ENCODE record, sealed the way the encode path seals.
 ///
 /// **The fixture seals, because the write path seals before it appends.** The
@@ -426,25 +460,28 @@ use brain_storage::wal::record::{Lsn, WalRecord};
 /// produced and no replay could land. The record names no subject, so both
 /// payloads are under the space-level payload key the fixture key sources
 /// hold for every namespace.
-fn encode_record(slot: u64, byte: u8) -> WalRecord {
+///
+/// `namespace` must be registered on the shard (see [`register_tenant`]):
+/// replay refuses a record for a namespace the shard does not know, and it is
+/// named in both places a record states one — the memory id and the payload —
+/// because replay refuses a record whose two statements disagree. `byte` only
+/// varies the record's other fields.
+fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> WalRecord {
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
     let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
         Some(&keys as &dyn brain_metadata::SubjectDataKeys),
-        brain_metadata::RowScope::new(
-            brain_core::NamespaceId::from(u32::from(byte)),
-            SpaceId::from([byte; 16]),
-        ),
-        MemoryId::pack(1, slot, 1),
+        brain_metadata::RowScope::new(namespace, SpaceId::from([byte; 16])),
+        MemoryId::pack(namespace.raw(), slot, 1),
         None,
         &format!("memory {slot}"),
         &vec![0.0f32; brain_core::VECTOR_DIM],
     )
     .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {
-        memory_id: MemoryId::pack(1, slot, 1),
+        memory_id: MemoryId::pack(namespace.raw(), slot, 1),
         request_id: RequestId::from([byte; 16]),
         space_id: SpaceId::from([byte; 16]),
-        namespace_id: brain_core::NamespaceId::from(u32::from(byte)),
+        namespace_id: namespace,
         session_id: SessionId(0),
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
@@ -509,6 +546,7 @@ async fn wal_first_spawn_creates_segment_zero() {
 async fn wal_persists_across_restart() {
     let dir = TempDir::new().unwrap();
     let data_path = dir.path().to_owned();
+    let ns = register_tenant(&data_path);
 
     // Run 1: write 2 records, clean shutdown.
     {
@@ -517,8 +555,14 @@ async fn wal_persists_across_restart() {
             ShardSpawnConfig::new(&data_path, stub()).with_fixture_key_sources(),
         )
         .expect("spawn 1");
-        handle.append_wal_record(encode_record(0, 1)).await.unwrap();
-        handle.append_wal_record(encode_record(1, 2)).await.unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 0, 1))
+            .await
+            .unwrap();
+        handle
+            .append_wal_record(encode_record(ns, 1, 2))
+            .await
+            .unwrap();
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
@@ -532,7 +576,10 @@ async fn wal_persists_across_restart() {
             ShardSpawnConfig::new(&data_path, stub()).with_fixture_key_sources(),
         )
         .expect("spawn 2");
-        let lsn = handle.append_wal_record(encode_record(2, 3)).await.unwrap();
+        let lsn = handle
+            .append_wal_record(encode_record(ns, 2, 3))
+            .await
+            .unwrap();
         assert_eq!(lsn, 3, "LSN continues across restart");
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
@@ -588,6 +635,7 @@ async fn wal_persists_across_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_constructs_full_ops_stack() {
     let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
     let (handle, joiner) = spawn_shard(
         0,
         ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
@@ -595,7 +643,7 @@ async fn shard_constructs_full_ops_stack() {
     .expect("spawn");
     handle.ping().await.expect("ping");
     handle
-        .append_wal_record(encode_record(0, 1))
+        .append_wal_record(encode_record(ns, 0, 1))
         .await
         .expect("append");
     drop(handle);
