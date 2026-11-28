@@ -174,6 +174,14 @@ async fn mint(
             ))
         }
     };
+    // The namespace names its own keystore directory, so a name the keystore
+    // would refuse at first write is refused here, where the operator can act.
+    if !crate::shard::keys::safe_directory_name(&parsed.namespace) {
+        return Ok(text_response(
+            StatusCode::BAD_REQUEST,
+            "namespace must match [a-z0-9][a-z0-9_-]{0,63}\n",
+        ));
+    }
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
@@ -568,6 +576,15 @@ mod tests {
         let expected: [u8; 16] = brain_core::SpaceId::derive_from_string(namespace, space).into();
         let actual = resolve_space_id(namespace, Some(space), None).expect("space derives");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_namespace_the_keystore_would_refuse_is_refused_at_mint() {
+        use crate::shard::keys::safe_directory_name;
+        for bad in ["Acme", "a.b", "../x", "", "-a", "é"] {
+            assert!(!safe_directory_name(bad), "{bad:?} must not mint");
+        }
+        assert!(safe_directory_name("acme-2_eu"));
     }
 
     #[test]

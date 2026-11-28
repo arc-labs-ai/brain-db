@@ -130,7 +130,7 @@ const NAMESPACE_NAME_MAX_LEN: usize = 64;
 /// `/` or `\`, so a name is one component and never a traversal. Nothing here
 /// rewrites a name to fit: a rewrite that mapped two tenants onto one
 /// directory would hand them one key tree.
-fn safe_directory_name(name: &str) -> bool {
+pub(crate) fn safe_directory_name(name: &str) -> bool {
     if name.is_empty() || name.len() > NAMESPACE_NAME_MAX_LEN {
         return false;
     }
