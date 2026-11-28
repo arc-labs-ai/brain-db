@@ -12723,10 +12723,7 @@ mod tests {
     /// there at AUTH, and the id it allocates is the one stamped on every row
     /// that namespace owns. A fixture that interns only into the tenant's own
     /// store builds a shard no derivation can name a tenant on.
-    fn __registry_id(
-        ctx: &crate::context::WorkerContext,
-        ns: &str,
-    ) -> brain_core::NamespaceId {
+    fn __registry_id(ctx: &crate::context::WorkerContext, ns: &str) -> brain_core::NamespaceId {
         let wtxn = ctx
             .ops
             .executor

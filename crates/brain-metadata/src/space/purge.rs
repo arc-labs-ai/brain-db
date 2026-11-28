@@ -2933,7 +2933,6 @@ mod tests {
     /// named carries no destruction record, so it can still be provisioned.
     #[test]
     fn purging_an_unprovisioned_space_erases_nothing_and_destroys_no_key() {
-
         let (_dir, db) = open_db();
         let seeded = seed(&db, "acme", "u:1");
         let before = total_rows(&db);
@@ -2971,7 +2970,6 @@ mod tests {
     /// tags stay computable and the subject keys beneath it still unwrap.
     #[test]
     fn a_purge_destroys_only_the_erased_spaces_key() {
-
         let (_dir, db) = open_db();
         let doomed = seed(&db, "acme", "u:1");
         let sibling = seed(&db, "acme", "u:2");

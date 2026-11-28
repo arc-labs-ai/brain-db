@@ -297,7 +297,6 @@ mod tests {
     /// subject key, so a surviving registry row on its own does not mean the
     /// space survived.
     fn space_key_live(ctx: &OpsContext, namespace: u32, space: [u8; 16]) -> bool {
-
         let (ns, sp) = brain_metadata::registry::keys::keystore_names(
             brain_metadata::tables::scope::RowScope::from_bytes(namespace, space),
         );
