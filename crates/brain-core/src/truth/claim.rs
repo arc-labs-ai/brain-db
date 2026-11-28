@@ -120,17 +120,20 @@ impl WriterChannel {
 
 /// Which source a claim or an evidence entry came from.
 ///
-/// The writing key, and never the subject a delegated write speaks for.
-/// `acts_as` is excluded deliberately: a write names the subject it acts for,
-/// so one key varying that name would present itself as many sources, append
-/// an evidence entry per name, and raise its own confidence — the
-/// manufacturing §6 and §12a exist to stop. One key is one source whether it
-/// writes first-party or through a delegation; a dispute, and corroboration,
-/// need two keys.
+/// The writing credential, and never the entity a claim speaks about.
+/// `acts_as` is excluded deliberately: it names the statement subject a write
+/// speaks for, so one key varying that name would present itself as many
+/// sources, append an evidence entry per name, and raise its own confidence —
+/// the manufacturing §6 and §12a exist to stop.
 ///
-/// `org` and `user` are inside the value rather than beside it: the channel's
-/// `key_id` is a digest of the credential's `(org, user)` pair, so two writers
-/// are equal here exactly when that pair is equal.
+/// `org`, `user` and the delegated end user are inside the value rather than
+/// beside it: the channel's `key_id` is a digest of the credential's
+/// `(org, user)` pair together with the subject a delegated request acts for,
+/// so two writers are equal here exactly when both are. A hosted deployment
+/// carries every end user over one service principal, so the end user is part
+/// of the source — without it two end users contradicting each other would be
+/// one source correcting itself, and the second claim would supersede the
+/// first instead of disputing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WriterIdentity(u64);
 

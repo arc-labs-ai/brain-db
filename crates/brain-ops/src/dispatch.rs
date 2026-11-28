@@ -72,6 +72,15 @@ pub struct RequestCaller {
     /// recorded what an end user said has observed something, it has not
     /// asserted a fact.
     pub delegated: bool,
+    /// The end user a delegated request acts for, derived from
+    /// `act_as.subject` inside the effective `(namespace, space)`.
+    ///
+    /// `None` on a first-party caller, which is its own subject, and on a
+    /// delegated caller whose selector named no end user — still legitimate,
+    /// and it simply has nothing per-subject to erase. The connection layer
+    /// is the only writer: a subject is a data-partitioning claim, so it
+    /// widens no capability and nothing downstream may invent one.
+    pub delegated_subject: Option<brain_core::SubjectId>,
 }
 
 impl RequestCaller {
@@ -95,6 +104,7 @@ impl RequestCaller {
             connection_id: [0u8; 16],
             transport_confidential: false,
             delegated: false,
+            delegated_subject: None,
         }
     }
 
@@ -133,14 +143,23 @@ impl RequestCaller {
             connection_id: [0u8; 16],
             transport_confidential: true,
             delegated: false,
+            delegated_subject: None,
         }
     }
 
-    /// Mark this caller as a delegated (`act_as`) identity. Called by the
-    /// connection layer when it materializes the effective caller.
+    /// Mark this caller as a delegated (`act_as`) identity acting for
+    /// `subject`. Called by the connection layer when it materializes the
+    /// effective caller.
+    ///
+    /// `None` is a delegated request that named no end user: it writes, and
+    /// it has nothing per-subject to erase. The two are set together because
+    /// a delegation and the end user it is for are one fact about the
+    /// request, and a caller marked delegated without its subject files every
+    /// end user's rows under one identity.
     #[must_use]
-    pub fn delegated(mut self) -> Self {
+    pub fn delegated(mut self, subject: Option<brain_core::SubjectId>) -> Self {
         self.delegated = true;
+        self.delegated_subject = subject;
         self
     }
 
@@ -150,40 +169,53 @@ impl RequestCaller {
     /// A first-party key writes for itself, so its own credential identity
     /// IS the contributing subject and erasing it reaches exactly the
     /// mentions it wrote. A **delegated** write carries an end user's
-    /// content, and nothing on the wire carries that end user's subject id
-    /// — `act_as` selects a namespace and a space, never a subject — so
-    /// there is no subject to name and this answers `None`.
-    /// An all-zero `user_id` also answers `None`: that id is the reserved
+    /// content and names that end user in `act_as.subject`, so it answers the
+    /// subject derived from it — the identity whose data key its rows are
+    /// sealed under and whose erasure destroys them. A delegated request that
+    /// named no end user answers `None` and has nothing per-subject to erase.
+    /// The all-zero id answers `None` from either side: it is the reserved
     /// knowledge-base subject, which has no contributing end user and which
     /// no erasure reaches, so filing a space entity's mention under it would
     /// put a spelling beyond the reach of every erasure.
     #[must_use]
     pub fn mention_subject(&self) -> Option<brain_metadata::tables::entity_mention::SubjectId> {
-        let subject = brain_metadata::tables::entity_mention::SubjectId::from_bytes(self.user_id);
-        if self.delegated || subject.is_knowledge_base() {
-            None
+        let subject = if self.delegated {
+            self.delegated_subject?
         } else {
-            Some(subject)
-        }
+            brain_metadata::tables::entity_mention::SubjectId::from_bytes(self.user_id)
+        };
+        (!subject.is_knowledge_base()).then_some(subject)
     }
 
     /// The writer channel every claim this caller writes is keyed on.
     ///
     /// §6c's resolution ladder asks one question of it: are two claims in
     /// one cell from the same channel? One source correcting itself is an
-    /// update, a dispute needs two sources. The channel is therefore the
-    /// credential — the `(org, user)` pair the key resolved to — digested
-    /// to the stable `key_id` the ladder compares.
+    /// update, a dispute needs two sources. The channel is the credential —
+    /// the `(org, user)` pair the key resolved to — **and the end user a
+    /// delegated request acts for**, digested to the stable `key_id` the
+    /// ladder compares.
+    ///
+    /// The end user is in the digest because a hosted deployment multiplexes
+    /// every tenant's end users over one service principal. Keyed on the
+    /// credential alone, two end users contradicting each other would read as
+    /// one source correcting itself, and the later write would silently
+    /// supersede a claim it never saw instead of standing as a dispute.
     ///
     /// `acts_as` is left unset: it names the *entity* a delegated write
-    /// speaks for, and nothing on the wire carries one, so this layer
-    /// cannot claim a channel is a subject's own.
+    /// speaks for, which is a statement subject and not the end user the
+    /// rows belong to, so this layer cannot claim a channel is an entity's
+    /// own.
     #[must_use]
     pub fn writer_channel(&self) -> brain_core::WriterChannel {
         let mut h = blake3::Hasher::new();
         h.update(b"brain_ops::writer_channel:");
         h.update(&self.org_id);
         h.update(&self.user_id);
+        if let Some(subject) = self.delegated_subject {
+            h.update(b"acting-for:");
+            h.update(&subject.to_bytes());
+        }
         let mut k = [0u8; 8];
         k.copy_from_slice(&h.finalize().as_bytes()[..8]);
         brain_core::WriterChannel::first_party(u64::from_le_bytes(k))
@@ -1281,6 +1313,65 @@ mod tests {
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         })
+    }
+
+    /// A delegated write names the end user it acts for, and its mentions are
+    /// filed under that end user — not under the service principal that
+    /// carried it, whose erasure would otherwise be the only one that could
+    /// reach them, and would reach every other tenant's end user with it.
+    #[test]
+    fn a_delegated_caller_files_its_mentions_under_the_subject_it_names() {
+        let subject =
+            brain_core::SubjectId::derive_from_string("acme", space(1), "user-42").unwrap();
+        let caller = full_caller().delegated(Some(subject));
+        assert_eq!(caller.mention_subject(), Some(subject));
+    }
+
+    /// A delegated write that names no end user still writes; it simply has
+    /// nothing per-subject to erase, and the entity half of its extraction is
+    /// refused downstream rather than filed under the delegating credential.
+    #[test]
+    fn a_delegated_caller_naming_no_subject_names_none() {
+        assert_eq!(full_caller().delegated(None).mention_subject(), None);
+    }
+
+    /// Two end users carried over one service principal are two sources.
+    ///
+    /// §6c rung 3 asks whether two claims in one cell came from one channel:
+    /// one source correcting itself is an update, two sources are a dispute.
+    /// Were the channel the credential alone, one hosted tenant's end users
+    /// would all share it, and the later of two contradicting claims would
+    /// silently supersede a claim it never saw.
+    #[test]
+    fn two_subjects_under_one_service_principal_are_two_writer_channels() {
+        let principal = full_caller();
+        let for_user = |name: &str| {
+            principal
+                .clone()
+                .delegated(Some(
+                    brain_core::SubjectId::derive_from_string("acme", space(1), name).unwrap(),
+                ))
+                .writer_channel()
+        };
+        assert_ne!(
+            for_user("alice"),
+            for_user("bob"),
+            "two end users' claims must be able to dispute each other"
+        );
+        assert_eq!(
+            for_user("alice"),
+            for_user("alice"),
+            "one end user correcting itself is one source"
+        );
+        assert_ne!(
+            for_user("alice").identity(),
+            principal
+                .clone()
+                .delegated(None)
+                .writer_channel()
+                .identity(),
+            "a delegation naming an end user is not the principal's own channel"
+        );
     }
 
     #[test]

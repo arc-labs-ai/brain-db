@@ -865,13 +865,20 @@ pub(crate) async fn run_op_dispatch(
             )];
         }
     };
-    // Build the caller. For an `act_as` request the effective caller runs
-    // as the target `(namespace, space)` under the fixed STANDARD_SPACE
-    // mask; otherwise the op runs as the connection principal's own
-    // key-bound identity. Authorization (R1/R2) was already enforced in
-    // `dispatch_frame`; this only materializes the identity.
+    // Build the caller. For an `act_as` request the effective caller runs as
+    // the target `(namespace, space)`, for the end user the selector names,
+    // holding `grant & principal & DELEGABLE` and nothing else; otherwise
+    // the op runs as the connection principal's own key-bound identity.
+    // Authorization (R1/R2) was already enforced in `dispatch_frame`; this
+    // only materializes the identity.
     let caller = match &op.act_as {
-        Some(a) => op.scope.to_effective_caller(a, op.connection_id),
+        // A selector naming a subject that is not a subject is refused here,
+        // before any work runs: the rows of a reshaped subject string would
+        // belong to an end user nobody can name again and nobody can erase.
+        Some(a) => match op.scope.to_effective_caller(a, op.connection_id) {
+            Ok(caller) => caller,
+            Err(message) => return vec![error_frame(stream_id, ErrorCode::ActAsDenied, &message)],
+        },
         None => op.scope.to_caller(op.connection_id),
     };
     // A delegated caller can never hold LLM_CREDENTIAL (it is not delegable),
@@ -1217,13 +1224,12 @@ fn check_act_as(
             "act_as: target namespace is not in the principal's may_act allowlist",
         ));
     }
-    // R4 extension — explicit delegated grant. A delegated op normally runs
-    // under the fixed STANDARD_SPACE mask; `act_as.grant` lets the trusted
-    // delegator add SCHEMA_UPLOAD / ADMIN for this one op. Hard-reject (never
-    // silently mask) a grant that names a non-delegable bit or one the
-    // delegator does not itself hold: a caller asking for rights it can't
-    // have gets a clear ActAsDenied rather than a confusing downstream
-    // PermissionDenied.
+    // R4 — the delegated grant. A delegated op holds `grant & principal &
+    // DELEGABLE` and nothing more: there is no floor, so a selector names
+    // every bit its op needs. Hard-reject (never silently mask) a grant that
+    // names a non-delegable bit or one the delegator does not itself hold: a
+    // caller asking for rights it can't have gets a clear ActAsDenied rather
+    // than a confusing downstream PermissionDenied.
     if let Some(message) = act_as_grant_violation(scope.permissions, a.grant) {
         return Err((ErrorCode::ActAsDenied, message));
     }
@@ -2033,6 +2039,7 @@ mod tests {
         let act_as = brain_protocol::ActAs {
             namespace: namespace.clone(),
             space: space_sel,
+            subject: String::new(),
             // Delegation has no floor: a selector that drives ordinary tenant
             // work names the standard set.
             grant: brain_metadata::api_keys::bits::STANDARD_SPACE,
@@ -2173,6 +2180,7 @@ mod tests {
                 act_as: Some(brain_protocol::ActAs {
                     namespace: tenant.to_owned(),
                     space: sel.clone(),
+                    subject: String::new(),
                     grant: bits::STANDARD_SPACE,
                 }),
                 wait: brain_protocol::WaitMode::Ack,

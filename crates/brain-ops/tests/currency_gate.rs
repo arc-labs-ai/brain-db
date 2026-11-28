@@ -144,7 +144,7 @@ fn caller(permissions: u32) -> RequestCaller {
 /// A delegated caller, so `trust_tier()` is `Observed`: a channel that
 /// recorded what was said has not asserted a fact.
 fn delegated_caller(permissions: u32) -> RequestCaller {
-    caller(permissions).delegated()
+    caller(permissions).delegated(None)
 }
 
 async fn create_entity(ctx: &OpsContext, rid: u8, name: &str) -> [u8; 16] {

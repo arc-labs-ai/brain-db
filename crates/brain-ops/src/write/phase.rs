@@ -59,9 +59,10 @@ pub enum Phase {
         /// whose data key every mention derived from it is sealed under,
         /// and whose erasure reaches them.
         ///
-        /// `None` names no contributing end user, which is what a delegated
-        /// write leaves: `act_as` selects a namespace and a space, never an
-        /// end user. Such a memory is stored, because a channel that
+        /// `None` names no contributing end user, which is what a write whose
+        /// `act_as` selector named none leaves — a delegation that names an
+        /// end user files the memory under it. Such a memory is stored,
+        /// because a channel that
         /// recorded what was said has observed something; its typed-graph
         /// half is refused, because there is no identity to seal a mention
         /// under and a stand-in would put every end user's names on one.

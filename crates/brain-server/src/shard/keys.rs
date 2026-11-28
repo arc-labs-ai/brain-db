@@ -30,8 +30,15 @@
 //!
 //! ## One keystore file per namespace, and one scope inside it
 //!
-//! Each namespace gets `<dir>/<namespace id>/` holding two keystore files,
-//! each with its own destruction log under `<replica_dir>/<namespace id>/`
+//! **A namespace's key material is addressed by its NAME**, the identity that
+//! is unique across the deployment. The interned
+//! [`brain_core::NamespaceId`] is not: every shard
+//! allocates ids from its own registry starting at `1`, so the first tenant on
+//! one shard and the first on another carry the same id, and this handle is
+//! shared by every shard in the process.
+//!
+//! Each namespace gets `<dir>/<namespace name>/` holding two keystore files,
+//! each with its own destruction log under `<replica_dir>/<namespace name>/`
 //! (`replica_for` carries why the log is per keystore and not per
 //! deployment):
 //!
@@ -69,7 +76,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use brain_core::{EntityTypeId, NamespaceId};
+use brain_core::EntityTypeId;
 use brain_crypto::{
     generate_data_key, FileReplica, KeyRing, Keystore, KeystoreError, LogError, LogSigner,
     LogVerifier, ReplicaError, SealedSecret, WriteOnceReplica as _, SIGNING_SEED_LEN,
@@ -105,8 +112,35 @@ const SPACES_REPLICA_DIR: &str = "spaces";
 const ENTITY_REPLICA_DIR: &str = "entity";
 /// Replica subdirectory used only to prove the replica root is usable at
 /// startup. Reserved, so a namespace named `.probe` cannot collide with it —
-/// a namespace's keystore name is a decimal id and can never be this.
+/// [`safe_directory_name`] refuses any name beginning with `.`.
 const REPLICA_PROBE_DIR: &str = ".probe";
+
+/// Longest namespace name this layer will make a directory for.
+const NAMESPACE_NAME_MAX_LEN: usize = 64;
+
+/// Whether `name` may be joined to a path as one directory component.
+///
+/// Admits a non-empty run of at most [`NAMESPACE_NAME_MAX_LEN`] characters
+/// from `[a-z0-9_-]`, beginning with `[a-z0-9]`.
+///
+/// The set is what keeps two distinct tenants in two distinct directories on
+/// every filesystem this engine runs on. It carries no uppercase, so a
+/// case-insensitive filesystem cannot fold two names together; no non-ASCII,
+/// so a normalising filesystem cannot fold two spellings together; no `.`,
+/// `/` or `\`, so a name is one component and never a traversal. Nothing here
+/// rewrites a name to fit: a rewrite that mapped two tenants onto one
+/// directory would hand them one key tree.
+fn safe_directory_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > NAMESPACE_NAME_MAX_LEN {
+        return false;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("non-empty");
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
 
 /// File holding the destruction log's signing seed, when the operator has
 /// not supplied one. Named as `brain_crypto::KEK_FILE_NAME` is, and created
@@ -176,8 +210,7 @@ pub enum KeystoreSourceError {
 
 /// Why one namespace's keystore could not be opened or used.
 ///
-/// Rendered into the `reason` of a
-/// [`NamespaceKeyError`](brain_planner::executor::context::NamespaceKeyError),
+/// Rendered into the `reason` of a [`NamespaceKeyError`],
 /// each behind a stable `keystore.*` code, because that error carries a
 /// string and §13a still wants a cause a reader can branch on.
 #[derive(Debug, thiserror::Error)]
@@ -223,6 +256,16 @@ pub enum NamespaceKeystoreError {
     /// left keyless — and refusing — than keyed to a scope with no key.
     #[error("keystore.entity_scope_unmintable: {0}")]
     EntityScope(#[source] KeystoreError),
+
+    /// The namespace name is not one this layer will make a directory for.
+    /// A tenant whose name cannot be a directory of its own gets no key
+    /// material: its store refuses every entity write and every space
+    /// provisioning rather than sharing another tenant's key tree.
+    #[error(
+        "keystore.unsafe_namespace_name: {name:?} is not [a-z0-9][a-z0-9_-]{{0,63}}, so it \
+         cannot name this namespace's own keystore directory"
+    )]
+    UnsafeName { name: String },
 }
 
 /// How the deployment's key-encryption key is obtained.
@@ -253,13 +296,18 @@ impl KekSource {
 /// once per namespace per process and the result is cached here as well as by
 /// the caller, because two `Keystore` values over one state file would
 /// clobber each other's saves.
+///
+/// One of these serves every shard in the process, so the cache is keyed on
+/// the namespace NAME: a space key is one answer per `(namespace, space)` and
+/// every shard that touches that namespace must unwrap the same one, while no
+/// two namespaces may ever reach each other's.
 pub struct KeystoreKeySources {
     dir: PathBuf,
     kek: KekSource,
     seed: Zeroizing<[u8; SIGNING_SEED_LEN]>,
     verifier: LogVerifier,
     replica_root: PathBuf,
-    opened: Mutex<BTreeMap<u32, OpenNamespace>>,
+    opened: Mutex<BTreeMap<String, OpenNamespace>>,
 }
 
 /// One namespace's two key sources, kept so a second resolution hands back
@@ -428,15 +476,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl KeystoreKeySources {
-    /// The same entity key tree used by this namespace's row store.
+    /// The same entity key tree used by the row store of the tenant named
+    /// `namespace`.
     pub(crate) fn erasure_keys(
         &self,
-        namespace: NamespaceId,
+        namespace: &str,
     ) -> Result<Arc<KeystoreEntityKeys<Arc<FileReplica>>>, NamespaceKeyError> {
         self.key_sources(namespace)?;
         let opened = self.opened.lock();
         opened
-            .get(&namespace.raw())
+            .get(namespace)
             .map(|keys| Arc::clone(&keys.erasure))
             .ok_or_else(|| NamespaceKeyError::new(namespace, "namespace key tree is not open"))
     }
@@ -484,13 +533,20 @@ impl KeystoreKeySources {
             .map_err(|source| NamespaceKeystoreError::Replica { path, source })
     }
 
-    /// Build both halves for `namespace`, opening its two keystore files.
-    fn open_namespace(
-        &self,
-        namespace: NamespaceId,
-    ) -> Result<OpenNamespace, NamespaceKeystoreError> {
-        let ns_name = namespace.raw().to_string();
-        let dir = self.dir.join(&ns_name);
+    /// Build both halves for the tenant named `namespace`, opening its two
+    /// keystore files.
+    ///
+    /// The name is the whole address: it is this namespace's directory, its
+    /// replica subdirectory and the keystore scope the entity key tree hangs
+    /// under, so no two tenants share a file, a destruction-log chain or a
+    /// key id. A name that cannot be a directory of its own is refused.
+    fn open_namespace(&self, namespace: &str) -> Result<OpenNamespace, NamespaceKeystoreError> {
+        if !safe_directory_name(namespace) {
+            return Err(NamespaceKeystoreError::UnsafeName {
+                name: namespace.to_string(),
+            });
+        }
+        let dir = self.dir.join(namespace);
         std::fs::create_dir_all(&dir).map_err(|source| NamespaceKeystoreError::Directory {
             path: dir.clone(),
             source,
@@ -503,7 +559,7 @@ impl KeystoreKeySources {
         let spaces_path = dir.join(SPACES_KEYSTORE_FILE);
         let spaces = Keystore::open(
             &spaces_path,
-            self.replica_for(&ns_name, SPACES_REPLICA_DIR)?,
+            self.replica_for(namespace, SPACES_REPLICA_DIR)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -520,17 +576,21 @@ impl KeystoreKeySources {
         let entity_path = dir.join(ENTITY_KEYSTORE_FILE);
         let entity_store = Keystore::open(
             &entity_path,
-            self.replica_for(&ns_name, ENTITY_REPLICA_DIR)?,
+            self.replica_for(namespace, ENTITY_REPLICA_DIR)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
             path: entity_path,
             source,
         })?;
+        // The scope is `(namespace name, ENTITY_KEY_SCOPE)`, and the key ids
+        // of this tree derive from those two strings. The name is what makes
+        // them unique across the deployment: the entity scope has no space
+        // component to separate two tenants by.
         let entity = Arc::new(KeystoreEntityKeys::new(
             entity_store,
             self.kek.ring()?,
-            ns_name,
+            namespace,
             ENTITY_KEY_SCOPE,
         ));
         // Nothing in the entity graph works before this scope has a key: no
@@ -552,9 +612,9 @@ impl KeystoreKeySources {
 }
 
 impl NamespaceKeySources for KeystoreKeySources {
-    fn key_sources(&self, namespace: NamespaceId) -> Result<NamespaceKeys, NamespaceKeyError> {
+    fn key_sources(&self, namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
         let mut opened = self.opened.lock();
-        if let Some(found) = opened.get(&namespace.raw()) {
+        if let Some(found) = opened.get(namespace) {
             return Ok(NamespaceKeys {
                 entity: Arc::clone(&found.entity),
                 space: Arc::clone(&found.space),
@@ -566,7 +626,7 @@ impl NamespaceKeySources for KeystoreKeySources {
             // none of this. So the cause is logged here, where it is known.
             tracing::error!(
                 target: "brain_server::keys",
-                namespace = namespace.raw(),
+                namespace,
                 error = %e,
                 "this namespace's keystore could not be opened; its store refuses every entity \
                  write and every space provisioning",
@@ -577,7 +637,7 @@ impl NamespaceKeySources for KeystoreKeySources {
             entity: Arc::clone(&built.entity),
             space: Arc::clone(&built.space),
         };
-        opened.insert(namespace.raw(), built);
+        opened.insert(namespace.to_string(), built);
         Ok(keys)
     }
 }
@@ -730,12 +790,24 @@ impl SubjectDataKeys for MintOnFirstWrite {
         plaintext: &[u8],
     ) -> Result<SealedSecret, MentionKeyError> {
         if !self.inner.holds_subject(subject) {
+            // An erased subject keeps its destruction record and is never
+            // minted again, so the write that named one is refused below and
+            // is said out loud here: a tenant still addressing an erased end
+            // user is sending content that will not be stored, and nothing
+            // else in the system reports that.
+            if self.inner.subject_key_state(subject) == SubjectKeyState::Erased {
+                tracing::warn!(
+                    target: "brain_server::keys",
+                    "a write named an erased subject; it is refused rather than given a second \
+                     data key, so nothing is stored for it",
+                );
+            }
             // Not an error to be reported: a subject's first write is the
             // first time the key tree hears of it. A mint that refuses —
             // because the subject was erased, or the scope has no key —
             // leaves the seal below to answer `NoSubjectKey`, which is the
             // same answer either way and the one a caller may act on.
-            if let Err(e) = self.inner.mint_subject(subject) {
+            else if let Err(e) = self.inner.mint_subject(subject) {
                 tracing::debug!(
                     target: "brain_server::keys",
                     error = %e,
@@ -824,13 +896,15 @@ impl SubjectDataKeys for MintOnFirstWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::{EntityId, EntityType, MemoryId, SessionId};
+    use brain_core::{EntityId, EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::MentionWrite;
     use brain_metadata::tables::entity_mention::MentionAad;
     use brain_metadata::{entity_get, entity_put, entity_rendered_name, RowScope};
     use brain_planner::executor::context::NamespaceStores;
 
     const NS: NamespaceId = NamespaceId::SYSTEM;
+    /// The reserved system namespace's name, which every metadata store seeds.
+    const NS_NAME: &str = "brain";
     const NOW: u64 = 1_700_000_000_000_000_000;
 
     fn subject() -> SubjectId {
@@ -878,16 +952,42 @@ mod tests {
             &self,
             sources: Arc<KeystoreKeySources>,
         ) -> brain_planner::executor::context::SharedMetadataDb {
-            let shard_root = self.dir.path().join("shard");
+            self.shard("shard", NS_NAME, sources).1
+        }
+
+        /// A shard of its own, holding one interned tenant, over this
+        /// deployment's key material.
+        ///
+        /// Returns the id the shard's own registry allocated alongside the
+        /// tenant's store. Each shard allocates from `1`, so two shards name
+        /// two different tenants by the same id.
+        fn shard(
+            &self,
+            root: &str,
+            tenant: &str,
+            sources: Arc<KeystoreKeySources>,
+        ) -> (
+            NamespaceId,
+            brain_planner::executor::context::SharedMetadataDb,
+        ) {
+            let shard_root = self.dir.path().join(root);
             std::fs::create_dir_all(&shard_root).expect("shard root");
             let metadata = Arc::new(
                 brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
                     .expect("shard store"),
             );
-            NamespaceStores::new(metadata, shard_root)
+            let id = {
+                let wtxn = metadata.write_txn().expect("registry txn");
+                let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, tenant, NOW)
+                    .expect("intern");
+                wtxn.commit().expect("registry commit");
+                id
+            };
+            let store = NamespaceStores::new(metadata, shard_root)
                 .with_key_sources(sources)
-                .get(NS)
-                .expect("namespace store")
+                .get(id)
+                .expect("namespace store");
+            (id, store)
         }
     }
 
@@ -972,11 +1072,8 @@ mod tests {
     fn a_scoped_digest_through_the_namespaces_own_forwarder_reaches_its_key_source() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources.key_sources(NS).expect("ns 0 keys").entity;
-        let there = sources
-            .key_sources(NamespaceId::from(42))
-            .expect("ns 42 keys")
-            .entity;
+        let here = sources.key_sources(NS_NAME).expect("brain keys").entity;
+        let there = sources.key_sources("globex").expect("globex keys").entity;
 
         let aad = RowAad::new(
             NS.raw().to_string(),
@@ -1039,11 +1136,8 @@ mod tests {
     fn a_name_tag_is_stable_within_a_namespace_and_differs_across_two() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources.key_sources(NS).expect("ns 0 keys").entity;
-        let there = sources
-            .key_sources(NamespaceId::from(42))
-            .expect("ns 42 keys")
-            .entity;
+        let here = sources.key_sources(NS_NAME).expect("brain keys").entity;
+        let there = sources.key_sources("globex").expect("globex keys").entity;
 
         let a = here.name_tag(EntityType::PERSON_ID, "priya raman").unwrap();
         assert_eq!(
@@ -1069,8 +1163,8 @@ mod tests {
     fn resolving_a_namespace_twice_returns_one_keystore_rather_than_two_writers() {
         let d = Deployment::new();
         let sources = d.sources();
-        let first = sources.key_sources(NS).expect("first");
-        let second = sources.key_sources(NS).expect("second");
+        let first = sources.key_sources(NS_NAME).expect("first");
+        let second = sources.key_sources(NS_NAME).expect("second");
         assert!(
             Arc::ptr_eq(&first.entity, &second.entity),
             "one keystore file, one handle"
@@ -1089,7 +1183,7 @@ mod tests {
     fn a_subject_data_key_is_minted_at_its_first_seal_and_never_by_a_probe() {
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources.key_sources(NS).expect("keys").entity;
+        let keys = sources.key_sources(NS_NAME).expect("keys").entity;
 
         assert!(
             !keys.holds_subject(subject()),
@@ -1139,7 +1233,7 @@ mod tests {
 
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources.key_sources(NS).expect("keys").entity;
+        let keys = sources.key_sources(NS_NAME).expect("keys").entity;
 
         assert!(
             !keys.holds_space_payload_key(),
@@ -1240,8 +1334,8 @@ mod tests {
         // under another's. Both hold a key for this subject; neither holds
         // the other's.
         let other = Deployment::new();
-        let mine = d.sources().key_sources(NS).expect("mine").entity;
-        let theirs = other.sources().key_sources(NS).expect("theirs").entity;
+        let mine = d.sources().key_sources(NS_NAME).expect("mine").entity;
+        let theirs = other.sources().key_sources(NS_NAME).expect("theirs").entity;
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
@@ -1287,14 +1381,12 @@ mod tests {
         let d = Deployment::new();
         let first = Arc::new(d.sources());
 
-        let purged = NamespaceId::from(11);
-        let bystander = NamespaceId::from(12);
-        let (purged_ns, purged_space) = brain_metadata::registry::keys::keystore_names(
-            RowScope::from_bytes(purged.raw(), [0xEE; 16]),
-        );
-        let (by_ns, by_space) = brain_metadata::registry::keys::keystore_names(
-            RowScope::from_bytes(bystander.raw(), [0xFF; 16]),
-        );
+        let purged = "acme";
+        let bystander = "globex";
+        let (purged_ns, purged_space) =
+            brain_metadata::registry::keys::keystore_names(RowScope::from_bytes(11, [0xEE; 16]));
+        let (by_ns, by_space) =
+            brain_metadata::registry::keys::keystore_names(RowScope::from_bytes(12, [0xFF; 16]));
 
         // Both namespaces hold a space key, and both entity trees are live.
         let purged_keys = first.key_sources(purged).expect("purged ns");
@@ -1342,6 +1434,161 @@ mod tests {
         );
     }
 
+    /// Two tenants whose shards interned them under the SAME `NamespaceId`
+    /// share no key material at all.
+    ///
+    /// Every shard allocates namespace ids from its own registry starting at
+    /// `1`, and one [`KeystoreKeySources`] serves every shard in the process,
+    /// so an id names a different tenant on each of them. The tenant name is
+    /// the deployment-wide identity, and it is what addresses key material.
+    ///
+    /// Asserted on all three things one address would have shared: the
+    /// name-tag MAC key, the entity scope's subject data keys, and the
+    /// destruction-log chain an erasure writes into.
+    #[test]
+    fn two_tenants_holding_one_namespace_id_share_no_entity_key_material() {
+        let d = Deployment::new();
+        let sources = Arc::new(d.sources());
+
+        let (acme_id, acme_store) = d.shard("shard-a", "acme", Arc::clone(&sources));
+        let (globex_id, globex_store) = d.shard("shard-b", "globex", Arc::clone(&sources));
+        assert_eq!(
+            acme_id, globex_id,
+            "two shards hand two tenants one id, which is the premise of this test",
+        );
+
+        let acme = acme_store.entity_keys().expect("acme key source");
+        let globex = globex_store.entity_keys().expect("globex key source");
+
+        // The name-tag MAC key. A tag is the entity uniqueness index key, so
+        // one shared tag key makes one tenant's index address the other's
+        // rows.
+        assert_ne!(
+            acme.name_tag(EntityType::PERSON_ID, "priya raman").unwrap(),
+            globex
+                .name_tag(EntityType::PERSON_ID, "priya raman")
+                .unwrap(),
+            "two tenants must not compute one name tag for one name",
+        );
+
+        // The subject data key. A `SubjectId` is application-supplied, so two
+        // tenants keying on one external identifier name the same subject;
+        // what must not be the same is the key their mentions seal under.
+        let acme_aad = MentionAad::new(
+            RowScope::from_bytes(acme_id.raw(), [0xAB; 16]),
+            EntityId::new(),
+            subject(),
+            MemoryId::from_raw(1),
+            NOW,
+        );
+        let sealed = acme
+            .seal_mention(subject(), &acme_aad, b"Priya Raman")
+            .expect("acme's first seal mints its subject key");
+        assert!(
+            !globex.holds_subject(subject()),
+            "the other tenant's key tree has never heard of this subject",
+        );
+        assert_eq!(
+            globex.open_mention(subject(), &acme_aad, &sealed),
+            Err(MentionKeyError::NoSubjectKey),
+            "one tenant's mention must not open under the other's key tree",
+        );
+
+        // The destruction-log chain. An erasure run for one tenant destroys
+        // that tenant's subject key and records it in that tenant's own
+        // chain; the other tenant's rows stay readable and its keystore still
+        // opens from disk, which a shared chain would refuse.
+        let globex_aad = MentionAad::new(
+            RowScope::from_bytes(globex_id.raw(), [0xCD; 16]),
+            EntityId::new(),
+            subject(),
+            MemoryId::from_raw(1),
+            NOW,
+        );
+        let globex_sealed = globex
+            .seal_mention(subject(), &globex_aad, b"Priya Raman")
+            .expect("globex's first seal mints its own subject key");
+
+        let signer = sources.signer().expect("signer");
+        sources
+            .erasure_keys("acme")
+            .expect("acme erasure keys")
+            .destroy_subject(&signer, subject(), 1_700_000_000_000)
+            .expect("the erasure records its destruction");
+
+        assert_eq!(
+            acme.open_mention(subject(), &acme_aad, &sealed),
+            Err(MentionKeyError::NoSubjectKey),
+            "the erased tenant's own mention stops opening",
+        );
+        assert_eq!(
+            globex
+                .open_mention(subject(), &globex_aad, &globex_sealed)
+                .expect("the other tenant's mention still opens")
+                .as_slice(),
+            b"Priya Raman",
+            "an erasure for one tenant must not reach another tenant's rows",
+        );
+
+        // From disk, as a restart does: a keystore opens only at its own
+        // chain's head, so a chain carrying another tenant's destruction
+        // would leave this one permanently unopenable.
+        let after = d.sources();
+        assert!(
+            after
+                .key_sources("globex")
+                .expect("the other tenant's keystore opens after the erasure")
+                .entity
+                .holds_subject(subject()),
+            "and still holds its own subject key",
+        );
+    }
+
+    /// A namespace whose name cannot be one directory component gets no key
+    /// material.
+    ///
+    /// The name is this tenant's keystore directory, its replica
+    /// subdirectory and its entity keystore scope. A name that traverses, is
+    /// empty, or differs from another only by case or by Unicode spelling
+    /// could land two tenants in one directory, so it is refused instead —
+    /// and a refused namespace writes nothing rather than writing into
+    /// someone else's key tree.
+    #[test]
+    fn a_namespace_name_that_cannot_be_its_own_directory_is_refused() {
+        let d = Deployment::new();
+        let sources = d.sources();
+
+        for name in [
+            "",
+            ".",
+            "..",
+            ".probe",
+            "acme/globex",
+            "../acme",
+            "acme\\globex",
+            "Acme",
+            "ACME",
+            "acmé",
+            "-acme",
+            "_acme",
+            "acme globex",
+        ] {
+            let err = sources
+                .key_sources(name)
+                .expect_err("an unsafe namespace name mints no key material");
+            assert!(
+                err.to_string().contains("keystore.unsafe_namespace_name"),
+                "{name:?} was refused for the wrong reason: {err}",
+            );
+        }
+
+        for name in ["acme", "globex-eu", "tenant_7", "brain", "0"] {
+            sources
+                .key_sources(name)
+                .unwrap_or_else(|e| panic!("{name:?} is a usable directory component: {e}"));
+        }
+    }
+
     /// An entity whose every mention is unreadable is **unnamed**, and the
     /// difference from a row named the empty string is visible wherever a
     /// caller can act on it.
@@ -1375,7 +1622,7 @@ mod tests {
         // destroy anything. The tag key differs too, so nothing here claims
         // to be an erasure — only to be a row whose mentions do not open.
         let blind = Deployment::new();
-        let blind_keys = blind.sources().key_sources(NS).expect("keys").entity;
+        let blind_keys = blind.sources().key_sources(NS_NAME).expect("keys").entity;
 
         let rtxn = store.read_txn().expect("rtxn");
         assert!(

@@ -9,8 +9,9 @@ use crate::shared::primitives::{
 
 /// Per-request effective-identity selector carried on data-plane op
 /// requests. When present, the op runs as this `(namespace, space)` on
-/// behalf of the authenticated connection principal; when the field is
-/// absent the op runs as the connection's own key-bound identity.
+/// behalf of the authenticated connection principal, for the end user named
+/// by `subject`; when the field is absent the op runs as the connection's
+/// own key-bound identity.
 ///
 /// Honored only when the connection principal holds `can_act_as` and
 /// `namespace` lies within its granted `may_act` allowlist — otherwise
@@ -33,18 +34,39 @@ pub struct ActAs {
     /// same name meant the one sentence above had to say both. Two values,
     /// two names.
     pub space: String,
-    /// Extra permission bits the delegating principal grants this one
-    /// delegated op, on top of the fixed `STANDARD_SPACE` mask the
-    /// effective identity always receives. Only the delegable bits —
-    /// `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — may be set, and
-    /// only ones the connection principal itself holds; anything else is
-    /// rejected with `ActAsDenied` (a delegator can never grant more than
-    /// it has). `0` (the default) means "no extra rights" — exactly the
-    /// pre-`grant` behaviour.
+    /// The end user whose rows this op writes, within the effective space.
+    ///
+    /// Opaque to Brain and interpreted only inside `(namespace, space)`, so
+    /// one tenant's subject string can never name another tenant's subject.
+    /// The server derives a stable 16-byte subject id from it and seals this
+    /// op's rows beneath that subject's own data key; erasing the subject
+    /// destroys that key and with it every row sealed under it. A subject is
+    /// a data-partitioning claim, not an authority claim: it widens no
+    /// capability, and the grant below still bounds what the op may do.
+    ///
+    /// Printable ASCII (`0x21..=0x7E`), at most 256 bytes, matched byte for
+    /// byte. A value outside that is refused with `ActAsDenied` rather than
+    /// reshaped to fit, because a reshaped subject names a different end user.
+    ///
+    /// An empty string (omitted on the wire) names no subject: the op is
+    /// filed under the connection's own credential identity, and a delegated
+    /// op carrying none has nothing per-subject to erase.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    /// The capability bits this op runs with. The effective identity receives
+    /// `grant & principal & DELEGABLE` and nothing more, so a selector must
+    /// name every bit its op needs — a grant of `0` conveys no capability at
+    /// all. There is no floor: nothing is ORed in, so a delegated identity is
+    /// never a superset of its delegator. A bit outside the delegable set, or
+    /// one the connection principal does not itself hold, is rejected with
+    /// `ActAsDenied` rather than masked off. `ADMIN` (`1 << 5`) is never
+    /// delegable — it mints and revokes keys, so a delegate holding it could
+    /// issue itself a credential its delegator never authorized — and nor are
+    /// `ACT_AS` (the right to re-delegate) and `LLM_CREDENTIAL` (the
+    /// credential the namespace pays with).
     ///
     /// Wire: omitted from the CBOR map when `0` and defaulted to `0` when
-    /// absent, so a selector without a grant encodes byte-identically to
-    /// the two-field form and old peers interoperate unchanged.
+    /// absent.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub grant: u32,
 }
@@ -2180,6 +2202,7 @@ mod memory_list_tests {
         req.act_as = Some(ActAs {
             namespace: "acme".into(),
             space: "acme:space".into(),
+            subject: String::new(),
             grant: 0,
         });
         req.cursor = Vec::new();

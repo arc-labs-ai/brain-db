@@ -45,7 +45,7 @@ pub use error::{Error, Result};
 pub use ids::{
     AuditId, EntityId, EntityTypeId, EvidenceOverflowId, ExtractorId, MemoryId, MergeId,
     NamespaceId, PredicateId, RelationId, RelationTypeId, RequestId, SessionId, ShardId, SlotIndex,
-    SlotVersion, SpaceId, StatementId, SubjectId, TxnId, MAX_SLOT_INDEX,
+    SlotVersion, SpaceId, StatementId, SubjectId, SubjectNameError, TxnId, MAX_SLOT_INDEX,
 };
 pub use migration::{
     MigrationByReason, MigrationId, MigrationItem, MigrationPlan, MigrationReason, MigrationSummary,

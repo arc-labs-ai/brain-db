@@ -539,7 +539,12 @@ impl RequestBody {
 ///     request_id: [0; 16],
 ///     txn_id: None,
 ///     occurred_at_unix_nanos: None,
-///     act_as: Some(ActAs { namespace: "acme".into(), space: "acme:u1".into(), grant: 0 }),
+///     act_as: Some(ActAs {
+///         namespace: "acme".into(),
+///         space: "acme:u1".into(),
+///         subject: String::new(),
+///         grant: 0,
+///     }),
 ///     wait: WaitMode::Ack,
 ///     allow_duplicates: false,
 /// });
@@ -737,6 +742,7 @@ mod tests {
             act_as: Some(ActAs {
                 namespace: "acme".into(),
                 space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
             wait: WaitMode::Ack,
@@ -869,6 +875,7 @@ mod tests {
             act_as: Some(ActAs {
                 namespace: "acme".into(),
                 space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -910,6 +917,7 @@ mod tests {
             act_as: Some(ActAs {
                 namespace: "acme".into(),
                 space: "acme:space".into(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -937,6 +945,7 @@ mod tests {
             act_as: Some(crate::ops::memory::ActAs {
                 namespace: "acme".to_string(),
                 space: "support-bot:user123".to_string(),
+                subject: String::new(),
                 grant: 0,
             }),
         }));
@@ -1123,6 +1132,7 @@ mod tests {
         let sel = ActAs {
             namespace: "acme".into(),
             space: "acme:u1".into(),
+            subject: String::new(),
             grant: 1 << 4,
         };
         let bodies = [
@@ -1185,36 +1195,47 @@ mod tests {
         assert!(act_as_of(&empty).is_none());
     }
 
-    /// `grant` is optional on the `act_as` map: absent → 0 on decode, 0 →
-    /// omitted on encode.
+    /// `subject` and `grant` are both optional on the `act_as` map: absent →
+    /// empty / 0 on decode, empty / 0 → omitted on encode.
     ///
-    /// The delegable bits are absent from the map when nobody is delegating,
-    /// the same way `act_as` itself is absent when nobody is acting as anyone.
-    /// What this pins is that the round trip is byte-identical, so the common
-    /// two-key selector costs nothing extra on the wire.
+    /// Neither key is in the map when nobody is delegating for an end user or
+    /// granting anything, the same way `act_as` itself is absent when nobody
+    /// is acting as anyone. What this pins is that the round trip is
+    /// byte-identical, so the common two-key selector costs nothing extra on
+    /// the wire — a peer that omits them is not required to send them.
     #[test]
-    fn act_as_grant_is_optional_and_omitted_when_zero() {
+    fn act_as_subject_and_grant_are_optional_and_omitted_when_unset() {
         #[derive(serde::Serialize)]
-        struct UngrantedActAs<'a> {
+        struct BareActAs<'a> {
             namespace: &'a str,
             space: &'a str,
         }
-        let ungranted = crate::codec::cbor::to_cbor_bytes(&UngrantedActAs {
+        let bare = crate::codec::cbor::to_cbor_bytes(&BareActAs {
             namespace: "acme",
             space: "acme:u1",
         });
-        let decoded: ActAs = crate::codec::cbor::from_cbor_bytes(&ungranted).unwrap();
+        let decoded: ActAs = crate::codec::cbor::from_cbor_bytes(&bare).unwrap();
         assert_eq!(decoded.grant, 0);
-        assert_eq!(crate::codec::cbor::to_cbor_bytes(&decoded), ungranted);
+        assert_eq!(decoded.subject, "");
+        assert_eq!(crate::codec::cbor::to_cbor_bytes(&decoded), bare);
 
         let granted = ActAs {
             grant: 1 << 5,
-            ..decoded
+            ..decoded.clone()
         };
         let bytes = crate::codec::cbor::to_cbor_bytes(&granted);
-        assert_ne!(bytes, ungranted, "a non-zero grant must reach the wire");
+        assert_ne!(bytes, bare, "a non-zero grant must reach the wire");
         let back: ActAs = crate::codec::cbor::from_cbor_bytes(&bytes).unwrap();
         assert_eq!(back.grant, 1 << 5);
+
+        let for_user = ActAs {
+            subject: "user-42".into(),
+            ..decoded
+        };
+        let bytes = crate::codec::cbor::to_cbor_bytes(&for_user);
+        assert_ne!(bytes, bare, "a named subject must reach the wire");
+        let back: ActAs = crate::codec::cbor::from_cbor_bytes(&bytes).unwrap();
+        assert_eq!(back.subject, "user-42");
     }
 
     #[test]
@@ -1222,6 +1243,7 @@ mod tests {
         let selector = ActAs {
             namespace: "acme".into(),
             space: "acme:space".into(),
+            subject: String::new(),
             grant: 0,
         };
 
@@ -1487,6 +1509,7 @@ mod tests {
         let selector = ActAs {
             namespace: "acme".into(),
             space: "acme:space".into(),
+            subject: String::new(),
             grant: 0,
         };
         let sel = || Some(selector.clone());

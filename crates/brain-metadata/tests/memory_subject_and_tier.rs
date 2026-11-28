@@ -6,12 +6,12 @@
 //! scope metadata `rows.redb` holds — "subject, space, session, timestamps" —
 //! so the column is the register's own expectation, not a new one.
 //!
-//! §3c's three rules about which subject a write names: "A first-party write
-//! names itself… A delegated write names nobody, and is refused… The
-//! knowledge-base subject is not a default. It means *no contributing end
-//! user*, and no erasure reaches it, so a row filed under it is content no
-//! erasure can destroy. An all-zero subject is refused rather than accepted as
-//! 'unset'."
+//! Which subject a write names: a first-party write names itself; a delegated
+//! write names the end user its `act_as` selector names, and a selector naming
+//! none leaves the row with no subject at all. The knowledge-base subject is
+//! not a default — it means *no contributing end user*, and no erasure reaches
+//! it, so a row filed under it is content no erasure can destroy. An all-zero
+//! subject is refused rather than accepted as "unset".
 //!
 //! §12a: "derived rows ──► tier = MIN( tier of every piece of its evidence )
 //! so a poisoned input cannot launder itself upward through extraction,
@@ -181,8 +181,8 @@ fn two_first_party_writers_memories_carry_two_different_subjects() {
 /// §12a: "A hosted deployment writes through `ACT_AS` … so delegated `ENCODE`
 /// is `OBSERVED` by construction."
 ///
-/// A delegated write names nobody, so its memory is stored and carries no
-/// subject. The row is the record of that: `None`, not a stand-in.
+/// A write that named no end user is stored and carries no subject. The row
+/// is the record of that: `None`, not a stand-in.
 #[test]
 fn a_memory_naming_no_subject_stores_none_rather_than_a_stand_in() {
     let (_d, db) = open_db();

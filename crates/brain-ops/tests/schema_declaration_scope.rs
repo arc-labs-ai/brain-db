@@ -85,6 +85,7 @@ fn act_as(space: &str) -> Option<ActAs> {
     Some(ActAs {
         namespace: NS.into(),
         space: space.into(),
+        subject: String::new(),
         grant: bits::SCHEMA_UPLOAD,
     })
 }

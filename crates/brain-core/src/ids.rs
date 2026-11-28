@@ -515,6 +515,11 @@ impl NamespaceId {
 /// This is the identity a data key is derived for, the identity a mention is
 /// payload under, and the identity an erasure destroys. A row that carries no
 /// subject carries no erasable content.
+///
+/// A first-party credential IS its own subject and its id is the credential's
+/// user identity. A delegated write names an end user as a string, and
+/// [`SubjectId::derive_from_string`] turns that string into the id this type
+/// holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SubjectId([u8; 16]);
 
@@ -541,7 +546,114 @@ impl SubjectId {
     pub fn is_knowledge_base(self) -> bool {
         self == Self::KNOWLEDGE_BASE
     }
+
+    /// The longest subject string a caller may name, in bytes.
+    ///
+    /// The id derived from it is fixed-width, so length past an identifier's
+    /// buys nothing. A longer value is refused, never truncated: a truncated
+    /// subject names a different end user, and the rows sealed under it would
+    /// be unreachable under the name the caller used and unerasable by it.
+    pub const MAX_NAME_BYTES: usize = 256;
+
+    /// What a subject string must be before an id is derived from it.
+    ///
+    /// Printable ASCII, non-empty, and within [`Self::MAX_NAME_BYTES`]. The
+    /// value is matched byte for byte and is never trimmed, truncated or
+    /// case-folded, so anything that does not already satisfy this is refused
+    /// rather than reshaped — a subject that does not survive unchanged is a
+    /// different subject, with a different data key and a different erasure.
+    ///
+    /// # Errors
+    /// [`SubjectNameError`] naming which of the three rules the string broke.
+    pub fn validate_name(name: &str) -> Result<(), SubjectNameError> {
+        if name.is_empty() {
+            return Err(SubjectNameError::Empty);
+        }
+        if name.len() > Self::MAX_NAME_BYTES {
+            return Err(SubjectNameError::TooLong {
+                len: name.len(),
+                max: Self::MAX_NAME_BYTES,
+            });
+        }
+        if let Some(offset) = name.bytes().position(|b| !b.is_ascii_graphic()) {
+            return Err(SubjectNameError::NotPrintableAscii { offset });
+        }
+        Ok(())
+    }
+
+    /// Derive the subject id an application's subject string names, inside one
+    /// `(namespace, space)`.
+    ///
+    /// `SubjectId = UUIDv5(UUIDv5(UUIDv5(BRAIN_ROOT_SUBJECT_UUID, namespace), space_id), name)`.
+    ///
+    /// The scope is folded into the seed, so one tenant's subject string can
+    /// never produce another tenant's subject id and the same string in two
+    /// spaces names two subjects with two data keys. The space is the resolved
+    /// 16-byte id rather than the selector string, because a delegated op may
+    /// select the credential's key-bound space, which has no string.
+    ///
+    /// Derived rather than minted so the id is reproducible from the string the
+    /// caller keeps sending; the **data key** beneath it is stored random, which
+    /// is what makes it destroyable.
+    ///
+    /// The derivation never yields [`Self::KNOWLEDGE_BASE`]: a UUIDv5 pins the
+    /// version nibble and the variant bits, so bytes 6 and 8 are non-zero for
+    /// every input. No application string can therefore file rows under the
+    /// subject no erasure reaches.
+    ///
+    /// The derivation is **frozen**: changing it re-keys every subject in every
+    /// deployment and orphans their data keys. Pinned by a golden test.
+    ///
+    /// # Errors
+    /// [`SubjectNameError`] when `name` is not a subject string
+    /// ([`Self::validate_name`]).
+    pub fn derive_from_string(
+        namespace: &str,
+        space: SpaceId,
+        name: &str,
+    ) -> Result<Self, SubjectNameError> {
+        Self::validate_name(name)?;
+        let ns_uuid = Uuid::new_v5(&BRAIN_ROOT_SUBJECT_UUID, namespace.as_bytes());
+        let scope_uuid = Uuid::new_v5(&ns_uuid, space.0.as_bytes());
+        Ok(Self(*Uuid::new_v5(&scope_uuid, name.as_bytes()).as_bytes()))
+    }
 }
+
+/// Why a subject string names no subject.
+///
+/// Each variant is a refusal and never a correction: the engine does not
+/// reshape a subject to fit, because the reshaped value names a different end
+/// user than the caller meant and seals rows that caller can never erase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SubjectNameError {
+    /// The empty string names no end user. A request that means "no subject"
+    /// omits the field; it does not send it empty.
+    #[error("a subject must name an end user; the empty string names none")]
+    Empty,
+    /// Longer than [`SubjectId::MAX_NAME_BYTES`].
+    #[error(
+        "a subject is at most {max} bytes and this one is {len}: refused rather than truncated, \
+         because a truncated subject names a different end user"
+    )]
+    TooLong { len: usize, max: usize },
+    /// Carries a byte outside `0x21..=0x7E`.
+    #[error(
+        "a subject must be printable ASCII (0x21..=0x7E), with no spaces and no control \
+         characters; the byte at offset {offset} is not. Encode anything else — a subject is \
+         matched byte for byte, so it is not reshaped to fit"
+    )]
+    NotPrintableAscii { offset: usize },
+}
+
+/// Root namespace UUID for the `subject_id` derivation. Any random, fixed
+/// UUID works — it only needs to be stable forever, because it seeds
+/// [`SubjectId::derive_from_string`] and changing it re-keys every subject in
+/// every deployment. Distinct from [`BRAIN_ROOT_NAMESPACE_UUID`] so the
+/// subject tree and the space tree are domain-separated and no subject id can
+/// be made to equal a space id. Pinned by a golden test; do not edit.
+pub const BRAIN_ROOT_SUBJECT_UUID: Uuid = Uuid::from_bytes([
+    0x62, 0x72, 0x61, 0x69, 0x6e, 0x2d, 0x73, 0x75, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x2d, 0x72, 0x74,
+]);
 
 #[cfg(test)]
 mod tests {
@@ -590,6 +702,130 @@ mod tests {
         assert_eq!(a, SpaceId::derive_from_string("nsA", "u1"));
         // A real non-empty string never collides with the NIL sentinel.
         assert_ne!(a, SpaceId::NIL);
+    }
+
+    /// GOLDEN: the `subject_id` derivation is frozen. A fixed
+    /// `(namespace, space, name)` maps to a fixed 16 bytes forever —
+    /// changing it re-keys every subject in every deployment and orphans
+    /// the data key each one's rows are sealed under, which is an erasure
+    /// nobody asked for. If it fails, the derivation changed; do not "fix"
+    /// it by editing the expected bytes.
+    #[test]
+    fn derive_subject_id_is_frozen_golden() {
+        assert_eq!(
+            *BRAIN_ROOT_SUBJECT_UUID.as_bytes(),
+            [
+                0x62, 0x72, 0x61, 0x69, 0x6e, 0x2d, 0x73, 0x75, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x2d,
+                0x72, 0x74,
+            ],
+        );
+        let space = SpaceId::derive_from_string("acme", "support-bot:user123");
+        let got = SubjectId::derive_from_string("acme", space, "user-42").unwrap();
+        assert_eq!(
+            got.to_bytes(),
+            [
+                0x31, 0x31, 0x9c, 0x87, 0xe0, 0x5e, 0x5e, 0xd5, 0x93, 0x5a, 0x9b, 0x14, 0xcc, 0xb2,
+                0x44, 0x05,
+            ],
+            "subject_id derivation drifted: {got:?}",
+        );
+    }
+
+    /// One subject string names one subject inside one scope, and nothing
+    /// outside it. Two spaces, or two namespaces, hold two subjects with two
+    /// data keys — so erasing one end user never touches the other tenant's.
+    #[test]
+    fn a_subject_string_is_scoped_to_its_namespace_and_space() {
+        let here = SpaceId::derive_from_string("acme", "prod");
+        let there = SpaceId::derive_from_string("acme", "staging");
+        let d = |ns, sp| SubjectId::derive_from_string(ns, sp, "u1").unwrap();
+
+        assert_eq!(d("acme", here), d("acme", here), "the id is reproducible");
+        assert_ne!(
+            d("acme", here),
+            d("acme", there),
+            "one string in two spaces must name two subjects"
+        );
+        assert_ne!(
+            d("acme", here),
+            d("globex", here),
+            "one string in two namespaces must name two subjects"
+        );
+    }
+
+    /// The subject tree and the space tree are domain-separated: no subject
+    /// string can be made to produce a space's id, nor the reverse.
+    #[test]
+    fn a_subject_id_never_equals_a_space_id() {
+        let space = SpaceId::derive_from_string("acme", "prod");
+        let subject = SubjectId::derive_from_string("acme", space, "prod").unwrap();
+        assert_ne!(subject.to_bytes(), *space.0.as_bytes());
+        assert_ne!(
+            subject.to_bytes(),
+            *SpaceId::derive_from_string("acme", "u1").0.as_bytes()
+        );
+    }
+
+    /// A subject is refused, never reshaped: the reshaped value names a
+    /// different end user, whose rows the caller could not then reach or
+    /// erase.
+    #[test]
+    fn a_string_that_is_not_a_subject_is_refused_rather_than_coerced() {
+        let space = SpaceId::derive_from_string("acme", "prod");
+        assert_eq!(
+            SubjectId::derive_from_string("acme", space, ""),
+            Err(SubjectNameError::Empty),
+        );
+        assert_eq!(
+            SubjectId::derive_from_string("acme", space, "user 42"),
+            Err(SubjectNameError::NotPrintableAscii { offset: 4 }),
+            "a space is not printable ASCII"
+        );
+        assert_eq!(
+            SubjectId::derive_from_string("acme", space, "user\n42"),
+            Err(SubjectNameError::NotPrintableAscii { offset: 4 }),
+        );
+        let long = "u".repeat(SubjectId::MAX_NAME_BYTES + 1);
+        assert_eq!(
+            SubjectId::derive_from_string("acme", space, &long),
+            Err(SubjectNameError::TooLong {
+                len: SubjectId::MAX_NAME_BYTES + 1,
+                max: SubjectId::MAX_NAME_BYTES,
+            }),
+        );
+        assert!(
+            SubjectId::derive_from_string("acme", space, &"u".repeat(SubjectId::MAX_NAME_BYTES))
+                .is_ok(),
+            "the bound itself is admitted"
+        );
+    }
+
+    proptest! {
+        /// No application string derives the knowledge-base subject. That id
+        /// means "no contributing end user" and no erasure reaches it, so a
+        /// derivation that could produce it would let a tenant file rows
+        /// permanently beyond erasure by choosing a subject string.
+        ///
+        /// It is impossible rather than refused: a UUIDv5 pins the version
+        /// nibble of byte 6 and the variant bits of byte 8, so neither byte is
+        /// ever zero.
+        #[test]
+        fn no_subject_string_derives_the_knowledge_base_subject(
+            ns in "[a-z]{1,8}",
+            space in "[a-z0-9:-]{1,24}",
+            name in "[!-~]{1,64}",
+        ) {
+            let id = SubjectId::derive_from_string(
+                &ns,
+                SpaceId::derive_from_string(&ns, &space),
+                &name,
+            )
+            .unwrap();
+            prop_assert!(!id.is_knowledge_base());
+            let b = id.to_bytes();
+            prop_assert_eq!(b[6] & 0xF0, 0x50, "the UUIDv5 version nibble is pinned");
+            prop_assert_eq!(b[8] & 0xC0, 0x80, "the UUID variant bits are pinned");
+        }
     }
 
     #[test]

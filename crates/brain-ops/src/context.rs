@@ -136,12 +136,12 @@ pub struct OpsContext {
     ///
     /// Every spelling of an entity's name lives on a mention sealed under
     /// one subject's data key, so an entity write names a subject or it
-    /// does not happen. `None` means this request names none, and the
-    /// entity handlers refuse rather than attribute the mention to the
-    /// credential that carried it: a delegated write speaks for an end user
-    /// the wire does not identify, and filing every end user's mentions
-    /// under the delegating key would put one identity on all of them and
-    /// take them all out of reach of any one erasure.
+    /// does not happen. A delegated request carries the end user it acts
+    /// for, and this is the subject derived from it. `None` means this
+    /// request names none, and the entity handlers refuse rather than
+    /// attribute the mention to the credential that carried it: filing every
+    /// end user's mentions under the delegating key would put one identity
+    /// on all of them and take them all out of reach of any one erasure.
     pub caller_subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
     /// Planner-side config + budgets. Defaults are fine for v1; the
     /// builder is here so the server can override budgets at startup.
@@ -311,11 +311,12 @@ impl OpsContext {
     /// A first-party credential names itself: its identity is
     /// namespace-stable and application-supplied, which is what §3c asks of
     /// a subject, so erasing it reaches exactly the memories it wrote. A
-    /// delegated request names nobody and answers `Ok(None)` — the memory
-    /// is still written, because a channel that recorded what an end user
-    /// said has observed something (§12a), but it carries no subject and
-    /// its typed-graph half is refused downstream rather than filed under
-    /// the delegating credential.
+    /// delegated request names the end user its selector names, and the
+    /// memory is filed under that end user. A request that named none
+    /// answers `Ok(None)` — the memory is still written, because a channel
+    /// that recorded what an end user said has observed something (§12a),
+    /// but it carries no subject and its typed-graph half is refused
+    /// downstream rather than filed under the delegating credential.
     ///
     /// The all-zero knowledge-base subject is refused rather than carried:
     /// it means no contributing end user, so a memory filed under it is

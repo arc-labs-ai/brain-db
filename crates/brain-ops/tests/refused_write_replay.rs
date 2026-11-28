@@ -373,16 +373,43 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
 // ---------------------------------------------------------------------------
 
 /// The owning tenant for the tenant-wall cases: one namespace, one space.
-const OWNER_NAMESPACE: u32 = 5;
+const OWNER_NAMESPACE: u32 = 1;
+/// The name the shard registry interns the owning tenant under. Key material
+/// is addressed by the tenant NAME, and a namespace with no registry row opens
+/// keyless and refuses every write.
+const OWNER_NAMESPACE_NAME: &str = "owner-tenant";
 /// Another space inside the owner's namespace — a sibling app of one tenant.
 const OTHER_SPACE: [u8; 16] = [0x22; 16];
 /// Another namespace — a different tenant entirely.
-const OTHER_NAMESPACE: u32 = 7;
+const OTHER_NAMESPACE: u32 = 2;
+/// The name the shard registry interns that other tenant under. Its own, so
+/// the two are two namespaces and the wall between them is a wall.
+const OTHER_NAMESPACE_NAME: &str = "intruder-tenant";
 
+/// A writer over `db` as the shard store, with both tenants interned so each
+/// namespace store opens keyed.
+///
+/// Both, not only the owner: an intruder whose namespace has no registry row
+/// is refused for want of a key, and every case here asserts on a refusal that
+/// names the row the intruder does not own.
 fn fresh_writer(
     db: Arc<MetadataDb>,
     shard_root: &std::path::Path,
 ) -> (RealWriterHandle, Arc<RecordingWalSink>) {
+    {
+        let wtxn = db.write_txn().unwrap();
+        for (id, name) in [
+            (OWNER_NAMESPACE, OWNER_NAMESPACE_NAME),
+            (OTHER_NAMESPACE, OTHER_NAMESPACE_NAME),
+        ] {
+            assert_eq!(
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, NOW).unwrap(),
+                NamespaceId::from(id),
+                "{name} must hold the id the writes in this file carry",
+            );
+        }
+        wtxn.commit().unwrap();
+    }
     let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
     let writer = RealWriterHandle::new(

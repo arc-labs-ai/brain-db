@@ -8,8 +8,11 @@
 //! - "**A first-party write names itself.** A non-delegated credential
 //!   writing a claim *is* the party asserting it, and its identity is
 //!   namespace-stable and application-supplied."
-//! - "**A delegated write names nobody, and is refused.** `act_as` selects a
-//!   namespace and a space, never an end user."
+//! - **A delegated write names the end user its selector names.** `act_as`
+//!   carries a subject, and the row is filed under the id derived from it
+//!   inside that `(namespace, space)` — the identity whose data key seals it
+//!   and whose erasure destroys it. A selector naming no end user leaves the
+//!   row with no subject and nothing per-subject to erase.
 //! - "**The knowledge-base subject is not a default.** … An all-zero subject
 //!   is refused rather than accepted as 'unset'."
 //!
@@ -159,22 +162,21 @@ fn a_second_writers_encode_is_filed_under_a_different_subject() {
     })
 }
 
-/// §3c: "A delegated write names nobody." `act_as` selects a namespace and a
-/// space, never an end user, so the row carries no subject — and §12a:
-/// "delegated `ENCODE` is `OBSERVED` by construction", because a channel that
-/// recorded what was said has not vouched for it.
+/// A delegated selector that names no end user leaves the row with no
+/// subject — and §12a: "delegated `ENCODE` is `OBSERVED` by construction",
+/// because a channel that recorded what was said has not vouched for it.
 ///
 /// The memory is still written. What is refused is the attribution, and with
 /// it the typed-graph half of its extraction: there is no identity to seal a
 /// spelling under, and filing every end user's spellings under the delegating
 /// credential would put one identity on all of them.
 #[test]
-fn a_delegated_encode_names_no_subject_and_is_observed() {
+fn a_delegated_encode_naming_no_subject_files_none_and_is_observed() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let row = encode_as(
             &fix,
-            RequestCaller::for_tests().delegated(),
+            RequestCaller::for_tests().delegated(None),
             4,
             "a delegated memory",
         )
@@ -182,13 +184,91 @@ fn a_delegated_encode_names_no_subject_and_is_observed() {
         assert_eq!(
             row.subject(),
             None,
-            "a delegated write names no end user, so the row must carry no subject rather than \
-             the delegating credential's"
+            "a delegation that names no end user must carry no subject rather than the \
+             delegating credential's"
         );
         assert_eq!(
             row.tier().unwrap(),
             brain_core::TrustTier::Observed,
             "a delegated ENCODE is OBSERVED by construction (§12a)"
+        );
+    })
+}
+
+/// A delegated write names the end user its selector names, and the row is
+/// filed under that end user.
+///
+/// This is what a hosted deployment buys with the subject: every tenant is
+/// multiplexed over one service principal, so without it the only identity on
+/// the row would be the gateway's — one subject for every end user of every
+/// tenant, which is an identity no erasure may destroy and therefore an
+/// erasure that can never run.
+#[test]
+fn a_delegated_encode_naming_a_subject_files_the_memory_under_that_subject() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let caller = RequestCaller::for_tests();
+        let subject =
+            SubjectId::derive_from_string("acme", caller.space_id, "end-user-42").unwrap();
+        let row = encode_as(
+            &fix,
+            caller.delegated(Some(subject)),
+            6,
+            "an end user's memory",
+        )
+        .await;
+        assert_eq!(
+            row.subject(),
+            Some(subject),
+            "the row belongs to the end user the selector named"
+        );
+        assert_ne!(
+            row.subject(),
+            Some(FIXTURE_SUBJECT),
+            "and never to the service principal that carried it"
+        );
+        assert_eq!(
+            row.tier().unwrap(),
+            brain_core::TrustTier::Observed,
+            "naming a subject is a data-partitioning claim and raises no tier"
+        );
+    })
+}
+
+/// Two end users under one service principal are two subjects, so one end
+/// user's erasure destroys that end user's memories and leaves the other's.
+#[test]
+fn two_delegated_end_users_are_filed_under_two_subjects() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let space_id = RequestCaller::for_tests().space_id;
+        let subject = move |name: &str| {
+            SubjectId::derive_from_string("acme", space_id, name)
+                .expect("a printable-ASCII subject")
+        };
+
+        let alice = encode_as(
+            &fix,
+            RequestCaller::for_tests().delegated(Some(subject("alice"))),
+            7,
+            "alice said this",
+        )
+        .await;
+        let bob = encode_as(
+            &fix,
+            RequestCaller::for_tests().delegated(Some(subject("bob"))),
+            8,
+            "bob said this",
+        )
+        .await;
+
+        assert_eq!(alice.subject(), Some(subject("alice")));
+        assert_eq!(bob.subject(), Some(subject("bob")));
+        assert_ne!(
+            alice.subject(),
+            bob.subject(),
+            "two end users' memories under one subject puts both beyond the reach of either \
+             erasure"
         );
     })
 }

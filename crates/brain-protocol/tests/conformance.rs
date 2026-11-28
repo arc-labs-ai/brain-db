@@ -344,6 +344,7 @@ fn sample_encode_act_as() -> EncodeRequest {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
         wait: brain_protocol::WaitMode::Ack,
@@ -1251,6 +1252,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
         want: None,
@@ -1282,6 +1284,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1313,6 +1316,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1335,6 +1339,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -1371,6 +1376,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2531,6 +2537,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2633,6 +2640,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2668,6 +2676,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -2870,6 +2879,7 @@ fn corpus() -> Vec<Case> {
     let graph_act_as = ActAs {
         namespace: "tenant-acme".into(),
         space: SPACE_STR.into(),
+        subject: String::new(),
         grant: 0,
     };
 
@@ -3697,6 +3707,7 @@ fn corpus() -> Vec<Case> {
         Some(ActAs {
             namespace: "org".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant,
         })
     };
@@ -3940,6 +3951,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -4031,6 +4043,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -4058,6 +4071,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };
@@ -4078,6 +4092,7 @@ fn corpus() -> Vec<Case> {
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
+            subject: String::new(),
             grant: 0,
         }),
     };

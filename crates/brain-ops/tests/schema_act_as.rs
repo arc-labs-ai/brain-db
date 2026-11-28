@@ -86,6 +86,7 @@ fn act_as(namespace: &str, grant: u32) -> Option<ActAs> {
     Some(ActAs {
         namespace: namespace.into(),
         space: format!("{namespace}:gateway-user"),
+        subject: String::new(),
         grant,
     })
 }
@@ -104,7 +105,7 @@ fn delegated(namespace: &str, grant: u32) -> RequestCaller {
         bits::delegated_permissions(bits::ALL, grant),
     )
     .with_space_string(space)
-    .delegated()
+    .delegated(None)
 }
 
 async fn upload(
