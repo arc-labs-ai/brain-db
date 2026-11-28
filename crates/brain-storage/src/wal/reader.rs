@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use crate::wal::record::{DecodeOutcome, WalRecord, WalRecordError};
 use crate::wal::segment::{
-    WAL_SEGMENT_FORMAT_VERSION_V8, WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN,
+    WAL_SEGMENT_FORMAT_VERSION, WAL_SEGMENT_HEADER_CRC_COVERAGE_END, WAL_SEGMENT_HEADER_LEN,
     WAL_SEGMENT_MAGIC,
 };
 
@@ -604,7 +604,7 @@ fn read_and_validate_segment_header(
             .try_into()
             .expect("invariant: slice [4..8] is exactly 4 bytes, header length-checked above"),
     );
-    if format_version != WAL_SEGMENT_FORMAT_VERSION_V8 {
+    if format_version != WAL_SEGMENT_FORMAT_VERSION {
         return Err(WalReadError::UnsupportedSegmentFormatVersion {
             path: path.to_path_buf(),
             version: format_version,
@@ -774,18 +774,25 @@ mod tests {
     /// reading one would replay a claim back to the currency an operator
     /// moved. The refusal is the whole point of the bump.
     #[test]
-    fn a_pre_currency_segment_format_is_refused_not_read() {
+    fn a_segment_naming_another_format_is_refused_not_read() {
+        /// Any version but the one this build writes. Defined against it so
+        /// the test keeps meaning "another format" if the version moves.
+        const OTHER_FORMAT: u32 = WAL_SEGMENT_FORMAT_VERSION + 1;
+
         let dir = tempfile::tempdir().unwrap();
         write_segment(dir.path(), 0, 1, uuid(1), &[]);
         let path = segment_path(dir.path(), 0);
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&OTHER_FORMAT.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         let err = WalReader::open(dir.path(), uuid(1)).unwrap_err();
         assert!(
             matches!(
                 err,
-                WalReadError::UnsupportedSegmentFormatVersion { version: 1, .. }
+                WalReadError::UnsupportedSegmentFormatVersion {
+                    version: OTHER_FORMAT,
+                    ..
+                }
             ),
             "got {err:?}"
         );

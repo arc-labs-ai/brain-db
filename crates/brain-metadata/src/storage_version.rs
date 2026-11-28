@@ -139,7 +139,7 @@ use redb::{Database, ReadableDatabase, TableDefinition};
 /// open, like every other version break here; a fresh data directory, and the
 /// aids re-derive from the question text the sealed write-artifact bundle
 /// already holds.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -174,11 +174,6 @@ pub const CURRENT_SEALED_FORMAT: u32 = brain_crypto::BINDING_FORMAT;
 /// The sealed-payload format a store that carries no [`SEALED_FORMAT_KEY`]
 /// row was written under.
 ///
-/// Absence is not ambiguity. The stamp was introduced together with the
-/// tagged binding, so a store holding sealed rows and no stamp was sealed
-/// under the untagged one, and reporting it as v1 names the actual cause
-/// instead of reporting a missing row.
-pub const PRE_VERSIONED_SEALED_FORMAT: u32 = 1;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`] recording the sealed-payload
 /// format the store's ciphertexts are bound to.
@@ -233,6 +228,16 @@ pub enum SchemaError {
          store and start fresh."
     )]
     SealedFormatTooOld { found: u32, current: u32 },
+
+    #[error(
+        "this store holds sealed payloads but carries no sealed-format stamp. The stamp is \
+         written before any payload is sealed, so a store in this state was interrupted \
+         between its first seal and its stamp. It is refused rather than stamped at the \
+         current format, because stamping it would claim a binding its existing payloads \
+         were never sealed under. There is no migration: a payload cannot be read in order \
+         to be re-sealed. Delete the store and start fresh."
+    )]
+    SealedFormatUnstamped,
 
     /// The store was sealed by a newer build than this one.
     #[error(
@@ -354,8 +359,10 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
 /// - **Unstamped**: stamps the current format when `holds_sealed_rows` is
 ///   false, because a store with nothing sealed is bound to no format and
 ///   every payload it goes on to hold will be sealed by this build. When it
-///   is true, the store was sealed before the stamp existed and is refused
-///   as [`PRE_VERSIONED_SEALED_FORMAT`].
+///   is true, the store holds payloads sealed under a binding no stamp
+///   names — a store interrupted between its first seal and its stamp — and
+///   is refused as [`SchemaError::SealedFormatUnstamped`] rather than
+///   stamped at a binding its existing payloads were never sealed under.
 ///
 /// The refusal is a property of the stamp and never of a row, so it does not
 /// depend on which row a reader would have reached first, and it fires on a
@@ -386,10 +393,7 @@ pub fn open_or_init_sealed_format(
             current: CURRENT_SEALED_FORMAT,
         }),
         Some(v) => Ok(v),
-        None if holds_sealed_rows => Err(SchemaError::SealedFormatTooOld {
-            found: PRE_VERSIONED_SEALED_FORMAT,
-            current: CURRENT_SEALED_FORMAT,
-        }),
+        None if holds_sealed_rows => Err(SchemaError::SealedFormatUnstamped),
         None => {
             let wtxn = db.begin_write()?;
             {
@@ -429,6 +433,13 @@ mod tests {
     use super::*;
     use redb::Database;
     use std::path::PathBuf;
+
+    /// A sealed-format stamp one below the current binding.
+    ///
+    /// Nothing writes this: a store is always stamped at the current format.
+    /// Defined against it so these tests keep meaning "older" if the binding
+    /// ever moves forward again.
+    const OLDER_THAN_CURRENT: u32 = CURRENT_SEALED_FORMAT - 1;
 
     fn fresh_db(dir: &tempfile::TempDir) -> (Database, PathBuf) {
         let path = dir.path().join("test.redb");
@@ -622,14 +633,14 @@ mod tests {
             let db = Database::create(&path).unwrap();
             open_or_init_schema(&db).unwrap();
             insert_one_sealed_mention(&db);
-            write_sealed_stamp(&db, Some(PRE_VERSIONED_SEALED_FORMAT));
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
         }
 
         let db = Database::open(&path).unwrap();
         let err = open_or_init_schema(&db).unwrap_err();
         match err {
             SchemaError::SealedFormatTooOld { found, current } => {
-                assert_eq!(found, PRE_VERSIONED_SEALED_FORMAT);
+                assert_eq!(found, OLDER_THAN_CURRENT);
                 assert_eq!(current, CURRENT_SEALED_FORMAT);
                 let rendered = err.to_string();
                 assert!(
@@ -649,7 +660,7 @@ mod tests {
     /// binding, so an absent stamp is reported as that format rather than as a
     /// missing row.
     #[test]
-    fn an_unstamped_file_holding_a_sealed_mention_is_refused_as_the_pre_versioned_format() {
+    fn an_unstamped_file_holding_a_sealed_mention_is_refused_as_unstamped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.redb");
         {
@@ -662,10 +673,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert!(matches!(
             open_or_init_schema(&db),
-            Err(SchemaError::SealedFormatTooOld {
-                found: PRE_VERSIONED_SEALED_FORMAT,
-                current: CURRENT_SEALED_FORMAT,
-            })
+            Err(SchemaError::SealedFormatUnstamped)
         ));
     }
 
@@ -700,7 +708,7 @@ mod tests {
         {
             let db = Database::create(&path).unwrap();
             open_or_init_schema(&db).unwrap();
-            write_sealed_stamp(&db, Some(PRE_VERSIONED_SEALED_FORMAT));
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
         }
 
         let db = Database::open(&path).unwrap();
@@ -737,7 +745,7 @@ mod tests {
             let db = Database::create(&stale_seal).unwrap();
             open_or_init_schema(&db).unwrap();
             insert_one_sealed_mention(&db);
-            write_sealed_stamp(&db, Some(PRE_VERSIONED_SEALED_FORMAT));
+            write_sealed_stamp(&db, Some(OLDER_THAN_CURRENT));
         }
         let db = Database::open(&stale_seal).unwrap();
         let seal_err = open_or_init_schema(&db).unwrap_err();
@@ -854,10 +862,7 @@ mod tests {
         assert!(
             matches!(
                 open_or_init_schema(&db),
-                Err(SchemaError::SealedFormatTooOld {
-                    found: PRE_VERSIONED_SEALED_FORMAT,
-                    current: CURRENT_SEALED_FORMAT,
-                })
+                Err(SchemaError::SealedFormatUnstamped)
             ),
             "a store holding only sealed vectors must be refused at open, not stamped current"
         );

@@ -72,7 +72,7 @@ pub use brain_storage::layout::AIDS_CACHE_FILE;
 /// Separate from [`crate::storage_version::CURRENT_SCHEMA_VERSION`] because
 /// the two files have different failure answers: a row store at an
 /// unrecognised version refuses at open, and this one is dropped.
-pub const AIDS_CACHE_FORMAT: u32 = 2;
+pub const AIDS_CACHE_FORMAT: u32 = 1;
 
 const AIDS_META_TABLE: TableDefinition<'static, &'static str, u32> =
     TableDefinition::new("__aids_meta");

@@ -74,7 +74,7 @@ pub enum CryptoError {
 /// one file. `binding_encoding_is_pinned_to_its_version` is the guard: it holds a
 /// golden byte string for each kind, so altering the encoding fails that test,
 /// and the fix is to bump this constant and re-pin the goldens.
-pub const BINDING_FORMAT: u32 = 2;
+pub const BINDING_FORMAT: u32 = 1;
 
 /// Which of the two things a ciphertext is: a stored provider credential, or
 /// a payload on a row.
@@ -738,7 +738,7 @@ mod binding_format_tests {
     /// version and re-pin — which is the bump a storage crate is waiting for.
     #[test]
     fn binding_encoding_is_pinned_to_its_version() {
-        assert_eq!(BINDING_FORMAT, 2, "re-pin the goldens below when bumping");
+        assert_eq!(BINDING_FORMAT, 1, "re-pin the goldens below when bumping");
 
         let credential = Binding::credential("ns", "provider", "purpose");
         assert_eq!(

@@ -134,7 +134,7 @@ pub const DATA_KEY_LEN: usize = 32;
 /// no format-2 slot opens under this build. A format-2 file is refused rather
 /// than migrated — there is nothing to migrate to, because the key material
 /// in it cannot be read in order to be re-sealed.
-const STATE_FORMAT: u32 = 3;
+const STATE_FORMAT: u32 = 1;
 
 /// The payload class of a space key's own slot, sealed under the deployment
 /// key ring.
