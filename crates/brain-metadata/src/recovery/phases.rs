@@ -59,7 +59,7 @@ use crate::tables::statement::{
 };
 use brain_protocol::schema::{parse_schema, validate_with};
 
-use super::{names_another_tenants_row, transient};
+use super::{names_another_tenants_row, registry_rejection_is_replayable, transient};
 
 impl MetadataDb {
     /// Replay an `EntityCreate` body: rebuild the identity row and
@@ -1267,6 +1267,11 @@ fn stamp_implicit_predicate(
 
 impl MetadataDb {
     /// Replay a `SpaceCreate` body via `registry::space_create` (idempotent).
+    ///
+    /// A create into a space whose key a purge destroyed provisions nothing and
+    /// completes the boot: there is no such thing as a space without a key, the
+    /// destruction is irreversible, and the write path refused the same create
+    /// when it was made.
     pub(super) fn apply_space_create(
         &self,
         lsn: u64,
@@ -1276,7 +1281,7 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("space_create decode: {e}")))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            crate::registry::space_create(
+            match crate::registry::space_create(
                 &wtxn,
                 self.space_keys(),
                 b.namespace_id,
@@ -1284,8 +1289,27 @@ impl MetadataDb {
                 b.space_string.clone(),
                 b.created_at_unix_nanos,
                 b.metadata.clone(),
-            )
-            .map_err(|e| MetadataSinkError::Corruption(format!("space_create: {e}")))?;
+            ) {
+                Ok(_) => {}
+                Err(e) if registry_rejection_is_replayable(&e) => {
+                    // The space string is the tenant's own content and is not
+                    // logged; the ids are what an operator traces the write by,
+                    // spelled as the key tree spells them.
+                    let scope = RowScope::from_bytes(b.namespace_id, b.space_id);
+                    let (_, space) = crate::registry::keys::keystore_names(scope);
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        namespace_id = b.namespace_id,
+                        space_id = %space,
+                        refusal = %e,
+                        "replayed space create names a space whose key was destroyed; skipping",
+                    );
+                }
+                Err(e) => {
+                    return Err(MetadataSinkError::Corruption(format!("space_create: {e}")));
+                }
+            }
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
@@ -1330,6 +1354,10 @@ impl MetadataDb {
 
     /// Replay a `SessionCreate` body via `registry::session_create`
     /// (idempotent).
+    ///
+    /// A session create brings its owning space row into being, so it mints
+    /// that space's key. A session in a space whose key a purge destroyed
+    /// provisions nothing and completes the boot.
     pub(super) fn apply_session_create(
         &self,
         lsn: u64,
@@ -1339,7 +1367,7 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("session_create decode: {e}")))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            crate::registry::session_create(
+            match crate::registry::session_create(
                 &wtxn,
                 self.space_keys(),
                 b.namespace_id,
@@ -1347,8 +1375,30 @@ impl MetadataDb {
                 b.session_id,
                 b.created_at_unix_nanos,
                 b.title.clone(),
-            )
-            .map_err(|e| MetadataSinkError::Corruption(format!("session_create: {e}")))?;
+            ) {
+                Ok(_) => {}
+                Err(e) if registry_rejection_is_replayable(&e) => {
+                    // The session title is the tenant's own content and is not
+                    // logged; the ids are what an operator traces the write by,
+                    // spelled as the key tree spells them.
+                    let scope = RowScope::from_bytes(b.namespace_id, b.space_id);
+                    let (_, space) = crate::registry::keys::keystore_names(scope);
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        namespace_id = b.namespace_id,
+                        space_id = %space,
+                        session_id = b.session_id,
+                        refusal = %e,
+                        "replayed session create names a space whose key was destroyed; skipping",
+                    );
+                }
+                Err(e) => {
+                    return Err(MetadataSinkError::Corruption(format!(
+                        "session_create: {e}"
+                    )));
+                }
+            }
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
@@ -1585,6 +1635,143 @@ mod tests {
                     crate::registry::keys::InMemorySpaceKeys::new(),
                 )),
         )
+    }
+
+    /// A store whose space key source the test still holds, so a fixture can
+    /// purge a space the way a tenant does.
+    fn db_with_space_keys(
+        dir: &TempDir,
+    ) -> (
+        MetadataDb,
+        std::sync::Arc<crate::registry::keys::InMemorySpaceKeys>,
+    ) {
+        let space_keys = std::sync::Arc::new(crate::registry::keys::InMemorySpaceKeys::new());
+        let db = with_keys(
+            MetadataDb::open(dir.path().join("metadata.redb"))
+                .expect("open")
+                .with_space_keys(space_keys.clone()),
+        );
+        (db, space_keys)
+    }
+
+    fn space_create_body(scope: RowScope) -> Vec<u8> {
+        crate::recovery::phase_bodies::encode_space_create(
+            &crate::recovery::phase_bodies::SpaceCreateBody {
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                space_string: "u:ab".into(),
+                created_at_unix_nanos: NOW,
+                metadata: None,
+            },
+        )
+    }
+
+    /// A space_create for a purged space must not brick the shard.
+    ///
+    /// The tenant purged the space, then called create. The engine refused the
+    /// create — no key unwraps and no name tag is computable — and the caller
+    /// saw it fail. The WAL journals the attempt before the apply rules on it,
+    /// so the record is in the log all the same, and replay used to abort on
+    /// it as `Corruption`:
+    ///
+    ///     metadata sink rejected record at LSN 31: corruption: space_create:
+    ///     space key: keystore: space key 9d26df85… was destroyed by
+    ///     destruction record 1
+    ///
+    /// Unbootable permanently, with no repair path, from a request the engine
+    /// handled correctly.
+    #[test]
+    fn a_space_create_for_a_purged_space_is_skipped_not_fatal() {
+        use crate::registry::keys::SpaceKeys as _;
+        let dir = TempDir::new().unwrap();
+        let (db, space_keys) = db_with_space_keys(&dir);
+        let scope = test_scope();
+        let (namespace, space) = crate::registry::keys::keystore_names(scope);
+        space_keys
+            .destroy_space_key(&namespace, &space, 1)
+            .expect("the purge destroys the space key");
+
+        db.apply_space_create(31, &space_create_body(scope))
+            .expect("a create for a purged space must be skipped, not abort the shard");
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            crate::registry::space_get(&rtxn, scope.namespace_id, scope.space_id_bytes)
+                .unwrap()
+                .is_none(),
+            "no registry row may be provisioned for a space with no key",
+        );
+    }
+
+    /// The skip stays narrow: a create whose space key can be minted still
+    /// provisions the space. Without this, "skip on error" could quietly
+    /// become "provision nothing" and the test above would still pass.
+    #[test]
+    fn a_space_create_with_a_mintable_key_still_provisions() {
+        let dir = TempDir::new().unwrap();
+        let (db, _space_keys) = db_with_space_keys(&dir);
+        let scope = test_scope();
+
+        db.apply_space_create(31, &space_create_body(scope))
+            .unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            crate::registry::space_get(&rtxn, scope.namespace_id, scope.space_id_bytes)
+                .unwrap()
+                .is_some(),
+            "a create with a mintable key must still write its registry row",
+        );
+    }
+
+    /// Damaged bytes are still corruption. The tolerance above covers a record
+    /// whose effect is impossible, never a record this build cannot read.
+    #[test]
+    fn a_damaged_space_create_body_still_aborts_recovery() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let err = db
+            .apply_space_create(31, &[0xFF, 0x00, 0x13, 0x37])
+            .expect_err("an undecodable body is damage, not a refusal");
+        assert!(
+            matches!(err, MetadataSinkError::Corruption(ref m) if m.contains("space_create decode")),
+            "expected Corruption naming the decode, got {err:?}",
+        );
+    }
+
+    /// The fail-stop half of the registry contract. A redb fault and a
+    /// deployment with no key material are damage an operator repairs; only a
+    /// destroyed space key is an effect that can never be produced again.
+    #[test]
+    fn registry_substrate_faults_are_fail_stop_and_a_purged_key_is_a_skip() {
+        use crate::registry::keys::SpaceKeyError;
+        use crate::registry::RegistryError;
+        for substrate in [
+            RegistryError::Storage(redb::StorageError::Corrupted("page".into())),
+            RegistryError::Table(redb::TableError::TableDoesNotExist("spaces".into())),
+            RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial),
+            RegistryError::SpaceKey(SpaceKeyError::WrongScope {
+                held_namespace: "1".into(),
+                held_space: "aa".into(),
+                namespace: "1".into(),
+                space: "bb".into(),
+            }),
+        ] {
+            assert!(
+                !super::registry_rejection_is_replayable(&substrate),
+                "{substrate} is damage an operator repairs, not an impossible effect",
+            );
+        }
+        let purged = RegistryError::SpaceKey(SpaceKeyError::Keystore(
+            brain_crypto::KeystoreError::SpaceKeyDestroyed {
+                key_id: brain_crypto::KeyId::space_key("1", "ab"),
+                seq: 1,
+            },
+        ));
+        assert!(
+            super::registry_rejection_is_replayable(&purged),
+            "a destroyed space key is never re-minted, so the record can never apply",
+        );
     }
 
     fn person_entity(canonical: &str) -> Entity {
