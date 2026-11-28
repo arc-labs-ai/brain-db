@@ -40,6 +40,11 @@ services:
       - "9091:9091"
     environment:
       RUST_BACKTRACE: "1"
+      # `[embedder] key_env` names this variable; the server reads it at boot.
+      # Passed through from the host environment so no key is ever written
+      # into this file or baked into the image. Unset on the host and the
+      # first boot refuses rather than binding the arena to an unprobed space.
+      BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set it in your shell before `up`}
     volumes:
       - brain-data:/var/lib/brain/data
       # The GLiNER classifier ships inside the image at /opt/brain/models and
