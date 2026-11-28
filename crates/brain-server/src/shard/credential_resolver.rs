@@ -37,23 +37,88 @@
 
 use std::sync::Arc;
 
+use brain_crypto::KeyRing;
 use brain_llm::embedding::{AuthScheme, EmbedTransport, ReqwestTransport};
 use brain_llm::providers::pool::ClientPool;
 use brain_llm::{
     CredentialFuture, CredentialOutcome, CredentialScope, LlmClient, LlmCredentialResolver,
     Provider, ResolvedCredential,
 };
-use brain_metadata::llm_credential::LlmCredentialAccess;
+use brain_metadata::llm_credential::{
+    LlmCredentialAccess, LlmCredentialError, ShardNamespaceDirectory,
+};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::SPACE_BASE;
+use parking_lot::RwLock;
 
 use crate::shard::tenant_embedder::EmbedTransportPool;
 
 use super::llm_bridge::bridge;
 
-/// Resolves each namespace's credential from the shared credential store.
+/// The deployment's credential sealing key, and every shard's view of the
+/// namespaces it holds.
+///
+/// A namespace lives on exactly one shard and its credentials live in that
+/// shard's directory, so there is no one store to ask. Each shard opens its
+/// own view here and keeps it; a caller built before the shards — the
+/// summarizer — asks every view, and only the shard that holds the namespace
+/// can name its directory.
+///
+/// The sealing key is the deployment's and is held once. It is never written
+/// into a namespace's directory: a directory carrying both the sealed rows
+/// and the key that opens them is plaintext-equivalent.
+pub struct ShardCredentials {
+    ring: Arc<KeyRing>,
+    published: RwLock<Vec<Arc<LlmCredentialAccess>>>,
+}
+
+/// Prints how many shards have published, never the key.
+impl std::fmt::Debug for ShardCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardCredentials")
+            .field("published_shards", &self.published.read().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardCredentials {
+    #[must_use]
+    pub fn new(ring: Arc<KeyRing>) -> Self {
+        Self {
+            ring,
+            published: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// One shard's view over the namespaces it holds, published so a
+    /// deployment-level caller reaches them too.
+    ///
+    /// `shard` is the shard-level store holding the namespace registry;
+    /// `shard_root` is the directory its `ns/` sits in.
+    pub fn open_for_shard(
+        &self,
+        shard: Arc<brain_metadata::MetadataDb>,
+        shard_root: std::path::PathBuf,
+    ) -> Arc<LlmCredentialAccess> {
+        let access = Arc::new(LlmCredentialAccess::new(
+            Arc::clone(&self.ring),
+            Arc::new(ShardNamespaceDirectory::new(shard, shard_root)),
+        ));
+        self.published.write().push(Arc::clone(&access));
+        access
+    }
+
+    /// Every shard view published so far. A shard that has not published
+    /// holds no namespace this can answer for.
+    #[must_use]
+    pub fn published(&self) -> Vec<Arc<LlmCredentialAccess>> {
+        self.published.read().clone()
+    }
+}
+
+/// Resolves each namespace's credential from the shard that holds it.
 pub struct StoreCredentialResolver {
-    credentials: Arc<LlmCredentialAccess>,
+    credentials: Arc<ShardCredentials>,
     pool: &'static ClientPool,
 }
 
@@ -85,14 +150,14 @@ enum Lookup {
 impl StoreCredentialResolver {
     /// Resolves against the process-wide provider pool.
     #[must_use]
-    pub fn new(credentials: Arc<LlmCredentialAccess>) -> Self {
+    pub fn new(credentials: Arc<ShardCredentials>) -> Self {
         Self::over_pool(credentials, brain_llm::providers::pool::global())
     }
 
     /// Resolves against a given pool, so a caller can serve a namespace from
     /// a pool with caps of its own.
     #[must_use]
-    pub fn over_pool(credentials: Arc<LlmCredentialAccess>, pool: &'static ClientPool) -> Self {
+    pub fn over_pool(credentials: Arc<ShardCredentials>, pool: &'static ClientPool) -> Self {
         Self { credentials, pool }
     }
 
@@ -102,32 +167,48 @@ impl StoreCredentialResolver {
     /// storable but are not yet reachable from derivation, which does not
     /// carry the space this far; the registration path refuses that scope
     /// rather than accepting a key that would be ignored here.
+    ///
+    /// A namespace's credentials are in that namespace's directory, on the
+    /// one shard that holds it. A shard that does not hold the namespace
+    /// cannot name a directory for it and is not an answer about it; a
+    /// namespace no shard holds has no credential.
     fn lookup(&self, namespace: &str) -> Lookup {
-        match self
-            .credentials
-            .open(namespace, SPACE_BASE, CredentialPurpose::Chat)
-        {
-            Ok(Some((status, key))) => match String::from_utf8(key.to_vec()) {
-                Ok(api_key) => Lookup::Found {
-                    kind: status.kind,
-                    base_url: status.base_url,
-                    model: status.model,
-                    api_key,
-                },
-                // A sealed key that is not valid UTF-8 was never a provider
-                // key; serving it would send bytes no provider accepts.
-                Err(_) => Lookup::Unavailable,
-            },
-            Ok(None) => Lookup::Missing,
-            Err(e) => {
-                tracing::error!(
-                    target: "brain_server::credential_resolver",
-                    namespace,
-                    error = %e,
-                    "could not open this namespace's stored LLM credential",
-                );
-                Lookup::Unavailable
+        let mut faulted = false;
+        for access in self.credentials.published() {
+            match access.open(namespace, SPACE_BASE, CredentialPurpose::Chat) {
+                Ok(Some((status, key))) => {
+                    return match String::from_utf8(key.to_vec()) {
+                        Ok(api_key) => Lookup::Found {
+                            kind: status.kind,
+                            base_url: status.base_url,
+                            model: status.model,
+                            api_key,
+                        },
+                        // A sealed key that is not valid UTF-8 was never a
+                        // provider key; serving it would send bytes no
+                        // provider accepts.
+                        Err(_) => Lookup::Unavailable,
+                    };
+                }
+                // The shard that holds the namespace says nothing is
+                // registered. Terminal.
+                Ok(None) => return Lookup::Missing,
+                Err(LlmCredentialError::Directory(_)) => {}
+                Err(e) => {
+                    tracing::error!(
+                        target: "brain_server::credential_resolver",
+                        namespace,
+                        error = %e,
+                        "could not open this namespace's stored LLM credential",
+                    );
+                    faulted = true;
+                }
             }
+        }
+        if faulted {
+            Lookup::Unavailable
+        } else {
+            Lookup::Missing
         }
     }
 
@@ -271,21 +352,33 @@ impl EmbedTransportPool for PooledEmbedTransports {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialDb};
+    use brain_metadata::llm_credential::CredentialWrite;
     use brain_metadata::tables::scope::DeclScope;
 
     const NS: &str = "acme";
     const NOW: u64 = 1_700_000_000_000_000_000;
 
+    /// A one-shard deployment holding `NS`, with a resolver over it.
     fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
         let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
-        let store = LlmCredentialDb::open(dir.path().join("provider_credentials.redb"))
-            .expect("the credential store");
+        let credentials = Arc::new(ShardCredentials::new(Arc::new(ring)));
+
+        let shard_root = dir.path().join("0");
+        brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+                .expect("the shard store"),
+        );
+        {
+            let wtxn = shard.write_txn().expect("a write transaction");
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, NS, NOW)
+                .expect("intern the namespace");
+            wtxn.commit().expect("commit");
+        }
+        credentials.open_for_shard(shard, shard_root);
+
         StoreCredentialResolver::over_pool(
-            Arc::new(brain_metadata::llm_credential::LlmCredentialAccess::new(
-                store,
-                Arc::new(ring),
-            )),
+            credentials,
             Box::leak(Box::new(ClientPool::new(
                 8,
                 8,
@@ -297,7 +390,7 @@ mod tests {
     }
 
     fn register(r: &StoreCredentialResolver, base_url: &str, key: &str) {
-        r.credentials
+        r.credentials.published()[0]
             .put(
                 DeclScope::base(NS),
                 CredentialWrite {

@@ -7,7 +7,14 @@
 //!
 //! The store lives in its own redb file (`api_keys.redb`) — independent
 //! of the per-shard `MetadataDb` so the connection layer can resolve
-//! credentials before pinning a shard.
+//! credentials before pinning a shard. A bearer token is resolved by its
+//! hash alone, with no namespace in hand, which is why this one store
+//! answers for every tenant.
+//!
+//! It holds credentials and nothing else. The namespace a key names is a
+//! claim the key carries, not a registration: which namespaces exist, and
+//! what each one's id is, is the shard registry's answer and is never read
+//! from here.
 
 use std::path::{Path, PathBuf};
 
@@ -41,9 +48,6 @@ pub enum ApiKeyError {
 
     #[error("duplicate key hash on insert")]
     Duplicate,
-
-    #[error("namespace registry: {0}")]
-    Namespace(#[from] crate::namespace::NamespaceOpError),
 }
 
 /// Hash a raw secret into the lookup key (BLAKE3-256).
@@ -128,16 +132,6 @@ pub fn api_key_create(
         now_unix_nanos,
     );
     row.may_act = may_act;
-
-    // Provision the tenant: interning the key's namespace makes it a
-    // real, resolvable owner so the dispatch path resolves it to a
-    // NamespaceId (rather than falling back to the system namespace).
-    // Idempotent — re-minting a key for an existing namespace is a no-op.
-    // An empty namespace ("no lock") is left un-interned. `brain` always
-    // resolves to NamespaceId::SYSTEM and is never created here.
-    if !row.namespace.is_empty() {
-        crate::namespace::namespace_intern_or_get(wtxn, &row.namespace, now_unix_nanos)?;
-    }
 
     let mut primary = wtxn.open_table(API_KEYS_TABLE)?;
     if primary.get(&key_hash)?.is_some() {
@@ -340,6 +334,37 @@ mod tests {
         assert!(api_key_lookup_by_secret(&rtxn, b"never-minted")
             .unwrap()
             .is_none());
+    }
+
+    /// Minting registers no namespace. Which namespaces exist, and what each
+    /// one's id is, is the shard registry's answer; a second registry here
+    /// would allocate ids from its own cursor and disagree with it.
+    #[test]
+    fn minting_a_key_writes_no_namespace_registry() {
+        use crate::tables::namespace::NAMESPACES_TABLE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = db(&dir);
+        let wtxn = store.write_txn().unwrap();
+        api_key_create(
+            &wtxn,
+            b"mints-no-namespace",
+            org(1),
+            [0u8; 16],
+            "acme".into(),
+            space(1),
+            bits::STANDARD_SPACE,
+            Vec::new(),
+            1_700_000_000_000_000_000,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = store.read_txn().unwrap();
+        assert!(
+            rtxn.open_table(NAMESPACES_TABLE).is_err(),
+            "the api-key store materialized a namespace registry",
+        );
     }
 
     #[test]

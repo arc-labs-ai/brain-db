@@ -388,7 +388,7 @@ mod tests {
     use brain_crypto::{generate_kek, KeyRing};
     use brain_llm::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedHttpResponse};
     use brain_llm::embedding::{VectorSpaceReference, IDENTITY_PROBE_INPUTS};
-    use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialDb};
+    use brain_metadata::llm_credential::{CredentialWrite, ShardNamespaceDirectory};
     use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
 
     const NS: &str = "acme";
@@ -506,10 +506,29 @@ mod tests {
         }
     }
 
+    /// A one-shard deployment holding `NS` and `OTHER_NS`, and an access
+    /// facade over the directories they own. Each namespace's credentials
+    /// land in its own directory under `dir`.
     fn access(dir: &tempfile::TempDir, ring: KeyRing) -> Arc<LlmCredentialAccess> {
-        let store = LlmCredentialDb::open(dir.path().join("provider_credentials.redb"))
-            .expect("the credential store");
-        Arc::new(LlmCredentialAccess::new(store, Arc::new(ring)))
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(dir.path().join("metadata.redb"))
+                .expect("the shard store"),
+        );
+        {
+            let wtxn = shard.write_txn().expect("a write transaction");
+            for namespace in [NS, OTHER_NS] {
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, namespace, NOW)
+                    .expect("intern the namespace");
+            }
+            wtxn.commit().expect("commit");
+        }
+        Arc::new(LlmCredentialAccess::new(
+            Arc::new(ring),
+            Arc::new(ShardNamespaceDirectory::new(
+                shard,
+                dir.path().to_path_buf(),
+            )),
+        ))
     }
 
     fn ring() -> KeyRing {

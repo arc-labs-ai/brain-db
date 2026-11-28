@@ -18,6 +18,7 @@
 //!   namespaces.catalog         (the id→address map every ns/ name comes from)
 //!   ns/<uuid>/metadata.redb       (typed-graph — file, per namespace)
 //!   ns/<uuid>/aids.cache          (typed-graph — file, per namespace)
+//!   ns/<uuid>/llm_credentials.redb  (per namespace — its sealed provider keys)
 //!   ns/<uuid>/statements.tantivy/   (typed-graph — directory, per namespace)
 //!   ns/<uuid>/memory_text.tantivy/  (typed-graph — directory, per namespace)
 //!   ns/<uuid>/keystore/entity.keystore  (per namespace — the entity key tree)
@@ -36,6 +37,12 @@
 //! right on that log is append, and a record in it must not be removable by
 //! the party it is a proof against, so it lives on storage the engine cannot
 //! delete from — keyed by the same address, so a rename cannot orphan it.
+//!
+//! The sealing key that opens a namespace's provider credentials is NOT here
+//! either. It is one key for the deployment, and a copy of a namespace's
+//! directory that carried it would be plaintext-equivalent: the credential
+//! travels as ciphertext, and a deployment that does not hold the key cannot
+//! open it.
 //!
 //! Files are created by their owning module on first use (HNSW on
 //! first insert, tantivy on first index write, redb on `open`). This
@@ -102,6 +109,18 @@ pub const MEMORY_TEXT_TANTIVY_DIR: &str = "memory_text.tantivy";
 
 /// `llm_cache.redb` — separate redb file for LLM extractor cache.
 pub const LLM_CACHE_DB_FILE: &str = "llm_cache.redb";
+
+/// `llm_credentials.redb` — one namespace's sealed provider keys.
+///
+/// Per namespace, and only per namespace: every row in it is keyed by the
+/// namespace that registered it, so a store shared by the deployment is a
+/// store every tenant's export has to be extracted from.
+/// [`NamespacePaths::llm_credentials_db`] is the single definition of this
+/// file's location.
+///
+/// The key that opens the rows is not beside them. It is the deployment's,
+/// and a namespace's directory carries the credential as ciphertext only.
+pub const LLM_CREDENTIALS_DB_FILE: &str = "llm_credentials.redb";
 
 /// `keystore/` — one namespace's key material, inside the namespace's own
 /// directory.
@@ -337,6 +356,16 @@ impl NamespacePaths {
     /// The namespace's derived LLM cache database.
     pub fn llm_cache_db(&self) -> PathBuf {
         self.root.join(LLM_CACHE_DB_FILE)
+    }
+
+    #[must_use]
+    /// The namespace's sealed provider credentials.
+    ///
+    /// Holds every credential this namespace registered, sealed under the
+    /// deployment's key — which is not in this directory, so a copy of it
+    /// opens nothing.
+    pub fn llm_credentials_db(&self) -> PathBuf {
+        self.root.join(LLM_CREDENTIALS_DB_FILE)
     }
 
     #[must_use]
@@ -614,6 +643,7 @@ mod tests {
         assert_eq!(p.entity_hnsw(), root.join("entity.hnsw"));
         assert_eq!(p.statement_hnsw(), root.join("statement.hnsw"));
         assert_eq!(p.llm_cache_db(), root.join("llm_cache.redb"));
+        assert_eq!(p.llm_credentials_db(), root.join("llm_credentials.redb"));
         assert_ne!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
@@ -632,6 +662,7 @@ mod tests {
             p.statements_tantivy(),
             p.entity_keystore(),
             p.spaces_keystore(),
+            p.llm_credentials_db(),
         ] {
             assert!(
                 path.starts_with(p.root()),
@@ -701,6 +732,7 @@ mod tests {
             one.llm_cache_db(),
             one.entity_keystore(),
             one.spaces_keystore(),
+            one.llm_credentials_db(),
         ];
         let two_paths = [
             two.metadata_db(),
@@ -712,6 +744,7 @@ mod tests {
             two.llm_cache_db(),
             two.entity_keystore(),
             two.spaces_keystore(),
+            two.llm_credentials_db(),
         ];
         assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
     }
@@ -772,6 +805,36 @@ mod tests {
         assert!(!NamespacePaths::resolve(dir.path(), id)
             .unwrap()
             .aids_cache()
+            .exists());
+    }
+
+    /// A namespace's provider credentials are inside its own directory and
+    /// not at the shard root, so one namespace cannot open another's and a
+    /// copy of the directory carries them.
+    #[test]
+    fn a_namespaces_provider_credentials_are_inside_its_own_directory() {
+        let one = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        let two = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        assert!(one.llm_credentials_db().starts_with(one.root()));
+        assert_ne!(one.llm_credentials_db(), two.llm_credentials_db());
+        assert_ne!(
+            one.llm_credentials_db(),
+            PathBuf::from("/data/shard-007/llm_credentials.redb"),
+            "the credential store is not at the shard root",
+        );
+    }
+
+    /// The credential file is created by the store that opens it, not by the
+    /// directory bootstrap — the rule every file in this layout follows.
+    #[test]
+    fn ensure_namespace_dirs_does_not_create_the_credential_store() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_dirs(dir.path()).unwrap();
+        let id = brain_core::NamespaceId::from(7);
+        ensure_namespace_dirs(dir.path(), id).unwrap();
+        assert!(!NamespacePaths::resolve(dir.path(), id)
+            .unwrap()
+            .llm_credentials_db()
             .exists());
     }
 

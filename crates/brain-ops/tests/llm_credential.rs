@@ -25,7 +25,9 @@ use brain_core::SpaceId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
-use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialAccess, LlmCredentialDb};
+use brain_metadata::llm_credential::{
+    CredentialWrite, LlmCredentialAccess, ShardNamespaceDirectory,
+};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::DeclScope;
 use brain_metadata::MetadataDb;
@@ -72,9 +74,16 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
         dir.path(),
     );
 
+    // Each namespace's credentials land in that namespace's own directory
+    // under the shard root, named through the shard's registry.
     let ring = brain_crypto::load_or_create(dir.path()).expect("sealing key");
-    let store = LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).expect("store");
-    let credentials = Arc::new(LlmCredentialAccess::new(store, Arc::new(ring)));
+    let credentials = Arc::new(LlmCredentialAccess::new(
+        Arc::new(ring),
+        Arc::new(ShardNamespaceDirectory::new(
+            metadata.clone(),
+            dir.path().to_path_buf(),
+        )),
+    ));
 
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path())
         .with_llm_credentials(Some(credentials));

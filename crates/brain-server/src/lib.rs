@@ -347,19 +347,23 @@ pub fn run() -> ExitCode {
 #[cfg(target_os = "linux")]
 mod linux_main {
 
-    /// Open Brain's credential store and load the keys that open it.
+    /// Load the key that opens tenant provider credentials, and the handle
+    /// each shard publishes its own view of them into.
     ///
-    /// Shared by every shard: there is one answer per namespace and all
-    /// shards must agree on it. The key-encryption key is generated into the
-    /// data directory on a deployment's first boot, so a fresh install stores
-    /// tenant provider keys sealed with no operator configuration.
+    /// A namespace's credentials live in that namespace's own directory, on
+    /// the shard that holds it. The key that opens them is the deployment's
+    /// and is held once, outside every namespace directory, so a copy of one
+    /// directory carries ciphertext and nothing that opens it. It is
+    /// generated into the data directory on a deployment's first boot, so a
+    /// fresh install stores tenant provider keys sealed with no operator
+    /// configuration.
     ///
-    /// A failure here is fatal rather than degrading. The store is how every
+    /// A failure here is fatal rather than degrading. This is how every
     /// namespace gets a serving credential, and a server that silently came
     /// up unable to hold one would accept registrations it could not persist.
     fn open_credential_store(
         cfg: &Config,
-    ) -> Result<Arc<brain_metadata::llm_credential::LlmCredentialAccess>, String> {
+    ) -> Result<Arc<crate::shard::credential_resolver::ShardCredentials>, String> {
         let dir = &cfg.storage.data_dir;
         // An operator-supplied key keeps the sealing key off Brain's disk;
         // without one Brain generates and persists its own so a fresh install
@@ -377,27 +381,29 @@ mod linux_main {
             None => brain_crypto::load_or_create(dir)
                 .map_err(|e| format!("loading the LLM credential sealing key: {e}"))?,
         };
-        let store =
-            brain_metadata::llm_credential::LlmCredentialDb::open(dir.join("llm_credentials.redb"))
-                .map_err(|e| format!("opening the LLM credential store: {e}"))?;
-        let access =
-            brain_metadata::llm_credential::LlmCredentialAccess::new(store, Arc::new(ring));
 
-        // A store full of rows that none of the loaded keys can open is a
-        // restore that carried the credentials without their sealing key.
+        // Every namespace's credential store, on every shard. Audited before
+        // a shard opens one of them, so the files are free for the shard that
+        // owns them.
+        let shard_roots: Vec<std::path::PathBuf> = (0..cfg.storage.shards())
+            .map(|shard_id| dir.join(shard_id.to_string()))
+            .collect();
+
+        // Credentials that none of the loaded keys can open are a restore
+        // that carried the namespace directories without their sealing key.
         // Serving it would admit every write and fail derivation on all of
         // them, silently and permanently, so it stops here instead.
-        let (total, openable) = access
-            .audit_openable()
-            .map_err(|e| format!("reading the LLM credential store: {e}"))?;
+        let (total, openable) =
+            brain_metadata::llm_credential::audit_openable_in(&shard_roots, &ring)
+                .map_err(|e| format!("reading the tenant credential stores: {e}"))?;
         if total > 0 && openable == 0 {
             return Err(format!(
-                "the LLM credential store holds {total} credential(s) and the loaded sealing \
+                "this deployment holds {total} tenant credential(s) and the loaded sealing \
                  key opens none of them. This is what a restore looks like when the backup \
-                 carried `llm_credentials.redb` without `llm_credential_kek`: Brain generated \
-                 a fresh key, and every stored credential is now unreadable. Restore the \
-                 original sealing key (or set `[llm.credentials] kek` to it), or delete the \
-                 store and have each namespace register again."
+                 carried the namespace directories without `llm_credential_kek`: Brain \
+                 generated a fresh key, and every stored credential is now unreadable. \
+                 Restore the original sealing key (or set `[llm.credentials] kek` to it), \
+                 or delete the stores and have each namespace register again."
             ));
         }
         if openable < total {
@@ -410,7 +416,9 @@ mod linux_main {
             );
         }
 
-        Ok(Arc::new(access))
+        Ok(Arc::new(
+            crate::shard::credential_resolver::ShardCredentials::new(Arc::new(ring)),
+        ))
     }
     use std::collections::HashMap;
     use std::process::ExitCode;
@@ -654,9 +662,10 @@ mod linux_main {
         log_handle: crate::logging::LoggingHandle,
         config_path: std::path::PathBuf,
     ) -> ExitCode {
-        // Brain's credential store, shared by every shard. Opened before any
-        // shard spawns so a store that cannot be opened stops the server
-        // here, with a reason, rather than per write later.
+        // The key that opens tenant provider credentials. Loaded, and every
+        // namespace's store audited against it, before any shard spawns, so a
+        // deployment that cannot open what it holds stops here with a reason
+        // rather than per write later.
         let credentials = match open_credential_store(&cfg) {
             Ok(c) => c,
             Err(detail) => {
@@ -1022,7 +1031,7 @@ mod linux_main {
         cfg: &Config,
         summarizer: &Arc<dyn brain_workers::Summarizer>,
         embedder: &BoundEmbedder,
-        credentials: &Arc<brain_metadata::llm_credential::LlmCredentialAccess>,
+        credentials: &Arc<crate::shard::credential_resolver::ShardCredentials>,
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let dispatcher = &embedder.dispatcher;
@@ -1048,8 +1057,8 @@ mod linux_main {
             // process, so this is the only point at which a value from the
             // file can take effect.
             spawn_cfg.maintenance_worker_configs = cfg.workers.maintenance_worker_configs();
-            // Every shard resolves tenant credentials from the one shared
-            // store; nothing here carries a provider key.
+            // Each shard opens its own view over the namespaces it holds, out
+            // of the one sealing key; nothing here carries a provider key.
             spawn_cfg.llm = crate::shard::LlmSpawnConfig {
                 model: cfg.llm.model.clone(),
                 extractor_max_tokens: Some(cfg.extractors.llm.max_tokens),

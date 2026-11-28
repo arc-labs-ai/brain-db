@@ -530,6 +530,64 @@ mod tests {
         assert_eq!(scope.space_id, SpaceId(uuid::Uuid::from_bytes(space(7))));
     }
 
+    /// A bearer token resolves to the tenant that token was minted for, and
+    /// to no other.
+    ///
+    /// The key row carries the namespace; this store keeps no namespace
+    /// registry of its own, so the row is the only thing that can answer.
+    #[test]
+    fn two_tenants_tokens_resolve_to_two_tenants() {
+        let (_dir, store) = store();
+        let acme = store
+            .mint(
+                space(2),
+                [0u8; 16],
+                "acme".into(),
+                space(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1_700_000_000_000_000_000,
+            )
+            .unwrap();
+        let globex = store
+            .mint(
+                space(3),
+                [0u8; 16],
+                "globex".into(),
+                space(8),
+                bits::READ_ONLY,
+                Vec::new(),
+                1_700_000_000_000_000_000,
+            )
+            .unwrap();
+
+        let resolved = |minted: &MintedKey| {
+            derive_scope_from_handshake(&auth_token(minted.secret_bytes.to_vec()), &store)
+                .expect("a minted key resolves")
+        };
+
+        let a = resolved(&acme);
+        assert_eq!(a.namespace, "acme");
+        assert_eq!(a.space_id, SpaceId(uuid::Uuid::from_bytes(space(7))));
+        assert!(a.permissions & bits::ENCODE != 0);
+
+        let g = resolved(&globex);
+        assert_eq!(g.namespace, "globex");
+        assert_eq!(g.space_id, SpaceId(uuid::Uuid::from_bytes(space(8))));
+        assert!(
+            g.permissions & bits::ENCODE == 0,
+            "each token carries its own key's permissions, not its neighbour's",
+        );
+
+        assert_ne!(a.key_hash, g.key_hash);
+
+        // Revoking one tenant's key leaves the other's serving.
+        assert!(store.revoke(&acme.key_hash).unwrap());
+        assert!(!store.is_key_active(&acme.key_hash).unwrap());
+        assert!(store.is_key_active(&globex.key_hash).unwrap());
+        assert_eq!(resolved(&globex).namespace, "globex");
+    }
+
     #[test]
     fn rejects_unknown_key() {
         let (_dir, store) = store();

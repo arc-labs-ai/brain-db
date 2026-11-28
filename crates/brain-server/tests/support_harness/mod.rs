@@ -213,17 +213,29 @@ pub async fn start_full_pipeline_in(
     dispatcher: Arc<dyn Dispatcher>,
     provider_key: Option<(String, String, String, String)>,
 ) -> Server {
-    let credentials = provider_key.map(|(namespace, provider, model, api_key)| {
-        let ring = brain_crypto::load_or_create(data_dir).expect("sealing key");
-        let store = brain_metadata::llm_credential::LlmCredentialDb::open(
-            data_dir.join("llm_credentials.redb"),
-        )
-        .expect("credential store");
-        let access = Arc::new(brain_metadata::llm_credential::LlmCredentialAccess::new(
-            store,
-            Arc::new(ring),
-        ));
-        access
+    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
+
+    if let Some((namespace, provider, model, api_key)) = provider_key {
+        // A tenant's provider key lives in that tenant's own directory on the
+        // shard that holds it, so registering one before the shard boots
+        // means naming the namespace to that shard's registry first. Every
+        // handle opened here is closed again before the shard opens the same
+        // files: redb refuses a second open.
+        let shard_root = data_dir.join("0");
+        brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
+        let setup = brain_server::shard::credential_resolver::ShardCredentials::new(ring.clone());
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+                .expect("the shard store"),
+        );
+        {
+            let wtxn = shard.write_txn().expect("a write transaction");
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, &namespace, 0)
+                .expect("intern the namespace");
+            wtxn.commit().expect("commit");
+        }
+        setup
+            .open_for_shard(shard, shard_root)
             .put(
                 brain_metadata::tables::scope::DeclScope::base(&namespace),
                 brain_metadata::llm_credential::CredentialWrite {
@@ -240,14 +252,16 @@ pub async fn start_full_pipeline_in(
                 0,
             )
             .expect("register credential");
-        access
-    });
+    }
+
+    let credentials =
+        Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
     start_in_with(data_dir, 1, move |dd| {
         let mut cfg = ShardSpawnConfig::new(dd, dispatcher.clone());
         cfg.llm = LlmSpawnConfig {
             extractor_max_tokens: None,
             model: None,
-            credentials: credentials.clone(),
+            credentials: Some(credentials.clone()),
         };
         cfg.rerank = RerankSpawnConfig { enabled: false };
         cfg
