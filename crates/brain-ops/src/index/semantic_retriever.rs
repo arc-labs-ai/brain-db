@@ -337,14 +337,21 @@ impl BrainSemanticRetriever {
         filters: &SemanticFilters,
         arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
-        // Single-space brute-force lane. When the query is scoped to exactly
-        // one space, the shard read path is active (`arena.is_some()` — the
-        // arena handle is the read-path marker, not the vector source; see
-        // below), and that space is small, exact-scan only that space's own
-        // vectors instead of walking the shared HNSW graph (which misses a
-        // sparse tenant at high selectivity). Returns `Some` with the final
-        // hits (HyPE union already applied); `None` means "space missing, too
-        // large, or no live vectors resolved — use the shared HNSW path".
+        // Per-space lanes. A query that names its spaces serves each one from
+        // that space's own vectors — an exact cosine scan when the space is
+        // small, the space's own HNSW graph when it is not — instead of
+        // walking the shared graph, which misses a sparse tenant at high
+        // selectivity. The lanes run when the shard read path is active
+        // (`arena.is_some()` — the arena handle is the read-path marker, not
+        // the vector source; see below).
+        //
+        // Each named space is decided on its own: a space whose lane declines
+        // — missing registry row, too large to hold a resident graph, or no
+        // live vector resolved — is handed to the shared HNSW walk below,
+        // which then runs over exactly the spaces that need it. A fused read
+        // (the caller's own space together with the namespace's reserved
+        // knowledge space) therefore keeps the exact lane for whichever of the
+        // two can serve it rather than dropping both to the shared walk.
         //
         // The arena is only the routing signal: its mmap is populated solely
         // by WAL recovery on restart, so a memory encoded in the current run
@@ -352,19 +359,35 @@ impl BrainSemanticRetriever {
         // store (written on the ENCODE ack path), which `brute_force_memory`
         // reads directly — resolving from the arena would drop every same-run
         // memory and return a degraded set.
-        if filters.space_ids.len() == 1 && arena.is_some() {
-            let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
-            let hits = match self.space_row_count(filters.namespace_id, space_bytes)? {
-                None => None,
-                Some(rows) if rows <= SPACE_BRUTEFORCE_MAX => {
-                    self.brute_force_memory(vector, config, filters)?
+        let mut lanes: Vec<Vec<RankedItem>> = Vec::new();
+        let mut shared_spaces: Vec<brain_core::SpaceId> = filters.space_ids.clone();
+        if arena.is_some() && !filters.space_ids.is_empty() {
+            shared_spaces.clear();
+            for space in &filters.space_ids {
+                let one = narrow_to_space(filters, *space);
+                let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(*space);
+                let hits = match self.space_row_count(filters.namespace_id, space_bytes)? {
+                    None => None,
+                    Some(rows) if rows <= SPACE_BRUTEFORCE_MAX => {
+                        self.brute_force_memory(vector, config, &one)?
+                    }
+                    Some(rows) => self.per_space_memory(vector, config, &one, rows)?,
+                };
+                match hits {
+                    Some(hits) => lanes.push(hits),
+                    None => shared_spaces.push(*space),
                 }
-                Some(rows) => self.per_space_memory(vector, config, filters, rows)?,
-            };
-            if let Some(hits) = hits {
-                return Ok(hits);
+            }
+            if shared_spaces.is_empty() {
+                return Ok(merge_space_lanes(lanes, config.top_k));
             }
         }
+
+        // The shared walk covers the spaces no per-space lane served. An empty
+        // set here means the request named no space at all (a namespace-wide
+        // read), which the walk reads as "any space in the namespace".
+        let shared_filters = narrow_to_spaces(filters, shared_spaces);
+        let filters = &shared_filters;
 
         let namespace_id = filters.namespace_id;
         let store = self.store(namespace_id)?;
@@ -417,7 +440,8 @@ impl BrainSemanticRetriever {
         self.apply_hype_union(&mut direct, vector, config, filters, &table);
         drop(rtxn);
 
-        Ok(direct)
+        lanes.push(direct);
+        Ok(merge_space_lanes(lanes, config.top_k))
     }
 
     /// The space's live memory count from the SPACES registry — the routing
@@ -1341,6 +1365,80 @@ fn memory_row_passes(
 /// the two scores, so downstream fusion sees the better signal.
 /// `direct` arrives sorted descending by cosine and that order survives
 /// in the head. The result is truncated to `top_k`.
+/// The same filter narrowed to one space.
+fn narrow_to_space(filters: &SemanticFilters, space: brain_core::SpaceId) -> SemanticFilters {
+    SemanticFilters {
+        space_ids: vec![space],
+        ..filters.clone()
+    }
+}
+
+/// The same filter narrowed to a set of spaces. An empty set is the
+/// namespace-wide scope the lanes read as "any space".
+fn narrow_to_spaces(
+    filters: &SemanticFilters,
+    spaces: Vec<brain_core::SpaceId>,
+) -> SemanticFilters {
+    SemanticFilters {
+        space_ids: spaces,
+        ..filters.clone()
+    }
+}
+
+/// Merge the hits several per-space lanes produced into one ranked list.
+///
+/// A memory belongs to exactly one space, so the lists are disjoint; an id
+/// seen twice keeps its best score. Order is by descending cosine, which is
+/// the only order that compares across lanes — each lane ranked within its
+/// own space and nothing there says how one space's hit sits against
+/// another's — and two hits with the same score keep the order their spaces
+/// were named in. Ranks are renumbered so the list a lane hands back reads as
+/// one probe's result, which is what rank fusion consumes.
+///
+/// The lane's order is not the answer's precedence: a space-scoped read ranks
+/// the caller's own space ahead of the knowledge space after fusion, where
+/// every lane's contribution is in hand.
+///
+/// A single lane is handed back untouched: its order carries the direct /
+/// question-bridge structure [`merge_memory_hits`] built, and re-sorting it
+/// would discard that for no gain.
+fn merge_space_lanes(mut lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<RankedItem> {
+    if lanes.len() <= 1 {
+        let mut only = lanes.pop().unwrap_or_default();
+        only.truncate(top_k);
+        return only;
+    }
+    // First-seen order is the lane order, which is the order the request
+    // named its spaces in; the sort below is stable, so two hits scoring the
+    // same keep it. Nothing here depends on hash iteration order.
+    let mut seen: HashMap<RankedItemId, usize> = HashMap::new();
+    let mut merged: Vec<RankedItem> = Vec::new();
+    for item in lanes.iter().flatten() {
+        match seen.get(&item.id) {
+            Some(&at) => {
+                if item.score > merged[at].score {
+                    merged[at].score = item.score;
+                }
+            }
+            None => {
+                seen.insert(item.id, merged.len());
+                merged.push(RankedItem {
+                    id: item.id,
+                    rank: 0,
+                    score: item.score,
+                    snippet: None,
+                });
+            }
+        }
+    }
+    merged.sort_by(|a, b| b.score.total_cmp(&a.score));
+    merged.truncate(top_k);
+    for (i, item) in merged.iter_mut().enumerate() {
+        item.rank = u32::try_from(i + 1).unwrap_or(u32::MAX);
+    }
+    merged
+}
+
 fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
     if hype.is_empty() {
         direct.truncate(top_k);

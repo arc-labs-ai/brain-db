@@ -207,7 +207,7 @@ pub use tables::memory::{
 pub use tables::schema_version::{
     SchemaVersionRow, SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE, VALIDATOR_VERSION,
 };
-pub use tables::scope::{DeclScope, RowScope, ScopeMode, TypeScope};
+pub use tables::scope::{knowledge_space, DeclScope, RowScope, ScopeMode, TypeScope};
 pub use tables::space::SpaceActivity;
 
 #[cfg(all(test, not(miri)))]

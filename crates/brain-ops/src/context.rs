@@ -306,6 +306,18 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// Whether this request's writes land in the namespace's reserved
+    /// knowledge space ([`brain_metadata::knowledge_space`]).
+    ///
+    /// The space comes from the credential, never from the request, and no
+    /// space string derives its id — so a caller is in it because a key named
+    /// it, and never by accident.
+    #[must_use]
+    pub fn writes_to_knowledge_space(&self) -> bool {
+        <[u8; 16]>::from(self.executor.caller_space)
+            == brain_metadata::knowledge_space(self.executor.caller_namespace.raw())
+    }
+
     /// The subject a memory this request writes is filed under (§3c).
     ///
     /// A first-party credential names itself: its identity is
@@ -318,12 +330,23 @@ impl OpsContext {
     /// but it carries no subject and its typed-graph half is refused
     /// downstream rather than filed under the delegating credential.
     ///
+    /// **A memory written into the reserved knowledge space names NO
+    /// subject, whoever wrote it.** Its content is true for the whole tenant
+    /// and has no contributing end user, so its text, write-artifact bundle
+    /// and embedding seal under the space-level payload key and no subject
+    /// erasure reaches them. Filing one under the writing credential's own
+    /// subject would let that one end user's erasure destroy a fact every
+    /// space in the namespace reads.
+    ///
     /// The all-zero knowledge-base subject is refused rather than carried:
     /// it means no contributing end user, so a memory filed under it is
     /// content no erasure reaches.
     pub fn memory_subject(
         &self,
     ) -> Result<Option<brain_metadata::tables::memory::MemorySubject>, crate::error::OpError> {
+        if self.writes_to_knowledge_space() {
+            return Ok(None);
+        }
         match self.caller_subject {
             None => Ok(None),
             Some(s) => brain_metadata::tables::memory::MemorySubject::new(s)

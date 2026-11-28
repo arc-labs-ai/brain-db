@@ -2994,6 +2994,104 @@ mod tests {
         );
     }
 
+    /// The namespace's reserved KNOWLEDGE SPACE survives the erase of an app
+    /// space, with its registry row and its key intact.
+    ///
+    /// It is an ordinary space to a purge: it owns its rows under its own
+    /// `(namespace, space)` prefix and holds a key of its own, minted the way
+    /// every other space's is. A tenant-level fact therefore outlives the app
+    /// space that was reading it — which is the whole reason the knowledge
+    /// space exists.
+    #[test]
+    fn purging_an_app_space_leaves_the_knowledge_space_untouched() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let knowledge = crate::tables::scope::knowledge_space(doomed.namespace_id);
+        assert_ne!(
+            knowledge, doomed.space,
+            "no space string derives the knowledge space",
+        );
+
+        // Provisioning is the one a write naming the space already performs.
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            space_create(
+                &wtxn,
+                db.space_keys(),
+                doomed.namespace_id,
+                knowledge,
+                String::new(),
+                T0,
+                None,
+            )
+            .expect("the knowledge space provisions like any other");
+            wtxn.commit().expect("commit");
+        }
+
+        let (k_ns, k_space) = crate::registry::keys::keystore_names(RowScope::from_bytes(
+            doomed.namespace_id,
+            knowledge,
+        ));
+        assert!(
+            db.space_keys().holds_space_key(&k_ns, &k_space),
+            "the knowledge space must hold a key of its own, or nothing in it seals",
+        );
+
+        assert!(purge(&db, doomed.namespace_id, doomed.space).existed);
+
+        assert!(
+            db.space_keys().holds_space_key(&k_ns, &k_space),
+            "erasing an app space destroyed the namespace's knowledge-space key",
+        );
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(
+            crate::registry::space_get(&rtxn, doomed.namespace_id, knowledge)
+                .expect("space_get")
+                .is_some(),
+            "erasing an app space removed the knowledge space's registry row",
+        );
+    }
+
+    /// Erasing the knowledge space erases it and nothing else: an app space in
+    /// the same namespace keeps its rows and its key.
+    #[test]
+    fn purging_the_knowledge_space_leaves_the_app_spaces_alone() {
+        let (_dir, db) = open_db();
+        let keeper = seed(&db, "acme", "u:1");
+        let knowledge = crate::tables::scope::knowledge_space(keeper.namespace_id);
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            space_create(
+                &wtxn,
+                db.space_keys(),
+                keeper.namespace_id,
+                knowledge,
+                String::new(),
+                T0,
+                None,
+            )
+            .expect("provision");
+            wtxn.commit().expect("commit");
+        }
+        let (keeper_ns, keeper_space) = crate::registry::keys::keystore_names(
+            RowScope::from_bytes(keeper.namespace_id, keeper.space),
+        );
+
+        assert!(purge(&db, keeper.namespace_id, knowledge).existed);
+
+        assert!(
+            db.space_keys().holds_space_key(&keeper_ns, &keeper_space),
+            "erasing the knowledge space destroyed an app space's key",
+        );
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(
+            crate::registry::space_get(&rtxn, keeper.namespace_id, keeper.space)
+                .expect("space_get")
+                .is_some(),
+            "erasing the knowledge space removed an app space's registry row",
+        );
+    }
+
     /// Erasing an already-erased space is the no-op a replay of the durable
     /// delete record depends on.
     #[test]

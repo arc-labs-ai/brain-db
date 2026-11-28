@@ -724,6 +724,15 @@ fn run_path(
 /// is the wire/config bit; here it becomes the [`brain_metadata::ScopeMode`]
 /// the centralized `admits` predicate takes. Space-scoped (the default) is
 /// the strict `(namespace, space)` wall.
+///
+/// **The walk does not fuse the namespace's reserved knowledge space.** A
+/// space-scoped walk stays in the caller's own space, so an entity, relation
+/// or statement that only the knowledge space holds is not reached by this
+/// lane; it reaches a recall through the memory lanes or not at all. The
+/// config names one space and cannot name a set (`caller_space_bytes`), and
+/// the entity graph's key tree is bound to the namespace rather than to a
+/// space — so widening here is a change to the key tree, not to this
+/// predicate.
 fn scope_mode(config: &GraphRetrieverConfig) -> brain_metadata::ScopeMode {
     if config.namespace_wide {
         brain_metadata::ScopeMode::Namespace

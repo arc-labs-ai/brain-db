@@ -111,18 +111,65 @@ pub const RECALL_CANDIDATE_POOL: u32 = MAX_RECALL_RESULTS;
 pub const MAX_RECALL_FILTER_ENTRIES: usize = 1024;
 
 /// The read-scope width this request runs under, as the centralized
-/// [`brain_metadata::ScopeMode`] the `admits` predicate takes. `Space` (the
-/// default) pins reads to the caller's single `(namespace, space)`;
-/// `Namespace` widens the space half within the caller's own namespace.
+/// [`brain_metadata::ScopeMode`] the `admits` predicate takes.
 ///
-/// While `handle_recall` still refuses `scope = Namespace` at the door (the
-/// cross-shard fan-out lands in a later phase), this is the single point
-/// that maps the wire scope onto the retrieval mode, so the whole read path
-/// is already threaded for when the gate lifts.
+/// A space-scoped RECALL reads the caller's own space FUSED WITH the
+/// namespace's reserved knowledge space ([`brain_metadata::knowledge_space`]):
+/// a fact true for the whole tenant answers from every space in it, including
+/// one that holds nothing of its own. No other sibling space is reached.
+/// `Namespace` widens the space half across the caller's whole namespace, and
+/// reaches a shard only through the cross-shard gather
+/// ([`recall_gather_namespace`]) — `handle_recall` refuses that wire value
+/// because one shard sees only its own spaces.
+///
+/// This is the single point that maps the wire scope onto the retrieval mode.
 fn recall_scope_mode(req: &RecallRequest) -> brain_metadata::ScopeMode {
     match req.scope {
         RecallScopeWire::Namespace => brain_metadata::ScopeMode::Namespace,
-        RecallScopeWire::Space => brain_metadata::ScopeMode::Space,
+        RecallScopeWire::Space => brain_metadata::ScopeMode::SpaceAndKnowledge,
+    }
+}
+
+/// The spaces a RECALL probes, narrowest first.
+///
+/// The order is the precedence the answer carries: the caller's own space is
+/// the specific answer and the knowledge space is the general one, so a row
+/// from the caller's own space outranks a knowledge-space row that fused
+/// alongside it. Empty means "every space the caller owns", which only a
+/// namespace-wide read asks for.
+///
+/// The knowledge space is named only once the namespace HAS one. Its registry
+/// row is its existence proof, so a namespace that never had a knowledge-space
+/// write probes exactly the one space it always did. This narrows what the
+/// lanes probe and never what the answer admits: the projector re-checks every
+/// row against [`brain_metadata::RowScope::admits`], which is what makes the
+/// widening safe.
+///
+/// A store or registry read that fails names the knowledge space anyway — a
+/// read that cannot prove a space empty must not answer as though it were.
+fn recall_spaces(req: &RecallRequest, ctx: &OpsContext) -> Vec<brain_core::SpaceId> {
+    let caller_space = ctx.executor.caller_space;
+    match recall_scope_mode(req) {
+        brain_metadata::ScopeMode::Space => vec![caller_space],
+        brain_metadata::ScopeMode::SpaceAndKnowledge => {
+            let namespace_id = ctx.executor.caller_namespace.raw();
+            let knowledge = brain_metadata::knowledge_space(namespace_id);
+            let provisioned = ctx
+                .executor
+                .tenant_store()
+                .ok()
+                .and_then(|store| store.read_txn().ok())
+                .and_then(|rtxn| brain_metadata::space_get(&rtxn, namespace_id, knowledge).ok())
+                .is_none_or(|row| row.is_some());
+            // A caller acting IN the knowledge space names it once: it is its
+            // own space, and the fused read adds nothing to it.
+            if provisioned && <[u8; 16]>::from(caller_space) != knowledge {
+                vec![caller_space, brain_core::SpaceId::from(knowledge)]
+            } else {
+                vec![caller_space]
+            }
+        }
+        brain_metadata::ScopeMode::Namespace => Vec::new(),
     }
 }
 
@@ -830,6 +877,11 @@ struct CueAnchors {
 ///
 /// The caller's own space-self entity is never an anchor: a cue naming the
 /// caller carries no second person, and excluding it leaves the gate inactive.
+///
+/// Resolution reads the caller's own space and NOT the namespace's reserved
+/// knowledge space, matching the graph lane an anchor seeds: a name only the
+/// knowledge space holds resolves to nothing, which leaves the attribution
+/// gate inactive — the fail-open direction.
 fn resolve_cue_anchors(req: &RecallRequest, ctx: &OpsContext) -> CueAnchors {
     let inactive = CueAnchors {
         graph: None,
@@ -934,7 +986,7 @@ async fn retrieve_memories(
     cue_vec: Option<&[f32; brain_embed::VECTOR_DIM]>,
     query_vec: Option<[f32; brain_embed::VECTOR_DIM]>,
 ) -> Result<RecallGathered, OpError> {
-    let planner_req = build_planner_request(req, ctx.executor.caller_space, anchors.graph);
+    let planner_req = build_planner_request(req, ctx, anchors.graph);
 
     let plan = retrieval_plan(&planner_req).map_err(map_plan_error)?;
     let exec_ctx = RetrievalExecutorContext {
@@ -1843,23 +1895,20 @@ fn cosine(a: &[f32; brain_embed::VECTOR_DIM], b: &[f32; brain_embed::VECTOR_DIM]
 
 fn build_planner_request(
     req: &RecallRequest,
-    caller_space: brain_core::SpaceId,
+    ctx: &OpsContext,
     entity_anchor: Option<EntityId>,
 ) -> PlannerQueryRequest {
     // Space scope of the front-gate prefilter. In the default (space-scoped)
-    // recall this pins retrieval to the calling space — every row belongs to
-    // exactly one space and there is no client-supplied space filter on the
-    // wire, so a key can never reach another space's memories. Under a
-    // namespace-wide recall the space filter is left EMPTY, which the
-    // retrievers read as "any space"; the namespace wall is enforced
-    // separately and unconditionally on every lane (semantic
-    // `namespace_id`, graph `admits`, and the projector post-filters), so
-    // an empty space filter widens across the caller's own spaces without
-    // ever crossing namespaces.
-    let space_filter: Vec<brain_core::SpaceId> = match recall_scope_mode(req) {
-        brain_metadata::ScopeMode::Space => vec![caller_space],
-        brain_metadata::ScopeMode::Namespace => Vec::new(),
-    };
+    // recall this pins retrieval to the calling space and the namespace's
+    // reserved knowledge space — every row belongs to exactly one space and
+    // there is no client-supplied space filter on the wire, so a key can
+    // never reach another space's memories. Under a namespace-wide recall the
+    // space filter is left EMPTY, which the retrievers read as "any space";
+    // the namespace wall is enforced separately and unconditionally on every
+    // lane (semantic `namespace_id`, graph `admits`, and the projector
+    // post-filters), so an empty space filter widens across the caller's own
+    // spaces without ever crossing namespaces.
+    let space_filter = recall_spaces(req, ctx);
 
     PlannerQueryRequest {
         text: Some(req.cue_text.clone()),
@@ -2228,7 +2277,38 @@ fn project_memory_results(
         }
     }
 
+    rank_own_space_first(
+        &mut out,
+        recall_scope_mode(req),
+        ctx.executor.caller_space.into(),
+    );
     Ok((out, post_fusion_drops))
+}
+
+/// PRECEDENCE: where the caller's own space and the namespace's knowledge
+/// space both answer, the caller's own space wins.
+///
+/// A knowledge-space row states what is true for the whole tenant; a row in
+/// the caller's own space states what is true for this app. The specific
+/// beats the general, so every row the caller's own space contributed
+/// outranks every knowledge-space row, whatever the fused or reranked score
+/// said — the two spaces answer different questions and their scores are not
+/// comparable as a single ranking.
+///
+/// Within each of the two groups the retrieval order is preserved, so this
+/// decides precedence and nothing else. It is a no-op outside
+/// [`brain_metadata::ScopeMode::SpaceAndKnowledge`]: a single-space read has
+/// one space and a namespace-wide read has no precedence to express.
+fn rank_own_space_first(
+    out: &mut [MemoryResult],
+    mode: brain_metadata::ScopeMode,
+    caller_space: [u8; 16],
+) {
+    if mode != brain_metadata::ScopeMode::SpaceAndKnowledge {
+        return;
+    }
+    // Stable, so the fused / reranked order inside each group is untouched.
+    out.sort_by_key(|m| u8::from(m.space_id != caller_space));
 }
 
 /// Resolve a statement hit to the memory that is its answer: the first
@@ -2326,6 +2406,69 @@ mod tests {
 
     fn ids(pool: &[MemoryResult]) -> Vec<u128> {
         pool.iter().map(|m| m.memory_id).collect()
+    }
+
+    // ── Precedence: the caller's own space beats the knowledge space ───────
+
+    fn mr_in_space(id: u128, space: [u8; 16]) -> MemoryResult {
+        MemoryResult {
+            space_id: space,
+            ..mr_min(id)
+        }
+    }
+
+    const OWN_SPACE: [u8; 16] = [0x11; 16];
+
+    #[test]
+    fn the_callers_own_space_ranks_ahead_of_the_knowledge_space() {
+        let kb = brain_metadata::knowledge_space(7);
+        let mut pool = vec![
+            mr_in_space(1, kb),
+            mr_in_space(2, OWN_SPACE),
+            mr_in_space(3, kb),
+            mr_in_space(4, OWN_SPACE),
+        ];
+        rank_own_space_first(
+            &mut pool,
+            brain_metadata::ScopeMode::SpaceAndKnowledge,
+            OWN_SPACE,
+        );
+        assert_eq!(
+            ids(&pool),
+            vec![2, 4, 1, 3],
+            "own-space rows must lead, and each group must keep its retrieval order"
+        );
+    }
+
+    #[test]
+    fn precedence_is_a_no_op_outside_the_fused_mode() {
+        let kb = brain_metadata::knowledge_space(7);
+        for mode in [
+            brain_metadata::ScopeMode::Space,
+            brain_metadata::ScopeMode::Namespace,
+        ] {
+            let mut pool = vec![mr_in_space(1, kb), mr_in_space(2, OWN_SPACE)];
+            rank_own_space_first(&mut pool, mode, OWN_SPACE);
+            assert_eq!(ids(&pool), vec![1, 2], "mode {mode:?} reordered the pool");
+        }
+    }
+
+    /// The wire's space scope is the FUSED read: a caller that asks for its
+    /// own space is answered from its own space and the namespace's knowledge
+    /// space, and from no other.
+    #[test]
+    fn the_space_wire_scope_maps_to_the_fused_mode() {
+        let mut req = req_with_max(10);
+        req.scope = RecallScopeWire::Space;
+        assert_eq!(
+            recall_scope_mode(&req),
+            brain_metadata::ScopeMode::SpaceAndKnowledge
+        );
+        req.scope = RecallScopeWire::Namespace;
+        assert_eq!(
+            recall_scope_mode(&req),
+            brain_metadata::ScopeMode::Namespace
+        );
     }
 
     #[test]
@@ -3572,6 +3715,141 @@ mod tests {
         );
         // Belt-and-suspenders: B's body never appears in any value.
         assert!(texts.values().all(|t| !t.contains("bob")));
+    }
+
+    /// The knowledge space's text is readable under the fused mode and refused
+    /// under the strict one.
+    ///
+    /// Text is sealed against the keying its OWN row implies, so this also
+    /// proves the payload of a row in a space the caller is not acting in
+    /// opens at all — the half of the fused read that the admission predicate
+    /// alone does not answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fetch_candidate_texts_opens_the_knowledge_space_only_in_the_fused_mode() {
+        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_index::{IndexParams, SharedHnsw};
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        use brain_metadata::MetadataDb;
+        use std::sync::Arc;
+
+        struct ZeroDispatcher;
+        impl brain_embed::Dispatcher for ZeroDispatcher {
+            fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async move { Ok([0.0; brain_embed::VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move {
+                    Ok(texts
+                        .iter()
+                        .map(|_| [0.0; brain_embed::VECTOR_DIM])
+                        .collect())
+                })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0xAB; 16]
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let metadata: Arc<MetadataDb> =
+            Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let executor = crate::test_support::keyed_executor_for_tests(
+            Arc::new(ZeroDispatcher) as Arc<dyn brain_embed::Dispatcher>,
+            shared,
+            hnsw_writer,
+            metadata.clone(),
+            tempdir.path(),
+        );
+        let ctx = crate::test_support::ops_context_for_tests(executor, tempdir.path());
+
+        let ns = NamespaceId::SYSTEM;
+        let own = SpaceId::from([0xA1; 16]);
+        let knowledge = SpaceId::from(brain_metadata::knowledge_space(ns.raw()));
+        let sibling = SpaceId::from([0xC3; 16]);
+        let mid_own = MemoryId::pack(0, 7, 1);
+        let mid_kb = MemoryId::pack(0, 8, 1);
+        let mid_sibling = MemoryId::pack(0, 9, 1);
+
+        let store = crate::test_support::tenant_store_for(&ctx, ns);
+        for (space, mid, body) in [
+            (own, mid_own, "this app's own note"),
+            (knowledge, mid_kb, "the tenant-wide note"),
+            (sibling, mid_sibling, "another app's note"),
+        ] {
+            let wtxn = store.write_txn().unwrap();
+            {
+                let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                let m = MemoryMetadata::new_active(
+                    mid,
+                    ns,
+                    space,
+                    SessionId(0),
+                    mid.slot(),
+                    1,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0xAB; 16],
+                    0.5,
+                    body.len() as u32,
+                    1_700_000_000_000_000_000,
+                );
+                mt.insert(&mid.to_be_bytes(), &m).unwrap();
+                drop(mt);
+                brain_metadata::tables::memory_payload::put_text_self_scoped(
+                    &wtxn,
+                    store.subject_keys(),
+                    mid,
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let scope = brain_metadata::RowScope::new(ns, own);
+        let ids: HashSet<MemoryId> = [mid_own, mid_kb, mid_sibling].into_iter().collect();
+
+        let fused = fetch_candidate_texts(
+            &ids,
+            scope,
+            brain_metadata::ScopeMode::SpaceAndKnowledge,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fused.get(&mid_own).map(String::as_str),
+            Some("this app's own note")
+        );
+        assert_eq!(
+            fused.get(&mid_kb).map(String::as_str),
+            Some("the tenant-wide note"),
+            "the knowledge space's text must open under the fused read",
+        );
+        assert!(
+            !fused.contains_key(&mid_sibling),
+            "a sibling app space is not the knowledge space and must stay walled out",
+        );
+
+        let strict =
+            fetch_candidate_texts(&ids, scope, brain_metadata::ScopeMode::Space, &ctx).unwrap();
+        assert_eq!(
+            strict.get(&mid_own).map(String::as_str),
+            Some("this app's own note")
+        );
+        assert!(
+            !strict.contains_key(&mid_kb),
+            "the strict mode must refuse the knowledge space",
+        );
+        assert!(!strict.contains_key(&mid_sibling));
     }
 
     // ── R4: in-txn read-your-writes confidence semantics ────────────────────
