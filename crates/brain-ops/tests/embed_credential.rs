@@ -26,7 +26,9 @@ use brain_core::SpaceId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
-use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialAccess, LlmCredentialDb};
+use brain_metadata::llm_credential::{
+    CredentialWrite, LlmCredentialAccess, ShardNamespaceDirectory,
+};
 use brain_metadata::tables::llm_credential::CredentialPurpose;
 use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
 use brain_metadata::MetadataDb;
@@ -217,6 +219,11 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+    // The tenant exists on this shard, as it does by the time any handler
+    // runs: the dispatcher interns the caller's namespace first, and a
+    // namespace the registry does not hold owns no directory to keep a
+    // credential in.
+    intern(&metadata, NS);
     let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let operator_embeds = Arc::new(AtomicUsize::new(0));
     let executor = brain_ops::test_support::keyed_executor_for_tests(
@@ -230,9 +237,16 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
         dir.path(),
     );
 
+    // Each namespace's credentials land in that namespace's own directory
+    // under the shard root, named through the shard's registry.
     let ring = brain_crypto::load_or_create(dir.path()).expect("sealing key");
-    let store = LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).expect("store");
-    let credentials = Arc::new(LlmCredentialAccess::new(store, Arc::new(ring)));
+    let credentials = Arc::new(LlmCredentialAccess::new(
+        Arc::new(ring),
+        Arc::new(ShardNamespaceDirectory::new(
+            metadata.clone(),
+            dir.path().to_path_buf(),
+        )),
+    ));
 
     let (probe, _) = ScriptedProbe::new(probe_outcome, measured);
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path())
@@ -407,8 +421,13 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
             dir.path(),
         );
         let ring = brain_crypto::load_or_create(dir.path()).unwrap();
-        let store = LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).unwrap();
-        let credentials = Arc::new(LlmCredentialAccess::new(store, Arc::new(ring)));
+        let credentials = Arc::new(LlmCredentialAccess::new(
+            Arc::new(ring),
+            Arc::new(ShardNamespaceDirectory::new(
+                metadata.clone(),
+                dir.path().to_path_buf(),
+            )),
+        ));
         let (probe, probe_calls) = ScriptedProbe::new(VerifyOutcome::Ok, Some(OTHER_SPACE));
         let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path())
             .with_llm_credentials(Some(credentials.clone()))

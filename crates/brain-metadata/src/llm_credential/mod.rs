@@ -2,10 +2,20 @@
 //!
 //! A tenant registers their own provider keys here: a chat key the extraction
 //! and HyPE stages bill to, and an embedding key every write and every
-//! semantic read bills to. The store lives in its own redb file, independent
-//! of the per-shard metadata database, because every shard resolves
-//! credentials for the namespaces it processes writes for and there is exactly
-//! one answer per scope and purpose for all of them.
+//! semantic read bills to.
+//!
+//! # One store per namespace
+//!
+//! A namespace's credentials live in its own directory, beside its rows and
+//! its key material, so a copy of that directory carries them and destroying
+//! it destroys them. One namespace's store is never the file another
+//! namespace opens.
+//!
+//! The key that seals them does not live there. It is one key for the
+//! deployment, and a directory carrying both would be plaintext-equivalent:
+//! an exported namespace's credential is ciphertext, and a deployment that
+//! does not hold the sealing key cannot open it. Such a tenant registers
+//! their provider key again.
 //!
 //! # One credential per purpose
 //!
@@ -28,10 +38,12 @@
 //! the scope would turn every ordinary namespace-wide registration into a
 //! per-space override.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brain_crypto::{Binding, CryptoError, KeyRing};
+use brain_storage::{NamespacePaths, NamespaceUuid};
 use parking_lot::RwLock;
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -132,6 +144,12 @@ pub enum LlmCredentialError {
         #[source]
         source: SchemaError,
     },
+
+    /// The namespace's directory could not be named. A caller that cannot be
+    /// placed is refused: no credential is read from, or written to, a
+    /// directory that is not that namespace's own.
+    #[error("locating the namespace's credential store: {0}")]
+    Directory(String),
 }
 
 /// Standalone wrapper for the credential redb file.
@@ -1017,158 +1035,193 @@ mod tests {
         assert_eq!(status.fingerprint, "…alue");
     }
 
-    /// An access facade over a fresh store and a fresh ring.
-    fn fresh_access(dir: &tempfile::TempDir) -> LlmCredentialAccess {
-        LlmCredentialAccess::new(
-            LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).unwrap(),
-            Arc::new(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap()),
-        )
+    /// A one-shard deployment holding two namespaces, each with a directory
+    /// of its own.
+    struct Deployment {
+        dir: tempfile::TempDir,
+        shard: Arc<crate::MetadataDb>,
+    }
+
+    impl Deployment {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            brain_storage::ensure_dirs(dir.path()).unwrap();
+            let shard =
+                Arc::new(crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+            let wtxn = shard.write_txn().unwrap();
+            crate::namespace::namespace_intern_or_get(&wtxn, NS, NOW).unwrap();
+            crate::namespace::namespace_intern_or_get(&wtxn, OTHER_NS, NOW).unwrap();
+            wtxn.commit().unwrap();
+            Self { dir, shard }
+        }
+
+        fn access(&self, ring: KeyRing) -> LlmCredentialAccess {
+            LlmCredentialAccess::new(
+                Arc::new(ring),
+                Arc::new(ShardNamespaceDirectory::new(
+                    Arc::clone(&self.shard),
+                    self.dir.path().to_path_buf(),
+                )),
+            )
+        }
+
+        fn shard_roots(&self) -> Vec<PathBuf> {
+            vec![self.dir.path().to_path_buf()]
+        }
+
+        fn dirs(&self) -> ShardNamespaceDirectory {
+            ShardNamespaceDirectory::new(Arc::clone(&self.shard), self.dir.path().to_path_buf())
+        }
+    }
+
+    fn chat_key(api_key: &str) -> CredentialWrite<'_> {
+        CredentialWrite {
+            purpose: CHAT,
+            kind: ProviderKind::OpenAi,
+            provider: "openai",
+            base_url: "https://openai.example/v1",
+            model: "gpt-4.1-mini",
+            api_key,
+        }
     }
 
     #[test]
-    fn an_empty_store_audits_clean() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(fresh_access(&dir).audit_openable().unwrap(), (0, 0));
+    fn a_deployment_holding_no_credential_audits_clean() {
+        let d = Deployment::new();
+        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        assert_eq!(audit_openable_in(&d.shard_roots(), &ring).unwrap(), (0, 0));
     }
 
     #[test]
-    fn a_store_restored_without_its_sealing_key_audits_as_wholly_unopenable() {
-        // The backup case: `llm_credentials.redb` came back, the key file did
-        // not, so Brain generated a fresh one. Every row is now ciphertext
-        // nothing can open — and resolution reports that as "unavailable",
-        // which admits writes. Without this audit the deployment serves every
-        // write and fails derivation on all of them, forever, in silence.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("llm_credentials.redb");
+    fn credentials_restored_without_their_sealing_key_audit_as_wholly_unopenable() {
+        // The backup case: the namespace directories came back, the key file
+        // did not, so Brain generated a fresh one. Every row is now
+        // ciphertext nothing can open — and resolution reports that as
+        // "unavailable", which admits writes. Without this audit the
+        // deployment serves every write and fails derivation on all of them,
+        // forever, in silence.
+        let d = Deployment::new();
         {
             let original = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-            let mut db = LlmCredentialDb::open(&path).unwrap();
-            let provider = "openai";
-            let base_url = format!("https://{provider}.example/v1");
-            let wtxn = db.write_txn().unwrap();
-            llm_credential_put(
-                &wtxn,
-                &original,
-                DeclScope::base(NS),
-                CredentialWrite {
-                    purpose: CHAT,
-                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
-                    provider,
-                    base_url: &base_url,
-                    model: "gpt-4.1-mini",
-                    api_key: "sk-live",
-                },
-                NOW,
-            )
-            .unwrap();
-            llm_credential_put(
-                &wtxn,
-                &original,
-                DeclScope::base(OTHER_NS),
-                CredentialWrite {
-                    purpose: CHAT,
-                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
-                    provider,
-                    base_url: &base_url,
-                    model: "gpt-4.1-mini",
-                    api_key: "sk-live-2",
-                },
-                NOW,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
+            let access = d.access(original);
+            access
+                .put(DeclScope::base(NS), chat_key("sk-live"), NOW)
+                .unwrap();
+            access
+                .put(DeclScope::base(OTHER_NS), chat_key("sk-live-2"), NOW)
+                .unwrap();
         }
 
         let regenerated = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
-        let access =
-            LlmCredentialAccess::new(LlmCredentialDb::open(&path).unwrap(), Arc::new(regenerated));
         assert_eq!(
-            access.audit_openable().unwrap(),
+            audit_openable_in(&d.shard_roots(), &regenerated).unwrap(),
             (2, 0),
             "two rows present, none openable — the signal a boot must refuse on"
         );
     }
 
     #[test]
-    fn a_store_with_its_own_key_audits_fully_openable() {
-        let dir = tempfile::tempdir().unwrap();
-        let access = fresh_access(&dir);
-        let provider = "openai";
-        let base_url = format!("https://{provider}.example/v1");
-        access
-            .put(
-                DeclScope::base(NS),
-                CredentialWrite {
-                    purpose: CHAT,
-                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
-                    provider,
-                    base_url: &base_url,
-                    model: "gpt-4.1-mini",
-                    api_key: "sk-a",
-                },
-                NOW,
-            )
-            .unwrap();
-        access
-            .put(
-                DeclScope::base(OTHER_NS),
-                CredentialWrite {
-                    purpose: CHAT,
-                    kind: ProviderKind::from_wire_name(provider).unwrap_or(ProviderKind::OpenAi),
-                    provider,
-                    base_url: &base_url,
-                    model: "gpt-4.1-mini",
-                    api_key: "sk-b",
-                },
-                NOW,
-            )
-            .unwrap();
-        assert_eq!(access.audit_openable().unwrap(), (2, 2));
+    fn credentials_with_their_own_key_audit_fully_openable() {
+        let d = Deployment::new();
+        let kek = generate_kek().unwrap();
+        {
+            let access = d.access(KeyRing::new(1, kek.as_ref()).unwrap());
+            access
+                .put(DeclScope::base(NS), chat_key("sk-a"), NOW)
+                .unwrap();
+            access
+                .put(DeclScope::base(OTHER_NS), chat_key("sk-b"), NOW)
+                .unwrap();
+        }
+        let ring = KeyRing::new(1, kek.as_ref()).unwrap();
+        assert_eq!(audit_openable_in(&d.shard_roots(), &ring).unwrap(), (2, 2));
     }
 
     #[test]
     fn the_audit_sweeps_both_purposes() {
-        // The failure this audit exists to catch is a store restored without
-        // its sealing key. An embedding row left out of the sweep would make
-        // that restore look partially healthy and keep the deployment serving
+        // The failure this audit exists to catch is a restore without the
+        // sealing key. An embedding row left out of the sweep would make that
+        // restore look partially healthy and keep the deployment serving
         // writes it can never embed.
-        let dir = tempfile::tempdir().unwrap();
-        let access = fresh_access(&dir);
-        let chat_provider = "openai";
-        let chat_base_url = format!("https://{chat_provider}.example/v1");
-        let embedding_provider = "house-openai";
-        let embedding_base_url = format!("https://{embedding_provider}.example/v1");
+        let d = Deployment::new();
+        let kek = generate_kek().unwrap();
+        {
+            let access = d.access(KeyRing::new(1, kek.as_ref()).unwrap());
+            access
+                .put(DeclScope::base(NS), chat_key("sk-chat"), NOW)
+                .unwrap();
+            access
+                .put(
+                    DeclScope::base(NS),
+                    CredentialWrite {
+                        purpose: EMBEDDING,
+                        kind: ProviderKind::OpenAi,
+                        provider: "house-openai",
+                        base_url: "https://house-openai.example/v1",
+                        model: "text-embedding-3-small",
+                        api_key: "sk-embed",
+                    },
+                    NOW,
+                )
+                .unwrap();
+        }
+        let ring = KeyRing::new(1, kek.as_ref()).unwrap();
+        assert_eq!(audit_openable_in(&d.shard_roots(), &ring).unwrap(), (2, 2));
+    }
+
+    /// A namespace's provider key is in that namespace's directory and in no
+    /// other, and no shared store at the shard root holds it.
+    #[test]
+    fn a_namespaces_credential_lives_in_its_own_directory() {
+        let d = Deployment::new();
+        let access = d.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
         access
-            .put(
-                DeclScope::base(NS),
-                CredentialWrite {
-                    purpose: CHAT,
-                    kind: ProviderKind::from_wire_name(chat_provider)
-                        .unwrap_or(ProviderKind::OpenAi),
-                    provider: chat_provider,
-                    base_url: &chat_base_url,
-                    model: "gpt-4.1-mini",
-                    api_key: "sk-chat",
-                },
-                NOW,
-            )
+            .put(DeclScope::base(NS), chat_key("sk-acme"), NOW)
             .unwrap();
+
+        let dirs = d.dirs();
+        let mine = dirs.paths_for(NS).unwrap();
+        let theirs = dirs.paths_for(OTHER_NS).unwrap();
+        assert!(mine.llm_credentials_db().is_file());
+        assert_ne!(mine.llm_credentials_db(), theirs.llm_credentials_db());
+        assert!(
+            !d.dir.path().join("llm_credentials.redb").exists(),
+            "no credential store at the shard root",
+        );
+    }
+
+    /// A namespace that registered nothing resolves nothing. Its neighbour's
+    /// key is in a file it never opens.
+    #[test]
+    fn one_namespace_cannot_resolve_anothers_credential() {
+        let d = Deployment::new();
+        let access = d.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
         access
-            .put(
-                DeclScope::base(NS),
-                CredentialWrite {
-                    purpose: EMBEDDING,
-                    kind: ProviderKind::from_wire_name(embedding_provider)
-                        .unwrap_or(ProviderKind::OpenAi),
-                    provider: embedding_provider,
-                    base_url: &embedding_base_url,
-                    model: "text-embedding-3-small",
-                    api_key: "sk-embed",
-                },
-                NOW,
-            )
+            .put(DeclScope::base(NS), chat_key("sk-acme"), NOW)
             .unwrap();
-        assert_eq!(access.audit_openable().unwrap(), (2, 2));
+
+        assert!(access.resolve(NS, SPACE_BASE, CHAT).unwrap().is_some());
+        assert!(
+            access
+                .resolve(OTHER_NS, SPACE_BASE, CHAT)
+                .unwrap()
+                .is_none(),
+            "a namespace with no credential must not reach its neighbour's",
+        );
+        assert!(access.open(OTHER_NS, SPACE_BASE, CHAT).unwrap().is_none());
+        assert!(access.list(OTHER_NS).unwrap().is_empty());
+    }
+
+    /// A namespace this shard does not hold is refused, never placed in some
+    /// other namespace's directory.
+    #[test]
+    fn an_unknown_namespace_is_refused_rather_than_placed() {
+        let d = Deployment::new();
+        let access = d.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+        let err = access
+            .resolve("never-interned", SPACE_BASE, CHAT)
+            .expect_err("an unknown namespace has no directory");
+        assert!(matches!(err, LlmCredentialError::Directory(_)), "{err:?}");
     }
 
     #[test]
@@ -1189,34 +1242,123 @@ mod tests {
 // Access facade
 // ---------------------------------------------------------------------------
 
-/// The credential store together with the keys that open it.
+/// Which directory a namespace's credentials belong in.
 ///
-/// These two travel as one value because neither is useful alone: a store
-/// without its key ring can hold credentials it cannot serve, and a key ring
-/// without a store has nothing to open. Handing them around separately made
-/// that pairing a convention; here it is the type.
+/// A credential store is reached by the namespace's address, never by its
+/// name: a rename moves no bytes, and two shards' first tenants carry the
+/// same interned id.
+pub trait NamespaceDirectory: Send + Sync {
+    /// The directory `namespace` owns.
+    ///
+    /// # Errors
+    /// When this deployment cannot name that directory — an unknown
+    /// namespace, or a catalog it cannot read. Refused rather than guessed:
+    /// a guessed directory is another tenant's.
+    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, String>;
+}
+
+/// The shard's answer: its registry names the namespace, its catalog
+/// addresses the directory.
+///
+/// Resolution is read-only. A namespace is interned before any request on
+/// behalf of it reaches a handler, so a name this cannot find names no
+/// namespace this shard holds.
+pub struct ShardNamespaceDirectory {
+    shard: Arc<crate::MetadataDb>,
+    shard_root: PathBuf,
+}
+
+impl std::fmt::Debug for ShardNamespaceDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardNamespaceDirectory")
+            .field("shard_root", &self.shard_root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardNamespaceDirectory {
+    /// `shard` is the shard-level store holding the namespace registry;
+    /// `shard_root` is the directory its `ns/` and `namespaces.catalog` sit
+    /// in.
+    #[must_use]
+    pub fn new(shard: Arc<crate::MetadataDb>, shard_root: PathBuf) -> Self {
+        Self { shard, shard_root }
+    }
+}
+
+impl NamespaceDirectory for ShardNamespaceDirectory {
+    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, String> {
+        let rtxn = self
+            .shard
+            .read_txn()
+            .map_err(|e| format!("reading the namespace registry: {e}"))?;
+        let id = crate::namespace::namespace_lookup_by_name(&rtxn, namespace)
+            .map_err(|e| format!("reading the namespace registry: {e}"))?
+            .ok_or_else(|| format!("this shard holds no namespace named `{namespace}`"))?;
+        drop(rtxn);
+        NamespacePaths::resolve(&self.shard_root, id)
+            .map_err(|e| format!("resolving the namespace's directory: {e}"))
+    }
+}
+
+/// Each namespace's credential store, together with the keys that open them.
+///
+/// The keys and the stores travel as one value because neither is useful
+/// alone: a store without its key ring holds credentials it cannot serve, and
+/// a key ring without a store has nothing to open.
+///
+/// A store is opened the first time its namespace is asked for and held
+/// afterwards, so a namespace that has never registered a credential costs
+/// nothing and a namespace that has costs one open.
 ///
 /// The facade also owns transaction handling, so a caller registering or
 /// revoking a credential does not open one and cannot forget to commit.
 pub struct LlmCredentialAccess {
-    store: RwLock<LlmCredentialDb>,
     ring: Arc<KeyRing>,
+    dirs: Arc<dyn NamespaceDirectory>,
+    open: RwLock<HashMap<NamespaceUuid, Arc<RwLock<LlmCredentialDb>>>>,
 }
 
 impl std::fmt::Debug for LlmCredentialAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmCredentialAccess")
+            .field("open_namespaces", &self.open.read().len())
             .finish_non_exhaustive()
     }
 }
 
 impl LlmCredentialAccess {
     #[must_use]
-    pub fn new(store: LlmCredentialDb, ring: Arc<KeyRing>) -> Self {
+    pub fn new(ring: Arc<KeyRing>, dirs: Arc<dyn NamespaceDirectory>) -> Self {
         Self {
-            store: RwLock::new(store),
             ring,
+            dirs,
+            open: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// The store holding `namespace`'s credentials, opened on first use.
+    ///
+    /// Keyed by the namespace's address, so a rename reaches the same store
+    /// and two namespaces never share one.
+    fn store_for(
+        &self,
+        namespace: &str,
+    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
+        let paths = self
+            .dirs
+            .paths_for(namespace)
+            .map_err(LlmCredentialError::Directory)?;
+        let uuid = paths.uuid();
+        if let Some(found) = self.open.read().get(&uuid) {
+            return Ok(Arc::clone(found));
+        }
+        brain_storage::ensure_namespace_dirs_at(&paths)
+            .map_err(|e| LlmCredentialError::Directory(e.to_string()))?;
+        let db = LlmCredentialDb::open(paths.llm_credentials_db())?;
+        let handle = Arc::new(RwLock::new(db));
+        let mut map = self.open.write();
+        Ok(Arc::clone(map.entry(uuid).or_insert(handle)))
     }
 
     /// Register or replace the credential at exactly `scope`.
@@ -1225,14 +1367,16 @@ impl LlmCredentialAccess {
     /// a caller can tell a first registration from a rotation.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure or if sealing fails.
+    /// [`LlmCredentialError`] on a storage failure, if the namespace's
+    /// directory cannot be named, or if sealing fails.
     pub fn put(
         &self,
         scope: DeclScope<'_>,
         write: CredentialWrite<'_>,
         now_unix_nanos: u64,
     ) -> Result<(CredentialStatus, bool), LlmCredentialError> {
-        let mut guard = self.store.write();
+        let store = self.store_for(scope.namespace())?;
+        let mut guard = store.write();
         let replaced = {
             let rtxn = guard.read_txn()?;
             llm_credential_get_exact(&rtxn, scope, write.purpose)?.is_some()
@@ -1246,14 +1390,16 @@ impl LlmCredentialAccess {
     /// The credential a caller in `space` resolves, walking narrowest-first.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure.
+    /// [`LlmCredentialError`] on a storage failure or if the namespace's
+    /// directory cannot be named.
     pub fn resolve(
         &self,
         namespace: &str,
         space: [u8; 16],
         purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
-        let guard = self.store.read();
+        let store = self.store_for(namespace)?;
+        let guard = store.read();
         let rtxn = guard.read_txn()?;
         llm_credential_resolve(&rtxn, namespace, space, purpose)
     }
@@ -1261,13 +1407,15 @@ impl LlmCredentialAccess {
     /// What is registered at exactly `scope`, without walking the ladder.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure.
+    /// [`LlmCredentialError`] on a storage failure or if the namespace's
+    /// directory cannot be named.
     pub fn get_exact(
         &self,
         scope: DeclScope<'_>,
         purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
-        let guard = self.store.read();
+        let store = self.store_for(scope.namespace())?;
+        let guard = store.read();
         let rtxn = guard.read_txn()?;
         llm_credential_get_exact(&rtxn, scope, purpose)
     }
@@ -1275,15 +1423,17 @@ impl LlmCredentialAccess {
     /// Resolve and open the credential a caller in `space` should use.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure, or when the sealing key
-    /// is no longer loaded.
+    /// [`LlmCredentialError`] on a storage failure, if the namespace's
+    /// directory cannot be named, or when the sealing key is no longer
+    /// loaded.
     pub fn open(
         &self,
         namespace: &str,
         space: [u8; 16],
         purpose: CredentialPurpose,
     ) -> Result<Option<OpenedCredential>, LlmCredentialError> {
-        let guard = self.store.read();
+        let store = self.store_for(namespace)?;
+        let guard = store.read();
         let rtxn = guard.read_txn()?;
         llm_credential_open(&rtxn, &self.ring, namespace, space, purpose)
     }
@@ -1292,73 +1442,95 @@ impl LlmCredentialAccess {
     /// there to remove.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure.
+    /// [`LlmCredentialError`] on a storage failure or if the namespace's
+    /// directory cannot be named.
     pub fn delete(
         &self,
         scope: DeclScope<'_>,
         purpose: CredentialPurpose,
     ) -> Result<bool, LlmCredentialError> {
-        let mut guard = self.store.write();
+        let store = self.store_for(scope.namespace())?;
+        let mut guard = store.write();
         let wtxn = guard.write_txn()?;
         let existed = llm_credential_delete(&wtxn, scope, purpose)?;
         wtxn.commit()?;
         Ok(existed)
     }
 
-    /// Whether every stored credential opens under the loaded key ring, and
-    /// how many there are.
-    ///
-    /// Exists for one failure that is otherwise invisible. A deployment
-    /// restored from a backup that carried this store but not its sealing key
-    /// generates a fresh key on boot, and then every row is ciphertext nothing
-    /// can open. Resolution reports that as "could not find out right now",
-    /// which **admits** writes — correctly, since a storage fault is not
-    /// evidence of a missing key — so derivation fails on every write, forever,
-    /// with no signal a tenant or operator would notice.
-    ///
-    /// Returns `(total, openable)` across every scope and every purpose. A
-    /// store with rows where `openable == 0` is that restore, and the caller
-    /// should refuse to start rather than serve writes it can never ground.
+    /// Every scope in `namespace` that owns a credential.
     ///
     /// # Errors
-    /// [`LlmCredentialError`] on a storage failure.
-    pub fn audit_openable(&self) -> Result<(usize, usize), LlmCredentialError> {
-        let guard = self.store.read();
+    /// [`LlmCredentialError`] on a storage failure or if the namespace's
+    /// directory cannot be named.
+    pub fn list(&self, namespace: &str) -> Result<Vec<CredentialStatus>, LlmCredentialError> {
+        let store = self.store_for(namespace)?;
+        let guard = store.read();
         let rtxn = guard.read_txn()?;
-        let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-        let (mut total, mut openable) = (0usize, 0usize);
-        for entry in t.iter()? {
-            let (k, v) = entry?;
-            let (namespace, _, raw_purpose) = k.value();
-            let row = v.value();
-            total += 1;
-            // A row stored under a purpose this build does not serve counts
-            // towards the total and never towards openable: no binding this
-            // build can construct will open it.
-            let opened = CredentialPurpose::from_u8(raw_purpose).is_some_and(|purpose| {
-                self.ring
-                    .open(
+        llm_credential_list(&rtxn, namespace)
+    }
+}
+
+/// Whether every credential stored under `shard_roots` opens under `ring`,
+/// and how many there are. Returns `(total, openable)`.
+///
+/// Exists for one failure that is otherwise invisible. A deployment restored
+/// from a backup that carried the namespace directories but not the sealing
+/// key generates a fresh one on boot, and then every row is ciphertext
+/// nothing can open. Resolution reports that as "could not find out right
+/// now", which **admits** writes — correctly, since a storage fault is not
+/// evidence of a missing key — so derivation fails on every write, forever,
+/// with no signal a tenant or operator would notice.
+///
+/// A deployment with rows where `openable == 0` is that restore, and the
+/// caller should refuse to start rather than serve writes it can never
+/// ground.
+///
+/// Run before the shards open their stores: it opens each namespace's
+/// credential file and closes it again. A shard whose catalog cannot be read
+/// holds no namespace this can name, and contributes nothing.
+///
+/// # Errors
+/// [`LlmCredentialError`] when a credential store that exists cannot be
+/// opened or read.
+pub fn audit_openable_in(
+    shard_roots: &[PathBuf],
+    ring: &KeyRing,
+) -> Result<(usize, usize), LlmCredentialError> {
+    let (mut total, mut openable) = (0usize, 0usize);
+    for shard_root in shard_roots {
+        let Ok(entries) = brain_storage::load_catalog(shard_root) else {
+            continue;
+        };
+        for entry in entries {
+            let path = NamespacePaths::at(shard_root, entry.uuid).llm_credentials_db();
+            if !path.is_file() {
+                continue;
+            }
+            let db = LlmCredentialDb::open(&path)?;
+            let rtxn = db.read_txn()?;
+            let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+            for item in t.iter()? {
+                let (k, v) = item?;
+                let (namespace, _, raw_purpose) = k.value();
+                let row = v.value();
+                total += 1;
+                // A row stored under a purpose this build does not serve
+                // counts towards the total and never towards openable: no
+                // binding this build can construct will open it.
+                let opened = CredentialPurpose::from_u8(raw_purpose).is_some_and(|purpose| {
+                    ring.open(
                         &row.sealed,
                         Binding::credential(namespace, &row.provider, purpose.as_str()),
                     )
                     .is_ok()
-            });
-            if opened {
-                openable += 1;
+                });
+                if opened {
+                    openable += 1;
+                }
             }
         }
-        Ok((total, openable))
     }
-
-    /// Every scope in `namespace` that owns a credential.
-    ///
-    /// # Errors
-    /// [`LlmCredentialError`] on a storage failure.
-    pub fn list(&self, namespace: &str) -> Result<Vec<CredentialStatus>, LlmCredentialError> {
-        let guard = self.store.read();
-        let rtxn = guard.read_txn()?;
-        llm_credential_list(&rtxn, namespace)
-    }
+    Ok((total, openable))
 }
 
 #[cfg(test)]

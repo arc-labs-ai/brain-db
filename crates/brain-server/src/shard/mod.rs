@@ -634,13 +634,14 @@ pub struct LlmSpawnConfig {
     /// `[extractors.llm] max_tokens`. `None` leaves the LLM extractor on
     /// its own default.
     pub extractor_max_tokens: Option<u32>,
-    /// Brain's own credential store and the keys that open it, shared by
-    /// every shard.
+    /// The deployment's credential sealing key, and where each shard
+    /// publishes its own view of the namespaces it holds.
     ///
-    /// This is where a tenant's provider key lives. `None` leaves the model
-    /// derivation stages degraded with a per-write reason, which is what a
-    /// test harness that never registers a credential wants.
-    pub credentials: Option<Arc<brain_metadata::llm_credential::LlmCredentialAccess>>,
+    /// A tenant's provider key lives in that tenant's own directory on this
+    /// shard, sealed under this key. `None` leaves the model derivation
+    /// stages degraded with a per-write reason, which is what a test harness
+    /// that never registers a credential wants.
+    pub credentials: Option<Arc<self::credential_resolver::ShardCredentials>>,
 }
 
 /// Knobs ferried from `Config.rerank` into the spawn path.
@@ -4030,6 +4031,17 @@ pub fn spawn_shard(
             // credential resolver over Brain's credential store, and the
             // per-shard `llm_cache.redb`. Both slots default to `None` so a
             // shard started without either stays usable for writes.
+            // The shard's own view over the namespaces it holds. A
+            // namespace's credentials are in that namespace's directory,
+            // named through this shard's registry and catalog, so the view
+            // answers for the namespaces this shard owns and for no others.
+            // Opened before the resolver, which reads through it.
+            let llm_credentials_for_ops = llm_config_for_closure.credentials.as_ref().map(|c| {
+                c.open_for_shard(
+                    stores_for_closure.shared().clone(),
+                    shard_dir_for_executor.clone(),
+                )
+            });
             let llm_deps =
                 llm_setup::build_llm_deps(&shard_dir_for_executor, &llm_config_for_closure);
             // Every model-backed stage resolves its credential per namespace,
@@ -4049,7 +4061,6 @@ pub fn spawn_shard(
             // layer so ENCODE can reject a namespace with no provider key at
             // the door instead of acking a write it cannot ground.
             let llm_resolver_for_ops = llm_deps.resolver.clone();
-            let llm_credentials_for_ops = cfg.llm.credentials.clone();
             // Snapshot the disambiguator before `llm_deps` is consumed
             // by `into_materialize_deps` below — the extractor worker
             // wires it directly into the resolver path so ambiguous-
@@ -7645,6 +7656,7 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
