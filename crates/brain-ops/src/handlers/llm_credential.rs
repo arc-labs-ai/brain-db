@@ -18,8 +18,19 @@
 //! the path — a worse exposure than the one sealing addresses.
 //!
 //! Registration also refuses an unknown dialect and an endpoint that is not
-//! an absolute http(s) URL with a host, or that is http to anything but the
-//! loopback.
+//! an absolute http(s) URL with a host, that is http to anything but the
+//! loopback, or that names a known vendor host without the version segment
+//! that host serves its API under.
+//!
+//! # VERIFY answers in Brain's own words
+//!
+//! The endpoint VERIFY calls is whatever host the tenant registered, so
+//! nothing it says is repeated back. `detail` is Brain's own words: one of a
+//! fixed set naming what the tenant has to fix, or — for a registered
+//! endpoint that registration itself refuses — that refusal, which names the
+//! URL to register instead. The provider's own response body and the
+//! transport error behind an unreachable endpoint go to the shard log, for an
+//! operator.
 
 use brain_metadata::llm_credential::CredentialWrite;
 use brain_metadata::llm_credential::LlmCredentialError;
@@ -49,6 +60,18 @@ const MIN_API_KEY_LEN: usize = 8;
 /// because a tenant may bring an embedding key but never an embedding model.
 const PURPOSE: CredentialPurpose = CredentialPurpose::Chat;
 
+// Every `detail` VERIFY reports about a provider call. The set is closed: a
+// tenant receives one of these, a refusal of the endpoint they registered, or
+// nothing — never a provider's response body and never a transport error.
+// Each names the next thing the tenant can do; the outcome, the provider
+// label and the model carry the rest.
+const DETAIL_NO_RESOLVER: &str = "this shard has no credential resolver wired";
+const DETAIL_UNRESOLVED: &str = "the credential could not be resolved right now";
+const DETAIL_KEY_REJECTED: &str = "the provider rejected the registered key";
+const DETAIL_MODEL_UNAVAILABLE: &str =
+    "the provider does not serve the registered model to this key";
+const DETAIL_UNREACHABLE: &str = "the provider endpoint could not be reached";
+
 /// Reach the credential store, or explain that this deployment has none.
 fn credentials(
     ctx: &OpsContext,
@@ -70,8 +93,9 @@ fn storage_error(e: LlmCredentialError) -> OpError {
 /// `Unauthorized` over a non-confidential connection; `InvalidRequest` for an
 /// an unknown dialect, an invalid endpoint, an empty provider label or model,
 /// or a key that is too short; `InvalidRequest` also covers an endpoint that
-/// is not an absolute http(s) URL with a host, or that is http to anything but
-/// the loopback;
+/// is not an absolute http(s) URL with a host, that is http to anything but
+/// the loopback, or that names a known vendor host without the version
+/// segment that host serves its API under;
 /// `NotYetImplemented` `Internal` on a storage or sealing failure.
 pub fn handle_llm_credential_put(
     req: LlmCredentialPutRequest,
@@ -224,6 +248,11 @@ pub fn handle_llm_credential_delete(
 /// information the tenant asked for: a rejected key is a successful
 /// verification that says the key is bad.
 ///
+/// The answer is Brain's throughout: the outcome, the tenant's own provider
+/// label, the registered model, and a `detail` that is either drawn from a
+/// fixed set or is the refusal the registered endpoint meets at registration.
+/// The registered endpoint's response body never appears in it.
+///
 /// # Errors
 /// `Internal` on a storage failure.
 pub async fn handle_llm_credential_verify(
@@ -248,6 +277,18 @@ pub async fn handle_llm_credential_verify(
         });
     };
 
+    // The registered endpoint is held to registration's own rules before it is
+    // called. An endpoint registration refuses carries no request, so the
+    // verdict is that refusal, which names the URL to register instead.
+    if let Err(refusal) = brain_llm::CheckedBaseUrl::new(&status.provider, &status.base_url) {
+        return Ok(LlmCredentialVerifyResponse {
+            outcome: VerifyOutcome::Unreachable,
+            provider: Some(status.provider),
+            model: Some(status.model),
+            detail: Some(refusal.to_string()),
+        });
+    }
+
     // Verification goes through the same resolver derivation uses, so a pass
     // here means the path extraction will take actually works. Probing the
     // provider independently could pass while derivation still failed.
@@ -256,24 +297,25 @@ pub async fn handle_llm_credential_verify(
             outcome: VerifyOutcome::Unreachable,
             provider: Some(status.provider),
             model: Some(status.model),
-            detail: Some("this shard has no credential resolver wired".into()),
+            detail: Some(DETAIL_NO_RESOLVER.to_owned()),
         });
     };
 
-    let outcome = match resolver.client_for(namespace, Some(&status.model)).await {
-        brain_llm::CredentialOutcome::Ready(c) => probe(c.client, &status.model).await,
+    let (outcome, detail) = match resolver.client_for(namespace, Some(&status.model)).await {
+        brain_llm::CredentialOutcome::Ready(c) => {
+            probe(c.client, &status.model, namespace, &status.provider).await
+        }
         brain_llm::CredentialOutcome::Missing => (VerifyOutcome::NoCredential, None),
-        brain_llm::CredentialOutcome::Unavailable => (
-            VerifyOutcome::Unreachable,
-            Some("the credential could not be resolved right now".to_string()),
-        ),
+        brain_llm::CredentialOutcome::Unavailable => {
+            (VerifyOutcome::Unreachable, Some(DETAIL_UNRESOLVED))
+        }
     };
 
     Ok(LlmCredentialVerifyResponse {
-        outcome: outcome.0,
+        outcome,
         provider: Some(status.provider),
         model: Some(status.model),
-        detail: outcome.1,
+        detail: detail.map(String::from),
     })
 }
 
@@ -296,32 +338,52 @@ const _: () = assert!(
 );
 
 /// The cheapest call that proves a key works: one tiny completion.
+///
+/// Classifies the failure and reports the classification. The failure's own
+/// text — a provider's response body, or the transport error that kept the
+/// request from arriving — is logged at the shard and discarded.
 async fn probe(
     client: std::sync::Arc<dyn brain_llm::LlmClient>,
     model: &str,
-) -> (VerifyOutcome, Option<String>) {
+    namespace: &str,
+    provider: &str,
+) -> (VerifyOutcome, Option<&'static str>) {
     use brain_llm::{LlmError, LlmRequest};
 
     let mut request = LlmRequest::new(model.to_string(), "ping");
     request.max_tokens = PROBE_MAX_TOKENS;
     request.timeout = std::time::Duration::from_secs(10);
 
-    match client.complete(request).await {
-        Ok(_) => (VerifyOutcome::Ok, None),
-        Err(LlmError::Auth { provider }) => (
-            VerifyOutcome::Unauthorized,
-            Some(format!("provider `{provider}` rejected the key")),
-        ),
-        Err(LlmError::ProviderError { status, message }) if status == 401 || status == 403 => {
-            (VerifyOutcome::Unauthorized, Some(message))
+    let failure = match client.complete(request).await {
+        Ok(_) => return (VerifyOutcome::Ok, None),
+        Err(failure) => failure,
+    };
+
+    let classified = match &failure {
+        LlmError::Auth { .. } => (VerifyOutcome::Unauthorized, Some(DETAIL_KEY_REJECTED)),
+        LlmError::ProviderError { status, .. } if *status == 401 || *status == 403 => {
+            (VerifyOutcome::Unauthorized, Some(DETAIL_KEY_REJECTED))
         }
         // A provider reports an unknown or unentitled model as a bad request,
         // which is a different fix for the tenant than a bad key.
-        Err(LlmError::ProviderError { status, message }) if status == 404 || status == 400 => {
-            (VerifyOutcome::ModelUnavailable, Some(message))
-        }
-        Err(other) => (VerifyOutcome::Unreachable, Some(other.to_string())),
-    }
+        LlmError::ProviderError { status, .. } if *status == 404 || *status == 400 => (
+            VerifyOutcome::ModelUnavailable,
+            Some(DETAIL_MODEL_UNAVAILABLE),
+        ),
+        _ => (VerifyOutcome::Unreachable, Some(DETAIL_UNREACHABLE)),
+    };
+
+    tracing::warn!(
+        target: "brain_ops::llm_credential",
+        namespace,
+        provider,
+        model,
+        outcome = ?classified.0,
+        failure = %failure,
+        "a credential verification probe failed",
+    );
+
+    classified
 }
 
 fn now_unix_nanos() -> u64 {

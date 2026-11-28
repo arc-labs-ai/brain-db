@@ -185,9 +185,9 @@ fn a_store_sealed_under_the_previous_binding_is_refused_at_open() {
     }
 }
 
-/// A store that predates the stamp holds credentials sealed under the
-/// untagged binding, so an absent stamp is reported as that format rather
-/// than as a missing row.
+/// The stamp is written before any credential is sealed, so a store holding
+/// sealed credentials without one was interrupted between its first seal and
+/// its stamp. It is refused as unstamped rather than read as a missing row.
 #[test]
 fn a_credential_store_with_no_stamp_is_refused_as_unstamped() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,8 +1,7 @@
 //! An OpenAI-shaped embeddings client.
 //!
 //! POST `<base_url>/embeddings`, with the deployment's own credential. The
-//! host is whichever one the selected
-//! [`EmbedEndpoint`](crate::embedding::endpoint::EmbedEndpoint) names: OpenAI
+//! host is whichever one the selected [`EmbedEndpoint`] names: OpenAI
 //! itself, a forwarding or rate-limiting proxy in front of it, a gateway, or a
 //! vLLM or Ollama process. All of them answer the wire shape below, which is
 //! what this client is bound to; the host is not.

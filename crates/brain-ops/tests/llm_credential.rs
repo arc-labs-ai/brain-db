@@ -15,6 +15,9 @@
 //! - a read never returns anything a key can be rebuilt from
 //! - a tenant sees only their own credential
 //! - a space-scoped registration is refused rather than silently ignored
+//! - a VERIFY verdict carries nothing the registered endpoint said, and
+//!   separates no two unreachable endpoints, while still telling a bad key
+//!   from an unavailable model
 
 use std::sync::Arc;
 
@@ -22,7 +25,9 @@ use brain_core::SpaceId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
-use brain_metadata::llm_credential::{LlmCredentialAccess, LlmCredentialDb};
+use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialAccess, LlmCredentialDb};
+use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+use brain_metadata::tables::scope::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
@@ -30,7 +35,7 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest,
-    LlmCredentialVerifyRequest, VerifyOutcome,
+    LlmCredentialVerifyRequest, LlmCredentialVerifyResponse, VerifyOutcome,
 };
 
 struct NopDispatcher;
@@ -451,6 +456,214 @@ fn verifying_without_a_resolver_is_unreachable_not_unauthorized() {
 }
 
 // ---------------------------------------------------------------------------
+// Verify answers in Brain's own words
+// ---------------------------------------------------------------------------
+//
+// A tenant registers the endpoint VERIFY calls, and the egress policy admits
+// the loopback, so that endpoint can be any HTTP service the engine reaches.
+// Everything it says — a response body, or the transport error behind a
+// connection that never completed — is therefore content the caller chose,
+// and none of it may come back in the answer.
+
+/// A string the answer must never contain, standing in for whatever a
+/// registered endpoint put in its response.
+const ENDPOINT_MARKER: &str = "SECRET-FROM-THE-ENDPOINT-9f3c";
+
+/// A client whose every call fails the way the registered endpoint made it
+/// fail.
+struct FailingClient {
+    failure: fn() -> brain_llm::LlmError,
+}
+
+impl brain_llm::LlmClient for FailingClient {
+    fn complete<'a>(&'a self, _request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'a> {
+        let failure = (self.failure)();
+        Box::pin(async move { Err(failure) })
+    }
+
+    fn model(&self) -> &str {
+        "gpt-4.1-mini"
+    }
+
+    fn model_id_hash(&self) -> u64 {
+        brain_llm::client::model_id_hash("gpt-4.1-mini")
+    }
+}
+
+/// Serves one client to every namespace, so VERIFY takes the probe path.
+struct ReadyResolver(Arc<dyn brain_llm::LlmClient>);
+
+impl brain_llm::LlmCredentialResolver for ReadyResolver {
+    fn client_for<'a>(
+        &'a self,
+        _namespace: &'a str,
+        _preferred_model: Option<&'a str>,
+    ) -> brain_llm::CredentialFuture<'a> {
+        let client = Arc::clone(&self.0);
+        Box::pin(async move {
+            brain_llm::CredentialOutcome::Ready(brain_llm::ResolvedCredential {
+                client,
+                scope: brain_llm::CredentialScope::HOUSE,
+            })
+        })
+    }
+
+    fn can_serve(&self, _namespace: &str, _preferred_model: Option<&str>) -> Option<bool> {
+        Some(true)
+    }
+}
+
+/// One way a provider call can fail, paired with the label that names it when
+/// an assertion reports which case leaked. The constructor returns the error
+/// the resolver's client hands back, so each case drives VERIFY through a
+/// single provider failure.
+type VerifyFailureCase = (&'static str, fn() -> brain_llm::LlmError);
+
+/// Register a credential, verify it against a provider that fails this way,
+/// and hand back exactly what the tenant receives.
+async fn verify_against(failure: fn() -> brain_llm::LlmError) -> LlmCredentialVerifyResponse {
+    let (_dir, ctx, metadata) = build_ctx();
+    intern(&metadata, NS);
+    let ctx =
+        ctx.with_llm_credential_resolver(Some(Arc::new(ReadyResolver(Arc::new(FailingClient {
+            failure,
+        })))));
+
+    send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+        .await
+        .expect("register");
+    let out = send(&ctx, caller(NS, bits::FULL), verify_body())
+        .await
+        .expect("verify answers");
+    let ResponseBody::LlmCredentialVerify(out) = out else {
+        panic!("wrong response body");
+    };
+    out
+}
+
+#[test]
+fn a_providers_response_body_never_reaches_the_tenant() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let cases: [VerifyFailureCase; 4] = [
+            ("unauthorized", || brain_llm::LlmError::ProviderError {
+                status: 401,
+                message: format!("{{\"error\":\"{ENDPOINT_MARKER}\"}}"),
+            }),
+            ("forbidden", || brain_llm::LlmError::ProviderError {
+                status: 403,
+                message: ENDPOINT_MARKER.to_string(),
+            }),
+            ("bad request", || brain_llm::LlmError::ProviderError {
+                status: 400,
+                message: ENDPOINT_MARKER.to_string(),
+            }),
+            ("not found", || brain_llm::LlmError::ProviderError {
+                status: 404,
+                message: format!("<html>{ENDPOINT_MARKER}</html>"),
+            }),
+        ];
+        for (label, failure) in cases {
+            let out = verify_against(failure).await;
+            let rendered = format!("{out:?}");
+            assert!(
+                !rendered.contains(ENDPOINT_MARKER),
+                "{label}: the endpoint's own words reached the tenant: {rendered}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_transport_failure_never_reaches_the_tenant() {
+    // The error behind a failed connection is as much a read of the host as
+    // a response body is: it separates a refused port from a filtered one.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let cases: [VerifyFailureCase; 4] = [
+            ("egress refused", || brain_llm::LlmError::EgressRefused {
+                provider: "openai",
+                detail: ENDPOINT_MARKER.to_string(),
+            }),
+            ("task failed", || brain_llm::LlmError::RequestTaskFailed {
+                reason: ENDPOINT_MARKER.to_string(),
+            }),
+            ("decode failed", || {
+                brain_llm::LlmError::OutputDecodeFailed {
+                    reason: ENDPOINT_MARKER.to_string(),
+                }
+            }),
+            ("invalid request", || brain_llm::LlmError::InvalidRequest {
+                reason: ENDPOINT_MARKER.to_string(),
+            }),
+        ];
+        for (label, failure) in cases {
+            let out = verify_against(failure).await;
+            assert_eq!(out.outcome, VerifyOutcome::Unreachable, "{label}");
+            let rendered = format!("{out:?}");
+            assert!(
+                !rendered.contains(ENDPOINT_MARKER),
+                "{label}: the transport failure reached the tenant: {rendered}"
+            );
+        }
+    });
+}
+
+#[test]
+fn every_unreachable_endpoint_answers_identically() {
+    // The verdict must carry no bit that separates one unreachable endpoint
+    // from another: a timeout, a refused connection and a failed handshake
+    // are one answer.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let timed_out = verify_against(|| brain_llm::LlmError::Timeout).await;
+        let refused = verify_against(|| brain_llm::LlmError::EgressRefused {
+            provider: "openai",
+            detail: "connection refused on 127.0.0.1:9090".to_string(),
+        })
+        .await;
+        let decode = verify_against(|| brain_llm::LlmError::OutputDecodeFailed {
+            reason: "not json".to_string(),
+        })
+        .await;
+
+        assert_eq!(timed_out, refused);
+        assert_eq!(timed_out, decode);
+    });
+}
+
+#[test]
+fn a_bad_key_and_an_unknown_model_stay_distinguishable() {
+    // The two call for different repairs — register a new key, or register a
+    // model this key is entitled to — so the verdict keeps them apart even
+    // though neither carries the provider's words.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let bad_key = verify_against(|| brain_llm::LlmError::ProviderError {
+            status: 401,
+            message: ENDPOINT_MARKER.to_string(),
+        })
+        .await;
+        assert_eq!(bad_key.outcome, VerifyOutcome::Unauthorized);
+
+        let missing_key = verify_against(|| brain_llm::LlmError::Auth { provider: "openai" }).await;
+        assert_eq!(missing_key.outcome, VerifyOutcome::Unauthorized);
+        assert_eq!(
+            bad_key, missing_key,
+            "a key the provider rejected answers the same however it said so"
+        );
+
+        let unknown_model = verify_against(|| brain_llm::LlmError::ProviderError {
+            status: 404,
+            message: ENDPOINT_MARKER.to_string(),
+        })
+        .await;
+        assert_eq!(unknown_model.outcome, VerifyOutcome::ModelUnavailable);
+        assert_ne!(bad_key.outcome, unknown_model.outcome);
+
+        // Both still name the credential the tenant has to act on.
+        assert_eq!(bad_key.provider.as_deref(), Some("acme-public"));
+        assert_eq!(unknown_model.model.as_deref(), Some("gpt-4.1-mini"));
+    });
+}
+
+// ---------------------------------------------------------------------------
 // A deployment with no store
 // ---------------------------------------------------------------------------
 
@@ -668,6 +881,117 @@ fn a_registration_with_no_label_is_refused() {
         assert!(
             matches!(err, OpError::InvalidRequest(ref m) if m.contains("provider")),
             "expected a refusal naming `provider`, got {err:?}"
+        );
+    });
+}
+
+/// A vendor host serves its API under a version segment and the registered
+/// base URL is the whole prefix, so the host alone addresses no route. The
+/// tenant learns it here, where they paste it, and is told what to paste.
+#[test]
+fn a_vendor_endpoint_without_its_version_segment_is_refused_naming_the_url_that_works() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        for (kind, base_url, corrected) in [
+            (
+                "anthropic",
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/",
+                "https://api.openai.com/v1",
+            ),
+        ] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with(kind, "mine", base_url, KEY),
+            )
+            .await
+            .expect_err("a vendor host with no version segment must be refused");
+            let OpError::InvalidRequest(message) = &err else {
+                panic!("`{base_url}` must be refused as an invalid request, got {err:?}");
+            };
+            assert!(
+                message.contains(corrected),
+                "the refusal must name `{corrected}`, got {message}"
+            );
+        }
+    });
+}
+
+/// A proxy, a gateway or a local engine lays its paths out as it pleases, and
+/// what the tenant registered is what a request is built from.
+#[test]
+fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        for base_url in [
+            "https://gateway.acme.example/anthropic",
+            "https://acme.openai.azure.com/openai/v1",
+            "http://localhost:8000",
+        ] {
+            let out = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base_url, KEY),
+            )
+            .await
+            .expect("a deployment laying out its own paths must be accepted");
+            let ResponseBody::LlmCredentialPut(out) = out else {
+                panic!("wrong response body");
+            };
+            assert_eq!(
+                out.base_url, base_url,
+                "the registered prefix is stored as the tenant wrote it"
+            );
+        }
+    });
+}
+
+/// A credential already in the store is held to registration's own rules, so
+/// a verdict on an endpoint that carries no request names the URL that does
+/// rather than blaming the key or the model.
+#[test]
+fn verifying_a_stored_endpoint_registration_refuses_names_the_url_that_works() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&metadata, NS);
+
+        let store = ctx.llm_credentials.clone().expect("a credential store");
+        store
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: CredentialPurpose::Chat,
+                    kind: ProviderKind::Anthropic,
+                    provider: "mine",
+                    base_url: "https://api.anthropic.com",
+                    model: "claude-opus-5-5",
+                    api_key: KEY,
+                },
+                0,
+            )
+            .expect("the store holds the row");
+
+        let out = send(&ctx, caller(NS, bits::FULL), verify_body())
+            .await
+            .expect("verify answers");
+        let ResponseBody::LlmCredentialVerify(out) = out else {
+            panic!("wrong response body");
+        };
+        assert_eq!(out.outcome, VerifyOutcome::Unreachable);
+        assert_eq!(out.provider.as_deref(), Some("mine"));
+        let detail = out.detail.expect("a verdict naming what to fix");
+        assert!(
+            detail.contains("https://api.anthropic.com/v1"),
+            "the verdict must name the URL that works, got {detail}"
         );
     });
 }
