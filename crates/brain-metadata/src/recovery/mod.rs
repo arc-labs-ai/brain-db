@@ -147,7 +147,7 @@ impl MetadataSink for MetadataDb {
                     // disagrees with the log is not. There is no
                     // dual-read and no unknown-kind tolerance: the kind set
                     // is the format, and the format is versioned by
-                    // `WAL_SEGMENT_FORMAT_VERSION_V6`.
+                    // `WAL_SEGMENT_FORMAT_VERSION`.
                     other => Err(MetadataSinkError::Corruption(format!(
                         "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \
                          this build does not replay; skipping it would lose whatever state it moved",

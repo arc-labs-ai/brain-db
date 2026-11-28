@@ -44,7 +44,7 @@ pub use tokenizer::{
 /// 2. the URL/ID/Porter analyzer
 /// 3. bigrams for unsegmented scripts
 /// 4. the `session` field on the statements schema
-pub const BRAIN_SCHEMA_VERSION: u32 = 4;
+pub const BRAIN_SCHEMA_VERSION: u32 = 1;
 
 /// Suffix for the scratch directory the rebuild worker builds the new
 /// index into before the atomic swap (`<live>.rebuild`). Public so the

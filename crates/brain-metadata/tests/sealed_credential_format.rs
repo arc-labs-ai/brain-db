@@ -24,8 +24,18 @@ use brain_metadata::llm_credential::{
     llm_credential_open, llm_credential_put, CredentialWrite, LlmCredentialDb, LlmCredentialError,
 };
 use brain_metadata::storage_version::{
-    CURRENT_SEALED_FORMAT, PRE_VERSIONED_SEALED_FORMAT, SCHEMA_META_TABLE, SEALED_FORMAT_KEY,
+    CURRENT_SEALED_FORMAT, SCHEMA_META_TABLE, SEALED_FORMAT_KEY,
 };
+
+/// A sealed-format stamp one below the current binding.
+///
+/// Nothing writes this: the stamp a store is created with is always the
+/// current format. A store carrying it has been tampered with, or was
+/// stamped by a build whose binding this one no longer reads. Defined
+/// against the current format so these tests keep meaning "older" if the
+/// binding ever moves forward again.
+const OLDER_THAN_CURRENT: u32 = CURRENT_SEALED_FORMAT - 1;
+
 use brain_metadata::tables::llm_credential::{
     CredentialPurpose, ProviderKind, LLM_CREDENTIALS_TABLE,
 };
@@ -154,12 +164,12 @@ fn a_store_sealed_under_the_previous_binding_is_refused_at_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llm_credentials.redb");
     store_with_one_credential(&path, &ring(KEK_ID));
-    force_stamp(&path, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&path, Some(OLDER_THAN_CURRENT));
 
     let err = LlmCredentialDb::open(&path).expect_err("a stale sealed format must not open");
     match err {
         LlmCredentialError::SealedFormat { found, current, .. } => {
-            assert_eq!(found, PRE_VERSIONED_SEALED_FORMAT);
+            assert_eq!(found, OLDER_THAN_CURRENT);
             assert_eq!(current, CURRENT_SEALED_FORMAT);
             let rendered = err.to_string();
             assert!(
@@ -179,7 +189,7 @@ fn a_store_sealed_under_the_previous_binding_is_refused_at_open() {
 /// untagged binding, so an absent stamp is reported as that format rather
 /// than as a missing row.
 #[test]
-fn a_credential_store_with_no_stamp_is_refused_as_the_pre_versioned_format() {
+fn a_credential_store_with_no_stamp_is_refused_as_unstamped() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llm_credentials.redb");
     store_with_one_credential(&path, &ring(KEK_ID));
@@ -188,11 +198,7 @@ fn a_credential_store_with_no_stamp_is_refused_as_the_pre_versioned_format() {
     assert!(
         matches!(
             LlmCredentialDb::open(&path),
-            Err(LlmCredentialError::SealedFormat {
-                found: PRE_VERSIONED_SEALED_FORMAT,
-                current: CURRENT_SEALED_FORMAT,
-                ..
-            })
+            Err(LlmCredentialError::SealedFormatUnstamped { .. })
         ),
         "an unstamped store holding sealed rows was sealed before the stamp existed"
     );
@@ -234,7 +240,7 @@ fn the_sealed_format_refusal_does_not_depend_on_which_row_is_read_first() {
     {
         let _ = LlmCredentialDb::open(&empty).unwrap();
     }
-    force_stamp(&empty, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&empty, Some(OLDER_THAN_CURRENT));
     assert!(matches!(
         LlmCredentialDb::open(&empty),
         Err(LlmCredentialError::SealedFormat { .. })
@@ -243,7 +249,7 @@ fn the_sealed_format_refusal_does_not_depend_on_which_row_is_read_first() {
     // One row.
     let one = dir.path().join("one.redb");
     store_with_one_credential(&one, &r);
-    force_stamp(&one, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&one, Some(OLDER_THAN_CURRENT));
     assert!(matches!(
         LlmCredentialDb::open(&one),
         Err(LlmCredentialError::SealedFormat { .. })
@@ -275,7 +281,7 @@ fn the_sealed_format_refusal_does_not_depend_on_which_row_is_read_first() {
             }
         }
     }
-    force_stamp(&many, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&many, Some(OLDER_THAN_CURRENT));
     assert!(matches!(
         LlmCredentialDb::open(&many),
         Err(LlmCredentialError::SealedFormat { .. })
@@ -316,7 +322,7 @@ fn the_refused_store_holds_rows_that_open_perfectly_well() {
     drop(db);
 
     // Stamp a stale format and the store is refused anyway.
-    force_stamp(&path, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&path, Some(OLDER_THAN_CURRENT));
     assert!(matches!(
         LlmCredentialDb::open(&path),
         Err(LlmCredentialError::SealedFormat { .. })
@@ -341,7 +347,7 @@ fn a_stale_format_a_wrong_key_and_a_tampered_row_are_three_branchable_errors() {
     // Cause 1 — the store's sealed format predates the current binding.
     let stale = dir.path().join("stale-format.redb");
     store_with_one_credential(&stale, &ring(KEK_ID));
-    force_stamp(&stale, Some(PRE_VERSIONED_SEALED_FORMAT));
+    force_stamp(&stale, Some(OLDER_THAN_CURRENT));
     let format_err = LlmCredentialDb::open(&stale).expect_err("refused at open");
     assert!(
         matches!(format_err, LlmCredentialError::SealedFormat { .. }),

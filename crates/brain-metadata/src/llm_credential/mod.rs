@@ -113,6 +113,18 @@ pub enum LlmCredentialError {
         current: u32,
     },
 
+    /// Credentials are sealed but no stamp names the binding they are under.
+    #[error(
+        "llm-credential store at {path} holds sealed credentials but carries no \
+         sealed-format stamp. The stamp is written before any credential is sealed, \
+         so a store in this state was interrupted between its first seal and its \
+         stamp. It is refused rather than stamped at the current format, which would \
+         claim a binding its existing credentials were never sealed under. There is \
+         no migration: a sealed key cannot be read in order to be re-sealed. Delete \
+         the store and have each tenant register their provider key again."
+    )]
+    SealedFormatUnstamped { path: PathBuf },
+
     /// The store's sealed-payload format could not be read at all.
     #[error("reading the sealed-payload format of {path}: {source}")]
     SealedFormatUnreadable {
@@ -187,6 +199,9 @@ impl LlmCredentialDb {
                     found,
                     current,
                 })
+            }
+            Err(SchemaError::SealedFormatUnstamped) => {
+                return Err(LlmCredentialError::SealedFormatUnstamped { path })
             }
             Err(SchemaError::SealedFormatTooNew { found, supported }) => {
                 return Err(LlmCredentialError::SealedFormat {

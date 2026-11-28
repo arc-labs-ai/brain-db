@@ -37,7 +37,7 @@ use crate::write::{WriteAck, WriteId};
 ///
 /// Version 2: an entity's names and timestamps carry a presence byte, because
 /// an unnamed entity has none of them and an empty value would claim one.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
