@@ -31,6 +31,10 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+# Negotiation is driven against scripted provider responses, which are built
+# as `http::Response` and converted into the `reqwest::Response` a provider
+# would have returned.
+http = { workspace = true }
 # Embedding dispatch is async; its tests drive one future at a time against a
 # scripted transport and need no reactor.
 futures-lite.workspace = true

@@ -455,6 +455,7 @@ dependencies = [
  "brain-core",
  "brain-embed",
  "futures-lite 2.6.1",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",

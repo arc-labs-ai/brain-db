@@ -31,6 +31,11 @@
 //! naming it — because that is Anthropic's structured-output mechanism.
 //! The reply then arrives in a `tool_use` block rather than as text.
 //!
+//! Not every model takes a forced choice, and not every model takes an
+//! explicit `temperature`. Either refusal arrives as a 400 naming the field;
+//! [`crate::providers::negotiation`] drops that one field and sends the call
+//! again, and remembers the refusal so the model is not asked twice.
+//!
 //! Response body:
 //! ```json
 //! {
@@ -53,6 +58,7 @@ use serde_json::{json, Value};
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
+use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
 use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
 
@@ -139,43 +145,70 @@ impl AnthropicClient {
     }
 }
 
-/// One POST to the messages endpoint. Separate so the temperature retry in
-/// `complete` sends a request identical to the first but for that field.
-async fn send_messages(
-    http: &reqwest::Client,
-    url: &str,
-    api_key: &str,
-    body: &AnthropicRequestBody,
+/// One POST to the messages endpoint, with the credential and the endpoint
+/// every attempt of one completion shares.
+struct MessagesCall {
+    http: reqwest::Client,
+    url: String,
+    api_key: String,
     timeout: std::time::Duration,
-) -> Result<reqwest::Response, LlmError> {
-    tokio::time::timeout(
-        timeout,
-        http.post(url)
-            .header("x-api-key", api_key)
-            .header("anthropic-version", API_VERSION)
-            .header("content-type", "application/json")
-            .json(body)
-            .send(),
-    )
-    .await
-    .map_err(|_| LlmError::Timeout)?
-    .map_err(LlmError::from)
 }
 
-/// Does this 400 say the model refuses an explicit `temperature`?
+impl Negotiator for MessagesCall {
+    type Body = AnthropicRequestBody;
+
+    fn provider(&self) -> &'static str {
+        crate::router::PROVIDER_ANTHROPIC
+    }
+
+    fn send<'a>(&'a self, body: &'a AnthropicRequestBody) -> SendFuture<'a> {
+        Box::pin(async move {
+            tokio::time::timeout(
+                self.timeout,
+                self.http
+                    .post(&self.url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", API_VERSION)
+                    .header("content-type", "application/json")
+                    .json(body)
+                    .send(),
+            )
+            .await
+            .map_err(|_| LlmError::Timeout)?
+            .map_err(LlmError::from)
+        })
+    }
+
+    fn refusals(&self, body: &str) -> Features {
+        refused_features(body)
+    }
+}
+
+/// Which request features this 400 says the model refuses.
 ///
-/// Anthropic reports it as an `invalid_request_error` naming the field in
-/// prose; there is no machine-readable parameter code to key on, so the
-/// message is matched. Narrow on purpose: a 400 that is not about temperature
-/// must stay an error rather than silently losing the caller's setting.
-fn rejects_temperature(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
-        let err = &v["error"];
-        err["type"] == "invalid_request_error"
-            && err["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("temperature"))
-    })
+/// Anthropic reports a refusal as an `invalid_request_error` naming the field
+/// in prose; there is no machine-readable parameter code to key on, so the
+/// message is matched. Narrow on purpose: a 400 naming no field Brain can
+/// drop must stay an error rather than silently losing part of the call.
+fn refused_features(body: &str) -> Features {
+    let Ok(payload) = serde_json::from_str::<Value>(body) else {
+        return Features::none();
+    };
+    let error = &payload["error"];
+    if error["type"] != "invalid_request_error" {
+        return Features::none();
+    }
+    let Some(message) = error["message"].as_str() else {
+        return Features::none();
+    };
+    let mut features = Features::none();
+    if message.contains("temperature") {
+        features = features.with(Feature::ExplicitTemperature);
+    }
+    if message.contains("tool_choice") {
+        features = features.with(Feature::SchemaEnforcement);
+    }
+    features
 }
 
 impl LlmClient for AnthropicClient {
@@ -219,36 +252,19 @@ impl LlmClient for AnthropicClient {
             // reactor. See `providers::runtime`.
             run_on_provider_runtime(
                 async move {
+                    // The request asks for every feature this model has not
+                    // already refused, and gives up exactly what it refuses
+                    // now. A 400 about anything else is returned unchanged.
+                    let call = MessagesCall {
+                        http,
+                        url,
+                        api_key,
+                        timeout,
+                    };
                     let mut body = body;
-                    let mut resp = send_messages(&http, &url, &api_key, &body, timeout).await?;
-
-                    // Newer models accept only their default temperature and
-                    // reject an explicit one with a 400. Retry once without the
-                    // field rather than fail the call: the caller's temperature
-                    // is a preference, and for HyPE -- which is mandatory and
-                    // always-on -- losing the whole generation over a sampling
-                    // nudge is the wrong trade.
-                    //
-                    // Dropping it is expressible because `temperature` is
-                    // skipped when zero, which is also why every caller that
-                    // leaves it at the default already works on these models.
-                    if resp.status() == 400 && body.temperature != 0.0 {
-                        let detail = resp.text().await.unwrap_or_default();
-                        if rejects_temperature(&detail) {
-                            tracing::debug!(
-                                target: "brain_llm::anthropic",
-                                model = %body.model,
-                                "model rejected an explicit temperature; retrying with its default",
-                            );
-                            body.temperature = 0.0;
-                            resp = send_messages(&http, &url, &api_key, &body, timeout).await?;
-                        } else {
-                            return Err(LlmError::ProviderError {
-                                status: 400,
-                                message: detail,
-                            });
-                        }
-                    }
+                    let negotiated =
+                        negotiation::negotiate(negotiation::memo(), &call, &mut body).await?;
+                    let resp = negotiated.response;
 
                     let status = resp.status();
                     if status == 401 || status == 403 {
@@ -275,7 +291,8 @@ impl LlmClient for AnthropicClient {
                                 reason: format!("anthropic response JSON decode: {e}"),
                             })?;
 
-                    let response = decode_anthropic_response(payload, &request)?;
+                    let response =
+                        decode_anthropic_response(payload, &request, negotiated.relaxed)?;
                     log_call(&model, &response);
                     Ok(response)
                 },
@@ -322,19 +339,11 @@ fn build_request_body(req: &LlmRequest) -> AnthropicRequestBody {
         .collect();
 
     // A schema'd request goes out as a FORCED TOOL CALL, which is
-    // Anthropic's structured-output mechanism.
-    //
-    // This field used to be dropped on the floor here while the OpenAI
-    // client honoured it (`response_format: json_schema, strict: true`),
-    // so `LlmRequest::response_schema` meant "guaranteed JSON" on one
-    // provider and "nothing at all" on the other — and its doc comment
-    // promised the former for both. The visible cost was extraction
-    // failing with `expected value at line 1 column 1`: with no schema on
-    // the wire, the only thing asking for JSON was a sentence in the
-    // prompt, and a model that answered with a preamble or a fence
-    // produced a reply whose first byte could not start a JSON value.
-    // `tool_choice` makes the model fill the schema instead of writing
-    // prose about it.
+    // Anthropic's structured-output mechanism: the model fills the schema
+    // instead of writing prose about it, and the provider validates those
+    // arguments before they are sent. With no schema on the wire the only
+    // thing asking for JSON is a sentence in the prompt, and a reply opening
+    // with a preamble or a fence has no JSON value at its first byte.
     let (tools, tool_choice) = match &req.response_schema {
         Some(schema) => (
             Some(vec![AnthropicToolWire {
@@ -342,7 +351,9 @@ fn build_request_body(req: &LlmRequest) -> AnthropicRequestBody {
                 description: "Return the result as arguments to this tool.",
                 input_schema: schema.clone(),
             }]),
-            Some(json!({ "type": "tool", "name": STRUCTURED_OUTPUT_TOOL })),
+            Some(AnthropicToolChoice::Tool {
+                name: STRUCTURED_OUTPUT_TOOL,
+            }),
         ),
         None => (None, None),
     };
@@ -375,7 +386,49 @@ struct AnthropicRequestBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<AnthropicToolWire>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_choice: Option<Value>,
+    tool_choice: Option<AnthropicToolChoice>,
+}
+
+/// How hard the request presses for the structured-output tool.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum AnthropicToolChoice {
+    /// The model must answer by calling the named tool, so the reply is the
+    /// schema and nothing else.
+    Tool { name: &'static str },
+    /// The tool and its schema stay on the request and the model decides
+    /// whether to call it. A model that refuses a forced choice accepts this,
+    /// and may answer in prose instead.
+    Auto,
+}
+
+impl Negotiable for AnthropicRequestBody {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn requested(&self) -> Features {
+        let mut features = Features::none();
+        if self.temperature != 0.0 {
+            features = features.with(Feature::ExplicitTemperature);
+        }
+        if matches!(self.tool_choice, Some(AnthropicToolChoice::Tool { .. })) {
+            features = features.with(Feature::SchemaEnforcement);
+        }
+        features
+    }
+
+    fn relax(&mut self, features: Features) {
+        if features.contains(Feature::ExplicitTemperature) {
+            // Omitted when zero, so the model's own default applies.
+            self.temperature = 0.0;
+        }
+        if features.contains(Feature::SchemaEnforcement) {
+            // The tool and its schema stay on the request; only the
+            // requirement to call it is dropped.
+            self.tool_choice = Some(AnthropicToolChoice::Auto);
+        }
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -482,16 +535,18 @@ struct AnthropicUsage {
     cache_read_input_tokens: u64,
 }
 
+/// `relaxed` names what the model refused, so this reply was not produced
+/// under those features.
 fn decode_anthropic_response(
     payload: AnthropicResponseBody,
     request: &LlmRequest,
+    relaxed: Features,
 ) -> Result<LlmResponse, LlmError> {
     // A SCHEMA'D REQUEST ANSWERS IN A `tool_use` BLOCK, and that block
     // wins over any prose beside it. Anthropic validated those arguments
     // against `input_schema` before sending them, so re-serialising the
     // value is the one path that cannot hand the caller a non-JSON first
-    // byte. Ignoring it — which is what this did — was why a schema'd
-    // call still had to hope the model wrote bare JSON in a text block.
+    // byte.
     //
     // Thinking blocks stay ignored either way.
     let tool_payload = payload
@@ -511,6 +566,23 @@ fn decode_anthropic_response(
                     content.push('\n');
                 }
                 content.push_str(&block.text);
+            }
+        }
+        // A model that refused the forced call was free to answer in text,
+        // and the tool it declined to use is what would have stripped the
+        // packaging. A reply that is one fenced JSON document is unwrapped
+        // here; anything else is passed on byte for byte, so whatever the
+        // model actually wrote reaches the caller's schema validation.
+        if relaxed.contains(Feature::SchemaEnforcement) && request.response_schema.is_some() {
+            let unfenced = negotiation::unfence_json(&content).map(str::to_owned);
+            if let Some(json_text) = unfenced {
+                content = json_text;
+            } else if serde_json::from_str::<Value>(&content).is_err() {
+                tracing::warn!(
+                    target: "brain_llm::anthropic",
+                    model = %request.model,
+                    "this model refuses a forced tool call and answered outside the response schema",
+                );
             }
         }
     }
@@ -654,7 +726,7 @@ mod tests {
             stop_reason: None,
         };
         let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).expect("decodes");
+        let resp = decode_anthropic_response(payload, &req, Features::none()).expect("decodes");
         let parsed: serde_json::Value =
             serde_json::from_str(&resp.content).expect("content must be valid JSON");
         assert_eq!(parsed["entities"][0], "Caroline");
@@ -684,7 +756,7 @@ mod tests {
             stop_reason: None,
         };
         let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).expect("decodes");
+        let resp = decode_anthropic_response(payload, &req, Features::none()).expect("decodes");
         assert!(
             !resp.content.starts_with("Here is"),
             "prose must not win over tool arguments, got {}",
@@ -717,12 +789,25 @@ mod tests {
     fn a_temperature_rejection_is_recognised() {
         let body = r#"{"type":"error","error":{"type":"invalid_request_error",
             "message":"`temperature` is deprecated for this model."}}"#;
-        assert!(rejects_temperature(body));
+        assert!(refused_features(body).contains(Feature::ExplicitTemperature));
+        assert!(!refused_features(body).contains(Feature::SchemaEnforcement));
+    }
+
+    /// The refusal a reasoning model answers a forced tool call with, word for
+    /// word. Without it the LLM extraction tier fails on every write, so a
+    /// tenant on such a model gets entities and no statements or relations at
+    /// all.
+    #[test]
+    fn a_forced_tool_choice_refusal_is_recognised() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error",
+            "message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}"#;
+        assert!(refused_features(body).contains(Feature::SchemaEnforcement));
+        assert!(!refused_features(body).contains(Feature::ExplicitTemperature));
     }
 
     /// Narrow on purpose: any other 400 must stay an error. Treating every
-    /// invalid_request_error as a temperature problem would silently drop the
-    /// caller's setting and retry a request that was wrong for another reason.
+    /// invalid_request_error as a refusal would silently drop part of the
+    /// caller's request and retry one that was wrong for another reason.
     #[test]
     fn an_unrelated_400_is_not_a_temperature_rejection() {
         for body in [
@@ -731,7 +816,7 @@ mod tests {
             r#"not json at all"#,
             r#"{}"#,
         ] {
-            assert!(!rejects_temperature(body), "wrongly matched: {body}");
+            assert!(refused_features(body).is_empty(), "wrongly matched: {body}");
         }
     }
 
@@ -875,7 +960,7 @@ mod tests {
             },
         };
         let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
+        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
         assert_eq!(resp.content, "first line\nsecond line");
         assert_eq!(resp.tokens_in, 100);
         assert_eq!(resp.tokens_out, 50);
@@ -901,7 +986,7 @@ mod tests {
         }"#;
         let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
         let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
+        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
         assert_eq!(resp.cache_creation_input_tokens, 1500);
         assert_eq!(resp.cache_read_input_tokens, 0);
         // (100*1000 + 50*5000 + 1500*1250) nano
@@ -920,7 +1005,7 @@ mod tests {
             }
         }"#;
         let payload2: AnthropicResponseBody = serde_json::from_str(raw2).unwrap();
-        let resp2 = decode_anthropic_response(payload2, &req).unwrap();
+        let resp2 = decode_anthropic_response(payload2, &req, Features::none()).unwrap();
         assert_eq!(resp2.cache_creation_input_tokens, 0);
         assert_eq!(resp2.cache_read_input_tokens, 1500);
         // (100*1000 + 50*5000 + 1500*100) nano
@@ -940,7 +1025,7 @@ mod tests {
         }"#;
         let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
         let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
+        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
         assert_eq!(resp.cache_creation_input_tokens, 0);
         assert_eq!(resp.cache_read_input_tokens, 0);
     }
@@ -970,7 +1055,7 @@ mod tests {
             },
         };
         let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
+        let resp = decode_anthropic_response(payload, &req, Features::none()).unwrap();
         assert_eq!(resp.content, "real content");
     }
 
@@ -987,7 +1072,7 @@ mod tests {
             usage: AnthropicUsage::default(),
         };
         let req = LlmRequest::new("m", "x");
-        let err = decode_anthropic_response(payload, &req).unwrap_err();
+        let err = decode_anthropic_response(payload, &req, Features::none()).unwrap_err();
         match err {
             LlmError::EmptyContent { billed, .. } => {
                 assert_eq!(billed.cost_micro_usd, 0);
@@ -1014,8 +1099,12 @@ mod tests {
                 cache_read_input_tokens: 0,
             },
         };
-        let err = decode_anthropic_response(payload, &LlmRequest::new("claude-haiku-4-5", "x"))
-            .unwrap_err();
+        let err = decode_anthropic_response(
+            payload,
+            &LlmRequest::new("claude-haiku-4-5", "x"),
+            Features::none(),
+        )
+        .unwrap_err();
         match err {
             LlmError::EmptyContent { billed, .. } => assert_eq!(billed.cost_micro_usd, 150), // (100*1000 + 10*5000) / 1000 = 150 micro-USD.
             other => panic!("unexpected error: {other:?}"),
@@ -1107,6 +1196,166 @@ mod tests {
             "the credential must not reach an error: {reported}"
         );
     }
+    /// A schemaless request at the default temperature asks for nothing a
+    /// model can refuse, so a 400 on one is never negotiated away.
+    #[test]
+    fn a_schemaless_default_request_asks_for_nothing_negotiable() {
+        let body = build_request_body(&LlmRequest::new("claude-haiku-4-5", "hello"));
+        assert!(body.requested().is_empty());
+    }
+
+    /// Dropping a forced tool choice leaves the tool and its schema on the
+    /// request and removes only the requirement to call it, so the model is
+    /// still shown exactly what to fill in.
+    #[test]
+    fn relaxing_schema_enforcement_keeps_the_tool_and_its_schema() {
+        let mut req = LlmRequest::new("claude-haiku-4-5", "hello");
+        req.response_schema = Some(json!({"type": "object"}));
+        let mut body = build_request_body(&req);
+        assert!(body.requested().contains(Feature::SchemaEnforcement));
+
+        body.relax(Features::of(Feature::SchemaEnforcement));
+
+        assert!(
+            !body.requested().contains(Feature::SchemaEnforcement),
+            "a relaxed body must not ask for the feature again",
+        );
+        let wire = serde_json::to_value(&body).unwrap();
+        assert_eq!(wire["tool_choice"]["type"], "auto");
+        assert!(wire["tool_choice"].get("name").is_none());
+        assert_eq!(
+            wire["tools"][0]["input_schema"],
+            *req.response_schema.as_ref().unwrap(),
+            "the schema must survive the degradation",
+        );
+    }
+
+    /// Dropping an explicit temperature omits the field, which is what makes
+    /// the model's own default apply.
+    #[test]
+    fn relaxing_the_temperature_omits_the_field() {
+        let mut req = LlmRequest::new("claude-haiku-4-5", "hello");
+        req.temperature = 0.3;
+        let mut body = build_request_body(&req);
+        assert!(body.requested().contains(Feature::ExplicitTemperature));
+
+        body.relax(Features::of(Feature::ExplicitTemperature));
+
+        assert!(!body.requested().contains(Feature::ExplicitTemperature));
+        let wire = serde_json::to_value(&body).unwrap();
+        assert!(wire.get("temperature").is_none(), "got {wire}");
+    }
+
+    fn text_reply(text: &str) -> AnthropicResponseBody {
+        AnthropicResponseBody {
+            model: "claude-haiku-4-5".into(),
+            content: vec![AnthropicContent {
+                kind: "text".into(),
+                text: text.into(),
+                input: None,
+            }],
+            usage: AnthropicUsage::default(),
+            stop_reason: None,
+        }
+    }
+
+    fn schema_request() -> LlmRequest {
+        let mut req = LlmRequest::new("claude-haiku-4-5", "x");
+        req.response_schema = Some(json!({"type": "object"}));
+        req
+    }
+
+    /// A model that was not required to call the tool answers in text, and a
+    /// fenced JSON document is the packaging the tool itself would have taken
+    /// off.
+    #[test]
+    fn a_degraded_reply_that_is_fenced_json_is_unwrapped() {
+        let resp = decode_anthropic_response(
+            text_reply("```json\n{\"entities\":[\"Caroline\"]}\n```"),
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .expect("decodes");
+        let parsed: Value =
+            serde_json::from_str(&resp.content).expect("content must be valid JSON");
+        assert_eq!(parsed["entities"][0], "Caroline");
+    }
+
+    /// Prose on the degraded path reaches the caller exactly as the model
+    /// wrote it. Every schema'd reply is validated by its caller, so an
+    /// unusable answer fails there against the real bytes rather than being
+    /// turned into an empty extraction here.
+    #[test]
+    fn a_degraded_reply_that_is_prose_is_passed_through_unchanged() {
+        let resp = decode_anthropic_response(
+            text_reply("I'm sorry, I can't help with that."),
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .expect("decodes");
+        assert_eq!(resp.content, "I'm sorry, I can't help with that.");
+    }
+
+    /// A reply holding neither tool arguments nor text is empty whether or not
+    /// the forced call was dropped, and an empty billed call stays an error
+    /// carrying its cost.
+    #[test]
+    fn a_degraded_reply_with_nothing_in_it_is_still_an_error() {
+        let payload = AnthropicResponseBody {
+            model: "claude-haiku-4-5".into(),
+            content: vec![AnthropicContent {
+                kind: "thinking".into(),
+                text: String::new(),
+                input: None,
+            }],
+            usage: AnthropicUsage::default(),
+            stop_reason: None,
+        };
+        let err = decode_anthropic_response(
+            payload,
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LlmError::EmptyContent { .. }), "{err:?}");
+    }
+
+    /// The tool stays on a degraded request, so a model that calls it anyway
+    /// is answered from its arguments.
+    #[test]
+    fn a_degraded_reply_that_still_calls_the_tool_uses_its_arguments() {
+        let payload = AnthropicResponseBody {
+            model: "claude-haiku-4-5".into(),
+            content: vec![AnthropicContent {
+                kind: "tool_use".into(),
+                text: String::new(),
+                input: Some(json!({ "entities": [] })),
+            }],
+            usage: AnthropicUsage::default(),
+            stop_reason: None,
+        };
+        let resp = decode_anthropic_response(
+            payload,
+            &schema_request(),
+            Features::of(Feature::SchemaEnforcement),
+        )
+        .expect("decodes");
+        assert_eq!(resp.content, "{\"entities\":[]}");
+    }
+
+    /// A fence in a reply the provider DID hold to the schema is content, not
+    /// packaging: nothing was given up, so nothing is rewritten.
+    #[test]
+    fn an_undegraded_text_reply_is_never_rewritten() {
+        let resp = decode_anthropic_response(
+            text_reply("```json\n{\"a\":1}\n```"),
+            &schema_request(),
+            Features::none(),
+        )
+        .expect("decodes");
+        assert_eq!(resp.content, "```json\n{\"a\":1}\n```");
+    }
+
     /// A client built over a caller-owned transport carries that transport, so
     /// the sockets it keeps warm are the pool's and not its own.
     #[test]
@@ -1130,6 +1379,141 @@ mod tests {
         )
         .expect("a non-empty key builds");
         assert_eq!(built.model(), "claude-haiku-4-5");
+    }
+}
+
+/// Negotiation driven end to end against a messages endpoint on the loopback
+/// that refuses a forced tool choice the way the provider does. Nothing here
+/// leaves the machine and no provider is contacted.
+#[cfg(test)]
+mod negotiation_over_the_wire {
+    use super::*;
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+
+    /// Word for word what a reasoning model answers a forced tool choice with.
+    const REFUSAL: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}"#;
+
+    /// The degraded answer: a text block holding the schema in a fence, which
+    /// is what a model free to answer in prose typically sends.
+    const ANSWER: &str = r#"{"model":"m","content":[{"type":"text","text":"```json\n{\"entities\":[]}\n```"}],"usage":{"input_tokens":1,"output_tokens":1},"stop_reason":"end_turn"}"#;
+
+    /// Refuses any request that forces the tool and answers everything else,
+    /// recording each request body it was sent.
+    async fn a_model_that_refuses_forced_tool_calls() -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_seen = Arc::clone(&server_seen);
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let request_seen = Arc::clone(&conn_seen);
+                        async move {
+                            let bytes = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("a request body")
+                                .to_bytes();
+                            let body: Value =
+                                serde_json::from_slice(&bytes).expect("a JSON request body");
+                            let forced = body["tool_choice"]["type"] == "tool";
+                            request_seen.lock().expect("the request log").push(body);
+                            let response = if forced {
+                                Response::builder()
+                                    .status(400)
+                                    .body(Full::new(Bytes::from_static(REFUSAL.as_bytes())))
+                            } else {
+                                Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from_static(ANSWER.as_bytes())))
+                            };
+                            Ok::<_, Infallible>(response.expect("a response"))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn extraction_request(model: &str) -> LlmRequest {
+        let mut request = LlmRequest::new(model, "extract this");
+        request.response_schema = Some(json!({
+            "type": "object",
+            "properties": { "entities": { "type": "array" } },
+            "required": ["entities"],
+        }));
+        request
+    }
+
+    /// The failure this exists to end: a model that refuses a forced tool call
+    /// used to fail every schema'd write outright, leaving a tenant with
+    /// entities and no statements or relations at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_refusing_a_forced_tool_call_still_answers_the_schema() {
+        let (base, seen) = a_model_that_refuses_forced_tool_calls().await;
+        let model = "claude-refuses-forced-tools-a";
+        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+
+        let resp = client
+            .complete(extraction_request(model))
+            .await
+            .expect("the degraded call answered");
+
+        assert_eq!(resp.content, "{\"entities\":[]}");
+        let requests = seen.lock().expect("the request log").clone();
+        assert_eq!(requests.len(), 2, "one refusal, one answer: {requests:?}");
+        assert_eq!(requests[0]["tool_choice"]["type"], "tool");
+        assert_eq!(requests[1]["tool_choice"]["type"], "auto");
+        assert_eq!(
+            requests[1]["tools"][0]["name"], STRUCTURED_OUTPUT_TOOL,
+            "the schema must still be on the degraded request",
+        );
+    }
+
+    /// Extraction is the heaviest LLM caller here, so a refusal that cost a
+    /// round trip on every write would double the write path's provider
+    /// traffic. It is bought once for the life of the process.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remembered_refusal_costs_the_next_write_nothing() {
+        let (base, seen) = a_model_that_refuses_forced_tool_calls().await;
+        let model = "claude-refuses-forced-tools-b";
+        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+
+        client
+            .complete(extraction_request(model))
+            .await
+            .expect("the first write answered");
+        client
+            .complete(extraction_request(model))
+            .await
+            .expect("the second write answered");
+
+        let requests = seen.lock().expect("the request log").clone();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the refusal is paid once, not per call: {requests:?}",
+        );
+        assert_eq!(
+            requests[2]["tool_choice"]["type"], "auto",
+            "the second write must not re-ask for what the model refused",
+        );
     }
 }
 
