@@ -65,7 +65,9 @@ replica_dir = "/var/lib/brain/destruction-log"
 # signing_seed = "..."
 
 [shard]
-# 1 GiB arena per shard ≈ 258K vectors at 4160 B/slot.
+# 1 GiB arena per shard ≈ 16.7M slots at 64 B/slot. A slot holds occupancy,
+# a slot version, an embedding-model fingerprint and timestamps — no
+# embedding, which lives sealed in redb.
 # Override via BRAIN__SHARD__ARENA_CAPACITY_BYTES=4GiB at runtime.
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
