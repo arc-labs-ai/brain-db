@@ -786,11 +786,11 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     let data_dir = TempDir::new().expect("tmp");
     let shard0 = data_dir.path().join("0");
     std::fs::create_dir_all(&shard0).expect("mkdir shard0");
-    // Use a namespace value accepted by the deployment-wide selector; these
-    // audit rows are seeded on shard 0.
+    // Every seeded row belongs to one tenant, interned in shard 0's registry
+    // so its store opens keyed and its sealed resolution candidates read back.
+    let namespace = intern_tenant(&shard0, AUDIT_TENANT);
     let mut mbytes = [0xAA; 16];
-    mbytes[0] = 0;
-    mbytes[1] = 0;
+    mbytes[..4].copy_from_slice(&namespace.raw().to_be_bytes());
     let memory = brain_core::MemoryId::from_be_bytes(mbytes);
     let extractor_id = 7u32;
     // Timestamps must be recent — the audit retention sweeper runs at
@@ -1134,7 +1134,35 @@ struct MultiSeed {
     memory_hex: Vec<String>,
 }
 
-/// The memory id attributed to rows seeded on shard `s`.
+/// The tenant every seeded audit row belongs to.
+///
+/// One name on every shard: an audit row is written in its memory's own
+/// namespace store, and a deployment-wide query merges that one tenant's rows
+/// from each shard its memories live on.
+const AUDIT_TENANT: &str = "audit-tenant";
+
+/// Intern `tenant` in `shard_dir`'s own registry and return the id that shard
+/// allocated it, with the namespace's directories created.
+///
+/// Key material is addressed by the tenant's name, which a shard resolves from
+/// this registry. A namespace with no registry row opens keyless: it refuses
+/// every write and its sealed rows read back blank.
+fn intern_tenant(shard_dir: &std::path::Path, tenant: &str) -> brain_core::NamespaceId {
+    let id = {
+        let shard = brain_metadata::MetadataDb::open(
+            brain_storage::ShardPaths::at(shard_dir).metadata_db(),
+        )
+        .expect("open shard store");
+        let wtxn = shard.write_txn().expect("registry txn");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, tenant, 1)
+            .expect("intern tenant");
+        wtxn.commit().expect("registry commit");
+        id
+    };
+    brain_storage::ensure_namespace_dirs(shard_dir, id).expect("namespace dirs");
+    id
+}
+
 /// The store that owns `memory`'s rows, with its directory created.
 ///
 /// A memory id carries its namespace in the leading four bytes, and every row
@@ -1146,10 +1174,17 @@ fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::p
     brain_storage::NamespacePaths::at(shard_dir, namespace).metadata_db()
 }
 
-fn shard_memory_bytes(s: usize) -> [u8; 16] {
+/// The memory id attributed to rows seeded on shard `s`, owned by `namespace`.
+///
+/// The leading four bytes are the owning namespace, so a row about this memory
+/// is reachable only from that namespace's store. The shard index sits below
+/// them, which is what makes one tenant's memory on one shard addressable on
+/// its own.
+fn shard_memory_bytes(namespace: brain_core::NamespaceId, s: usize) -> [u8; 16] {
     let mut b = [0xCD; 16];
-    b[0] = (s >> 8) as u8;
-    b[1] = s as u8;
+    b[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    b[4] = (s >> 8) as u8;
+    b[5] = s as u8;
     b
 }
 
@@ -1172,10 +1207,16 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         .unwrap()
         .as_nanos() as u64;
 
+    let mut namespaces = Vec::with_capacity(n_shards);
     for s in 0..n_shards {
         let shard_dir = data_dir.path().join(s.to_string());
         std::fs::create_dir_all(&shard_dir).expect("mkdir shard");
-        let mem_bytes = shard_memory_bytes(s);
+        // One tenant, interned in every shard's own registry: a deployment-wide
+        // query merges this tenant's rows from each shard, and each shard's
+        // store needs its own registry row to open keyed.
+        let namespace = intern_tenant(&shard_dir, AUDIT_TENANT);
+        namespaces.push(namespace);
+        let mem_bytes = shard_memory_bytes(namespace, s);
         let memory = brain_core::MemoryId::from_be_bytes(mem_bytes);
 
         let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard_dir, mem_bytes))
@@ -1275,7 +1316,7 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         _data_dir: Some(data_dir),
     };
     let memory_hex = (0..n_shards)
-        .map(|s| hex16(&shard_memory_bytes(s)))
+        .map(|s| hex16(&shard_memory_bytes(namespaces[s], s)))
         .collect();
     (
         bringup,

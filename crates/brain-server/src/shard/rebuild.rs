@@ -2300,7 +2300,6 @@ mod tests {
     /// what was true while the entity HNSW came up empty after every restart.
     #[test]
     fn a_boot_rebuild_indexes_tenant_namespace_rows_and_never_the_shard_store() {
-        use brain_core::NamespaceId;
         use brain_planner::executor::context::FixtureKeySources;
 
         let root = TempDir::new().unwrap();
@@ -2312,12 +2311,21 @@ mod tests {
         );
         let resolver = NamespaceStores::new(shard_store.clone(), root.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));
-        let ns_a = resolver
-            .get(NamespaceId::from(1))
-            .expect("namespace 1 opens");
-        let ns_b = resolver
-            .get(NamespaceId::from(2))
-            .expect("namespace 2 opens");
+        // Two tenants under two names. Key material is addressed by the name,
+        // and a namespace with no registry row opens keyless and refuses every
+        // entity write.
+        let (tenant_a, tenant_b) = {
+            let wtxn = shard_store.write_txn().expect("registry txn");
+            let a = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant-a", 1)
+                .expect("intern tenant-a");
+            let b = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant-b", 1)
+                .expect("intern tenant-b");
+            wtxn.commit().expect("registry commit");
+            (a, b)
+        };
+        assert_ne!(tenant_a, tenant_b, "two tenants hold two namespaces");
+        let ns_a = resolver.get(tenant_a).expect("tenant-a's store opens");
+        let ns_b = resolver.get(tenant_b).expect("tenant-b's store opens");
         let a = seed_one_entity(&ns_a, "Tenant A", 1);
         let b = seed_one_entity(&ns_b, "Tenant B", 2);
         // The shard store holds the namespace registry and no tenant row, so
@@ -2332,11 +2340,11 @@ mod tests {
         let live = index.read().live_keys();
         assert!(
             live.contains(&a.to_bytes()),
-            "namespace 1's entity is indexed"
+            "tenant-a's entity is in the rebuilt index"
         );
         assert!(
             live.contains(&b.to_bytes()),
-            "namespace 2's entity is indexed"
+            "tenant-b's entity is in the rebuilt index"
         );
         assert!(
             !live.contains(&decoy.to_bytes()),

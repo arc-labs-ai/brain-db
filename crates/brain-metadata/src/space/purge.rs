@@ -1441,10 +1441,10 @@ mod tests {
         let space_id = SpaceId::derive_from_string(namespace, space_string);
         let space: [u8; 16] = space_id.into();
         let scope = RowScope::from_bytes(namespace_id, space);
-        let space_keys = crate::registry::keys::InMemorySpaceKeys::new();
+        let space_keys = db.space_keys();
         space_create(
             &wtxn,
-            &space_keys,
+            space_keys,
             namespace_id,
             space,
             space_string.into(),
@@ -1452,9 +1452,8 @@ mod tests {
             None,
         )
         .expect("space create");
-        session_create(&wtxn, &space_keys, namespace_id, space, 1, T0, None).expect("session 1");
-        session_create(&wtxn, &space_keys, namespace_id, space, 2, T0 + 1, None)
-            .expect("session 2");
+        session_create(&wtxn, space_keys, namespace_id, space, 1, T0, None).expect("session 1");
+        session_create(&wtxn, space_keys, namespace_id, space, 2, T0 + 1, None).expect("session 2");
 
         // Memories, with every derived row a memory owns.
         let mut memories = Vec::new();
@@ -2923,19 +2922,78 @@ mod tests {
         }
     }
 
-    /// A space that was never provisioned erases nothing and reports that it
-    /// did not exist.
+    /// A space that was never provisioned erases nothing, reports that it did
+    /// not exist, and destroys no key.
+    ///
+    /// A selector is a string and every string derives a well-formed space
+    /// id, so naming a space that was never provisioned is indistinguishable
+    /// from naming a real one until the registry is read. The registry row is
+    /// the existence proof, and it is read before anything is destroyed: the
+    /// space the caller does hold keeps live key material, and the id that was
+    /// named carries no destruction record, so it can still be provisioned.
     #[test]
-    fn purging_an_unprovisioned_space_erases_nothing() {
+    fn purging_an_unprovisioned_space_erases_nothing_and_destroys_no_key() {
+
         let (_dir, db) = open_db();
         let seeded = seed(&db, "acme", "u:1");
         let before = total_rows(&db);
         let unknown: [u8; 16] = SpaceId::derive_from_string("acme", "never-provisioned").into();
+        let (held_ns, held_space) = crate::registry::keys::keystore_names(RowScope::from_bytes(
+            seeded.namespace_id,
+            seeded.space,
+        ));
+        let (unknown_ns, unknown_space) = crate::registry::keys::keystore_names(
+            RowScope::from_bytes(seeded.namespace_id, unknown),
+        );
+        assert!(db.space_keys().holds_space_key(&held_ns, &held_space));
 
         let report = purge(&db, seeded.namespace_id, unknown);
+
         assert_eq!(report, SpacePurgeReport::default());
         assert!(!report.existed);
         assert_eq!(before, total_rows(&db));
+        assert!(
+            db.space_keys().holds_space_key(&held_ns, &held_space),
+            "naming a space that does not exist destroyed the key of a space that does",
+        );
+        assert!(
+            matches!(
+                db.space_keys().mint_space_key(&unknown_ns, &unknown_space),
+                Ok(true)
+            ),
+            "the named id carries a destruction record, so it can never be provisioned",
+        );
+    }
+
+    /// A purge destroys the key of the space it erases and no other.
+    ///
+    /// A sibling in the same namespace keeps live key material, so its name
+    /// tags stay computable and the subject keys beneath it still unwrap.
+    #[test]
+    fn a_purge_destroys_only_the_erased_spaces_key() {
+
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let (doomed_ns, doomed_space) = crate::registry::keys::keystore_names(
+            RowScope::from_bytes(doomed.namespace_id, doomed.space),
+        );
+        let (sibling_ns, sibling_space) = crate::registry::keys::keystore_names(
+            RowScope::from_bytes(sibling.namespace_id, sibling.space),
+        );
+        assert!(db.space_keys().holds_space_key(&doomed_ns, &doomed_space));
+        assert!(db.space_keys().holds_space_key(&sibling_ns, &sibling_space));
+
+        assert!(purge(&db, doomed.namespace_id, doomed.space).existed);
+
+        assert!(
+            !db.space_keys().holds_space_key(&doomed_ns, &doomed_space),
+            "the erased space kept live key material, so its rows stay decryptable in every backup",
+        );
+        assert!(
+            db.space_keys().holds_space_key(&sibling_ns, &sibling_space),
+            "erasing one space destroyed a sibling space's key",
+        );
     }
 
     /// Erasing an already-erased space is the no-op a replay of the durable

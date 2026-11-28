@@ -199,10 +199,33 @@ mod tests {
         }
     }
 
+    /// A shard whose registry already holds the tenants these tests dispatch
+    /// as.
+    ///
+    /// Key material is addressed by the namespace NAME, so a namespace with no
+    /// registry row opens keyless: it mints no space key and provisions no
+    /// space. `as_caller` and `space_id` name tenant `n` as `ns<n>`, so each
+    /// tenant has to hold the id the registry allocated that name.
     fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
         let dir = tempfile::tempdir().expect("tempdir");
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata"));
+        {
+            let wtxn = metadata.write_txn().expect("registry txn");
+            for id in [1u32, 2] {
+                assert_eq!(
+                    brain_metadata::namespace::namespace_intern_or_get(
+                        &wtxn,
+                        &format!("ns{id}"),
+                        1,
+                    )
+                    .expect("intern namespace"),
+                    brain_core::NamespaceId::from(id),
+                    "ns{id} must hold the id these fixtures dispatch under",
+                );
+            }
+            wtxn.commit().expect("registry commit");
+        }
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
         let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
@@ -265,6 +288,22 @@ mod tests {
             .get(&space_key(namespace, space))
             .expect("get space row")
             .is_some()
+    }
+
+    /// Whether `space` still holds live key material in `namespace`'s own
+    /// store.
+    ///
+    /// A space whose key is destroyed computes no name tag and unwraps no
+    /// subject key, so a surviving registry row on its own does not mean the
+    /// space survived.
+    fn space_key_live(ctx: &OpsContext, namespace: u32, space: [u8; 16]) -> bool {
+
+        let (ns, sp) = brain_metadata::registry::keys::keystore_names(
+            brain_metadata::tables::scope::RowScope::from_bytes(namespace, space),
+        );
+        tenant_store_of(ctx, namespace)
+            .space_keys()
+            .holds_space_key(&ns, &sp)
     }
 
     fn session_row_count(ctx: &OpsContext, namespace: u32, space: [u8; 16]) -> usize {
@@ -410,21 +449,35 @@ mod tests {
         assert!(response.spaces.is_empty());
     }
 
-    /// Deleting an unknown selector reports absence and leaves another space in the same namespace intact.
+    /// Deleting a selector that names no space reports absence and leaves the
+    /// caller's own space whole — its registry row AND the key every subject
+    /// in it unwraps under.
+    ///
+    /// Every selector string derives a well-formed space id, so an unknown
+    /// space is indistinguishable from a real one until the registry is read.
+    /// The delete erases nothing and destroys nothing; the caller's own space
+    /// still serves reads and writes afterwards.
     #[tokio::test]
-    async fn deleting_an_unknown_space_is_refused_and_leaves_the_callers_space_intact() {
+    async fn deleting_an_unknown_space_leaves_the_callers_own_space_key_intact() {
         let (_dir, ctx, _metadata) = build_ctx();
         handle_space_create(create_req(), &as_caller(&ctx, 1, "live"))
             .await
             .expect("create live");
         assert!(space_row_present(&ctx, 1, space_id(1, "live")));
+        assert!(space_key_live(&ctx, 1, space_id(1, "live")));
+
         let response = handle_space_delete(delete_req(), &as_caller(&ctx, 1, "never-provisioned"))
             .await
             .expect("delete unknown");
+
         assert!(!response.existed);
         assert_eq!(response.memories_forgotten, 0);
         assert_eq!(response.space, "never-provisioned");
         assert!(space_row_present(&ctx, 1, space_id(1, "live")));
+        assert!(
+            space_key_live(&ctx, 1, space_id(1, "live")),
+            "naming a space that does not exist destroyed the caller's own space key",
+        );
     }
 
     /// Deleting a space removes its registry row and every session record and scope index row.
