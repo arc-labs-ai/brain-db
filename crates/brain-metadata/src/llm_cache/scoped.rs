@@ -69,6 +69,11 @@
 //! is that the hosted path re-asks the model where a first-party write would
 //! have hit. The alternative is a cached provider response that no subject
 //! erasure can ever name, which is the column **I4** is trying to empty.
+//!
+//! [`CacheRead`]: crate::llm_cache::scoped::CacheRead
+//! [`CacheRead::Miss`]: crate::llm_cache::scoped::CacheRead::Miss
+//! [`CacheRead::Unopenable`]: crate::llm_cache::scoped::CacheRead::Unopenable
+//! [`CacheRead::KeyUnavailable`]: crate::llm_cache::scoped::CacheRead::KeyUnavailable
 
 use std::time::Duration;
 

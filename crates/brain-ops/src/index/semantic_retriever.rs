@@ -50,11 +50,10 @@ use parking_lot::RwLock;
 /// that space's own stored vectors — the by-id `MEMORY_VECTORS_TABLE` rows,
 /// not the arena (recall = 1.0, where the filtered shared-HNSW walk
 /// misses a sparse tenant at high selectivity). Above it the space is served
-/// by its own HNSW graph ([`BrainSemanticRetriever::per_space_memory`]), which
-/// keeps the walk inside one tenant's vectors at a fraction of the scan's
-/// cost. This threshold is a fixed constant because the `[index]` TOML surface
-/// does not yet carry an index-tuning block, and the value is calibrated by
-/// the recall probe.
+/// by its own HNSW graph, which keeps the walk inside one tenant's vectors
+/// at a fraction of the scan's cost. This threshold is a fixed constant
+/// because the `[index]` TOML surface does not yet carry an index-tuning
+/// block, and the value is calibrated by the recall probe.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
 
 /// Whether a read scoped to exactly one space admits soft-forgotten

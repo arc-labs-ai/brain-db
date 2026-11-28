@@ -960,7 +960,16 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         // cross-tenant cluster written to the NIL space. With full
         // (namespace, space, session) bucketing they must form two
         // separate clusters, each summarised into its own source space.
-        let ns = brain_core::NamespaceId::from(7);
+        // The tenant, interned by name in the shard registry: key material is
+        // addressed by that name, and a namespace with no registry row opens
+        // keyless and refuses every write seeded below.
+        let ns = {
+            let wtxn = fix.stores.shared().write_txn().expect("registry txn");
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant7", 1)
+                .expect("intern tenant7");
+            wtxn.commit().expect("registry commit");
+            id
+        };
         let space_a = SpaceId::derive_from_string("tenant7", "space-a");
         let space_b = SpaceId::derive_from_string("tenant7", "space-b");
         assert_ne!(space_a, space_b);

@@ -51,15 +51,17 @@ impl std::fmt::Debug for NamespaceKeys {
 #[derive(Debug, thiserror::Error)]
 #[error("no key sources for namespace {namespace}: {reason}")]
 pub struct NamespaceKeyError {
-    pub namespace: u32,
+    /// The tenant's globally unique name, which is how key material is
+    /// addressed.
+    pub namespace: String,
     pub reason: String,
 }
 
 impl NamespaceKeyError {
     #[must_use]
-    pub fn new(namespace: brain_core::NamespaceId, reason: impl Into<String>) -> Self {
+    pub fn new(namespace: &str, reason: impl Into<String>) -> Self {
         Self {
-            namespace: namespace.raw(),
+            namespace: namespace.to_string(),
             reason: reason.into(),
         }
     }
@@ -73,6 +75,14 @@ impl NamespaceKeyError {
 /// implementor holds those; this crate holds only the point at which a store
 /// asks for them.
 ///
+/// **A namespace is named, never numbered, at this boundary.** The key
+/// material behind it belongs to the deployment, while the interned
+/// [`brain_core::NamespaceId`] is allocated by one shard's own registry and
+/// starts again at `1` in every other shard, so two tenants routed to
+/// different shards carry the same id. The tenant NAME is the identity that
+/// is unique across the deployment, and it is the identity routing hashes and
+/// [`brain_core::SpaceId`] derives from.
+///
 /// One call per namespace per process: [`NamespaceStores::get`] attaches the
 /// result to the store it opens and caches the store, so an implementation may
 /// do real work (unwrapping a keystore, verifying a log) without a hot path
@@ -85,16 +95,13 @@ impl NamespaceKeyError {
 ///
 /// [`KeyRing`]: https://docs.rs/brain-crypto
 pub trait NamespaceKeySources: Send + Sync {
-    /// The key sources for `namespace`.
+    /// The key sources for the tenant named `namespace`.
     ///
     /// # Errors
     /// [`NamespaceKeyError`] when the deployment holds no key material for this
     /// namespace, or when the keystore refuses. The store then opens with no
     /// sources attached, which refuses every write rather than operating blind.
-    fn key_sources(
-        &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<NamespaceKeys, NamespaceKeyError>;
+    fn key_sources(&self, namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError>;
 }
 
 /// A [`NamespaceKeySources`] that hands every namespace the in-process fixture
@@ -130,10 +137,7 @@ pub trait NamespaceKeySources: Send + Sync {
 pub struct FixtureKeySources;
 
 impl NamespaceKeySources for FixtureKeySources {
-    fn key_sources(
-        &self,
-        _namespace: brain_core::NamespaceId,
-    ) -> Result<NamespaceKeys, NamespaceKeyError> {
+    fn key_sources(&self, _namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
         Ok(NamespaceKeys {
             entity: Arc::new(brain_metadata::tables::entity_mention::MintingFixtureKeys::new()),
             space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
@@ -320,17 +324,27 @@ impl NamespaceStores {
         // never given another namespace's sources and never given invented
         // ones.
         if let Some(factory) = self.keys.as_deref() {
-            match factory.key_sources(namespace) {
-                Ok(keys) => {
-                    db.set_entity_keys(keys.entity);
-                    db.set_space_keys(keys.space);
-                }
-                Err(error) => {
+            match self.namespace_name(namespace) {
+                Some(name) => match factory.key_sources(&name) {
+                    Ok(keys) => {
+                        db.set_entity_keys(keys.entity);
+                        db.set_space_keys(keys.space);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            namespace = %name,
+                            %error,
+                            "namespace store opened with no key sources; every entity write and \
+                             every space provisioning in it will refuse",
+                        );
+                    }
+                },
+                None => {
                     tracing::error!(
                         namespace = namespace.raw(),
-                        %error,
-                        "namespace store opened with no key sources; every entity write and \
-                         every space provisioning in it will refuse",
+                        "this namespace has no registry row, so there is no name to address its \
+                         key material by; the store opens keyless and refuses every entity \
+                         write and every space provisioning",
                     );
                 }
             }
@@ -347,6 +361,19 @@ impl NamespaceStores {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(Arc::clone(map.entry(namespace).or_insert(handle)))
+    }
+
+    /// The tenant name the shard's registry interned this namespace under.
+    ///
+    /// Key material is addressed by this name, because it is unique across the
+    /// deployment while the interned id is allocated per shard and repeats in
+    /// every other one. `None` for an id with no registry row: a tenant with
+    /// no name has no key material, and its store opens keyless.
+    fn namespace_name(&self, namespace: brain_core::NamespaceId) -> Option<String> {
+        let rtxn = self.shared.read_txn().ok()?;
+        brain_metadata::namespace::namespace_name(&rtxn, namespace)
+            .ok()
+            .flatten()
     }
 
     /// The shard-level store: the namespace registry and anything else that
@@ -683,20 +710,42 @@ mod namespace_stores_tests {
     use super::*;
     use brain_core::NamespaceId;
 
+    /// A shard holding one interned tenant per name, with that tenant's
+    /// directories on disk.
+    ///
     /// Returns the guard alongside the handle: redb holds the file open, so the
-    /// `TempDir` must outlive the store rather than being leaked.
+    /// `TempDir` must outlive the store rather than being leaked. The ids come
+    /// back because the registry allocates them, and a tenant without a
+    /// registry row has no name to address key material by.
     ///
     /// Keyless, as a resolver with no factory attached is. The key-source tests
     /// below attach one.
-    fn shard(namespaces: &[u32]) -> (tempfile::TempDir, NamespaceStores, SharedMetadataDb) {
+    fn shard(
+        names: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        NamespaceStores,
+        SharedMetadataDb,
+        Vec<NamespaceId>,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let shared = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).expect("open"));
-        for id in namespaces {
-            brain_storage::ensure_namespace_dirs(dir.path(), NamespaceId::from(*id))
-                .expect("ns dirs");
+        let mut ids = Vec::with_capacity(names.len());
+        {
+            let wtxn = shared.write_txn().expect("registry txn");
+            for name in names {
+                ids.push(
+                    brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
+                        .expect("intern"),
+                );
+            }
+            wtxn.commit().expect("registry commit");
+        }
+        for id in &ids {
+            brain_storage::ensure_namespace_dirs(dir.path(), *id).expect("ns dirs");
         }
         let stores = NamespaceStores::new(Arc::clone(&shared), dir.path().to_path_buf());
-        (dir, stores, shared)
+        (dir, stores, shared, ids)
     }
 
     /// Every write in a namespace store seals under that store's key sources,
@@ -706,9 +755,9 @@ mod namespace_stores_tests {
     /// an entity into.
     #[test]
     fn a_namespace_store_is_opened_with_both_halves_of_its_key_tree_attached() {
-        let (_dir, stores, _shared) = shard(&[1]);
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
         let stores = stores.with_key_sources(Arc::new(FixtureKeySources));
-        let store = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
             store.entity_keys().is_ok(),
@@ -730,9 +779,9 @@ mod namespace_stores_tests {
     /// it was writing.
     #[test]
     fn a_store_opened_without_key_sources_refuses_every_write() {
-        let (_dir, stores, _shared) = shard(&[1]);
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
         assert!(!stores.has_key_sources());
-        let store = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let store = stores.get(ids[0]).expect("open acme");
 
         assert!(
             store.entity_keys().is_err(),
@@ -744,36 +793,33 @@ mod namespace_stores_tests {
         );
     }
 
-    /// Key sources are resolved per namespace, so one tenant's store is never
-    /// handed another tenant's sources. Asserted on the resolver being asked
-    /// once per namespace with that namespace's own id.
+    /// Key sources are resolved per namespace under the tenant's NAME, so one
+    /// tenant's store is never handed another tenant's sources — including a
+    /// tenant on another shard holding the same interned id.
     #[test]
-    fn each_namespace_is_keyed_under_its_own_id() {
+    fn each_namespace_is_keyed_under_its_own_name() {
         #[derive(Debug, Default)]
         struct Recording {
-            asked: std::sync::Mutex<Vec<u32>>,
+            asked: std::sync::Mutex<Vec<String>>,
         }
         impl NamespaceKeySources for Recording {
-            fn key_sources(
-                &self,
-                namespace: NamespaceId,
-            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            fn key_sources(&self, namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
                 self.asked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(namespace.raw());
+                    .push(namespace.to_string());
                 FixtureKeySources.key_sources(namespace)
             }
         }
 
-        let (_dir, stores, _shared) = shard(&[1, 2]);
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
         let recorder = Arc::new(Recording::default());
         let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
 
-        let _ = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
-        let _ = stores.get(NamespaceId::from(2u32)).expect("open ns 2");
+        let _ = stores.get(ids[0]).expect("open acme");
+        let _ = stores.get(ids[1]).expect("open globex");
         // Cached, so no second ask.
-        let _ = stores.get(NamespaceId::from(1u32)).expect("reopen ns 1");
+        let _ = stores.get(ids[0]).expect("reopen acme");
 
         let asked = recorder
             .asked
@@ -782,9 +828,53 @@ mod namespace_stores_tests {
             .clone();
         assert_eq!(
             asked,
-            vec![1, 2],
-            "one ask per namespace, each under its own id"
+            vec!["acme".to_string(), "globex".to_string()],
+            "one ask per namespace, each under its own name"
         );
+    }
+
+    /// A namespace the registry cannot name is keyed by nothing.
+    ///
+    /// The interned id is allocated per shard and repeats in every other one,
+    /// so it never addresses deployment-wide key material. A store whose
+    /// tenant has no registry row therefore opens keyless and refuses.
+    #[test]
+    fn a_namespace_with_no_registry_row_is_never_keyed() {
+        #[derive(Debug, Default)]
+        struct Recording {
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+        impl NamespaceKeySources for Recording {
+            fn key_sources(&self, namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(namespace.to_string());
+                FixtureKeySources.key_sources(namespace)
+            }
+        }
+
+        let (_dir, stores, _shared, _ids) = shard(&["acme"]);
+        let recorder = Arc::new(Recording::default());
+        let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
+
+        let store = stores
+            .get(NamespaceId::from(4_242u32))
+            .expect("the store still opens");
+
+        assert!(
+            recorder
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "an unnamed namespace must not reach the key factory at all"
+        );
+        assert!(store.entity_keys().is_err());
+        assert!(store
+            .space_keys()
+            .mint_space_key("4242", "default")
+            .is_err());
     }
 
     /// A factory that cannot produce a namespace's sources leaves the store
@@ -795,10 +885,7 @@ mod namespace_stores_tests {
         #[derive(Debug)]
         struct Unavailable;
         impl NamespaceKeySources for Unavailable {
-            fn key_sources(
-                &self,
-                namespace: NamespaceId,
-            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            fn key_sources(&self, namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
                 Err(NamespaceKeyError::new(
                     namespace,
                     "no keystore in this test",
@@ -806,11 +893,9 @@ mod namespace_stores_tests {
             }
         }
 
-        let (_dir, stores, _shared) = shard(&[1]);
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
         let stores = stores.with_key_sources(Arc::new(Unavailable));
-        let store = stores
-            .get(NamespaceId::from(1u32))
-            .expect("the store still opens");
+        let store = stores.get(ids[0]).expect("the store still opens");
 
         assert!(store.entity_keys().is_err());
         assert!(store.space_keys().mint_space_key("1", "default").is_err());
@@ -821,9 +906,9 @@ mod namespace_stores_tests {
     /// every tenant-scoped read in the tree is reading a shared store.
     #[test]
     fn two_namespaces_resolve_to_two_different_databases() {
-        let (_dir, stores, _shared) = shard(&[1, 2]);
-        let one = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
-        let two = stores.get(NamespaceId::from(2u32)).expect("open ns 2");
+        let (_dir, stores, _shared, ids) = shard(&["acme", "globex"]);
+        let one = stores.get(ids[0]).expect("open acme");
+        let two = stores.get(ids[1]).expect("open globex");
         assert!(
             !Arc::ptr_eq(&one, &two),
             "two namespaces must not share one database"
@@ -835,9 +920,9 @@ mod namespace_stores_tests {
     /// opening the file again — redb would refuse the second open.
     #[test]
     fn resolving_a_namespace_twice_reuses_the_open_database() {
-        let (_dir, stores, _shared) = shard(&[1]);
-        let first = stores.get(NamespaceId::from(1u32)).expect("open");
-        let second = stores.get(NamespaceId::from(1u32)).expect("reopen");
+        let (_dir, stores, _shared, ids) = shard(&["acme"]);
+        let first = stores.get(ids[0]).expect("open");
+        let second = stores.get(ids[0]).expect("reopen");
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -845,8 +930,8 @@ mod namespace_stores_tests {
     /// holds the registry, which cannot live inside the thing it resolves.
     #[test]
     fn the_shared_store_is_not_any_namespaces_store() {
-        let (_dir, stores, shared) = shard(&[1]);
-        let tenant = stores.get(NamespaceId::from(1u32)).expect("open");
+        let (_dir, stores, shared, ids) = shard(&["acme"]);
+        let tenant = stores.get(ids[0]).expect("open");
         assert!(Arc::ptr_eq(stores.shared(), &shared));
         assert!(!Arc::ptr_eq(&tenant, &shared));
     }
@@ -854,7 +939,7 @@ mod namespace_stores_tests {
     /// A sweep visits every namespace on disk.
     #[test]
     fn a_sweep_visits_every_namespace() {
-        let (_dir, stores, shared) = shard(&[1, 2, 7]);
+        let (_dir, stores, shared, _ids) = shard(&["acme", "globex", "initech"]);
         let targets = stores.sweep_targets();
         assert_eq!(targets.len(), 3, "one target per namespace directory");
         for target in &targets {
@@ -871,8 +956,8 @@ mod namespace_stores_tests {
     /// of someone else's database, not refusing an unknown id.
     #[test]
     fn an_unseen_namespace_gets_its_own_store_not_someone_elses() {
-        let (_dir, stores, shared) = shard(&[1]);
-        let known = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let (_dir, stores, shared, ids) = shard(&["acme"]);
+        let known = stores.get(ids[0]).expect("open acme");
         let unseen = stores
             .get(NamespaceId::from(u32::MAX))
             .expect("an authenticated namespace always has a store");

@@ -113,6 +113,23 @@ fn store_for(stores: &NamespaceStores, namespace: u32) -> Arc<MetadataDb> {
         .expect("open namespace store")
 }
 
+/// Intern `name` in the shard registry and return the id allocated to it.
+///
+/// Key material is addressed by the namespace NAME, so a namespace with no
+/// registry row opens keyless and no sealed payload in it opens. Call it before
+/// `store_for`: the resolver caches each database it opens, and a store opened
+/// keyless stays keyless.
+///
+/// One name is one namespace. Two tenants need two names.
+fn intern_namespace(stores: &NamespaceStores, name: &str) -> u32 {
+    let wtxn = stores.shared().write_txn().expect("registry txn");
+    let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
+        .expect("intern namespace")
+        .raw();
+    wtxn.commit().expect("registry commit");
+    id
+}
+
 /// Empty `SpaceVectorSource`: the single-space lanes resolve vectors from the
 /// live redb artifact store, never from the arena (whose mmap holds only
 /// WAL-recovered vectors, so it is empty for same-run encodes). This mock
@@ -2422,7 +2439,7 @@ fn vector_for_resolves_the_store_from_the_ids_own_namespace() {
     // file. A different vector is planted for the SAME id in the shard store;
     // reading that one would be a cross-store answer with no error.
     let (_dir, stores, _system) = fresh_metadata();
-    let namespace = 7u32;
+    let namespace = intern_namespace(&stores, "vector-owner");
     let id = MemoryId::pack(namespace, 1, 0);
     let owner = store_for(&stores, namespace);
     {
@@ -2459,8 +2476,12 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
     // other's.
     let (_dir, stores, _system) = fresh_metadata();
     let space = SpaceId::new();
-    let left = 7u32;
-    let right = 9u32;
+    let left = intern_namespace(&stores, "left-tenant");
+    let right = intern_namespace(&stores, "right-tenant");
+    assert_ne!(
+        left, right,
+        "two tenants, or one namespace folds both graphs into one and the wall proves nothing",
+    );
     let left_store = store_for(&stores, left);
     let right_store = store_for(&stores, right);
     // Above the exact-scan cap, so the query routes to the space's own graph

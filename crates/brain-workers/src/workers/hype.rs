@@ -984,6 +984,41 @@ mod tests {
         }
     }
 
+    /// Holds one tenant's credential and nothing else. A generation that reaches
+    /// any other namespace resolves Missing, which is what a tenant's key being
+    /// asked for under the system namespace looks like in production.
+    struct TenantOnlyResolver {
+        namespace: &'static str,
+    }
+
+    impl brain_llm::LlmCredentialResolver for TenantOnlyResolver {
+        fn client_for<'a>(
+            &'a self,
+            namespace: &'a str,
+            _preferred_model: Option<&'a str>,
+        ) -> brain_llm::CredentialFuture<'a> {
+            let serves = namespace == self.namespace;
+            Box::pin(async move {
+                if serves {
+                    brain_llm::CredentialOutcome::Ready(brain_llm::ResolvedCredential {
+                        client: Arc::new(QuestionClient) as Arc<dyn LlmClient>,
+                        scope: brain_llm::CredentialScope::HOUSE,
+                    })
+                } else {
+                    brain_llm::CredentialOutcome::Missing
+                }
+            })
+        }
+
+        fn can_serve(&self, namespace: &str, _preferred_model: Option<&str>) -> Option<bool> {
+            Some(namespace == self.namespace)
+        }
+
+        fn missing_reason(&self, namespace: &str) -> String {
+            format!("namespace `{namespace}` has no LLM provider credential")
+        }
+    }
+
     struct QuestionEmbedder;
 
     impl Dispatcher for QuestionEmbedder {
@@ -1070,6 +1105,68 @@ mod tests {
             1,
         );
         (generator, stores, dir)
+    }
+
+    /// A generator whose only credential belongs to `tenant`.
+    fn generator_for_tenant_only(
+        tenant: &'static str,
+    ) -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let shard: brain_planner::SharedMetadataDb =
+            Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
+            Arc::new(brain_planner::executor::context::FixtureKeySources),
+        );
+        let cache = Arc::new(Mutex::new(
+            LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
+        ));
+        let index = Arc::new(RwLock::new(
+            HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+        ));
+        let (text_dispatcher, text_receiver) =
+            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+        let _ = &text_receiver;
+        let generator = HypeGenerator::new(
+            Arc::new(TenantOnlyResolver { namespace: tenant }),
+            Arc::new(QuestionEmbedder),
+            index,
+            stores.clone(),
+            Arc::new(text_dispatcher),
+            cache,
+            1,
+        );
+        (generator, stores, dir)
+    }
+
+    /// A generation is billed to the namespace it is handed, and to no other.
+    /// The tenant's namespace resolves the tenant's credential; the system
+    /// namespace resolves nothing and the stage reports why.
+    #[tokio::test]
+    async fn generation_resolves_the_credential_of_the_namespace_it_is_handed() {
+        let (generator, _stores, _dir) = generator_for_tenant_only("support_copilot");
+        let memory_id = MemoryId::from_be_bytes([31; 16]);
+        let text = "Caroline moved to Lisbon in 2019.";
+
+        let served = generator
+            .generate_for("support_copilot", memory_id, text, "facts")
+            .await;
+        assert!(
+            !served.failed(),
+            "the tenant's own namespace resolves the tenant's credential: {:?}",
+            served.failure,
+        );
+        assert!(served.questions_written > 0);
+
+        let refused = generator
+            .generate_for("brain", MemoryId::from_be_bytes([32; 16]), text, "facts")
+            .await;
+        let reason = refused
+            .failure
+            .expect("the system namespace holds no credential");
+        assert!(
+            reason.contains("brain"),
+            "the refusal names the namespace that was asked for: {reason}",
+        );
     }
 
     fn seed_invalid_memory_kind(metadata: &MetadataDb, memory_id: MemoryId) {

@@ -3478,6 +3478,24 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let metadata: Arc<MetadataDb> =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
+        // Key material is addressed by the namespace NAME, so a namespace with
+        // no registry row opens keyless and seals nothing. The caller is the
+        // system tenant, whose row every store carries; the foreign tenant is
+        // interned under its own name and holds the id the registry allocates
+        // it.
+        let foreign_ns = {
+            let wtxn = metadata.write_txn().unwrap();
+            let id =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "bob-tenant", 1).unwrap();
+            wtxn.commit().unwrap();
+            id
+        };
+        assert_ne!(
+            foreign_ns,
+            NamespaceId::SYSTEM,
+            "the foreign tenant must be a second namespace, or the wall is between a space \
+             and itself",
+        );
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(ZeroDispatcher) as Arc<dyn brain_embed::Dispatcher>,
@@ -3500,7 +3518,7 @@ mod tests {
         // then looks like it holds for a reason it does not.
         for (ns, space, mid, body) in [
             (NamespaceId::SYSTEM, space_a, mid_a, "alice private note"),
-            (NamespaceId::from(2u32), space_b, mid_b, "bob private note"),
+            (foreign_ns, space_b, mid_b, "bob private note"),
         ] {
             let store = crate::test_support::tenant_store_for(&ctx, ns);
             let wtxn = store.write_txn().unwrap();

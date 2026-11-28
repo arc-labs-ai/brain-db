@@ -189,9 +189,9 @@ impl Slice {
 /// Clusters smaller than `min_cluster_size` are dropped. Order within / across
 /// returned clusters is unspecified.
 ///
-/// Hands the thread back to the shard's other task queues every
-/// [`CLUSTER_SLICE`] of work, so a bucket of any size delays a foreground
-/// request by at most one slice. Must run on a glommio executor.
+/// Hands the thread back to the shard's other task queues every 2 ms of
+/// work, so a bucket of any size delays a foreground request by at most
+/// that long. Must run on a glommio executor.
 #[allow(clippy::needless_range_loop)] // i + j indexing is clearer here than enumerate
 #[must_use]
 pub async fn cluster_by_similarity(
