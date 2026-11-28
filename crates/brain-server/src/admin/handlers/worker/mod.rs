@@ -8,8 +8,9 @@
 //!   without restarting the shard. `start` resumes a paused worker
 //!   (and kicks the wake channel so the next cycle runs without
 //!   waiting out the current sleep). `run-now` triggers a single
-//!   immediate cycle. All three refuse the four [`C0_WORKERS`] with
-//!   `403`, and an unregistered name with `400`.
+//!   immediate cycle. All three refuse the four always-on C0 workers —
+//!   `extractor`, `forget_cascade`, `schema_migration` and
+//!   `statement_embed` — with `403`, and an unregistered name with `400`.
 
 mod control;
 mod list;

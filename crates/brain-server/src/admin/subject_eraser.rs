@@ -135,7 +135,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let sources = self.keys()?;
         let keys = sources
-            .erasure_keys(store.id)
+            .erasure_keys(namespace)
             .map_err(|e| failed("keystore", e))?;
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
@@ -163,7 +163,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let keys = self
             .keys()?
-            .erasure_keys(store.id)
+            .erasure_keys(namespace)
             .map_err(|e| failed("keystore", e))?;
         let wtxn = store
             .db

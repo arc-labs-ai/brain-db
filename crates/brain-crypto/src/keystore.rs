@@ -129,11 +129,11 @@ pub const DATA_KEY_LEN: usize = 32;
 /// Version of the state-file layout. A file carrying any other value is not
 /// read.
 ///
-/// Bumped to 3 when [`Binding`] gained its structural tag: the tag is part of
-/// the AEAD associated data of every space-key slot and every wrapped key, so
-/// no format-2 slot opens under this build. A format-2 file is refused rather
-/// than migrated — there is nothing to migrate to, because the key material
-/// in it cannot be read in order to be re-sealed.
+/// [`Binding`]'s structural tag is part of the AEAD associated data of every
+/// space-key slot and every wrapped key, so a file written under a different
+/// layout does not open. Such a file is refused rather than migrated: there is
+/// nothing to migrate to, because the key material in it cannot be read in
+/// order to be re-sealed.
 const STATE_FORMAT: u32 = 1;
 
 /// The payload class of a space key's own slot, sealed under the deployment
@@ -538,8 +538,8 @@ pub enum KeystoreError {
         current: u32,
     },
 
-    /// A wrapping chain did not reach a space key within [`MAX_WRAP_DEPTH`]
-    /// levels, which is a corrupt or cyclic state file rather than a key.
+    /// A wrapping chain did not reach a space key within eight levels, which
+    /// is a corrupt or cyclic state file rather than a key.
     #[error("the wrapping chain for data key {key_id} does not reach a space key")]
     WrapChainUnrooted { key_id: KeyId },
 
