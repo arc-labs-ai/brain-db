@@ -127,7 +127,7 @@ struct SubjectsKeySource(Vec<brain_metadata::tables::entity_mention::SubjectId>)
 impl brain_planner::executor::context::NamespaceKeySources for SubjectsKeySource {
     fn key_sources(
         &self,
-        _namespace: &str,
+        _namespace: &brain_storage::NamespacePaths,
     ) -> Result<
         brain_planner::executor::context::NamespaceKeys,
         brain_planner::executor::context::NamespaceKeyError,

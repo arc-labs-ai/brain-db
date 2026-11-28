@@ -373,8 +373,16 @@ redb layout / wire protocol are made in place without shims.
 ## Backup
 
 Everything durable lives in the two volumes: `brain-data` (WAL, arena, redb
-metadata and the `keystore/` key tree) and `brain-destruction-log`. Take both
-in the same stop window and restore them as a pair. A keystore opens only at
+metadata, `namespaces.catalog`, and each namespace's own `keystore/` key tree
+inside its directory) and `brain-destruction-log`. Take both in the same stop
+window and restore them as a pair.
+
+`namespaces.catalog` is load-bearing, not a cache. It is the only record of
+which directory holds which namespace: `metadata.redb` says which namespaces
+exist and what they are called, but carries no storage address, so a catalog
+restored without its shard — or lost — orphans every namespace directory on
+it. Boot refuses in that case rather than rebuilding over a populated `ns/`,
+so the failure is loud; it is still a restore nobody can complete. A keystore opens only at
 its own log's head: one restored beside a log from another moment is either
 behind that head or holds a destruction the log does not carry, and both are
 refusals to open, not repairs:

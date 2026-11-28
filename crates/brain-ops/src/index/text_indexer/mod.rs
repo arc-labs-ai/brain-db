@@ -35,8 +35,9 @@ pub use statement::{StatementTextDispatcher, StatementTextOp};
 
 /// Resolves a namespace's lexical index directories through the shard's
 /// storage layout. A namespace's lexical index directories sit inside that
-/// namespace's own store directory, and `brain_storage`'s layout is the single
-/// definition of where. Two namespaces never resolve to one directory.
+/// namespace's own store directory — the one named by the address the shard's
+/// `namespaces.catalog` holds for it — and `brain_storage`'s layout is the
+/// single definition of where. Two namespaces never resolve to one directory.
 #[derive(Debug, Clone)]
 pub struct ShardLexicalDirs {
     shard_root: std::path::PathBuf,
@@ -62,10 +63,37 @@ impl brain_index::LexicalDirs for ShardLexicalDirs {
         namespace: brain_core::NamespaceId,
         scope: brain_index::LexicalScope,
     ) -> std::path::PathBuf {
-        let paths = brain_storage::NamespacePaths::at(&self.shard_root, namespace);
-        match scope {
-            brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
-            brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+        match brain_storage::NamespacePaths::resolve(&self.shard_root, namespace) {
+            Ok(paths) => match scope {
+                brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
+                brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+            },
+            Err(error) => {
+                tracing::error!(
+                    namespace = namespace.raw(),
+                    %error,
+                    "this namespace's storage address is unreadable, so its lexical index has \
+                     no directory; this pass writes under a reserved name nothing reads",
+                );
+                // A reserved component no address can ever spell: an address is
+                // 36 characters of lowercase hexadecimal and hyphens and never
+                // begins with `.`. A pass taken while the catalog is unreadable
+                // therefore cannot put one namespace's postings in another's
+                // directory. A lexical index is rebuildable; a neighbour's
+                // postings inside it would not be.
+                let unaddressed = self
+                    .shard_root
+                    .join(brain_storage::NS_DIR)
+                    .join(format!(".unaddressed-{}", namespace.raw()));
+                match scope {
+                    brain_index::LexicalScope::MemoryText => {
+                        unaddressed.join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR)
+                    }
+                    brain_index::LexicalScope::StatementText => {
+                        unaddressed.join(brain_storage::layout::STATEMENTS_TANTIVY_DIR)
+                    }
+                }
+            }
         }
     }
 }

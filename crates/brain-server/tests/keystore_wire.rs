@@ -146,8 +146,10 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     let data_dir = tempfile::tempdir().expect("tmp");
     let server = start_with_real_keystore(data_dir.path()).await;
 
-    // The keystore and its destruction-log replica are where the config named
-    // them, and the signing seed was created beside the keys it signs for.
+    // The destruction-log replica is where the config named it, and the
+    // signing seed was created beside the keys it signs for. The keystore
+    // FILES are not here: each namespace's two sit inside that namespace's own
+    // directory on the shard that owns it.
     assert!(data_dir.path().join("keystore").is_dir());
     assert!(data_dir.path().join("destruction-log").is_dir());
     assert!(data_dir
@@ -223,25 +225,34 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         "a memory write on real key material must land: {resp:?}"
     );
 
-    // The namespace the writes landed in has a keystore of its own, holding
-    // both halves of the key tree: the entity graph's own scope, minted when
-    // the namespace's key material was first resolved, and the space keys the
-    // registry mints as spaces come into being.
-    let ns_dirs: Vec<_> = std::fs::read_dir(data_dir.path().join("keystore"))
-        .expect("keystore dir")
-        .flatten()
-        .filter(|e| e.path().is_dir())
+    // The namespace the writes landed in has a keystore of its own, INSIDE its
+    // own directory, holding both halves of the key tree: the entity graph's
+    // own scope, minted when the namespace's key material was first resolved,
+    // and the space keys the registry mints as spaces come into being. The
+    // shard's catalog is what names those directories — a directory is named
+    // by the namespace's address, which is unique across the deployment and
+    // does not change when the tenant is renamed.
+    let shard_root = data_dir.path().join("0");
+    let namespaces: Vec<_> = brain_storage::load_catalog(&shard_root)
+        .expect("the shard catalog names every namespace directory")
+        .into_iter()
+        .map(|entry| brain_storage::NamespacePaths::at(&shard_root, entry.uuid))
+        .filter(|paths| paths.root().is_dir())
         .collect();
     assert!(
-        !ns_dirs.is_empty(),
-        "a namespace that was written to has a keystore of its own"
+        !namespaces.is_empty(),
+        "a namespace that was written to has a directory of its own"
     );
-    for d in &ns_dirs {
+    for ns in &namespaces {
         assert!(
-            d.path().join("entity.keystore").is_file(),
-            "every namespace whose key material was resolved has its entity key tree \
-             on disk, because that scope's key is minted when it is resolved: {:?}",
-            d.path()
+            ns.entity_keystore().is_file(),
+            "every namespace whose key material was resolved has its entity key tree inside \
+             its own directory, because that scope's key is minted when it is resolved: {}",
+            ns.root().display()
+        );
+        assert!(
+            ns.entity_keystore().starts_with(ns.root()),
+            "and it is reachable from that one directory and nowhere else"
         );
     }
     // The space-key file appears when a space key is first minted, so it is
@@ -249,9 +260,7 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     // namespace that was merely resolved — a background sweep resolving every
     // namespace must not mint a space key in one.
     assert!(
-        ns_dirs
-            .iter()
-            .any(|d| d.path().join("spaces.keystore").is_file()),
+        namespaces.iter().any(|ns| ns.spaces_keystore().is_file()),
         "the memory write minted a space key through the real keystore"
     );
 

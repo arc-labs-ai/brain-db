@@ -222,7 +222,9 @@ fn read_pipeline_audit_after_stop(
     shard_root: &std::path::Path,
     memory_id: brain_core::MemoryId,
 ) -> Option<ExtractorPipelineAuditEntry> {
-    let path = NamespacePaths::at(shard_root, memory_id.namespace()).metadata_db();
+    let path = NamespacePaths::resolve(shard_root, memory_id.namespace())
+        .expect("namespace address")
+        .metadata_db();
     let db = MetadataDb::open(&path).expect("open the memory's namespace store after stop");
     let rtxn = db.read_txn().expect("read_txn");
     pipeline_audit_entry(&rtxn, memory_id).expect("pipeline_audit_entry")

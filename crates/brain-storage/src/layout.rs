@@ -15,11 +15,27 @@
 //!   entity.hnsw                (typed-graph — file)
 //!   statement.hnsw             (typed-graph — file)
 //!   llm_cache.redb             (typed-graph — file)
-//!   ns/<id>/metadata.redb      (typed-graph — file, per namespace)
-//!   ns/<id>/aids.cache         (typed-graph — file, per namespace)
-//!   ns/<id>/statements.tantivy/   (typed-graph — directory, per namespace)
-//!   ns/<id>/memory_text.tantivy/  (typed-graph — directory, per namespace)
+//!   namespaces.catalog         (the id→address map every ns/ name comes from)
+//!   ns/<uuid>/metadata.redb       (typed-graph — file, per namespace)
+//!   ns/<uuid>/aids.cache          (typed-graph — file, per namespace)
+//!   ns/<uuid>/statements.tantivy/   (typed-graph — directory, per namespace)
+//!   ns/<uuid>/memory_text.tantivy/  (typed-graph — directory, per namespace)
+//!   ns/<uuid>/keystore/entity.keystore  (per namespace — the entity key tree)
+//!   ns/<uuid>/keystore/spaces.keystore  (per namespace — every space key)
 //! ```
+//!
+//! **A namespace is one directory, named by its deployment-unique address.**
+//! The interned [`brain_core::NamespaceId`] cannot name it: every shard
+//! allocates ids from its own registry starting at `1`, so two shards' first
+//! tenants would land on one name. The address is a
+//! [`crate::namespace_catalog::NamespaceUuid`] allocated once and recorded in
+//! `namespaces.catalog`, so a namespace's rows, its lexical indexes and its
+//! key material are reachable from one place and a rename moves none of them.
+//!
+//! The destruction-log replica is deliberately NOT here. The engine's only
+//! right on that log is append, and a record in it must not be removable by
+//! the party it is a proof against, so it lives on storage the engine cannot
+//! delete from — keyed by the same address, so a rename cannot orphan it.
 //!
 //! Files are created by their owning module on first use (HNSW on
 //! first insert, tantivy on first index write, redb on `open`). This
@@ -30,6 +46,8 @@
 //! literal strings and must match them.
 
 use std::path::{Path, PathBuf};
+
+use crate::namespace_catalog::{resolve_or_allocate, NamespaceCatalogError, NamespaceUuid};
 
 // ---------------------------------------------------------------------------
 // Substrate names.
@@ -52,7 +70,8 @@ pub const WAL_DIR: &str = "wal";
 /// `ns/` — the parent of every namespace's store directory.
 pub const NS_DIR: &str = "ns";
 
-/// `namespaces.catalog` — the shard's record of which namespaces it holds.
+/// `namespaces.catalog` — the shard's record of which namespaces it holds and
+/// what each one's directory is called.
 pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
 
 // ---------------------------------------------------------------------------
@@ -83,6 +102,22 @@ pub const MEMORY_TEXT_TANTIVY_DIR: &str = "memory_text.tantivy";
 
 /// `llm_cache.redb` — separate redb file for LLM extractor cache.
 pub const LLM_CACHE_DB_FILE: &str = "llm_cache.redb";
+
+/// `keystore/` — one namespace's key material, inside the namespace's own
+/// directory.
+///
+/// The keys that seal a namespace's rows sit beside those rows, under the same
+/// address, so a namespace is one self-contained directory: nothing about
+/// reaching its key material depends on what the namespace is called.
+pub const KEYSTORE_DIR: &str = "keystore";
+
+/// `keystore/entity.keystore` — the entity graph's key tree for one
+/// namespace, under the reserved entity scope.
+pub const ENTITY_KEYSTORE_FILE: &str = "entity.keystore";
+
+/// `keystore/spaces.keystore` — every space key in one namespace, so a purge
+/// can destroy one space's key and no other.
+pub const SPACES_KEYSTORE_FILE: &str = "spaces.keystore";
 
 /// `aids.cache` — the retrieval aids, beside the row store they were taken
 /// out of.
@@ -155,10 +190,18 @@ impl ShardPaths {
         self.root.join(NAMESPACE_CATALOG_FILE)
     }
 
-    #[must_use]
-    /// The typed paths owned by one namespace.
-    pub fn namespace(&self, namespace: brain_core::NamespaceId) -> NamespacePaths {
-        NamespacePaths::at(&self.root, namespace)
+    /// The typed paths owned by one namespace, resolving its directory's
+    /// address through the catalog.
+    ///
+    /// # Errors
+    /// Any failure reading or writing `namespaces.catalog`. A namespace whose
+    /// address cannot be read has no directory, and this refuses rather than
+    /// naming one by the interned id, which repeats on every other shard.
+    pub fn namespace(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<NamespacePaths, NamespaceCatalogError> {
+        NamespacePaths::resolve(&self.root, namespace)
     }
 
     // ---- typed-graph phases ----
@@ -195,34 +238,63 @@ pub fn aids_cache_beside(metadata_db: &Path) -> PathBuf {
         .join(AIDS_CACHE_FILE)
 }
 
-/// Typed view of one namespace's store directory inside a shard.
+/// Typed view of one namespace's directory inside a shard.
 ///
-/// Every store a namespace owns resolves through here, so no caller can
-/// address a store at the shard root and have two namespaces land on the
-/// same file. `metadata.redb` is the authoritative one; the arena, the two
-/// tantivy indexes and the HNSW files are derived from it.
+/// Every store a namespace owns resolves through here — its rows, its lexical
+/// indexes, its retrieval aids and its key material — so no caller can address
+/// a store at the shard root and have two namespaces land on the same file.
+/// `metadata.redb` is the authoritative one; the arena, the two tantivy
+/// indexes and the HNSW files are derived from it.
+///
+/// The directory is named by the namespace's address, never by its interned
+/// id and never by its name: the id repeats on every shard, and a name can be
+/// changed.
 #[derive(Debug, Clone)]
 pub struct NamespacePaths {
     /// The namespace's store directory.
     pub root: PathBuf,
+    /// The address that names it.
+    uuid: NamespaceUuid,
 }
 
 impl NamespacePaths {
-    /// The store directory a namespace owns inside `shard_root`.
+    /// The directory the namespace at `uuid` owns inside `shard_root`.
     #[must_use]
-    pub fn at(shard_root: impl AsRef<Path>, namespace: brain_core::NamespaceId) -> Self {
+    pub fn at(shard_root: impl AsRef<Path>, uuid: NamespaceUuid) -> Self {
         Self {
-            root: shard_root
-                .as_ref()
-                .join(NS_DIR)
-                .join(namespace.raw().to_string()),
+            root: shard_root.as_ref().join(NS_DIR).join(uuid.to_string()),
+            uuid,
         }
+    }
+
+    /// The directory `namespace` owns inside `shard_root`, resolving its
+    /// address through the shard's catalog and allocating one when the
+    /// namespace has never had a directory.
+    ///
+    /// # Errors
+    /// Any failure reading or writing `namespaces.catalog`.
+    pub fn resolve(
+        shard_root: impl AsRef<Path>,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Self, NamespaceCatalogError> {
+        let shard_root = shard_root.as_ref();
+        Ok(Self::at(
+            shard_root,
+            resolve_or_allocate(shard_root, namespace)?,
+        ))
     }
 
     /// The namespace's store directory.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The address this namespace's directory, keystore and destruction-log
+    /// chain are all named by.
+    #[must_use]
+    pub fn uuid(&self) -> NamespaceUuid {
+        self.uuid
     }
 
     #[must_use]
@@ -271,6 +343,24 @@ impl NamespacePaths {
     /// The namespace's retrieval-aid cache, beside its row store.
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
+    }
+
+    #[must_use]
+    /// The directory holding this namespace's key material.
+    pub fn keystore_dir(&self) -> PathBuf {
+        self.root.join(KEYSTORE_DIR)
+    }
+
+    #[must_use]
+    /// The entity graph's key tree for this namespace.
+    pub fn entity_keystore(&self) -> PathBuf {
+        self.keystore_dir().join(ENTITY_KEYSTORE_FILE)
+    }
+
+    #[must_use]
+    /// Every space key in this namespace.
+    pub fn spaces_keystore(&self) -> PathBuf {
+        self.keystore_dir().join(SPACES_KEYSTORE_FILE)
     }
 }
 
@@ -343,19 +433,32 @@ pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create the directories one namespace's stores need: its own directory
-/// and the two tantivy index directories inside it. Idempotent.
+/// Create the directories one namespace's stores need: its own directory, the
+/// two tantivy index directories and the keystore directory inside it.
+/// Idempotent.
+///
+/// Resolves the namespace's address through the shard catalog, allocating one
+/// if the namespace has never had a directory — which is the one moment a
+/// namespace's directory comes into being.
 ///
 /// The files (`metadata.redb`, `arena.bin`, the HNSW snapshots,
-/// `llm_cache.redb`) are created by their owning module on first use.
+/// `llm_cache.redb`, the two keystores) are created by their owning module on
+/// first use.
 pub fn ensure_namespace_dirs(
     shard_root: &Path,
     namespace: brain_core::NamespaceId,
 ) -> std::io::Result<()> {
-    let p = NamespacePaths::at(shard_root, namespace);
-    std::fs::create_dir_all(p.root())?;
-    std::fs::create_dir_all(p.memory_text_tantivy())?;
-    std::fs::create_dir_all(p.statements_tantivy())?;
+    let p = NamespacePaths::resolve(shard_root, namespace).map_err(std::io::Error::other)?;
+    ensure_namespace_dirs_at(&p)
+}
+
+/// [`ensure_namespace_dirs`] for a caller that has already resolved the
+/// namespace's address, so the catalog is not read twice.
+pub fn ensure_namespace_dirs_at(paths: &NamespacePaths) -> std::io::Result<()> {
+    std::fs::create_dir_all(paths.root())?;
+    std::fs::create_dir_all(paths.memory_text_tantivy())?;
+    std::fs::create_dir_all(paths.statements_tantivy())?;
+    std::fs::create_dir_all(paths.keystore_dir())?;
     Ok(())
 }
 
@@ -500,50 +603,94 @@ mod tests {
 
     #[test]
     fn namespace_paths_resolve_under_the_ns_directory() {
-        let p = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(42));
-        assert_eq!(
-            p.metadata_db(),
-            PathBuf::from("/data/shard-007/ns/42/metadata.redb")
-        );
-        assert_eq!(p.arena(), PathBuf::from("/data/shard-007/ns/42/arena.bin"));
-        assert_eq!(
-            p.memory_text_tantivy(),
-            PathBuf::from("/data/shard-007/ns/42/memory_text.tantivy")
-        );
-        assert_eq!(
-            p.statements_tantivy(),
-            PathBuf::from("/data/shard-007/ns/42/statements.tantivy")
-        );
-        assert_eq!(
-            p.entity_hnsw(),
-            PathBuf::from("/data/shard-007/ns/42/entity.hnsw")
-        );
-        assert_eq!(
-            p.statement_hnsw(),
-            PathBuf::from("/data/shard-007/ns/42/statement.hnsw")
-        );
-        assert_eq!(
-            p.llm_cache_db(),
-            PathBuf::from("/data/shard-007/ns/42/llm_cache.redb")
-        );
+        let uuid = NamespaceUuid::allocate();
+        let p = NamespacePaths::at("/data/shard-007", uuid);
+        let root = PathBuf::from(format!("/data/shard-007/ns/{uuid}"));
+        assert_eq!(p.root(), root);
+        assert_eq!(p.metadata_db(), root.join("metadata.redb"));
+        assert_eq!(p.arena(), root.join("arena.bin"));
+        assert_eq!(p.memory_text_tantivy(), root.join("memory_text.tantivy"));
+        assert_eq!(p.statements_tantivy(), root.join("statements.tantivy"));
+        assert_eq!(p.entity_hnsw(), root.join("entity.hnsw"));
+        assert_eq!(p.statement_hnsw(), root.join("statement.hnsw"));
+        assert_eq!(p.llm_cache_db(), root.join("llm_cache.redb"));
         assert_ne!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
         );
     }
 
+    /// A namespace's rows and its key material are reachable from ONE
+    /// directory: everything a namespace owns hangs off its address.
     #[test]
-    fn the_system_namespace_resolves_to_directory_zero() {
-        assert_eq!(
-            NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::SYSTEM).root(),
-            Path::new("/data/shard-007/ns/0")
+    fn a_namespaces_rows_and_keys_live_under_one_directory() {
+        let p = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        for path in [
+            p.metadata_db(),
+            p.aids_cache(),
+            p.memory_text_tantivy(),
+            p.statements_tantivy(),
+            p.entity_keystore(),
+            p.spaces_keystore(),
+        ] {
+            assert!(
+                path.starts_with(p.root()),
+                "{} escapes the namespace directory",
+                path.display(),
+            );
+        }
+        assert_ne!(p.entity_keystore(), p.spaces_keystore());
+    }
+
+    /// The directory name does not move when the namespace is renamed: it is
+    /// the address the catalog allocated, and a name is only a label.
+    #[test]
+    fn a_namespaces_directory_survives_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_dirs(dir.path()).unwrap();
+        let before =
+            crate::namespace_catalog::reconcile_catalog(dir.path(), &[(1, "acme".to_owned())])
+                .unwrap();
+        let path_before = NamespacePaths::resolve(dir.path(), brain_core::NamespaceId::from(1))
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let after =
+            crate::namespace_catalog::reconcile_catalog(dir.path(), &[(1, "acme-eu".to_owned())])
+                .unwrap();
+        let path_after = NamespacePaths::resolve(dir.path(), brain_core::NamespaceId::from(1))
+            .unwrap()
+            .root()
+            .to_path_buf();
+
+        assert_eq!(before[0].uuid, after[0].uuid);
+        assert_eq!(path_before, path_after);
+    }
+
+    /// Two shards hand their first tenant the same interned id. Their
+    /// directories must still be two.
+    #[test]
+    fn two_shards_first_tenants_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("shard-a");
+        let two = dir.path().join("shard-b");
+        ensure_dirs(&one).unwrap();
+        ensure_dirs(&two).unwrap();
+        let id = brain_core::NamespaceId::from(1);
+        let a = NamespacePaths::resolve(&one, id).unwrap();
+        let b = NamespacePaths::resolve(&two, id).unwrap();
+        assert_ne!(
+            a.root().file_name(),
+            b.root().file_name(),
+            "two tenants interned as id 1 on two shards share no directory name",
         );
+        assert_ne!(a.entity_keystore(), b.entity_keystore());
     }
 
     #[test]
     fn two_namespaces_resolve_to_disjoint_store_directories() {
-        let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
-        let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
+        let one = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        let two = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
         let one_paths = [
             one.metadata_db(),
             one.arena(),
@@ -552,6 +699,8 @@ mod tests {
             one.entity_hnsw(),
             one.statement_hnsw(),
             one.llm_cache_db(),
+            one.entity_keystore(),
+            one.spaces_keystore(),
         ];
         let two_paths = [
             two.metadata_db(),
@@ -561,23 +710,30 @@ mod tests {
             two.entity_hnsw(),
             two.statement_hnsw(),
             two.llm_cache_db(),
+            two.entity_keystore(),
+            two.spaces_keystore(),
         ];
         assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
     }
 
     #[test]
-    fn ensure_namespace_dirs_creates_the_namespace_and_its_tantivy_directories() {
+    fn ensure_namespace_dirs_creates_the_namespace_and_its_subdirectories() {
         let dir = tempfile::tempdir().unwrap();
-        ensure_namespace_dirs(dir.path(), brain_core::NamespaceId::from(7)).unwrap();
-        let p = NamespacePaths::at(dir.path(), brain_core::NamespaceId::from(7));
+        ensure_dirs(dir.path()).unwrap();
+        let id = brain_core::NamespaceId::from(7);
+        ensure_namespace_dirs(dir.path(), id).unwrap();
+        let p = NamespacePaths::resolve(dir.path(), id).unwrap();
         assert!(p.root().is_dir());
         assert!(p.memory_text_tantivy().is_dir());
         assert!(p.statements_tantivy().is_dir());
+        assert!(p.keystore_dir().is_dir());
         assert!(!p.metadata_db().exists());
         assert!(!p.arena().exists());
         assert!(!p.entity_hnsw().exists());
         assert!(!p.statement_hnsw().exists());
         assert!(!p.llm_cache_db().exists());
+        assert!(!p.entity_keystore().exists());
+        assert!(!p.spaces_keystore().exists());
     }
 
     /// The aid-cache path has ONE definition, and both production routes to
@@ -589,11 +745,8 @@ mod tests {
     /// and a second spelling would leave a filled cache nothing reads.
     #[test]
     fn both_routes_to_the_aid_cache_resolve_through_this_module() {
-        let p = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(42));
-        assert_eq!(
-            p.aids_cache(),
-            PathBuf::from("/data/shard-007/ns/42/aids.cache")
-        );
+        let p = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        assert_eq!(p.aids_cache(), p.root().join("aids.cache"));
         assert_eq!(
             aids_cache_beside(&p.metadata_db()),
             p.aids_cache(),
@@ -613,18 +766,26 @@ mod tests {
     #[test]
     fn ensure_namespace_dirs_does_not_create_the_aid_cache() {
         let dir = tempfile::tempdir().unwrap();
+        ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
         ensure_namespace_dirs(dir.path(), id).unwrap();
-        assert!(!NamespacePaths::at(dir.path(), id).aids_cache().exists());
+        assert!(!NamespacePaths::resolve(dir.path(), id)
+            .unwrap()
+            .aids_cache()
+            .exists());
     }
 
     #[test]
     fn ensure_namespace_dirs_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
+        ensure_dirs(dir.path()).unwrap();
         let id = brain_core::NamespaceId::from(7);
         ensure_namespace_dirs(dir.path(), id).unwrap();
         ensure_namespace_dirs(dir.path(), id).unwrap();
-        assert!(NamespacePaths::at(dir.path(), id).root().is_dir());
+        assert!(NamespacePaths::resolve(dir.path(), id)
+            .unwrap()
+            .root()
+            .is_dir());
     }
 
     #[test]
@@ -708,15 +869,15 @@ mod tests {
     /// so one namespace's index can never be the file another namespace opens.
     #[test]
     fn each_namespace_owns_its_own_lexical_directories() {
-        let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
-        let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
+        let one = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
+        let two = NamespacePaths::at("/data/shard-007", NamespaceUuid::allocate());
         assert_eq!(
             one.memory_text_tantivy(),
-            PathBuf::from("/data/shard-007/ns/1/memory_text.tantivy")
+            one.root().join("memory_text.tantivy")
         );
         assert_eq!(
             one.statements_tantivy(),
-            PathBuf::from("/data/shard-007/ns/1/statements.tantivy")
+            one.root().join("statements.tantivy")
         );
         assert_ne!(one.memory_text_tantivy(), two.memory_text_tantivy());
         assert_ne!(one.statements_tantivy(), two.statements_tantivy());

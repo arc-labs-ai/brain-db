@@ -17,6 +17,7 @@ libc.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 # WAL writer now runs on Glommio's executor via io_uring (sub-task 9.6a).
 # Both deps are Linux-only — matches the crate-level compile_error in lib.rs.
 glommio.workspace = true

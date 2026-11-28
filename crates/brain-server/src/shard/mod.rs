@@ -3087,12 +3087,25 @@ fn wal_segments_present(wal_dir: &Path) -> Result<bool, ShardError> {
     Ok(false)
 }
 
-/// Reconcile the non-authoritative namespace cache after the shared metadata
-/// store is open and WAL recovery has completed.  The store remains the
-/// authority in B1; no per-namespace store is opened here.  B4 may move the
-/// authority only when boot can no longer read this shared table first.
+/// Bring the shard's namespace catalog into step with the metadata store,
+/// after the shared store is open and WAL recovery has completed.
+///
+/// Two authorities, and the split is load-bearing. The metadata store decides
+/// **which namespaces exist and what they are called**: the registry is where
+/// interning commits. `namespaces.catalog` decides **where each one's bytes
+/// are**: the address a namespace's directory is named by is allocated once
+/// and recorded there and nowhere else. So this refreshes the names and
+/// allocates an address for a namespace that has never had one, and never
+/// reallocates one — which is what makes a rename move no bytes.
+///
+/// It refuses rather than rebuilding when the catalog is unreadable and `ns/`
+/// already holds directories: their addresses were recorded only there, so a
+/// rebuild would allocate fresh ones and orphan every one of them. The
+/// directories are left exactly as they are.
+///
+/// No per-namespace store is opened here.
 fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Result<(), ShardError> {
-    let authoritative = {
+    let registry = {
         let rtxn = metadata
             .read_txn()
             .map_err(|source| ShardError::DirCreate {
@@ -3116,50 +3129,25 @@ fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Resu
                     path: shard_root.to_path_buf(),
                     source: std::io::Error::other(format!("namespace catalog row: {source}")),
                 })?;
-                Ok(brain_storage::NamespaceCatalogEntry {
-                    id: id.value(),
-                    name: name.value().to_owned(),
-                })
+                Ok((id.value(), name.value().to_owned()))
             })
-            .collect::<Result<Vec<_>, ShardError>>()?;
-        rows.sort_by_key(|entry| entry.id);
+            .collect::<Result<Vec<(u32, String)>, ShardError>>()?;
+        rows.sort_by_key(|(id, _)| *id);
         rows
     };
 
-    let mut already_reported = false;
-    let cached = match brain_storage::load_catalog(shard_root) {
-        Ok(mut entries) => {
-            entries.sort_by_key(|entry| entry.id);
-            Some(entries)
+    let reconciled = brain_storage::reconcile_catalog(shard_root, &registry).map_err(|error| {
+        ShardError::DirCreate {
+            path: ShardPaths::at(shard_root).namespace_catalog(),
+            source: std::io::Error::other(error.to_string()),
         }
-        Err(brain_storage::NamespaceCatalogError::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound =>
-        {
-            None
-        }
-        Err(error) => {
-            warn!(path = %ShardPaths::at(shard_root).namespace_catalog().display(), %error,
-                "namespace catalog unreadable; rebuilding from metadata store");
-            already_reported = true;
-            None
-        }
-    };
+    })?;
+    info!(
+        namespaces = reconciled.len(),
+        "namespace catalog reconciled with the metadata store"
+    );
 
-    if cached.as_ref() != Some(&authoritative) {
-        if cached.is_some() {
-            warn!("namespace catalog disagrees with metadata store; metadata store wins");
-        } else if !already_reported {
-            info!("namespace catalog absent; rebuilding from metadata store");
-        }
-        brain_storage::write_catalog(shard_root, &authoritative).map_err(|error| {
-            ShardError::DirCreate {
-                path: ShardPaths::at(shard_root).namespace_catalog(),
-                source: std::io::Error::other(error.to_string()),
-            }
-        })?;
-    }
-
-    for entry in &authoritative {
+    for entry in &reconciled {
         brain_storage::ensure_namespace_dirs(shard_root, brain_core::NamespaceId::from(entry.id))
             .map_err(|source| ShardError::dir_create(shard_root.to_path_buf(), source))?;
     }
@@ -3176,17 +3164,15 @@ fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Resu
         {
             continue;
         }
-        let Some(raw) = item
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            warn!(path = %item.path().display(), "unrecognised namespace directory preserved");
-            continue;
-        };
-        if !authoritative.iter().any(|entry| entry.id == raw) {
-            warn!(namespace_id = raw, path = %item.path().display(),
-                "unrecognised namespace directory preserved");
+        let name = item.file_name();
+        let addressed = name.to_str().is_some_and(|name| {
+            reconciled
+                .iter()
+                .any(|entry| entry.uuid.to_string() == name)
+        });
+        if !addressed {
+            warn!(path = %item.path().display(),
+                "namespace directory names no namespace this catalog holds; preserved");
         }
     }
     Ok(())
@@ -7220,17 +7206,13 @@ mod tests {
         // observable proof, because a bare mkdir leaves the directory empty.
         let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&shard_dir);
         let mut namespaces_checked = 0usize;
-        for entry in std::fs::read_dir(paths.ns_root())
-            .expect("read ns/")
-            .flatten()
-        {
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
+        // The catalog names the directories; a directory's own name is an
+        // address, and the interned id is not recoverable from it.
+        for entry in brain_storage::load_catalog(&shard_dir).expect("namespace catalog") {
+            if !paths.ns_root().join(entry.uuid.to_string()).is_dir() {
                 continue;
-            };
+            }
+            let id = entry.id;
             let namespace = brain_core::NamespaceId::from(id);
             for scope in [
                 brain_index::LexicalScope::MemoryText,
@@ -7248,7 +7230,11 @@ mod tests {
             }
             namespaces_checked += 1;
         }
-        let _ = namespaces_checked;
+        assert!(
+            namespaces_checked > 0,
+            "the reserved system namespace is seeded at open, so spawn holds at least one \
+             namespace directory; zero means the catalog named none and this proved nothing"
+        );
     }
 
     #[test]
@@ -7378,6 +7364,7 @@ mod tests {
             &[brain_storage::NamespaceCatalogEntry {
                 id: 999,
                 name: "ghost".to_owned(),
+                uuid: brain_storage::NamespaceUuid::allocate(),
             }],
         )
         .expect("seed a wrong catalog");
@@ -7389,7 +7376,71 @@ mod tests {
         );
         assert!(
             !entries.iter().any(|e| e.name == "ghost"),
-            "the catalog's invention must not survive"
+            "a catalog row naming no directory must not survive"
+        );
+    }
+
+    /// A rename moves no bytes: the address the directory is named by is
+    /// allocated once and reconciliation never reallocates it.
+    ///
+    /// No rename operation exists yet, so the registry's name index is
+    /// rewritten here directly — which is the whole of what a rename would do
+    /// to the state this function reads.
+    #[test]
+    fn a_rename_leaves_the_namespace_directory_where_it_was() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let before = brain_storage::load_catalog(dir.path()).expect("catalog");
+        let address = before.iter().find(|e| e.id == id).unwrap().uuid;
+
+        {
+            let wtxn = md.write_txn().expect("write txn");
+            {
+                let mut by_name = wtxn.open_table(NAMESPACE_BY_NAME_TABLE).expect("by name");
+                by_name.remove("acme").expect("drop the old name");
+                by_name.insert("acme-eu", &id).expect("take the new one");
+            }
+            wtxn.commit().expect("commit");
+        }
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile after rename");
+
+        let after = brain_storage::load_catalog(dir.path()).expect("catalog");
+        let row = after.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(row.uuid, address, "the directory does not move");
+        assert_eq!(row.name, "acme-eu", "only the label changed");
+        assert!(ShardPaths::at(dir.path())
+            .ns_root()
+            .join(address.to_string())
+            .is_dir());
+    }
+
+    /// Losing the catalog over a populated `ns/` stops the boot rather than
+    /// rebuilding. Every directory there is named by an address recorded only
+    /// in that file, so a rebuild would allocate new ones and leave a tenant's
+    /// rows, indexes and key material on disk and unreachable.
+    #[test]
+    fn a_lost_catalog_over_existing_directories_refuses_rather_than_orphaning_them() {
+        let (dir, md) = catalog_fixture();
+        let id = intern_ns(&md, "acme");
+        reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let address = brain_storage::load_catalog(dir.path())
+            .expect("catalog")
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .uuid;
+        let ns_dir = ShardPaths::at(dir.path())
+            .ns_root()
+            .join(address.to_string());
+        assert!(ns_dir.is_dir());
+        std::fs::remove_file(ShardPaths::at(dir.path()).namespace_catalog()).expect("lose it");
+
+        reconcile_namespace_catalog(dir.path(), &md)
+            .expect_err("a lost catalog over a populated ns/ must stop the boot");
+        assert!(
+            ns_dir.is_dir(),
+            "the refusal leaves the tenant's directory exactly where it was"
         );
     }
 
@@ -7411,12 +7462,23 @@ mod tests {
     fn a_namespace_in_the_store_gets_its_directory() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        let ns_dir = ShardPaths::at(dir.path()).ns_root().join(id.to_string());
-        let _ = std::fs::remove_dir_all(&ns_dir);
         reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
+        let address = brain_storage::load_catalog(dir.path())
+            .expect("catalog")
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .uuid;
+        let ns_dir = ShardPaths::at(dir.path())
+            .ns_root()
+            .join(address.to_string());
         assert!(
             ns_dir.is_dir(),
-            "a missing namespace directory must be created"
+            "a namespace in the store gets the directory its address names"
+        );
+        assert!(
+            ns_dir.join("keystore").is_dir(),
+            "and its key material lives inside it"
         );
     }
 
@@ -7427,6 +7489,8 @@ mod tests {
         let (dir, md) = catalog_fixture();
         intern_ns(&md, "acme");
         let stray = ShardPaths::at(dir.path()).ns_root().join("4242");
+        // A bare integer was the directory name before addresses; it is not an
+        // address now, so reconciliation reports it and leaves it alone.
         std::fs::create_dir_all(&stray).unwrap();
         let witness = stray.join("tenant.data");
         std::fs::write(&witness, b"a tenant's bytes").unwrap();
@@ -7443,15 +7507,15 @@ mod tests {
     }
 
     #[test]
-    fn a_non_numeric_namespace_directory_is_preserved() {
+    fn a_directory_that_is_not_an_address_is_preserved() {
         let (dir, md) = catalog_fixture();
         intern_ns(&md, "acme");
-        let stray = ShardPaths::at(dir.path()).ns_root().join("not-an-id");
+        let stray = ShardPaths::at(dir.path()).ns_root().join("not-an-address");
         std::fs::create_dir_all(&stray).unwrap();
         reconcile_namespace_catalog(dir.path(), &md).expect("reconcile");
         assert!(
             stray.is_dir(),
-            "a directory whose name is not an id is preserved too"
+            "a directory whose name is not an address is preserved too"
         );
     }
 

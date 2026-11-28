@@ -98,7 +98,9 @@ impl Restart {
         let namespace = brain_core::NamespaceId::from(NAMESPACE);
         brain_storage::ensure_dirs(temp.path()).expect("shard dirs");
         brain_storage::ensure_namespace_dirs(temp.path(), namespace).expect("namespace dirs");
-        let meta_path = brain_storage::NamespacePaths::at(temp.path(), namespace).metadata_db();
+        let meta_path = brain_storage::NamespacePaths::resolve(temp.path(), namespace)
+            .expect("namespace address")
+            .metadata_db();
         let aids_path = meta_path
             .parent()
             .expect("the namespace store has a directory")

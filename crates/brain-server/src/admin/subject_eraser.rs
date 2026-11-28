@@ -32,6 +32,10 @@ struct NamespaceStore {
     id: NamespaceId,
     db: Arc<MetadataDb>,
     receipt_path: PathBuf,
+    /// The namespace's own directory. Its key material is addressed by this,
+    /// not by the tenant's name, so an erasure reaches the same key tree
+    /// before and after a rename.
+    paths: brain_storage::NamespacePaths,
 }
 
 fn failed(stage: &'static str, error: impl std::fmt::Display) -> EraseError {
@@ -71,15 +75,15 @@ impl StoreSubjectEraser {
                 .map_err(|e| failed("namespace registry", e))?
                 .ok_or(EraseError::UnknownNamespace)?;
             let db = stores.get(id).map_err(|e| failed("namespace store", e))?;
-            let root = db
-                .path()
-                .parent()
-                .ok_or_else(|| failed("namespace store", "missing namespace directory"))?;
-            let receipt_path = root.join(ERASURE_RECEIPTS_FILE);
+            let paths = stores
+                .namespace_paths(id)
+                .map_err(|e| failed("namespace store", e))?;
+            let receipt_path = paths.root().join(ERASURE_RECEIPTS_FILE);
             return Ok(NamespaceStore {
                 id,
                 db,
                 receipt_path,
+                paths,
             });
         }
         Err(EraseError::UnknownNamespace)
@@ -135,7 +139,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let sources = self.keys()?;
         let keys = sources
-            .erasure_keys(namespace)
+            .erasure_keys(&store.paths)
             .map_err(|e| failed("keystore", e))?;
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
@@ -163,7 +167,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let keys = self
             .keys()?
-            .erasure_keys(namespace)
+            .erasure_keys(&store.paths)
             .map_err(|e| failed("keystore", e))?;
         let wtxn = store
             .db

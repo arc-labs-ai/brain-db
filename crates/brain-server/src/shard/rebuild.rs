@@ -117,29 +117,35 @@ pub(crate) struct NamespaceSweep {
 }
 
 impl NamespaceSweep {
-    /// Open the store for every `ns/<id>` directory the shard holds, in
+    /// Open the store for every namespace directory the shard holds, in
     /// ascending namespace order.
+    ///
+    /// The shard's `namespaces.catalog` is what names those directories: each
+    /// is named by an address, and the interned id is not recoverable from
+    /// that name. A rebuild that cannot read the catalog cannot prove it
+    /// covered every namespace, so it refuses rather than publishing an index
+    /// that reports a tenant's rows as absent.
     pub(crate) fn complete(
         stores: &NamespaceStores,
         shard_root: &std::path::Path,
     ) -> Result<Self, String> {
         let ns_root = brain_storage::ShardPaths::at(shard_root).ns_root();
-        let mut ids: Vec<u32> = match std::fs::read_dir(&ns_root) {
+        let mut ids: Vec<u32> = match brain_storage::load_catalog(shard_root) {
             Ok(entries) => entries
-                .flatten()
-                .filter_map(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|name| name.parse::<u32>().ok())
-                })
+                .into_iter()
+                .filter(|entry| ns_root.join(entry.uuid.to_string()).is_dir())
+                .map(|entry| entry.id)
                 .collect(),
-            // A shard that has provisioned no namespace has no `ns/` yet, and
-            // an index over no rows is empty rather than unknown.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            // A shard that has provisioned no namespace has no catalog yet,
+            // and an index over no rows is empty rather than unknown.
+            Err(brain_storage::NamespaceCatalogError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Vec::new()
+            }
             Err(error) => {
                 return Err(format!(
-                    "namespace directory {} unreadable: {error}; a rebuild cannot prove it \
+                    "namespace catalog for {} unreadable: {error}; a rebuild cannot prove it \
                      covered every namespace",
                     ns_root.display()
                 ))
@@ -2454,8 +2460,9 @@ mod tests {
             .get(NamespaceId::from(1))
             .expect("namespace 1 opens");
         // Namespace 7's store path is a DIRECTORY, so redb cannot open it.
-        let unopenable =
-            brain_storage::NamespacePaths::at(root.path(), NamespaceId::from(7)).metadata_db();
+        let unopenable = brain_storage::NamespacePaths::resolve(root.path(), NamespaceId::from(7))
+            .expect("namespace address")
+            .metadata_db();
         std::fs::create_dir_all(&unopenable).unwrap();
 
         let err = NamespaceSweep::complete(&resolver, root.path())
