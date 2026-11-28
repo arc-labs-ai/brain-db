@@ -253,15 +253,16 @@ spec-stats:
 image TAG="latest":
     DOCKER_BUILDKIT=1 docker build -t brain:{{TAG}} .
 
-# Run the production image with a named volume for data. Foreground;
-# Ctrl-C stops it. Smoke-test target after the image-build path.
+# Run the production image with named volumes for data and the destruction
+# log. Both must be named: the log is a replica and an anonymous volume dies
+# with --rm, which diverges the keystore from it. Foreground; Ctrl-C stops it.
 image-run TAG="latest":
     @docker rm -f brain >/dev/null 2>&1 || true
     docker run --rm --name brain \
         --security-opt seccomp=unconfined --ulimit memlock=-1 \
         -p 8080:8080 -p 9091:9091 \
         -v brain-data:/var/lib/brain/data \
-        -v brain-models:/var/lib/brain/models \
+        -v brain-destruction-log:/var/lib/brain/destruction-log \
         brain:{{TAG}}
 
 # Bring up the brain service via compose (config/docker-compose.yml).
@@ -356,6 +357,7 @@ serve-local PORT="8080" TAG="latest":
         -p {{PORT}}:8080 -p 9091:9091 \
         -v "$HOME/.local/share/brain/models/bge-small-en-v1.5:/models/bge-small-en-v1.5:ro" \
         -v brain-local-data:/var/lib/brain/data \
+        -v brain-local-destruction-log:/var/lib/brain/destruction-log \
         -e BRAIN_EMBED_MODEL_DIR=/models/bge-small-en-v1.5 \
         -e BRAIN__SHARD__ARENA_CAPACITY_BYTES=256MiB \
         -e BRAIN__RERANK__ENABLED=false \

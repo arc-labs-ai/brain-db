@@ -51,14 +51,25 @@ shard_count = 4
 # against. Omit the section and the deployment holds NO KEY MATERIAL — it
 # provisions no space and serves no entity graph, naming that cause at boot.
 #
+# `dir` is the only key to what `data_dir` holds. Memory text, analyzed
+# terms, aid question text and entity display names are sealed with no
+# plaintext fallback, so a data directory that outlives its keystore is
+# permanently unreadable. The loss is silent: a boot that finds `dir` empty
+# mints a fresh tree rather than refusing, leaving new spaces writable while
+# every space that already existed refuses every write. `dir` therefore sits
+# inside `data_dir` — one volume carries the keys and the rows they open.
+#
 # `replica_dir` holds the destruction log, which records a destruction BEFORE
-# the key is destroyed and which a keystore refuses to open behind. Mount it
-# onto storage the engine cannot delete from: the engine's only right on it is
-# append, and a record there cannot be removed by the party the proof is
-# against. Keeping it on the same volume as `dir` is a development
-# convenience, not separate custody.
+# the key is destroyed and which a keystore refuses to open behind. It is a
+# replica: it carries the proof when the store is gone, so it is mounted
+# separately from `dir` and never on the same volume. Mount it
+# onto storage the engine cannot delete from: the engine's only right on it
+# is append, and a record there cannot be removed by the party the proof is
+# against. A second Docker volume on this host is a development convenience,
+# not separate custody — separate custody is an immutable bucket under a
+# retention lock, mounted here by the operator.
 [keystore]
-dir = "/var/lib/brain/keystore"
+dir = "/var/lib/brain/data/keystore"
 replica_dir = "/var/lib/brain/destruction-log"
 # 64 hex characters. Unset, it is created in `dir` on first boot. Back it up:
 # every destruction receipt a tenant holds verifies against its verifier.

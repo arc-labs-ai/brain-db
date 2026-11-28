@@ -55,8 +55,20 @@ services:
       # another model's vectors for the life of the data set.
       BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set BRAIN_EMBED_OPENAI_KEY in .env}
     volumes:
-      # Durable state (WAL, arena, redb). Never bind this to a tmpfs.
+      # Durable state (WAL, arena, redb) and, under it, the keystore holding
+      # every space and subject key. Memory text is sealed with no plaintext
+      # fallback, so the keys and the rows they open ride one volume: keys
+      # lost while the rows survive leave every stored memory unreadable, and
+      # a boot that finds no keystore mints a fresh one rather than refusing.
+      # Never bind this to a tmpfs.
       - brain-data:/var/lib/brain/data
+      # The destruction log's replica. A destruction is recorded here before
+      # the key is destroyed and a keystore refuses to open behind it, so it
+      # is kept off the store's own volume — it is what still carries the
+      # proof when the store is gone. A second volume on this host is a
+      # development convenience, not separate custody: for that, bind this
+      # path to storage the engine can only append to.
+      - brain-destruction-log:/var/lib/brain/destruction-log
       # The GLiNER classifier ships inside the image at /opt/brain/models and
       # is never written at runtime, so it needs no volume. Embedding is a
       # network call to the endpoint `[embedder]` names and carries no weights
@@ -69,3 +81,4 @@ services:
 
 volumes:
   brain-data:
+  brain-destruction-log:

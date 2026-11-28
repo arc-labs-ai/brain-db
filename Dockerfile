@@ -24,6 +24,7 @@
 #     --security-opt seccomp=unconfined --ulimit memlock=-1 \
 #     -p 8080:8080 -p 9091:9091 \
 #     -v brain-data:/var/lib/brain/data \
+#     -v brain-destruction-log:/var/lib/brain/destruction-log \
 #     brain:latest
 
 # ----------------------------------------------------------------------------
@@ -155,7 +156,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd --system --gid 10001 brain \
     && useradd  --system --uid 10001 --gid brain \
                 --home-dir /var/lib/brain --shell /usr/sbin/nologin brain \
-    && mkdir -p /var/lib/brain/data /etc/brain \
+    && mkdir -p /var/lib/brain/data /var/lib/brain/destruction-log /etc/brain \
     && chown -R brain:brain /var/lib/brain
 
 COPY --from=builder /out/brain-server /usr/local/bin/brain-server
@@ -170,10 +171,15 @@ WORKDIR /var/lib/brain
 # config and is not EXPOSEd: reach it via `docker exec brain ...`.
 EXPOSE 8080 9091
 
-# Only data is a volume. The classifier model ships in the image at
-# /opt/brain/models and is not written at runtime, so it needs no volume —
-# declaring one for it implied a cache that was never populated.
-VOLUME ["/var/lib/brain/data"]
+# Two volumes, and they must not be the same one. /var/lib/brain/data carries
+# the rows and, under it, the keystore that is the only key to them: memory
+# text is sealed with no plaintext fallback, so data outliving its keys is
+# data nothing can read. /var/lib/brain/destruction-log is the destruction
+# log's replica, which exists to outlive the store it proves against.
+#
+# The classifier model ships in the image at /opt/brain/models and is not
+# written at runtime, so it needs no volume.
+VOLUME ["/var/lib/brain/data", "/var/lib/brain/destruction-log"]
 
 # tini reaps zombies and propagates SIGTERM cleanly so `docker stop`
 # triggers brain-server's graceful shutdown rather than a 10 s kill.
