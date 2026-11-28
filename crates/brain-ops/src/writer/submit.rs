@@ -359,7 +359,13 @@ impl RealWriterHandle {
         // carries the name tag, which only the space key computes, and the
         // mention is sealed under the writing subject's data key. A write
         // that names no entity needs neither and proceeds without one.
-        let entity_keys = if write.phases.iter().any(Phase::needs_entity_keys) {
+        let knowledge_space =
+            brain_metadata::RowScope::new(write.namespace, write.space_id).is_knowledge_space();
+        let entity_keys = if write
+            .phases
+            .iter()
+            .any(|phase| phase.needs_entity_keys(knowledge_space))
+        {
             match store.entity_keys() {
                 Ok(k) => Some(k as &dyn brain_metadata::tables::entity_mention::EntityKeys),
                 Err(e) => {
