@@ -54,6 +54,7 @@ docker run -d --name brain \
   -e BRAIN__LLM__MODEL=gpt-4o-mini \
   -e BRAIN__ADMIN__TOKEN="$(openssl rand -hex 32)" \
   -v brain-data:/var/lib/brain/data \
+  -v brain-destruction-log:/var/lib/brain/destruction-log \
   ghcr.io/arc-labs-ai/brain-db:latest
 
 # Liveness:
@@ -245,6 +246,49 @@ To front it externally, put it behind your own token/mTLS proxy — never map
 
 ---
 
+## Volumes
+
+**Two, and they are both required.** Everything else the container writes is
+derived or ships in the image.
+
+| Mount point | Holds | Loss means |
+|---|---|---|
+| **`/var/lib/brain/data`** | WAL, vector arena, redb metadata, the per-shard indexes, `layout.json`, the credential sealing key, and under `keystore/` this deployment's key tree — every space key, every subject data key and the destruction log's signing seed | the data set |
+| **`/var/lib/brain/destruction-log`** | the destruction log's write-once replica, one chain per keystore | every keystore that has ever applied a destruction stops opening — that namespace serves nothing |
+
+**The keys live inside the data volume on purpose.** Memory text, analyzed
+terms, retrieval-aid question text and entity display names are all sealed,
+with no plaintext fallback anywhere. A data volume that outlives its keystore
+is a volume nothing can read — and the loss is quiet, because a boot that
+finds no keystore mints a fresh key tree rather than refusing: new spaces
+write normally while every space that existed before refuses every write with
+a missing-key error. Keep them together, back them up together, and restore
+them together.
+
+**The destruction log is deliberately not on that volume.** A destruction is a
+signed, hash-chained record written there *before* the key is destroyed, and a
+keystore refuses to open behind its log's head. Its whole point is to still
+carry the proof when the store is gone, so it is mounted separately. A second
+Docker volume on the same host is a development convenience, not separate
+custody: for that, bind the path to storage the engine can only append to — an
+immutable bucket under a retention lock. The engine never needs to delete from
+it.
+
+The replica must be writable by uid `10001` (the image's `brain` user). A
+named volume inherits that from the image; a bind mount does not, so `chown
+10001:10001` the host directory first or the boot refuses with the replica
+probe's error. Dropping `/var/lib/brain/destruction-log` is not a way to clear
+state: a keystore that has applied a destruction the log no longer carries has
+diverged and never opens again. Removing a record takes the keystore offline;
+it does not restore a key.
+
+Back up `BRAIN__KEYSTORE__SIGNING_SEED` too, or the `destruction_log_seed`
+file the first boot writes into the keystore directory. Every destruction
+receipt a tenant holds verifies against its verifier, and a seed that changed
+makes every earlier receipt unverifiable.
+
+---
+
 ## Configuration
 
 The image bakes defaults at `/etc/brain/config.toml`. Two override paths:
@@ -315,8 +359,11 @@ sed -i 's/^BRAIN_VERSION=.*/BRAIN_VERSION=0.3.0/' .env
 docker compose pull && docker compose up -d
 ```
 
-Data (the `brain-data` volume) survives across upgrades; the embedding model
-rides in the image, so it needs no volume and is replaced with the image. On restart Brain replays its WAL and recovers to the last fsynced
+Both volumes — `brain-data` (rows and keys) and `brain-destruction-log` —
+survive across upgrades; the embedding model rides in the image, so it needs
+no volume and is replaced with the image. A `docker compose up -d` that
+recreates the container keeps them, and anything written outside them does
+not survive the recreate. On restart Brain replays its WAL and recovers to the last fsynced
 write (mechanism: [`spec/18_failure_recovery/`](spec/18_failure_recovery/00_purpose.md)).
 Read the release notes before crossing a minor — pre-1.0, breaking changes to the
 redb layout / wire protocol are made in place without shims.
@@ -325,15 +372,23 @@ redb layout / wire protocol are made in place without shims.
 
 ## Backup
 
-Everything durable lives in the `brain-data` volume (WAL, arena, redb
-metadata). Snapshot it while the container is stopped for a consistent copy:
+Everything durable lives in the two volumes: `brain-data` (WAL, arena, redb
+metadata and the `keystore/` key tree) and `brain-destruction-log`. Take both
+in the same stop window and restore them as a pair. A keystore opens only at
+its own log's head: one restored beside a log from another moment is either
+behind that head or holds a destruction the log does not carry, and both are
+refusals to open, not repairs:
 
 ```bash
 docker compose stop brain
 docker run --rm -v brain-data:/data -v "$PWD":/backup alpine \
   tar czf /backup/brain-data-$(date +%F).tar.gz -C /data .
+docker run --rm -v brain-destruction-log:/log -v "$PWD":/backup alpine \
+  tar czf /backup/brain-destruction-log-$(date +%F).tar.gz -C /log .
 docker compose start brain
 ```
+
+The archive carries the key tree, so it is as sensitive as the data it opens.
 
 For hot backups, use the volume driver's snapshot facility (LVM/ZFS/EBS) rather
 than copying files from under a running writer, or Brain's own HTTP snapshot +
