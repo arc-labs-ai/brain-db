@@ -48,6 +48,12 @@ services:
       # stats). The admin listener refuses to start without it — override
       # the image placeholder here.
       BRAIN__ADMIN__TOKEN: ${BRAIN__ADMIN__TOKEN:?set BRAIN__ADMIN__TOKEN in .env}
+      # The embedding provider key. `[embedder] key_env` names this variable
+      # and the server reads it at boot: it embeds frozen probe inputs, binds
+      # the arena to the vector space they measure, and refuses to start if
+      # the endpoint cannot be asked — an arena bound to a guess would accept
+      # another model's vectors for the life of the data set.
+      BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set BRAIN_EMBED_OPENAI_KEY in .env}
     volumes:
       # Durable state (WAL, arena, redb). Never bind this to a tmpfs.
       - brain-data:/var/lib/brain/data
