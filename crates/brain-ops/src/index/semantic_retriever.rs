@@ -1397,7 +1397,11 @@ fn narrow_to_spaces(
 ///
 /// The lane's order is not the answer's precedence: a space-scoped read ranks
 /// the caller's own space ahead of the knowledge space after fusion, where
-/// every lane's contribution is in hand.
+/// every lane's contribution is in hand. It is the order the cut spends its
+/// `top_k` in, though: lanes come narrowest first, so an earlier lane's hits
+/// are kept ahead of a later lane's however the cosines compare, and a
+/// knowledge space with `top_k` stronger matches cannot push the caller's own
+/// answer out before that precedence is applied.
 ///
 /// A single lane is handed back untouched: its order carries the direct /
 /// question-bridge structure [`merge_memory_hits`] built, and re-sorting it
@@ -1412,27 +1416,38 @@ fn merge_space_lanes(mut lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<Ranke
     // named its spaces in; the sort below is stable, so two hits scoring the
     // same keep it. Nothing here depends on hash iteration order.
     let mut seen: HashMap<RankedItemId, usize> = HashMap::new();
-    let mut merged: Vec<RankedItem> = Vec::new();
-    for item in lanes.iter().flatten() {
+    // Each hit with the first lane that produced it.
+    let mut merged: Vec<(usize, RankedItem)> = Vec::new();
+    for (lane, item) in lanes
+        .iter()
+        .enumerate()
+        .flat_map(|(lane, hits)| hits.iter().map(move |hit| (lane, hit)))
+    {
         match seen.get(&item.id) {
             Some(&at) => {
-                if item.score > merged[at].score {
-                    merged[at].score = item.score;
+                if item.score > merged[at].1.score {
+                    merged[at].1.score = item.score;
                 }
             }
             None => {
                 seen.insert(item.id, merged.len());
-                merged.push(RankedItem {
-                    id: item.id,
-                    rank: 0,
-                    score: item.score,
-                    snippet: None,
-                });
+                merged.push((
+                    lane,
+                    RankedItem {
+                        id: item.id,
+                        rank: 0,
+                        score: item.score,
+                        snippet: None,
+                    },
+                ));
             }
         }
     }
-    merged.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // The cut keeps earlier lanes first and, inside a lane, the better score.
+    merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.score.total_cmp(&a.1.score)));
     merged.truncate(top_k);
+    let mut merged: Vec<RankedItem> = merged.into_iter().map(|(_, item)| item).collect();
+    merged.sort_by(|a, b| b.score.total_cmp(&a.score));
     for (i, item) in merged.iter_mut().enumerate() {
         item.rank = u32::try_from(i + 1).unwrap_or(u32::MAX);
     }
