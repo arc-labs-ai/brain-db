@@ -83,7 +83,9 @@ use brain_core::{MemoryId, SpaceId};
 use redb::{ReadableTable, TableDefinition};
 use zeroize::Zeroizing;
 
-use super::entity_mention::{push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
+use super::entity_mention::{
+    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
+};
 use super::memory_payload::MemoryPayload;
 
 /// The `fingerprints` table. See module docs for key layout.
@@ -106,11 +108,6 @@ pub const DEDUP_MAC_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
 /// open as a memory's text, bundle or embedding, and none of those opens as
 /// a dedup key.
 const DEDUP_MAC_KEY_PURPOSE: &str = "brain:dedup-mac-key:v1";
-
-/// What the associated data's subject component renders as for the partition
-/// of a memory that names no subject. Not 32 hex digits, and a subject
-/// always renders as exactly that, so no subject id can produce this string.
-const SPACE_KEYED: &str = "space";
 
 /// What can go wrong reaching a partition's MAC key.
 ///

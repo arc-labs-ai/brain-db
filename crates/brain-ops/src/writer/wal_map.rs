@@ -308,7 +308,10 @@ fn overflow_rows_of(evidence: &brain_core::EvidenceRef) -> Vec<EvidenceEntryRow>
 
 fn mention_body(m: &brain_metadata::entity::ops::MentionWrite) -> MentionBody {
     MentionBody {
-        subject: m.subject.to_bytes(),
+        subject: m
+            .subject
+            .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
+            .to_bytes(),
         session_id: m.session.raw(),
         memory_id: m.memory_id.to_be_bytes(),
         recorded_at_unix_nanos: m.recorded_at_unix_nanos,
@@ -646,7 +649,9 @@ fn non_relation_phase_to_wal_payload(
                 namespace_id: scope.namespace_id,
                 space_id: scope.space_id_bytes,
                 mention: MentionBody {
-                    subject: subject.to_bytes(),
+                    subject: subject
+                        .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
+                        .to_bytes(),
                     session_id: session.raw(),
                     memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
@@ -676,7 +681,9 @@ fn non_relation_phase_to_wal_payload(
                 namespace_id: scope.namespace_id,
                 space_id: scope.space_id_bytes,
                 mention: MentionBody {
-                    subject: subject.to_bytes(),
+                    subject: subject
+                        .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
+                        .to_bytes(),
                     session_id: session.raw(),
                     memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
@@ -1045,7 +1052,7 @@ mod tests {
         let phase = Phase::UpsertEntity {
             id: EntityId::new(),
             ty: EntityTypeId::from(1),
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             canonical: "Priya Patel".into(),
             attributes: EntityAttributes::default(),
@@ -1083,7 +1090,7 @@ mod tests {
     fn update_entity_maps_to_graph_entity_update() {
         let phase = Phase::UpdateEntity {
             id: EntityId::new(),
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             spelling: "New Name".into(),
             attributes_blob: vec![],
@@ -1103,7 +1110,7 @@ mod tests {
     fn rename_entity_maps_to_graph_entity_rename() {
         let phase = Phase::RenameEntity {
             id: EntityId::new(),
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             new_spelling: "New Canonical".into(),
             at_unix_nanos: 1_700_000_000_000,

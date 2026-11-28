@@ -497,7 +497,7 @@ fn seed_entity(wtxn: &redb::WriteTransaction, scope: RowScope, name: &str) -> En
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope,
         &e,
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         1,

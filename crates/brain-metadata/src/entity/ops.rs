@@ -202,9 +202,15 @@ pub fn name_tag_of(
 /// those two operations make unreadable.
 #[derive(Debug, Clone)]
 pub struct MentionWrite {
-    /// The subject whose memory supplied the spelling. Its data key is
-    /// the only key that opens the payload.
-    pub subject: SubjectId,
+    /// The subject whose memory supplied the spelling, and the one key
+    /// that opens the payload.
+    ///
+    /// `None` for a mention of an entity in the namespace's reserved
+    /// knowledge space: the name is the tenant's, so it names no
+    /// contributing end user and seals under the space-level payload key
+    /// instead. The two are refused in each other's place — see
+    /// [`entity_mention_record`].
+    pub subject: Option<SubjectId>,
     pub session: SessionId,
     /// The memory that cited the entity. A `FORGET` of this memory
     /// archives the mention.
@@ -226,7 +232,28 @@ impl MentionWrite {
         spelling: impl Into<String>,
     ) -> Self {
         Self {
-            subject,
+            subject: Some(subject),
+            session,
+            memory_id,
+            recorded_at_unix_nanos,
+            payload: MentionPayload::named(spelling),
+        }
+    }
+
+    /// A mention of a knowledge-space entity: the tenant's own spelling
+    /// of the name, under no end user at all.
+    ///
+    /// Accepted only for an entity in the namespace's reserved knowledge
+    /// space, and the only form accepted there.
+    #[must_use]
+    pub fn tenant_named(
+        session: SessionId,
+        memory_id: MemoryId,
+        recorded_at_unix_nanos: u64,
+        spelling: impl Into<String>,
+    ) -> Self {
+        Self {
+            subject: None,
             session,
             memory_id,
             recorded_at_unix_nanos,
@@ -237,19 +264,33 @@ impl MentionWrite {
 
 /// Record one mention of an existing entity.
 ///
-/// Seals the spelling under the subject's data key, bound to the
-/// mention's own scope-qualified key, and extends the resolver
-/// structures the spelling implies: a spelling that normalises away from
-/// the entity's identity tag becomes an **alias tag**, and its trigrams
-/// join the entity's fuzzy set.
+/// Seals the spelling under the key the ENTITY'S OWN SPACE implies,
+/// bound to the mention's own scope-qualified key, and extends the
+/// resolver structures the spelling implies: a spelling that normalises
+/// away from the entity's identity tag becomes an **alias tag**, and its
+/// trigrams join the entity's fuzzy set.
+///
+/// **The entity's space decides, and the write must agree with it.** An
+/// entity in the namespace's reserved knowledge space takes a mention
+/// naming no subject, sealed under the space-level payload key; an entity
+/// in any other space takes one naming a subject, sealed under that
+/// subject's data key. A write that disagrees is refused rather than
+/// re-keyed, because both reconciliations are losses: a subject on a
+/// knowledge-space mention makes one end user's erasure destroy the whole
+/// tenant's name for the entity, and no subject on an ordinary mention
+/// puts an end user's own spelling beyond the reach of their erasure.
 ///
 /// Recording the same `(entity, subject, memory, instant)` twice
 /// overwrites, so a replay is idempotent.
 ///
 /// # Errors
 /// [`EntityOpError::NotFound`] if the entity has no row;
-/// [`EntityOpError::Key`] if the subject's data key is not loaded — an
-/// erased subject cannot contribute a mention.
+/// [`EntityOpError::Key`] carrying
+/// [`MentionKeyError::SubjectScopeMismatch`] when the write's subject and
+/// the entity's space disagree, [`MentionKeyError::NoSubjectKey`] if the
+/// named subject's data key is not loaded — an erased subject cannot
+/// contribute a mention — or [`MentionKeyError::NoSpaceKey`] if the
+/// knowledge space's payload key is gone.
 pub fn entity_mention_record(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -259,6 +300,9 @@ pub fn entity_mention_record(
     let row =
         read_entity_inside_wtxn(wtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
     let scope = row.scope();
+    if mention.subject.is_some() == scope.is_knowledge_space() {
+        return Err(EntityOpError::Key(MentionKeyError::SubjectScopeMismatch));
+    }
 
     let aad = MentionAad::new(
         scope,
@@ -270,7 +314,10 @@ pub fn entity_mention_record(
     let sealed = keys.seal_mention(mention.subject, &aad, &mention.payload.encode())?;
     let m = EntityMentionRow {
         entity_id_bytes: entity_id.to_bytes(),
-        subject_bytes: mention.subject.to_bytes(),
+        subject_bytes: mention
+            .subject
+            .unwrap_or(SubjectId::KNOWLEDGE_BASE)
+            .to_bytes(),
         session_id: mention.session.raw(),
         memory_id_bytes: mention.memory_id.to_be_bytes(),
         recorded_at_unix_nanos: mention.recorded_at_unix_nanos,
@@ -1473,14 +1520,18 @@ pub fn entity_put(
     Ok(())
 }
 
-/// Create an entity whose name and attributes come from one subject's
-/// mention, given as a [`brain_core::Entity`].
+/// Create an entity whose name and attributes come from one mention,
+/// given as a [`brain_core::Entity`].
 ///
 /// The convenience a caller holding a rendered entity wants: it reads the
 /// id, the type, the spelling and the attribute blob off the entity and
 /// files the rest as the mention. It exists because a `brain_core::Entity`
 /// is a *rendered* view — a name plus the row it was rendered from — and a
 /// create is the one place a caller supplies both halves at once.
+///
+/// `subject` is `None` for an entity in the namespace's reserved
+/// knowledge space, and `Some` everywhere else; the two are refused in
+/// each other's place.
 ///
 /// # Errors
 /// [`EntityOpError::Unnamed`] if `entity` has no `canonical_name`: an
@@ -1491,7 +1542,7 @@ pub fn entity_put_named(
     keys: &dyn EntityKeys,
     scope: RowScope,
     entity: &Entity,
-    subject: SubjectId,
+    subject: Option<SubjectId>,
     session: SessionId,
     memory_id: MemoryId,
     recorded_at_unix_nanos: u64,

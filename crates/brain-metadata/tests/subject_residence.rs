@@ -59,7 +59,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, id: EntityId, name: &str) {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope,
         &e,
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         MemoryId::from_raw(1),
         T0,

@@ -43,7 +43,7 @@ fn put_entity(db: &redb::Database, name: &str) -> EntityId {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), name.into(), T0),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         MemoryId::from_raw(1),
         T0,

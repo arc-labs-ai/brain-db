@@ -315,6 +315,19 @@ impl RowScope {
         knowledge_space(self.namespace_id)
     }
 
+    /// Is this scope's own space the namespace's reserved knowledge
+    /// space?
+    ///
+    /// The question every write that seals a payload asks. A row here
+    /// names no contributing end user and seals under the space-level
+    /// payload key, so no subject erasure reaches it; a row anywhere else
+    /// names one and seals under that subject's data key. The two are
+    /// refused in each other's place.
+    #[must_use]
+    pub fn is_knowledge_space(&self) -> bool {
+        self.space_id_bytes == self.knowledge_space()
+    }
+
     /// Does this scope OWN the row owned by
     /// `(row_namespace_id, row_space_id_bytes)`?
     ///

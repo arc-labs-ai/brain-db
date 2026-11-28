@@ -549,7 +549,7 @@ mod tests {
             session_id: 7,
             memory_id_bytes: [3u8; 16],
             recorded_at_unix_nanos: 1_700_000_000_000_000_000,
-            sealed,
+            sealed: crate::tables::entity_mention::MentionSeal::Subject(sealed),
             flags: 0,
         };
         let wtxn = db.begin_write().unwrap();

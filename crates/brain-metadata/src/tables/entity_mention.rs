@@ -2,10 +2,36 @@
 //!
 //! An entity row is an identity row: id, type, name tag, optional
 //! `kb_ref`. Every spelling of the name lives here instead, on a
-//! per-subject **mention**, whose payload is sealed under the writing
-//! subject's data key. A read renders an entity by its earliest
+//! **mention**, whose payload is sealed under whichever key the mention's
+//! own subject column names. A read renders an entity by its earliest
 //! surviving mention by `recorded_at`; an entity with no surviving
 //! mention is unnamed.
+//!
+//! ## Which key seals a mention
+//!
+//! The mention row's **subject column** decides, and nothing else does —
+//! the same rule [`crate::tables::memory_payload`] states for a memory's
+//! three payloads.
+//!
+//! - A mention that names a subject is sealed under that subject's data
+//!   key, and that subject's erasure both destroys the key and removes
+//!   the row.
+//! - A mention in a namespace's reserved KNOWLEDGE SPACE
+//!   ([`crate::tables::scope::knowledge_space`]) names **no** subject. The
+//!   name it carries is the tenant's, not one end user's, so it is sealed
+//!   under the **space-level payload key** and no subject erasure reaches
+//!   it.
+//!
+//! A knowledge-space mention's subject column holds
+//! [`SubjectId::KNOWLEDGE_BASE`], and [`EntityMentionRow::subject`]
+//! reports that as `None`. No subject an application can name derives to
+//! those bytes, so the all-zero band of
+//! [`ENTITY_MENTIONS_BY_SUBJECT_TABLE`] is a band **no erasure sweep can
+//! range over**: [`mentions_of_subject_bounds`] takes a real subject, and
+//! an erasure never carries one that is not. The mention therefore stays
+//! enumerable by entity and by memory — a read still names the entity, a
+//! `FORGET` still archives it — while being unreachable from the one
+//! enumeration that destroys rows.
 //!
 //! ## Why the name cannot live on the row
 //!
@@ -28,9 +54,13 @@
 //!
 //! ## What a mention guarantees
 //!
-//! - The spelling is readable only to a holder of the writing subject's
-//!   data key. Destroying that key makes every mention of that subject,
-//!   live and archived, unreadable at once.
+//! - The spelling of an attributed mention is readable only to a holder
+//!   of the writing subject's data key. Destroying that key makes every
+//!   mention of that subject, live and archived, unreadable at once.
+//! - The spelling of a knowledge-space mention is readable to every key
+//!   in the space and dies only with the space. That is **cover, not
+//!   erasure**, and it is the point: a tenant-level name must not be
+//!   destroyable by one end user's erasure request.
 //! - The seal is bound to the scope-qualified mention key, so a
 //!   ciphertext cannot be relocated to another entity, subject, memory
 //!   or space and still open.
@@ -119,11 +149,49 @@ pub enum MentionKeyError {
     #[error("no space key")]
     NoSpaceKey,
 
+    /// The row's subject column and the key its payload is sealed under
+    /// disagree: a space-sealed payload on a row naming a subject, or a
+    /// subject-sealed payload on a row naming none.
+    ///
+    /// Never repaired by reading the other way. A seal that could fall
+    /// back to another key is not a seal, and the fallback that matters
+    /// is the dangerous direction: opening a subject-sealed payload under
+    /// the space key would put an erased end user's content back under a
+    /// key no erasure reaches.
+    #[error("payload keying does not match the row's subject column")]
+    VariantMismatch,
+
     /// An erasure sweep was asked to run while the subject's data key
     /// is still loaded. Refused: a row must not be marked orphaned
     /// before the key destruction that orphaned it.
     #[error("subject data key is still live")]
     SubjectKeyStillLive,
+
+    /// An erasure was asked to run against
+    /// [`SubjectId::KNOWLEDGE_BASE`].
+    ///
+    /// Refused, and the refusal is the guarantee this whole split
+    /// exists for. Those bytes are the subject column of every
+    /// knowledge-space row — a name and an assertion that belong to the
+    /// tenant and to no end user — so a sweep that accepted them would
+    /// enumerate exactly the rows no erasure may reach, and destroy one
+    /// tenant's shared knowledge on one end user's request. No
+    /// application string derives this id, so no erasure request can
+    /// carry it honestly.
+    #[error("the knowledge-base subject is outside every erasure")]
+    KnowledgeBaseSubject,
+
+    /// The row belongs to a namespace's reserved knowledge space and the
+    /// write named a contributing end user, or it belongs to an ordinary
+    /// space and the write named none.
+    ///
+    /// Refused rather than reconciled in either direction. A subject on a
+    /// knowledge-space row would seal a tenant-level name under one end
+    /// user's key, so that user's erasure would destroy the whole
+    /// tenant's data; no subject on an ordinary-space row would seal an
+    /// end user's own content under a key no erasure reaches.
+    #[error("the row's space and the write's subject disagree")]
+    SubjectScopeMismatch,
 
     /// An erasure sweep was asked to run against a subject whose key
     /// does not open and whose destruction this key source cannot cite.
@@ -347,34 +415,103 @@ pub trait SubjectDataKeys {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError>;
 
-    /// Seal a mention payload under `subject`'s key, bound to the
-    /// mention's own scope-qualified key.
+    /// Seal a mention payload under whichever key the row's subject
+    /// column names, bound to the mention's own scope-qualified key.
+    ///
+    /// `subject` is the row's column, not the caller's identity: a
+    /// mention that names one seals under that subject's data key, and a
+    /// mention that names none — a knowledge-space mention — seals under
+    /// the space-level payload key.
     ///
     /// # Errors
-    /// [`MentionKeyError::NoSubjectKey`] if the key is absent or
-    /// destroyed; [`MentionKeyError::Unreadable`] if the AEAD fails.
+    /// [`MentionKeyError::NoSubjectKey`] if the named subject's key is
+    /// absent or destroyed; [`MentionKeyError::NoSpaceKey`] if the row
+    /// names no subject and the space-level payload key is absent or
+    /// purged; [`MentionKeyError::Unreadable`] if the AEAD fails. A
+    /// payload that cannot be sealed is refused, never downgraded to
+    /// plaintext.
     fn seal_mention(
         &self,
-        subject: SubjectId,
+        subject: Option<SubjectId>,
         aad: &MentionAad,
         plaintext: &[u8],
-    ) -> Result<SealedSecret, MentionKeyError> {
-        self.seal_subject_payload(subject, aad.as_row_aad(), plaintext)
+    ) -> Result<MentionSeal, MentionKeyError> {
+        match subject {
+            Some(subject) => Ok(MentionSeal::Subject(self.seal_subject_payload(
+                subject,
+                aad.as_row_aad(),
+                plaintext,
+            )?)),
+            None => Ok(MentionSeal::Space(
+                self.seal_space_payload(aad.as_row_aad(), plaintext)?,
+            )),
+        }
     }
 
-    /// Open a mention payload.
+    /// Open a mention payload under the key its row's subject column
+    /// names.
     ///
     /// # Errors
-    /// [`MentionKeyError::NoSubjectKey`] if the key is absent or
-    /// destroyed; [`MentionKeyError::Unreadable`] for a wrong key, a
-    /// tampered row, or a seal made for another mention.
+    /// [`MentionKeyError::NoSubjectKey`] if the named subject's key is
+    /// absent or destroyed — which, after an erasure, is the guarantee
+    /// holding; [`MentionKeyError::NoSpaceKey`] after a purge destroyed
+    /// the space-level payload key; [`MentionKeyError::Unreadable`] for a
+    /// wrong key, a tampered row, or a seal made for another mention;
+    /// [`MentionKeyError::VariantMismatch`] when the stored payload's
+    /// keying and the row's subject column disagree.
     fn open_mention(
         &self,
-        subject: SubjectId,
+        subject: Option<SubjectId>,
         aad: &MentionAad,
-        sealed: &SealedSecret,
+        sealed: &MentionSeal,
     ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        self.open_subject_payload(subject, aad.as_row_aad(), sealed)
+        match (subject, sealed) {
+            (Some(subject), MentionSeal::Subject(sealed)) => {
+                self.open_subject_payload(subject, aad.as_row_aad(), sealed)
+            }
+            (None, MentionSeal::Space(sealed)) => self.open_space_payload(aad.as_row_aad(), sealed),
+            (Some(_), MentionSeal::Space(_)) | (None, MentionSeal::Subject(_)) => {
+                Err(MentionKeyError::VariantMismatch)
+            }
+        }
+    }
+}
+
+/// One mention's payload as it is stored.
+///
+/// Two variants for two **keys**, not two formats of one class. Which one
+/// a row may hold is a function of that row's subject column, so a reader
+/// never chooses between them and a tampered row cannot be read as the
+/// other. Neither is plaintext.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub enum MentionSeal {
+    /// Sealed under the row's subject data key. Reached by that subject's
+    /// erasure, which destroys the key and removes the row.
+    Subject(SealedSecret),
+    /// Sealed under the **space-level payload key**, because the row sits
+    /// in the namespace's reserved knowledge space and names no
+    /// contributing end user.
+    ///
+    /// Cover, not erasure: a space purge destroys the space key this one
+    /// is wrapped under, and no subject erasure reaches it.
+    Space(SealedSecret),
+}
+
+impl MentionSeal {
+    /// The ciphertext, whichever key it is under. For a caller that moves
+    /// or copies a sealed payload without opening it.
+    #[must_use]
+    pub const fn sealed(&self) -> &SealedSecret {
+        match self {
+            Self::Subject(s) | Self::Space(s) => s,
+        }
+    }
+
+    /// Whether this payload is under the space-level payload key, and so
+    /// outside the reach of every subject erasure.
+    #[must_use]
+    pub const fn is_space_keyed(&self) -> bool {
+        matches!(self, Self::Space(_))
     }
 }
 
@@ -887,6 +1024,16 @@ impl RowAad {
     }
 }
 
+/// What the associated data's subject component renders as for a row that
+/// names no subject.
+///
+/// Not 32 hex digits, and a subject always renders as exactly that, so no
+/// subject id can produce this string. That is what stops a space-sealed
+/// payload from being presentable as some subject's own, and a
+/// reassignment that moved only the column leaves a payload that opens
+/// under neither key.
+pub(crate) const SPACE_KEYED: &str = "space";
+
 /// The associated data a mention's seal authenticates: the
 /// scope-qualified mention key.
 ///
@@ -896,11 +1043,14 @@ impl RowAad {
 pub struct MentionAad(RowAad);
 
 impl MentionAad {
+    /// `subject` is the row's subject column: `None` for a
+    /// knowledge-space row, which renders as a literal that is not 32
+    /// hex digits and so cannot collide with any subject's own binding.
     #[must_use]
     pub fn new(
         scope: RowScope,
         entity_id: EntityId,
-        subject: SubjectId,
+        subject: Option<SubjectId>,
         memory_id: MemoryId,
         recorded_at_unix_nanos: u64,
     ) -> Self {
@@ -909,7 +1059,10 @@ impl MentionAad {
         row.push(':');
         push_hex(&mut row, &entity_id.to_bytes());
         row.push(':');
-        push_hex(&mut row, &subject.to_bytes());
+        match subject {
+            Some(subject) => push_hex(&mut row, &subject.to_bytes()),
+            None => row.push_str(SPACE_KEYED),
+        }
         row.push(':');
         push_hex(&mut row, &memory_id.to_be_bytes());
         row.push(':');
@@ -1052,16 +1205,21 @@ pub mod mention_flags {
 // Value struct.
 // ---------------------------------------------------------------------------
 
-/// One subject's spelling of one entity, produced by one memory.
+/// One spelling of one entity, produced by one memory.
 ///
 /// Everything identifying on this row is scope and plaintext by
 /// necessity — the indexes an erasure and a `FORGET` walk are keyed on
-/// it. Everything the subject supplied is in `sealed`.
+/// it. Everything the writer supplied is in `sealed`.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EntityMentionRow {
     pub entity_id_bytes: [u8; 16],
-    /// The subject whose memory supplied this spelling. Its data key is
-    /// the only key that opens `sealed`.
+    /// The subject whose memory supplied this spelling, and the one key
+    /// that opens `sealed`.
+    ///
+    /// [`SubjectId::KNOWLEDGE_BASE`] on a knowledge-space mention, which
+    /// names no contributing end user and is sealed under the space-level
+    /// payload key instead. Read it through [`Self::subject`], which
+    /// reports those bytes as `None`.
     pub subject_bytes: [u8; 16],
     /// The session the mention was written in. Per-utterance, unlike
     /// entity identity, which is session-agnostic.
@@ -1072,9 +1230,9 @@ pub struct EntityMentionRow {
     /// Record-axis instant. A read renders an entity by its earliest
     /// surviving mention by this value.
     pub recorded_at_unix_nanos: u64,
-    /// The spelling and the attributes, sealed under the subject's data
-    /// key and bound to this row's scope-qualified key.
-    pub sealed: SealedSecret,
+    /// The spelling and the attributes, sealed under the key this row's
+    /// subject column names and bound to this row's scope-qualified key.
+    pub sealed: MentionSeal,
     pub flags: u32,
 }
 
@@ -1084,9 +1242,17 @@ impl EntityMentionRow {
         EntityId::from(self.entity_id_bytes)
     }
 
+    /// The subject whose memory supplied this spelling, or `None` for a
+    /// knowledge-space mention, which names no contributing end user.
+    ///
+    /// A stored all-zero subject is reported as `None` rather than as the
+    /// knowledge-base subject: no subject an application can name derives
+    /// to those bytes, so they cannot have come from an attributed write,
+    /// and treating them as a subject would hand an erasure a key to
+    /// destroy that nothing is sealed under.
     #[must_use]
-    pub const fn subject(&self) -> SubjectId {
-        SubjectId::from_bytes(self.subject_bytes)
+    pub fn subject(&self) -> Option<SubjectId> {
+        Some(SubjectId::from_bytes(self.subject_bytes)).filter(|s| !s.is_knowledge_base())
     }
 
     #[must_use]
@@ -1195,6 +1361,13 @@ pub fn mentions_of_entity_bounds(entity_id: EntityId) -> (MentionKey, MentionKey
 
 /// Inclusive key bounds over every mention one subject contributed in
 /// one scope.
+///
+/// Takes a real subject, so the band it covers never includes a
+/// knowledge-space mention: those sit under
+/// [`SubjectId::KNOWLEDGE_BASE`], the all-zero id no application string
+/// derives and no write may name. That is the whole of the guarantee —
+/// the erasure sweep enumerates through these bounds, and a tenant-level
+/// name is not in them.
 #[must_use]
 pub fn mentions_of_subject_bounds(
     scope: RowScope,
@@ -1334,18 +1507,18 @@ mod tests {
         k.mint_subject(s2).unwrap();
 
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, s1, MemoryId::from_raw(9), 100);
+        let aad = MentionAad::new(scope(), eid, Some(s1), MemoryId::from_raw(9), 100);
         let sealed = k
-            .seal_mention(s1, &aad, &MentionPayload::named("Acme Corp").encode())
+            .seal_mention(Some(s1), &aad, &MentionPayload::named("Acme Corp").encode())
             .unwrap();
 
-        let opened = k.open_mention(s1, &aad, &sealed).unwrap();
+        let opened = k.open_mention(Some(s1), &aad, &sealed).unwrap();
         assert_eq!(
             MentionPayload::decode(&opened).unwrap().spelling,
             "Acme Corp"
         );
         assert_eq!(
-            k.open_mention(s2, &aad, &sealed),
+            k.open_mention(Some(s2), &aad, &sealed),
             Err(MentionKeyError::Unreadable)
         );
     }
@@ -1359,25 +1532,31 @@ mod tests {
         let s = SubjectId::from_bytes([1; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, s, MemoryId::from_raw(9), 100);
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 100);
         let sealed = k
-            .seal_mention(s, &aad, &MentionPayload::named("Acme Corp").encode())
+            .seal_mention(Some(s), &aad, &MentionPayload::named("Acme Corp").encode())
             .unwrap();
 
         for other in [
-            MentionAad::new(scope(), EntityId::new(), s, MemoryId::from_raw(9), 100),
-            MentionAad::new(scope(), eid, s, MemoryId::from_raw(10), 100),
-            MentionAad::new(scope(), eid, s, MemoryId::from_raw(9), 101),
+            MentionAad::new(
+                scope(),
+                EntityId::new(),
+                Some(s),
+                MemoryId::from_raw(9),
+                100,
+            ),
+            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(10), 100),
+            MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(9), 101),
             MentionAad::new(
                 RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]),
                 eid,
-                s,
+                Some(s),
                 MemoryId::from_raw(9),
                 100,
             ),
         ] {
             assert_eq!(
-                k.open_mention(s, &other, &sealed),
+                k.open_mention(Some(s), &other, &sealed),
                 Err(MentionKeyError::Unreadable)
             );
         }
@@ -1392,15 +1571,15 @@ mod tests {
         let s = SubjectId::from_bytes([3; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, s, MemoryId::from_raw(1), 5);
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), 5);
         let sealed = k
-            .seal_mention(s, &aad, &MentionPayload::named("Priya").encode())
+            .seal_mention(Some(s), &aad, &MentionPayload::named("Priya").encode())
             .unwrap();
-        assert!(k.open_mention(s, &aad, &sealed).is_ok());
+        assert!(k.open_mention(Some(s), &aad, &sealed).is_ok());
 
         assert!(k.destroy_subject(s));
         assert_eq!(
-            k.open_mention(s, &aad, &sealed),
+            k.open_mention(Some(s), &aad, &sealed),
             Err(MentionKeyError::NoSubjectKey)
         );
         assert!(!k.destroy_subject(s));
@@ -1432,7 +1611,7 @@ mod tests {
         let s = SubjectId::from_bytes([4; 16]);
         k.mint_subject(s).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, s, MemoryId::from_raw(2), 42);
+        let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(2), 42);
         let row = EntityMentionRow {
             entity_id_bytes: eid.to_bytes(),
             subject_bytes: s.to_bytes(),
@@ -1440,7 +1619,7 @@ mod tests {
             memory_id_bytes: MemoryId::from_raw(2).to_be_bytes(),
             recorded_at_unix_nanos: 42,
             sealed: k
-                .seal_mention(s, &aad, &MentionPayload::named("Acme").encode())
+                .seal_mention(Some(s), &aad, &MentionPayload::named("Acme").encode())
                 .unwrap(),
             flags: 0,
         };
@@ -1485,7 +1664,7 @@ mod tests {
             for (i, at) in [300u64, 100, 200].into_iter().enumerate() {
                 let s = SubjectId::from_bytes([u8::try_from(i).unwrap() + 1; 16]);
                 k.mint_subject(s).unwrap();
-                let aad = MentionAad::new(scope(), eid, s, MemoryId::from_raw(1), at);
+                let aad = MentionAad::new(scope(), eid, Some(s), MemoryId::from_raw(1), at);
                 let row = EntityMentionRow {
                     entity_id_bytes: eid.to_bytes(),
                     subject_bytes: s.to_bytes(),
@@ -1493,7 +1672,7 @@ mod tests {
                     memory_id_bytes: MemoryId::from_raw(1).to_be_bytes(),
                     recorded_at_unix_nanos: at,
                     sealed: k
-                        .seal_mention(s, &aad, &MentionPayload::named("x").encode())
+                        .seal_mention(Some(s), &aad, &MentionPayload::named("x").encode())
                         .unwrap(),
                     flags: 0,
                 };

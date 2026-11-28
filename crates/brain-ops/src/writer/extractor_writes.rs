@@ -176,11 +176,21 @@ pub fn relation_create_internal(
         payload.extracted_at_unix_nanos,
         payload.is_symmetric,
     );
-    let attribution = match (payload.subject, keys) {
-        (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
-            subject: s,
-            keys: k,
-        },
+    // The row's SPACE decides which key its properties go under. A
+    // knowledge-space relation asserts something true for the tenant, so it
+    // names no end user and seals under the space-level payload key; an
+    // ordinary relation names the subject whose memory asserted it. A write
+    // that can name neither stores no properties at all.
+    let attribution = match (payload.subject, keys, scope.is_knowledge_space()) {
+        (None, Some(k), true) => {
+            brain_metadata::tables::relation::RelationAttribution::Tenant { keys: k }
+        }
+        (Some(s), Some(k), false) => {
+            brain_metadata::tables::relation::RelationAttribution::Subject {
+                subject: s,
+                keys: k,
+            }
+        }
         _ => brain_metadata::tables::relation::RelationAttribution::Unattributed,
     };
     relation_create(
@@ -231,7 +241,7 @@ mod tests {
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             test_scope(),
             &e,
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             1,
@@ -320,7 +330,7 @@ mod tests {
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 test_scope(),
                 &e,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,

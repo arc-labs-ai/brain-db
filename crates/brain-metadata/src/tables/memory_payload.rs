@@ -85,17 +85,11 @@ use brain_core::MemoryId;
 use brain_crypto::SealedSecret;
 use zeroize::Zeroizing;
 
-use super::entity_mention::{push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
+use super::entity_mention::{
+    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
+};
 use super::memory::MemoryMetadata;
 use super::scope::RowScope;
-
-/// What the associated data's subject component renders as for a row that
-/// names no subject.
-///
-/// Not 32 hex digits, and a subject always renders as exactly that, so no
-/// subject id can produce this string. That is what stops a space-sealed
-/// payload from being presentable as some subject's own.
-const SPACE_KEYED: &str = "space";
 
 /// Which of the three per-memory payload classes a ciphertext is.
 ///

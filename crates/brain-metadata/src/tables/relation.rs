@@ -8,11 +8,25 @@
 //!
 //! ## A relation's properties are payload
 //!
-//! A relation row belongs to **one** contributing subject — the subject
-//! whose memory asserted it — and its properties are that subject's
-//! content. They are therefore sealed under that subject's data key and
-//! never stored in the clear: destroying the key makes them unreadable
-//! in every copy that key reaches, a pre-erasure snapshot included.
+//! The row's **subject column** decides which key its properties are
+//! under, and nothing else does — the same rule
+//! [`crate::tables::memory_payload`] states for a memory's payloads.
+//!
+//! A relation row in an ordinary space belongs to **one** contributing
+//! subject — the subject whose memory asserted it — and its properties
+//! are that subject's content. They are sealed under that subject's data
+//! key and never stored in the clear: destroying the key makes them
+//! unreadable in every copy that key reaches, a pre-erasure snapshot
+//! included.
+//!
+//! A relation row in a namespace's reserved KNOWLEDGE SPACE
+//! ([`crate::tables::scope::knowledge_space`]) asserts something true for
+//! the tenant rather than for one end user, so it names **no** subject
+//! and its properties are sealed under the **space-level payload key**.
+//! That is cover and not erasure: the properties die with the space, and
+//! no subject erasure reaches them — which is the point, since a
+//! tenant-level assertion must not be destroyable by one end user's
+//! erasure request.
 //!
 //! Everything else on the row is plaintext scope by necessity, because
 //! the indexes a `FORGET`, an erasure and a graph walk range over are
@@ -24,9 +38,9 @@
 //! subjects, and two subjects asserting the same edge produce two rows a
 //! graph walk unions rather than one shared row.
 //!
-//! A row whose writer could not name a contributing subject carries
-//! **no** properties — [`RelationAttribution::Unattributed`] refuses
-//! them rather than storing them unsealed.
+//! A row in an ordinary space whose writer could not name a contributing
+//! subject carries **no** properties — [`RelationAttribution::Unattributed`]
+//! refuses them rather than storing them unsealed.
 //!
 //! ## Tables
 //!
@@ -48,13 +62,14 @@
 //! is the directional index.
 
 use crate::impl_redb_rkyv_value;
-use crate::tables::entity_mention::{MentionAad, MentionKeyError, SubjectDataKeys, SubjectId};
+use crate::tables::entity_mention::{
+    MentionAad, MentionKeyError, MentionSeal, SubjectDataKeys, SubjectId,
+};
 use crate::tables::scope::RowScope;
 use brain_core::Relation;
 use brain_core::{
     EntityId, ExtractorId, MemoryId, NamespaceId, NodeRef, RelationId, RelationTypeId, SpaceId,
 };
-use brain_crypto::SealedSecret;
 use redb::TableDefinition;
 use zeroize::Zeroizing;
 
@@ -124,6 +139,24 @@ pub enum RelationPropertyError {
     #[error("relation properties need a contributing subject to seal them under")]
     Unattributed,
 
+    /// A write named a contributing end user for a row in the
+    /// namespace's reserved knowledge space.
+    ///
+    /// Refused. A knowledge-space row asserts something true for the
+    /// whole tenant, and sealing its properties under one end user's data
+    /// key would let that user's erasure destroy the tenant's content.
+    #[error("a knowledge-space relation names no contributing end user")]
+    SubjectInKnowledgeSpace,
+
+    /// A write asked for space-level keying on a row outside the
+    /// namespace's reserved knowledge space.
+    ///
+    /// Refused. The space-level payload key is reached by no subject
+    /// erasure, so an ordinary space's row sealed under it would hold an
+    /// end user's own content beyond the reach of their erasure request.
+    #[error("space-level keying is for the knowledge space only")]
+    TenantOutsideKnowledgeSpace,
+
     /// The subject's data key could not seal or open the properties.
     #[error("{0}")]
     Key(#[from] MentionKeyError),
@@ -139,22 +172,33 @@ pub enum RelationPropertyError {
 /// producer-sealed properties and their subject without a key source.
 pub enum RelationAttribution<'a> {
     /// The subject whose memory asserted the relation, with the key
-    /// source its properties seal under.
+    /// source its properties seal under. Refused in the knowledge space,
+    /// whose rows name no contributing end user.
     Subject {
         subject: SubjectId,
         keys: &'a dyn SubjectDataKeys,
     },
 
+    /// A write into the namespace's reserved KNOWLEDGE SPACE: the row
+    /// names no contributing end user and its properties seal under the
+    /// **space-level payload key**.
+    ///
+    /// The assertion is the tenant's, so no subject erasure reaches it
+    /// and a space purge is its only cover. Refused outside the knowledge
+    /// space, where a row sealed under that key would be an end user's
+    /// own content beyond the reach of their erasure.
+    Tenant { keys: &'a dyn SubjectDataKeys },
+
     /// No contributing subject is known here. The relation row is
     /// written — a graph edge is still an edge — and its properties are
-    /// **refused**, because a property blob with no subject has no key
-    /// that an erasure could destroy.
+    /// **refused**, because a property blob with no subject and no
+    /// knowledge space to put it in has no key at all.
     Unattributed,
 
     /// Producer-sealed properties and their contributing subject for replay.
     Sealed {
         subject: Option<SubjectId>,
-        properties: Option<&'a SealedSecret>,
+        properties: Option<&'a MentionSeal>,
     },
 }
 
@@ -171,6 +215,7 @@ impl std::fmt::Debug for RelationAttribution<'_> {
                 .debug_struct("RelationAttribution::Sealed")
                 .field("subject", subject)
                 .finish_non_exhaustive(),
+            Self::Tenant { .. } => f.write_str("RelationAttribution::Tenant"),
             Self::Unattributed => f.write_str("RelationAttribution::Unattributed"),
         }
     }
@@ -183,7 +228,7 @@ impl RelationAttribution<'_> {
         match self {
             Self::Subject { subject, .. } => Some(*subject),
             Self::Sealed { subject, .. } => *subject,
-            Self::Unattributed => None,
+            Self::Tenant { .. } | Self::Unattributed => None,
         }
     }
 }
@@ -209,11 +254,14 @@ const RELATION_PROPERTIES_SLOT: [u8; 16] = [0xFF; 16];
 pub struct RelationAad(MentionAad);
 
 impl RelationAad {
+    /// `subject` is the row's subject column: `None` for a
+    /// knowledge-space row, whose properties are under the space-level
+    /// payload key.
     #[must_use]
     pub fn new(
         scope: RowScope,
         relation_id: RelationId,
-        subject: SubjectId,
+        subject: Option<SubjectId>,
         extracted_at_unix_nanos: u64,
     ) -> Self {
         Self(MentionAad::new(
@@ -225,22 +273,23 @@ impl RelationAad {
         ))
     }
 
-    /// The associated data a stored row's own columns imply. `None` when
-    /// the row names no contributing subject, and therefore holds no
-    /// properties to authenticate.
+    /// The associated data a stored row's own columns imply.
     #[must_use]
-    pub fn of_row(scope: RowScope, id: RelationId, m: &RelationMetadata) -> Option<Self> {
-        Some(Self::new(
-            scope,
-            id,
-            m.asserted_by()?,
-            m.extracted_at_unix_nanos,
-        ))
+    pub fn of_row(scope: RowScope, id: RelationId, m: &RelationMetadata) -> Self {
+        Self::new(scope, id, m.asserted_by(), m.extracted_at_unix_nanos)
     }
 }
 
-/// Seal a relation's properties under its contributing subject's data
-/// key, bound to the scope-qualified relation row.
+/// Seal a relation's properties under the key the row's scope and
+/// attribution imply, bound to the scope-qualified relation row.
+///
+/// `scope` is the gate, and it is checked in both directions. A row in
+/// the namespace's reserved knowledge space names no contributing end
+/// user and takes [`RelationAttribution::Tenant`]; a row in any other
+/// space names one and may not take `Tenant`. Neither mismatch is
+/// reconciled: the first would make one end user's erasure destroy the
+/// tenant's assertion, the second would put an end user's own content
+/// beyond the reach of every erasure.
 ///
 /// On a live write, an empty blob seals to `None`: a row with no properties stores no
 /// ciphertext, so an open never has to distinguish "no properties" from
@@ -248,24 +297,36 @@ impl RelationAad {
 ///
 /// # Errors
 /// [`RelationPropertyError::Unattributed`] when a non-empty blob arrives
-/// with no subject to seal it under; [`RelationPropertyError::Key`] when
-/// the subject's data key is absent or destroyed.
+/// with no subject and no knowledge space to seal it under;
+/// [`RelationPropertyError::SubjectInKnowledgeSpace`] and
+/// [`RelationPropertyError::TenantOutsideKnowledgeSpace`] for the two
+/// scope mismatches; [`RelationPropertyError::Key`] when the key the row
+/// names is absent or destroyed.
 pub fn seal_relation_properties(
     scope: RowScope,
     relation_id: RelationId,
     extracted_at_unix_nanos: u64,
     properties: &[u8],
     attribution: &RelationAttribution<'_>,
-) -> Result<Option<SealedSecret>, RelationPropertyError> {
+) -> Result<Option<MentionSeal>, RelationPropertyError> {
+    let knowledge = scope.is_knowledge_space();
     match attribution {
         RelationAttribution::Sealed {
             subject,
             properties,
         } => {
-            if properties.is_some() && subject.is_none() {
-                return Err(RelationPropertyError::Unattributed);
+            if subject.is_some() && knowledge {
+                return Err(RelationPropertyError::SubjectInKnowledgeSpace);
             }
-            Ok(properties.cloned())
+            match (properties, subject) {
+                (Some(MentionSeal::Subject(_)), None) | (Some(MentionSeal::Space(_)), Some(_)) => {
+                    Err(RelationPropertyError::Key(MentionKeyError::VariantMismatch))
+                }
+                (Some(MentionSeal::Space(_)), None) if !knowledge => {
+                    Err(RelationPropertyError::TenantOutsideKnowledgeSpace)
+                }
+                _ => Ok(properties.cloned()),
+            }
         }
         RelationAttribution::Unattributed => {
             if properties.is_empty() {
@@ -274,12 +335,29 @@ pub fn seal_relation_properties(
                 Err(RelationPropertyError::Unattributed)
             }
         }
-        RelationAttribution::Subject { subject, keys } => {
+        RelationAttribution::Tenant { keys } => {
+            if !knowledge {
+                return Err(RelationPropertyError::TenantOutsideKnowledgeSpace);
+            }
             if properties.is_empty() {
                 return Ok(None);
             }
-            let aad = RelationAad::new(scope, relation_id, *subject, extracted_at_unix_nanos);
-            Ok(Some(keys.seal_mention(*subject, &aad.0, properties)?))
+            let aad = RelationAad::new(scope, relation_id, None, extracted_at_unix_nanos);
+            Ok(Some(keys.seal_mention(None, &aad.0, properties)?))
+        }
+        RelationAttribution::Subject { subject, keys } => {
+            if knowledge {
+                return Err(RelationPropertyError::SubjectInKnowledgeSpace);
+            }
+            if properties.is_empty() {
+                return Ok(None);
+            }
+            let aad = RelationAad::new(scope, relation_id, Some(*subject), extracted_at_unix_nanos);
+            Ok(Some(keys.seal_mention(
+                Some(*subject),
+                &aad.0,
+                properties,
+            )?))
         }
     }
 }
@@ -304,7 +382,7 @@ pub fn relation_properties(
     let Some(sealed) = m.sealed_properties.as_ref() else {
         return Ok(None);
     };
-    let subject = m.asserted_by().ok_or(MentionKeyError::NoSubjectKey)?;
+    let subject = m.asserted_by();
     let aad = RelationAad::new(scope, id, subject, m.extracted_at_unix_nanos);
     keys.open_mention(subject, &aad.0, sealed).map(Some)
 }
@@ -371,13 +449,16 @@ pub struct RelationMetadata {
     /// an erasure walks is keyed on it: erasure must be able to find the
     /// rows it has made unreadable.
     ///
-    /// `None` on a row written by a path that cannot name a contributing
-    /// subject. Such a row carries no properties at all.
+    /// `None` on a knowledge-space row, whose assertion is the tenant's
+    /// and whose properties are under the space-level payload key, and on
+    /// a row written by a path that cannot name a contributing subject —
+    /// which carries no properties at all.
     pub asserted_by_bytes: Option<[u8; 16]>,
-    /// The properties, sealed under the contributing subject's data key
-    /// and bound to this row's scope-qualified id. `None` when the row
-    /// has no properties.
-    pub sealed_properties: Option<SealedSecret>,
+    /// The properties, sealed under the key `asserted_by_bytes` names —
+    /// the contributing subject's data key, or the space-level payload
+    /// key on a knowledge-space row — and bound to this row's
+    /// scope-qualified id. `None` when the row has no properties.
+    pub sealed_properties: Option<MentionSeal>,
     pub version: u32,
     pub confidence: f32,
     pub extractor_id: u32,
@@ -455,7 +536,7 @@ impl RelationMetadata {
     }
 
     /// The subject whose memory asserted this relation, or `None` on a
-    /// row written with no attribution.
+    /// knowledge-space row and on a row written with no attribution.
     #[must_use]
     pub fn asserted_by(&self) -> Option<SubjectId> {
         self.asserted_by_bytes.map(SubjectId::from_bytes)
@@ -506,13 +587,13 @@ impl_redb_rkyv_value!(RelationMetadata, "brain_metadata::RelationMetadata");
 /// `superseded_by / tombstoned` only — validity-window timing is left
 /// to query-time.
 ///
-/// Seals `r.properties_blob` under the attributed subject's data key;
-/// the plaintext never reaches the row.
+/// Seals `r.properties_blob` under the key `scope` and `attribution`
+/// imply; the plaintext never reaches the row.
 ///
 /// # Errors
-/// As [`seal_relation_properties`]: properties with no contributing
-/// subject are refused, and a subject whose key is absent or destroyed
-/// cannot seal.
+/// As [`seal_relation_properties`]: properties with no key to go under
+/// are refused, a subject and a knowledge space together are refused,
+/// and a subject whose key is absent or destroyed cannot seal.
 pub fn metadata_from_relation(
     r: &Relation,
     scope: RowScope,

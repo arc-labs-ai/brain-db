@@ -427,7 +427,7 @@ pub(crate) mod relation_prereqs {
                 &crate::tables::entity_mention::fixture_entity_keys(),
                 scope,
                 &entity,
-                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
                 SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 0,

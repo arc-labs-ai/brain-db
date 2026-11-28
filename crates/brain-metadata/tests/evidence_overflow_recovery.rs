@@ -93,7 +93,7 @@ fn seeded(subject: EntityId) -> (tempfile::TempDir, MetadataDb, PredicateId) {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
         &Entity::new_active(subject, EntityTypeId(1), "Acme".into(), "Acme".into(), T0),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         MemoryId::from_raw(1),
         T0,

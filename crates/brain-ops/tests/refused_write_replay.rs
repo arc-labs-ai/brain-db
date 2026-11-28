@@ -60,7 +60,7 @@ fn register_entity(db: &MetadataDb, name: &str) -> EntityId {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
         &entity,
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         1,
@@ -429,7 +429,7 @@ fn upsert_entity_phase(id: EntityId, name: &str) -> Phase {
     Phase::UpsertEntity {
         id,
         ty: EntityType::PERSON_ID,
-        subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         session: SessionId::DEFAULT,
         canonical: name.into(),
         attributes: brain_core::EntityAttributes::default(),
@@ -829,7 +829,7 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
         SPACE,
         Phase::UpdateEntity {
             id: updated,
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             spelling: "Updated Again".into(),
             attributes_blob: Vec::new(),
@@ -843,7 +843,7 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
         SPACE,
         Phase::UpdateEntity {
             id: defended,
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             spelling: "Hijacked By Tenant B".into(),
             attributes_blob: Vec::new(),
@@ -924,7 +924,7 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
         SPACE,
         Phase::RenameEntity {
             id: renamed,
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             new_spelling: "Renamed Again".into(),
             at_unix_nanos: NOW + 5,
@@ -937,7 +937,7 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
         OTHER_SPACE,
         Phase::RenameEntity {
             id: defended,
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: SessionId::DEFAULT,
             new_spelling: "Renamed By Other Space".into(),
             at_unix_nanos: NOW + 5,

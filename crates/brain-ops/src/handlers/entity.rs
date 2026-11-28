@@ -129,8 +129,24 @@ pub const MAX_ENTITY_ALIASES: usize = 256;
 /// having its mention filed under the delegating credential, which would put
 /// every end user's names on one identity and out of reach of any one
 /// erasure.
-fn mention_subject(ctx: &OpsContext) -> Result<SubjectId, OpError> {
-    ctx.caller_subject.ok_or_else(|| {
+/// The subject an entity this request creates is named under.
+///
+/// **A write into the reserved knowledge space names NO subject, whoever
+/// sent it.** The name is true for the whole tenant and has no
+/// contributing end user, so the mention seals under the space-level
+/// payload key and no subject erasure reaches it. Naming the writing
+/// credential's own subject there would let one end user's erasure strip
+/// the name off an entity every space in the namespace reads, and mark it
+/// orphaned.
+///
+/// Everywhere else a subject is required: an entity name is stored per
+/// subject, and a request that names no end user has nothing to store it
+/// under.
+fn mention_subject(ctx: &OpsContext) -> Result<Option<SubjectId>, OpError> {
+    if ctx.writes_to_knowledge_space() {
+        return Ok(None);
+    }
+    ctx.caller_subject.map(Some).ok_or_else(|| {
         OpError::InvalidRequest(
             "this write names no subject: an entity name is stored per subject, \
              and this request named no end user to store it under"

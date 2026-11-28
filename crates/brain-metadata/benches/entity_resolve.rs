@@ -70,7 +70,7 @@ fn build_fixture(n: usize) -> Fixture {
             &fixture_entity_keys(),
             bench_scope(),
             &entity,
-            FIXTURE_SUBJECT,
+            Some(FIXTURE_SUBJECT),
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             now,

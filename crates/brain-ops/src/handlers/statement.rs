@@ -2592,7 +2592,7 @@ mod auto_supersede_question_bridge_tests {
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope_for(fx.space),
             &e,
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             1,

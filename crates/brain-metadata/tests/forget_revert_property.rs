@@ -115,7 +115,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             normalize_name(name),
             NOW,
         ),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         NOW,

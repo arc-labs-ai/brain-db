@@ -77,7 +77,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), normalize_name(name), T0),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         T0,

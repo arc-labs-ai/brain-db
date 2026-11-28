@@ -859,14 +859,18 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             7,
         );
         let sealed = k
-            .seal_mention(subject(), &aad, &MentionPayload::named("Priya").encode())
+            .seal_mention(
+                Some(subject()),
+                &aad,
+                &MentionPayload::named("Priya").encode(),
+            )
             .unwrap();
-        assert!(k.open_mention(subject(), &aad, &sealed).is_ok());
+        assert!(k.open_mention(Some(subject()), &aad, &sealed).is_ok());
 
         let purged = k.purge_space(&f.signer, 1_700_000_000_000).unwrap();
         assert!(
@@ -878,7 +882,7 @@ mod tests {
             Err(MentionKeyError::NoSpaceKey),
         );
         assert_eq!(
-            k.open_mention(subject(), &aad, &sealed),
+            k.open_mention(Some(subject()), &aad, &sealed),
             Err(MentionKeyError::NoSubjectKey),
         );
         assert!(
@@ -942,15 +946,19 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             7,
         );
         let sealed = k
-            .seal_mention(subject(), &aad, &MentionPayload::named("Priya").encode())
+            .seal_mention(
+                Some(subject()),
+                &aad,
+                &MentionPayload::named("Priya").encode(),
+            )
             .unwrap();
         assert_eq!(
-            k.open_mention(other, &aad, &sealed),
+            k.open_mention(Some(other), &aad, &sealed),
             Err(MentionKeyError::Unreadable),
             "a mention opens under no other subject's key"
         );
@@ -960,7 +968,7 @@ mod tests {
         assert!(!k.holds_subject(subject()));
         assert!(k.holds_subject(other), "an erasure reaches one subject");
         assert_eq!(
-            k.open_mention(subject(), &aad, &sealed),
+            k.open_mention(Some(subject()), &aad, &sealed),
             Err(MentionKeyError::NoSubjectKey),
         );
     }
@@ -976,10 +984,10 @@ mod tests {
         k.mint_subject(subject()).unwrap();
         k.mint_subject(other_subject).unwrap();
         let eid = EntityId::new();
-        let aad = MentionAad::new(scope(), eid, subject(), MemoryId::from_raw(9), 100);
+        let aad = MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(9), 100);
         let sealed = k
             .seal_mention(
-                subject(),
+                Some(subject()),
                 &aad,
                 &MentionPayload::named("Acme Corp").encode(),
             )
@@ -989,23 +997,29 @@ mod tests {
             MentionAad::new(
                 scope(),
                 EntityId::new(),
-                subject(),
+                Some(subject()),
                 MemoryId::from_raw(9),
                 100,
             ),
-            MentionAad::new(scope(), eid, other_subject, MemoryId::from_raw(9), 100),
-            MentionAad::new(scope(), eid, subject(), MemoryId::from_raw(10), 100),
-            MentionAad::new(scope(), eid, subject(), MemoryId::from_raw(9), 101),
+            MentionAad::new(
+                scope(),
+                eid,
+                Some(other_subject),
+                MemoryId::from_raw(9),
+                100,
+            ),
+            MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(10), 100),
+            MentionAad::new(scope(), eid, Some(subject()), MemoryId::from_raw(9), 101),
             MentionAad::new(
                 RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]),
                 eid,
-                subject(),
+                Some(subject()),
                 MemoryId::from_raw(9),
                 100,
             ),
         ] {
             assert_eq!(
-                k.open_mention(subject(), &other, &sealed),
+                k.open_mention(Some(subject()), &other, &sealed),
                 Err(MentionKeyError::Unreadable),
             );
         }
@@ -1073,12 +1087,16 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             7,
         );
         let sealed = k
-            .seal_mention(subject(), &aad, &MentionPayload::named("Priya").encode())
+            .seal_mention(
+                Some(subject()),
+                &aad,
+                &MentionPayload::named("Priya").encode(),
+            )
             .unwrap();
         let before = k.name_tag(EntityTypeId::from(1), "acme corp").unwrap();
 
@@ -1111,7 +1129,7 @@ mod tests {
             "a new space key is a new MAC key"
         );
         assert_eq!(
-            k.open_mention(subject(), &aad, &sealed)
+            k.open_mention(Some(subject()), &aad, &sealed)
                 .map(|p| MentionPayload::decode(&p).unwrap().spelling),
             Ok("Priya".to_string()),
             "a rotation rewraps the data keys and rewrites no payload"
@@ -1140,15 +1158,19 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             7,
         );
         let sealed = k
-            .seal_mention(subject(), &aad, &MentionPayload::named("Priya").encode())
+            .seal_mention(
+                Some(subject()),
+                &aad,
+                &MentionPayload::named("Priya").encode(),
+            )
             .unwrap();
         assert_eq!(
-            snap.open_mention(subject(), &aad, &sealed)
+            snap.open_mention(Some(subject()), &aad, &sealed)
                 .map(|p| MentionPayload::decode(&p).unwrap().spelling),
             Ok("Priya".to_string()),
             "the snapshot is the same key material, so it opens the same mentions"

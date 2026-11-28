@@ -306,13 +306,15 @@ pub fn apply_rename_entity(
         })?
         .canonical_name;
 
-    let mention = MentionWrite::named(
-        *subject,
-        *session,
-        NO_CITING_MEMORY,
-        *at_unix_nanos,
-        new_spelling.clone(),
-    );
+    let mention = MentionWrite {
+        subject: *subject,
+        session: *session,
+        memory_id: NO_CITING_MEMORY,
+        recorded_at_unix_nanos: *at_unix_nanos,
+        payload: brain_metadata::tables::entity_mention::MentionPayload::named(
+            new_spelling.clone(),
+        ),
+    };
     entity_rename(wtxn, keys, *id, &mention).map_err(|e| entity_op_err("entity_rename", e))?;
 
     let persisted = entity_get_inside_wtxn(wtxn, keys, *id)
@@ -541,7 +543,7 @@ mod tests {
         Phase::UpsertEntity {
             id,
             ty: EntityType::PERSON_ID,
-            subject: FIXTURE_SUBJECT,
+            subject: Some(FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             canonical: name.into(),
             attributes: EntityAttributes::empty(),
@@ -605,7 +607,7 @@ mod tests {
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::UpdateEntity {
             id,
-            subject: FIXTURE_SUBJECT,
+            subject: Some(FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             spelling: "Alice Liddell".into(),
             attributes_blob: Vec::new(),
@@ -634,7 +636,7 @@ mod tests {
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::RenameEntity {
             id,
-            subject: FIXTURE_SUBJECT,
+            subject: Some(FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             new_spelling: "Alicia".into(),
             at_unix_nanos: NOW + 1_000,
@@ -710,7 +712,7 @@ mod tests {
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::UpdateEntity {
             id,
-            subject: FIXTURE_SUBJECT,
+            subject: Some(FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             spelling: "Mallory".into(),
             attributes_blob: Vec::new(),
@@ -741,7 +743,7 @@ mod tests {
         let id = seed_entity(&db, scope_a(), "Alice");
         let phase = Phase::RenameEntity {
             id,
-            subject: FIXTURE_SUBJECT,
+            subject: Some(FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             new_spelling: "Mallory".into(),
             at_unix_nanos: NOW + 1_000,

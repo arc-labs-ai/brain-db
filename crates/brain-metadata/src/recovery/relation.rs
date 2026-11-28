@@ -48,36 +48,43 @@ use crate::db::MetadataDb;
 use crate::relation::ops::{
     relation_create, relation_supersede, relation_tombstone, RelationOpError,
 };
+use crate::tables::entity_mention::MentionSeal;
 use crate::tables::entity_mention::SubjectId;
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope};
-use brain_crypto::SealedSecret;
 
 use super::{names_another_tenants_row, transient};
 
-/// The producer's sealed properties in the WAL's opaque byte representation.
-pub fn encode_properties(properties: Option<&SealedSecret>) -> Vec<u8> {
+/// The producer's sealed properties in the WAL's opaque byte
+/// representation.
+///
+/// The encoding carries which key the properties are under, so a replay
+/// restores the pairing the producer wrote rather than inferring one from
+/// the record's subject field.
+pub fn encode_properties(properties: Option<&MentionSeal>) -> Vec<u8> {
     properties
         .map(|p| {
             rkyv::to_bytes::<rkyv::rancor::Error>(p)
-                .expect("SealedSecret is rkyv-serializable")
+                .expect("MentionSeal is rkyv-serializable")
                 .into_vec()
         })
         .unwrap_or_default()
 }
 
-fn decode_properties(p: &RelationLinkPayload) -> Result<Option<SealedSecret>, MetadataSinkError> {
+/// The sealed properties a relation record carries, still ciphertext.
+///
+/// Decodes only. Whether the keying the blob declares is legal for the
+/// record's subject and space is decided once, by
+/// [`crate::tables::relation::seal_relation_properties`] on the
+/// [`RelationAttribution::Sealed`] path, which is the same gate a live
+/// write passes.
+fn decode_properties(p: &RelationLinkPayload) -> Result<Option<MentionSeal>, MetadataSinkError> {
     if p.sealed_properties.is_empty() {
         return Ok(None);
     }
-    if p.subject.is_none() {
-        return Err(MetadataSinkError::Corruption(
-            "relation properties need a contributing subject to seal them under".into(),
-        ));
-    }
     let mut bytes = rkyv::util::AlignedVec::<16>::with_capacity(p.sealed_properties.len());
     bytes.extend_from_slice(&p.sealed_properties);
-    rkyv::from_bytes::<SealedSecret, rkyv::rancor::Error>(&bytes)
+    rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&bytes)
         .map(Some)
         .map_err(|e| MetadataSinkError::Corruption(format!("relation sealed properties: {e}")))
 }

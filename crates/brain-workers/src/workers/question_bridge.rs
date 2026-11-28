@@ -354,7 +354,7 @@ mod tests {
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope(),
             &e,
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             1,
