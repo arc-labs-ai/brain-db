@@ -121,15 +121,26 @@ impl RequestScope {
     /// delegation), and the wire `connection_id` rides along so the
     /// connection-drop sweep still finds buffered work.
     ///
+    /// The selector's `subject` names the end user the op's rows belong to.
+    /// It is a data-partitioning claim and widens no capability: the grant
+    /// alone decides what the op may do. An empty subject names none, which
+    /// is a write with nothing per-subject to erase.
+    ///
     /// Callers MUST validate the request's `act_as` against
     /// `permissions & ACT_AS` and `may_act` before calling this — this
     /// constructor performs no authorization.
-    #[must_use]
+    ///
+    /// # Errors
+    /// The subject string the selector carries, when it is not a subject:
+    /// empty is reported by the edge as "omit the header", and anything
+    /// over 256 bytes or outside printable ASCII is refused rather than
+    /// reshaped. Validated here as well as at the edge, because the engine
+    /// does not trust a caller to have validated for it.
     pub fn to_effective_caller(
         &self,
         act_as: &brain_protocol::ActAs,
         connection_id: [u8; 16],
-    ) -> brain_ops::RequestCaller {
+    ) -> Result<brain_ops::RequestCaller, String> {
         // Ingress hashing: the wire carries a structured opaque space
         // string; the 16-byte storage id is a deterministic UUIDv5 of it,
         // with the namespace folded into the seed so equal strings under
@@ -141,7 +152,21 @@ impl RequestScope {
         } else {
             SpaceId::derive_from_string(&act_as.namespace, &act_as.space)
         };
-        brain_ops::RequestCaller::from_scope(
+        // Derived inside the effective `(namespace, space)`, so one tenant's
+        // subject string can never name another tenant's subject.
+        let subject = if act_as.subject.is_empty() {
+            None
+        } else {
+            Some(
+                brain_core::SubjectId::derive_from_string(
+                    &act_as.namespace,
+                    space_id,
+                    &act_as.subject,
+                )
+                .map_err(|e| format!("act_as: {e}"))?,
+            )
+        };
+        Ok(brain_ops::RequestCaller::from_scope(
             space_id,
             self.org_id,
             self.user_id,
@@ -150,7 +175,7 @@ impl RequestScope {
         )
         .with_session_id(connection_id)
         .with_space_string(act_as.space.clone())
-        .delegated()
+        .delegated(subject))
     }
 }
 
@@ -593,7 +618,67 @@ mod tests {
         brain_protocol::ActAs {
             namespace: "acme".into(),
             space: "acme:u1".into(),
+            subject: String::new(),
             grant,
+        }
+    }
+
+    /// A selector naming an end user yields a caller whose rows belong to
+    /// that end user, derived inside the effective `(namespace, space)`.
+    ///
+    /// And naming one is a data-partitioning claim only: the permissions are
+    /// the grant's and nothing else, so a subject buys no capability.
+    #[test]
+    fn a_selector_naming_a_subject_derives_it_inside_the_effective_scope() {
+        let svc = delegator(bits::ACT_AS | bits::STANDARD_SPACE);
+        let mut named = selector(bits::STANDARD_SPACE);
+        named.subject = "end-user-42".into();
+
+        let caller = svc
+            .to_effective_caller(&named, [0u8; 16])
+            .expect("a printable-ASCII subject");
+        let expected = brain_core::SubjectId::derive_from_string(
+            "acme",
+            SpaceId::derive_from_string("acme", "acme:u1"),
+            "end-user-42",
+        )
+        .unwrap();
+        assert_eq!(caller.mention_subject(), Some(expected));
+        assert_eq!(
+            caller.permissions,
+            bits::STANDARD_SPACE,
+            "a subject widens no capability"
+        );
+
+        // Two end users over one service principal are two writer channels,
+        // so their conflicting claims dispute rather than supersede.
+        let mut other = named.clone();
+        other.subject = "end-user-43".into();
+        let second = svc
+            .to_effective_caller(&other, [0u8; 16])
+            .expect("a printable-ASCII subject");
+        assert_ne!(caller.writer_channel(), second.writer_channel());
+    }
+
+    /// The engine validates the subject itself. The edge validates it too,
+    /// and that is exactly why this cannot rely on it: a value reshaped to
+    /// fit would name a different end user, whose rows the caller could
+    /// never reach again nor erase.
+    #[test]
+    fn a_subject_that_is_not_a_subject_is_refused_rather_than_coerced() {
+        let svc = delegator(bits::ACT_AS | bits::STANDARD_SPACE);
+        for bad in [
+            "end user 42".to_string(),
+            "end\tuser".to_string(),
+            "é".to_string(),
+            "u".repeat(brain_core::SubjectId::MAX_NAME_BYTES + 1),
+        ] {
+            let mut named = selector(bits::STANDARD_SPACE);
+            named.subject = bad.clone();
+            let err = svc
+                .to_effective_caller(&named, [0u8; 16])
+                .expect_err("this names no subject");
+            assert!(err.starts_with("act_as: "), "{bad:?} → {err}");
         }
     }
 
@@ -603,7 +688,9 @@ mod tests {
     #[test]
     fn a_delegation_that_names_nothing_receives_nothing() {
         let full = delegator(bits::FULL | bits::ACT_AS | bits::RESOLVE);
-        let caller = full.to_effective_caller(&selector(0), [0u8; 16]);
+        let caller = full
+            .to_effective_caller(&selector(0), [0u8; 16])
+            .expect("a selector naming no subject");
         assert_eq!(
             caller.permissions, 0,
             "a zero grant must yield zero permissions, not a standard-space floor"
@@ -616,7 +703,9 @@ mod tests {
     #[test]
     fn a_delegation_naming_the_standard_set_receives_exactly_it() {
         let full = delegator(bits::FULL | bits::ACT_AS);
-        let caller = full.to_effective_caller(&selector(bits::STANDARD_SPACE), [0u8; 16]);
+        let caller = full
+            .to_effective_caller(&selector(bits::STANDARD_SPACE), [0u8; 16])
+            .expect("a selector naming no subject");
         assert_eq!(caller.permissions, bits::STANDARD_SPACE);
     }
 
@@ -634,7 +723,9 @@ mod tests {
             bits::ALL,
             u32::MAX,
         ] {
-            let caller = read_only.to_effective_caller(&selector(grant), [0u8; 16]);
+            let caller = read_only
+                .to_effective_caller(&selector(grant), [0u8; 16])
+                .expect("a selector naming no subject");
             assert_eq!(
                 caller.permissions & !read_only.permissions,
                 0,
@@ -654,9 +745,13 @@ mod tests {
     fn a_delegate_receives_exactly_the_granted_delegable_bits() {
         let svc =
             delegator(bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::ADMIN);
-        let su = svc.to_effective_caller(&selector(bits::SCHEMA_UPLOAD), [0u8; 16]);
+        let su = svc
+            .to_effective_caller(&selector(bits::SCHEMA_UPLOAD), [0u8; 16])
+            .expect("a selector naming no subject");
         assert_eq!(su.permissions, bits::SCHEMA_UPLOAD);
-        let both = svc.to_effective_caller(&selector(bits::DELEGABLE), [0u8; 16]);
+        let both = svc
+            .to_effective_caller(&selector(bits::DELEGABLE), [0u8; 16])
+            .expect("a selector naming no subject");
         assert_eq!(
             both.permissions,
             bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD,
@@ -679,6 +774,7 @@ mod tests {
         );
         assert_eq!(
             svc.to_effective_caller(&selector(bits::DELEGABLE), [0u8; 16])
+                .expect("a selector naming no subject")
                 .permissions
                 & bits::RESOLVE,
             0,
@@ -692,7 +788,9 @@ mod tests {
     fn delegator_cannot_grant_a_bit_it_lacks() {
         let svc = delegator(bits::ACT_AS | bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD);
         assert!(act_as_grant_violation(svc.permissions, bits::ADMIN).is_some());
-        let caller = svc.to_effective_caller(&selector(bits::ADMIN), [0u8; 16]);
+        let caller = svc
+            .to_effective_caller(&selector(bits::ADMIN), [0u8; 16])
+            .expect("a selector naming no subject");
         assert_eq!(caller.permissions & bits::ADMIN, 0);
         assert_eq!(caller.permissions, 0);
     }
@@ -705,7 +803,9 @@ mod tests {
         let root = delegator(bits::FULL | bits::ACT_AS | bits::RESOLVE);
         assert_eq!(root.permissions & bits::ADMIN, bits::ADMIN);
         for grant in [bits::ADMIN, bits::ALL, u32::MAX, bits::FULL] {
-            let hop1 = root.to_effective_caller(&selector(grant), [0u8; 16]);
+            let hop1 = root
+                .to_effective_caller(&selector(grant), [0u8; 16])
+                .expect("a selector naming no subject");
             assert_eq!(
                 hop1.permissions & bits::ADMIN,
                 0,
@@ -728,7 +828,9 @@ mod tests {
                 act_as_grant_violation(svc.permissions, bad).is_some(),
                 "{bad:#x}"
             );
-            let caller = svc.to_effective_caller(&selector(bad), [0u8; 16]);
+            let caller = svc
+                .to_effective_caller(&selector(bad), [0u8; 16])
+                .expect("a selector naming no subject");
             assert_eq!(caller.permissions, 0, "{bad:#x}");
         }
     }
@@ -741,11 +843,13 @@ mod tests {
         let with = delegator(bits::ACT_AS | bits::RESOLVE | bits::RECALL);
         assert_eq!(
             with.to_effective_caller(&selector(bits::RESOLVE), [0u8; 16])
+                .expect("a selector naming no subject")
                 .permissions,
             bits::RESOLVE
         );
         assert_eq!(
             with.to_effective_caller(&selector(bits::RECALL), [0u8; 16])
+                .expect("a selector naming no subject")
                 .permissions
                 & bits::RESOLVE,
             0,
@@ -755,6 +859,7 @@ mod tests {
         assert_eq!(
             without
                 .to_effective_caller(&selector(bits::RESOLVE), [0u8; 16])
+                .expect("a selector naming no subject")
                 .permissions
                 & bits::RESOLVE,
             0,

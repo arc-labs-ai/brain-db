@@ -606,10 +606,10 @@ pub struct MemoryMetadata {
     /// erasure reaches them (§3c). Plaintext scope metadata, which **I2**
     /// names alongside space, session and the timestamps.
     ///
-    /// `None` names no contributing end user, and it is the state a
-    /// delegated write leaves: `act_as` selects a namespace and a space,
-    /// never an end user, so the wire carries no subject for the content it
-    /// speaks for. A `None` row's typed-graph half is refused rather than
+    /// `None` names no contributing end user, and it is the state a write
+    /// whose `act_as` selector named none leaves: a delegation carries a
+    /// subject, and a delegation that names one files the row under that end
+    /// user. A `None` row's typed-graph half is refused rather than
     /// attributed, because attributing every end user's mentions to the
     /// delegating credential would put one identity on all of them. The
     /// all-zero subject is not representable here — see [`MemorySubject`].

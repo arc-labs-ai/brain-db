@@ -124,16 +124,16 @@ pub const MAX_ENTITY_ALIASES: usize = 256;
 /// The subject this request's entity mentions belong to (§3c).
 ///
 /// Every spelling of an entity's name is sealed under one subject's data
-/// key, so an entity write names a subject or it does not happen. A
-/// delegated (`act_as`) request names none — `act_as` selects a namespace
-/// and a space, never an end user — and is refused here rather than having
-/// its mention filed under the delegating credential, which would put every
-/// end user's names on one identity and out of reach of any one erasure.
+/// key, so an entity write names a subject or it does not happen. A request
+/// whose `act_as` selector named no end user is refused here rather than
+/// having its mention filed under the delegating credential, which would put
+/// every end user's names on one identity and out of reach of any one
+/// erasure.
 fn mention_subject(ctx: &OpsContext) -> Result<SubjectId, OpError> {
     ctx.caller_subject.ok_or_else(|| {
         OpError::InvalidRequest(
             "this write names no subject: an entity name is stored per subject, \
-             and a delegated request carries no subject id to store it under"
+             and this request named no end user to store it under"
                 .into(),
         )
     })

@@ -172,6 +172,7 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
                     act_as: Some(ActAs {
                         namespace: "acme".into(),
                         space: "acme:main".into(),
+                        subject: String::new(),
                         // Delegation has no floor, so a delegation that
                         // drives ordinary tenant work names the standard set.
                         grant: brain_metadata::api_keys::bits::STANDARD_SPACE,

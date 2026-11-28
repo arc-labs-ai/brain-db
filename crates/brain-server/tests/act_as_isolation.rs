@@ -885,6 +885,7 @@ fn act_as_granting(namespace: &str, space: &str, grant: u32) -> ActAs {
     ActAs {
         namespace: namespace.to_string(),
         space: space.to_string(),
+        subject: String::new(),
         grant,
     }
 }
@@ -1320,19 +1321,17 @@ async fn act_as_grant_beyond_delegator_is_denied() {
     server.stop().await;
 }
 
-/// The typed-graph write verbs are **unreachable under delegation**, and this
-/// pins both halves of why.
+/// The typed-graph write verbs are **unreachable under a delegation that
+/// names no end user**, and this pins both halves of why.
 ///
-/// These are the ops that had no `act_as` field until the protocol grew one,
-/// so that a shared-pool gateway could offer them to a tenant rather than run
-/// them as the service principal in its own space. The field is still there
-/// and still carried. What changed underneath it is the entity model: a name
-/// lives on a per-subject **mention** sealed under that subject's data key,
-/// and `act_as` selects a namespace and a space and **never a subject** — so
-/// `RequestCaller::mention_subject` answers `None` for every delegated write,
+/// A name lives on a per-subject **mention** sealed under that subject's
+/// data key, so a write names a subject or it does not happen. The selectors
+/// here carry no subject, so `RequestCaller::mention_subject` answers `None`
 /// and `brain-ops` refuses rather than filing the mention under the
 /// delegating credential, which would put every end user's names on one
-/// identity and out of reach of any one erasure.
+/// identity and out of reach of any one erasure. A selector that names an end
+/// user reaches these verbs; that path is asserted in `brain-ops`
+/// (`delegated_subject_erasure`, `encode_subject_and_tier`).
 ///
 /// The two halves compose into a closed door:
 ///
@@ -1345,10 +1344,10 @@ async fn act_as_grant_beyond_delegator_is_denied() {
 /// control: the refusals above are about the delegation, not about the verbs
 /// being broken.
 ///
-/// **What this no longer covers**: that a delegated mutation of a row *inside*
-/// the delegated scope stays inside it. That case is unconstructible while a
-/// delegated create cannot make the row, so the coverage cannot come back
-/// until a delegated write carries a subject id on the wire.
+/// **What this does not cover**: that a delegated mutation of a row *inside*
+/// the delegated scope stays inside it. A selector naming no end user cannot
+/// create the row to mutate, so that case is unconstructible here; it belongs
+/// to a test whose selector names one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refused() {
     use brain_metadata::api_keys::bits;
@@ -1376,9 +1375,9 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
     let as_a = || Some(act_as("tenant_a", "space-a"));
     let as_b = || Some(act_as("tenant_b", "space-b"));
 
-    // Every delegated entity write is refused, and the refusal names the
-    // missing subject rather than a scope or a permission — an entity's name
-    // is stored per subject, and `act_as` carries no subject id.
+    // Every entity write under a subjectless delegation is refused, and the
+    // refusal names the missing subject rather than a scope or a permission —
+    // an entity's name is stored per subject, and these selectors name none.
     let created = round_trip(
         &mut svc,
         1,
