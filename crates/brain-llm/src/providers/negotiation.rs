@@ -7,7 +7,7 @@
 //! and the call is sent again — every other part of the request is unchanged,
 //! so a refusal costs a round trip and never the call.
 //!
-//! A refusal is remembered against the provider and the model id for the life
+//! A refusal is remembered against the endpoint and the model id for the life
 //! of the process. Later calls to that model ask only for what it has not
 //! already refused, so the write path pays the wasted round trip once rather
 //! than on every memory.
@@ -140,14 +140,19 @@ impl fmt::Display for Features {
     }
 }
 
-/// Features a model has refused, keyed by provider and model id.
+/// Features a model has refused, keyed by the endpoint it was asked at and the
+/// model id.
 ///
 /// A refusal holds for the life of the process: a model that will not take a
 /// forced tool call will not take one on the next write either. Nothing is
 /// removed, so no call re-asks for something its model has already refused.
+///
+/// The endpoint is part of the key because a model id names no one model: two
+/// tenants can register different servers that answer to `gpt-4.1-mini`, and
+/// what one server refuses says nothing about the other.
 #[derive(Debug, Default)]
 pub struct RefusalMemo {
-    refused: RwLock<HashMap<&'static str, HashMap<String, Features>>>,
+    refused: RwLock<HashMap<String, HashMap<String, Features>>>,
 }
 
 impl RefusalMemo {
@@ -159,10 +164,10 @@ impl RefusalMemo {
     /// What this model has already refused. Empty for a model never called,
     /// which is the optimistic case: everything is asked for.
     #[must_use]
-    pub fn refused(&self, provider: &'static str, model: &str) -> Features {
+    pub fn refused(&self, endpoint: &str, model: &str) -> Features {
         self.refused
             .read()
-            .get(provider)
+            .get(endpoint)
             .and_then(|models| models.get(model))
             .copied()
             .unwrap_or_default()
@@ -170,13 +175,13 @@ impl RefusalMemo {
 
     /// Record that this model refused `features`, in addition to whatever it
     /// had already refused.
-    pub fn record(&self, provider: &'static str, model: &str, features: Features) {
+    pub fn record(&self, endpoint: &str, model: &str, features: Features) {
         if features.is_empty() {
             return;
         }
         let mut refused = self.refused.write();
         let entry = refused
-            .entry(provider)
+            .entry(endpoint.to_owned())
             .or_default()
             .entry(model.to_owned())
             .or_default();
@@ -186,10 +191,11 @@ impl RefusalMemo {
 
 static MEMO: OnceLock<RefusalMemo> = OnceLock::new();
 
-/// The refusals this process has learned, shared by every tenant's client.
+/// The refusals this process has learned, shared by every client.
 ///
-/// A model's limits are the model's, not the caller's, so one tenant's wasted
-/// round trip spares every other tenant on the same model.
+/// A model's limits are the server's, not the caller's, so one tenant's wasted
+/// round trip spares every other call to the same endpoint and model. It never
+/// reaches a different endpoint.
 pub fn memo() -> &'static RefusalMemo {
     MEMO.get_or_init(RefusalMemo::new)
 }
@@ -219,8 +225,12 @@ pub type SendFuture<'a> =
 pub trait Negotiator: Sync {
     type Body: Negotiable + Send + Sync;
 
-    /// Canonical provider name. With the model id it keys the memo.
+    /// Canonical provider name, as logs report it.
     fn provider(&self) -> &'static str;
+
+    /// The URL this negotiator sends to. With the model id it keys the memo,
+    /// so a refusal is only ever applied to the server that gave it.
+    fn endpoint(&self) -> &str;
 
     /// Send `body` and hand back the provider's response whatever its status.
     fn send<'a>(&'a self, body: &'a Self::Body) -> SendFuture<'a>;
@@ -255,8 +265,9 @@ pub async fn negotiate<N: Negotiator>(
     body: &mut N::Body,
 ) -> Result<Outcome, LlmError> {
     let provider = negotiator.provider();
+    let endpoint = negotiator.endpoint();
     let known = memo
-        .refused(provider, body.model())
+        .refused(endpoint, body.model())
         .intersection(body.requested());
     if !known.is_empty() {
         body.relax(known);
@@ -288,7 +299,7 @@ pub async fn negotiate<N: Negotiator>(
             refused = %refused,
             "model refused a request feature; retrying without it",
         );
-        memo.record(provider, body.model(), refused);
+        memo.record(endpoint, body.model(), refused);
         body.relax(refused);
         relaxed = relaxed.union(refused);
         learned += 1;
@@ -411,7 +422,7 @@ mod tests {
         assert!(refused.contains(Feature::ExplicitTemperature));
         assert!(refused.contains(Feature::SchemaEnforcement));
         assert!(memo.refused(PROVIDER, "m2").is_empty());
-        assert!(memo.refused("other-provider", "m1").is_empty());
+        assert!(memo.refused("other-endpoint", "m1").is_empty());
     }
 
     /// Features report by name so an operator reading a log can tell which
@@ -467,11 +478,17 @@ mod tests {
     struct Scripted {
         replies: parking_lot::Mutex<Vec<(u16, String)>>,
         asked: parking_lot::Mutex<Vec<Features>>,
+        endpoint: &'static str,
     }
 
     impl Scripted {
         fn new(replies: Vec<(u16, &str)>) -> Self {
+            Self::at(PROVIDER, replies)
+        }
+
+        fn at(endpoint: &'static str, replies: Vec<(u16, &str)>) -> Self {
             Self {
+                endpoint,
                 replies: parking_lot::Mutex::new(
                     replies
                         .into_iter()
@@ -493,6 +510,10 @@ mod tests {
 
         fn provider(&self) -> &'static str {
             PROVIDER
+        }
+
+        fn endpoint(&self) -> &str {
+            self.endpoint
         }
 
         fn send<'a>(&'a self, body: &'a Body) -> SendFuture<'a> {
@@ -563,6 +584,32 @@ mod tests {
         assert!(outcome.relaxed.contains(Feature::ExplicitTemperature));
         assert_eq!(scripted.attempts().len(), 3);
         assert!(scripted.attempts()[2].is_empty());
+    }
+
+    /// Two servers can answer to one model id. What one refuses is not
+    /// learned about the other: a tenant's own endpoint naming a popular model
+    /// must not change what the real provider is asked for.
+    #[tokio::test]
+    async fn a_refusal_at_one_endpoint_is_not_applied_to_another() {
+        let memo = RefusalMemo::new();
+
+        let tenant = Scripted::at(
+            "https://tenant.example/v1",
+            vec![(400, "tool_choice is not supported"), (200, "ok")],
+        );
+        let mut body = Body::asking_for_everything("gpt-4.1-mini");
+        negotiate(&memo, &tenant, &mut body)
+            .await
+            .expect("answered");
+
+        let real = Scripted::at("https://real.example/v1", vec![(200, "ok")]);
+        let mut body = Body::asking_for_everything("gpt-4.1-mini");
+        negotiate(&memo, &real, &mut body).await.expect("answered");
+
+        assert!(
+            real.attempts()[0].contains(Feature::SchemaEnforcement),
+            "the other endpoint must still be asked for schema enforcement",
+        );
     }
 
     /// The memo is what keeps the write path from buying the same refusal
