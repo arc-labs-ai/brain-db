@@ -232,6 +232,7 @@ fn encode_record(id: MemoryId, subject: Option<[u8; 16]>) -> WalPayload {
         deduplicate: false,
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: TS,
         subject,
         tier: TrustTier::Observed as u8,
     })

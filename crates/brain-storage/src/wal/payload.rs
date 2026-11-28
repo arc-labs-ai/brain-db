@@ -105,6 +105,12 @@ pub struct EncodePayload {
     /// field survives recovery — without it, replay would rebuild the
     /// row with `occurred_at = None` and silently lose the timeline.
     pub occurred_at_unix_nanos: Option<u64>,
+    /// Server write time: when the memory came into being. Carried in the
+    /// WAL because the row and its timeline-index key are both stamped from
+    /// it, and the record header's own timestamp is a later reading. A
+    /// replay that stamped the row from anything else would file the memory
+    /// under a second timeline key and list it twice.
+    pub created_at_unix_nanos: u64,
     /// The subject this memory is filed under (§3c). `None` names no
     /// contributing end user, which is what a delegated write leaves.
     ///
@@ -1134,6 +1140,7 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     put_blob(out, &p.response_payload);
     out.push(u8::from(p.deduplicate));
     put_option_u64(out, p.occurred_at_unix_nanos);
+    put_u64_le(out, p.created_at_unix_nanos);
     put_option_array16(out, p.subject);
     out.push(p.tier);
     put_option_array32(out, p.content_hash);
@@ -1199,6 +1206,7 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     let response_payload = read_blob(r)?;
     let deduplicate = r.u8()? != 0;
     let occurred_at_unix_nanos = read_option_u64(r)?;
+    let created_at_unix_nanos = r.u64_le()?;
     // The subject and the tier are read, never defaulted. A record that
     // does not carry them is short here and fails — which is the point: a
     // replay that supplied its own subject would file one tenant's mentions
@@ -1231,6 +1239,7 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         response_payload,
         deduplicate,
         occurred_at_unix_nanos,
+        created_at_unix_nanos,
         subject,
         tier,
         content_hash,
@@ -1839,6 +1848,7 @@ mod tests {
                 response_payload: b"response-bytes".to_vec(),
                 deduplicate: true,
                 occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
                 content_hash: None,
@@ -2296,6 +2306,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2328,6 +2339,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2362,6 +2374,7 @@ mod tests {
             response_payload: body.clone(),
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2397,6 +2410,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2610,6 +2624,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2641,6 +2656,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,
@@ -2760,6 +2776,7 @@ mod tests {
                 response_payload: vec![],
                 deduplicate: false,
                 occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
                 content_hash: None,
@@ -3048,6 +3065,7 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
             subject: None,
             tier: 1,
             content_hash: None,
@@ -3078,6 +3096,7 @@ mod tests {
             response_payload: Vec::new(),
             deduplicate: true,
             occurred_at_unix_nanos: Some(42),
+            created_at_unix_nanos: 1_700_000_000_123_456_789,
             subject: Some([5u8; 16]),
             tier: 2,
             content_hash: Some([9u8; 32]),

@@ -760,6 +760,7 @@ fn a_replayed_encode_whose_subject_was_erased_copies_its_sealed_vector_under_the
         deduplicate: false,
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: 1_000,
         subject: Some(alice().to_bytes()),
         tier: TrustTier::Observed as u8,
     };

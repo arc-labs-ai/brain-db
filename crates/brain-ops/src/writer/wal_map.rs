@@ -374,6 +374,7 @@ fn non_relation_phase_to_wal_payload(
             content_hash,
             deduplicate,
             occurred_at_unix_nanos,
+            created_at_unix_nanos,
             ..
         } => {
             // The seal, before the append. The key is the one this memory's
@@ -437,6 +438,7 @@ fn non_relation_phase_to_wal_payload(
                 response_payload: Vec::new(),
                 deduplicate: *deduplicate,
                 occurred_at_unix_nanos: *occurred_at_unix_nanos,
+                created_at_unix_nanos: *created_at_unix_nanos,
                 // Pinned, not re-derived at replay: which end user contributed
                 // this memory and at what tier it was written exist nowhere but
                 // this record (I3).

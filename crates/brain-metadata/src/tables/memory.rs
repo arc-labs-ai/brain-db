@@ -238,12 +238,9 @@ pub struct MemoryTimelinePage {
     /// page limit — the caller should mint a resume cursor from
     /// [`Self::last_key`].
     pub has_more: bool,
-    /// The exact timeline-index key bytes of the last returned row. The
-    /// resume cursor MUST be built from this, not reconstructed from the
-    /// row's fields: the index key and the row can disagree on
-    /// `created_at_unix_nanos` (they are stamped from separate reads at
-    /// write time), and a reconstructed key would land between real keys —
-    /// breaking the exclusive-resume boundary (descending re-emits it).
+    /// The exact timeline-index key bytes of the last returned row. Build
+    /// the resume cursor from these bytes rather than reconstructing the key
+    /// from the row's fields to preserve the exclusive-resume boundary.
     pub last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
 }
 

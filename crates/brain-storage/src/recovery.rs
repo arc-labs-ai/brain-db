@@ -1346,6 +1346,7 @@ mod tests {
             response_payload: vec![],
             deduplicate: false,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
             content_hash: None,

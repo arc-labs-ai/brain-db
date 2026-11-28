@@ -304,6 +304,7 @@ fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
             FIXTURE_TEXT,
         )),
         occurred_at_unix_nanos: Some(T0 - 1_000),
+        created_at_unix_nanos: T0,
         subject,
         tier: TrustTier::Observed as u8,
     }
