@@ -347,6 +347,9 @@ pub struct ConnectionListener {
     metrics: Arc<ConnectionMetrics>,
     limits: ConnectionLimits,
     shutdown: ShutdownSignal,
+    /// Whether a loopback peer on cleartext TCP counts as a confidential
+    /// transport. See [`Self::with_loopback_confidential`].
+    loopback_confidential: bool,
 }
 
 /// Listener that has already opened its TCP socket. The address is
@@ -360,6 +363,7 @@ pub struct BoundConnectionListener {
     metrics: Arc<ConnectionMetrics>,
     limits: ConnectionLimits,
     shutdown: ShutdownSignal,
+    loopback_confidential: bool,
 }
 
 impl ConnectionListener {
@@ -384,7 +388,21 @@ impl ConnectionListener {
             metrics,
             limits,
             shutdown,
+            loopback_confidential: true,
         }
+    }
+
+    /// Whether a loopback peer on cleartext TCP may carry a secret.
+    ///
+    /// On by default: nothing leaves the host, so there is no network path to
+    /// read it from. That holds only while no same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) fronts the port, because
+    /// every remote client then appears as a loopback peer. A deployment with
+    /// one turns this off, and a provider key is then accepted over TLS only.
+    #[must_use]
+    pub fn with_loopback_confidential(mut self, trusted: bool) -> Self {
+        self.loopback_confidential = trusted;
+        self
     }
 
     /// Bind the TCP socket. The returned [`BoundConnectionListener`]
@@ -407,6 +425,7 @@ impl ConnectionListener {
             metrics: self.metrics,
             limits: self.limits,
             shutdown: self.shutdown,
+            loopback_confidential: self.loopback_confidential,
         })
     }
 }
@@ -471,6 +490,7 @@ impl BoundConnectionListener {
                     let topology = self.topology.clone();
                     let event_hub = self.event_hub.clone();
                     let metrics = self.metrics.clone();
+                    let loopback_confidential = self.loopback_confidential;
                     // Counter bookkeeping. `_guard`
                     // decrements `active` on drop — handles every
                     // exit path including TLS handshake failure.
@@ -499,12 +519,15 @@ impl BoundConnectionListener {
                                 }
                             },
                             None => {
-                                // Cleartext TCP. Only a loopback peer is
-                                // confidential: nothing leaves the host, so
-                                // there is no network path to read it from.
+                                // Cleartext TCP. A loopback peer is
+                                // confidential only when the operator has not
+                                // turned that off: nothing leaves the host, so
+                                // there is no network path to read it from,
+                                // unless a same-host forwarder fronts the port.
                                 serve_connection(
                                     stream, topology, event_hub, limits, shutdown,
-                                    metrics.clone(), peer.ip().is_loopback(),
+                                    metrics.clone(),
+                                    loopback_confidential && peer.ip().is_loopback(),
                                 )
                                 .await
                             }

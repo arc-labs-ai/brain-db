@@ -28,6 +28,11 @@ metrics_addr = "0.0.0.0:9091"
 # refused fail-closed; loopback is a second layer rather than the only one.
 admin_addr = "127.0.0.1:9092"
 
+# A loopback peer on the cleartext data-plane port may not register a provider
+# key here: a same-host forwarder (socat, `kubectl port-forward`) would make
+# every remote client look like a loopback peer. Keys are accepted over TLS only.
+loopback_confidential = false
+
 # TLS on the data-plane listener. Off: the image carries no certificate, and
 # `enabled = true` without both PEM paths is refused at boot rather than serving
 # plaintext. Mount a pair and point these at it, or terminate TLS in the proxy in
@@ -74,6 +79,13 @@ replica_dir = "/var/lib/brain/destruction-log"
 # 64 hex characters. Unset, it is created in `dir` on first boot. Back it up:
 # every destruction receipt a tenant holds verifies against its verifier.
 # signing_seed = "..."
+
+# Where a tenant's registered LLM endpoint may be reached. The loopback is
+# off here: a tenant endpoint at 127.0.0.1 would let a key holder probe every
+# unauthenticated service on this host. An operator running a vLLM or Ollama
+# beside the server sets `allow_loopback = true`.
+[egress]
+allow_loopback = false
 
 [shard]
 # 1 GiB arena per shard ≈ 16.7M slots at 64 B/slot. A slot holds occupancy,

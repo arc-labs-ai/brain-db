@@ -124,6 +124,28 @@ fn docker_toml_round_trips_cleanly() {
     assert_eq!(docker_cfg.embedder, dev_cfg.embedder);
 }
 
+/// The shipped image does not let a tenant endpoint reach the host's loopback;
+/// local development, which runs a model server beside the binary, does.
+#[test]
+fn only_dev_toml_lets_a_tenant_endpoint_reach_the_loopback() {
+    let docker =
+        Config::load_with_env(&docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
+    assert!(!docker.egress.allow_loopback);
+    let dev = Config::load_with_env(&dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
+    assert!(dev.egress.allow_loopback);
+}
+
+/// A shipped image does not treat a loopback peer as a confidential transport,
+/// and a config that says nothing keeps the local-development behaviour.
+#[test]
+fn only_the_docker_image_distrusts_loopback_for_provider_keys() {
+    let docker =
+        Config::load_with_env(&docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
+    assert!(!docker.server.loopback_confidential);
+    let dev = Config::load_with_env(&dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
+    assert!(dev.server.loopback_confidential);
+}
+
 /// Both shipped TOMLs declare one hosted endpoint, in the lane width the
 /// build is compiled for, naming an environment variable for the key.
 ///
