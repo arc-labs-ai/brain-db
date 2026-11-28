@@ -18,6 +18,8 @@
 //! - **A credential over cleartext.** `https` is required, except against a
 //!   loopback host, which is the local vLLM and Ollama case.
 //! - **A base URL that is not an absolute http(s) URL with a host.**
+//! - **A known vendor host named with no path**, which is a base URL missing
+//!   the version segment that vendor serves its API under.
 //! - **A width the model does not answer in**, for a model this build
 //!   describes. A model it does not describe is served at the width declared.
 //!
@@ -50,6 +52,16 @@ const MODEL_DIMENSIONS: [(&str, &[u32]); 2] = [
 
 /// Suffix of a name that resolves to the loopback by convention.
 const CLEARTEXT_HOST_SUFFIX: &str = ".localhost";
+
+/// The path a known vendor serves its API under, by host.
+///
+/// A base URL is the prefix every request path is appended to whole, so one
+/// of these hosts named with no path at all reaches a route the vendor does
+/// not serve. Exactly these two hosts: every other host is a proxy, a
+/// gateway, an Azure deployment or a local engine, whose path layout belongs
+/// to the deployment and is taken verbatim.
+const VENDOR_API_ROOTS: [(&str, &str); 2] =
+    [("api.anthropic.com", "/v1"), ("api.openai.com", "/v1")];
 
 /// Where a provider wants its credential presented.
 ///
@@ -98,6 +110,14 @@ pub enum EndpointError {
     /// `base_url` is `http://` against a host that is not the loopback, so the
     /// credential would cross the network in cleartext.
     CleartextCredential { provider: String, host: String },
+    /// `base_url` names a known vendor host with no path, so it is missing
+    /// the version segment that host serves its API under and every request
+    /// built from it would reach a route that does not exist.
+    MissingApiVersion {
+        provider: String,
+        base_url: String,
+        corrected: String,
+    },
     /// `model` is blank.
     Blank { provider: String, field: String },
     /// `dimensions` is a width `model` does not answer in.
@@ -130,6 +150,16 @@ impl fmt::Display for EndpointError {
                  would send the provider key across the network in cleartext. \
                  Use https, or one of {} and *{CLEARTEXT_HOST_SUFFIX} for a local engine",
                 CLEARTEXT_HOSTS.join(", ")
+            ),
+            Self::MissingApiVersion {
+                provider,
+                base_url,
+                corrected,
+            } => write!(
+                f,
+                "provider `{provider}`: `base_url` `{base_url}` names an API root with no \
+                 version segment, and a request path is appended to this prefix whole. \
+                 Register `{corrected}` instead"
             ),
             Self::Blank { provider, field } => {
                 write!(f, "provider `{provider}`: `{field}` must not be blank")
@@ -196,6 +226,13 @@ impl CheckedBaseUrl {
             return Err(EndpointError::CleartextCredential {
                 provider: provider.to_owned(),
                 host,
+            });
+        }
+        if let Some(corrected) = vendor_api_root(&url) {
+            return Err(EndpointError::MissingApiVersion {
+                provider: provider.to_owned(),
+                base_url: base_url.trim().to_owned(),
+                corrected,
             });
         }
 
@@ -317,6 +354,28 @@ impl EmbedEndpoint {
 fn is_cleartext_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     CLEARTEXT_HOSTS.contains(&host) || host.ends_with(CLEARTEXT_HOST_SUFFIX)
+}
+
+/// The URL `url` should have been, when it names a known vendor host and no
+/// path at all.
+///
+/// A path of any shape is the deployment's own: another version segment, or a
+/// prefix in front of one, is a layout this build does not describe and does
+/// not refuse.
+fn vendor_api_root(url: &reqwest::Url) -> Option<String> {
+    if !url.path().trim_matches('/').is_empty() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let root = VENDOR_API_ROOTS
+        .iter()
+        .find(|(name, _)| *name == host)
+        .map(|(_, root)| *root)?;
+    let mut corrected = url.clone();
+    corrected.set_path(root);
+    corrected.set_query(None);
+    corrected.set_fragment(None);
+    Some(corrected.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Widths `model` answers in, for a model this build describes.
@@ -577,5 +636,69 @@ mod tests {
         )
         .expect_err("refused");
         assert!(!err.to_string().contains("sk-"), "{err}");
+    }
+
+    /// A vendor host serves its API under a version segment, and the base URL
+    /// is the whole prefix, so the host on its own addresses no route. The
+    /// refusal carries the URL to register instead, because a human reads it.
+    #[test]
+    fn a_vendor_host_with_no_version_segment_is_refused_naming_the_url_that_works() {
+        for (base, corrected) in [
+            ("https://api.anthropic.com", "https://api.anthropic.com/v1"),
+            ("https://api.anthropic.com/", "https://api.anthropic.com/v1"),
+            ("https://api.openai.com", "https://api.openai.com/v1"),
+            ("https://api.openai.com/", "https://api.openai.com/v1"),
+            (" https://api.openai.com ", "https://api.openai.com/v1"),
+        ] {
+            let err = CheckedBaseUrl::new("mine", base).expect_err("refused");
+            assert!(
+                matches!(err, EndpointError::MissingApiVersion { .. }),
+                "`{base}` gave {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains(corrected),
+                "the refusal must name `{corrected}`: {rendered}"
+            );
+            assert!(
+                rendered.contains("mine"),
+                "the refusal must name the entry: {rendered}"
+            );
+        }
+    }
+
+    /// The form every shipped config names passes untouched, and a trailing
+    /// slash is still not a different endpoint.
+    #[test]
+    fn a_vendor_host_carrying_its_version_segment_is_accepted_unchanged() {
+        for base in [
+            "https://api.anthropic.com/v1",
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/",
+        ] {
+            let checked = CheckedBaseUrl::new("mine", base).expect("accepted");
+            assert_eq!(checked.as_str(), base.trim_end_matches('/'));
+        }
+    }
+
+    /// A proxy, a gateway, an Azure deployment and a local engine lay their
+    /// paths out as they please, and a host that merely reads like a vendor's
+    /// is not one.
+    #[test]
+    fn a_host_this_build_does_not_describe_keeps_whatever_path_it_names() {
+        for base in [
+            "https://llm.acme.example",
+            "https://gateway.acme.example/anthropic",
+            "https://acme.openai.azure.com/openai/v1",
+            "https://eu.api.openai.com",
+            "https://api.anthropic.com.acme.example",
+            "http://localhost:8000",
+            "http://127.0.0.1:11434/v1",
+        ] {
+            assert!(
+                CheckedBaseUrl::new("mine", base).is_ok(),
+                "`{base}` lays out its own paths and must be accepted"
+            );
+        }
     }
 }

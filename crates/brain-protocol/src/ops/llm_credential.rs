@@ -200,8 +200,8 @@ pub struct LlmCredentialVerifyResponse {
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub model: Option<String>,
-    /// The provider's own message on a failure, for an operator to act on.
-    /// Never carries key material.
+    /// Brain's own description of the failure, drawn from a fixed set. Never
+    /// the provider's words and never key material.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
 }

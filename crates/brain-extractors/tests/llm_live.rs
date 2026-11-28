@@ -179,7 +179,7 @@ async fn live_anthropic_extracts_entities_and_relation() {
     };
     let client = brain_llm::providers::pool::client_for(
         Provider::Anthropic,
-        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1",
         MODEL,
         &key,
         CredentialScope::from_identifier("live-llm"),
@@ -253,7 +253,7 @@ async fn live_anthropic_cache_short_circuits_second_call() {
 
     let client = brain_llm::providers::pool::client_for(
         Provider::Anthropic,
-        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1",
         MODEL,
         &key,
         CredentialScope::from_identifier("live-llm"),

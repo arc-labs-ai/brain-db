@@ -1,9 +1,10 @@
 //! Anthropic Messages API client.
 //!
-//! POST `https://api.anthropic.com/v1/messages`. Constructed with the
-//! credential the caller's namespace registered;
-//! deployments without the key produce a `None` client that the registry
-//! materializer routes through degraded extractors.
+//! POST `<base_url>/messages`, with the credential the caller's namespace
+//! registered. `base_url` is the prefix every request path is appended to and
+//! carries the version segment — `https://api.anthropic.com/v1` for the
+//! public endpoint. Deployments without the key produce a `None` client that
+//! the registry materializer routes through degraded extractors.
 //!
 //! ## Wire shape
 //!
@@ -128,6 +129,14 @@ impl AnthropicClient {
             model: model_s,
         }
     }
+
+    /// The endpoint one completion is sent to.
+    ///
+    /// `base_url` carries the version segment the registered row named, so
+    /// only the request path is appended here.
+    fn messages_url(&self) -> String {
+        format!("{}/messages", self.base_url)
+    }
 }
 
 /// One POST to the messages endpoint. Separate so the temperature retry in
@@ -177,7 +186,7 @@ impl LlmClient for AnthropicClient {
         let http = self.http.clone();
         let api_key = self.api_key.clone();
         let model = self.model.clone();
-        let url = format!("{}/v1/messages", self.base_url);
+        let url = self.messages_url();
         // Weighed before the request is consumed below; the guard lives
         // inside the async block so occupancy spans the whole round trip
         // and is released even if the call is cancelled.
@@ -1155,5 +1164,45 @@ mod endpoint_tests {
             "https://llm.acme.example/v1",
         )
         .is_none());
+    }
+
+    /// A row naming the public endpoint is reached one version segment deep.
+    /// The registered `base_url` already carries `/v1`, so a second one would
+    /// be a 404 reported back to the tenant as a model problem.
+    #[test]
+    fn a_versioned_base_is_reached_one_version_deep() {
+        let client = AnthropicClient::over(
+            crate::egress::pooled_client(4),
+            "claude-haiku-4-5",
+            "sk-tenant",
+            "https://api.anthropic.com/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.messages_url(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            client.messages_url().matches("/v1").count(),
+            1,
+            "the version segment belongs to the row, not to this client"
+        );
+    }
+
+    /// A deployment prefix is appended to whole: the row names every path
+    /// component before the request path, and no vendor layout is assumed.
+    #[test]
+    fn a_deployment_prefix_is_kept_whole() {
+        let client = AnthropicClient::over(
+            crate::egress::pooled_client(4),
+            "claude-haiku-4-5",
+            "sk-tenant",
+            "https://gateway.acme.example/anthropic/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.messages_url(),
+            "https://gateway.acme.example/anthropic/v1/messages"
+        );
     }
 }

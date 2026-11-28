@@ -1,7 +1,9 @@
 //! OpenAI Chat Completions client.
 //!
-//! POST `https://api.openai.com/v1/chat/completions`. Constructed with
-//! the credential the caller's namespace registered.
+//! POST `<base_url>/chat/completions`, with the credential the caller's
+//! namespace registered. `base_url` is the prefix every request path is
+//! appended to and carries the version segment — `https://api.openai.com/v1`
+//! for the public endpoint.
 //!
 //! ## Wire shape (request)
 //!
@@ -126,6 +128,14 @@ impl OpenAIClient {
             model: model_s,
         }
     }
+
+    /// The endpoint one completion is sent to.
+    ///
+    /// `base_url` carries the version segment the registered row named, so
+    /// only the request path is appended here.
+    fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
 }
 
 impl LlmClient for OpenAIClient {
@@ -135,7 +145,7 @@ impl LlmClient for OpenAIClient {
         // per completion.
         let http = self.http.clone();
         let api_key = self.api_key.clone();
-        let url = format!("{}/v1/chat/completions", self.base_url);
+        let url = self.chat_url();
         // Weighed before the request is consumed below; the guard lives
         // inside the async block so occupancy spans the whole round trip
         // and is released even if the call is cancelled.
@@ -1153,5 +1163,45 @@ mod endpoint_tests {
             "https://acme.example/v1"
         )
         .is_none());
+    }
+
+    /// A row naming the public endpoint is reached one version segment deep.
+    /// The registered `base_url` already carries `/v1`, so a second one would
+    /// be a 404 reported back to the tenant as a model problem.
+    #[test]
+    fn a_versioned_base_is_reached_one_version_deep() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://api.openai.com/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.chat_url(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            client.chat_url().matches("/v1").count(),
+            1,
+            "the version segment belongs to the row, not to this client"
+        );
+    }
+
+    /// A deployment prefix is appended to whole: the row names every path
+    /// component before the request path, and no vendor layout is assumed.
+    #[test]
+    fn a_deployment_prefix_is_kept_whole() {
+        let client = OpenAIClient::over(
+            crate::egress::pooled_client(4),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://acme-eu.openai.azure.example/openai/v1",
+        )
+        .expect("a non-empty key");
+        assert_eq!(
+            client.chat_url(),
+            "https://acme-eu.openai.azure.example/openai/v1/chat/completions"
+        );
     }
 }

@@ -575,7 +575,7 @@ fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
             RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
                 kind: "anthropic".into(),
                 provider: "acme-chat".into(),
-                base_url: "https://api.anthropic.com".into(),
+                base_url: "https://api.anthropic.com/v1".into(),
                 model: "claude-haiku-4-5".into(),
                 api_key: "sk-chat-not-a-real-key".into(),
                 request_id: [3u8; 16],
@@ -611,7 +611,7 @@ fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
                     c.provider, "acme-chat",
                     "`provider` is the tenant's own label, not the dialect"
                 );
-                assert_eq!(c.base_url, "https://api.anthropic.com");
+                assert_eq!(c.base_url, "https://api.anthropic.com/v1");
                 assert_eq!(c.model, "claude-haiku-4-5");
             }
             other => panic!("expected LlmCredentialGet, got {other:?}"),
