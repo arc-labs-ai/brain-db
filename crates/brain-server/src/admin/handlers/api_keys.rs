@@ -174,6 +174,15 @@ async fn mint(
             ))
         }
     };
+    // A namespace name rides in request headers and act_as selectors, so a
+    // name those surfaces cannot carry is refused here, where the operator
+    // can act, rather than at the tenant's first call.
+    if let Err(refused) = brain_metadata::namespace::validate_namespace_name(&parsed.namespace) {
+        return Ok(text_response(
+            StatusCode::BAD_REQUEST,
+            &format!("{refused}\n"),
+        ));
+    }
     let org_id = match parsed.org_id_hex.as_deref() {
         Some(s) => match parse_16(s) {
             Ok(b) => b,
@@ -568,6 +577,18 @@ mod tests {
         let expected: [u8; 16] = brain_core::SpaceId::derive_from_string(namespace, space).into();
         let actual = resolve_space_id(namespace, Some(space), None).expect("space derives");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_namespace_the_request_surfaces_cannot_carry_is_refused_at_mint() {
+        use brain_metadata::namespace::validate_namespace_name;
+        for bad in ["Acme", "a.b", "../x", "", "-a", "é"] {
+            assert!(
+                validate_namespace_name(bad).is_err(),
+                "{bad:?} must not mint"
+            );
+        }
+        assert!(validate_namespace_name("acme-2_eu").is_ok());
     }
 
     #[test]

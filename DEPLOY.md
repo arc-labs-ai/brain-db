@@ -219,6 +219,17 @@ One value is required and `docker compose up` refuses to start without it:
 `BRAIN__ADMIN__TOKEN`. There is no provider key to set — each namespace
 registers its own through `LLM_CREDENTIAL_PUT` once the server is up.
 
+Two settings in `[egress]` and `[server]` decide how far a tenant's provider key
+and endpoint are trusted. Both ship strict in the image:
+
+- `[egress] allow_loopback = false` — a tenant endpoint on `127.0.0.1` is
+  refused, so a key holder cannot probe or call services on the host. Set it
+  `true` only for a model server running beside Brain.
+- `[server] loopback_confidential = false` — a loopback peer on the cleartext
+  data-plane port is not treated as a secure channel, so `LLM_CREDENTIAL_PUT`
+  needs TLS. A same-host forwarder (socat, `kubectl port-forward`) makes every
+  remote client look like a loopback peer; leave this off if you run one.
+
 Pin a version in `.env`: `BRAIN_VERSION=0.4.0`.
 
 ---

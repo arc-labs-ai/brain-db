@@ -14,6 +14,52 @@ use brain_core::NamespaceId;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+
+/// Longest namespace name this engine accepts, in bytes.
+pub const NAMESPACE_NAME_MAX_LEN: usize = 64;
+
+/// Why a namespace name was refused.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidNamespaceName {
+    #[error("a namespace name must not be empty")]
+    Empty,
+    #[error("a namespace name may be at most {NAMESPACE_NAME_MAX_LEN} bytes")]
+    TooLong,
+    #[error("a namespace name must match [a-z0-9][a-z0-9_-]*")]
+    Shape,
+}
+
+/// Admit `name` as a namespace.
+///
+/// A namespace name addresses nothing on disk — a namespace's directory is
+/// named by its storage uuid, so two names a filesystem would fold together
+/// still occupy two directories. What the set protects is every other surface
+/// the name crosses: it rides in request headers and in an `act_as` selector,
+/// where a non-ASCII or empty name cannot be expressed, and a tenant reads it
+/// back in identifiers it must be able to type. Nothing here rewrites a name
+/// to fit, because a rewrite that mapped two tenants onto one name would
+/// merge their scopes.
+///
+/// # Errors
+/// [`InvalidNamespaceName`] naming which rule the candidate broke.
+pub fn validate_namespace_name(name: &str) -> Result<(), InvalidNamespaceName> {
+    if name.is_empty() {
+        return Err(InvalidNamespaceName::Empty);
+    }
+    if name.len() > NAMESPACE_NAME_MAX_LEN {
+        return Err(InvalidNamespaceName::TooLong);
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("non-empty");
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Err(InvalidNamespaceName::Shape);
+    }
+    if chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
+        Ok(())
+    } else {
+        Err(InvalidNamespaceName::Shape)
+    }
+}
 use crate::tables::id_cursor::{next_u32, NAMESPACE_ID_CURSOR_TABLE};
 use crate::tables::namespace::{
     NamespaceDefinition, VectorSpaceRef, NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE,

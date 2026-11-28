@@ -313,9 +313,12 @@ impl std::fmt::Debug for LlmCredentialsConfig {
 pub struct EgressConfig {
     /// Whether a tenant endpoint may be reached on the loopback.
     ///
-    /// On by default: a vLLM or Ollama on the same machine is reached this
-    /// way. It answers to this field alone — a range named under
-    /// `[[egress.permit]]` never makes the loopback reachable.
+    /// Off by default: a tenant names the endpoint and the bearer token the
+    /// server sends to it, so an open loopback lets a key holder probe and
+    /// call every unauthenticated service on the host. A deployment that runs
+    /// a vLLM or Ollama beside the server turns it on. It answers to this
+    /// field alone — a range named under `[[egress.permit]]` never makes the
+    /// loopback reachable.
     #[serde(default = "default_egress_loopback")]
     pub allow_loopback: bool,
 
@@ -338,7 +341,7 @@ impl Default for EgressConfig {
 }
 
 fn default_egress_loopback() -> bool {
-    true
+    false
 }
 
 /// `[[egress.permit]]` — one range a tenant endpoint may be reached at, and
@@ -389,6 +392,21 @@ pub struct ServerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default)]
     pub tls: TlsConfig,
+    /// Whether a loopback peer on the cleartext data-plane port may register
+    /// a provider key.
+    ///
+    /// On by default: nothing leaves the host, so a key sent from the same
+    /// machine crosses no network. Turn it off when a same-host forwarder
+    /// (socat, `kubectl port-forward`, a plain TCP proxy) fronts the port,
+    /// because every remote client then appears as a loopback peer and its
+    /// key would cross the network in cleartext. Off, a key is accepted over
+    /// TLS only.
+    #[serde(default = "default_loopback_confidential")]
+    pub loopback_confidential: bool,
+}
+
+fn default_loopback_confidential() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -2161,6 +2179,7 @@ impl Config {
                 metrics_addr: "127.0.0.1:0".parse().expect("addr"),
                 admin_addr: "127.0.0.1:0".parse().expect("addr"),
                 tls: TlsConfig::default(),
+                loopback_confidential: default_loopback_confidential(),
             },
             storage: StorageConfig {
                 data_dir: PathBuf::from("/tmp/brain-test"),
@@ -3192,13 +3211,13 @@ mod tests {
     }
 
     #[test]
-    fn egress_defaults_to_no_widened_range_and_a_reachable_loopback() {
+    fn egress_defaults_to_no_widened_range_and_a_refused_loopback() {
         let cfg = EgressConfig::default();
-        assert!(cfg.allow_loopback);
+        assert!(!cfg.allow_loopback);
         assert!(cfg.permit.is_empty());
         let policy = cfg.policy().expect("the default section is valid");
         assert!(policy.permitted().is_empty());
-        assert!(policy.loopback_permitted());
+        assert!(!policy.loopback_permitted());
     }
 
     #[test]

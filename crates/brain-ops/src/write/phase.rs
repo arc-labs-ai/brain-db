@@ -736,8 +736,13 @@ impl Phase {
     /// key source only when one of a write's phases answers `true`, which is
     /// what keeps a memory-only write working in a space that has never
     /// minted an entity key.
+    ///
+    /// `knowledge_space` says the write runs in the namespace's knowledge
+    /// space. A relation there seals its properties under the space-level key
+    /// whoever wrote it, so it needs the key source whether or not it names a
+    /// subject.
     #[must_use]
-    pub fn needs_entity_keys(&self) -> bool {
+    pub fn needs_entity_keys(&self, knowledge_space: bool) -> bool {
         match self {
             Self::UpsertEntity { .. } | Self::UpdateEntity { .. } | Self::RenameEntity { .. } => {
                 true
@@ -747,14 +752,14 @@ impl Phase {
             // resolver returns None, the mapper produces no record, and the
             // apply still commits -- a durability hole rather than a refusal.
             Self::UpsertMemory { .. } => true,
-            // Only an attributed relation needs them: the properties seal
-            // under the named subject's data key.
+            // Only an attributed relation needs them outside the knowledge
+            // space: the properties seal under the named subject's data key.
             Self::UpsertRelation { subject, .. }
             | Self::Supersede {
                 replacement: SupersedeReplacement::Relation(_),
                 subject,
                 ..
-            } => subject.is_some(),
+            } => subject.is_some() || knowledge_space,
             Self::Tombstone { target, .. } => {
                 matches!(target, crate::write::TombstoneTarget::Entity(_))
             }

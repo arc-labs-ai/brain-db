@@ -2601,3 +2601,34 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
         "the right namespace's graph holds exactly its own one row",
     );
 }
+
+/// The knowledge space may hold more than `top_k` stronger matches. The cut
+/// still keeps the caller's own answer, because the lane order is the
+/// precedence and the later rank-own-space-first pass can only reorder what
+/// survived.
+#[test]
+fn a_stronger_knowledge_lane_cannot_push_the_own_space_answer_out_of_the_cut() {
+    let hit = |slot: u64, score: f32| RankedItem {
+        id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
+        rank: 0,
+        score,
+        snippet: None,
+    };
+    let own = hit(1, 0.30);
+    let own_id = own.id;
+    let knowledge: Vec<RankedItem> = (0..3_u64)
+        .map(|i| hit(10 + i, 0.90 - 0.01 * i as f32))
+        .collect();
+
+    let merged = super::merge_space_lanes(vec![vec![own], knowledge], 3);
+
+    assert_eq!(merged.len(), 3);
+    assert!(
+        merged.iter().any(|item| item.id == own_id),
+        "the own-space hit was cut by cosine before precedence could apply",
+    );
+    assert!(
+        merged.windows(2).all(|w| w[0].score >= w[1].score),
+        "the survivors still read in descending cosine",
+    );
+}
