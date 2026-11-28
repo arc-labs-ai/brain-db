@@ -118,7 +118,12 @@ pub fn phase_to_wal_payload(
             subject,
             ..
         } => {
+            // A knowledge-space relation belongs to the tenant: whoever wrote
+            // it, it names no end user and seals under the space-level key.
             let attribution = match (subject, keys) {
+                (_, Some(keys)) if scope.is_knowledge_space() => {
+                    RelationAttribution::Tenant { keys }
+                }
                 (Some(subject), Some(keys)) => RelationAttribution::Subject {
                     subject: *subject,
                     keys,
@@ -156,7 +161,11 @@ pub fn phase_to_wal_payload(
                     extractor_id: new_rel.extractor_id.raw(),
                     is_symmetric: new_rel.is_symmetric,
                     sealed_properties: encode_properties(sealed_properties.as_ref()),
-                    subject: subject
+                    // The attribution's subject, not the phase's: a knowledge-space
+                    // row names no end user, and replay refuses a space seal that
+                    // arrives with one.
+                    subject: attribution
+                        .subject()
                         .map(brain_metadata::tables::entity_mention::SubjectId::to_bytes),
                     extracted_at_unix_nanos: new_rel.extracted_at_unix_nanos,
                     space_id: write.space_id,
@@ -212,7 +221,12 @@ pub fn phase_to_wal_payload(
             relation_type_intern_hint,
             ..
         } => {
+            // A knowledge-space relation belongs to the tenant: whoever wrote
+            // it, it names no end user and seals under the space-level key.
             let attribution = match (subject, keys) {
+                (_, Some(keys)) if scope.is_knowledge_space() => {
+                    RelationAttribution::Tenant { keys }
+                }
                 (Some(subject), Some(keys)) => RelationAttribution::Subject {
                     subject: *subject,
                     keys,
@@ -248,7 +262,12 @@ pub fn phase_to_wal_payload(
                 extractor_id: extractor.raw(),
                 is_symmetric: *is_symmetric,
                 sealed_properties: encode_properties(sealed_properties.as_ref()),
-                subject: subject.map(brain_metadata::tables::entity_mention::SubjectId::to_bytes),
+                // The attribution's subject, not the phase's: a knowledge-space
+                // row names no end user, and replay refuses a space seal that
+                // arrives with one.
+                subject: attribution
+                    .subject()
+                    .map(brain_metadata::tables::entity_mention::SubjectId::to_bytes),
                 extracted_at_unix_nanos: *extracted_at_unix_nanos,
                 space_id: write.space_id,
                 namespace_id: write.namespace,
@@ -1446,7 +1465,7 @@ mod tests {
             rs.new.subject,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes())
         );
-        assert!(phase.needs_entity_keys());
+        assert!(phase.needs_entity_keys(false));
         let mut with_properties = phase.clone();
         if let Phase::Supersede {
             replacement: SupersedeReplacement::Relation(r),
@@ -1484,7 +1503,7 @@ mod tests {
         if let Phase::Supersede { subject, .. } = &mut unattributed {
             *subject = None;
         }
-        assert!(!unattributed.needs_entity_keys());
+        assert!(!unattributed.needs_entity_keys(false));
         assert_eq!(
             phase_to_wal_payload(&unattributed, &w, Some(&test_keys())),
             Err(WalMapError::RelationProperties(
@@ -1501,6 +1520,82 @@ mod tests {
         assert!(phase_to_wal_payload(&unattributed, &w, None)
             .unwrap()
             .is_some());
+    }
+
+    /// A knowledge-space relation belongs to the tenant. A key minted for that
+    /// space can still carry a user id, and the write must neither be refused
+    /// for it nor record it: replay refuses a space-sealed row that arrives
+    /// naming a subject.
+    #[test]
+    fn a_knowledge_space_relation_maps_with_no_subject_whoever_wrote_it() {
+        use brain_core::{ExtractorId, Relation, RelationId, RelationTypeId};
+        use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        let namespace = 7_u32;
+        let space = SpaceId::from(brain_metadata::knowledge_space(namespace));
+        let write_in_knowledge = |phase: &Phase| {
+            Write::single(WriteId::new(), space, phase.clone())
+                .with_namespace(brain_core::NamespaceId::from(namespace))
+        };
+        for subject in [None, Some(FIXTURE_SUBJECT)] {
+            let create = Phase::UpsertRelation {
+                id: RelationId::new(),
+                ty: RelationTypeId::from(0),
+                subject,
+                session: SessionId::DEFAULT,
+                from: EntityId::new(),
+                to: EntityId::new(),
+                confidence: 0.9,
+                evidence_memories: vec![],
+                is_symmetric: false,
+                extractor: ExtractorId::from(0),
+                extracted_at_unix_nanos: 1_700_000_000_000,
+                properties_blob: b"since=2024-03-01".to_vec(),
+                valid_from_unix_nanos: None,
+                valid_to_unix_nanos: None,
+                relation_type_intern_hint: None,
+            };
+            assert!(create.needs_entity_keys(true), "keys must be resolved");
+            let WalPayload::RelationLink(link) =
+                phase_to_wal_payload(&create, &write_in_knowledge(&create), Some(&test_keys()))
+                    .expect("a knowledge-space relation is not refused for the user id")
+                    .expect("should map")
+            else {
+                panic!("expected RelationLink payload")
+            };
+            assert_eq!(link.subject, None);
+            assert!(!link.sealed_properties.is_empty());
+
+            let mut replacement = Relation::new_root(
+                RelationId::new(),
+                RelationTypeId::from(0),
+                EntityId::new(),
+                EntityId::new(),
+                0.8,
+                vec![],
+                ExtractorId::from(0),
+                1_700_000_000_001,
+                false,
+            );
+            replacement.properties_blob = b"since=2024-03-01".to_vec();
+            let supersede = Phase::Supersede {
+                target: SupersedeTarget::Relation(RelationId::new()),
+                replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+                subject,
+                at_unix_nanos: 1_700_000_000_002,
+            };
+            assert!(supersede.needs_entity_keys(true));
+            let WalPayload::RelationSupersede(sup) = phase_to_wal_payload(
+                &supersede,
+                &write_in_knowledge(&supersede),
+                Some(&test_keys()),
+            )
+            .expect("a knowledge-space supersede is not refused for the user id")
+            .expect("should map") else {
+                panic!("expected RelationSupersede payload")
+            };
+            assert_eq!(sup.new.subject, None);
+            assert!(!sup.new.sealed_properties.is_empty());
+        }
     }
 
     #[test]

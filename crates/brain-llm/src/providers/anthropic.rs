@@ -161,6 +161,10 @@ impl Negotiator for MessagesCall {
         crate::router::PROVIDER_ANTHROPIC
     }
 
+    fn endpoint(&self) -> &str {
+        &self.url
+    }
+
     fn send<'a>(&'a self, body: &'a AnthropicRequestBody) -> SendFuture<'a> {
         Box::pin(async move {
             tokio::time::timeout(
@@ -201,6 +205,11 @@ fn refused_features(body: &str) -> Features {
     let Some(message) = error["message"].as_str() else {
         return Features::none();
     };
+    // A fault in the tool's own schema is never a refusal of a request
+    // feature, even when a property of that schema is named `temperature`.
+    if message.contains("input_schema") {
+        return Features::none();
+    }
     let mut features = Features::none();
     if message.contains("temperature") {
         features = features.with(Feature::ExplicitTemperature);
@@ -813,6 +822,9 @@ mod tests {
         for body in [
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be >= 1"}}"#,
             r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#,
+            // A fault in the tool's own schema that names a property
+            // `temperature` is about the schema, not about the model.
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.custom.input_schema.properties.temperature: invalid type"}}"#,
             r#"not json at all"#,
             r#"{}"#,
         ] {

@@ -16,6 +16,11 @@ metrics_addr = "127.0.0.1:9091"
 # cert = "/abs/path/to/server.pem"
 # key = "/abs/path/to/server.key"
 
+# A tenant's registered endpoint may be a model server on this machine.
+# Production images leave this off.
+[egress]
+allow_loopback = true
+
 # Single shard so the eval's ingested corpus lives in one shard dir and
 # survives restarts under a persistent volume without shard-routing skew.
 [storage]
