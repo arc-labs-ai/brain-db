@@ -234,6 +234,35 @@ pub(super) fn transient<E: std::fmt::Display>(e: E) -> MetadataSinkError {
     MetadataSinkError::Transient(format!("{e}"))
 }
 
+/// Whether a space/session registry rejection during replay means the record's
+/// effect is no longer possible, rather than that the store is damaged.
+///
+/// A space key is destroyed by a purge, and a destroyed space key is never
+/// re-minted: the destruction is a signed record and the identity of a
+/// re-created space is a new identity with a new id. So a record that would
+/// provision a space whose key is destroyed names an effect that cannot be
+/// produced by anything, ever — the purge is the guarantee, not a fault.
+/// Replay files the same refusal the write path filed and leaves the registry
+/// alone.
+///
+/// Everything else is damage or absence of key material: redb storage and
+/// table faults, a deployment with no keystore attached, a handle keying a
+/// different space, and every other keystore failure. Those say the substrate
+/// is wrong, and recovery still refuses to come up on them.
+pub(super) fn registry_rejection_is_replayable(e: &crate::registry::RegistryError) -> bool {
+    use crate::registry::keys::SpaceKeyError;
+    use crate::registry::RegistryError;
+    match e {
+        RegistryError::SpaceKey(SpaceKeyError::Keystore(k)) => {
+            matches!(k, brain_crypto::KeystoreError::SpaceKeyDestroyed { .. })
+        }
+        RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial)
+        | RegistryError::SpaceKey(SpaceKeyError::WrongScope { .. })
+        | RegistryError::Storage(_)
+        | RegistryError::Table(_) => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Suppress unused-import warning for types referenced only in the docs/
 // match arms above.

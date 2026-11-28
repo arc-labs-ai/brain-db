@@ -719,7 +719,10 @@ impl MetadataDb {
             // Registry — the same implicit space/session upsert the live
             // apply path runs, so the derived registry rows survive a crash
             // and replay cleanly (idempotent bump on re-replay).
-            crate::registry::touch_on_write(
+            // A write into a space whose key a purge destroyed provisions no
+            // registry row and completes the boot: the record that purged the
+            // space replays at its own, later LSN and takes the rest with it.
+            match crate::registry::touch_on_write(
                 &wtxn,
                 self.space_keys(),
                 p.namespace_id.raw(),
@@ -732,8 +735,24 @@ impl MetadataDb {
                 "",
                 p.session_id.raw(),
                 timestamp_ns,
-            )
-            .map_err(|e| MetadataSinkError::Corruption(format!("registry touch: {e}")))?;
+            ) {
+                Ok(()) => {}
+                Err(e) if super::registry_rejection_is_replayable(&e) => {
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        memory_id = ?memory_id,
+                        refusal = %e,
+                        "replayed ENCODE names a space whose key was destroyed; \
+                         its registry rows are not provisioned",
+                    );
+                }
+                Err(e) => {
+                    return Err(MetadataSinkError::Corruption(format!(
+                        "registry touch: {e}"
+                    )));
+                }
+            }
 
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
