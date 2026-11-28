@@ -114,6 +114,7 @@ use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
+use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
 
 type MetadataStore = brain_planner::SharedMetadataDb;
@@ -1249,68 +1250,41 @@ struct RowFacts {
 /// Resolve each memory's owning namespace NAME, de-duplicating the lookup per
 /// namespace id against one read transaction.
 ///
-/// Shared by the extraction pass and the HyPE pass. Both bill their LLM calls
-/// to the owning tenant's credential under BYOK, so if they disagreed about a
-/// memory's namespace they would bill two different tenants for one write.
-/// An unresolved id falls back to the system namespace — never a silent drop.
+/// The namespace id comes off the memory's own row, in the tenant's store. The
+/// name comes from the shard-level registry: a namespace's own store carries
+/// only the seeded `brain` row, so a name read taken there answers `brain` for
+/// every tenant on the shard.
+///
+/// The one place a derivation learns which tenant a memory belongs to. The
+/// extraction pass, the HyPE pass and the apply all take their name from here
+/// and from nowhere else: each bills the owning tenant's credential under BYOK
+/// and attributes vocabulary, audit rows and the cost ledger to that name, so
+/// a second answer anywhere would bill two tenants for one write.
+/// `None` names a memory whose owning namespace carries no registry row; every
+/// caller refuses that memory's derivation instead of running it under the
+/// system namespace.
 fn resolve_namespace_names(
-    store: &MetadataStore,
+    stores: &NamespaceStores,
     memory_ids: impl Iterator<Item = MemoryId>,
     row_facts: &HashMap<MemoryId, RowFacts>,
-) -> Vec<String> {
-    let rtxn = store.read_txn().ok();
-    let mut cache: HashMap<u32, String> = HashMap::new();
+) -> Vec<Option<String>> {
+    let rtxn = stores.shared().read_txn().ok();
+    let mut cache: HashMap<u32, Option<String>> = HashMap::new();
     memory_ids
-        .map(|mid| {
-            let ns_id = row_facts
-                .get(&mid)
-                .map(|f| f.namespace_id)
-                .unwrap_or_else(|| brain_core::NamespaceId::SYSTEM.raw());
+        .map(|mid| -> Option<String> {
+            let ns_id = row_facts.get(&mid).map(|f| f.namespace_id)?;
             if let Some(name) = cache.get(&ns_id) {
                 return name.clone();
             }
-            let name = rtxn
-                .as_ref()
-                .and_then(|r| {
-                    brain_metadata::namespace::namespace_name(
-                        r,
-                        brain_core::NamespaceId::from(ns_id),
-                    )
+            let name = rtxn.as_ref().and_then(|r| {
+                brain_metadata::namespace::namespace_name(r, brain_core::NamespaceId::from(ns_id))
                     .ok()
                     .flatten()
-                })
-                .unwrap_or_else(|| SYSTEM_NAMESPACE.to_string());
+            });
             cache.insert(ns_id, name.clone());
             name
         })
         .collect()
-}
-
-/// The namespace name a memory belongs to.
-///
-/// Resolved per memory rather than from the worker's context: derivation runs
-/// after the write is acknowledged and a batch can hold memories from
-/// different tenants, so the owning namespace is a property of the row.
-/// Falls back to the system namespace, matching how the LLM tier names a
-/// memory whose namespace cannot be resolved — the two must agree or the
-/// disambiguation call and the extraction would bill different tenants.
-fn namespace_name_for(store: &MetadataStore, memory_id: MemoryId) -> String {
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    let fallback = || brain_extractors::SYSTEM_NAMESPACE.to_string();
-    let Ok(rtxn) = store.read_txn() else {
-        return fallback();
-    };
-    let Ok(t) = rtxn.open_table(MEMORIES_TABLE) else {
-        return fallback();
-    };
-    let Ok(Some(g)) = t.get(&memory_id.to_be_bytes()) else {
-        return fallback();
-    };
-    let ns_id = g.value().namespace_id;
-    brain_metadata::namespace::namespace_name(&rtxn, brain_core::NamespaceId::from(ns_id))
-        .ok()
-        .flatten()
-        .unwrap_or_else(fallback)
 }
 
 fn load_row_facts_in_store(
@@ -1518,23 +1492,55 @@ async fn drain_batch_in_store(
         .await
     };
 
-    let (row_facts, live_mems) =
+    let row_facts =
         crate::derivation_probe::timed_sync(crate::derivation_probe::Stage::RowFacts, || {
-            let row_facts = load_row_facts_in_store(store, &live);
-            let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
-            (row_facts, live_mems)
+            load_row_facts_in_store(store, &live)
         });
 
-    // Resolve each live memory's owning namespace to its name so the LLM
-    // tier can scope selection: a namespace's own enabled LLM extractor
-    // replaces the seeded `brain` default for that namespace's memories.
-    // Distinct ids resolve once against one read txn; an unresolved id (or
-    // a row miss) falls back to the system namespace so the system default
-    // runs — never a silent drop, never a cross-tenant over-run.
-    let mem_namespaces: Vec<String> = crate::derivation_probe::timed_sync(
+    // The LLM tier scopes extractor selection, entity vocabulary and declared
+    // kinds by namespace name, and bills its provider call to that namespace.
+    // A memory whose owning namespace cannot be named is refused here: the
+    // system namespace's extractor selection and the system namespace's
+    // provider credential never run over a tenant's text.
+    let resolved_namespaces = crate::derivation_probe::timed_sync(
         crate::derivation_probe::Stage::NamespaceResolve,
-        || resolve_namespace_names(store, live.iter().map(|(_, mid, _)| *mid), &row_facts),
+        || {
+            resolve_namespace_names(
+                &ctx.ops.executor.stores,
+                live.iter().map(|(_, mid, _)| *mid),
+                &row_facts,
+            )
+        },
     );
+    let mut mem_namespaces: Vec<String> = Vec::with_capacity(live.len());
+    let mut named_live: Vec<LiveRow<'_>> = Vec::with_capacity(live.len());
+    for ((idx, memory_id, text), namespace) in live.into_iter().zip(resolved_namespaces) {
+        match namespace {
+            Some(name) => {
+                mem_namespaces.push(name);
+                named_live.push((idx, memory_id, text));
+            }
+            None => {
+                warn!(
+                    target: "brain_workers::extractor",
+                    memory_id = ?memory_id,
+                    "memory's owning namespace carries no registry row; extraction refused",
+                );
+                decisions[idx] = StageDecision::GateFailed {
+                    reason: "owning namespace carries no registry row; derivation refuses \
+                             rather than running under the system namespace"
+                        .to_string(),
+                };
+            }
+        }
+    }
+    let live = named_live;
+    if live.is_empty() {
+        run_hype_pass(worker, ctx, store, items).await;
+        classify_apply_failures(worker, ctx, items, &mut decisions);
+        return decisions;
+    }
+    let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
 
     // Fetch bounded LLM context (top-m similar memories + optional
     // rolling summary) per memory before running tiers. The fetch
@@ -1706,9 +1712,16 @@ async fn drain_batch_in_store(
 
         // Apply each outcome and fold into the per-memory decision slot.
         let apply_started = std::time::Instant::now();
-        for ((idx, memory_id, _), outcome) in live.into_iter().zip(outcomes) {
+        // `mem_namespaces` is positional against `live`: both were built from
+        // the one registry resolution above, so the name the apply attributes
+        // a memory to is the same name its LLM tier was billed under.
+        for (((idx, memory_id, _), outcome), namespace) in
+            live.into_iter().zip(outcomes).zip(mem_namespaces.iter())
+        {
             let decision =
-                match apply_outcome_in_store(worker, ctx, store, memory_id, &outcome).await {
+                match apply_outcome_in_store(worker, ctx, store, memory_id, namespace, &outcome)
+                    .await
+                {
                     Ok(applied) => StageDecision::Applied {
                         counts: applied.counts,
                         status_byte: applied.status_byte,
@@ -1796,8 +1809,11 @@ async fn run_hype_pass(
         .map(|(i, (mid, text))| (i, *mid, Arc::clone(text)))
         .collect();
     let hype_row_facts = load_row_facts_in_store(store, &hype_live);
-    let hype_namespaces =
-        resolve_namespace_names(store, items.iter().map(|(mid, _)| *mid), &hype_row_facts);
+    let hype_namespaces = resolve_namespace_names(
+        &ctx.ops.executor.stores,
+        items.iter().map(|(mid, _)| *mid),
+        &hype_row_facts,
+    );
 
     // Per-memory HyPE generation is independent: fan the LLM
     // calls out concurrently so a whole micro-batch costs ~one round-trip
@@ -1842,6 +1858,34 @@ async fn run_hype_pass(
                     .await;
                     return;
                 }
+                // HyPE runs under the memory's own namespace and bills that
+                // tenant's provider credential. A memory whose owning namespace
+                // carries no registry row is refused and reported as a failed
+                // stage: generating under the system namespace would spend the
+                // system credential on a tenant's text.
+                let Some(namespace) = namespace.as_deref() else {
+                    tracing::warn!(
+                        target: "brain_workers::hype",
+                        memory_id = ?memory_id,
+                        "memory's owning namespace carries no registry row; HyPE refused",
+                    );
+                    publish_hype_completed(
+                        ctx,
+                        *memory_id,
+                        scope.space(),
+                        HypeGenOutcome {
+                            questions_written: 0,
+                            cost_micro_usd: 0,
+                            failure: Some(
+                                "hype: owning namespace carries no registry row; refusing to \
+                                 run under the system namespace"
+                                    .to_string(),
+                            ),
+                        },
+                    )
+                    .await;
+                    return;
+                };
                 // Render the typed-graph facts already known about the entities this
                 // memory mentions, so HyPE can write multi-hop bridge questions that
                 // span more than this one memory (read-side multi-hop then resolves to
@@ -1921,7 +1965,7 @@ fn open_sweep_text(
 
 async fn run_hype_refresh_sweep(
     worker: &ExtractorWorker,
-    _ctx: &WorkerContext,
+    ctx: &WorkerContext,
     store: &MetadataStore,
     limit: usize,
 ) -> usize {
@@ -2048,11 +2092,26 @@ async fn run_hype_refresh_sweep(
         .map(|(i, (mid, text))| (i, *mid, Arc::<str>::from(text.as_str())))
         .collect();
     let refresh_row_facts = load_row_facts_in_store(store, &refresh_live);
-    let refresh_namespaces =
-        resolve_namespace_names(store, batch.iter().map(|(mid, _)| *mid), &refresh_row_facts);
+    let refresh_namespaces = resolve_namespace_names(
+        &ctx.ops.executor.stores,
+        batch.iter().map(|(mid, _)| *mid),
+        &refresh_row_facts,
+    );
 
     let mut last_examined = start;
     for ((memory_id, text), namespace) in batch.iter().zip(refresh_namespaces.iter()) {
+        // A refresh re-calls the provider under the memory's own namespace. A
+        // memory whose owning namespace carries no registry row is passed over,
+        // never refreshed under the system namespace.
+        let Some(namespace) = namespace.as_deref() else {
+            warn!(
+                target: "brain_workers::extractor",
+                memory_id = ?memory_id,
+                "memory's owning namespace carries no registry row; HyPE refresh refused",
+            );
+            last_examined = memory_id.to_be_bytes();
+            continue;
+        };
         let neighborhood = build_neighborhood(
             store,
             memory_scope_and_session(store, *memory_id).0,
@@ -3599,30 +3658,6 @@ fn memory_text_hash(
         .map_or([0u8; 32], |b| *blake3::hash(&b).as_bytes())
 }
 
-/// The namespace name the memory's extraction is billed to, read from the
-/// memory row inside the open extraction `wtxn`.
-///
-/// Resolved from the row rather than from the worker's context: derivation runs
-/// after the write is acknowledged and one batch can hold memories from
-/// different tenants. Falls back to the system namespace, matching
-/// [`namespace_name_for`] — the two must agree or the extraction audit and the
-/// `llm_spend` ledger would attribute one memory's spend to two tenants.
-fn memory_namespace_name(wtxn: &redb::WriteTransaction, memory_id: MemoryId) -> String {
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    let fallback = || brain_extractors::SYSTEM_NAMESPACE.to_string();
-    let Ok(t) = wtxn.open_table(MEMORIES_TABLE) else {
-        return fallback();
-    };
-    let Ok(Some(g)) = t.get(&memory_id.to_be_bytes()) else {
-        return fallback();
-    };
-    let ns_id = g.value().namespace_id;
-    brain_metadata::namespace::namespace_name_wtxn(wtxn, brain_core::NamespaceId::from(ns_id))
-        .ok()
-        .flatten()
-        .unwrap_or_else(fallback)
-}
-
 /// Emit one historical [`ExtractionAudit`] row per extractor tier that ran
 /// (or was skipped) for `memory_id`, into `EXTRACTOR_AUDIT_TABLE` + its
 /// three secondary indexes, inside the caller's extraction `wtxn` so the
@@ -3634,9 +3669,15 @@ fn memory_namespace_name(wtxn: &redb::WriteTransaction, memory_id: MemoryId) -> 
 /// propagated, so a redb hiccup in the audit log can't fail the durable
 /// extraction it describes (matching how the post-commit fan-outs treat
 /// their own failures).
+///
+/// `namespace` is the memory's owning tenant, resolved once for the whole
+/// derivation against the shard registry. Every audit row and every
+/// `llm_spend` entry for one memory carries that one name, so the audit log
+/// and the cost ledger cannot attribute one memory's spend to two tenants.
 fn emit_per_call_extraction_audit(
     wtxn: &redb::WriteTransaction,
     memory_id: MemoryId,
+    namespace: &str,
     outcome: &PipelineOutcome,
     now: u64,
     input_hash: [u8; 32],
@@ -3647,9 +3688,6 @@ fn emit_per_call_extraction_audit(
         (&outcome.classifier_audit, 0u64),
         (&outcome.llm_audit, outcome.llm_cost_micro_usd),
     ];
-    // Every tier call for one memory bills the memory's owning tenant, so the
-    // name is resolved once for the batch of rows rather than per tier.
-    let namespace = memory_namespace_name(wtxn, memory_id);
     for (tier_audit, cost_micro_usd) in tiers {
         let Some(t) = tier_audit else { continue };
         // `schema_version` is 1: the pipeline runs every tier at
@@ -3684,7 +3722,7 @@ fn emit_per_call_extraction_audit(
                 input_hash,
             )
         }
-        .with_namespace(namespace.clone());
+        .with_namespace(namespace.to_string());
         row.cost_micro_usd = cost_micro_usd;
         if let Err(e) = audit_write(wtxn, &row) {
             warn!(
@@ -3698,11 +3736,20 @@ fn emit_per_call_extraction_audit(
     }
 }
 
+/// Commit one memory's extraction into its tenant's store.
+///
+/// `namespace` is the memory's owning tenant as the shard registry names it,
+/// resolved once for the whole derivation. It scopes the declared vocabulary
+/// the extraction resolves onto, names the tenant the disambiguation call is
+/// billed to, and is the namespace on every audit row and `llm_spend` entry
+/// this pass writes — one name for all three, so the vocabulary, the audit log
+/// and the cost ledger cannot name different tenants for one memory.
 async fn apply_outcome_in_store(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     store: &MetadataStore,
     memory_id: MemoryId,
+    namespace: &str,
     outcome: &PipelineOutcome,
 ) -> Result<ApplyOutcome, ApplyError> {
     // One clock for every pass, so a plan pass and its apply pass write
@@ -3713,6 +3760,7 @@ async fn apply_outcome_in_store(
         ctx,
         store,
         memory_id,
+        namespace,
         outcome,
         now,
     };
@@ -3750,10 +3798,9 @@ async fn apply_outcome_in_store(
         } else {
             drop(plan_txn); // roll back the plan pass; re-run with verdicts
             let mut verdicts = PrecomputedVerdicts::new();
-            let namespace = namespace_name_for(store, memory_id);
             let mut disambiguation_micro: u64 = 0;
             for p in pending {
-                let outcome = dis.confirm(&namespace, &p.view, &p.raw_surface).await;
+                let outcome = dis.confirm(namespace, &p.view, &p.raw_surface).await;
                 disambiguation_micro = disambiguation_micro.saturating_add(outcome.cost_micro_usd);
                 verdicts.insert(p.norm_surface, p.candidate, outcome.verdict);
             }
@@ -3768,7 +3815,7 @@ async fn apply_outcome_in_store(
                         .map_err(|e| format!("write_txn: {e:?}"))?;
                     llm_spend_add(
                         &wtxn,
-                        &namespace,
+                        namespace,
                         llm_spend_stage::ENTITY_DISAMBIGUATION,
                         disambiguation_micro,
                     )
@@ -3988,11 +4035,11 @@ const NO_MENTION_SUBJECT: &str =
 ///
 /// A column on the memory row, read here and never re-derived: the extractor
 /// runs after the request that wrote the memory has gone, so the credential
-/// that supplied it is no longer reachable. A memory a **delegated** write
-/// produced carries no subject — `act_as` selects a namespace and a space,
-/// never an end user — and answers `None`, which refuses the typed-graph
-/// half rather than filing every end user's names under the delegating
-/// credential.
+/// that supplied it is no longer reachable. A memory whose write named no
+/// end user — a first-party credential bound to none, or an `act_as`
+/// selector carrying no subject — answers `None`, which refuses the
+/// typed-graph half rather than filing every end user's names under the
+/// delegating credential.
 fn memory_mention_subject(
     wtxn: &redb::WriteTransaction,
     memory_id: MemoryId,
@@ -4015,6 +4062,10 @@ struct MemoryApply<'a> {
     ctx: &'a WorkerContext,
     store: &'a MetadataStore,
     memory_id: MemoryId,
+    /// The memory's owning tenant, as the shard registry names it. Scopes the
+    /// declared vocabulary the extraction resolves onto and names the tenant
+    /// every audit row and cost-ledger entry of this pass is billed to.
+    namespace: &'a str,
     outcome: &'a PipelineOutcome,
     now: u64,
 }
@@ -4029,6 +4080,7 @@ fn run_apply_body(
         ctx,
         store,
         memory_id,
+        namespace,
         outcome,
         now,
     } = apply;
@@ -4171,33 +4223,32 @@ fn run_apply_body(
         memory_id,
     };
 
-    // The source memory's owning namespace NAME and that namespace's active
-    // declared vocabulary. Extracted predicates / relation types whose local
-    // name the memory's OWN namespace declares resolve onto that declaration
+    // The memory's owning namespace NAME, and that namespace's active declared
+    // vocabulary. Extracted predicates / relation types whose local name the
+    // memory's OWN namespace declares resolve onto that declaration
     // (`mirror:blocked_by`) instead of an open-vocab `brain:` twin. Scoped to
     // exactly this memory's namespace, so namespace A's memory can never
-    // resolve onto namespace B's vocabulary. An unresolvable namespace id or a
-    // schema read hiccup degrades to the system namespace / no vocabulary —
-    // i.e. exactly the pre-existing open-vocab behavior.
-    let mem_ns: String = brain_metadata::namespace::namespace_name_wtxn(
-        &wtxn,
-        brain_core::NamespaceId::from(source_scope.namespace_id),
-    )
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| SYSTEM_NAMESPACE.to_string());
+    // resolve onto namespace B's vocabulary.
+    //
+    // The name is the one the derivation resolved against the shard registry
+    // before this pass opened a transaction. It is never re-derived from the
+    // tenant's own store: a tenant store carries only the seeded system row,
+    // so a name read taken there answers `brain` for every tenant and would
+    // land every extracted term on the open-vocab twin. A memory whose
+    // namespace the registry does not name never reaches this pass at all.
+    let mem_ns: &str = namespace;
     // Entity-type names the system schema and this namespace declare. An
     // extracted entity whose type is in neither was asked for by nobody — the
     // resolver coins and interns such a type rather than discarding the
     // candidate, so nothing else in this pass counts it.
     let declared_entity_types: std::collections::HashSet<String> =
-        brain_metadata::declared_entity_type_names_wtxn(&wtxn, &mem_ns).unwrap_or_default();
+        brain_metadata::declared_entity_type_names_wtxn(&wtxn, mem_ns).unwrap_or_default();
     // The vocabulary is read in the MEMORY's own scope: a memory written into
     // a space that declares its own document resolves onto that document's
     // vocabulary, and one written at the namespace base resolves the
     // tenant's. Reading the base for both would make a space's declarations
     // invisible to its own extractions.
-    let mem_scope = brain_metadata::DeclScope::space(&mem_ns, source_scope.space_id_bytes);
+    let mem_scope = brain_metadata::DeclScope::space(mem_ns, source_scope.space_id_bytes);
     let declared_vocab: Option<brain_metadata::DeclaredVocabulary> =
         match brain_metadata::declared_vocabulary_wtxn(&wtxn, mem_scope) {
             Ok(v) => v,
@@ -4255,7 +4306,7 @@ fn run_apply_body(
         hnsw: d.hnsw.clone(),
         embedder: brain_ops::handlers::embed_credential::embedder_for(
             &ctx.ops,
-            &mem_ns,
+            mem_ns,
             source_scope.space_id_bytes,
         )
         .into_owned(),
@@ -4645,7 +4696,7 @@ fn run_apply_body(
                                 embed_deps,
                                 &worker.metrics,
                                 declared_pid,
-                                &mem_ns,
+                                mem_ns,
                                 ns,
                                 name,
                                 now,
@@ -4717,14 +4768,14 @@ fn run_apply_body(
                             // same default an un-constrained predicate gives, and
                             // the relation branch `continue`s before any write
                             // that would persist it.
-                            (brain_core::PredicateId::from(0), mem_ns.as_str())
+                            (brain_core::PredicateId::from(0), mem_ns)
                         }
                         None => match resolve_extracted_predicate(
                             &wtxn,
                             embed_deps,
                             &worker.metrics,
                             declared_pid,
-                            &mem_ns,
+                            mem_ns,
                             ns,
                             name,
                             now,
@@ -4822,7 +4873,7 @@ fn run_apply_body(
                                 if let Ok((rt, _)) = resolve_extracted_relation_type(
                                     &wtxn,
                                     declared_rt,
-                                    &mem_ns,
+                                    mem_ns,
                                     ns,
                                     name,
                                     now,
@@ -4987,7 +5038,7 @@ fn run_apply_body(
                         let rt = match resolve_extracted_relation_type(
                             &wtxn,
                             declared_rt,
-                            &mem_ns,
+                            mem_ns,
                             ns,
                             name,
                             now,
@@ -5282,7 +5333,7 @@ fn run_apply_body(
                 let rt = match resolve_extracted_relation_type(
                     &wtxn,
                     declared_rt,
-                    &mem_ns,
+                    mem_ns,
                     ns,
                     name,
                     now,
@@ -5467,7 +5518,7 @@ fn run_apply_body(
     // than overwriting. Best-effort inside the helper: a write error is
     // logged, never propagated, so the audit log can't fail the extraction.
     let input_hash = memory_text_hash(&wtxn, Some(entity_keys), memory_id);
-    emit_per_call_extraction_audit(&wtxn, memory_id, outcome, now, input_hash);
+    emit_per_call_extraction_audit(&wtxn, memory_id, namespace, outcome, now, input_hash);
 
     // Hand the uncommitted txn back to the orchestrator, which commits
     // (or, for a plan pass that discovered ambiguity, rolls back) and then
@@ -8363,13 +8414,28 @@ mod tests {
         drain_batch_in_store(worker, ctx, &wrapper_store(ctx), items).await
     }
 
+    /// Resolves the memory's owning namespace exactly as the derivation pass
+    /// does — against the shard registry — so a test applies under the name
+    /// production would use and a memory with no registry row fails the test
+    /// rather than being applied under the system namespace.
     async fn apply_outcome(
         worker: &ExtractorWorker,
         ctx: &WorkerContext,
         memory_id: MemoryId,
         outcome: &PipelineOutcome,
     ) -> Result<ApplyOutcome, ApplyError> {
-        apply_outcome_in_store(worker, ctx, &wrapper_store(ctx), memory_id, outcome).await
+        let store = wrapper_store(ctx);
+        let live = vec![(0usize, memory_id, Arc::<str>::from(""))];
+        let row_facts = load_row_facts_in_store(&store, &live);
+        let namespace = resolve_namespace_names(
+            &ctx.ops.executor.stores,
+            std::iter::once(memory_id),
+            &row_facts,
+        )
+        .pop()
+        .flatten()
+        .expect("memory's owning namespace must carry a registry row");
+        apply_outcome_in_store(worker, ctx, &store, memory_id, &namespace, outcome).await
     }
 
     async fn build_candidate_predicate_map(
@@ -9519,12 +9585,10 @@ mod tests {
         );
     }
 
-    /// §3c: "A delegated write names nobody, and is refused." `act_as`
-    /// selects a namespace and a space, never an end user, so a memory such
-    /// a write produced carries no subject — and the typed-graph half of its
-    /// extraction is refused rather than filed under the delegating
-    /// credential, which would put every end user's spellings on one
-    /// identity.
+    /// A write that named no end user leaves a memory with no subject, and
+    /// the typed-graph half of its extraction is refused rather than filed
+    /// under the delegating credential, which would put every end user's
+    /// spellings on one identity.
     ///
     /// The refusal says so: the audit row carries the reason, so a skipped
     /// extraction is a stated fact rather than a silent absence.
@@ -12478,6 +12542,145 @@ mod tests {
         }
     }
 
+    // ----- The namespace a derivation runs under. -----
+
+    /// A shard whose registry has interned `tenant`, and the id it was
+    /// interned under.
+    fn __registry_with_tenant(
+        dir: &std::path::Path,
+        tenant: &str,
+    ) -> (NamespaceStores, brain_core::NamespaceId) {
+        let shard: brain_planner::SharedMetadataDb = Arc::new(
+            brain_metadata::MetadataDb::open(dir.join("metadata.redb")).expect("shard store"),
+        );
+        let wtxn = shard.write_txn().expect("write txn");
+        let id =
+            brain_metadata::namespace::namespace_intern_or_get(&wtxn, tenant, 1).expect("intern");
+        wtxn.commit().expect("commit");
+        (NamespaceStores::new(shard, dir.to_path_buf()), id)
+    }
+
+    fn __row_facts_for(memory_id: MemoryId, namespace_id: u32) -> HashMap<MemoryId, RowFacts> {
+        let mut facts = HashMap::new();
+        facts.insert(
+            memory_id,
+            RowFacts {
+                created_ns: 0,
+                occurred: None,
+                namespace_id,
+                space: SpaceId::NIL,
+                session_id: SessionId(0),
+                kind: MemoryKind::Episodic,
+            },
+        );
+        facts
+    }
+
+    /// A tenant's derivation runs under the tenant's namespace, so it resolves
+    /// the tenant's provider credential. The name lives in the shard registry;
+    /// the tenant's own store carries only the seeded system row, and answering
+    /// from there names every tenant `brain`.
+    #[test]
+    fn a_tenant_memory_resolves_its_own_namespace_not_the_system_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (stores, tenant_id) = __registry_with_tenant(dir.path(), "support_copilot");
+
+        let tenant_store = stores.get(tenant_id).expect("tenant store");
+        let rtxn = tenant_store.read_txn().expect("read txn");
+        assert_eq!(
+            brain_metadata::namespace::namespace_name(&rtxn, tenant_id).expect("name read"),
+            None,
+            "the tenant's own store holds no registry row for it",
+        );
+        drop(rtxn);
+
+        let memory_id = MemoryId::pack(tenant_id.raw(), 1, 1);
+        let row_facts = __row_facts_for(memory_id, tenant_id.raw());
+        assert_eq!(
+            resolve_namespace_names(&stores, std::iter::once(memory_id), &row_facts),
+            vec![Some("support_copilot".to_string())],
+        );
+    }
+
+    /// A memory whose owning namespace carries no registry row is refused. It
+    /// must not be served by the system namespace, whose credential belongs to
+    /// the deployment rather than to the tenant whose text is being derived.
+    #[test]
+    fn a_memory_with_no_registry_row_is_refused_not_served_by_brain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (stores, _tenant_id) = __registry_with_tenant(dir.path(), "support_copilot");
+
+        let unregistered = brain_core::NamespaceId::from(4242u32);
+        let memory_id = MemoryId::pack(unregistered.raw(), 1, 1);
+        let row_facts = __row_facts_for(memory_id, unregistered.raw());
+        assert_eq!(
+            resolve_namespace_names(&stores, std::iter::once(memory_id), &row_facts),
+            vec![None::<String>],
+            "an unregistered namespace refuses rather than resolving to the system namespace",
+        );
+
+        let no_row = MemoryId::pack(unregistered.raw(), 2, 1);
+        assert_eq!(
+            resolve_namespace_names(&stores, std::iter::once(no_row), &HashMap::new()),
+            vec![None::<String>],
+            "a memory with no row refuses too",
+        );
+    }
+
+    /// Every extraction audit row and every `llm_spend` entry a derivation
+    /// writes is billed to the tenant the shard registry names. The rows are
+    /// written into the tenant's OWN store, whose registry carries nothing but
+    /// the seeded system row — so a name taken from the store the row lands in
+    /// would bill every tenant on the shard to `brain`.
+    #[test]
+    fn an_extraction_audit_row_names_the_tenant_the_registry_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (stores, tenant_id) = __registry_with_tenant(dir.path(), "support_copilot");
+        let tenant_store = stores.get(tenant_id).expect("tenant store");
+
+        let memory_id = MemoryId::pack(tenant_id.raw(), 7, 1);
+        let row_facts = __row_facts_for(memory_id, tenant_id.raw());
+        let namespace = resolve_namespace_names(&stores, std::iter::once(memory_id), &row_facts)
+            .pop()
+            .flatten()
+            .expect("the registry names this tenant");
+
+        let mut outcome = __outcome(Vec::new());
+        outcome.pattern_audit = Some(TierAudit {
+            extractor_id: 11,
+            extractor_version: 1,
+            status: extraction_status::SUCCESS,
+            reason: String::new(),
+        });
+        outcome.llm_audit = Some(TierAudit {
+            extractor_id: 22,
+            extractor_version: 1,
+            status: extraction_status::SUCCESS,
+            reason: String::new(),
+        });
+        outcome.llm_cost_micro_usd = 1234;
+
+        let wtxn = tenant_store.write_txn().expect("write txn");
+        assert_eq!(
+            brain_metadata::namespace::namespace_name_wtxn(&wtxn, tenant_id).expect("name read"),
+            None,
+            "the store the audit rows land in cannot name the tenant that owns them",
+        );
+        emit_per_call_extraction_audit(&wtxn, memory_id, &namespace, &outcome, 42, [0u8; 32]);
+        wtxn.commit().expect("commit");
+
+        let rtxn = tenant_store.read_txn().expect("read txn");
+        let rows = brain_metadata::audit_by_memory(&rtxn, memory_id, 16)
+            .expect("audit rows for the memory");
+        assert_eq!(rows.len(), 2, "one row per tier that ran");
+        for row in &rows {
+            assert_eq!(
+                row.namespace, "support_copilot",
+                "the audit row bills the tenant the registry names, never the system namespace",
+            );
+        }
+    }
+
     // ----- Namespace-aware resolution of schema-declared vocabulary. -----
 
     /// A user schema for namespace `mirror` declaring the predicates /
@@ -12513,15 +12716,42 @@ mod tests {
 
     /// Upload `src` and intern its namespace; returns the row scope a memory
     /// owned by that namespace carries.
+    /// The shard registry's id for `ns`, interning it if the shard has not
+    /// seen the name yet.
+    ///
+    /// The registry is shard-level: the write path interns a key's namespace
+    /// there at AUTH, and the id it allocates is the one stamped on every row
+    /// that namespace owns. A fixture that interns only into the tenant's own
+    /// store builds a shard no derivation can name a tenant on.
+    fn __registry_id(
+        ctx: &crate::context::WorkerContext,
+        ns: &str,
+    ) -> brain_core::NamespaceId {
+        let wtxn = ctx
+            .ops
+            .executor
+            .stores
+            .shared()
+            .write_txn()
+            .expect("registry txn");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, ns, 1).expect("intern");
+        wtxn.commit().expect("registry commit");
+        id
+    }
+
+    /// `ns` registered on the shard, with `src` uploaded as its namespace-wide
+    /// schema. The scope is keyed on the registry's id, which is what a row
+    /// written by this tenant carries.
     fn __upload_schema_scope(
+        ctx: &crate::context::WorkerContext,
         metadata: &brain_planner::SharedMetadataDb,
         src: &str,
         ns: &str,
     ) -> brain_metadata::RowScope {
         use brain_protocol::schema::{parse_schema, validate};
         let validated = validate(&parse_schema(src).expect("parse")).expect("validate");
+        let ns_id = __registry_id(ctx, ns);
         let wtxn = metadata.write_txn().unwrap();
-        let ns_id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, ns, 1).unwrap();
         brain_metadata::schema::store::schema_upload(
             &wtxn,
             &validated,
@@ -12533,13 +12763,16 @@ mod tests {
         brain_metadata::RowScope::from_bytes(ns_id.raw(), [0xA1; 16])
     }
 
-    /// A namespace with NO schema, interned so its name resolves.
+    /// A namespace with NO schema, registered on the shard and present in its
+    /// own store, so its name resolves on both.
     fn __plain_namespace_scope(
+        ctx: &crate::context::WorkerContext,
         metadata: &brain_planner::SharedMetadataDb,
         ns: &str,
     ) -> brain_metadata::RowScope {
+        let ns_id = __registry_id(ctx, ns);
         let wtxn = metadata.write_txn().unwrap();
-        let ns_id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, ns, 1).unwrap();
+        brain_metadata::namespace::namespace_intern_or_get(&wtxn, ns, 1).unwrap();
         wtxn.commit().unwrap();
         brain_metadata::RowScope::from_bytes(ns_id.raw(), [0xA1; 16])
     }
@@ -12607,7 +12840,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 8);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
@@ -12647,7 +12880,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 41);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12689,7 +12922,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 42);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12730,7 +12963,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 31);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12764,7 +12997,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 21);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12822,7 +13055,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 22);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12879,7 +13112,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 23);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -12922,7 +13155,7 @@ mod tests {
         use brain_metadata::relation_type_lookup_by_qname;
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 7);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13095,7 +13328,7 @@ mod tests {
             brain_metadata::predicate_embedding_put(&wtxn, p, &v).unwrap();
             wtxn.commit().unwrap();
         }
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 8);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
@@ -13224,7 +13457,7 @@ mod tests {
             shutdown: ctx.shutdown.clone(),
         };
 
-        let scope = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 9);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
@@ -13268,8 +13501,8 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let _mirror = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
-        let globex = __plain_namespace_scope(&metadata, "globex");
+        let _mirror = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let globex = __plain_namespace_scope(&ctx, &metadata, "globex");
         let memory_id = MemoryId::pack(0, 1, 9);
         __seed_memory_row(&metadata, memory_id, globex);
         let outcome = __outcome(vec![
@@ -13320,8 +13553,8 @@ mod tests {
     /// declared vocabulary, appended after the existing `brain:` candidates.
     #[test]
     fn declared_vocab_blocks_are_per_namespace() {
-        let (_worker, _ctx, metadata) = __join_env();
-        let _ = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
+        let (_worker, ctx, metadata) = __join_env();
+        let _ = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
         let mem_namespaces = vec![
             "mirror".to_string(),
             "globex".to_string(),
@@ -13370,7 +13603,7 @@ mod tests {
     /// while retaining the deployment-wide built-in taxonomy.
     #[test]
     fn declared_kinds_blocks_are_scoped_to_memory_namespace() {
-        let (_worker, _ctx, metadata) = __join_env();
+        let (_worker, ctx, metadata) = __join_env();
         const MIRROR_KINDS: &str = r#"
 namespace mirror
 define kind clone_run {
@@ -13387,8 +13620,8 @@ define kind audit_entry {
     hint: "an audit entry landed"
 }
 "#;
-        let _ = __upload_schema_scope(&metadata, MIRROR_KINDS, "mirror");
-        let _ = __upload_schema_scope(&metadata, GLOBEX_KINDS, "globex");
+        let _ = __upload_schema_scope(&ctx, &metadata, MIRROR_KINDS, "mirror");
+        let _ = __upload_schema_scope(&ctx, &metadata, GLOBEX_KINDS, "globex");
         let rtxn = metadata.read_txn().unwrap();
         let blocks = declared_kinds_blocks(&rtxn, &["mirror".into(), "globex".into()]);
         let mirror = &blocks["mirror"];
@@ -13428,9 +13661,9 @@ define kind audit_entry {
     /// built-ins plus its own.
     #[test]
     fn entity_vocab_is_scoped_to_memory_namespace() {
-        let (_worker, _ctx, metadata) = __join_env();
-        let _ = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
-        let _ = __plain_namespace_scope(&metadata, "globex");
+        let (_worker, ctx, metadata) = __join_env();
+        let _ = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let _ = __plain_namespace_scope(&ctx, &metadata, "globex");
         let rtxn = metadata.read_txn().unwrap();
         let vocab = entity_vocab_by_namespace(
             &rtxn,
