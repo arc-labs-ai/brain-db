@@ -75,7 +75,10 @@ impl Dispatcher for NopDispatcher {
 struct SharedEntityKeys(Arc<MintingFixtureKeys>);
 
 impl NamespaceKeySources for SharedEntityKeys {
-    fn key_sources(&self, _namespace: &str) -> Result<NamespaceKeys, NamespaceKeyError> {
+    fn key_sources(
+        &self,
+        _namespace: &brain_storage::NamespacePaths,
+    ) -> Result<NamespaceKeys, NamespaceKeyError> {
         Ok(NamespaceKeys {
             entity: Arc::clone(&self.0) as Arc<dyn brain_metadata::EntityKeys + Send + Sync>,
             space: Arc::new(InMemorySpaceKeys::new()),

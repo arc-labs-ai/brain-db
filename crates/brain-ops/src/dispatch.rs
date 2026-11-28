@@ -863,7 +863,14 @@ pub fn build_per_request_ctx(
                 // locate the shard root for the namespace catalog. A
                 // per-namespace handle would answer with the wrong directory.
                 if let Some(shard_root) = owned.executor.stores.shared().path().parent() {
-                    let catalog_entries =
+                    // The catalog is where this namespace's directory gets its
+                    // name: an address is allocated the first time the
+                    // namespace is reconciled or a path is built for it, and
+                    // never reallocated. Reconciling here keeps the committed
+                    // registry and the addresses in one file, so a boot does
+                    // not have to be the first thing that names this tenant's
+                    // directory.
+                    let registry =
                         owned
                             .executor
                             .stores
@@ -878,20 +885,13 @@ pub fn build_per_request_ctx(
                                 .and_then(|table| {
                                     table.iter().ok().map(|rows| {
                                         rows.filter_map(Result::ok)
-                                            .map(|(name, id)| {
-                                                brain_storage::NamespaceCatalogEntry {
-                                                    id: id.value(),
-                                                    name: name.value().to_owned(),
-                                                }
-                                            })
+                                            .map(|(name, id)| (id.value(), name.value().to_owned()))
                                             .collect::<Vec<_>>()
                                     })
                                 })
                             });
-                    if let Some(mut catalog_entries) = catalog_entries {
-                        catalog_entries.sort_by_key(|entry| entry.id);
-                        if let Err(error) =
-                            brain_storage::write_catalog(shard_root, &catalog_entries)
+                    if let Some(registry) = registry {
+                        if let Err(error) = brain_storage::reconcile_catalog(shard_root, &registry)
                         {
                             tracing::warn!(%error, "namespace catalog update failed after metadata commit");
                         }

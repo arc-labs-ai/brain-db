@@ -1171,7 +1171,9 @@ fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::p
     let raw = u32::from_be_bytes([memory[0], memory[1], memory[2], memory[3]]);
     let namespace = brain_core::NamespaceId::from(raw);
     brain_storage::ensure_namespace_dirs(shard_dir, namespace).expect("mkdir namespace store");
-    brain_storage::NamespacePaths::at(shard_dir, namespace).metadata_db()
+    brain_storage::NamespacePaths::resolve(shard_dir, namespace)
+        .expect("namespace address")
+        .metadata_db()
 }
 
 /// The memory id attributed to rows seeded on shard `s`, owned by `namespace`.

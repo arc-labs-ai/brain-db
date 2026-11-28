@@ -154,6 +154,13 @@ pub enum MetadataDbError {
     /// System-schema seed failed at `MetadataDb::open`.
     #[error("system schema seed: {0}")]
     SystemSchemaSeed(#[from] SystemSchemaError),
+
+    /// The namespace's storage address could not be read from the shard's
+    /// `namespaces.catalog`. A namespace whose address is unknown has no
+    /// directory, so there is no file to open its store in — and naming one by
+    /// the interned id would put two shards' first tenants in one place.
+    #[error("namespace storage address: {0}")]
+    NamespaceAddress(#[from] brain_storage::NamespaceCatalogError),
 }
 
 impl MetadataDb {

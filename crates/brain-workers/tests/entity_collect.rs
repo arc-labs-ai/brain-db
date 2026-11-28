@@ -941,7 +941,9 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         brain_storage::ensure_namespace_dirs(&root, NamespaceId::SYSTEM).unwrap();
-        let ns_path = brain_storage::NamespacePaths::at(&root, NamespaceId::SYSTEM).metadata_db();
+        let ns_path = brain_storage::NamespacePaths::resolve(&root, NamespaceId::SYSTEM)
+            .expect("namespace address")
+            .metadata_db();
         // Seeded and erased through explicit key sources, then closed: the
         // store the sweep reopens has none of its own.
         let id = {
