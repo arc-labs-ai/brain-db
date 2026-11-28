@@ -526,6 +526,7 @@ mod tests {
             deduplicate: false,
             content_hash: None,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: TS,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
         }

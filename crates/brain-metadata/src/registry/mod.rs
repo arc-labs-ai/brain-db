@@ -76,12 +76,17 @@ pub struct SessionListEntry {
 
 /// Upsert the space + session registry rows for a memory write, IN THE SAME
 /// wtxn as the memory. Creates rows on first sight (stamping `created_at`),
-/// otherwise bumps `last_active` and the denormalized memory count. Called by
-/// both the live apply path and WAL recovery so the registry survives a crash.
+/// otherwise advances `last_active`. Called by both the live apply path and
+/// WAL recovery so the registry survives a crash.
+///
+/// `memory_is_new` means the write brings this memory's row into being, so
+/// the denormalized counts rise with it. False when the row is already stored —
+/// a record replaying on a later boot names a memory the space already counts.
 ///
 /// A write that brings a space into being mints that space's key. A
 /// write into a space whose key cannot be minted is **refused**, so no
 /// memory lands in a space the entity graph cannot serve.
+#[allow(clippy::too_many_arguments)]
 pub fn touch_on_write(
     wtxn: &WriteTransaction,
     space_keys: &dyn SpaceKeys,
@@ -90,9 +95,16 @@ pub fn touch_on_write(
     space_string: &str,
     session_id: u64,
     at_unix_nanos: u64,
+    memory_is_new: bool,
 ) -> Result<(), RegistryError> {
-    let session_created =
-        touch_session_row(wtxn, namespace_id, space_id, session_id, at_unix_nanos)?;
+    let session_created = touch_session_row(
+        wtxn,
+        namespace_id,
+        space_id,
+        session_id,
+        at_unix_nanos,
+        memory_is_new,
+    )?;
     touch_space_row(
         wtxn,
         space_keys,
@@ -101,6 +113,7 @@ pub fn touch_on_write(
         space_string,
         at_unix_nanos,
         session_created,
+        memory_is_new,
     )?;
     Ok(())
 }
@@ -126,6 +139,7 @@ fn touch_session_row(
     space_id: [u8; 16],
     session_id: u64,
     at: u64,
+    memory_is_new: bool,
 ) -> Result<bool, RegistryError> {
     let key = session_key(namespace_id, space_id, session_id);
     let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
@@ -146,13 +160,15 @@ fn touch_session_row(
                     &(),
                 )?;
             }
-            m.memory_count = m.memory_count.saturating_add(1);
+            if memory_is_new {
+                m.memory_count = m.memory_count.saturating_add(1);
+            }
             sessions.insert(&key, &m)?;
             Ok(false)
         }
         None => {
             let mut m = SessionMetadata::new(at, None);
-            m.memory_count = 1;
+            m.memory_count = u32::from(memory_is_new);
             sessions.insert(&key, &m)?;
             scope.insert(
                 &session_scope_key(namespace_id, space_id, at, session_id),
@@ -172,6 +188,7 @@ fn touch_space_row(
     space_string: &str,
     at: u64,
     session_created: bool,
+    memory_is_new: bool,
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
@@ -182,7 +199,9 @@ fn touch_space_row(
     match existing {
         Some(mut m) => {
             m.last_active_unix_nanos = m.last_active_unix_nanos.max(at);
-            m.memory_count = m.memory_count.saturating_add(1);
+            if memory_is_new {
+                m.memory_count = m.memory_count.saturating_add(1);
+            }
             if session_created {
                 m.session_count = m.session_count.saturating_add(1);
             }
@@ -200,7 +219,7 @@ fn touch_space_row(
             // for a space with no key.
             mint_space_key(space_keys, namespace_id, space_id)?;
             let mut m = SpaceMetadata::new(at, space_string.to_string(), None);
-            m.memory_count = 1;
+            m.memory_count = u64::from(memory_is_new);
             m.session_count = u32::from(session_created);
             spaces.insert(&key, &m)?;
         }
@@ -351,6 +370,7 @@ pub fn session_create(
         "",
         at_unix_nanos,
         true,
+        false,
     )?;
     Ok((m, true))
 }
@@ -464,9 +484,9 @@ mod tests {
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
         let w = db.write_txn().unwrap();
-        touch_on_write(&w, &keys, 3, space, "u:1", 0, 100).unwrap();
-        touch_on_write(&w, &keys, 3, space, "u:1", 0, 200).unwrap();
-        touch_on_write(&w, &keys, 3, space, "u:1", 5, 300).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 100, true).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 200, true).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 5, 300, true).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
@@ -531,7 +551,7 @@ mod tests {
 
         let w = db.write_txn().unwrap();
         space_create(&w, &keys, 4, explicit, "u:explicit".into(), 10, None).unwrap();
-        touch_on_write(&w, &keys, 4, implicit, "u:implicit", 0, 20).unwrap();
+        touch_on_write(&w, &keys, 4, implicit, "u:implicit", 0, 20, true).unwrap();
         w.commit().unwrap();
 
         let (ns, explicit_name) = names(4, explicit);
@@ -572,7 +592,7 @@ mod tests {
         let w = db.write_txn().unwrap();
         space_create(&w, &keys, 6, space, "u:77".into(), 10, None).unwrap();
         space_create(&w, &keys, 6, space, "u:77".into(), 20, None).unwrap();
-        touch_on_write(&w, &keys, 6, space, "u:77", 0, 30).unwrap();
+        touch_on_write(&w, &keys, 6, space, "u:77", 0, 30, true).unwrap();
         w.commit().unwrap();
         assert_eq!(keys.minted().len(), 1);
     }
@@ -596,7 +616,7 @@ mod tests {
             ),
             "an explicit provision with no key material is refused: {explicit:?}"
         );
-        let implicit = touch_on_write(&w, &refuse, 7, space, "u:9f", 0, 20);
+        let implicit = touch_on_write(&w, &refuse, 7, space, "u:9f", 0, 20, true);
         assert!(
             matches!(
                 implicit,

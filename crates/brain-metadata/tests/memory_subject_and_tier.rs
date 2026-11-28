@@ -394,6 +394,7 @@ fn encode_payload(subject: Option<[u8; 16]>, tier: TrustTier) -> EncodePayload {
         // the text in the record is sealed.
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: T0,
         subject,
         tier: tier as u8,
     }

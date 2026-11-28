@@ -432,7 +432,7 @@ impl MetadataDb {
                 p.embedding_model_fp,
                 p.salience_initial,
                 p.text_len,
-                timestamp_ns,
+                p.created_at_unix_nanos,
             )
             // Stamp the replayed-from LSN so the rebuilt row carries
             // the same provenance the live writer would have written.
@@ -491,11 +491,13 @@ impl MetadataDb {
             };
 
             // memories
-            {
+            let memory_is_new = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                t.insert(&memory_id.to_be_bytes(), &mem)
+                let displaced = t
+                    .insert(&memory_id.to_be_bytes(), &mem)
                     .map_err(transient)?;
-            }
+                displaced.is_none()
+            };
 
             // texts — the record's own ciphertext, copied in. The encode path
             // sealed it under the key this row's subject column names and
@@ -656,7 +658,7 @@ impl MetadataDb {
                         memory_id: u128::from_be_bytes(memory_id.to_be_bytes()),
                         kind: memory_kind_to_u8(p.kind),
                         salience: p.salience_initial,
-                        created_at_unix_nanos: timestamp_ns,
+                        created_at_unix_nanos: p.created_at_unix_nanos,
                         occurred_at_unix_nanos: p.occurred_at_unix_nanos.unwrap_or(0),
                         vector_dim: u32::from(p.vector_dims),
                         text_len: p.text_len,
@@ -716,9 +718,8 @@ impl MetadataDb {
             // replaying the same WAL record therefore cannot duplicate work.
             crate::extraction_queue_enqueue(&wtxn, memory_id, timestamp_ns).map_err(transient)?;
 
-            // Registry — the same implicit space/session upsert the live
-            // apply path runs, so the derived registry rows survive a crash
-            // and replay cleanly (idempotent bump on re-replay).
+            // Registry rows are created on first sight, and counts rise only
+            // when the memory row comes into being in this transaction.
             // A write into a space whose key a purge destroyed provisions no
             // registry row and completes the boot: the record that purged the
             // space replays at its own, later LSN and takes the rest with it.
@@ -734,7 +735,8 @@ impl MetadataDb {
                 // display-only gap the counter-reconcile worker can heal.
                 "",
                 p.session_id.raw(),
-                timestamp_ns,
+                p.created_at_unix_nanos,
+                memory_is_new,
             ) {
                 Ok(()) => {}
                 Err(e) if super::registry_rejection_is_replayable(&e) => {

@@ -95,14 +95,15 @@ pub fn apply_upsert_memory(
     let row_for_keying = row.clone();
 
     // Memory row.
-    {
+    let memory_is_new = {
         let mut memories_t = wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-        memories_t
+        let displaced = memories_t
             .insert(&id.to_be_bytes(), row)
             .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?;
-    }
+        displaced.is_none()
+    };
 
     // Timeline index. The TemporalEdgeStrategy walks this index in
     // descending-time order to find each new memory's predecessor.
@@ -219,10 +220,9 @@ pub fn apply_upsert_memory(
             .map_err(|e| ApplyError::storage("FINGERPRINTS insert", &e))?;
     }
 
-    // Implicit registry upsert — create the space + session registry rows on
-    // first sight and bump last_active + memory_count, in the SAME wtxn as the
-    // memory. Recovery's apply_encode runs the identical touch, so a crash
-    // never desyncs the registry from the memory it summarizes.
+    // Space and session rows are created on first sight, and counts rise
+    // with the memory in the same transaction as its row. Recovery runs the
+    // same upsert for a memory it brings into being.
     brain_metadata::touch_on_write(
         wtxn,
         space_keys,
@@ -231,6 +231,7 @@ pub fn apply_upsert_memory(
         &write.space_string,
         session_id.raw(),
         *created_at_unix_nanos,
+        memory_is_new,
     )
     .map_err(|e| match e {
         RegistryError::Storage(e) => ApplyError::storage("registry touch", &e),
@@ -1827,5 +1828,70 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let err = apply_restore_memory(&wtxn, &restore(id), &fresh_write_for(space_b)).unwrap_err();
         assert!(matches!(err, ApplyError::NotFound { what: "memory", .. }));
+    }
+
+    /// A WAL replay of an ENCODE whose memory the store already holds leaves the
+    /// memory listed once and its space counting one. A record replays on every
+    /// boot after a crash; replaying it is not a second write.
+    #[test]
+    fn replayed_encode_adds_no_second_timeline_entry_and_no_second_count() {
+        use brain_storage::recovery::MetadataSink;
+
+        let space_keys =
+            std::sync::Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new());
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(dir.path().join("meta.redb"))
+            .unwrap()
+            .with_space_keys(space_keys.clone())
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        let id = MemoryId::pack(0, 1, 0);
+        let space = SpaceId::new();
+        let write = fresh_write_for(space);
+        let phase = fixture_phase(id);
+
+        {
+            let wtxn = db.write_txn().unwrap();
+            apply_upsert_memory(
+                &wtxn,
+                space_keys.as_ref(),
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                &phase,
+                &write,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let payload = crate::writer::wal_map::phase_to_wal_payload(&phase, &write, Some(&keys))
+            .expect("UpsertMemory maps to a WAL payload")
+            .expect("UpsertMemory maps to a WAL payload");
+        db.apply(1, 1_700_000_000_000 + 4_200_000, &payload)
+            .expect("replaying an ENCODE the store already holds");
+
+        let rtxn = db.read_txn().unwrap();
+        let timeline = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+        assert_eq!(
+            timeline.iter().unwrap().count(),
+            1,
+            "the memory is listed once, however many times its record replays"
+        );
+        let spaces = rtxn
+            .open_table(brain_metadata::tables::space::SPACES_TABLE)
+            .unwrap();
+        let meta = spaces
+            .get(&brain_metadata::tables::space::space_key(
+                brain_core::NamespaceId::SYSTEM.raw(),
+                space_id_bytes(space),
+            ))
+            .unwrap()
+            .expect("the write registered its space")
+            .value();
+        assert_eq!(
+            meta.memory_count, 1,
+            "the space counts one memory, however many times its record replays"
+        );
     }
 }

@@ -86,6 +86,7 @@ fn record(ns: u32, slot: u64) -> WalRecord {
         deduplicate: false,
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,
     };

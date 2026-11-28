@@ -1178,6 +1178,7 @@ mod wal_record_projection {
             // replay can no longer compute one from a sealed text.
             content_hash: None,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
         };
@@ -1247,6 +1248,7 @@ mod wal_record_projection {
             deduplicate: false,
             content_hash: None,
             occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
         };

@@ -200,6 +200,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         // can no longer compute one from a sealed text.
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: T0,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,
     }

@@ -60,6 +60,10 @@ use redb::ReadableTable;
 const SHARD_UUID: [u8; 16] = [0xAB; 16];
 const ARENA_CAPACITY_SLOTS: u64 = 64;
 const T0: u64 = 1_700_000_000_000_000_000;
+/// The creation time an ENCODE record carries. A second before the record
+/// reaches the log, because the write stamps the memory and the log stamps
+/// the append.
+const T_CREATED: u64 = T0 - 1_000_000_000;
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -250,6 +254,7 @@ fn encode_payload_with(slot: u64, byte: u8, text: &str, vector: &[f32]) -> Encod
         // can no longer compute one from a sealed text.
         content_hash: None,
         occurred_at_unix_nanos: None,
+        created_at_unix_nanos: T_CREATED,
         subject: None,
         tier: brain_core::TrustTier::Observed as u8,
     }
@@ -424,7 +429,7 @@ fn scenario_encode_replay_restores_derived_state() {
         let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let mem = memories.get(&id.to_be_bytes()).unwrap().unwrap();
         let mem = mem.value();
-        assert_eq!(mem.created_at_unix_nanos, T0 + 7);
+        assert_eq!(mem.created_at_unix_nanos, T_CREATED);
         let timeline_key = space_timeline_key(
             mem.namespace_id,
             mem.space_id_bytes,
@@ -488,7 +493,7 @@ fn scenario_encode_replay_restores_derived_state() {
         assert_eq!(record.vector_dim, expected_vector.len() as u32);
         assert_eq!(record.kind, 1);
         assert_eq!(record.salience, payload.salience_initial);
-        assert_eq!(record.created_at_unix_nanos, T0 + 7);
+        assert_eq!(record.created_at_unix_nanos, T_CREATED);
 
         // The stored ciphertext of the two COPIED classes, straight off their
         // tables with no key in the picture. Captured so the second replay can
