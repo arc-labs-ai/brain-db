@@ -729,7 +729,8 @@ macro_rules! payload_table_api {
         /// own row, and that write must land.
         ///
         /// # Errors
-        /// As [`$put`], without the row lookup, plus
+        /// Every error the sibling that looks the row up returns, without the
+        /// lookup's own, plus
         /// [`MemoryPayloadError::SubjectUnnamed`] when the stored payload is
         /// sealed under a subject and the row now names none.
         pub fn $put_keyed(

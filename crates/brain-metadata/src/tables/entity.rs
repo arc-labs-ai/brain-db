@@ -108,7 +108,7 @@ pub const ENTITY_TRIGRAMS_TABLE: TableDefinition<'static, TrigramKey, ()> =
 /// row unique.
 ///
 /// Maintained on create ([`entity_put`]) and on a type change
-/// ([`entity_update`]); scope is immutable so a row never moves tenant.
+/// ([`entity_retype`]); scope is immutable so a row never moves tenant.
 /// Deliberately NOT torn down on tombstone or merge — unlike the resolver
 /// indexes — because the primary row is kept for audit/unmerge and the
 /// listing supports `include_tombstoned` / `include_merged`, which need
@@ -116,7 +116,7 @@ pub const ENTITY_TRIGRAMS_TABLE: TableDefinition<'static, TrigramKey, ()> =
 /// collected, because then the id stops resolving.
 ///
 /// [`entity_put`]: crate::entity::ops::entity_put
-/// [`entity_update`]: crate::entity::ops::entity_update
+/// [`entity_retype`]: crate::entity::ops::entity_retype
 pub const ENTITY_BY_TYPE_TABLE: TableDefinition<'static, ByTypeKey, ()> =
     TableDefinition::new("entity_by_type");
 

@@ -1,5 +1,4 @@
-//! `texts` table: one memory's own text, sealed beneath the subject's
-//! data key.
+//! `texts` table: one memory's own text, sealed at rest.
 //!
 //! ## What lives here
 //!
@@ -12,11 +11,16 @@
 //! [`crate::tables::memory_payload`]: a caller holds a key source or it reads
 //! nothing.
 //!
-//! An unattributed memory's text is [`MemoryPayload::Unattributed`] —
-//! plaintext, because §3c leaves no erasable key for a write that names no
-//! end user, and that class is registered in **I4** rather than hidden. Which
-//! variant a row may hold is decided by the memory row's subject column, so
-//! there is no fallback to read a sealed row as plaintext.
+//! Which key seals a row is decided by the memory row's subject column. A
+//! memory that names a subject is [`MemoryPayload::Subject`], sealed under
+//! that subject's data key and reached by that subject's erasure. A memory
+//! that names no end user is [`MemoryPayload::Space`], sealed under the
+//! space-level payload key, because §3c refuses every candidate attribution
+//! for such a write. That is cover rather than erasure: a space purge
+//! destroys the space key it is wrapped under and every such payload becomes
+//! unreadable with it, but no subject erasure reaches it, so the class sits
+//! in **I4**'s not-reached column. Neither variant is plaintext, so a reader
+//! has no unsealed form to fall back to.
 //!
 //! ## What does NOT live here
 //!

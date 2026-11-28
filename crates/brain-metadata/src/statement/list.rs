@@ -45,7 +45,7 @@ pub struct StatementListFilter {
     /// `Statement::is_current(now)` is the authority and this filter carries
     /// no `now` to consult. A caller resolving a declared cell asks
     /// [`statement_cell_read`] and applies
-    /// [`CellReadout::current`](CellReadout::current) instead.
+    /// [`CellReadout::current`] instead.
     pub current_only: bool,
     pub min_confidence: Option<f32>,
     /// Hard cap on returned rows. `0` defaults to [`DEFAULT_LIST_LIMIT`].

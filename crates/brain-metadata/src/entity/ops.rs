@@ -1213,6 +1213,8 @@ pub fn entity_inbound_reference_count(
 /// Reads the statement subject and object indexes and the edge table
 /// directly, because the collection pass runs inside the same
 /// transaction that removes the row.
+///
+/// [`StatementMetadata::is_readable`]: crate::tables::statement::StatementMetadata::is_readable
 pub fn entity_is_cited_inside_wtxn(
     wtxn: &WriteTransaction,
     scope: RowScope,

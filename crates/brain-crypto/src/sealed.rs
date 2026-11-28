@@ -70,10 +70,10 @@ pub enum CryptoError {
 /// material in an old row cannot be read in order to be re-sealed.
 ///
 /// It lives beside the encoding rather than in a storage crate so that a change
-/// to [`Binding::as_bytes`] and the bump that change requires are one edit in
-/// one file. `binding_encoding_is_pinned_to_its_version` is the guard: it holds a
-/// golden byte string for each kind, so altering the encoding fails that test,
-/// and the fix is to bump this constant and re-pin the goldens.
+/// to the binding's byte encoding and the bump that change requires are one
+/// edit in one file. `binding_encoding_is_pinned_to_its_version` is the guard:
+/// it holds a golden byte string for each kind, so altering the encoding fails
+/// that test, and the fix is to bump this constant and re-pin the goldens.
 pub const BINDING_FORMAT: u32 = 1;
 
 /// Which of the two things a ciphertext is: a stored provider credential, or

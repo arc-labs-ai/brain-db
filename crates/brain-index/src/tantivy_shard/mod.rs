@@ -34,16 +34,11 @@ pub use tokenizer::{
 /// Identifies the indexed form, including schema shape and analyzer term
 /// output. A mismatch on open means the index must be rebuilt.
 ///
-/// The jump from `1` is not a typo. The constant sat at `1` from the day it
-/// was introduced, through two analyzer changes that each altered term
-/// output, so indexes built under either one opened as `Ready` while holding
-/// terms the analyzer can no longer produce — silent misses, the one failure
-/// this constant exists to prevent. The stages it now accounts for:
-///
-/// 1. tantivy's default analyzer (no `tokenizer.rs` yet)
-/// 2. the URL/ID/Porter analyzer
-/// 3. bigrams for unsegmented scripts
-/// 4. the `session` field on the statements schema
+/// The analyzer's term output is part of the indexed form, so this value must
+/// move whenever the analyzer changes what terms it emits — not only when the
+/// schema gains or loses a field. An index left stamped with a value its terms
+/// no longer match opens as `Ready` and misses silently, which is the one
+/// failure this constant exists to prevent.
 pub const BRAIN_SCHEMA_VERSION: u32 = 1;
 
 /// Suffix for the scratch directory the rebuild worker builds the new
@@ -326,7 +321,7 @@ pub fn statements_schema() -> Schema {
 pub struct BrainSchemaPayload {
     pub brain_schema_version: u32,
     /// Stemming language whose terms this index holds, from
-    /// [`active_lexical_language`](crate::tantivy_shard::tokenizer::active_lexical_language).
+    /// [`active_lexical_language`].
     /// An index built under one language answers queries stemmed by another
     /// with terms it never stored, so a mismatch on open → `NeedsRebuild`.
     pub lexical_language: String,

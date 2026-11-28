@@ -156,24 +156,19 @@ pub const SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
 /// seal, so a change to that rendering makes every existing ciphertext fail
 /// to open while leaving redb's types, keys and row encodings identical.
 ///
-/// v2: `Binding` gained a private structural kind discriminant whose tag
-/// byte leads the authenticated encoding, so a credential ciphertext cannot
-/// open as a row payload whatever strings the caller passes. The tag is part
-/// of the associated data of every seal, so no v1 payload opens under this
-/// build.
+/// The rendering leads with a structural kind discriminant, so a credential
+/// ciphertext cannot open as a row payload whatever strings the caller
+/// passes.
 ///
-/// There is nothing to migrate to: a payload cannot be read in order to be
-/// re-sealed. The operational answer to a v1 store is to delete it.
+/// A store stamped with any other value is refused. There is nothing to
+/// migrate to, because a payload cannot be read in order to be re-sealed;
+/// the operator deletes the store.
 ///
 /// **The value is `brain-crypto`'s**, not this crate's. It describes an encoding
 /// that crate owns, so a change to the binding and the bump that change requires
 /// are one edit in one file. Re-declaring it here would mean a third change to
 /// the binding could ship with a stale stamp and nothing would fail to build.
 pub const CURRENT_SEALED_FORMAT: u32 = brain_crypto::BINDING_FORMAT;
-
-/// The sealed-payload format a store that carries no [`SEALED_FORMAT_KEY`]
-/// row was written under.
-///
 
 /// Singleton key inside [`SCHEMA_META_TABLE`] recording the sealed-payload
 /// format the store's ciphertexts are bound to.
@@ -656,9 +651,9 @@ mod tests {
         }
     }
 
-    /// A file that predates the stamp holds payloads sealed under the untagged
-    /// binding, so an absent stamp is reported as that format rather than as a
-    /// missing row.
+    /// The stamp is written before any payload is sealed, so a file holding
+    /// sealed rows without one was interrupted between its first seal and its
+    /// stamp. It is refused as unstamped rather than read as a missing row.
     #[test]
     fn an_unstamped_file_holding_a_sealed_mention_is_refused_as_unstamped() {
         let dir = tempfile::tempdir().unwrap();

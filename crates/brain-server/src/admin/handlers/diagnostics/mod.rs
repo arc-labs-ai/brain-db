@@ -9,9 +9,9 @@
 //!   (the shard's dispatch-queue depth), `derivation_queue` (the durable
 //!   extraction backlog — a different queue from `pending_requests`),
 //!   and `in_memory_state_summary` (HNSW + arena/WAL/metadata counters).
-//!   `active_tasks` and `recent_errors` are reported in `deferred[]`:
-//!   each needs a runtime primitive that does not exist (see
-//!   [`DEFERRED_FIELDS`]).
+//!   `active_tasks` and `recent_errors` are never populated; each needs
+//!   a runtime primitive Brain does not have, and both are named in
+//!   `deferred[]` instead.
 
 mod debug_snapshot;
 mod profile;

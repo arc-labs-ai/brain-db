@@ -249,7 +249,7 @@ pub struct ResolvedScope {
     pub space_id: [u8; 16],
     pub permissions: u32,
     /// Allowlist of namespaces this scope may act *for* under the
-    /// [`permissions::ACT_AS`] grant. Carried verbatim from the key row so
+    /// [`bits::ACT_AS`] grant. Carried verbatim from the key row so
     /// the dispatch path can validate a request's `act_as` target against
     /// it. Empty for every non-`ACT_AS` key.
     pub may_act: Vec<String>,

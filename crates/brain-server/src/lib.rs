@@ -983,6 +983,10 @@ mod linux_main {
     /// one. The destruction log's write-once replica is shared for the same
     /// reason — one keystore chain per deployment, under one custody.
     ///
+    /// Because it is shared, it addresses a namespace by NAME. The interned
+    /// `NamespaceId` is allocated by one shard's registry and starts again at
+    /// `1` in every other shard, so it names a different tenant on each.
+    ///
     /// `None` is the **no key material** state. It is not a failure to start:
     /// memories, statements and recall all work without the entity graph, so
     /// a deployment that has not configured a keystore serves what it can and
