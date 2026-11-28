@@ -182,7 +182,12 @@ pub fn apply_upsert_relation(
     // A relation row belongs to the subject whose memory asserted it. With
     // no subject the edge is still written and its properties are refused,
     // because a property blob with no subject has no key an erasure reaches.
+    // In the knowledge space the row belongs to the tenant instead: whoever
+    // wrote it, it names no end user and seals under the space-level key.
     let attribution = match (subject, keys) {
+        (_, Some(k)) if scope.is_knowledge_space() => {
+            brain_metadata::tables::relation::RelationAttribution::Tenant { keys: k }
+        }
         (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
             subject: *s,
             keys: k,
@@ -259,8 +264,12 @@ pub fn apply_supersede_relation(
     // from touching any table when the target is foreign / absent.
     relation_scope_guard(wtxn, *old_id, write)?;
     // Explicit RELATION_SUPERSEDE carries no session on the phase; the
-    // replacement row lands in the default session.
+    // replacement row lands in the default session. A knowledge-space row
+    // belongs to the tenant, so it names no end user whoever wrote it.
     let attribution = match (subject, keys) {
+        (_, Some(k)) if scope.is_knowledge_space() => {
+            brain_metadata::tables::relation::RelationAttribution::Tenant { keys: k }
+        }
         (Some(s), Some(k)) => brain_metadata::tables::relation::RelationAttribution::Subject {
             subject: *s,
             keys: k,
@@ -841,7 +850,15 @@ mod subject_tests {
     }
 
     fn write_for(phase: Phase) -> Write {
-        Write::single(WriteId::new(), scope().space(), phase).with_namespace(scope().namespace())
+        write_in(scope(), phase)
+    }
+
+    fn write_in(scope: RowScope, phase: Phase) -> Write {
+        Write::single(WriteId::new(), scope.space(), phase).with_namespace(scope.namespace())
+    }
+
+    fn knowledge_scope() -> RowScope {
+        RowScope::from_bytes(1, brain_metadata::knowledge_space(1))
     }
 
     struct Fixture {
@@ -853,6 +870,12 @@ mod subject_tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_in(scope())
+    }
+
+    /// Entities and the relation type, planted in `scope`. A knowledge-space
+    /// entity names no end user, so its mention carries none.
+    fn fixture_in(scope: RowScope) -> Fixture {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let wtxn = db.write_txn().unwrap();
@@ -868,9 +891,9 @@ mod subject_tests {
             brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
                 &fixture_entity_keys(),
-                scope(),
+                scope,
                 &e,
-                Some(FIXTURE_SUBJECT),
+                (!scope.is_knowledge_space()).then_some(FIXTURE_SUBJECT),
                 SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -1046,5 +1069,78 @@ mod subject_tests {
 
         assert_eq!(stored(&f, new_id).asserted_by, Some(FIXTURE_SUBJECT));
         assert_eq!(stored(&f, old_id).asserted_by, Some(FIXTURE_SUBJECT));
+    }
+
+    /// A knowledge-space key can carry a nonzero user id. The row still
+    /// belongs to the tenant, so the write must not be refused for naming that
+    /// user and must not store it.
+    #[test]
+    fn a_knowledge_space_relation_names_no_subject_whoever_wrote_it() {
+        let scope = knowledge_scope();
+        let f = fixture_in(scope);
+        let phase = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let ack = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_in(scope, phase.clone()),
+        )
+        .expect("a knowledge-space relation must not be refused for the user id");
+        wtxn.commit().unwrap();
+        let PhaseAck::UpsertedRelation(id, _) = ack else {
+            panic!("expected UpsertedRelation")
+        };
+
+        assert_eq!(stored(&f, id).asserted_by, None);
+    }
+
+    #[test]
+    fn superseding_a_knowledge_space_relation_names_no_subject() {
+        let scope = knowledge_scope();
+        let f = fixture_in(scope);
+        let first = upsert(&f, None, PROPERTIES);
+        let wtxn = f.db.write_txn().unwrap();
+        let PhaseAck::UpsertedRelation(old_id, _) = apply_upsert_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &first,
+            &write_in(scope, first.clone()),
+        )
+        .unwrap() else {
+            panic!("expected UpsertedRelation")
+        };
+        wtxn.commit().unwrap();
+
+        let mut replacement = Relation::new_root(
+            RelationId::new(),
+            f.ty,
+            f.from,
+            f.to,
+            0.8,
+            vec![],
+            ExtractorId::from(0),
+            NOW + 1,
+            false,
+        );
+        replacement.properties_blob = PROPERTIES.to_vec();
+        let new_id = replacement.id;
+        let phase = Phase::Supersede {
+            target: SupersedeTarget::Relation(old_id),
+            replacement: SupersedeReplacement::Relation(Box::new(replacement)),
+            subject: Some(FIXTURE_SUBJECT),
+            at_unix_nanos: NOW + 2,
+        };
+        let wtxn = f.db.write_txn().unwrap();
+        apply_supersede_relation(
+            &wtxn,
+            Some(&fixture_entity_keys()),
+            &phase,
+            &write_in(scope, phase.clone()),
+        )
+        .expect("a knowledge-space supersede must not be refused for the user id");
+        wtxn.commit().unwrap();
+
+        assert_eq!(stored(&f, new_id).asserted_by, None);
     }
 }
