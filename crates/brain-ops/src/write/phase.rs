@@ -96,18 +96,24 @@ pub enum Phase {
     /// Create an entity and record the mention that names it.
     ///
     /// The identity row carries the name tag; the spelling itself is sealed
-    /// onto a mention under `subject`'s data key, which is why a create
-    /// names a subject. There is no `normalized` field: the row holds no
-    /// name to normalise, and the tag's preimage is normalised inside
-    /// `entity_put`. There is no `aliases` field either — every spelling is
-    /// a mention of its own, and the WAL body a replay re-decides from
-    /// carries exactly one.
+    /// onto a mention under the key `subject` names. There is no
+    /// `normalized` field: the row holds no name to normalise, and the
+    /// tag's preimage is normalised inside `entity_put`. There is no
+    /// `aliases` field either — every spelling is a mention of its own,
+    /// and the WAL body a replay re-decides from carries exactly one.
     UpsertEntity {
         id: EntityId,
         ty: EntityTypeId,
-        /// The subject whose assertion names this entity. Its data key is
-        /// the only key that opens the spelling.
-        subject: SubjectId,
+        /// The subject whose assertion names this entity, and the one key
+        /// that opens the spelling.
+        ///
+        /// `None` for an entity in the namespace's reserved knowledge
+        /// space: the name is the tenant's, so it seals under the
+        /// space-level payload key and no subject erasure reaches it.
+        /// Filing it under the writing credential's own subject would let
+        /// that one end user's erasure take the name every space in the
+        /// namespace reads.
+        subject: Option<SubjectId>,
         /// First-mention session provenance for a fresh entity (session
         /// is a grouping column, never part of the isolation prefix;
         /// entity identity is session-agnostic and a later mention never
@@ -353,8 +359,10 @@ pub enum Phase {
     /// tag, so the entity answers to both from then on.
     UpdateEntity {
         id: EntityId,
-        /// The subject whose assertion this is.
-        subject: SubjectId,
+        /// The subject whose assertion this is, or `None` for an entity in
+        /// the namespace's reserved knowledge space, whose spellings are
+        /// the tenant's and seal under the space-level payload key.
+        subject: Option<SubjectId>,
         session: SessionId,
         /// The name exactly as this subject spells it.
         spelling: String,
@@ -366,8 +374,10 @@ pub enum Phase {
     /// tag becomes an alias tag, so the old spelling still resolves.
     RenameEntity {
         id: EntityId,
-        /// The subject whose spelling becomes the identity.
-        subject: SubjectId,
+        /// The subject whose spelling becomes the identity, or `None` for
+        /// an entity in the namespace's reserved knowledge space, whose
+        /// spellings are the tenant's.
+        subject: Option<SubjectId>,
         session: SessionId,
         new_spelling: String,
         at_unix_nanos: u64,

@@ -955,7 +955,7 @@ mod tests {
                     "anchor".into(),
                     now,
                 ),
-                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 now,

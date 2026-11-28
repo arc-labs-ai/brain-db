@@ -432,6 +432,10 @@ pub struct RelationLinkPayload {
     pub is_symmetric: bool,
     /// Producer-sealed properties; empty when the relation has none.
     pub sealed_properties: Vec<u8>,
+    /// The subject whose memory asserted the relation. `None` on a
+    /// knowledge-space relation, whose properties are sealed under the
+    /// space-level payload key — the encoded seal declares which key it is
+    /// under, so this field does not decide it.
     pub subject: Option<[u8; 16]>,
     pub extracted_at_unix_nanos: u64,
     /// Space the relation create ran under. Subscribe-replay routes the
@@ -806,9 +810,6 @@ pub enum WalPayloadError {
 
     #[error("sealed_length {0} exceeds cap or remaining payload bytes")]
     BadSealedLength(u32),
-
-    #[error("relation properties need a contributing subject to seal them under")]
-    UnattributedRelationProperties,
 
     /// The record declares a vector dimension with no sealed vector, or a
     /// sealed vector with no dimension. Replay reads the dimension to stamp
@@ -1674,9 +1675,6 @@ fn decode_relation_link(r: &mut Reader<'_>) -> Result<RelationLinkPayload, WalPa
     let sealed_properties = read_sealed(r)?;
     let subject = read_option_array16(r)?;
     let extracted_at_unix_nanos = r.u64_le()?;
-    if !sealed_properties.is_empty() && subject.is_none() {
-        return Err(WalPayloadError::UnattributedRelationProperties);
-    }
     let space_id: SpaceId = r.array16()?.into();
     let namespace_id = NamespaceId::from(r.u32_le()?);
     let session_id = SessionId::from(r.u64_le()?);
@@ -1979,14 +1977,19 @@ mod tests {
     }
 
     #[test]
-    fn relation_properties_without_a_subject_are_refused() {
+    fn relation_properties_without_a_subject_round_trip() {
+        // A knowledge-space relation names no end user and still carries
+        // properties: they are sealed under the space-level payload key, and
+        // the seal declares that itself. Whether the pairing is legal for the
+        // record's space is decided where both are visible, in
+        // `brain_metadata`'s relation seal, not here.
         let mut relation = sample_relation_link();
         relation.subject = None;
-        let bytes = WalPayload::RelationLink(relation).encode_to_bytes();
-        assert!(matches!(
-            WalPayload::decode(WalRecordKind::RelationCreate, &bytes),
-            Err(WalPayloadError::UnattributedRelationProperties),
-        ));
+        let bytes = WalPayload::RelationLink(relation.clone()).encode_to_bytes();
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::RelationCreate, &bytes).unwrap(),
+            WalPayload::RelationLink(relation),
+        );
     }
 
     #[test]

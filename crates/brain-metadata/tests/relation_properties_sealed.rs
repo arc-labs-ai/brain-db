@@ -28,8 +28,8 @@ use brain_metadata::tables::entity_mention::{InMemoryEntityKeys, SubjectId, KEY_
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::{
     relation_create, relation_properties, relation_with_properties, DeclScope, InMemorySpaceKeys,
-    MentionKeyError, MetadataDb, RelationAad, RelationAttribution, RelationMetadata,
-    RelationOpError, RelationPropertyError, RowScope,
+    MentionKeyError, MetadataDb, RelationAttribution, RelationMetadata, RelationOpError,
+    RelationPropertyError, RowScope,
 };
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -83,7 +83,7 @@ fn make_entity(db: &MetadataDb, keys: &InMemoryEntityKeys, name: &str) -> Entity
         keys,
         scope(),
         &e,
-        alice(),
+        Some(alice()),
         SessionId::DEFAULT,
         MemoryId::from_raw(1),
         T0,
@@ -247,11 +247,15 @@ fn a_relations_properties_do_not_open_against_another_row_space_or_instant() {
         );
     }
 
-    // And the AAD of a row that names no subject does not exist at all,
-    // because there is no key the properties could be under.
+    // And a row phase 1 unnamed keeps ciphertext under a key it no longer
+    // names. The read refuses rather than opening it under the
+    // space-level key, which would be cover an erasure does not reach.
     let mut unattributed = row.clone();
     unattributed.asserted_by_bytes = None;
-    assert!(RelationAad::of_row(scope(), w.relation_id, &unattributed).is_none());
+    assert_eq!(
+        relation_properties(&w.keys, scope(), w.relation_id, &unattributed).err(),
+        Some(MentionKeyError::VariantMismatch)
+    );
 }
 
 #[test]

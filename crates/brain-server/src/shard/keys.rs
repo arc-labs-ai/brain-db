@@ -898,7 +898,7 @@ mod tests {
     use super::*;
     use brain_core::{EntityId, EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::MentionWrite;
-    use brain_metadata::tables::entity_mention::MentionAad;
+    use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal};
     use brain_metadata::{entity_get, entity_put, entity_rendered_name, RowScope};
     use brain_planner::executor::context::NamespaceStores;
 
@@ -1192,16 +1192,16 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             NOW,
         );
         let sealed = keys
-            .seal_mention(subject(), &aad, b"payload")
+            .seal_mention(Some(subject()), &aad, b"payload")
             .expect("the first seal mints the key it needs");
         assert!(keys.holds_subject(subject()));
         assert_eq!(
-            keys.open_mention(subject(), &aad, &sealed)
+            keys.open_mention(Some(subject()), &aad, &sealed)
                 .unwrap()
                 .as_slice(),
             b"payload",
@@ -1339,21 +1339,25 @@ mod tests {
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             NOW,
         );
-        let sealed = mine.seal_mention(subject(), &aad, b"Priya").expect("seal");
-        let _ = theirs
-            .seal_mention(subject(), &aad, b"someone else")
+        let sealed = mine
+            .seal_mention(Some(subject()), &aad, b"Priya")
             .expect("seal");
-        let wrong_key = theirs.open_mention(subject(), &aad, &sealed);
+        let _ = theirs
+            .seal_mention(Some(subject()), &aad, b"someone else")
+            .expect("seal");
+        let wrong_key = theirs.open_mention(Some(subject()), &aad, &sealed);
         assert_eq!(wrong_key, Err(MentionKeyError::Unreadable));
 
         // (c) A tampered row: the right key, a flipped ciphertext byte.
         let mut tampered = sealed.clone();
-        tampered.ciphertext[0] ^= 0x01;
-        let tampered_row = mine.open_mention(subject(), &aad, &tampered);
+        match &mut tampered {
+            MentionSeal::Subject(s) | MentionSeal::Space(s) => s.ciphertext[0] ^= 0x01,
+        }
+        let tampered_row = mine.open_mention(Some(subject()), &aad, &tampered);
         assert_eq!(tampered_row, Err(MentionKeyError::Unreadable));
 
         assert_eq!(
@@ -1477,19 +1481,19 @@ mod tests {
         let acme_aad = MentionAad::new(
             RowScope::from_bytes(acme_id.raw(), [0xAB; 16]),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             NOW,
         );
         let sealed = acme
-            .seal_mention(subject(), &acme_aad, b"Priya Raman")
+            .seal_mention(Some(subject()), &acme_aad, b"Priya Raman")
             .expect("acme's first seal mints its subject key");
         assert!(
             !globex.holds_subject(subject()),
             "the other tenant's key tree has never heard of this subject",
         );
         assert_eq!(
-            globex.open_mention(subject(), &acme_aad, &sealed),
+            globex.open_mention(Some(subject()), &acme_aad, &sealed),
             Err(MentionKeyError::NoSubjectKey),
             "one tenant's mention must not open under the other's key tree",
         );
@@ -1501,12 +1505,12 @@ mod tests {
         let globex_aad = MentionAad::new(
             RowScope::from_bytes(globex_id.raw(), [0xCD; 16]),
             EntityId::new(),
-            subject(),
+            Some(subject()),
             MemoryId::from_raw(1),
             NOW,
         );
         let globex_sealed = globex
-            .seal_mention(subject(), &globex_aad, b"Priya Raman")
+            .seal_mention(Some(subject()), &globex_aad, b"Priya Raman")
             .expect("globex's first seal mints its own subject key");
 
         let signer = sources.signer().expect("signer");
@@ -1517,13 +1521,13 @@ mod tests {
             .expect("the erasure records its destruction");
 
         assert_eq!(
-            acme.open_mention(subject(), &acme_aad, &sealed),
+            acme.open_mention(Some(subject()), &acme_aad, &sealed),
             Err(MentionKeyError::NoSubjectKey),
             "the erased tenant's own mention stops opening",
         );
         assert_eq!(
             globex
-                .open_mention(subject(), &globex_aad, &globex_sealed)
+                .open_mention(Some(subject()), &globex_aad, &globex_sealed)
                 .expect("the other tenant's mention still opens")
                 .as_slice(),
             b"Priya Raman",

@@ -30,7 +30,7 @@ fn mctx(
 ) -> brain_extractors::resolver::MentionContext<'_> {
     brain_extractors::resolver::MentionContext {
         keys: k,
-        subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         session: brain_core::SessionId::DEFAULT,
         memory_id: brain_core::MemoryId::from_raw(1),
     }

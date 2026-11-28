@@ -41,7 +41,7 @@ fn put_subject(db: &redb::Database) -> EntityId {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         T0,

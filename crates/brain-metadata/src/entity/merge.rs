@@ -1154,7 +1154,7 @@ mod tests {
             &keys(),
             test_scope(),
             e,
-            SUBJECT,
+            Some(SUBJECT),
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             NOW,

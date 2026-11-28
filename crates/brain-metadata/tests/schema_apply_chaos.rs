@@ -288,7 +288,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
                 "anchor".into(),
                 T0,
             ),
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             SessionId::DEFAULT,
             MemoryId::from_raw(1),
             T0,

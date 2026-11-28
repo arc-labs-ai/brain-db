@@ -516,8 +516,17 @@ pub struct ErasureReport {
 /// key destruction answers what the payload was; this answers the
 /// membership question, in the live store, which is a different claim.
 ///
+/// **The knowledge-base subject is refused.** Its id is the subject
+/// column of every knowledge-space mention and relation — rows that name
+/// the tenant and no end user — so a sweep carrying it would enumerate
+/// and destroy precisely the rows no erasure may reach. No application
+/// string derives that id, so no honest erasure request carries it.
+///
 /// # Errors
-/// [`EntityOpError::Key`] unless the key source answers
+/// [`EntityOpError::Key`] carrying
+/// [`crate::tables::entity_mention::MentionKeyError::KnowledgeBaseSubject`]
+/// for the knowledge-base
+/// subject, or unless the key source answers
 /// [`SubjectKeyState::Erased`] for this subject.
 pub fn entity_erase_subject_phase1(
     wtxn: &WriteTransaction,
@@ -525,6 +534,11 @@ pub fn entity_erase_subject_phase1(
     scope: RowScope,
     subject: SubjectId,
 ) -> Result<ErasureReport, EntityOpError> {
+    if subject.is_knowledge_base() {
+        return Err(EntityOpError::Key(
+            crate::tables::entity_mention::MentionKeyError::KnowledgeBaseSubject,
+        ));
+    }
     match keys.subject_key_state(subject) {
         SubjectKeyState::Erased => {}
         SubjectKeyState::Live => {

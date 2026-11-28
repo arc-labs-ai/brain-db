@@ -268,7 +268,12 @@ pub struct MentionContext<'a> {
     /// open and seal a mention.
     pub keys: &'a dyn EntityKeys,
     /// The subject whose memory supplied every surface form in this pass.
-    pub subject: SubjectId,
+    ///
+    /// `None` when the pass runs over a memory in the namespace's
+    /// reserved knowledge space: that memory names no contributing end
+    /// user, so neither does any mention it produces, and each seals
+    /// under the space-level payload key instead.
+    pub subject: Option<SubjectId>,
     /// The session the memory was written in.
     pub session: SessionId,
     /// The memory that cited the entity. A `FORGET` of it archives every
@@ -292,13 +297,13 @@ impl MentionContext<'_> {
     /// The mention this subject's use of `spelling` amounts to.
     #[must_use]
     pub fn mention(&self, spelling: &str, recorded_at_unix_nanos: u64) -> MentionWrite {
-        MentionWrite::named(
-            self.subject,
-            self.session,
-            self.memory_id,
+        MentionWrite {
+            subject: self.subject,
+            session: self.session,
+            memory_id: self.memory_id,
             recorded_at_unix_nanos,
-            spelling,
-        )
+            payload: brain_metadata::tables::entity_mention::MentionPayload::named(spelling),
+        }
     }
 }
 
@@ -2202,7 +2207,7 @@ mod tests {
     fn mctx(k: &brain_metadata::tables::entity_mention::InMemoryEntityKeys) -> MentionContext<'_> {
         MentionContext {
             keys: k,
-            subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             session: brain_core::SessionId::DEFAULT,
             memory_id: brain_core::MemoryId::from_raw(1),
         }
@@ -2316,7 +2321,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &existing,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2360,7 +2365,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &existing,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2403,7 +2408,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &full,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2450,7 +2455,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &e,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2501,7 +2506,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &full,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2546,7 +2551,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &e,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2595,7 +2600,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &caroline,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2761,7 +2766,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &e,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -2892,7 +2897,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &mel,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -3083,7 +3088,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &target,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -3094,7 +3099,7 @@ mod tests {
                 &tkeys(),
                 test_scope(),
                 &other,
-                brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
                 brain_core::SessionId::DEFAULT,
                 brain_core::MemoryId::from_raw(1),
                 1,
@@ -3367,7 +3372,7 @@ mod tests {
             &tkeys(),
             test_scope(),
             &person_apple,
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             1,
@@ -3596,7 +3601,7 @@ mod tests {
             &tkeys(),
             test_scope(),
             &ent,
-            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             1,

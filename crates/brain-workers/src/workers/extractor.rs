@@ -4192,7 +4192,13 @@ fn run_apply_body(
     // stand-in — one identity on every subject's names takes them all out of
     // reach of any single erasure. So the typed-graph half of the apply is
     // skipped, counted and logged, and the pass reports SKIPPED.
-    let Some(mention_subject) = memory_mention_subject(&wtxn, memory_id) else {
+    // A memory in the namespace's reserved KNOWLEDGE SPACE names no end
+    // user by construction: what it says is true for the tenant. The names
+    // and edges this pass writes there name none either, and seal under the
+    // space-level payload key — so the typed-graph half runs, and a later
+    // erasure of any one end user leaves it standing.
+    let mention_subject = memory_mention_subject(&wtxn, memory_id);
+    if mention_subject.is_none() && !source_scope.is_knowledge_space() {
         worker.metrics.inc_apply_dropped("no_mention_subject");
         warn!(
             memory_id = ?memory_id,
@@ -4212,7 +4218,7 @@ fn run_apply_body(
                 staged_entity_vectors: staged,
             },
         ));
-    };
+    }
     let entity_keys = store
         .entity_keys()
         .map_err(|e| ApplyError::storage_opaque("entity keys", e))?;
@@ -5070,7 +5076,7 @@ fn run_apply_body(
                             // The edge belongs to the subject whose memory
                             // asserted it, and its properties seal under that
                             // subject's data key.
-                            subject: Some(mention.subject),
+                            subject: mention.subject,
                         };
                         match relation_create_internal(
                             &wtxn,
@@ -5168,7 +5174,7 @@ fn run_apply_body(
                         polarity: brain_core::Polarity::Affirmed,
                         // The claim belongs to the subject whose memory
                         // asserted it.
-                        asserted_by: Some(mention.subject),
+                        asserted_by: mention.subject,
                         tier: derived_tier,
                         writer: brain_core::WriterChannel::first_party(0),
                     };
@@ -5359,7 +5365,7 @@ fn run_apply_body(
                     confidence: rm.confidence.clamp(0.0, 1.0),
                     evidence_memory_ids: vec![memory_id],
                     extractor_id: ExtractorId::from(rm.extractor_id),
-                    subject: Some(mention.subject),
+                    subject: mention.subject,
                     is_symmetric: false,
                     extracted_at_unix_nanos: now,
                     session_id: source_session,
@@ -5797,12 +5803,17 @@ fn emit_resolution_audit(
         now,
     );
     audit.resolved_entity_bytes = Some(resolved.to_bytes());
-    if let Err(e) = audit.seal_candidate(mention.keys, scope, mention.subject, candidate_name) {
-        warn!(
-            target: "brain_workers::extractor",
-            error = %e,
-            "resolution audit surface did not seal; the row records no surface",
-        );
+    // The candidate surface is what ONE end user typed, so it is sealed under
+    // that end user's data key and their erasure takes it. A knowledge-space
+    // pass has no end user, so the row records the resolution and no surface.
+    if let Some(subject) = mention.subject {
+        if let Err(e) = audit.seal_candidate(mention.keys, scope, subject, candidate_name) {
+            warn!(
+                target: "brain_workers::extractor",
+                error = %e,
+                "resolution audit surface did not seal; the row records no surface",
+            );
+        }
     }
     if let Err(e) = resolution_audit_write(wtxn, scope, &audit) {
         // No surface in the log line: it is the subject's words, and a log is
@@ -9562,7 +9573,7 @@ mod tests {
             entity_mentions(&rtxn, e)
                 .unwrap()
                 .into_iter()
-                .map(|m| m.subject())
+                .filter_map(|m| m.subject())
                 .collect()
         };
 

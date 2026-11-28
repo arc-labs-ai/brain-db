@@ -51,6 +51,33 @@
 //! whole namespace's live store with no destruction record justifying
 //! one row of it.
 //!
+//! ## The reserved knowledge space is outside every erasure
+//!
+//! A namespace's reserved KNOWLEDGE SPACE holds what is true for the
+//! **tenant**. Its memories, mentions and relations name no contributing
+//! end user and their payloads are sealed under the **space-level payload
+//! key**, so no subject key this phase destroys opens one and no
+//! enumeration this phase walks reaches one:
+//!
+//! - a knowledge-space mention's subject column holds
+//!   [`SubjectId::KNOWLEDGE_BASE`], so it sits in a band of the by-subject
+//!   index that [`crate::tables::entity_mention::mentions_of_subject_bounds`]
+//!   can only be given by a caller naming that id — and no application
+//!   string derives it;
+//! - a knowledge-space relation writes no by-subject index row at all, so
+//!   [`relations_asserted_by`] never names it and the sweep that
+//!   unnames a surviving relation never sees it.
+//!
+//! Naming that subject is therefore **refused** rather than swept
+//! ([`Phase1Error::KnowledgeBaseSubject`]), before a hold is consulted or a
+//! record appended: an erasure that accepted it would destroy one tenant's
+//! shared knowledge on one end user's request, which is the opposite of
+//! what §9a asks for.
+//!
+//! A space **purge** is the only thing that reaches this content, and that
+//! is the cover the class is registered with: it dies with its space, not
+//! with any person in it.
+//!
 //! ## What this does not reach, and why
 //!
 //! §9a's phase 1 names steps no row store can perform: zeroing the
@@ -226,6 +253,17 @@ pub enum Phase1Error {
     /// does not know whether it is permitted.
     #[error("the legal holds could not be consulted: {0}")]
     Hold(#[from] LegalHoldError),
+
+    /// The erasure named [`SubjectId::KNOWLEDGE_BASE`]. Nothing was
+    /// consulted, recorded, destroyed or swept.
+    ///
+    /// Those bytes are the subject column of every knowledge-space row —
+    /// a memory, a mention, a relation that belongs to the tenant and to
+    /// no end user — so accepting them would destroy one tenant's shared
+    /// knowledge on one end user's request. No application string derives
+    /// that id, so no honest request carries it.
+    #[error("the knowledge-base subject is outside every erasure")]
+    KnowledgeBaseSubject,
 }
 
 /// What the live-store half of phase 1 did.
@@ -332,6 +370,8 @@ pub struct Phase1Report {
 /// both obligations.
 ///
 /// # Errors
+/// [`Phase1Error::KnowledgeBaseSubject`] for the subject every
+/// knowledge-space row carries — refused before anything is consulted;
 /// [`Phase1Error::Destruction`] when the destruction cannot be made
 /// durable — nothing is destroyed and nothing is swept;
 /// [`Phase1Error::LegalHold`] when a hold covers the scope — nothing is
@@ -347,6 +387,13 @@ pub fn subject_erase_phase1<R: WriteOnceReplica>(
     subject: SubjectId,
     now_unix_ms: u64,
 ) -> Result<Phase1Report, Phase1Error> {
+    // The knowledge-base subject names the tenant and no end user, and
+    // every knowledge-space row carries it. Refused before the hold is
+    // consulted, because there is no scope in which it is a request to
+    // adjudicate.
+    if subject.is_knowledge_base() {
+        return Err(Phase1Error::KnowledgeBaseSubject);
+    }
     // The hold is consulted before the destruction is recorded, because
     // the record is the point of no return: after it the payload is
     // unrecoverable and there is nothing left for a hold to preserve.
@@ -393,6 +440,8 @@ pub fn subject_erase_phase1<R: WriteOnceReplica>(
 /// direction that serves neither obligation.
 ///
 /// # Errors
+/// [`Phase1Error::KnowledgeBaseSubject`] for the subject every
+/// knowledge-space row carries — tenant content that no erasure reaches;
 /// [`Phase1Error::KeyStillLive`] or [`Phase1Error::NoDestructionRecord`]
 /// when no destruction licenses the sweep; [`Phase1Error::Store`] on a
 /// storage failure.
@@ -403,6 +452,9 @@ pub fn subject_erase_phase1_live_store(
     scope: RowScope,
     subject: SubjectId,
 ) -> Result<LiveStoreReport, Phase1Error> {
+    if subject.is_knowledge_base() {
+        return Err(Phase1Error::KnowledgeBaseSubject);
+    }
     match keys.subject_key_state(subject) {
         SubjectKeyState::Erased => {}
         SubjectKeyState::Live => return Err(Phase1Error::KeyStillLive),

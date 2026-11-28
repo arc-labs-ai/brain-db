@@ -34,7 +34,7 @@ use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{statement_create, statement_get};
-use brain_metadata::tables::entity_mention::{MentionAad, ENTITY_MENTIONS_TABLE};
+use brain_metadata::tables::entity_mention::{MentionAad, MentionSeal, ENTITY_MENTIONS_TABLE};
 use brain_metadata::tables::fingerprint::{
     content_hash, dedup_mac, ensure_dedup_mac, fingerprint_key, FingerprintEntry,
     FINGERPRINTS_TABLE,
@@ -199,7 +199,7 @@ fn after_phase_1_a_subjects_mention_does_not_open_because_its_key_is_gone() {
     let shared = name_it(&db, &keys, bob(), 2, NOW + SEC, "Acme Corp");
     name_it(&db, &keys, alice(), 3, NOW + 2 * SEC, "Acme Corp");
 
-    let held: Vec<(MentionAad, brain_crypto::SealedSecret, SubjectId)> = {
+    let held: Vec<(MentionAad, MentionSeal, Option<SubjectId>)> = {
         let rtxn = db.read_txn().unwrap();
         entity_mentions(&rtxn, only_alice)
             .unwrap()
@@ -226,7 +226,7 @@ fn after_phase_1_a_subjects_mention_does_not_open_because_its_key_is_gone() {
 
     for (aad, sealed, subject) in &held {
         let opened = keys.open_mention(*subject, aad, sealed);
-        if *subject == alice() {
+        if *subject == Some(alice()) {
             assert_eq!(
                 opened.err(),
                 Some(MentionKeyError::NoSubjectKey),

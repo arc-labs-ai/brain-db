@@ -1616,7 +1616,7 @@ mod tests {
                 &crate::tables::entity_mention::fixture_entity_keys(),
                 scope,
                 &entity,
-                crate::tables::entity_mention::FIXTURE_SUBJECT,
+                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
                 SessionId(1),
                 brain_core::MemoryId::from_raw(1),
                 0,

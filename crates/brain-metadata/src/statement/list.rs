@@ -1010,7 +1010,7 @@ mod tests {
             &crate::tables::entity_mention::fixture_entity_keys(),
             test_scope(),
             &e,
-            crate::tables::entity_mention::FIXTURE_SUBJECT,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
             SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             T0,

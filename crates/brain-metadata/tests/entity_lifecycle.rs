@@ -161,7 +161,7 @@ fn two_subjects_naming_the_same_entity_produce_one_entity_and_one_id() {
     );
     let mentions = entity_mentions(&rtxn, a).unwrap();
     assert_eq!(mentions.len(), 2, "both subjects contributed a mention");
-    let subjects: Vec<SubjectId> = mentions.iter().map(|m| m.subject()).collect();
+    let subjects: Vec<SubjectId> = mentions.iter().filter_map(|m| m.subject()).collect();
     assert!(subjects.contains(&alice()) && subjects.contains(&bob()));
 
     // The index that enforced it is keyed on the tag, and it points at

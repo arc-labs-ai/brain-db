@@ -118,7 +118,7 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str) -> EntityId {
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         __ts(),
         &e,
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         1,

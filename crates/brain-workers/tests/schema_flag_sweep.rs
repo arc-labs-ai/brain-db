@@ -117,7 +117,7 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
             normalize_name("anchor"),
             NOW,
         ),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         1,

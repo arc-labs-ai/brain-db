@@ -108,6 +108,10 @@ impl EntityCreateBody {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct MentionBody {
     /// The subject whose memory supplied the spelling.
+    ///
+    /// [`brain_core::SubjectId::KNOWLEDGE_BASE`] on a knowledge-space
+    /// mention, which names no contributing end user; the replay re-seals
+    /// it under the space-level payload key.
     pub subject: [u8; 16],
     pub session_id: u64,
     /// The memory that cited the entity.
@@ -127,7 +131,10 @@ impl MentionBody {
     #[must_use]
     pub fn to_mention(&self) -> crate::entity::ops::MentionWrite {
         crate::entity::ops::MentionWrite {
-            subject: crate::tables::entity_mention::SubjectId::from_bytes(self.subject),
+            subject: Some(crate::tables::entity_mention::SubjectId::from_bytes(
+                self.subject,
+            ))
+            .filter(|s| !s.is_knowledge_base()),
             session: brain_core::SessionId::from(self.session_id),
             memory_id: brain_core::MemoryId::from_be_bytes(self.memory_id),
             recorded_at_unix_nanos: self.recorded_at_unix_nanos,

@@ -62,7 +62,7 @@ fn put_typed_entity(db: &redb::Database, name: &str, entity_type: EntityTypeId) 
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
         scope(),
         &Entity::new_active(id, entity_type, name.into(), name.into(), T0),
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         SessionId::DEFAULT,
         brain_core::MemoryId::from_raw(1),
         T0,
