@@ -82,7 +82,9 @@ pub struct RetrievalExecutorContext {
     pub caller_space: brain_core::SpaceId,
     /// Read-scope width for this request. `ScopeMode::Space` (the
     /// default) pins every scoped read to the caller's single
-    /// `(namespace, space)`. `ScopeMode::Namespace` widens the *space*
+    /// `(namespace, space)`. `ScopeMode::SpaceAndKnowledge` adds exactly one
+    /// space — the namespace's reserved knowledge space — and no other.
+    /// `ScopeMode::Namespace` widens the *space*
     /// half only — the read admits every space the caller owns within its
     /// own namespace (namespace-wide RECALL). The namespace wall is never
     /// relaxed by this: even namespace-wide, a read stays inside the
@@ -1867,8 +1869,22 @@ fn invoke_graph(
     // the request asked for, or refuses: a request naming any space set
     // other than the caller's own single space is answered by no graph
     // results rather than by results from a space nobody asked for.
+    //
+    // The namespace's reserved knowledge space is dropped from the set before
+    // that check and is NOT walked. The entity graph is keyed per namespace
+    // and carries no space of its own, so the knowledge space has no typed
+    // graph to walk that is separable from the tenant's; a fused read
+    // therefore fuses memories and statements and leaves the walk where it
+    // was.
     let walk_pre_filter = planned.pre_filter.project(PushdownTarget::GraphWalk);
-    let requested_spaces: &[brain_core::SpaceId] = &walk_pre_filter.space_ids;
+    let knowledge = brain_metadata::knowledge_space(ctx.caller_namespace);
+    let requested_spaces: Vec<brain_core::SpaceId> = walk_pre_filter
+        .space_ids
+        .iter()
+        .copied()
+        .filter(|s| <[u8; 16]>::from(*s) != knowledge)
+        .collect();
+    let requested_spaces: &[brain_core::SpaceId] = &requested_spaces;
     if !requested_spaces.is_empty() && requested_spaces != [ctx.caller_space] {
         return Err(RetrieverInvocationError::Failure(format!(
             "graph lane walks one space; request named {}",

@@ -17,6 +17,11 @@
 //!   credential: either would hand the erased end user a second life, with
 //!   rows nobody asked for and an erasure receipt that no longer describes
 //!   what is stored.
+//!
+//! And one row an erasure must NOT reach: a memory in the namespace's
+//! reserved knowledge space. Its content is true for the whole tenant, so it
+//! names no subject whoever wrote it and seals under the space-level payload
+//! key, which only a space purge destroys.
 
 #![cfg(target_os = "linux")]
 
@@ -82,6 +87,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     ctx: OpsContext,
     keys: Arc<MintingFixtureKeys>,
+    metadata: SharedMetadataDb,
 }
 
 fn fixture() -> Fixture {
@@ -105,6 +111,7 @@ fn fixture() -> Fixture {
         _dir: dir,
         ctx,
         keys,
+        metadata,
     }
 }
 
@@ -156,6 +163,152 @@ async fn create_entity(
         ResponseBody::EntityCreate(r) => Ok(r),
         other => panic!("expected an EntityCreate response, got {other:?}"),
     }
+}
+
+/// The same service principal, writing into the space its `space_id` names.
+fn gateway_in(space: [u8; 16], subject: SubjectId) -> RequestCaller {
+    RequestCaller::from_scope(
+        SpaceId::from(space),
+        [0x6A; 16],
+        FIXTURE_SUBJECT.to_bytes(),
+        NAMESPACE.into(),
+        bits::delegated_permissions(bits::ALL, bits::STANDARD_SPACE),
+    )
+    .delegated(Some(subject))
+}
+
+async fn encode(ctx: &OpsContext, caller: RequestCaller, rid: u8, text: &str) -> u128 {
+    use brain_protocol::envelope::request::EncodeRequest;
+    use brain_protocol::envelope::response::EncodeResponse;
+    let outcome = dispatch(
+        RequestBody::Encode(EncodeRequest {
+            text: text.into(),
+            session_id: 0,
+            request_id: [rid; 16],
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: true,
+        }),
+        caller,
+        ctx,
+    )
+    .await
+    .expect("encode dispatch");
+    match single_body(outcome) {
+        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
+        other => panic!("expected an Encode response, got {other:?}"),
+    }
+}
+
+/// The subject column a stored memory carries, and whether its text opens.
+///
+/// `Err` is the refusal a destroyed key produces — a read that returns less
+/// is not the same answer as a read that refuses, so the two are kept apart.
+fn stored_memory(
+    fix: &Fixture,
+    namespace: brain_core::NamespaceId,
+    id: u128,
+) -> (Option<SubjectId>, Result<Option<String>, String>) {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    let store = brain_ops::test_support::tenant_store_for(&fix.ctx, namespace);
+    let rtxn = store.read_txn().expect("read txn");
+    let row = rtxn
+        .open_table(MEMORIES_TABLE)
+        .expect("open MEMORIES_TABLE")
+        .get(&brain_core::MemoryId::from_raw(id).to_be_bytes())
+        .expect("MEMORIES_TABLE get")
+        .map(|g| g.value())
+        .expect("the encoded memory must have a row");
+    let scope = brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let text = brain_metadata::TextReader::open(&rtxn, store.subject_keys(), scope)
+        .expect("open texts")
+        .get_string_of_row(&row)
+        .map_err(|e| e.to_string());
+    (row.subject(), text)
+}
+
+/// AN ERASURE DOES NOT REACH THE KNOWLEDGE SPACE.
+///
+/// A memory in the namespace's reserved knowledge space states what is true
+/// for the whole tenant, so it carries no contributing end user whoever wrote
+/// it: its subject column is empty and its text seals under the space-level
+/// payload key. The same end user's memory in an ordinary space names that
+/// end user and dies with their key.
+///
+/// Both rows here are written by ONE credential acting for ONE end user, so
+/// the only thing that can separate their fates is the space the write landed
+/// in.
+#[test]
+fn erasing_an_end_user_leaves_their_knowledge_space_memory_readable() {
+    run_in_glommio(|| async {
+        let fix = fixture();
+        let namespace = {
+            let wtxn = fix.metadata.write_txn().expect("write txn");
+            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, NAMESPACE, 0)
+                .expect("intern namespace");
+            wtxn.commit().expect("commit");
+            id
+        };
+        let knowledge = brain_metadata::knowledge_space(namespace.raw());
+        let priya = end_user("priya");
+
+        let private = encode(
+            &fix.ctx,
+            gateway_for(priya),
+            1,
+            "priya's own note about her calendar",
+        )
+        .await;
+        let tenant_wide = encode(
+            &fix.ctx,
+            gateway_in(knowledge, priya),
+            2,
+            "the deployment runs in frankfurt",
+        )
+        .await;
+
+        // The subject column is the whole mechanism: it decides which key
+        // seals the payload, and therefore which erasure can reach it.
+        let (private_subject, private_text) = stored_memory(&fix, namespace, private);
+        let (tenant_subject, tenant_text) = stored_memory(&fix, namespace, tenant_wide);
+        assert_eq!(
+            private_subject,
+            Some(priya),
+            "an ordinary-space write names the end user it was made for"
+        );
+        assert_eq!(
+            tenant_subject, None,
+            "a knowledge-space write names no subject, whoever wrote it"
+        );
+        assert_eq!(
+            private_text.expect("readable before the erasure"),
+            Some("priya's own note about her calendar".into())
+        );
+        assert_eq!(
+            tenant_text.expect("readable before the erasure"),
+            Some("the deployment runs in frankfurt".into())
+        );
+
+        assert!(fix.keys.destroy_subject(priya), "erasure destroys the key");
+        assert!(!fix.keys.holds_subject(priya));
+
+        let (_, private_after) = stored_memory(&fix, namespace, private);
+        let (_, tenant_after) = stored_memory(&fix, namespace, tenant_wide);
+        assert!(
+            private_after.is_err(),
+            "the erased end user's own memory must refuse rather than return its text: {:?}",
+            private_after,
+        );
+        assert_eq!(
+            tenant_after.expect(
+                "a tenant-level fact must survive one end user's erasure, or the knowledge \
+                 space guarantees nothing"
+            ),
+            Some("the deployment runs in frankfurt".into()),
+        );
+    })
 }
 
 /// A subject's first delegated write mints that subject's data key.

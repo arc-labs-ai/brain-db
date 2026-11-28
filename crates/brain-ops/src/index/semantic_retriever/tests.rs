@@ -1015,6 +1015,86 @@ fn bruteforce_returns_planted_space_exact_topk() {
     assert!(result[0].score >= 0.99);
 }
 
+/// A query naming SEVERAL spaces serves each from its own exact lane and
+/// returns the union, ordered by cosine.
+///
+/// This is the shape a space-scoped RECALL takes once the caller's own space
+/// is fused with the namespace's reserved knowledge space. The shared HNSW is
+/// empty, so every hit here was served by a per-space lane: naming a second
+/// space must not drop the read onto the shared graph.
+#[test]
+fn several_named_spaces_are_each_served_by_their_own_exact_lane() {
+    let (_dir, stores, metadata) = fresh_metadata();
+
+    let own = SpaceId::new();
+    let knowledge = SpaceId::new();
+    let stranger = SpaceId::new();
+
+    // The knowledge space holds the better match; the caller's own space holds
+    // a weaker one. Order here is the LANE's (by cosine) — the answer's
+    // precedence is applied after fusion, not here.
+    let mine = plant_memory(&metadata, 10, 1, own, 0, 100, graded(64), false);
+    register_space(&metadata, own, 1);
+    let tenant_wide = plant_memory(&metadata, 20, 1, knowledge, 0, 101, one_hot(0), false);
+    register_space(&metadata, knowledge, 1);
+    // A space the query does not name must stay out, however good its match.
+    plant_memory(&metadata, 30, 1, stranger, 0, 102, one_hot(0), false);
+    register_space(&metadata, stranger, 1);
+
+    let retriever = build_retriever(stores);
+    let mut cfg = bruteforce_config(0.5);
+    cfg.filters = SemanticFiltersConfigSlot(SemanticFilters {
+        namespace_id: ns(),
+        space_ids: vec![own, knowledge],
+        ..Default::default()
+    });
+    let result = retrieve_space(&retriever, &cfg, one_hot(0));
+
+    let ids: Vec<RankedItemId> = result.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            RankedItemId::Memory(tenant_wide),
+            RankedItemId::Memory(mine)
+        ],
+        "both named spaces must be served by their own lane, best cosine first",
+    );
+    assert_eq!(
+        result.iter().map(|r| r.rank).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the merged list is renumbered as one probe's result",
+    );
+}
+
+/// A space the query names that has no registry row is served by the shared
+/// walk, as it always was — and the space beside it keeps its exact lane.
+#[test]
+fn an_unregistered_named_space_does_not_cost_its_neighbour_the_exact_lane() {
+    let (_dir, stores, metadata) = fresh_metadata();
+
+    let own = SpaceId::new();
+    let unregistered = SpaceId::new();
+    let mine = plant_memory(&metadata, 10, 1, own, 0, 100, one_hot(0), false);
+    register_space(&metadata, own, 1);
+    // Planted but never registered: the routing gate reads the registry.
+    plant_memory(&metadata, 20, 1, unregistered, 0, 101, one_hot(0), false);
+
+    let retriever = build_retriever(stores);
+    let mut cfg = bruteforce_config(0.5);
+    cfg.filters = SemanticFiltersConfigSlot(SemanticFilters {
+        namespace_id: ns(),
+        space_ids: vec![own, unregistered],
+        ..Default::default()
+    });
+    // The shared HNSW is empty, so the unregistered space contributes nothing
+    // through it — and the registered space's own row still comes back.
+    let result = retrieve_space(&retriever, &cfg, one_hot(0));
+    assert_eq!(
+        result.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![RankedItemId::Memory(mine)],
+    );
+}
+
 #[test]
 fn bruteforce_respects_threshold_on_nonsense_query() {
     let (_dir, stores, metadata) = fresh_metadata();
