@@ -178,7 +178,7 @@ rayon = "1.12"
 parking_lot = "0.12"
 
 # Caches
-lru = "0.12"
+lru = "0.18.2"
 
 # Small-vector inline storage — used for evidence inline arrays
 # (≤ 8 entries) on Statement.
