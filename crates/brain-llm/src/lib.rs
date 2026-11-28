@@ -36,8 +36,10 @@
 //!   plus the one runtime their HTTP runs on, built at the width
 //!   [`brain_core::bounds`] resolved for it and counted against the shard
 //!   executors and the other runtime tiers. The module also holds the bounded
-//!   pool of endpoint transports every tenant's client is built over, and the
-//!   per-tenant ceiling each call is held to.
+//!   pool of endpoint transports every tenant's client is built over, the
+//!   per-tenant ceiling each call is held to, and `negotiation` — what a model
+//!   will accept, learned from the features it refuses and remembered per
+//!   provider and model for the life of the process.
 
 #![allow(
     clippy::module_name_repetitions,
