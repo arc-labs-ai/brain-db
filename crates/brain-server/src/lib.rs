@@ -903,7 +903,8 @@ mod linux_main {
                 connection_metrics.clone(),
                 limits,
                 signal,
-            );
+            )
+            .with_loopback_confidential(cfg.server.loopback_confidential);
             let bound = match listener.bind() {
                 Ok(b) => b,
                 Err(e) => {
