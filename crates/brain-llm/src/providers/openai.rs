@@ -254,6 +254,10 @@ impl Negotiator for ChatCall {
         crate::router::PROVIDER_OPENAI
     }
 
+    fn endpoint(&self) -> &str {
+        &self.url
+    }
+
     fn send<'a>(&'a self, body: &'a OpenAIRequestBody) -> SendFuture<'a> {
         Box::pin(async move {
             tokio::time::timeout(
@@ -291,7 +295,11 @@ fn refused_features(body: &str) -> Features {
     if error["param"] == "temperature" && error["code"] == "unsupported_value" {
         features = features.with(Feature::ExplicitTemperature);
     }
-    if error["param"] == "response_format" {
+    // A refusal arrives with no code; a schema the model was shown and found
+    // malformed arrives under `invalid_json_schema`. The first says the model
+    // cannot enforce schemas, the second says this schema is bad, and only the
+    // first is a fact about the model worth remembering.
+    if error["param"] == "response_format" && error["code"] != "invalid_json_schema" {
         features = features.with(Feature::SchemaEnforcement);
     }
     features
@@ -1151,6 +1159,9 @@ mod tests {
             r#"{"error":{"message":"temperature must be a number","type":"invalid_request_error","param":"max_tokens","code":"unsupported_value"}}"#,
             // Right param, different code.
             r#"{"error":{"message":"x","type":"invalid_request_error","param":"temperature","code":"invalid_type"}}"#,
+            // The right param, but this schema is malformed: a fact about the
+            // schema, not about the model.
+            r#"{"error":{"message":"Invalid schema for response_format 'x': bad","type":"invalid_request_error","param":"response_format","code":"invalid_json_schema"}}"#,
             // Names the schema in prose, but refuses a different parameter.
             r#"{"error":{"message":"response_format requires a json schema","type":"invalid_request_error","param":"messages","code":null}}"#,
             "not json at all",
