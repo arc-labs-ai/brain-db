@@ -79,7 +79,8 @@ fn recover_makes_a_fresh_namespace_ready() {
         brain_index::LexicalScope::MemoryText,
         brain_index::LexicalScope::StatementText,
     ] {
-        let index_dir = brain_index::LexicalDirs::dir(&dirs, NS, scope);
+        let index_dir =
+            brain_index::LexicalDirs::dir(&dirs, NS, scope).expect("a lexical directory");
         let name = index_dir.file_name().expect("index directory name");
         assert!(!index_dir
             .with_file_name(format!("{}.rebuild", name.to_string_lossy()))
@@ -98,6 +99,7 @@ fn recover_with_corrupt_memory_index_rebuilds() {
 
     // Corrupt memory_text/meta.json.
     let meta = brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::MemoryText)
+        .expect("a lexical directory")
         .join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
@@ -135,6 +137,7 @@ fn recover_with_version_mismatch_rebuilds() {
     // Stamp a stale payload directly into meta.json (matches the
     // version-mismatch test pattern).
     let meta_path = brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::MemoryText)
+        .expect("a lexical directory")
         .join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta");
     let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse");
@@ -240,6 +243,7 @@ fn recover_rebuilds_statements_with_join() {
     drop(startup);
     let stmt_meta =
         brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::StatementText)
+            .expect("a lexical directory")
             .join("meta.json");
     fs::write(&stmt_meta, b"not-json").expect("corrupt");
 

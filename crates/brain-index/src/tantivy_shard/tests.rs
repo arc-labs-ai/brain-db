@@ -35,12 +35,16 @@ impl TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf {
+    fn dir(
+        &self,
+        namespace: brain_core::NamespaceId,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, crate::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
     }
 }
 
@@ -159,8 +163,14 @@ fn a_fresh_directory_asks_to_be_rebuilt_rather_than_reporting_ready() {
             reason: RebuildReason::FreshDirectory
         }
     ));
-    assert!(dirs.dir(NS, LexicalScope::MemoryText).is_dir());
-    assert!(dirs.dir(NS, LexicalScope::StatementText).is_dir());
+    assert!(dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .is_dir());
+    assert!(dirs
+        .dir(NS, LexicalScope::StatementText)
+        .expect("a lexical directory")
+        .is_dir());
     assert_eq!(startup.lexical.memory_text.scope, LexicalScope::MemoryText);
     assert_eq!(
         startup.lexical.statements.scope,
@@ -195,7 +205,12 @@ fn reopening_a_never_committed_directory_still_asks_to_be_rebuilt() {
 fn a_committed_index_reopens_ready() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    build_completed_memory_index(&dirs.dir(NS, LexicalScope::MemoryText), "committed");
+    build_completed_memory_index(
+        &dirs
+            .dir(NS, LexicalScope::MemoryText)
+            .expect("a lexical directory"),
+        "committed",
+    );
     let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(again.memory_status, IndexStatus::Ready));
 }
@@ -212,7 +227,10 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     let dirs = TestDirs::at(dir.path());
     let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
-    let meta_path = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
+    let meta_path = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let stale_payload = serde_json::to_string(&BrainSchemaPayload {
@@ -247,7 +265,10 @@ fn open_returns_needs_rebuild_on_corrupt_meta() {
 
     // Corrupt meta.json. tantivy's directory layout puts it at the
     // top of the index dir.
-    let meta = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
+    let meta = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
     let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
@@ -292,7 +313,10 @@ fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     // Stamp a payload whose schema version is current but whose terms were
     // produced by another stemmer: the index holds words this process would
     // never ask for.
-    let meta_path = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
+    let meta_path = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
@@ -456,8 +480,10 @@ fn a_neighbours_documents_are_absent_from_this_namespaces_index() {
         "and the isolation holds in the other direction",
     );
     assert_ne!(
-        dirs.dir(ns(1), LexicalScope::MemoryText),
+        dirs.dir(ns(1), LexicalScope::MemoryText)
+            .expect("a lexical directory"),
         dirs.dir(ns(2), LexicalScope::MemoryText)
+            .expect("a lexical directory")
     );
 }
 
@@ -613,7 +639,9 @@ fn replacing_one_namespace_leaves_another_namespaces_entry_alone() {
 fn open_completes_interrupted_swap_from_rebuild_dir() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let live = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     let rebuild = with_suffix(&live, REBUILD_SUFFIX);
 
     // Simulate a crash after live→`.old` succeeded but before
@@ -647,7 +675,9 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
 fn open_restores_from_old_dir_when_rebuild_absent() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let live = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     let old = with_suffix(&live, OLD_SUFFIX);
 
     // Simulate a crash after live→`.old` but before a complete `.rebuild`
@@ -675,7 +705,9 @@ fn open_restores_from_old_dir_when_rebuild_absent() {
 fn open_prefers_rebuild_over_old_and_cleans_both() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let live = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     let rebuild = with_suffix(&live, REBUILD_SUFFIX);
     let old = with_suffix(&live, OLD_SUFFIX);
 
@@ -716,7 +748,9 @@ fn open_prefers_rebuild_over_old_and_cleans_both() {
 fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let live = dirs.dir(NS, LexicalScope::MemoryText);
+    let live = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     let rebuild = with_suffix(&live, REBUILD_SUFFIX);
 
     // A `.rebuild` created but never finally committed: tantivy wrote a
