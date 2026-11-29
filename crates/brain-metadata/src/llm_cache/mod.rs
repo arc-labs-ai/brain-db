@@ -22,9 +22,12 @@
 //! An earlier build cached responses unsealed, in `llm_responses` and
 //! `llm_response_ttl`, keyed by a bare content hash with no subject. A key
 //! destruction could not reach those rows. [`LlmCacheDb::open`] deletes both
-//! tables when it finds them, so a file written by that build does not keep
-//! plaintext that this build can no longer expire. Nothing durable is lost:
-//! every row was recomputable by re-asking the model.
+//! file when it finds either table and starts a fresh one, so a file written
+//! by that build does not keep plaintext that this build can no longer expire.
+//! Replacing the file is one step, so an interruption leaves the old file or
+//! none; deleting the tables in place would leave their bytes in free pages
+//! with nothing left to say they need clearing. Nothing durable is lost: every
+//! row was recomputable by re-asking the model.
 
 use std::path::{Path, PathBuf};
 
@@ -65,8 +68,35 @@ pub enum LlmCacheError {
     #[error("commit error: {0}")]
     Commit(#[from] redb::CommitError),
 
-    #[error("compacting after the retired tables were deleted: {0}")]
-    Compact(#[source] redb::CompactionError),
+    #[error("removing the LLM cache {path} that holds retired plaintext tables: {source}")]
+    Remove {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Open or create the redb file. The second database every shard opens, and so
+/// the second one whose page cache is multiplied by the shard count. Sized from
+/// the same process-wide decision as the metadata file, at the smaller share a
+/// response cache earns.
+fn create(path: &Path) -> Result<Database, LlmCacheError> {
+    Database::builder()
+        .set_cache_size(crate::page_cache::llm_cache_bytes())
+        .create(path)
+        .map_err(|source| LlmCacheError::Open {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Whether the file still lists a table an earlier build wrote in plaintext.
+/// Listed by name, so no definition of the retired rows survives here.
+fn holds_retired_tables(db: &Database) -> Result<bool, LlmCacheError> {
+    Ok(db
+        .begin_read()?
+        .list_tables()?
+        .any(|handle| RETIRED_PLAINTEXT_TABLES.contains(&handle.name())))
 }
 
 // ---------------------------------------------------------------------------
@@ -88,51 +118,31 @@ impl LlmCacheDb {
     /// pre-existing file with its tables initialized completes in
     /// microseconds.
     ///
-    /// Deletes the retired plaintext tables if the file still holds them, and
-    /// compacts the file so the freed pages do not keep their bytes.
+    /// Replaces the file with an empty one if it still holds the retired
+    /// plaintext tables, so none of their pages survive.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCacheError> {
         let path = path.as_ref().to_path_buf();
-        // The second database every shard opens, and so the second one whose
-        // page cache is multiplied by the shard count. Sized from the same
-        // process-wide decision as the metadata file, at the smaller share a
-        // response cache earns.
-        let mut db = Database::builder()
-            .set_cache_size(crate::page_cache::llm_cache_bytes())
-            .create(&path)
-            .map_err(|source| LlmCacheError::Open {
+        let mut db = create(&path)?;
+        if holds_retired_tables(&db)? {
+            drop(db);
+            std::fs::remove_file(&path).map_err(|source| LlmCacheError::Remove {
                 path: path.clone(),
                 source,
             })?;
-
-        let wtxn = db.begin_write()?;
+            db = create(&path)?;
+        }
 
         // Touch the sealed tables so they exist after open(). Idempotent:
         // redb skips the create if a table with the same name + sigs is
         // already present.
+        let wtxn = db.begin_write()?;
         {
             let _ = wtxn.open_table(scoped::LLM_RESPONSES_SEALED_TABLE)?;
         }
         {
             let _ = wtxn.open_table(scoped::LLM_RESPONSE_SEALED_TTL_TABLE)?;
         }
-
-        // Drop what an earlier build left in plaintext. Listed by name and
-        // deleted untyped, so no definition of the retired rows survives here.
-        let retired: Vec<_> = wtxn
-            .list_tables()?
-            .filter(|handle| RETIRED_PLAINTEXT_TABLES.contains(&handle.name()))
-            .collect();
-        let purged = !retired.is_empty();
-        for handle in retired {
-            wtxn.delete_table(handle)?;
-        }
         wtxn.commit()?;
-        // Deleting a table frees its pages without clearing them. Compaction
-        // moves live pages down and truncates the file, which is what removes
-        // the plaintext from disk and not merely from the table list.
-        if purged {
-            db.compact().map_err(LlmCacheError::Compact)?;
-        }
 
         Ok(Self { db, path })
     }
@@ -203,10 +213,10 @@ mod tests {
     ///
     /// The retired tables hold provider responses that quote memory text and
     /// have no subject in their key, so no key destruction reaches them and
-    /// nothing in this build would ever expire them. Opening the file deletes
-    /// them and compacts what they occupied.
+    /// nothing in this build would ever expire them. Opening the file replaces
+    /// it, so no page that held them is carried over.
     #[test]
-    fn opening_a_file_with_the_retired_plaintext_tables_deletes_them() {
+    fn opening_a_file_with_the_retired_plaintext_tables_replaces_it() {
         const RETIRED_RESPONSES: TableDefinition<'static, u32, &'static [u8]> =
             TableDefinition::new("llm_responses");
         const RETIRED_TTL: TableDefinition<'static, u64, ()> =
@@ -219,9 +229,8 @@ mod tests {
             let db = Database::create(&path).unwrap();
             let wtxn = db.begin_write().unwrap();
             {
-                // Enough rows that the freed pages cannot all be reused by what
-                // open() writes next, which is what would otherwise hide a
-                // purge that only unlists the table.
+                // Enough rows that a purge which only unlists the table would
+                // leave the bytes in free pages.
                 let mut reply = needle.to_vec();
                 reply.resize(2048, b'.');
                 let mut t = wtxn.open_table(RETIRED_RESPONSES).unwrap();
