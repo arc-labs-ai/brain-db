@@ -249,6 +249,30 @@ pub struct ExtractionContext<'a> {
     /// falls back to the labels baked in at construction; pattern + LLM tiers
     /// ignore it.
     pub entity_type_labels: Option<&'a [String]>,
+    /// What the LLM tier needs to reach the sealed response cache for this
+    /// batch. `None` caches nothing: the tier asks the model every time.
+    /// Pattern + classifier tiers ignore it.
+    pub llm_cache: Option<&'a LlmCacheContext<'a>>,
+}
+
+/// How the LLM tier addresses and opens a cached provider response.
+///
+/// A cached response is derived from a memory's text, so it is sealed under
+/// that memory's subject data key and keyed by the memory's scope, row and
+/// subject. Both halves come from the store the memories' rows live in, never
+/// from the request: the row names whose content it is.
+pub struct LlmCacheContext<'a> {
+    /// Per memory, the scope, row and subject its entry is keyed by.
+    ///
+    /// A memory with no entry names no subject or has no row, and is not
+    /// cached: an entry no subject's erasure could reach is one the engine
+    /// declines to create.
+    pub keying: &'a HashMap<MemoryId, brain_metadata::LlmCacheKeying>,
+    /// The key source of the store those rows live in.
+    ///
+    /// `Send + Sync` because the context is shared across the futures the
+    /// tiers run on.
+    pub keys: &'a (dyn brain_metadata::SubjectDataKeys + Send + Sync),
 }
 
 impl ExtractionContext<'_> {

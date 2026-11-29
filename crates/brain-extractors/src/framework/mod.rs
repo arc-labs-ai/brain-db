@@ -8,7 +8,7 @@ pub mod trigger;
 
 pub use extractor::{
     ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
-    ExtractionStatus, Extractor, ExtractorContext, ExtractorError, NeighborMemory,
+    ExtractionStatus, Extractor, ExtractorContext, ExtractorError, LlmCacheContext, NeighborMemory,
     SYSTEM_NAMESPACE,
 };
 pub use item::{EntityMention, ExtractedItem, RelationMention, StatementMention};

@@ -201,13 +201,13 @@ mod tests {
     fn open_cache_creates_redb_at_shard_dir() {
         let dir = tempfile::tempdir().unwrap();
         let cache = open_cache(dir.path()).expect("cache opened");
-        // Round-trip a row to confirm the standard tables are present.
+        // Round-trip a row to confirm the sealed tables are present.
         let mut db = cache.lock();
         let wtxn = db.write_txn().expect("write_txn");
         {
             let _ = wtxn
-                .open_table(brain_metadata::llm_cache::LLM_RESPONSES_TABLE)
-                .expect("responses table");
+                .open_table(brain_metadata::llm_cache::scoped::LLM_RESPONSES_SEALED_TABLE)
+                .expect("sealed responses table");
         }
         wtxn.commit().unwrap();
         assert!(dir.path().join("llm_cache.redb").exists());

@@ -710,6 +710,7 @@ mod tests {
             candidate_predicates: None,
             declared_kinds: None,
             entity_type_labels: None,
+            llm_cache: None,
             schema_version: 1,
             // A fixed, recognisable "now" so tests that fall through to
             // it are deterministic: 2024-06-01T00:00:00Z.

@@ -111,9 +111,7 @@ pub use llm_cache::scoped::{
     scoped_put as llm_cache_put, sweep_expired_sealed as llm_cache_sweep_expired_sealed, CacheRead,
     LlmCacheKeying, LlmCacheKeyingError, LlmCacheRequest, ScopedCacheError, SealedLlmResponse,
 };
-pub use llm_cache::{
-    sweep_expired as llm_cache_sweep_expired, LlmCacheDb, LlmCacheError, LlmResponse,
-};
+pub use llm_cache::{LlmCacheDb, LlmCacheError};
 pub use llm_spend::ops::{
     llm_spend_add, llm_spend_get, llm_spend_iter, namespace_total_micro_usd, LlmSpendError,
 };

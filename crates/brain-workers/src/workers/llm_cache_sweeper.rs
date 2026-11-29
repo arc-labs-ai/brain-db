@@ -1,10 +1,9 @@
 //! Per-shard LLM extractor response cache sweeper.
 //!
-//! On every tick, ask the cache to delete every row whose
-//! `expires_at` is `<= now` — both from the main response table and
-//! from the TTL secondary index. Without this worker the cache file
-//! grows unboundedly and long-running deployments eventually run out
-//! of disk.
+//! On every tick, ask the cache to delete every sealed row whose
+//! `expires_at` is `<= now` — both from the response table and from the TTL
+//! secondary index. Without this worker the cache file grows unboundedly and
+//! long-running deployments eventually run out of disk.
 //!
 //! No-op when `OpsContext.llm_cache` is `None` (no LLM extractors
 //! configured) — the worker stays registered for introspection but
@@ -15,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_metadata::llm_cache::sweep_expired;
+use brain_metadata::{llm_cache_sweep_expired_sealed, LlmCacheDb};
 use brain_ops::LlmCacheSweepMetrics;
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -87,7 +86,7 @@ impl LlmCacheSweeper {
         // bounded work, no IO awaits, no scheduler hand-offs.
         let removed = {
             let mut db = cache.lock();
-            match sweep_expired(&mut db, now) {
+            match sweep(&mut db, now) {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!(
@@ -123,6 +122,16 @@ impl LlmCacheSweeper {
     }
 }
 
+/// One sweep in one write transaction: every expired sealed row and its hint,
+/// or nothing.
+fn sweep(db: &mut LlmCacheDb, now_unix_secs: u64) -> Result<usize, String> {
+    let wtxn = db.write_txn().map_err(|e| format!("write_txn: {e}"))?;
+    let removed =
+        llm_cache_sweep_expired_sealed(&wtxn, now_unix_secs).map_err(|e| format!("sweep: {e}"))?;
+    wtxn.commit().map_err(|e| format!("commit: {e}"))?;
+    Ok(removed)
+}
+
 impl Default for LlmCacheSweeper {
     fn default() -> Self {
         Self::new()
@@ -153,9 +162,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use brain_metadata::llm_cache::{
-        LlmCacheDb, LlmResponse, LLM_RESPONSES_TABLE, LLM_RESPONSE_TTL_TABLE,
-    };
+    use brain_core::MemoryId;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::{llm_cache_put, LlmCacheKeying, LlmCacheRequest, RowScope};
     use parking_lot::Mutex;
 
     use super::*;
@@ -169,36 +178,49 @@ mod tests {
     // env-override parsing is tested once in crate::env.
 
     #[test]
-    fn worker_tick_invokes_sweep_expired() {
-        // Seed an LlmCacheDb with one expired row + one fresh one,
-        // call the worker's sweep_once-equivalent (via the public
-        // helper), and assert only the expired row is removed.
-        // The worker delegates straight to `sweep_expired`, so this
-        // exercises the worker's "lock + call + count" wiring without
+    fn worker_tick_sweeps_only_expired_sealed_rows() {
+        // Seed an LlmCacheDb with one expired row + one fresh one, run the
+        // worker's own sweep, and assert only the expired row is removed. This
+        // exercises the worker's "transaction + sweep + commit" wiring without
         // pulling in the full WorkerContext stack.
         let dir = tempfile::tempdir().unwrap();
         let mut db = LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap();
-        let resp = LlmResponse::new(vec![0u8; 8], 0, 0, 1, 0);
-        let now = 1_000_000u64;
+        let keys = fixture_entity_keys();
+        let now_secs = 1_000_000u64;
+        let now_nanos = now_secs * 1_000_000_000;
 
-        let expired_hash = [0x01u8; 32];
-        let fresh_hash = [0x02u8; 32];
-        let wtxn = db.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(LLM_RESPONSES_TABLE).unwrap();
-            t.insert(&(expired_hash, 1u32, 1u32, 0u64, 0u64), &resp)
-                .unwrap();
-            t.insert(&(fresh_hash, 1u32, 1u32, 0u64, 0u64), &resp)
-                .unwrap();
-        }
-        {
-            let mut ttl = wtxn.open_table(LLM_RESPONSE_TTL_TABLE).unwrap();
-            ttl.insert(&(now - 1, expired_hash), &()).unwrap();
-            ttl.insert(&(now + 60, fresh_hash), &()).unwrap();
-        }
-        wtxn.commit().unwrap();
+        let put = |db: &mut LlmCacheDb, slot: u64, ttl: Duration| {
+            let keying = LlmCacheKeying::of_row_parts(
+                RowScope::from_bytes(1, [0xA1; 16]),
+                MemoryId::pack(1, slot, 0),
+                Some(FIXTURE_SUBJECT),
+            )
+            .unwrap();
+            let req = LlmCacheRequest {
+                extractor_id: 1,
+                extractor_version: 1,
+                model_id: 7,
+                content: b"input",
+            };
+            let wtxn = db.write_txn().unwrap();
+            llm_cache_put(
+                &wtxn,
+                Some(&keys),
+                &keying,
+                &req,
+                b"reply",
+                1,
+                now_nanos - 120 * 1_000_000_000,
+                ttl,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        };
+        // Cached two minutes ago: one row lives a minute, the other an hour.
+        put(&mut db, 1, Duration::from_secs(60));
+        put(&mut db, 2, Duration::from_secs(3600));
 
-        let removed = sweep_expired(&mut db, now).unwrap();
+        let removed = sweep(&mut db, now_secs).unwrap();
         assert_eq!(removed, 1, "exactly the expired row is removed");
 
         // And the metrics path observes both `inc_sweeps` and the

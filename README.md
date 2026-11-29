@@ -222,7 +222,7 @@ structurally rather than by a lock — a redb write transaction contains no
 | redb | Embedded ACID B-tree: memory metadata, edges, the typed-graph tables, the cell index, idempotency, the durable LSN checkpoint. |
 | HNSW × 5 | Memory, entity, statement, HyPE question, and the statement↔question bridge. Full precision, exact cosine. |
 | tantivy × 2 | BM25 over memory text and over statement text, per namespace. |
-| LLM cache | A separate redb for extractor and HyPE responses, with TTL. |
+| LLM cache | A separate redb for extractor and HyPE responses, with TTL. Each response is sealed under its memory's subject key, so erasing the subject makes it unreadable and unaddressable. |
 
 ### The write path
 
