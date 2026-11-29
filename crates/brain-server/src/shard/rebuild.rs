@@ -102,6 +102,23 @@ pub(crate) trait TenantStores {
     fn tenant_stores(&self) -> &[SharedMetadataDb];
 }
 
+/// Whether `ns_root` holds a directory named by a namespace address.
+///
+/// Entries that are not addresses, such as a reserved dot-prefixed name, are
+/// not namespaces and do not count.
+fn holds_namespace_directory(ns_root: &std::path::Path) -> bool {
+    std::fs::read_dir(ns_root).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry.path().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(brain_storage::NamespaceUuid::parse_dir_name)
+                    .is_some()
+        })
+    })
+}
+
 /// Every per-namespace store under the shard's `ns/`, or a refusal naming the
 /// namespace whose store would not open.
 ///
@@ -137,10 +154,20 @@ impl NamespaceSweep {
                 .map(|entry| entry.id)
                 .collect(),
             // A shard that has provisioned no namespace has no catalog yet,
-            // and an index over no rows is empty rather than unknown.
+            // and an index over no rows is empty rather than unknown. A
+            // missing catalog over namespace directories is the opposite: the
+            // directories name tenants whose ids cannot be recovered, so the
+            // set would be empty only because the map to them is gone.
             Err(brain_storage::NamespaceCatalogError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound =>
             {
+                if holds_namespace_directory(&ns_root) {
+                    return Err(format!(
+                        "namespaces.catalog for {} is missing while namespace directories \
+                         exist; a rebuild cannot prove it covered every namespace",
+                        ns_root.display()
+                    ));
+                }
                 Vec::new()
             }
             Err(error) => {
@@ -2471,6 +2498,31 @@ mod tests {
             err.contains("namespace 7"),
             "the refusal names the namespace: {err}"
         );
+    }
+
+    /// A catalog that vanishes over namespace directories refuses the sweep.
+    ///
+    /// Reading it as "no namespaces" would publish empty indexes over tenants
+    /// whose rows are still on disk and report the rebuild a success.
+    #[test]
+    fn a_missing_catalog_over_namespace_directories_refuses_the_sweep() {
+        use brain_core::NamespaceId;
+        use brain_planner::executor::context::FixtureKeySources;
+
+        let root = TempDir::new().unwrap();
+        let shard_store: SharedMetadataDb = Arc::new(
+            MetadataDb::open(brain_storage::ShardPaths::at(root.path()).metadata_db())
+                .expect("open"),
+        );
+        let resolver = NamespaceStores::new(shard_store, root.path().to_path_buf())
+            .with_key_sources(Arc::new(FixtureKeySources));
+        resolver.get(NamespaceId::from(1)).expect("namespace opens");
+        std::fs::remove_file(brain_storage::ShardPaths::at(root.path()).namespace_catalog())
+            .expect("the catalog was written");
+
+        let err = NamespaceSweep::complete(&resolver, root.path())
+            .expect_err("a missing catalog over namespace directories must refuse");
+        assert!(err.contains("namespaces.catalog"), "{err}");
     }
 
     /// A shard with no `ns/` directory has provisioned no namespace, and an
