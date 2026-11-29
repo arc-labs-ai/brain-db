@@ -182,7 +182,11 @@ pub async fn handle_encode(
     let kind = DEFAULT_KIND;
     let embedding_model_fp = ctx.executor.embedder.fingerprint();
     let request_hash = encode_request_hash(&req, embedding_model_fp, ctx.executor.caller_space);
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
+    match real_writer.idempotency_lookup(
+        ctx.executor.caller_namespace,
+        write_id,
+        Some(request_hash),
+    ) {
         crate::writer::submit::CacheLookup::Hit(cached) => {
             return reconstruct_encode_response(ctx, &req, &cached, salience, embedding_model_fp);
         }

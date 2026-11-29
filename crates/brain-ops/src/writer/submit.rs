@@ -1819,6 +1819,48 @@ mod tests {
         assert_eq!(writer.write_idempotency_cache().hot_len(), 1);
     }
 
+    /// The handlers' early replay check must read the store `submit` stamped.
+    /// A second writer over the same stores has an empty hot cache, which is a
+    /// restarted shard: only the durable row can answer, and it lives in the
+    /// write's own namespace store, not the shard store.
+    #[tokio::test]
+    async fn the_early_replay_lookup_reads_the_namespace_store_submit_stamped() {
+        let dir = TempDir::new().unwrap();
+        let metadata: SharedMetadataDb =
+            Arc::new(MetadataDb::open(dir.path().join("meta.redb")).unwrap());
+        let stores = brain_planner::executor::context::NamespaceStores::new(
+            metadata,
+            dir.path().to_path_buf(),
+        )
+        .with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ));
+        let (_, first_hnsw) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let (_, second_hnsw) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let first = RealWriterHandle::new(stores.clone(), first_hnsw);
+        let restarted = RealWriterHandle::new(stores, second_hnsw);
+
+        let id = WriteId::new();
+        let phase = Phase::Link {
+            from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
+            to: NodeRef::Memory(MemoryId::pack(0, 2, 0)),
+            kind: EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+            weight: 0.42,
+            origin: 0,
+            derived_by: 0,
+            disambiguator: zero_disambiguator(),
+            created_at_unix_nanos: 1_700_000_000_000,
+        };
+        let write = Write::single(id, SpaceId::default(), phase);
+        let namespace = write.namespace;
+        first.submit(write).await.expect("submit");
+
+        assert!(matches!(
+            restarted.idempotency_lookup(namespace, id, None),
+            CacheLookup::Hit(_)
+        ));
+    }
+
     #[tokio::test]
     async fn submit_writes_writer_metrics() {
         // First submit must bump miss + submit_ok(link); replay must

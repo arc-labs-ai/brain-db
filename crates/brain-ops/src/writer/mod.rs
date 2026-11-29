@@ -784,13 +784,21 @@ impl RealWriterHandle {
     /// thread the metadata handle through. Used by the wire handlers'
     /// early-out replay path before they build the full `Write`.
     #[must_use]
+    ///
+    /// Reads `namespace`'s own store, which is where `submit` stamps the row.
+    /// A store that will not open answers `Miss`: `submit` opens the same store
+    /// and reports the fault itself.
     pub fn idempotency_lookup(
         &self,
+        namespace: brain_core::NamespaceId,
         write_id: crate::write::WriteId,
         request_hash: Option<[u8; 32]>,
     ) -> submit::CacheLookup {
+        let Ok(store) = self.store_for(namespace) else {
+            return submit::CacheLookup::Miss;
+        };
         self.write_idempotency
-            .lookup_with_hash(self.stores.shared(), write_id, request_hash)
+            .lookup_with_hash(&store, write_id, request_hash)
     }
 
     /// The store a write belongs in, chosen by the write's own namespace.

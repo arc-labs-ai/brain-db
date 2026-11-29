@@ -44,7 +44,11 @@ pub async fn handle_forget(
 
     // Idempotency: a true replay (same hash) returns the cached
     // outcome; a mismatched hash on the same WriteId is a conflict.
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
+    match real_writer.idempotency_lookup(
+        ctx.executor.caller_namespace,
+        write_id,
+        Some(request_hash),
+    ) {
         crate::writer::submit::CacheLookup::Hit(_cached) => {
             // The cached ack tells us "tombstone happened"; the wire
             // semantic says was_already_forgotten=false in that case

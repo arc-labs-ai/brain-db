@@ -39,7 +39,11 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     });
 
     // Idempotency replay short-circuit + conflict detection.
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
+    match real_writer.idempotency_lookup(
+        ctx.executor.caller_namespace,
+        write_id,
+        Some(request_hash),
+    ) {
         crate::writer::submit::CacheLookup::Hit(_cached) => {
             // Idempotency replay: mirror the original
             // outcome transparently. The original was a successful
@@ -186,7 +190,11 @@ pub async fn handle_unlink(
         space_id: ctx.executor.caller_space,
     });
 
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
+    match real_writer.idempotency_lookup(
+        ctx.executor.caller_namespace,
+        write_id,
+        Some(request_hash),
+    ) {
         crate::writer::submit::CacheLookup::Hit(_cached) => {
             // Replay mirrors the original outcome. The first call had
             // an existing edge to remove (otherwise it would have been

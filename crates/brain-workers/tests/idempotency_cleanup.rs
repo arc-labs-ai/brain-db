@@ -45,6 +45,7 @@ impl Dispatcher for NopDispatcher {
 struct Fixture {
     ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
+    tenant: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
@@ -55,16 +56,18 @@ fn build_fixture() -> Fixture {
         tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
     );
-    // An idempotency key is per-shard replay state, not a tenant row, and
-    // this is the one worker in the crate that sweeps `stores.shared()` and
-    // never a namespace store. Seeding a tenant store here leaves the sweep
-    // nothing to find.
+    // `submit` stamps idempotency rows in the writing namespace's store; the
+    // sweep visits every namespace store and the shard store. Most tests seed
+    // the shard store; `expired_entries_in_a_namespace_store_are_removed`
+    // seeds the tenant's.
     let metadata = fx.shard.clone();
+    let tenant = fx.tenant.clone();
     let executor = fx.executor;
 
     Fixture {
         ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
+        tenant,
         _tempdir: tempdir,
     }
 }
@@ -135,6 +138,25 @@ fn expired_entries_are_removed() {
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 5);
         assert_eq!(count_entries(&fix.metadata), 0);
+    });
+}
+
+/// `submit` stamps a write's idempotency row in its own namespace's store, so
+/// a sweep of the shard store alone left every tenant's rows to grow forever.
+#[test]
+fn expired_entries_in_a_namespace_store_are_removed() {
+    glommio_run(|| async {
+        let fix = build_fixture();
+        let now = now_unix_nanos();
+        for i in 1..=3u8 {
+            seed_entry(&fix.tenant, i, now - 25 * HOUR_NS);
+        }
+        seed_entry(&fix.tenant, 9, now - HOUR_NS);
+        assert_eq!(count_entries(&fix.tenant), 4);
+        let worker = IdempotencyCleanupWorker::new();
+        let processed = run_one(&worker, fix.ctx).await.unwrap();
+        assert_eq!(processed, 3);
+        assert_eq!(count_entries(&fix.tenant), 1, "the young row survives");
     });
 }
 

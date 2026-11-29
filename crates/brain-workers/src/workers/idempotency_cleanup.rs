@@ -95,39 +95,40 @@ async fn do_cleanup_cycle(
     let started = Instant::now();
     let mut total_deleted = 0usize;
 
-    // Idempotency keys are per-shard replay state, not tenant rows.
-    let metadata = ctx.ops.executor.stores.shared();
-    loop {
-        if started.elapsed() >= cfg.max_runtime {
-            break;
-        }
-        if ctx.is_shutdown() {
-            break;
-        }
+    // `submit` stamps a write's idempotency row in its own namespace's store,
+    // so every tenant store is swept. The shard store is swept as well: it held
+    // these rows before they moved, and an unswept table is one that grows.
+    let stores = &ctx.ops.executor.stores;
+    let targets = std::iter::once(stores.shared().clone()).chain(stores.sweep_targets());
+    'stores: for metadata in targets {
+        loop {
+            if started.elapsed() >= cfg.max_runtime || ctx.is_shutdown() {
+                break 'stores;
+            }
 
-        let (deleted, scanned_to_end) = {
-            let wtxn = metadata
-                .write_txn()
-                .map_err(|e| WorkerError::Ops(format!("cleanup write_txn: {e:?}")))?;
-            let result = {
-                let mut table = wtxn
-                    .open_table(IDEMPOTENCY_TABLE)
-                    .map_err(|e| WorkerError::Ops(format!("open IDEMPOTENCY: {e:?}")))?;
-                prune_expired_bounded(&mut table, now_nanos, ttl_nanos, cfg.batch_size)
-                    .map_err(|e| WorkerError::Ops(format!("prune_expired_bounded: {e:?}")))?
+            let (deleted, scanned_to_end) = {
+                let wtxn = metadata
+                    .write_txn()
+                    .map_err(|e| WorkerError::Ops(format!("cleanup write_txn: {e:?}")))?;
+                let result = {
+                    let mut table = wtxn
+                        .open_table(IDEMPOTENCY_TABLE)
+                        .map_err(|e| WorkerError::Ops(format!("open IDEMPOTENCY: {e:?}")))?;
+                    prune_expired_bounded(&mut table, now_nanos, ttl_nanos, cfg.batch_size)
+                        .map_err(|e| WorkerError::Ops(format!("prune_expired_bounded: {e:?}")))?
+                };
+                wtxn.commit()
+                    .map_err(|e| WorkerError::Ops(format!("cleanup commit: {e:?}")))?;
+                result
             };
-            wtxn.commit()
-                .map_err(|e| WorkerError::Ops(format!("cleanup commit: {e:?}")))?;
-            result
-        };
-        total_deleted = total_deleted.saturating_add(deleted as usize);
+            total_deleted = total_deleted.saturating_add(deleted as usize);
 
-        if scanned_to_end {
-            break;
+            if scanned_to_end {
+                break;
+            }
+            // Yield between batches so we don't monopolise the executor.
+            glommio::executor().yield_if_needed().await;
         }
-        // Yield between batches so we don't monopolise the mutex.
-        // Only `await` here, outside the lock.
-        glommio::executor().yield_if_needed().await;
     }
 
     trace!(
