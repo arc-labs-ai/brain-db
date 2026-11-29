@@ -61,6 +61,8 @@ pub enum RebuildError {
     Tantivy(#[from] TantivyError),
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error("lexical directory: {0}")]
+    Directory(#[from] brain_index::LexicalOpenError),
 }
 
 /// Rebuild one namespace's `memory_text.tantivy/`. Iterates
@@ -75,7 +77,7 @@ pub fn rebuild_memory_text(
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::MemoryText),
+        &dirs.dir(namespace, LexicalScope::MemoryText)?,
         memory_text_schema(),
         LexicalScope::MemoryText,
         |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
@@ -228,7 +230,7 @@ pub fn rebuild_statements(
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::StatementText),
+        &dirs.dir(namespace, LexicalScope::StatementText)?,
         statements_schema(),
         LexicalScope::StatementText,
         |writer, rebuild_index| iterate_statements(writer, rebuild_index, metadata),
