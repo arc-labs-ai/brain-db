@@ -58,11 +58,12 @@ use super::llm_bridge::bridge;
 /// The deployment's credential sealing key, and every shard's view of the
 /// namespaces it holds.
 ///
-/// A namespace lives on exactly one shard and its credentials live in that
-/// shard's directory, so there is no one store to ask. Each shard opens its
-/// own view here and keeps it; a caller built before the shards — the
-/// summarizer — asks every view, and only the shard that holds the namespace
-/// can name its directory.
+/// A namespace's credentials live in the directory of the shard that
+/// registered them, so there is no one store to ask. Each shard opens its own
+/// view here and keeps it; a caller built before the shards — the summarizer
+/// — asks every view. A shard holding the namespace in its registry is not
+/// thereby the one holding its credential: a namespace-wide read interns the
+/// namespace on every shard.
 ///
 /// The sealing key is the deployment's and is held once. It is never written
 /// into a namespace's directory: a directory carrying both the sealed rows
@@ -168,10 +169,13 @@ impl StoreCredentialResolver {
     /// carry the space this far; the registration path refuses that scope
     /// rather than accepting a key that would be ignored here.
     ///
-    /// A namespace's credentials are in that namespace's directory, on the
-    /// one shard that holds it. A shard that does not hold the namespace
-    /// cannot name a directory for it and is not an answer about it; a
-    /// namespace no shard holds has no credential.
+    /// Every published shard is asked, and the first credential found wins.
+    /// A shard that registered nothing for the namespace, or does not hold it
+    /// at all, says nothing about the others: a namespace-wide read interns a
+    /// namespace on every shard, so a shard knowing the name does not hold its
+    /// key. The credential is `Missing` only once every shard has answered
+    /// that it has none, and `Unavailable` when any shard could not answer —
+    /// the key may be behind the shard that could not.
     fn lookup(&self, namespace: &str) -> Lookup {
         let mut faulted = false;
         for access in self.credentials.published() {
@@ -190,10 +194,9 @@ impl StoreCredentialResolver {
                         Err(_) => Lookup::Unavailable,
                     };
                 }
-                // The shard that holds the namespace says nothing is
-                // registered. Terminal.
-                Ok(None) => return Lookup::Missing,
-                Err(LlmCredentialError::Directory(_)) => {}
+                // This shard holds no credential for the namespace, or does not
+                // hold the namespace. Another shard may hold the key.
+                Ok(None) | Err(LlmCredentialError::UnknownNamespace(_)) => {}
                 Err(e) => {
                     tracing::error!(
                         target: "brain_server::credential_resolver",
@@ -357,6 +360,43 @@ mod tests {
 
     const NS: &str = "acme";
     const NOW: u64 = 1_700_000_000_000_000_000;
+
+    /// A directory whose registry cannot be read: it can say neither that the
+    /// namespace exists nor that it does not.
+    #[derive(Debug)]
+    struct UnreadableRegistry;
+
+    impl brain_metadata::llm_credential::NamespaceDirectory for UnreadableRegistry {
+        fn paths_for(
+            &self,
+            _namespace: &str,
+        ) -> Result<
+            brain_storage::NamespacePaths,
+            brain_metadata::llm_credential::NamespaceDirectoryError,
+        > {
+            Err(
+                brain_metadata::llm_credential::NamespaceDirectoryError::Unavailable(
+                    "reading the namespace registry: simulated fault".into(),
+                ),
+            )
+        }
+    }
+
+    /// Publish a shard that has interned `NS` and registered nothing for it,
+    /// which is what a namespace-wide read leaves on every shard.
+    fn publish_empty_shard(credentials: &ShardCredentials, dir: &tempfile::TempDir, name: &str) {
+        let shard_root = dir.path().join(name);
+        brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
+        let shard = Arc::new(
+            brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+                .expect("the shard store"),
+        );
+        let wtxn = shard.write_txn().expect("a write transaction");
+        brain_metadata::namespace::namespace_intern_or_get(&wtxn, NS, NOW)
+            .expect("intern the namespace");
+        wtxn.commit().expect("commit");
+        credentials.open_for_shard(shard, shard_root);
+    }
 
     /// A one-shard deployment holding `NS`, with a resolver over it.
     fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
@@ -625,5 +665,54 @@ mod tests {
             2,
             "a dialect that frames its own shape must never be served by another's entry"
         );
+    }
+
+    /// A shard that knows the namespace and holds no credential for it must
+    /// not hide the one registered on another shard.
+    #[test]
+    fn an_empty_earlier_shard_does_not_hide_the_key_on_a_later_one() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let r = resolver(&dir);
+        // The shard `resolver` published holds the credential; publish an empty
+        // one AHEAD of it by rebuilding the published list.
+        register(&r, "https://api.acme.example/v1", "sk-acme");
+        let holder = r.credentials.published().remove(0);
+        r.credentials.published.write().clear();
+        publish_empty_shard(&r.credentials, &dir, "1");
+        r.credentials.published.write().push(holder);
+
+        assert!(
+            matches!(r.lookup(NS), Lookup::Found { .. }),
+            "the key registered on the later shard must be found",
+        );
+    }
+
+    /// A namespace no shard has a credential for is missing.
+    #[test]
+    fn a_namespace_no_shard_has_a_credential_for_is_missing() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let r = resolver(&dir);
+        publish_empty_shard(&r.credentials, &dir, "1");
+
+        assert!(matches!(r.lookup(NS), Lookup::Missing));
+    }
+
+    /// A shard that cannot read its registry may be the one holding the key.
+    /// Reading its fault as "unregistered" would reject writes and skip
+    /// extraction as though no key existed.
+    #[test]
+    fn a_shard_that_cannot_answer_makes_the_lookup_unavailable_not_missing() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let r = resolver(&dir);
+        let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
+        r.credentials.published.write().insert(
+            0,
+            Arc::new(LlmCredentialAccess::new(
+                Arc::new(ring),
+                Arc::new(UnreadableRegistry),
+            )),
+        );
+
+        assert!(matches!(r.lookup(NS), Lookup::Unavailable));
     }
 }
