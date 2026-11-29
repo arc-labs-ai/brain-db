@@ -149,6 +149,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: reg,

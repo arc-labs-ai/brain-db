@@ -94,15 +94,16 @@ pub struct NotReachedClass {
 /// this build seals that blob at the producer and refuses a properties blob
 /// that names no contributing subject, so a subject erasure reaches it and it
 /// is not a hole to disclose. A class the document names is enumerated here
-/// only when this build's own code leaves it unreached.
+/// only when this build's own code leaves it unreached. The LLM cache is not
+/// one: a cached response is sealed under its subject's data key and addressed
+/// by a digest under the same key, so a key destruction reaches both.
 ///
 /// Holding the two in agreement is review work that no build step can check,
 /// and by the register's own rule a new place a payload or an identifier is
 /// written is an entry in this column before it is code.
-pub const NOT_REACHED: [NotReachedClass; 34] = [
+pub const NOT_REACHED: [NotReachedClass; 32] = [
     NotReachedClass { class: "a memory's text, write-artifact bundle and embedding where the memory names no subject", covered_by: "the space-level payload key: a space purge destroys it, and no subject erasure can name it. Cover, not erasure" },
     NotReachedClass { class: "the aid vector tables", covered_by: "droppability. The rows live outside the row store and outside the snapshot set, and the file is dropped by phase 1, by a space purge, by FORGET, by slot reclaim and by statement retirement" },
-    NotReachedClass { class: "the LLM cache's values", covered_by: "nothing. The file is per shard above every namespace and its key carries no subject, so no destruction reaches it" },
     NotReachedClass { class: "lexical term dictionaries and postings, and graph adjacency", covered_by: "rebuilt away by phase 2, and excluded from the snapshot set, so no backup of an index survives for a restore to resurrect" },
     NotReachedClass { class: "the trigram index and entity vectors", covered_by: "in the live store, torn down with the last readable mention. In a pre-erasure snapshot, snapshot retention and nothing else" },
     NotReachedClass { class: "the pooled lexical writer's heap", covered_by: "zeroed at phase 1" },
@@ -110,7 +111,6 @@ pub const NOT_REACHED: [NotReachedClass; 34] = [
     NotReachedClass { class: "the resident decrypted view", covered_by: "zeroed at phase 1. Swap and core dumps are an operator-environment concern: the guarantee is about data at rest" },
     NotReachedClass { class: "a provider's own copy of text sent out", covered_by: "the endpoint's retention and training class, named in this receipt" },
     NotReachedClass { class: "the content-dedup index", covered_by: "the digests are keyed under a per-space-and-subject MAC key that phase 1 destroys, so even a pre-erasure copy of the index admits no probe" },
-    NotReachedClass { class: "the LLM cache's content-hash key", covered_by: "nothing. It is a bare content hash, so a probe needs nothing but the content" },
     NotReachedClass { class: "the WAL record's plaintext pinned context", covered_by: "nothing. An Inactive space that is never activated never advances past it, and the WAL is shard-wide" },
     NotReachedClass { class: "the plaintext scope columns in a pre-erasure snapshot, and the namespace registry's subject-to-space index in a backup of it", covered_by: "snapshot retention, and nothing else. This is the membership residue the erasure does not close" },
     NotReachedClass { class: "the shadow vector set during a re-embedding", covered_by: "transience. It is written under the subject's own keys, so the subject's data key still reaches it, and an abandoned migration discards it" },
@@ -136,7 +136,7 @@ pub const NOT_REACHED: [NotReachedClass; 34] = [
     NotReachedClass { class: "a keystore backup older than a destruction", covered_by: "the keystore's open rule. A keystore opens only at the anchored destruction log's head, so a backup behind that head does not open until the missing destructions are replayed into it, and destruction log retention outlives any keystore backup" },
 ];
 
-const _: () = assert!(NOT_REACHED.len() == 34);
+const _: () = assert!(NOT_REACHED.len() == 32);
 
 /// The register's canonical rendering: one line per class, `class` then
 /// `covered_by`, tab-separated, newline-terminated, in declaration order.
@@ -776,13 +776,17 @@ mod tests {
             .append(draft(ReceiptKind::Phase1), &signer)
             .unwrap()
             .receipt;
-        assert_eq!(r.not_reached_count, 34);
+        assert_eq!(r.not_reached_count, 32);
         assert_eq!(r.not_reached_digest, not_reached_digest());
         let text = r.render();
         assert!(text.contains("every phase-body record in the WAL"));
         assert!(text.contains("a keystore backup older than a destruction"));
         assert!(text.contains("the endpoint's retention"));
-        assert!(text.contains("nothing. The file"));
+        // A disclosed hole renders with its cover, so a reader sees "nothing".
+        assert!(text.contains("nothing. An Inactive space"));
+        // The LLM cache is no longer a hole: its values and its address are
+        // sealed under, and keyed by, the subject's own data key.
+        assert!(!text.contains("LLM cache"));
     }
     #[test]
     fn every_not_reached_entry_states_a_cover() {

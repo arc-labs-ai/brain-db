@@ -588,8 +588,13 @@ fn a_receipt_drafted_from_a_real_phase_1_carries_its_counts_and_the_limit() {
     );
     let rendered = receipt.render();
     assert!(
-        rendered.contains("the LLM cache's content-hash key"),
-        "the receipt names the LLM content-hash class phase 1 did not reach"
+        rendered.contains("the WAL record's plaintext pinned context"),
+        "the receipt names a plaintext class phase 1 did not reach"
+    );
+    assert!(
+        !rendered.contains("the LLM cache"),
+        "a cached response is sealed under the subject's key, so it is no longer a class the \
+         receipt discloses as unreached"
     );
     assert!(
         rendered.contains("a legal hold record naming a namespace, a space and a subject"),

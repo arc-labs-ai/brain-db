@@ -65,8 +65,8 @@ use brain_extractors::{
         PendingVerdict, PrecomputedVerdicts, ResolutionTier, ResolverError, StagedEntityVectors,
     },
     EntityMention, ExtractedItem, ExtractionContext, ExtractionFailureClass, ExtractionResult,
-    ExtractionStatus, Extractor, ExtractorContext, ExtractorRegistry, MaterializeDeps,
-    StatementMention, TemporalExtractor, TriggerDecision, SYSTEM_NAMESPACE,
+    ExtractionStatus, Extractor, ExtractorContext, ExtractorRegistry, LlmCacheContext,
+    MaterializeDeps, StatementMention, TemporalExtractor, TriggerDecision, SYSTEM_NAMESPACE,
 };
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::audit_write;
@@ -1243,6 +1243,9 @@ struct RowFacts {
     space: SpaceId,
     session_id: SessionId,
     kind: MemoryKind,
+    /// What the LLM response cache is keyed by for this memory. `None` for a
+    /// row naming no subject: such a memory is not cached.
+    cache_keying: Option<brain_metadata::LlmCacheKeying>,
 }
 
 /// Read each live memory's [`RowFacts`] in a single read txn. Ids whose
@@ -1307,6 +1310,8 @@ fn load_row_facts_in_store(
                             space: row.space_id(),
                             session_id: SessionId::from(row.session_id),
                             kind: row.kind().unwrap_or(MemoryKind::Episodic),
+                            cache_keying: brain_metadata::LlmCacheKeying::of_row_unscoped(&row)
+                                .ok(),
                         },
                     );
                 }
@@ -1671,6 +1676,18 @@ async fn drain_batch_in_store(
     // halves the full write-path latency. The only thing given up is a
     // memory's own just-extracted facts feeding its own bridge questions;
     // prior-graph bridging is unaffected.
+    // The LLM tier caches a provider response sealed under the memory's own
+    // subject key, so it needs each memory's keying off its row and the key
+    // source of the store those rows live in. A store with no key source
+    // caches nothing, as does a memory whose row names no subject.
+    let cache_keying: HashMap<MemoryId, brain_metadata::LlmCacheKeying> = row_facts
+        .iter()
+        .filter_map(|(id, facts)| facts.cache_keying.map(|keying| (*id, keying)))
+        .collect();
+    let llm_cache = store.entity_keys().ok().map(|keys| LlmCacheContext {
+        keying: &cache_keying,
+        keys: keys as &(dyn brain_metadata::SubjectDataKeys + Send + Sync),
+    });
     let extract_and_apply = async {
         let outcomes = crate::derivation_probe::timed(
             crate::derivation_probe::Stage::Pipeline,
@@ -1682,6 +1699,7 @@ async fn drain_batch_in_store(
                 &entity_vocab,
                 candidate_predicate_map.as_ref(),
                 &declared_kinds,
+                llm_cache.as_ref(),
             ),
         )
         .await;
@@ -2718,6 +2736,7 @@ async fn run_pipeline_per_namespace(
     entity_vocab: &HashMap<String, NamespaceEntityVocab>,
     candidate_predicate_map: Option<&HashMap<MemoryId, String>>,
     declared_kinds: &HashMap<String, String>,
+    llm_cache: Option<&LlmCacheContext<'_>>,
 ) -> Vec<PipelineOutcome> {
     const NO_LABELS: &[String] = &[];
     let vocab_for = |ns: &str| -> (Option<&str>, Option<&[String]>) {
@@ -2751,6 +2770,7 @@ async fn run_pipeline_per_namespace(
             candidate_predicate_map,
             kinds,
             labels,
+            llm_cache,
         )
         .await;
     }
@@ -2791,6 +2811,7 @@ async fn run_pipeline_per_namespace(
                 candidate_predicate_map,
                 kinds,
                 labels,
+                llm_cache,
             )
             .await
         });
@@ -2846,6 +2867,7 @@ async fn run_pipeline_batch(
     candidate_predicate_map: Option<&HashMap<MemoryId, String>>,
     declared_kinds: Option<&str>,
     entity_type_labels: Option<&[String]>,
+    llm_cache: Option<&LlmCacheContext<'_>>,
 ) -> Vec<PipelineOutcome> {
     use brain_core::ExtractorKind;
 
@@ -2916,6 +2938,7 @@ async fn run_pipeline_batch(
             candidate_predicates: None,
             declared_kinds,
             entity_type_labels: None,
+            llm_cache: None,
         };
         crate::derivation_probe::timed(
             crate::derivation_probe::Stage::PatternTier,
@@ -2944,6 +2967,7 @@ async fn run_pipeline_batch(
             candidate_predicates: None,
             declared_kinds,
             entity_type_labels,
+            llm_cache: None,
         };
         crate::derivation_probe::timed(
             crate::derivation_probe::Stage::ClassifierTier,
@@ -2981,6 +3005,7 @@ async fn run_pipeline_batch(
             candidate_predicates: candidate_predicate_map,
             declared_kinds,
             entity_type_labels: None,
+            llm_cache,
         };
         crate::derivation_probe::timed(
             crate::derivation_probe::Stage::LlmTier,
@@ -8958,6 +8983,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         assert_eq!(outcomes.len(), mems.len());
 
@@ -9110,6 +9136,7 @@ mod tests {
             vec![llm, classifier], // intentional reverse order — pipeline must reorder.
             &mems,
             &mem_namespaces,
+            None,
             None,
             None,
             None,
@@ -9279,6 +9306,7 @@ mod tests {
             candidate_predicates: None,
             declared_kinds: None,
             entity_type_labels: None,
+            llm_cache: None,
         };
         let mut outcomes: Vec<PipelineOutcome> = (0..mems.len())
             .map(|_| PipelineOutcome {
@@ -10701,6 +10729,7 @@ mod tests {
             candidate_predicates: None,
             declared_kinds: None,
             entity_type_labels: None,
+            llm_cache: None,
         };
         let temporal_items =
             futures_lite::future::block_on(TemporalExtractor::new().run(&ectx, &memory)).items;
@@ -10925,6 +10954,7 @@ mod tests {
             candidate_predicates: None,
             declared_kinds: None,
             entity_type_labels: None,
+            llm_cache: None,
         };
         let temporal_items =
             futures_lite::future::block_on(TemporalExtractor::new().run(&ectx, &memory)).items;
@@ -12582,6 +12612,7 @@ mod tests {
                 space: SpaceId::NIL,
                 session_id: SessionId(0),
                 kind: MemoryKind::Episodic,
+                cache_keying: None,
             },
         );
         facts
@@ -13725,6 +13756,7 @@ define kind audit_entry {
             &entity_vocab,
             None,
             &HashMap::new(),
+            None,
         ));
         let recorded = seen.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -13833,6 +13865,7 @@ define kind audit_entry {
             &entity_vocab,
             None,
             &HashMap::new(),
+            None,
         ));
 
         // Outcomes are scattered back into batch order.
@@ -14062,6 +14095,7 @@ define kind audit_entry {
             None,
             None,
             None,
+            None,
         ));
 
         let id = mems[0].id.raw();
@@ -14113,6 +14147,7 @@ define kind audit_entry {
             &entity_vocab,
             None,
             &HashMap::new(),
+            None,
         ));
 
         let (first, second) = (mems[0].id.raw(), mems[1].id.raw());

@@ -720,6 +720,23 @@ impl SubjectDataKeys for InMemoryEntityKeys {
         Ok(self.ring_for(subject)?.open(sealed, aad.binding())?)
     }
 
+    /// Under the subject's own data key, as a keystore-backed source computes
+    /// it, and none at all for a subject this fixture holds no key for — so a
+    /// destroyed key closes the address together with the content.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        _aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        let material = self
+            .dks
+            .get(&subject.to_bytes())
+            .ok_or(MentionKeyError::NoSubjectKey)?;
+        Ok(subject_keyed_digest_with(material, domain, preimage))
+    }
+
     fn holds_space_payload_key(&self) -> bool {
         self.space_payload.is_some()
     }
@@ -881,6 +898,21 @@ impl SubjectDataKeys for MintingFixtureKeys {
             .read()
             .expect("fixture key lock")
             .open_subject_payload(subject, aad, sealed)
+    }
+
+    /// Forwarded, never minted: a digest is an address, and an address for a
+    /// subject with no key is exactly what an erasure leaves.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        self.inner
+            .read()
+            .expect("fixture key lock")
+            .subject_keyed_digest(subject, aad, domain, preimage)
     }
 
     /// Forwarded, not minted on demand: the inner fixture holds one from
