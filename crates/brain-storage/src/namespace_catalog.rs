@@ -11,8 +11,8 @@
 //! the authority for which namespaces exist and what they are called; it holds
 //! no storage uuid, so a catalog that is lost cannot be rebuilt from it and
 //! every namespace directory on the shard is orphaned. Boot refuses rather
-//! than rebuilding over a populated `ns/` — see
-//! [`refuse_rebuild_over_populated_ns`].
+//! than rebuilding over a populated `ns/`, with
+//! [`NamespaceCatalogError::WouldOrphan`].
 //!
 //! The name recorded beside each uuid is a label, refreshed from the registry
 //! on every reconcile. It addresses nothing: a namespace that is renamed keeps
