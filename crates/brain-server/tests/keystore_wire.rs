@@ -226,9 +226,13 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     // The namespace the writes landed in has a keystore of its own, holding
     // both halves of the key tree: the entity graph's own scope, minted when
     // the namespace's key material was first resolved, and the space keys the
-    // registry mints as spaces come into being.
+    // registry mints as spaces come into being. The keystore is laid out
+    // `<shard>/<namespace>/`, because a namespace id is unique only per shard.
     let ns_dirs: Vec<_> = std::fs::read_dir(data_dir.path().join("keystore"))
         .expect("keystore dir")
+        .flatten()
+        .filter(|shard| shard.path().is_dir())
+        .flat_map(|shard| std::fs::read_dir(shard.path()).expect("shard keystore dir"))
         .flatten()
         .filter(|e| e.path().is_dir())
         .collect();

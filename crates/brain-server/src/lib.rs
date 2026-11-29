@@ -1054,9 +1054,10 @@ mod linux_main {
             // deployment keystore, for the same reason it resolves credentials
             // through one store: there is one answer per namespace and all
             // shards must agree on it.
-            spawn_cfg.key_sources = key_sources
-                .clone()
-                .map(|s| s as Arc<dyn brain_planner::executor::context::NamespaceKeySources>);
+            spawn_cfg.key_sources = key_sources.as_ref().map(|s| {
+                s.for_shard(shard_id as brain_core::ShardId)
+                    as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
+            });
             // Ferry the operator's `[workers.auto_edge]`
             // overrides into the per-shard spawn config so the
             // AutoEdgeWorker registers with the configured knobs

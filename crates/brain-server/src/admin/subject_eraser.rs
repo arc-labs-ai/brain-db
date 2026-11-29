@@ -29,6 +29,7 @@ pub(crate) struct StoreSubjectEraser {
 }
 
 struct NamespaceStore {
+    shard: brain_core::ShardId,
     id: NamespaceId,
     db: Arc<MetadataDb>,
     receipt_path: PathBuf,
@@ -77,6 +78,7 @@ impl StoreSubjectEraser {
                 .ok_or_else(|| failed("namespace store", "missing namespace directory"))?;
             let receipt_path = root.join(ERASURE_RECEIPTS_FILE);
             return Ok(NamespaceStore {
+                shard: shard.shard_id(),
                 id,
                 db,
                 receipt_path,
@@ -135,7 +137,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let sources = self.keys()?;
         let keys = sources
-            .erasure_keys(store.id)
+            .erasure_keys(store.shard, store.id)
             .map_err(|e| failed("keystore", e))?;
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
@@ -163,7 +165,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let store = self.namespace(namespace)?;
         let keys = self
             .keys()?
-            .erasure_keys(store.id)
+            .erasure_keys(store.shard, store.id)
             .map_err(|e| failed("keystore", e))?;
         let wtxn = store
             .db

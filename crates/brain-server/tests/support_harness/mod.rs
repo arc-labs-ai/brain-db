@@ -190,7 +190,7 @@ pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
             .expect("the deployment's key material opens"),
     );
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
-        ShardSpawnConfig::new(dd, stub_dispatcher()).with_key_sources(sources.clone())
+        ShardSpawnConfig::new(dd, stub_dispatcher()).with_key_sources(sources.for_shard(0))
     })
     .await
 }

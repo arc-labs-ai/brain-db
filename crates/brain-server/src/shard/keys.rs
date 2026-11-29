@@ -30,10 +30,16 @@
 //!
 //! ## One keystore file per namespace, and one scope inside it
 //!
-//! Each namespace gets `<dir>/<namespace id>/` holding two keystore files,
-//! each with its own destruction log under `<replica_dir>/<namespace id>/`
-//! (`replica_for` carries why the log is per keystore and not per
-//! deployment):
+//! Each namespace gets `<dir>/<shard id>/<namespace id>/` holding two keystore
+//! files, each with its own destruction log under
+//! `<replica_dir>/<shard id>/<namespace id>/` (`replica_for` carries why the
+//! log is per keystore and not per deployment).
+//!
+//! **The shard is in the path because a namespace id is not unique without
+//! it.** Each shard interns namespace ids from its own cursor, so the first
+//! namespace on every shard is id 1. Keyed by the id alone, two tenants on two
+//! shards opened one keystore file and held each other's space keys. A shard
+//! reaches its keys only through [`KeystoreKeySources::for_shard`].
 //!
 //! - `spaces.keystore` — every space key in the namespace. Scope-taking, so
 //!   the registry can mint a key for whichever space a write brings into
@@ -69,7 +75,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use brain_core::{EntityTypeId, NamespaceId};
+use brain_core::{EntityTypeId, NamespaceId, ShardId};
 use brain_crypto::{
     generate_data_key, FileReplica, KeyRing, Keystore, KeystoreError, LogError, LogSigner,
     LogVerifier, ReplicaError, SealedSecret, WriteOnceReplica as _, SIGNING_SEED_LEN,
@@ -249,17 +255,27 @@ impl KekSource {
 
 /// This deployment's key material, as a namespace store asks for it.
 ///
-/// Opened once at startup. [`NamespaceKeySources::key_sources`] is called
-/// once per namespace per process and the result is cached here as well as by
-/// the caller, because two `Keystore` values over one state file would
-/// clobber each other's saves.
+/// Opened once at startup and shared by every shard; a shard resolves its
+/// namespaces through [`Self::for_shard`]. A namespace's keys are opened once
+/// per process and cached here as well as by the caller, because two
+/// `Keystore` values over one state file would clobber each other's saves.
 pub struct KeystoreKeySources {
     dir: PathBuf,
     kek: KekSource,
     seed: Zeroizing<[u8; SIGNING_SEED_LEN]>,
     verifier: LogVerifier,
     replica_root: PathBuf,
-    opened: Mutex<BTreeMap<u32, OpenNamespace>>,
+    opened: Mutex<BTreeMap<(ShardId, u32), OpenNamespace>>,
+}
+
+/// One shard's view of the deployment keystore: the [`NamespaceKeySources`] a
+/// shard's namespace stores are handed.
+///
+/// Exists because a namespace id names a namespace only within its shard; see
+/// the module doc.
+pub struct ShardKeySources {
+    sources: Arc<KeystoreKeySources>,
+    shard: ShardId,
 }
 
 /// One namespace's two key sources, kept so a second resolution hands back
@@ -428,15 +444,25 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl KeystoreKeySources {
+    /// The key sources `shard`'s namespace stores are given.
+    #[must_use]
+    pub fn for_shard(self: &Arc<Self>, shard: ShardId) -> Arc<ShardKeySources> {
+        Arc::new(ShardKeySources {
+            sources: Arc::clone(self),
+            shard,
+        })
+    }
+
     /// The same entity key tree used by this namespace's row store.
     pub(crate) fn erasure_keys(
         &self,
+        shard: ShardId,
         namespace: NamespaceId,
     ) -> Result<Arc<KeystoreEntityKeys<Arc<FileReplica>>>, NamespaceKeyError> {
-        self.key_sources(namespace)?;
+        self.key_sources_in(shard, namespace)?;
         let opened = self.opened.lock();
         opened
-            .get(&namespace.raw())
+            .get(&(shard, namespace.raw()))
             .map(|keys| Arc::clone(&keys.erasure))
             .ok_or_else(|| NamespaceKeyError::new(namespace, "namespace key tree is not open"))
     }
@@ -475,10 +501,15 @@ impl KeystoreKeySources {
     /// keystore that holds their keys.
     fn replica_for(
         &self,
+        shard: ShardId,
         namespace: &str,
         which: &str,
     ) -> Result<Arc<FileReplica>, NamespaceKeystoreError> {
-        let path = self.replica_root.join(namespace).join(which);
+        let path = self
+            .replica_root
+            .join(shard.to_string())
+            .join(namespace)
+            .join(which);
         FileReplica::new(&path)
             .map(Arc::new)
             .map_err(|source| NamespaceKeystoreError::Replica { path, source })
@@ -487,10 +518,11 @@ impl KeystoreKeySources {
     /// Build both halves for `namespace`, opening its two keystore files.
     fn open_namespace(
         &self,
+        shard: ShardId,
         namespace: NamespaceId,
     ) -> Result<OpenNamespace, NamespaceKeystoreError> {
         let ns_name = namespace.raw().to_string();
-        let dir = self.dir.join(&ns_name);
+        let dir = self.dir.join(shard.to_string()).join(&ns_name);
         std::fs::create_dir_all(&dir).map_err(|source| NamespaceKeystoreError::Directory {
             path: dir.clone(),
             source,
@@ -503,7 +535,7 @@ impl KeystoreKeySources {
         let spaces_path = dir.join(SPACES_KEYSTORE_FILE);
         let spaces = Keystore::open(
             &spaces_path,
-            self.replica_for(&ns_name, SPACES_REPLICA_DIR)?,
+            self.replica_for(shard, &ns_name, SPACES_REPLICA_DIR)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -520,7 +552,7 @@ impl KeystoreKeySources {
         let entity_path = dir.join(ENTITY_KEYSTORE_FILE);
         let entity_store = Keystore::open(
             &entity_path,
-            self.replica_for(&ns_name, ENTITY_REPLICA_DIR)?,
+            self.replica_for(shard, &ns_name, ENTITY_REPLICA_DIR)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -551,16 +583,27 @@ impl KeystoreKeySources {
     }
 }
 
-impl NamespaceKeySources for KeystoreKeySources {
+impl NamespaceKeySources for ShardKeySources {
     fn key_sources(&self, namespace: NamespaceId) -> Result<NamespaceKeys, NamespaceKeyError> {
+        self.sources.key_sources_in(self.shard, namespace)
+    }
+}
+
+impl KeystoreKeySources {
+    /// The key sources for `namespace` as interned on `shard`.
+    pub(crate) fn key_sources_in(
+        &self,
+        shard: ShardId,
+        namespace: NamespaceId,
+    ) -> Result<NamespaceKeys, NamespaceKeyError> {
         let mut opened = self.opened.lock();
-        if let Some(found) = opened.get(&namespace.raw()) {
+        if let Some(found) = opened.get(&(shard, namespace.raw())) {
             return Ok(NamespaceKeys {
                 entity: Arc::clone(&found.entity),
                 space: Arc::clone(&found.space),
             });
         }
-        let built = self.open_namespace(namespace).map_err(|e| {
+        let built = self.open_namespace(shard, namespace).map_err(|e| {
             // The caller caches the store keyless on an error, and the
             // refusal a writer then sees is a missing-key error that carries
             // none of this. So the cause is logged here, where it is known.
@@ -577,7 +620,7 @@ impl NamespaceKeySources for KeystoreKeySources {
             entity: Arc::clone(&built.entity),
             space: Arc::clone(&built.space),
         };
-        opened.insert(namespace.raw(), built);
+        opened.insert((shard, namespace.raw()), built);
         Ok(keys)
     }
 }
@@ -885,7 +928,7 @@ mod tests {
                     .expect("shard store"),
             );
             NamespaceStores::new(metadata, shard_root)
-                .with_key_sources(sources)
+                .with_key_sources(sources.for_shard(0))
                 .get(NS)
                 .expect("namespace store")
         }
@@ -972,9 +1015,9 @@ mod tests {
     fn a_scoped_digest_through_the_namespaces_own_forwarder_reaches_its_key_source() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources.key_sources(NS).expect("ns 0 keys").entity;
+        let here = sources.key_sources_in(0, NS).expect("ns 0 keys").entity;
         let there = sources
-            .key_sources(NamespaceId::from(42))
+            .key_sources_in(0, NamespaceId::from(42))
             .expect("ns 42 keys")
             .entity;
 
@@ -1039,9 +1082,9 @@ mod tests {
     fn a_name_tag_is_stable_within_a_namespace_and_differs_across_two() {
         let d = Deployment::new();
         let sources = d.sources();
-        let here = sources.key_sources(NS).expect("ns 0 keys").entity;
+        let here = sources.key_sources_in(0, NS).expect("ns 0 keys").entity;
         let there = sources
-            .key_sources(NamespaceId::from(42))
+            .key_sources_in(0, NamespaceId::from(42))
             .expect("ns 42 keys")
             .entity;
 
@@ -1069,8 +1112,8 @@ mod tests {
     fn resolving_a_namespace_twice_returns_one_keystore_rather_than_two_writers() {
         let d = Deployment::new();
         let sources = d.sources();
-        let first = sources.key_sources(NS).expect("first");
-        let second = sources.key_sources(NS).expect("second");
+        let first = sources.key_sources_in(0, NS).expect("first");
+        let second = sources.key_sources_in(0, NS).expect("second");
         assert!(
             Arc::ptr_eq(&first.entity, &second.entity),
             "one keystore file, one handle"
@@ -1089,7 +1132,7 @@ mod tests {
     fn a_subject_data_key_is_minted_at_its_first_seal_and_never_by_a_probe() {
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources.key_sources(NS).expect("keys").entity;
+        let keys = sources.key_sources_in(0, NS).expect("keys").entity;
 
         assert!(
             !keys.holds_subject(subject()),
@@ -1139,7 +1182,7 @@ mod tests {
 
         let d = Deployment::new();
         let sources = d.sources();
-        let keys = sources.key_sources(NS).expect("keys").entity;
+        let keys = sources.key_sources_in(0, NS).expect("keys").entity;
 
         assert!(
             !keys.holds_space_payload_key(),
@@ -1240,8 +1283,12 @@ mod tests {
         // under another's. Both hold a key for this subject; neither holds
         // the other's.
         let other = Deployment::new();
-        let mine = d.sources().key_sources(NS).expect("mine").entity;
-        let theirs = other.sources().key_sources(NS).expect("theirs").entity;
+        let mine = d.sources().key_sources_in(0, NS).expect("mine").entity;
+        let theirs = other
+            .sources()
+            .key_sources_in(0, NS)
+            .expect("theirs")
+            .entity;
         let aad = MentionAad::new(
             scope(),
             EntityId::new(),
@@ -1297,8 +1344,8 @@ mod tests {
         );
 
         // Both namespaces hold a space key, and both entity trees are live.
-        let purged_keys = first.key_sources(purged).expect("purged ns");
-        let by_keys = first.key_sources(bystander).expect("bystander ns");
+        let purged_keys = first.key_sources_in(0, purged).expect("purged ns");
+        let by_keys = first.key_sources_in(0, bystander).expect("bystander ns");
         assert!(purged_keys
             .space
             .mint_space_key(&purged_ns, &purged_space)
@@ -1318,7 +1365,7 @@ mod tests {
         // key that died.
         let after = Arc::new(d.sources());
         let by_again = after
-            .key_sources(bystander)
+            .key_sources_in(0, bystander)
             .expect("the bystander's keystore opens after another namespace's purge");
         assert!(
             by_again.space.holds_space_key(&by_ns, &by_space),
@@ -1332,7 +1379,7 @@ mod tests {
             "and its entity graph still computes tags"
         );
         let purged_again = after
-            .key_sources(purged)
+            .key_sources_in(0, purged)
             .expect("the purged namespace's keystores open too");
         assert!(
             !purged_again
@@ -1375,7 +1422,7 @@ mod tests {
         // destroy anything. The tag key differs too, so nothing here claims
         // to be an erasure — only to be a row whose mentions do not open.
         let blind = Deployment::new();
-        let blind_keys = blind.sources().key_sources(NS).expect("keys").entity;
+        let blind_keys = blind.sources().key_sources_in(0, NS).expect("keys").entity;
 
         let rtxn = store.read_txn().expect("rtxn");
         assert!(
@@ -1401,5 +1448,41 @@ mod tests {
                 .is_some(),
             "and the key source that wrote it still reads the name"
         );
+    }
+
+    /// Two shards each intern their first namespace as id 1, so the keystore
+    /// must keep them apart by shard. Keyed by the id alone, shard 1's tenant
+    /// opened shard 0's keystore file and held its space keys.
+    #[test]
+    fn the_same_namespace_id_on_two_shards_opens_two_keystores() {
+        let d = Deployment::new();
+        let sources = Arc::new(d.sources());
+        let (ns_name, space_name) = brain_metadata::registry::keys::keystore_names(scope());
+
+        let shard0 = sources.key_sources_in(0, NS).expect("shard 0 keys").space;
+        shard0
+            .mint_space_key(&ns_name, &space_name)
+            .expect("shard 0 mints");
+        let shard1 = sources.key_sources_in(1, NS).expect("shard 1 keys").space;
+
+        assert!(shard0.holds_space_key(&ns_name, &space_name));
+        assert!(
+            !shard1.holds_space_key(&ns_name, &space_name),
+            "a key minted on shard 0 is not visible to the same namespace id on shard 1"
+        );
+        assert!(d
+            .cfg()
+            .dir
+            .unwrap()
+            .join("0")
+            .join(NS.raw().to_string())
+            .is_dir());
+        assert!(d
+            .cfg()
+            .dir
+            .unwrap()
+            .join("1")
+            .join(NS.raw().to_string())
+            .is_dir());
     }
 }
