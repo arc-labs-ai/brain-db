@@ -1043,10 +1043,9 @@ fn include_tombstoned_is_served_by_the_exact_scan() {
 
             let graph = retriever.space_graph_nodes(ns(), space.into());
             if rows > super::SPACE_BRUTEFORCE_MAX && !requested {
-                assert_eq!(
-                    graph,
-                    Some(2),
-                    "a live-only read of a large space uses its graph"
+                assert!(
+                    graph.is_some(),
+                    "a live-only read of a large space is routed to its graph"
                 );
             } else {
                 assert_eq!(
@@ -1141,6 +1140,53 @@ fn a_space_over_the_threshold_is_served_by_its_own_graph() {
         Some(5),
         "every row the space's timeline lists must be in its graph"
     );
+}
+
+/// A built graph is written to the space's `graph.hnsw` as structure only,
+/// and a later activation (a fresh retriever, as after an eviction or a
+/// restart) serves from that file instead of rebuilding.
+#[test]
+fn a_built_graph_is_persisted_without_vectors_and_served_after_reactivation() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let planted: Vec<MemoryId> = (1..=40usize)
+        .map(|n| plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false))
+        .collect();
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let config = space_config(space);
+
+    let first = build_retriever_for_query(stores.clone(), graded(1));
+    retrieve_space(&first, &config, graded(1));
+    warm(&first);
+    let built = retrieve_space(&first, &config, graded(1));
+    assert_eq!(built[0].id, RankedItemId::Memory(planted[0]));
+
+    let path = stores
+        .space_paths(brain_core::NamespaceId::from(ns()), space)
+        .unwrap()
+        .graph_hnsw();
+    let bytes = std::fs::read(&path).expect("a built graph is persisted");
+    // Not one vector is in the file: no stored vector's leading 16 bytes
+    // appear anywhere in it.
+    for n in 1..=40usize {
+        let v = graded(n);
+        let head: Vec<u8> = v[..4].iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert!(
+            !bytes.windows(16).any(|w| w == head.as_slice()),
+            "vector {n} leaked"
+        );
+    }
+
+    let second = build_retriever_for_query(stores, graded(1));
+    retrieve_space(&second, &config, graded(1));
+    assert_eq!(
+        warm_once(&second, super::SPACE_GRAPH_WARM_BUDGET),
+        1,
+        "reactivation is one load of the persisted graph, not a refold of its rows"
+    );
+    assert_eq!(second.space_graph_nodes(ns(), space.into()), Some(40));
+    let reloaded = retrieve_space(&second, &config, graded(1));
+    assert_eq!(ids(&reloaded), ids(&built));
 }
 
 /// The recall the lane actually delivers, against an exhaustive scan of
@@ -1380,6 +1426,7 @@ fn a_write_after_the_graph_completed_is_folded_in() {
     let retriever = build_retriever_for_query(stores.clone(), graded(0));
     let config = space_config(space);
     assert!(!retrieve_space(&retriever, &config, graded(0)).is_empty());
+    warm(&retriever);
 
     let late = plant_space_memory(&metadata, 4, space, 4, graded(0), false);
 
@@ -1466,6 +1513,7 @@ fn a_space_beyond_the_node_budget_evicts_nobody() {
     register_space(&metadata, huge, super::space_hnsw_max_nodes() as u64 + 1);
     let retriever = build_retriever_for_query(stores, graded(0));
     retrieve_space(&retriever, &space_config(served), graded(0));
+    warm(&retriever);
     assert_eq!(retriever.space_graph_nodes(ns(), served.into()), Some(1));
 
     retrieve_space(&retriever, &space_config(huge), graded(0));
@@ -1506,6 +1554,7 @@ fn the_least_recently_queried_space_is_the_one_evicted() {
         &space_config(spaces[super::SPACE_HNSW_MAX_SPACES]),
         graded(0),
     );
+    warm(&retriever);
 
     assert_eq!(
         retriever.space_graph_nodes(ns(), spaces[0].into()),
@@ -1540,14 +1589,15 @@ fn a_row_without_a_stored_vector_declines_the_graph() {
         "the exact scan answers with the row whose vector has landed"
     );
     assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(1),
-        "the row that has a vector is folded; the vectorless row leaves the space uncovered"
+        warm(&retriever),
+        1,
+        "the warm pass folds the row that has a vector and stops at the one that has none"
     );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(1));
     assert_eq!(
         warm(&retriever),
         0,
-        "the warm pass cannot fold a row with no stored vector either"
+        "the vectorless row stays unfolded, and the graph unbuilt, until its vector lands"
     );
 
     // The vector lands in the store of the space the row lives in.
@@ -1562,7 +1612,14 @@ fn a_row_without_a_stored_vector_declines_the_graph() {
     assert_eq!(
         found.first(),
         Some(&late),
-        "the row must join the graph once its vector lands: {found:?}"
+        "the exact scan answers with the row once its vector lands: {found:?}"
+    );
+    warm(&retriever);
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+    assert_eq!(
+        found.first(),
+        Some(&late),
+        "and so does the finished graph: {found:?}"
     );
     assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
 }

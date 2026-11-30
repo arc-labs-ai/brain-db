@@ -361,7 +361,8 @@ impl ResidentVectors {
         let (v, vn) = self.vectors.get(node as usize)?.as_ref()?;
         let dot: f32 = query.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
         let s = dot / (qn * vn);
-        s.is_finite().then_some(s)
+        // Rounding can land a parallel pair a hair outside [-1, 1].
+        s.is_finite().then_some(s.clamp(-1.0, 1.0))
     }
 }
 

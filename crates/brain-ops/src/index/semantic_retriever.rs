@@ -28,6 +28,7 @@ use std::sync::Arc;
 use brain_core::MemoryId;
 use brain_embed::Dispatcher;
 use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_index::space_graph::{AdjacencyGraph, ResidentVectors, SpaceGraphFileError};
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
@@ -96,9 +97,66 @@ const fn space_hnsw_max_nodes() -> usize {
     SPACE_HNSW_BUDGET_BYTES / SPACE_HNSW_BYTES_PER_NODE
 }
 
-/// One space's own HNSW graph, holding only that space's vectors.
+/// Writes a built graph absorbs as exactly-scored delta before the warm pass
+/// rebuilds it: the larger of this and a quarter of the graph.
+const SPACE_GRAPH_DELTA_FLOOR: usize = 2048;
+
+/// Share of a persisted graph's nodes that must still have a readable vector
+/// for the file to be served; below it the space is rebuilt from rows. A
+/// node loses its vector when its row is hard-forgotten or its subject is
+/// erased, and a graph missing many is a graph whose routes run through holes.
+const SPACE_GRAPH_MIN_PRESENT: f32 = 0.9;
+
+/// A built graph a query may search: the structure (persisted as
+/// `graph.hnsw`, ids and adjacency only), the space's resident view of the
+/// vectors it routes over, and the rows written since it was captured.
+struct Served {
+    graph: AdjacencyGraph,
+    vectors: ResidentVectors,
+    /// Rows the graph does not hold, scored exactly beside it.
+    delta: Vec<(MemoryId, Box<[f32; VECTOR_DIM]>)>,
+    /// Every id in `graph` or `delta`: what the coverage proof checks.
+    known: HashSet<MemoryId>,
+}
+
+impl Served {
+    fn new(graph: AdjacencyGraph, vectors: ResidentVectors) -> Self {
+        let known = graph.ids().iter().copied().collect();
+        Self {
+            graph,
+            vectors,
+            delta: Vec::new(),
+            known,
+        }
+    }
+
+    fn fold(&mut self, id: MemoryId, vector: [f32; VECTOR_DIM]) {
+        if self.known.insert(id) {
+            self.delta.push((id, Box::new(vector)));
+        }
+    }
+
+    fn delta_limit(&self) -> usize {
+        SPACE_GRAPH_DELTA_FLOOR.max(self.graph.len() / 4)
+    }
+}
+
+/// One space's own graph, holding only that space's vectors.
+///
+/// Two halves, either or both present. `builder` is the RAM graph the warm
+/// pass folds rows into — a first build, or a rebuild once the delta has
+/// grown. `served` is what a query searches. A finished build is captured
+/// into `served`, its structure written to `graph.hnsw`, and the builder
+/// dropped, so a space holds one copy of its vectors once it is built.
 struct SpaceGraph {
-    index: HnswIndex,
+    builder: Option<HnswIndex>,
+    served: Option<Served>,
+    /// The space's registry row count when the entry was made: the builder's
+    /// capacity hint.
+    rows_hint: usize,
+    /// Whether the warm pass has tried this space's `graph.hnsw` yet. Tried
+    /// once per residency: a file that would not serve is rebuilt over.
+    file_checked: bool,
     /// Query ordinal of the last read or fold — the eviction order.
     last_used: u64,
     /// Timeline key the warm pass last folded. Its next scan starts after
@@ -112,6 +170,26 @@ struct SpaceGraph {
     /// The flag only steers the warm pass; a query never trusts it and proves
     /// coverage from the start of the timeline every time.
     warm_complete: bool,
+}
+
+impl SpaceGraph {
+    /// Nodes resident for this space, across both halves.
+    fn nodes(&self) -> usize {
+        self.builder.as_ref().map_or(0, HnswIndex::len)
+            + self
+                .served
+                .as_ref()
+                .map_or(0, |s| s.graph.len() + s.delta.len())
+    }
+
+    /// Whether the structure the warm pass is filling already holds `id`.
+    fn warm_holds(&self, id: MemoryId) -> bool {
+        match (&self.builder, &self.served) {
+            (Some(builder), _) => builder.contains(id),
+            (None, Some(served)) => served.known.contains(&id),
+            (None, None) => false,
+        }
+    }
 }
 
 /// The per-space graphs resident on this shard, keyed by
@@ -132,18 +210,13 @@ impl SpaceGraphCache {
     }
 
     fn resident_nodes(&self) -> usize {
-        self.graphs.values().map(|graph| graph.index.len()).sum()
+        self.graphs.values().map(SpaceGraph::nodes).sum()
     }
 
-    /// Borrow a space's graph, building an empty one when the space has none.
-    /// Returns `None` when `rows` exceeds the resident node ceiling — such a
-    /// space is scanned exactly.
-    fn entry(
-        &mut self,
-        key: (u32, [u8; 16]),
-        rows: usize,
-        params: IndexParams,
-    ) -> Option<&mut SpaceGraph> {
+    /// Borrow a space's graph entry, making an empty one when the space has
+    /// none. Returns `None` when `rows` exceeds the resident node ceiling —
+    /// such a space is scanned exactly.
+    fn entry(&mut self, key: (u32, [u8; 16]), rows: usize) -> Option<&mut SpaceGraph> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         if !self.graphs.contains_key(&key) {
@@ -156,11 +229,13 @@ impl SpaceGraphCache {
                 let (&oldest, _) = self.graphs.iter().min_by_key(|(_, g)| g.last_used)?;
                 self.graphs.remove(&oldest);
             }
-            let index = HnswIndex::with_capacity_hint(params, rows).ok()?;
             self.graphs.insert(
                 key,
                 SpaceGraph {
-                    index,
+                    builder: None,
+                    served: None,
+                    rows_hint: rows,
+                    file_checked: false,
                     last_used: clock,
                     warm_cursor: None,
                     warm_complete: false,
@@ -297,7 +372,7 @@ impl BrainSemanticRetriever {
             .read()
             .graphs
             .get(&(namespace_id, space_bytes))
-            .map(|graph| graph.index.len())
+            .map(SpaceGraph::nodes)
     }
 
     /// Build every per-space graph with `params` (the shard's `[hnsw]`
@@ -485,7 +560,6 @@ impl BrainSemanticRetriever {
         let Some(graph) = cache.entry(
             (namespace_id, space_bytes),
             usize::try_from(rows).unwrap_or(usize::MAX),
-            self.graph_params,
         ) else {
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",
@@ -493,6 +567,12 @@ impl BrainSemanticRetriever {
                 rows,
                 "per-space graph declined: space exceeds the resident node budget",
             );
+            return Ok(None);
+        };
+        let Some(served) = graph.served.as_mut() else {
+            // Nothing built or loaded yet: the warm pass does that, never a
+            // query.
+            graph.warm_complete = false;
             return Ok(None);
         };
 
@@ -510,7 +590,7 @@ impl BrainSemanticRetriever {
             .range::<&[u8]>((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
         let mut outstanding: Vec<MemoryId> = Vec::with_capacity(SPACE_GRAPH_CATCHUP_MAX + 1);
-        let mut needs_build = false;
+        let mut needs_warm = false;
         for entry in range {
             let (key, _) =
                 entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
@@ -519,21 +599,19 @@ impl BrainSemanticRetriever {
                 continue;
             }
             let id = MemoryId::from_raw(u128::from_be_bytes(key[36..52].try_into().unwrap()));
-            if graph.index.contains(id) {
+            if served.known.contains(&id) {
                 continue;
             }
             if outstanding.len() == SPACE_GRAPH_CATCHUP_MAX {
-                needs_build = true;
+                needs_warm = true;
                 break;
             }
             outstanding.push(id);
         }
 
-        // Catch-up: absorb the writes that landed since this space's graph
-        // last covered it. A row whose vector has not been stored yet cannot
-        // be folded, so the space goes to the warm pass and is picked up once
-        // the vector lands.
-        if !needs_build {
+        // Catch-up: absorb the writes that landed since the graph last
+        // covered the space, as exactly-scored delta.
+        if !needs_warm && !outstanding.is_empty() {
             // One reader for the whole list: `get_artifact_vector` would open
             // three redb tables per candidate.
             let vectors = brain_metadata::VectorReader::open(
@@ -543,16 +621,17 @@ impl BrainSemanticRetriever {
             )
             .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
             for id in &outstanding {
-                // Three states, not two. A row with no stored vector cannot
-                // be folded yet and the space goes to the warm pass; a vector
-                // that WILL NOT OPEN is an erased subject's embedding, and
-                // folding is skipped for that row alone rather than for the
-                // space — a warm pass would retry it forever.
-                let resolved = match vectors.get(*id).map_err(|e| e.to_string()).and_then(|b| {
-                    b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                        .transpose()
-                }) {
-                    Ok(v) => v,
+                match read_vector(&vectors, *id) {
+                    Ok(Some(v)) => served.fold(*id, v),
+                    // No stored vector yet: the warm pass picks the row up
+                    // once it lands.
+                    Ok(None) => {
+                        needs_warm = true;
+                        break;
+                    }
+                    // A vector that WILL NOT OPEN is an erased subject's
+                    // embedding. It is counted as covered — it can never be
+                    // scored — rather than retried on every query.
                     Err(e) => {
                         tracing::warn!(
                             target: "brain_ops::semantic_retriever",
@@ -562,40 +641,26 @@ impl BrainSemanticRetriever {
                             "per-space graph catch-up: stored vector did not open; this row \
                              stays out of the graph",
                         );
-                        continue;
+                        served.known.insert(*id);
                     }
-                };
-                let Some(v) = resolved else {
-                    tracing::debug!(
-                        target: "brain_ops::semantic_retriever",
-                        namespace_id,
-                        memory_id = id.raw(),
-                        "per-space graph catch-up: row has no stored vector",
-                    );
-                    needs_build = true;
-                    break;
-                };
-                graph
-                    .index
-                    .insert(*id, &v)
-                    .map_err(|e| SemanticError::Internal(format!("space graph insert: {e}")))?;
+                }
             }
         }
 
-        if needs_build {
-            // Hand the space to the warm pass from the start of its timeline:
-            // an outstanding row may sit behind the cursor, which is what a
-            // backdated write or a restored row looks like here.
-            graph.warm_cursor = None;
+        if needs_warm {
+            // Hand the space to the warm pass. With no rebuild running, it
+            // rescans from the start: an outstanding row may sit behind the
+            // cursor, which is what a backdated or restored row looks like.
+            if graph.builder.is_none() {
+                graph.warm_cursor = None;
+            }
             graph.warm_complete = false;
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",
                 namespace_id,
-                folded = graph.index.len(),
                 rows,
-                "per-space graph build pending: rows left to fold",
+                "per-space graph catch-up pending: rows left to fold",
             );
-            drop(cache);
             return Ok(None);
         }
 
@@ -625,32 +690,112 @@ impl BrainSemanticRetriever {
         let ef = resolve_probe_ef(
             config.ef_search,
             config.top_k,
-            graph.index.len(),
-            graph.index.params().ef_factor,
+            served.graph.len(),
+            self.graph_params.ef_factor,
         );
-        let hits = graph
-            .index
-            .search(vector, config.top_k, Some(ef), id_passes);
-        drop(rtxn);
-        drop(cache);
+        let mut hits = served
+            .graph
+            .search(&served.vectors, vector, config.top_k, ef, id_passes);
+        let query_norm = l2_norm(vector);
+        for (id, v) in &served.delta {
+            if id_passes(*id) {
+                hits.push((*id, cosine_prenorm(vector, query_norm, v)));
+            }
+        }
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.raw().cmp(&b.0.raw())));
+        hits.truncate(config.top_k);
         Ok(Some(hits))
     }
 
+    /// A space's persisted graph, made servable: its structure read from
+    /// `graph.hnsw` and its resident view decrypted from the space's rows into
+    /// anonymous memory. `None` — build from rows instead — when there is no
+    /// file, the file is damaged, or too many of its nodes have lost their
+    /// vector to route through.
+    fn load_persisted(
+        &self,
+        namespace_id: u32,
+        space_bytes: [u8; 16],
+        vectors: &brain_metadata::VectorReader<'_>,
+    ) -> Option<Served> {
+        let path = self
+            .stores
+            .space_paths(brain_core::NamespaceId::from(namespace_id), space_bytes)
+            .ok()?
+            .graph_hnsw();
+        let graph = match AdjacencyGraph::read(&path) {
+            Ok(graph) => graph,
+            Err(SpaceGraphFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "brain_ops::semantic_retriever",
+                    namespace_id,
+                    error = %e,
+                    "graph.hnsw unusable; rebuilding the space's graph from rows",
+                );
+                return None;
+            }
+        };
+        let resident = ResidentVectors::build(&graph, |id| read_vector(vectors, id).ok().flatten());
+        #[allow(clippy::cast_precision_loss)]
+        if (resident.present() as f32) < SPACE_GRAPH_MIN_PRESENT * graph.len() as f32 {
+            tracing::debug!(
+                target: "brain_ops::semantic_retriever",
+                namespace_id,
+                nodes = graph.len(),
+                present = resident.present(),
+                "graph.hnsw routes through too many lost vectors; rebuilding",
+            );
+            return None;
+        }
+        Some(Served::new(graph, resident))
+    }
+
+    /// Write a built graph's structure to the space's `graph.hnsw`. The file
+    /// is derived, so a failure is logged and the graph keeps serving from
+    /// RAM; the next activation rebuilds it from rows.
+    fn persist(&self, namespace_id: u32, space_bytes: [u8; 16], graph: &AdjacencyGraph) {
+        let written = self
+            .stores
+            .space_paths(brain_core::NamespaceId::from(namespace_id), space_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|paths| graph.write(&paths.graph_hnsw()).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            tracing::warn!(
+                target: "brain_ops::semantic_retriever",
+                namespace_id,
+                error = %e,
+                "graph.hnsw not written; the graph serves from RAM only",
+            );
+        }
+    }
+
     /// Fold vectors into the per-space graphs a query asked for, and report
-    /// how many were folded.
+    /// how much work was done.
     ///
-    /// This is where a space's own graph is built. A query never builds one —
-    /// it marks the space and scans it exactly, so index construction
-    /// costs a caller nothing. The warm pass serves the most recently queried
-    /// space first and stops after `budget` vectors so the shard's executor
-    /// is handed back; a background driver calls it until it reports `0`,
-    /// which means no resident graph has anything left to fold.
+    /// This is where a space's own graph comes into being. A query never
+    /// builds one — it marks the space and scans it exactly, so index
+    /// construction costs a caller nothing. For each marked space, most
+    /// recently queried first, the pass:
     ///
-    /// A space whose row has no stored vector yet is left for the next call —
-    /// the row is folded once its vector lands. Nothing here decides whether
-    /// a graph may answer a query: a query proves coverage against the
-    /// space's whole timeline every time, so a partly folded graph is never
-    /// read.
+    /// 1. **activates** a space with nothing resident: reads its `graph.hnsw`
+    ///    and decrypts the vectors it routes over, or, with no usable file,
+    ///    starts a RAM builder;
+    /// 2. **folds** timeline rows the graph does not hold — into the builder
+    ///    while one runs, otherwise into the served graph's exact delta;
+    /// 3. **captures** a finished builder: the structure is written to
+    ///    `graph.hnsw` (ids and adjacency, no vectors), the graph starts
+    ///    serving, and the builder is dropped;
+    /// 4. **rebuilds** once the delta outgrows its limit, by starting a fresh
+    ///    builder while the current graph keeps serving.
+    ///
+    /// It stops after `budget` units — one per vector folded, one per
+    /// activation — so the shard's executor is handed back; a background
+    /// driver calls it until it reports `0`. Nothing here decides whether a
+    /// graph may answer a query: a query proves coverage against the space's
+    /// whole timeline every time.
     pub fn warm_space_graphs(&self, budget: usize) -> usize {
         let mut cache = self.space_graphs.write();
         let mut folded = 0usize;
@@ -685,6 +830,27 @@ impl BrainSemanticRetriever {
             let Some(graph) = cache.graphs.get_mut(&(namespace_id, space_bytes)) else {
                 continue;
             };
+
+            // 1. Activation.
+            if graph.served.is_none() && graph.builder.is_none() {
+                if !graph.file_checked {
+                    graph.file_checked = true;
+                    if let Some(served) = self.load_persisted(namespace_id, space_bytes, &vectors) {
+                        graph.served = Some(served);
+                        graph.warm_cursor = None;
+                        folded += 1;
+                        continue;
+                    }
+                }
+                let Ok(builder) = HnswIndex::with_capacity_hint(self.graph_params, graph.rows_hint)
+                else {
+                    continue;
+                };
+                graph.builder = Some(builder);
+                graph.warm_cursor = None;
+            }
+
+            // 2. Fold.
             let prefix = space_timeline_prefix_space(namespace_id, space_bytes);
             let upper = prefix_successor(&prefix);
             let lower: std::ops::Bound<&[u8]> = match graph.warm_cursor.as_ref() {
@@ -710,15 +876,18 @@ impl BrainSemanticRetriever {
                     continue;
                 }
                 let id = MemoryId::from_raw(u128::from_be_bytes(key[36..52].try_into().unwrap()));
-                if graph.index.contains(id) {
+                if graph.warm_holds(id) {
                     graph.warm_cursor = Some(key);
                     continue;
                 }
-                let resolved = match vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
-                    b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                        .transpose()
-                }) {
-                    Ok(v) => v,
+                let v = match read_vector(&vectors, id) {
+                    Ok(Some(v)) => v,
+                    // The cursor stays behind this row so the next call
+                    // reaches it again once its vector lands.
+                    Ok(None) => {
+                        exhausted = false;
+                        break;
+                    }
                     Err(e) => {
                         // A vector that will not open never will. The cursor
                         // advances past it, or the pass stalls on one erased
@@ -730,25 +899,20 @@ impl BrainSemanticRetriever {
                             error = %e,
                             "per-space graph warm: stored vector did not open; skipping this row",
                         );
+                        if let (None, Some(served)) = (&graph.builder, graph.served.as_mut()) {
+                            served.known.insert(id);
+                        }
                         graph.warm_cursor = Some(key);
                         continue;
                     }
                 };
-                let Some(v) = resolved else {
-                    // The cursor stays behind this row so the next call
-                    // reaches it again once its vector lands.
-                    tracing::debug!(
-                        target: "brain_ops::semantic_retriever",
-                        namespace_id,
-                        memory_id = id.raw(),
-                        "per-space graph warm: row has no stored vector yet",
-                    );
-                    exhausted = false;
-                    break;
-                };
-                if graph.index.insert(id, &v).is_err() {
-                    exhausted = false;
-                    break;
+                if let Some(builder) = graph.builder.as_mut() {
+                    if builder.insert(id, &v).is_err() {
+                        exhausted = false;
+                        break;
+                    }
+                } else if let Some(served) = graph.served.as_mut() {
+                    served.fold(id, v);
                 }
                 graph.warm_cursor = Some(key);
                 folded += 1;
@@ -757,14 +921,51 @@ impl BrainSemanticRetriever {
                     break;
                 }
             }
+
+            // 3. Capture.
             if exhausted {
+                if let Some(builder) = graph.builder.take() {
+                    let (structure, resident) = AdjacencyGraph::capture(&builder);
+                    drop(builder);
+                    let mut next = Served::new(structure, resident);
+                    // Rows a query folded while the rebuild ran, behind its
+                    // cursor, stay as delta.
+                    if let Some(previous) = graph.served.take() {
+                        for (id, v) in previous.delta {
+                            next.fold(id, *v);
+                        }
+                    }
+                    self.persist(namespace_id, space_bytes, &next.graph);
+                    graph.served = Some(next);
+                    // The builder only saw rows ahead of its cursor. One more
+                    // sweep from the start folds any written behind it — a
+                    // backdated or restored row — into the delta.
+                    graph.warm_cursor = None;
+                    continue;
+                }
                 graph.warm_complete = true;
                 tracing::debug!(
                     target: "brain_ops::semantic_retriever",
                     namespace_id,
-                    nodes = graph.index.len(),
+                    nodes = graph.nodes(),
                     "per-space graph warm: space covered",
                 );
+            }
+
+            // 4. Rebuild once the delta outgrows the graph it sits beside.
+            if graph.builder.is_none() {
+                if let Some(served) = &graph.served {
+                    if served.delta.len() > served.delta_limit() {
+                        if let Ok(builder) = HnswIndex::with_capacity_hint(
+                            self.graph_params,
+                            served.graph.len() + served.delta.len(),
+                        ) {
+                            graph.builder = Some(builder);
+                            graph.warm_cursor = None;
+                            graph.warm_complete = false;
+                        }
+                    }
+                }
             }
         }
         drop(cache);
@@ -1190,6 +1391,19 @@ impl SemanticRetriever for BrainSemanticRetriever {
         };
         bridge.read().search(query, k).unwrap_or_default()
     }
+}
+
+/// One memory's stored vector: `Ok(None)` when no vector is stored yet,
+/// `Err` when one is stored and will not open (an erased subject's).
+fn read_vector(
+    vectors: &brain_metadata::VectorReader<'_>,
+    id: MemoryId,
+) -> Result<Option<[f32; VECTOR_DIM]>, String> {
+    vectors
+        .get(id)
+        .map_err(|e| e.to_string())?
+        .map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
+        .transpose()
 }
 
 /// Whether a memory row clears the active semantic filters. Shared by the
