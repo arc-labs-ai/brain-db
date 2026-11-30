@@ -191,6 +191,25 @@ pub fn apply_tombstone_entity(
     })
 }
 
+/// Link (or unlink) an entity to a knowledge-base entity. The tenant wall
+/// holds as for every entity phase: the row must belong to the write's scope.
+pub fn apply_set_entity_kb_ref(
+    wtxn: &WriteTransaction,
+    phase: &Phase,
+    write: &Write,
+) -> Result<PhaseAck, ApplyError> {
+    let Phase::SetEntityKbRef { id, kb_ref, .. } = phase else {
+        return Err(ApplyError::PhaseMisShape("expected SetEntityKbRef"));
+    };
+    entity_scope_guard(wtxn, *id, write)?;
+    brain_metadata::entity_set_kb_ref(wtxn, *id, *kb_ref)
+        .map_err(|e| entity_op_err("entity_set_kb_ref", e))?;
+    Ok(PhaseAck::EntityKbRefSet {
+        id: *id,
+        kb_ref: *kb_ref,
+    })
+}
+
 pub fn apply_merge_entities(
     wtxn: &WriteTransaction,
     phase: &Phase,

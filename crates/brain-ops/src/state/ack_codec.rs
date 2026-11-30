@@ -144,6 +144,7 @@ mod tag {
     pub const CONFLICT_RESOLVED: u8 = 26;
     pub const STATEMENT_VOIDED: u8 = 27;
     pub const STATEMENT_RETIERED: u8 = 28;
+    pub const ENTITY_KB_REF_SET: u8 = 29;
 }
 
 mod tomb_tag {
@@ -220,6 +221,17 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             out.push(tag::ENTITY_UPDATED);
             out.extend_from_slice(&id.to_bytes());
             write_entity(out, snapshot);
+        }
+        PhaseAck::EntityKbRefSet { id, kb_ref } => {
+            out.push(tag::ENTITY_KB_REF_SET);
+            out.extend_from_slice(&id.to_bytes());
+            match kb_ref {
+                Some(target) => {
+                    out.push(1);
+                    out.extend_from_slice(&target.to_bytes());
+                }
+                None => out.push(0),
+            }
         }
         PhaseAck::EntityRenamed {
             id,
@@ -372,6 +384,14 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
                 id,
                 snapshot: Box::new(snapshot),
             }
+        }
+        tag::ENTITY_KB_REF_SET => {
+            let id = EntityId::from_bytes(c.bytes16()?);
+            let kb_ref = match c.u8()? {
+                0 => None,
+                _ => Some(EntityId::from_bytes(c.bytes16()?)),
+            };
+            PhaseAck::EntityKbRefSet { id, kb_ref }
         }
         tag::ENTITY_RENAMED => {
             let id = EntityId::from_bytes(c.bytes16()?);
@@ -573,6 +593,13 @@ fn write_entity(out: &mut Vec<u8>, e: &Entity) {
     }
     write_u32(out, e.embedding_version);
     write_u32(out, e.flags);
+    match &e.kb_ref {
+        Some(id) => {
+            out.push(1);
+            out.extend_from_slice(&id.to_bytes());
+        }
+        None => out.push(0),
+    }
 }
 
 fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
@@ -597,6 +624,10 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
     };
     let embedding_version = c.u32()?;
     let flags = c.u32()?;
+    let kb_ref = match c.u8()? {
+        0 => None,
+        _ => Some(EntityId::from_bytes(c.bytes16()?)),
+    };
     Ok(Entity {
         id,
         entity_type,
@@ -610,6 +641,7 @@ fn read_entity(c: &mut Cursor<'_>) -> Result<Entity, CodecError> {
         merged_into,
         embedding_version,
         flags,
+        kb_ref,
     })
 }
 

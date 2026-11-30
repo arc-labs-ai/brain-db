@@ -169,6 +169,7 @@ async fn create_person(
                 attributes_blob: Vec::new(),
                 request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: None,
+                kb_ref: None,
             }),
         )
         .await;

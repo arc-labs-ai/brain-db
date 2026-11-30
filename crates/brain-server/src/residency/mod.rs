@@ -238,7 +238,12 @@ fn active_candidates(
         let (key, value) = item?;
         let id = id_from_key(&key.value());
         let metadata = value.value();
-        if Some(id) == skip || metadata.activity != SpaceActivity::Active {
+        // The knowledge base is resident while its namespace is (§2): it is
+        // never an eviction candidate.
+        if Some(id) == skip
+            || id == <[u8; 16]>::from(brain_core::SpaceId::KB)
+            || metadata.activity != SpaceActivity::Active
+        {
             continue;
         }
         let row = brain_metadata::tables::residency::residency_get(rtxn, namespace_id, id)?

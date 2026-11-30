@@ -673,6 +673,7 @@ impl WalPayload {
             | WalRecordKind::EntityTombstone
             | WalRecordKind::EntityRename
             | WalRecordKind::EntityUnmerge
+            | WalRecordKind::EntityKbRef
             | WalRecordKind::StatementCreate
             | WalRecordKind::StatementSupersede
             | WalRecordKind::StatementTombstone

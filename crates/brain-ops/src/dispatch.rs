@@ -128,7 +128,9 @@ impl RequestCaller {
             // under any other id is refused here as it would be in production.
             user_id: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
             namespace: String::new(),
-            permissions: perm_bits::FULL,
+            // The test caller's space is the nil id, which is the knowledge
+            // base, so it carries the KB write bit no bundle grants.
+            permissions: perm_bits::FULL | perm_bits::KB_WRITE,
             space_string: String::new(),
             connection_id: [0u8; 16],
             transport_confidential: true,
@@ -193,14 +195,23 @@ impl RequestCaller {
     ///
     /// Derived from the credential and the channel, never from the request: a
     /// delegated write carries end-user content and is `Observed`; a
-    /// first-party key asserting explicitly is `Asserted`. `Curated` is the
-    /// knowledge-base curator's tier and no capability bit grants it, so no
-    /// credential reaches it today — which is what makes a `Curated` claim
-    /// undefeatable through this surface.
+    /// first-party key asserting explicitly is `Asserted`; a key bound to the
+    /// namespace knowledge base and holding `KB_WRITE` is the curator, and
+    /// writes `Curated` (§4c). Nothing else reaches `Curated`, which is what
+    /// keeps a curated claim undefeatable from an ordinary key.
     #[must_use]
+    /// Bound to its namespace's knowledge base. The KB is the nil space id,
+    /// which is also the in-process test caller's; that caller is bound to no
+    /// namespace, so it is not a KB caller.
+    pub fn is_kb(&self) -> bool {
+        self.space_id == SpaceId::KB && !self.namespace.is_empty()
+    }
+
     pub fn trust_tier(&self) -> brain_core::TrustTier {
         if self.delegated {
             brain_core::TrustTier::Observed
+        } else if self.is_kb() && self.permissions & perm_bits::KB_WRITE != 0 {
+            brain_core::TrustTier::Curated
         } else {
             brain_core::TrustTier::Asserted
         }
@@ -773,7 +784,10 @@ pub fn build_per_request_ctx(
     ctx: &OpsContext,
 ) -> Result<Option<OpsContext>, OpError> {
     let needs_session = caller.connection_id != [0u8; 16];
-    if caller.space_id == brain_core::SpaceId::default() {
+    // The nil space is also the namespace knowledge base, so only a caller
+    // bound to NO namespace (the test caller) may skip the override: a real
+    // KB key must be resolved into its own namespace like any other.
+    if caller.space_id == brain_core::SpaceId::default() && !caller.is_kb() {
         // Test-only default-space caller — no space/namespace override needed.
         // Only clone when a session id must be stamped.
         if needs_session
@@ -1070,9 +1084,15 @@ fn handle_list_pending_contradictions(
 /// fail with `Unauthorized` when the caller's bitfield lacks it.
 fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
     match required_permission(req) {
-        Some((op_bit, what)) => caller.require(op_bit, what),
-        None => Ok(()),
+        Some((op_bit, what)) => caller.require(op_bit, what)?,
+        None => return Ok(()),
     }
+    // The namespace knowledge base is readable by every key in the namespace
+    // and writable only with KB_WRITE (§1), on top of the op's own bit.
+    if caller.is_kb() && touches_space_data(req) == Some(false) {
+        caller.require(perm_bits::KB_WRITE, "KB_WRITE")?;
+    }
+    Ok(())
 }
 
 /// How `req` touches the caller's space's data: `Some(true)` for a read,
@@ -1294,6 +1314,28 @@ mod tests {
         let mut a = [0u8; 16];
         a[15] = byte;
         SpaceId(uuid::Uuid::from_bytes(a))
+    }
+
+    /// Only a non-delegated key bound to the KB and holding `KB_WRITE` is the
+    /// curator; every other first-party key asserts, and a delegate observes.
+    #[test]
+    fn only_the_kb_curator_writes_curated() {
+        let with =
+            |space, bits| RequestCaller::from_scope(space, [0; 16], [0; 16], "acme".into(), bits);
+        let curator = with(SpaceId::KB, perm_bits::FULL | perm_bits::KB_WRITE);
+        assert_eq!(curator.trust_tier(), brain_core::TrustTier::Curated);
+        assert_eq!(
+            with(SpaceId::KB, perm_bits::FULL).trust_tier(),
+            brain_core::TrustTier::Asserted
+        );
+        assert_eq!(
+            with(space(1), perm_bits::FULL | perm_bits::KB_WRITE).trust_tier(),
+            brain_core::TrustTier::Asserted
+        );
+        assert_eq!(
+            curator.delegated().trust_tier(),
+            brain_core::TrustTier::Observed
+        );
     }
 
     /// A fully-scoped caller with FULL permissions and no namespace lock.

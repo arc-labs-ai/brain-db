@@ -361,6 +361,15 @@ pub enum Phase {
         at_unix_nanos: u64,
     },
 
+    /// Link an entity to a namespace knowledge-base entity, or clear the
+    /// link (§3c). Asserted by the caller, never inferred; the handler has
+    /// checked the target is a live entity of the caller namespace's KB.
+    SetEntityKbRef {
+        id: EntityId,
+        kb_ref: Option<EntityId>,
+        at_unix_nanos: u64,
+    },
+
     /// Promote one subject's spelling to the entity's identity tag. The old
     /// tag becomes an alias tag, so the old spelling still resolves.
     RenameEntity {
@@ -634,6 +643,10 @@ pub enum PhaseAck {
         /// the persisted view without a re-read RPC.
         snapshot: Box<Entity>,
     },
+    EntityKbRefSet {
+        id: EntityId,
+        kb_ref: Option<EntityId>,
+    },
     EntityRenamed {
         id: EntityId,
         /// What a read rendered before the rename; `None` when the entity
@@ -779,6 +792,7 @@ impl Phase {
             Self::UpdateEmbedding { .. } => "update_embedding",
             Self::UpdateEntity { .. } => "update_entity",
             Self::RenameEntity { .. } => "rename_entity",
+            Self::SetEntityKbRef { .. } => "set_entity_kb_ref",
             Self::UnmergeEntities { .. } => "unmerge_entities",
             Self::MergeEntities { .. } => "merge_entities",
             Self::ApproveMerge { .. } => "approve_merge",

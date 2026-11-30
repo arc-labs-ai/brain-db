@@ -158,7 +158,27 @@ pub async fn handle_recall(
     // the same resolution as single-space RECALL: `gather_recall` produces a
     // candidate pool, `resolve_gathered` resolves one.
     let gathered = gather_recall(&req, ctx).await?;
-    resolve_gathered(gathered, &req, ctx, recall_started)
+    let mut frame = resolve_gathered(gathered, &req, ctx, recall_started)?;
+    // §5: the KB is a second scope probed beside the space, and the two are
+    // fused by RANK — scores from two scopes are not comparable. The KB's own
+    // read runs as the KB (every key in the namespace may read it), and a
+    // caller already bound to the KB has nothing to add.
+    if req.include_kb && ctx.executor.caller_space != brain_core::SpaceId::KB {
+        let mut kb_ctx = ctx.clone();
+        kb_ctx.executor = kb_ctx
+            .executor
+            .clone()
+            .with_caller_space(brain_core::SpaceId::KB)
+            .with_caller_space_string(String::new());
+        let kb_gathered = gather_recall(&req, &kb_ctx).await?;
+        let kb_frame = resolve_gathered(kb_gathered, &req, &kb_ctx, recall_started)?;
+        frame.memories =
+            merge_recall_pools(vec![std::mem::take(&mut frame.memories), kb_frame.memories]);
+        frame.memories.truncate((req.max_results as usize).max(1));
+        frame.evidence_complete &= kb_frame.evidence_complete;
+        frame.cumulative_count = u32::try_from(frame.memories.len()).unwrap_or(u32::MAX);
+    }
+    Ok(frame)
 }
 
 /// The raw candidate pool a single shard produced for a recall.
@@ -2901,6 +2921,7 @@ mod tests {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            include_kb: false,
         }
     }
 

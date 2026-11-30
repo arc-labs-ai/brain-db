@@ -28,11 +28,11 @@ use crate::entity::ops::{
 use crate::extractor::ops::extractor_drop_declared;
 use crate::recovery::currency::{retier_statement, void_statement, RetierOutcome, VoidOutcome};
 use crate::recovery::phase_bodies::{
-    decode_entity_create, decode_entity_merge, decode_entity_rename, decode_entity_tombstone,
-    decode_entity_unmerge, decode_entity_update, decode_schema_update, decode_session_create,
-    decode_session_delete, decode_space_create, decode_space_delete, decode_statement_create,
-    decode_statement_resolve_conflict, decode_statement_retier, decode_statement_supersede,
-    decode_statement_tombstone, decode_statement_void,
+    decode_entity_create, decode_entity_kb_ref, decode_entity_merge, decode_entity_rename,
+    decode_entity_tombstone, decode_entity_unmerge, decode_entity_update, decode_schema_update,
+    decode_session_create, decode_session_delete, decode_space_create, decode_space_delete,
+    decode_statement_create, decode_statement_resolve_conflict, decode_statement_retier,
+    decode_statement_supersede, decode_statement_tombstone, decode_statement_void,
 };
 use crate::relation::types::{relation_type_drop_one, relation_type_drop_schema_declared};
 use crate::schema::apply::resolve_redeclarations;
@@ -179,6 +179,39 @@ impl MetadataDb {
                         )));
                     }
                 }
+            }
+            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        }
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+
+    /// Replay an `EntityKbRef` body: set (or clear) the entity's knowledge-base
+    /// link, through `entity_set_kb_ref` as the live apply does. Refused, with
+    /// one warning, when the row belongs to another tenant or is gone.
+    pub(super) fn apply_entity_kb_ref(
+        &self,
+        lsn: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
+        let b = decode_entity_kb_ref(body)
+            .map_err(|e| MetadataSinkError::Corruption(format!("entity_kb_ref decode: {e}")))?;
+        let id = EntityId::from(b.id);
+        let wtxn = self.db.begin_write().map_err(transient)?;
+        {
+            let owner = entity_row_owner(&wtxn, id)?;
+            if owner.is_none() || names_another_tenants_row(owner, b.scope()) {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    skipped_id = ?id,
+                    at_unix_nanos = b.at_unix_nanos,
+                    refusal = "entity absent or belongs to another tenant",
+                    "replayed entity kb_ref refused at write time; skipping",
+                );
+            } else {
+                crate::entity::ops::entity_set_kb_ref(&wtxn, id, b.kb_ref.map(EntityId::from))
+                    .map_err(|e| MetadataSinkError::Corruption(format!("entity_kb_ref: {e}")))?;
             }
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
@@ -1808,6 +1841,58 @@ mod tests {
             .unwrap()
             .expect("row persists");
         assert!(got.flags & flags::TOMBSTONED != 0);
+    }
+
+    /// A replayed `kb_ref` link lands on its own tenant's row, is idempotent,
+    /// and is refused (skipped, not fatal) for another tenant's row.
+    #[test]
+    fn entity_kb_ref_replays_for_its_own_tenant_only() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let e = person_entity("Priya Patel");
+        {
+            let wtxn = db.write_txn().unwrap();
+            entity_put_named(
+                &wtxn,
+                &keys(),
+                test_scope(),
+                &e,
+                FIXTURE_SUBJECT,
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let kb = EntityId::new();
+        let body = |issuer: RowScope| {
+            crate::recovery::phase_bodies::encode_entity_kb_ref(
+                &crate::recovery::phase_bodies::EntityKbRefBody {
+                    id: e.id.to_bytes(),
+                    kb_ref: Some(kb.to_bytes()),
+                    namespace_id: issuer.namespace_id,
+                    space_id: issuer.space_id_bytes,
+                    at_unix_nanos: NOW,
+                },
+            )
+        };
+        db.apply_entity_kb_ref(12, &body(other_namespace_scope()))
+            .unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_get(&rtxn, &keys(), e.id).unwrap().unwrap().kb_ref,
+            None
+        );
+        drop(rtxn);
+
+        db.apply_entity_kb_ref(13, &body(test_scope())).unwrap();
+        db.apply_entity_kb_ref(13, &body(test_scope())).unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            entity_get(&rtxn, &keys(), e.id).unwrap().unwrap().kb_ref,
+            Some(kb)
+        );
     }
 
     /// The whole lane in one record: a tombstone naming an entity the write

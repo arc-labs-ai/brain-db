@@ -794,6 +794,7 @@ mod tests {
                 predicate: "acme:budget_owner".into(),
             }),
             claims_cursor: Vec::new(),
+            include_kb: false,
         }));
     }
 
@@ -1258,6 +1259,7 @@ mod tests {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            include_kb: false,
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 
@@ -1546,6 +1548,7 @@ mod tests {
                 attributes_blob: Vec::new(),
                 request_id: sample_uuid(2),
                 act_as: sel(),
+                kb_ref: None,
             }),
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id: sample_uuid(1),

@@ -352,6 +352,11 @@ pub async fn handle_entity_update(
         });
     }
 
+    let kb_ref = req.kb_ref.map(EntityId::from);
+    if let Some(target) = kb_ref {
+        check_kb_ref_target(ctx, target)?;
+    }
+
     let real_writer = real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
@@ -368,12 +373,24 @@ pub async fn handle_entity_update(
         attributes_blob: req.attributes_blob.clone(),
         at_unix_nanos: now,
     };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
+    // The link goes first, so the update's snapshot renders it.
+    let phases = match kb_ref {
+        Some(kb_ref) => vec![
+            Phase::SetEntityKbRef {
+                id,
+                kb_ref: Some(kb_ref),
+                at_unix_nanos: now,
+            },
+            phase,
+        ],
+        None => vec![phase],
+    };
+    let write = Write::from_phases(write_id, ctx.executor.caller_space, phases)
         .with_namespace(ctx.executor.caller_namespace)
         .with_request_hash(request_hash);
     let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    let after = match ack.single_phase() {
-        PhaseAck::EntityUpdated { snapshot, .. } => (**snapshot).clone(),
+    let after = match ack.phase_acks.last() {
+        Some(PhaseAck::EntityUpdated { snapshot, .. }) => (**snapshot).clone(),
         other => {
             return Err(OpError::PermanentFault(format!(
                 "unexpected phase ack for ENTITY_UPDATE: {other:?}"
@@ -834,6 +851,34 @@ fn hash_entity_merge_request(req: &EntityMergeRequest) -> [u8; 32] {
 /// BLAKE3 over the canonical ENTITY_UPDATE request fields. Excludes
 /// `request_id` (cache key). Aliases hash in order — reordering is a
 /// distinct request.
+/// A `kb_ref` must name a live entity of the caller namespace's knowledge
+/// base (§3c), and the KB itself links to nothing: spaces reconcile to the
+/// KB, the KB does not point at itself.
+fn check_kb_ref_target(ctx: &OpsContext, target: EntityId) -> Result<(), OpError> {
+    if ctx.executor.caller_space == brain_core::SpaceId::KB {
+        return Err(OpError::InvalidRequest(
+            "kb_ref: a knowledge-base entity is the canonical one and links to nothing".into(),
+        ));
+    }
+    let kb = ctx
+        .executor
+        .stores
+        .space(ctx.executor.caller_namespace, brain_core::SpaceId::KB)?;
+    let rtxn = kb
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("kb read_txn: {e}")))?;
+    let live = brain_metadata::entity::ops::entity_identity_get(&rtxn, target)
+        .map_err(OpError::from)?
+        .is_some_and(|row| !row.is_tombstoned());
+    if live {
+        Ok(())
+    } else {
+        Err(OpError::InvalidRequest(format!(
+            "kb_ref {target:?} is not a live entity of this namespace's knowledge base"
+        )))
+    }
+}
+
 fn hash_entity_update_request(req: &EntityUpdateRequest, id: EntityId) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"entity_update:");
@@ -847,6 +892,10 @@ fn hash_entity_update_request(req: &EntityUpdateRequest, id: EntityId) -> [u8; 3
     }
     h.update(b"\0");
     h.update(&req.attributes_blob);
+    if let Some(kb_ref) = req.kb_ref {
+        h.update(b"\0kb_ref:");
+        h.update(&kb_ref);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -1358,6 +1407,7 @@ fn entity_to_view(e: &Entity) -> EntityView {
         merged_into,
         embedding_version: e.embedding_version,
         flags: e.flags,
+        kb_ref: e.kb_ref.map(|id| id.to_bytes()).unwrap_or([0u8; 16]),
     }
 }
 

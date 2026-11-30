@@ -103,6 +103,7 @@ impl MetadataSink for MetadataDb {
                     WalRecordKind::EntityRename => self.apply_entity_rename(lsn, &record.body),
                     WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, &record.body),
                     WalRecordKind::EntityUnmerge => self.apply_entity_unmerge(lsn, &record.body),
+                    WalRecordKind::EntityKbRef => self.apply_entity_kb_ref(lsn, &record.body),
                     WalRecordKind::EntityTombstone => {
                         self.apply_entity_tombstone(lsn, &record.body)
                     }

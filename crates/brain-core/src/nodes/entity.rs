@@ -148,6 +148,8 @@ impl EntityType {
 /// - `embedding_version` — bumped on canonical_name change so the
 ///   embedding worker can detect stale vectors.
 /// - `flags` — bitfield.
+/// - `kb_ref` — the namespace knowledge-base entity this one is the same
+///   thing as (§3c). Asserted, never inferred; `None` when unlinked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entity {
     pub id: EntityId,
@@ -162,6 +164,8 @@ pub struct Entity {
     pub merged_into: Option<EntityId>,
     pub embedding_version: u32,
     pub flags: u32,
+    #[serde(default)]
+    pub kb_ref: Option<EntityId>,
 }
 
 impl Entity {
@@ -189,6 +193,7 @@ impl Entity {
             merged_into: None,
             embedding_version: 0,
             flags: 0,
+            kb_ref: None,
         }
     }
 

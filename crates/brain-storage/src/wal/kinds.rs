@@ -55,6 +55,9 @@ pub enum WalRecordKind {
     EntityRename = 0x14,
     /// 0x15 — reverse of a prior merge.
     EntityUnmerge = 0x15,
+    /// 0x16 — an entity linked to (or unlinked from) a namespace
+    /// knowledge-base entity, its `kb_ref` (§3c).
+    EntityKbRef = 0x16,
     /// 0x20 — statement creation.
     StatementCreate = 0x20,
     /// 0x21 — supersession of an existing statement.
@@ -136,6 +139,7 @@ impl WalRecordKind {
             0x13 => Self::EntityTombstone,
             0x14 => Self::EntityRename,
             0x15 => Self::EntityUnmerge,
+            0x16 => Self::EntityKbRef,
             0x20 => Self::StatementCreate,
             0x21 => Self::StatementSupersede,
             0x22 => Self::StatementTombstone,
@@ -197,6 +201,7 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::EntityTombstone,
     WalRecordKind::EntityRename,
     WalRecordKind::EntityUnmerge,
+    WalRecordKind::EntityKbRef,
     WalRecordKind::StatementCreate,
     WalRecordKind::StatementSupersede,
     WalRecordKind::StatementTombstone,
@@ -247,6 +252,7 @@ mod tests {
         assert_eq!(WalRecordKind::EntityTombstone.as_u8(), 0x13);
         assert_eq!(WalRecordKind::EntityRename.as_u8(), 0x14);
         assert_eq!(WalRecordKind::EntityUnmerge.as_u8(), 0x15);
+        assert_eq!(WalRecordKind::EntityKbRef.as_u8(), 0x16);
         assert_eq!(WalRecordKind::StatementCreate.as_u8(), 0x20);
         assert_eq!(WalRecordKind::StatementSupersede.as_u8(), 0x21);
         assert_eq!(WalRecordKind::StatementTombstone.as_u8(), 0x22);
@@ -279,8 +285,8 @@ mod tests {
     fn from_u8_rejects_reserved_and_unknown() {
         assert_eq!(WalRecordKind::from_u8(0), None); // reserved
         assert_eq!(WalRecordKind::from_u8(5), None); // gap in the substrate block
-                                                     // Gaps inside the opaque-body block (entity 0x16..=0x1F, etc.).
-        assert_eq!(WalRecordKind::from_u8(0x16), None);
+                                                     // Gaps inside the opaque-body block (entity 0x17..=0x1F, etc.).
+        assert_eq!(WalRecordKind::from_u8(0x17), None);
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
@@ -296,8 +302,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            37,
-            "14 substrate + 18 opaque-body + 4 registry + 1 memory-lifecycle = 37 kinds"
+            38,
+            "14 substrate + 19 opaque-body + 4 registry + 1 memory-lifecycle = 38 kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(

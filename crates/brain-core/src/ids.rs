@@ -55,6 +55,11 @@ impl SpaceId {
     ///   clone)
     pub const NIL: Self = Self(Uuid::nil());
 
+    /// The namespace knowledge base (§1, §3c): the one space every key in a
+    /// namespace may read, and only a `KB_WRITE` credential may write. It is
+    /// the nil id, held at the reserved ordinal 0 under `ns/<id>/kb/`.
+    pub const KB: Self = Self::NIL;
+
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::now_v7())

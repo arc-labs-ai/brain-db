@@ -222,6 +222,7 @@ async fn recall_ids_as(
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        include_kb: false,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(
@@ -1434,6 +1435,7 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
                 attributes_blob: Vec::new(),
                 request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_a(),
+                kb_ref: None,
             }),
         ),
         (
@@ -1446,6 +1448,7 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
                 attributes_blob: Vec::new(),
                 request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_b(),
+                kb_ref: None,
             }),
         ),
         (

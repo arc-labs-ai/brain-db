@@ -1058,6 +1058,7 @@ fn recall_body(cue: &str) -> RequestBody {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        include_kb: false,
     })
 }
 

@@ -287,6 +287,13 @@ pub struct RecallRequest {
     /// merged. See `spec/05_operations/03_read_pipeline.md` §"Recall scope".
     #[serde(default)]
     pub scope: RecallScopeWire,
+    /// Also search the namespace knowledge base (§5): its candidates are
+    /// fused with the space's by rank, never by score. Every key in the
+    /// namespace may read the KB; `false` (the default) reads the space alone,
+    /// and is omitted on the wire.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_kb: bool,
     /// The shape the caller asks the answer to take (§5a's `want`).
     ///
     /// Honoured, refused, or displaced by the truth state with the state

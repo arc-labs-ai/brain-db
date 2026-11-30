@@ -206,6 +206,7 @@ async fn entity_create_get_update_rename_lifecycle() {
             attributes_blob: b"bio=astronaut".to_vec(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
+            kb_ref: None,
         }),
     )
     .await;
@@ -234,6 +235,7 @@ async fn entity_create_get_update_rename_lifecycle() {
             attributes_blob: Vec::new(),
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
+            kb_ref: None,
         }),
     )
     .await;

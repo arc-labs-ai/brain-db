@@ -490,6 +490,7 @@ pub fn dispatch(
         Phase::RenameEntity { .. } => {
             entity::apply_rename_entity(wtxn, required(store, phase)?, phase, write)
         }
+        Phase::SetEntityKbRef { .. } => entity::apply_set_entity_kb_ref(wtxn, phase, write),
         Phase::UnmergeEntities { .. } => entity::apply_unmerge_entities(wtxn, phase, write),
         Phase::MergeEntities { .. } => entity::apply_merge_entities(wtxn, phase, write),
         Phase::ApproveMerge { .. } => entity::apply_approve_merge(wtxn, phase, write),

@@ -62,11 +62,24 @@ pub mod permissions {
     /// every world-time read, so a key that can store a memory must not be
     /// able to make a higher-tier claim unreportable.
     pub const RESOLVE: u32 = 1 << 8;
+    /// May write the namespace knowledge base (§1). Only a key bound to the
+    /// KB uses it, and its writes are `Curated`. In no bundle, and never
+    /// delegated: a delegated write is `Observed`, which is not what a
+    /// curator vouches for.
+    pub const KB_WRITE: u32 = 1 << 9;
 
     /// Every capability bit this engine defines. A bitfield carrying
     /// anything outside this mask names a capability that does not exist.
-    pub const ALL: u32 =
-        ENCODE | RECALL | FORGET | LINK | SCHEMA_UPLOAD | ADMIN | ACT_AS | LLM_CREDENTIAL | RESOLVE;
+    pub const ALL: u32 = ENCODE
+        | RECALL
+        | FORGET
+        | LINK
+        | SCHEMA_UPLOAD
+        | ADMIN
+        | ACT_AS
+        | LLM_CREDENTIAL
+        | RESOLVE
+        | KB_WRITE;
 
     /// Common bundles. A standard space gets read + write + link.
     pub const STANDARD_SPACE: u32 = ENCODE | RECALL | FORGET | LINK;
@@ -85,7 +98,7 @@ pub mod permissions {
     /// itself a credential its delegator never authorized. [`ACT_AS`] is the
     /// right to delegate, so a delegate holding it re-delegates.
     /// [`LLM_CREDENTIAL`] replaces the credential the namespace pays with.
-    pub const NON_DELEGABLE: u32 = ADMIN | ACT_AS | LLM_CREDENTIAL;
+    pub const NON_DELEGABLE: u32 = ADMIN | ACT_AS | LLM_CREDENTIAL | KB_WRITE;
 
     /// Bits that may survive a delegation hop, subject to the delegator
     /// holding them and the delegation naming them.
@@ -358,6 +371,15 @@ mod permission_gate_tests {
     /// The gate is taken against the maximum tier in the contest, so an
     /// `ENCODE` key cannot resolve in favour of its own `Observed` claim
     /// against a `Curated` one.
+    /// `KB_WRITE` is in no bundle and never survives a delegation hop.
+    #[test]
+    fn kb_write_is_unbundled_and_non_delegable() {
+        use super::permissions::{delegated_permissions, ALL, FULL, KB_WRITE, STANDARD_SPACE};
+        assert_eq!(FULL & KB_WRITE, 0);
+        assert_eq!(STANDARD_SPACE & KB_WRITE, 0);
+        assert_eq!(delegated_permissions(ALL, ALL) & KB_WRITE, 0);
+    }
+
     #[test]
     fn defeating_a_curated_claim_requires_curated() {
         assert!(!bits::may_move_currency(

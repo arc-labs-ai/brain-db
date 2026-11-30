@@ -22,6 +22,7 @@
 //! | `EntityMerge`        | [`EntityMergeBody`]        |
 //! | `EntityUnmerge`      | [`EntityUnmergeBody`]      |
 //! | `EntityTombstone`    | [`EntityTombstoneBody`]    |
+//! | `EntityKbRef`        | [`EntityKbRefBody`]        |
 //! | `StatementCreate`    | [`StatementCreateBody`]    |
 //! | `StatementSupersede` | [`StatementSupersedeBody`] |
 //! | `StatementTombstone` | [`StatementTombstoneBody`] |
@@ -285,6 +286,28 @@ pub struct EntityTombstoneBody {
 
 impl EntityTombstoneBody {
     /// The tenant the tombstone was issued by.
+    #[must_use]
+    pub fn scope(&self) -> crate::tables::scope::RowScope {
+        crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
+    }
+}
+
+/// `EntityKbRef` (0x16) body: an entity's link to a namespace
+/// knowledge-base entity (§3c) set, or cleared when `kb_ref` is `None`.
+///
+/// `(namespace_id, space_id)` is the scope the write ran under; replay
+/// links the row only when the row it names belongs to that scope.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EntityKbRefBody {
+    pub id: [u8; 16],
+    pub kb_ref: Option<[u8; 16]>,
+    pub namespace_id: u32,
+    pub space_id: [u8; 16],
+    pub at_unix_nanos: u64,
+}
+
+impl EntityKbRefBody {
+    /// The tenant the link was asserted by.
     #[must_use]
     pub fn scope(&self) -> crate::tables::scope::RowScope {
         crate::tables::scope::RowScope::from_bytes(self.namespace_id, self.space_id)
@@ -721,6 +744,7 @@ body_codec!(
     EntityTombstoneBody
 );
 body_codec!(encode_entity_rename, decode_entity_rename, EntityRenameBody);
+body_codec!(encode_entity_kb_ref, decode_entity_kb_ref, EntityKbRefBody);
 body_codec!(
     encode_entity_unmerge,
     decode_entity_unmerge,
@@ -863,6 +887,21 @@ mod tests {
         let got = decode_entity_update(&bytes).unwrap();
         assert_eq!(got, body);
         assert_eq!(got.mention.spelling, "Priya Patel");
+    }
+
+    #[test]
+    fn entity_kb_ref_body_round_trips() {
+        for kb_ref in [Some([0x0B; 16]), None] {
+            let body = EntityKbRefBody {
+                id: [0x0A; 16],
+                kb_ref,
+                namespace_id: 3,
+                space_id: [0x0C; 16],
+                at_unix_nanos: 9,
+            };
+            let got = decode_entity_kb_ref(&encode_entity_kb_ref(&body)).unwrap();
+            assert_eq!(got, body);
+        }
     }
 
     #[test]

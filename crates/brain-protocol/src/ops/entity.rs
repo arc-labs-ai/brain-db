@@ -71,6 +71,16 @@ pub struct EntityUpdateRequest {
     /// tenant's entity id reads as `NotFound`, never across the boundary.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
+    /// Point this entity at a namespace knowledge-base entity (§3c): the
+    /// canonical name for this thing in this namespace. Asserted, never
+    /// inferred. `None` (omitted on the wire) leaves any existing link as it
+    /// is; the target must be a live entity of the caller's own KB.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::codec::cbor::opt_byte_array16"
+    )]
+    #[serde(default)]
+    pub kb_ref: Option<WireUuid>,
 }
 
 /// `ENTITY_RENAME` (0x0133).
@@ -265,6 +275,7 @@ mod tests {
             merged_into: [0; 16],
             embedding_version: 1,
             flags: 0,
+            kb_ref: [0u8; 16],
         };
         // Non-empty audit trail: A → B → survivor.
         resp_round_trip(ResponseBody::EntityGet(EntityGetResponse {
@@ -311,6 +322,10 @@ pub struct EntityView {
     pub merged_into: WireUuid,
     pub embedding_version: u32,
     pub flags: u32,
+    /// The knowledge-base entity this one is linked to (§3c); `[0; 16]` when
+    /// unlinked, as `merged_into`.
+    #[serde(with = "serde_bytes", default)]
+    pub kb_ref: WireUuid,
 }
 
 /// Reply to `ENTITY_CREATE`.

@@ -636,6 +636,11 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
             .is_err(),
         "an Active space is evicted, not offloaded"
     );
+    let refused = handle
+        .space_residency(namespace, brain_core::SpaceId::KB.into(), true)
+        .await
+        .expect_err("the knowledge base is never offloaded");
+    assert!(refused.to_string().contains("knowledge base"), "{refused}");
     assert_eq!(
         handle
             .space_residency(namespace, inactive, true)

@@ -317,6 +317,7 @@ impl EntityMetadata {
             merged_into: self.merged_into(),
             embedding_version: self.embedding_version,
             flags: self.flags,
+            kb_ref: self.kb_ref(),
         }
     }
 }

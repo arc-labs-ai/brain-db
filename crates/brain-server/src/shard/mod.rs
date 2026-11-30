@@ -2542,6 +2542,11 @@ impl Shard {
         offload: bool,
     ) -> Result<brain_metadata::tables::space::SpaceActivity, String> {
         use brain_metadata::tables::space::SpaceActivity;
+        // The knowledge base is resident while its namespace is (§2): it is
+        // never evicted, so it is never Inactive, and never offloaded.
+        if space == <[u8; 16]>::from(brain_core::SpaceId::KB) {
+            return Err("the namespace knowledge base is never offloaded: refused".into());
+        }
         let stores = &self.ops.executor.stores;
         let ns_db = stores.namespace(namespace).map_err(|e| e.to_string())?;
         let current = {

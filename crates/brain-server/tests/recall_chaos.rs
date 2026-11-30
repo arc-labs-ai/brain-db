@@ -170,6 +170,7 @@ fn recall_request() -> RecallRequest {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        include_kb: false,
     }
 }
 

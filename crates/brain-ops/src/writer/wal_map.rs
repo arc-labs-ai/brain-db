@@ -54,13 +54,14 @@
 
 use brain_core::{EdgeOrigin, NodeRef};
 use brain_metadata::recovery::phase_bodies::{
-    encode_entity_create, encode_entity_merge, encode_entity_rename, encode_entity_tombstone,
-    encode_entity_unmerge, encode_entity_update, encode_schema_update, encode_session_create,
-    encode_session_delete, encode_space_create, encode_space_delete, encode_statement_create,
-    encode_statement_supersede, encode_statement_tombstone, EntityCreateBody, EntityMergeBody,
-    EntityRenameBody, EntityTombstoneBody, EntityUnmergeBody, EntityUpdateBody, MentionBody,
-    SchemaDropTargetBody, SchemaUpdateBody, SessionCreateBody, SessionDeleteBody, SpaceCreateBody,
-    SpaceDeleteBody, StatementCreateBody, StatementSupersedeBody, StatementTombstoneBody,
+    encode_entity_create, encode_entity_kb_ref, encode_entity_merge, encode_entity_rename,
+    encode_entity_tombstone, encode_entity_unmerge, encode_entity_update, encode_schema_update,
+    encode_session_create, encode_session_delete, encode_space_create, encode_space_delete,
+    encode_statement_create, encode_statement_supersede, encode_statement_tombstone,
+    EntityCreateBody, EntityKbRefBody, EntityMergeBody, EntityRenameBody, EntityTombstoneBody,
+    EntityUnmergeBody, EntityUpdateBody, MentionBody, SchemaDropTargetBody, SchemaUpdateBody,
+    SessionCreateBody, SessionDeleteBody, SpaceCreateBody, SpaceDeleteBody, StatementCreateBody,
+    StatementSupersedeBody, StatementTombstoneBody,
 };
 use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::statement::{metadata_from_statement, EvidenceEntryRow};
@@ -686,6 +687,27 @@ fn non_relation_phase_to_wal_payload(
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::EntityRename,
+                write.space_id,
+                body,
+            )))
+        }
+
+        // An entity's knowledge-base link rides the PhaseBody envelope;
+        // recovery replays it through `entity_set_kb_ref`.
+        Phase::SetEntityKbRef {
+            id,
+            kb_ref,
+            at_unix_nanos,
+        } => {
+            let body = encode_entity_kb_ref(&EntityKbRefBody {
+                id: id.to_bytes(),
+                kb_ref: kb_ref.map(brain_core::EntityId::to_bytes),
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+                at_unix_nanos: *at_unix_nanos,
+            });
+            Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
+                WalRecordKind::EntityKbRef,
                 write.space_id,
                 body,
             )))

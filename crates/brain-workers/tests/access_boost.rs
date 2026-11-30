@@ -406,6 +406,7 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             want: None,
             resolved_cell: None,
             claims_cursor: Vec::new(),
+            include_kb: false,
         };
         let outcome = dispatch(
             RequestBody::Recall(recall),

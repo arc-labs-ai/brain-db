@@ -62,6 +62,13 @@ pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
 /// the snapshot set and rebuilt from rows when absent or damaged.
 pub const GRAPH_HNSW_FILE: &str = "graph.hnsw";
 
+/// The ordinal reserved for a namespace's knowledge base.
+pub const KB_SPACE_ORD: SpaceOrd = 0;
+
+/// `kb/` — the namespace knowledge base's directory (§2): the same file set
+/// as a space, under the reserved ordinal.
+pub const KB_DIR: &str = "kb";
+
 /// `archive/` — a space's archived rows (§2): its authoritative row store
 /// while the space is Offloaded. Ciphertext under the same data keys, not
 /// indexed, and restored by moving it back.
@@ -264,8 +271,13 @@ impl NamespacePaths {
     /// The typed paths owned by one of this namespace's spaces.
     #[must_use]
     pub fn space(&self, ord: SpaceOrd) -> SpacePaths {
+        let dir = if ord == KB_SPACE_ORD {
+            KB_DIR.to_owned()
+        } else {
+            ord.to_string()
+        };
         SpacePaths {
-            root: self.root.join(ord.to_string()),
+            root: self.root.join(dir),
         }
     }
 }
@@ -437,6 +449,14 @@ pub fn ensure_namespace_dirs(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    /// Ordinal 0 is the namespace knowledge base, under `kb/` (§2).
+    #[test]
+    fn the_reserved_ordinal_is_the_kb_directory() {
+        let ns = NamespacePaths::at("/data/s", brain_core::NamespaceId::from(4));
+        assert_eq!(ns.space(KB_SPACE_ORD).root(), Path::new("/data/s/ns/4/kb"));
+        assert_eq!(ns.space(1).root(), Path::new("/data/s/ns/4/1"));
+    }
 
     #[test]
     fn shard_paths_join_correctly() {

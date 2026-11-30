@@ -49,6 +49,11 @@ struct MintBody {
     /// 32 hex chars = 16 bytes; mutually exclusive with `space`.
     #[serde(default)]
     space_id_hex: Option<String>,
+    /// Bind the key to the namespace knowledge base (§1) instead of a space.
+    /// Exclusive with `space` / `space_id_hex`. With `KB_WRITE` it is the
+    /// curator's key and writes `Curated`; without it, it reads the KB.
+    #[serde(default)]
+    kb: bool,
     /// Schema namespace ("acme", "brain", …).
     namespace: String,
     /// Either a list of named permissions or a raw `u32` bitfield.
@@ -95,6 +100,7 @@ impl PermissionsSpec {
                         "ACT_AS" => bits::ACT_AS,
                         "LLM_CREDENTIAL" => bits::LLM_CREDENTIAL,
                         "RESOLVE" => bits::RESOLVE,
+                        "KB_WRITE" => bits::KB_WRITE,
                         "STANDARD_SPACE" => bits::STANDARD_SPACE,
                         "READ_ONLY" => bits::READ_ONLY,
                         "READ_WRITE" => bits::READ_WRITE,
@@ -188,17 +194,13 @@ async fn mint(
         },
         None => [0u8; 16],
     };
-    let space_id = match resolve_space_id(
-        &parsed.namespace,
-        parsed.space.as_deref(),
-        parsed.space_id_hex.as_deref(),
-    ) {
-        Ok(b) => b,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
-    };
     let permissions = match parsed.permissions.resolve() {
         Ok(b) => b,
         Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
+    };
+    let space_id = match key_space(&parsed, permissions) {
+        Ok(b) => b,
+        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &msg)),
     };
     // `may_act` is only meaningful under the ACT_AS grant. Reject the two
     // incoherent shapes: a `may_act` list without ACT_AS (the allowlist
@@ -362,6 +364,30 @@ fn parse_16(s: &str) -> Result<[u8; 16], String> {
     decode_hex_bytes::<16>(s).map_err(|msg| msg + "\n")
 }
 
+/// The space a minted key is bound to: a named space, or — with `kb` — the
+/// namespace knowledge base (§1). `KB_WRITE` writes the KB, so only a key
+/// bound to it may hold it.
+fn key_space(parsed: &MintBody, permissions: u32) -> Result<[u8; 16], String> {
+    if !parsed.kb {
+        if permissions & bits::KB_WRITE != 0 {
+            return Err(
+                "KB_WRITE is granted only to a key bound to the knowledge base (kb: true)\n".into(),
+            );
+        }
+        return resolve_space_id(
+            &parsed.namespace,
+            parsed.space.as_deref(),
+            parsed.space_id_hex.as_deref(),
+        );
+    }
+    if parsed.space.is_some() || parsed.space_id_hex.is_some() {
+        return Err(
+            "kb conflicts with space / space_id_hex: a key names one or the other\n".into(),
+        );
+    }
+    Ok(brain_core::SpaceId::KB.into())
+}
+
 fn resolve_space_id(
     namespace: &str,
     space: Option<&str>,
@@ -494,7 +520,26 @@ mod tests {
         ("ACT_AS", bits::ACT_AS),
         ("LLM_CREDENTIAL", bits::LLM_CREDENTIAL),
         ("RESOLVE", bits::RESOLVE),
+        ("KB_WRITE", bits::KB_WRITE),
     ];
+
+    fn mint(json: &str) -> MintBody {
+        serde_json::from_str(json).expect("mint body")
+    }
+
+    /// `kb: true` binds a key to the knowledge base; `KB_WRITE` needs it, and
+    /// naming a space beside it is refused.
+    #[test]
+    fn a_kb_key_binds_to_the_knowledge_base_and_only_it_holds_kb_write() {
+        let kb = mint(r#"{"namespace":"acme","permissions":["KB_WRITE"],"kb":true}"#);
+        assert_eq!(key_space(&kb, bits::KB_WRITE), Ok([0u8; 16]));
+        let stray = mint(r#"{"namespace":"acme","space":"s1","permissions":["KB_WRITE"]}"#);
+        assert!(key_space(&stray, bits::KB_WRITE).is_err());
+        let both = mint(r#"{"namespace":"acme","space":"s1","permissions":["RECALL"],"kb":true}"#);
+        assert!(key_space(&both, bits::RECALL).is_err());
+        let plain = mint(r#"{"namespace":"acme","space":"s1","permissions":["RECALL"]}"#);
+        assert_ne!(key_space(&plain, bits::RECALL), Ok([0u8; 16]));
+    }
 
     #[test]
     fn every_named_permission_resolves_to_its_bit() {

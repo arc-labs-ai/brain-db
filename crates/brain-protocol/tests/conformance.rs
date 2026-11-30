@@ -573,6 +573,7 @@ fn sample_entity_view() -> EntityView {
         merged_into: [0u8; 16],
         embedding_version: 1,
         flags: 0,
+        kb_ref: [0u8; 16],
     }
 }
 
@@ -1220,6 +1221,7 @@ fn corpus() -> Vec<Case> {
             predicate: "acme:sky_color".into(),
         }),
         claims_cursor: Vec::new(),
+        include_kb: false,
     };
     cases.push(req_case(
         "req_recall",
@@ -1251,6 +1253,7 @@ fn corpus() -> Vec<Case> {
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
+        include_kb: false,
     };
     cases.push(req_case(
         "req_recall_act_as",
@@ -2448,6 +2451,7 @@ fn corpus() -> Vec<Case> {
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
         request_id: RID,
         act_as: None,
+        kb_ref: None,
     };
     cases.push(req_case(
         "req_entity_update",
@@ -2611,6 +2615,7 @@ fn corpus() -> Vec<Case> {
         merged_into: [0u8; 16],
         embedding_version: 5,
         flags: 0,
+        kb_ref: [0u8; 16],
     };
     let entity_update_resp = EntityUpdateResponse {
         entity: entity_after_update,
@@ -2646,6 +2651,7 @@ fn corpus() -> Vec<Case> {
         merged_into: [0u8; 16],
         embedding_version: 6,
         flags: 0,
+        kb_ref: [0u8; 16],
     };
     let entity_rename_resp = EntityRenameResponse {
         entity: entity_after_rename,
@@ -2728,6 +2734,7 @@ fn corpus() -> Vec<Case> {
         embedding_version: 3,
         // TOMBSTONED | MERGED — the only non-zero `flags` in the corpus.
         flags: 3,
+        kb_ref: [0u8; 16],
     };
     let entity_get_merged_resp = EntityGetResponse {
         entity: entity_merged_away,

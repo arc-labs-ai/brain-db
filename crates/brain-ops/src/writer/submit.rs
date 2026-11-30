@@ -1208,6 +1208,7 @@ fn phase_to_envelope(
         | Phase::UpsertSchema { .. }
         | Phase::Supersede { .. }
         | Phase::UpdateEntity { .. }
+        | Phase::SetEntityKbRef { .. }
         | Phase::RenameEntity { .. }
         | Phase::UnmergeEntities { .. }
         | Phase::MergeEntities { .. }
