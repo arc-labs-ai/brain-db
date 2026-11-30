@@ -1,6 +1,7 @@
 # Build artefacts — rebuilt fresh inside the image.
 target/
 **/target/
+target-linux/
 
 # VCS metadata — bloats build context, never needed at build time.
 .git/
