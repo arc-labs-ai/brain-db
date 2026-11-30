@@ -16,10 +16,8 @@
 //!
 //! - [`extractor`] — `LlmExtractor`, `LlmExtractorInner`,
 //!   `BuildRequestStats`, and the `Extractor` trait impl.
-//! - [`cache`] — idempotency cache helpers over `LlmCacheDb`.
 //! - [`validation`] — JSON-schema validation helper.
 
-pub mod cache;
 pub mod extractor;
 pub mod validation;
 

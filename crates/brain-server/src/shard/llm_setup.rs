@@ -1,15 +1,14 @@
 //! LLM-tier startup wiring for the per-shard executor: credential
-//! resolution and the per-shard `llm_cache.redb`.
+//! resolution and the route to each space's `llm_cache.redb`.
 //!
 //! Builds the `MaterializeDeps` slots:
 //!
 //! - A [`StoreCredentialResolver`] over Brain's own credential store, which
 //!   is how every namespace gets a serving credential. A deployment holds no
 //!   key of its own, so there is nothing else to consult.
-//! - `<shard_dir>/llm_cache.redb` via [`LlmCacheDb::open`]. HyPE is
-//!   mandatory and needs this cache, so the shard spawn path treats a `None`
-//!   cache as fatal; the slot is only `None` transiently while the warning
-//!   is surfaced.
+//! - The shard's space stores, each of which opened its own
+//!   `<space>/llm_cache.redb` beside its rows; a stage finds a memory's cache
+//!   through the memory's store.
 //!
 //! ## No key at boot
 //!
@@ -18,14 +17,11 @@
 //! immediately; the model derivation stages report per write that the
 //! namespace has no credential until a tenant registers one.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use brain_extractors::{ClassifierModel, EntityDisambiguator, MaterializeDeps};
 use brain_llm::LlmCredentialResolver;
-use brain_metadata::LlmCacheDb;
 use brain_workers::GlommioClassifierOffload;
-use parking_lot::Mutex;
 
 use super::credential_resolver::StoreCredentialResolver;
 use super::LlmSpawnConfig;
@@ -43,7 +39,7 @@ pub struct LlmDeps {
     /// without one, which degrades the model derivation stages with a
     /// per-write reason rather than failing the shard.
     pub resolver: Option<Arc<dyn LlmCredentialResolver>>,
-    pub cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    pub cache: Option<Arc<dyn brain_metadata::SpaceStoreOf>>,
     /// Optional partial-match disambiguator. Resolves its credential per
     /// namespace like every other model-backed stage, so the second-opinion
     /// call bills the tenant whose entities it is judging.
@@ -96,7 +92,10 @@ impl LlmDeps {
 /// credential does not name one. The `BRAIN__LLM__MODEL` env override has
 /// already folded into that config field at load time, so this module never
 /// reads the environment directly.
-pub fn build_llm_deps(shard_dir: &Path, llm_cfg: &LlmSpawnConfig) -> LlmDeps {
+pub fn build_llm_deps(
+    stores: brain_planner::executor::context::NamespaceStores,
+    llm_cfg: &LlmSpawnConfig,
+) -> LlmDeps {
     let resolver = build_credential_resolver(llm_cfg);
     // The disambiguator resolves per namespace, so it exists exactly when
     // credential resolution does.
@@ -105,7 +104,7 @@ pub fn build_llm_deps(shard_dir: &Path, llm_cfg: &LlmSpawnConfig) -> LlmDeps {
         .map(|r| Arc::new(EntityDisambiguator::new(r)));
     LlmDeps {
         resolver,
-        cache: open_cache(shard_dir),
+        cache: Some(Arc::new(stores)),
         disambiguator,
         max_tokens: llm_cfg.extractor_max_tokens,
     }
@@ -127,60 +126,6 @@ fn build_credential_resolver(llm_cfg: &LlmSpawnConfig) -> Option<Arc<dyn LlmCred
     Some(Arc::new(StoreCredentialResolver::new(credentials)) as Arc<dyn LlmCredentialResolver>)
 }
 
-fn open_cache(shard_dir: &Path) -> Option<Arc<Mutex<LlmCacheDb>>> {
-    let path = shard_dir.join("llm_cache.redb");
-    match LlmCacheDb::open(&path) {
-        Ok(db) => Some(Arc::new(Mutex::new(db))),
-        Err(e) => {
-            // redb uses POSIX flock; the most common cause of a failed
-            // open at server startup is another brain-server process
-            // already holding it. Spell that out so operators know what
-            // to do — the warn alone left users grep-ing.
-            let text = e.to_string();
-            let hint =
-                if text.contains("Database already open") || text.contains("Cannot acquire lock") {
-                    Some(format!(
-                        "another process holds the redb lock — check `fuser {p}` or \
-                     `pgrep -fl brain-server`",
-                        p = path.display()
-                    ))
-                } else if text.contains("type mismatch") || text.contains("TableTypeMismatch") {
-                    // A cache written before BYOK. The key gained a credential
-                    // scope, so redb's signature check refuses the old table —
-                    // deliberately, rather than serving one tenant's paid
-                    // completion to another.
-                    //
-                    // Worth naming, because this one is fatal and looks like a
-                    // crash: the shard spawn path treats a `None` cache as
-                    // unrecoverable (HyPE is mandatory and needs it), so the whole
-                    // server fails to start. Without this line an operator sees
-                    // "failed to spawn shard" and a redb type error, and nothing
-                    // connecting either to an upgrade they just performed.
-                    //
-                    // The file is a cache. Deleting it costs re-paying for
-                    // completions, not data.
-                    Some(format!(
-                        "this cache predates BYOK and cannot be upgraded in place — \
-                     the cache key gained a credential scope. Delete it and \
-                     restart: `rm {p}`. It is a cache; the only cost is \
-                     re-requesting completions that were cached.",
-                        p = path.display()
-                    ))
-                } else {
-                    None
-                };
-            tracing::warn!(
-                target: "brain_server::shard::llm_setup",
-                path = %path.display(),
-                error = %e,
-                hint = hint.as_deref().unwrap_or(""),
-                "failed to open llm_cache.redb; LLM extractors will skip caching on this shard",
-            );
-            None
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -198,43 +143,16 @@ mod tests {
     }
 
     #[test]
-    fn open_cache_creates_redb_at_shard_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = open_cache(dir.path()).expect("cache opened");
-        // Round-trip a row to confirm the standard tables are present.
-        let mut db = cache.lock();
-        let wtxn = db.write_txn().expect("write_txn");
-        {
-            let _ = wtxn
-                .open_table(brain_metadata::llm_cache::LLM_RESPONSES_TABLE)
-                .expect("responses table");
-        }
-        wtxn.commit().unwrap();
-        assert!(dir.path().join("llm_cache.redb").exists());
-    }
-
-    #[test]
-    fn open_cache_returns_none_when_directory_unwritable() {
-        // Point at a path under a regular file — opening a redb
-        // inside that "directory" fails. On platforms that allow
-        // it we just see `Some`, which is also acceptable; the
-        // contract is "log warn + return None", not "must fail".
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("not-a-dir");
-        std::fs::write(&file_path, b"x").unwrap();
-        let result = open_cache(&file_path);
-        // Either outcome is acceptable; the important contract is
-        // we never panic. Assert we got an Option back.
-        let _ = result;
-    }
-
-    #[test]
     fn into_materialize_deps_threads_resolver_cache_and_labels() {
         let dir = tempfile::tempdir().unwrap();
+        let shard: brain_planner::SharedMetadataDb =
+            Arc::new(brain_metadata::MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let stores =
+            brain_planner::executor::context::NamespaceStores::new(shard, dir.path().to_path_buf());
         let deps = LlmDeps {
             max_tokens: None,
             resolver: None,
-            cache: open_cache(dir.path()),
+            cache: Some(Arc::new(stores)),
             disambiguator: None,
         };
         let labels = Arc::new(vec!["brain:Person".to_string()]);
@@ -248,74 +166,5 @@ mod tests {
             "a shard must never leave the forward pass on the thread that \
              serves its requests",
         );
-    }
-
-    /// Documents the constraint that drove the spawn_shard fix:
-    /// redb's lock is process-wide and inode-keyed. Two live
-    /// opens of the same `llm_cache.redb` from the same process
-    /// MUST fail with `Database already open`. The shard's
-    /// startup path therefore opens the cache exactly once (in
-    /// the Glommio closure via `build_llm_deps`).
-    #[test]
-    fn second_open_of_same_path_fails_while_first_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = open_cache(dir.path()).expect("first open");
-        // Second open with the first still alive — must fail.
-        let path = dir.path().join("llm_cache.redb");
-        // LlmCacheDb is not Debug (its inner redb::Database isn't),
-        // so we can't use expect_err here — match on Result manually.
-        let err = match LlmCacheDb::open(&path) {
-            Ok(_) => panic!("second open must fail while first is still alive"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("Database already open"),
-            "expected redb lock error, got: {err}"
-        );
-        drop(first);
-        // After drop, re-open succeeds.
-        match LlmCacheDb::open(&path) {
-            Ok(_db) => {}
-            Err(e) => panic!("re-open after drop must succeed: {e}"),
-        }
-    }
-
-    /// Two `MaterializeDeps` instances sharing the same single
-    /// open `LlmCacheDb` handle via `Arc::clone` must both work —
-    /// this is the contract `materialize_extractors` relies on
-    /// when wiring multiple LLM extractors against one cache.
-    #[test]
-    fn shared_cache_handle_supports_many_materialize_deps() {
-        let dir = tempfile::tempdir().unwrap();
-        let llm_deps = build_llm_deps(dir.path(), &LlmSpawnConfig::default());
-        assert!(llm_deps.cache.is_some(), "cache should open");
-        let cache_arc = llm_deps.cache.clone().unwrap();
-        // Drop the original LlmDeps so its embedded Arc clone goes away;
-        // the refcount we assert below should reflect only cache_arc plus
-        // the two MaterializeDeps copies, not the original `build_llm_deps`
-        // return value.
-        drop(llm_deps);
-
-        let labels = Arc::new(vec!["brain:Person".to_string()]);
-        let deps_a = LlmDeps {
-            max_tokens: None,
-            resolver: None,
-            cache: Some(Arc::clone(&cache_arc)),
-            disambiguator: None,
-        }
-        .into_materialize_deps(None, labels.clone());
-        let deps_b = LlmDeps {
-            max_tokens: None,
-            resolver: None,
-            cache: Some(Arc::clone(&cache_arc)),
-            disambiguator: None,
-        }
-        .into_materialize_deps(None, labels.clone());
-
-        // Both deps point at the same redb file via Arc::clone
-        // — no second `LlmCacheDb::open` was performed.
-        assert!(deps_a.llm_cache.is_some());
-        assert!(deps_b.llm_cache.is_some());
-        assert_eq!(Arc::strong_count(&cache_arc), 3); // cache_arc + deps_a + deps_b
     }
 }

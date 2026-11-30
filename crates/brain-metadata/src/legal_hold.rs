@@ -281,7 +281,7 @@ pub fn legal_holds_in_space(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
 ) -> Result<Vec<LegalHold>, LegalHoldError> {
-    let table = match crate::schema::source::open_read(&rtxn, LEGAL_HOLDS_TABLE) {
+    let table = match crate::schema::source::open_read(rtxn, LEGAL_HOLDS_TABLE) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(storage("opening hold table", &e)),
@@ -324,7 +324,7 @@ pub fn legal_holds_covering(
     scope: RowScope,
     subject: SubjectId,
 ) -> Result<Vec<LegalHold>, LegalHoldError> {
-    let table = match crate::schema::source::open_read(&rtxn, LEGAL_HOLDS_TABLE) {
+    let table = match crate::schema::source::open_read(rtxn, LEGAL_HOLDS_TABLE) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(storage("opening hold table", &e)),

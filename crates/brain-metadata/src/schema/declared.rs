@@ -290,8 +290,8 @@ pub fn declared_vocabulary(
     if namespace == SYSTEM_SCHEMA_NAMESPACE {
         return Ok(None);
     }
-    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(rtxn, SCHEMA_VERSIONS_TABLE)?;
     let mut found: Option<SchemaVersionRow> = None;
     for sp in crate::tables::scope::space_chain(space) {
         let Some(version) = active.get(&(namespace, sp))?.map(|g| g.value()) else {
@@ -363,8 +363,8 @@ fn declared_entity_types_by_namespace(
 ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, SchemaStoreError>
 {
     let mut out = std::collections::HashMap::new();
-    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(rtxn, SCHEMA_VERSIONS_TABLE)?;
     for entry in active.iter()? {
         let (k, v) = entry?;
         // The key carries the scope. A namespace's declared set is the UNION

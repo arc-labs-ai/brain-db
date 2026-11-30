@@ -93,14 +93,14 @@ pub fn entity_type_lookup_rtxn(
     scope: TypeScope,
     name: &str,
 ) -> Result<Option<EntityTypeDefinition>, EntityTypeOpError> {
-    let idx = match crate::schema::source::open_read(&rtxn, ENTITY_TYPES_BY_SCOPE_TABLE) {
+    let idx = match crate::schema::source::open_read(rtxn, ENTITY_TYPES_BY_SCOPE_TABLE) {
         Ok(idx) => idx,
         // The scope index is created by the first registration, so no index
         // means no entity type is declared in this store and no name resolves.
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let types = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
+    let types = crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)?;
     for (ns, sp) in scope.chain() {
         let id = idx.get(&(ns, sp, name))?.map(|g| g.value());
         if let Some(id) = id {
@@ -150,14 +150,14 @@ pub fn entity_type_list_scoped(
     rtxn: &ReadTransaction,
     scope: TypeScope,
 ) -> Result<Vec<ScopedEntityType>, EntityTypeOpError> {
-    let idx = match crate::schema::source::open_read(&rtxn, ENTITY_TYPES_BY_SCOPE_TABLE) {
+    let idx = match crate::schema::source::open_read(rtxn, ENTITY_TYPES_BY_SCOPE_TABLE) {
         Ok(idx) => idx,
         // No scope index means no entity type is registered, so no scope
         // resolves any.
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let types = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
+    let types = crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)?;
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (ns, sp) in scope.chain() {
@@ -190,7 +190,7 @@ pub fn entity_type_exists_rtxn(
     rtxn: &ReadTransaction,
     id: EntityTypeId,
 ) -> Result<bool, EntityTypeOpError> {
-    let t = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)?;
     Ok(t.get(&id.raw())?.is_some())
 }
 
@@ -259,7 +259,7 @@ impl EntityTypeQnames {
             return hit.clone();
         }
         let row: Option<EntityTypeDefinition> =
-            crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)
+            crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)
                 .ok()
                 .and_then(|t| t.get(&entity_type_id).ok().flatten())
                 .map(|g| g.value());
@@ -327,7 +327,7 @@ impl EntityTypeQnames {
 /// on behalf of one tenant. Use [`crate::entity_type_labels_for_namespaces`]
 /// for the per-tenant visible subset.
 pub fn entity_type_label_qnames(rtxn: &ReadTransaction) -> Result<Vec<String>, EntityTypeOpError> {
-    let t = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)?;
     let mut rows: Vec<(u32, String)> = Vec::new();
     for entry in t.iter()? {
         let (k, v) = entry?;

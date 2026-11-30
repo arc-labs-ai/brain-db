@@ -29,13 +29,12 @@ use brain_extractors::{
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
-use brain_metadata::llm_cache::LlmCacheDb;
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_protocol::schema::ExtractorTarget;
 use brain_workers::derivation_probe::{self, Stage};
 use brain_workers::{ExtractorKnobs, ExtractorWorker, HypeGenerator, Worker, WorkerContext};
-use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
+use parking_lot::RwLock as PLRwLock;
 
 // ---------------------------------------------------------------------------
 // Knobs this harness sweeps.
@@ -384,9 +383,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             llm_client as Arc<dyn LlmClient>,
         )),
         "stand-in/extract".into(),
-        Some(Arc::new(PLMutex::new(
-            LlmCacheDb::open(tempdir.path().join("llm_cache.redb")).unwrap(),
-        ))),
+        Some(Arc::new(executor.stores.clone()) as Arc<dyn brain_metadata::SpaceStoreOf>),
         realistic_prompt(),
         None,
         compiled,
@@ -422,9 +419,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         )),
         ops.executor.stores.clone(),
         Arc::new(text_dispatcher),
-        Arc::new(PLMutex::new(
-            LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
-        )),
         4,
     );
 

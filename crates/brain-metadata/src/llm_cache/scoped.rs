@@ -1363,3 +1363,68 @@ mod tests {
         assert!(holds_sealed_rows(&db).unwrap());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Through a space store.
+// ---------------------------------------------------------------------------
+
+/// The cached response for memory `id`'s request, read from the cache beside
+/// `store` and opened under the memory's subject key.
+///
+/// `None` for every non-hit — a cold cache, a memory naming no subject, a
+/// destroyed key — because the caller re-asks the model in each case.
+#[must_use]
+pub fn store_get(
+    store: &crate::MetadataDb,
+    id: MemoryId,
+    req: &LlmCacheRequest<'_>,
+) -> Option<Vec<u8>> {
+    let cache = store.llm_cache()?;
+    let keying = LlmCacheKeying::of_memory(&store.read_txn().ok()?, id).ok()?;
+    let db = cache.lock();
+    let rtxn = db.read_txn().ok()?;
+    scoped_get(&rtxn, store.subject_keys(), &keying, req).into_hit()
+}
+
+/// Seal and store `response` for memory `id`'s request in the cache beside
+/// `store`. A store with no cache, or a memory naming no subject, caches
+/// nothing and is not an error: the response is recomputable.
+///
+/// # Errors
+/// The seal or the write.
+pub fn store_put(
+    store: &crate::MetadataDb,
+    id: MemoryId,
+    req: &LlmCacheRequest<'_>,
+    response: &[u8],
+    token_count: u32,
+    now_unix_nanos: u64,
+    ttl: Duration,
+) -> Result<(), ScopedCacheError> {
+    let Some(cache) = store.llm_cache() else {
+        return Ok(());
+    };
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| ScopedCacheError::Storage(format!("read memory row: {e}")))?;
+    let Ok(keying) = LlmCacheKeying::of_memory(&rtxn, id) else {
+        return Ok(());
+    };
+    drop(rtxn);
+    let mut db = cache.lock();
+    let wtxn = db
+        .write_txn()
+        .map_err(|e| ScopedCacheError::Storage(format!("cache write txn: {e}")))?;
+    scoped_put(
+        &wtxn,
+        store.subject_keys(),
+        &keying,
+        req,
+        response,
+        token_count,
+        now_unix_nanos,
+        ttl,
+    )?;
+    wtxn.commit()
+        .map_err(|e| ScopedCacheError::Storage(format!("cache commit: {e}")))
+}

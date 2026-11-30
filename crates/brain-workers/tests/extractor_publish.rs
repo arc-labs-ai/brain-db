@@ -22,7 +22,6 @@ use brain_extractors::{
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
-use brain_metadata::llm_cache::LlmCacheDb;
 use brain_metadata::tables::extractor_audit::{
     pipeline_status, record_extracted, tier_status, ExtractorItemCounts,
     ExtractorPipelineAuditEntry,
@@ -33,7 +32,7 @@ use brain_protocol::shared::enums::{
     EventType, StageAuditStatus, StageHypePayload, StageKind, StageOutcome, StagePayload,
 };
 use brain_workers::{ExtractorWorker, HypeGenerator, Worker, WorkerContext};
-use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
+use parking_lot::RwLock as PLRwLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -857,13 +856,11 @@ fn build_failing_hype_generator(
 
 fn build_hype_generator_inner(
     stores: brain_planner::executor::context::NamespaceStores,
-    tempdir: &tempfile::TempDir,
+    _tempdir: &tempfile::TempDir,
     reply: &str,
     cost_micro_usd: u64,
     fail_with: Option<&str>,
 ) -> HypeGenerator {
-    let cache_path = tempdir.path().join("llm_cache.redb");
-    let cache = LlmCacheDb::open(&cache_path).expect("open llm cache");
     let index = Arc::new(PLRwLock::new(
         brain_index::HypeHnswIndex::new(brain_index::hype_default_params())
             .expect("HypeHnswIndex::new"),
@@ -882,7 +879,6 @@ fn build_hype_generator_inner(
         index,
         stores,
         Arc::new(text_dispatcher),
-        Arc::new(PLMutex::new(cache)),
         6,
     )
 }

@@ -191,11 +191,6 @@ impl ShardPaths {
     pub fn statement_hnsw(&self) -> PathBuf {
         self.root.join(STATEMENT_HNSW_FILE)
     }
-
-    #[must_use]
-    pub fn llm_cache_db(&self) -> PathBuf {
-        self.root.join(LLM_CACHE_DB_FILE)
-    }
 }
 
 /// The retrieval-aid cache belonging beside the row store at `metadata_db`.
@@ -269,12 +264,6 @@ impl NamespacePaths {
     }
 
     #[must_use]
-    /// The namespace's derived LLM cache database.
-    pub fn llm_cache_db(&self) -> PathBuf {
-        self.root.join(LLM_CACHE_DB_FILE)
-    }
-
-    #[must_use]
     /// The namespace's retrieval-aid cache, beside its row store.
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
@@ -338,6 +327,12 @@ impl SpacePaths {
     #[must_use]
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
+    }
+
+    /// The space's LLM response cache, `llm_cache.redb`.
+    #[must_use]
+    pub fn llm_cache_db(&self) -> PathBuf {
+        self.root.join(LLM_CACHE_DB_FILE)
     }
 
     /// The space's derived memory-text index directory.
@@ -465,10 +460,6 @@ mod tests {
             p.statement_hnsw(),
             PathBuf::from("/data/shard-007/statement.hnsw")
         );
-        assert_eq!(
-            p.llm_cache_db(),
-            PathBuf::from("/data/shard-007/llm_cache.redb")
-        );
     }
 
     #[test]
@@ -498,10 +489,6 @@ mod tests {
         assert!(
             !p.statement_hnsw().exists(),
             "statement.hnsw not created here"
-        );
-        assert!(
-            !p.llm_cache_db().exists(),
-            "llm_cache.redb not created here"
         );
     }
 
@@ -592,10 +579,6 @@ mod tests {
             p.statement_hnsw(),
             PathBuf::from("/data/shard-007/ns/42/statement.hnsw")
         );
-        assert_eq!(
-            p.llm_cache_db(),
-            PathBuf::from("/data/shard-007/ns/42/llm_cache.redb")
-        );
         assert_ne!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
@@ -619,14 +602,12 @@ mod tests {
             one.arena(),
             one.entity_hnsw(),
             one.statement_hnsw(),
-            one.llm_cache_db(),
         ];
         let two_paths = [
             two.metadata_db(),
             two.arena(),
             two.entity_hnsw(),
             two.statement_hnsw(),
-            two.llm_cache_db(),
         ];
         assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
     }
@@ -642,7 +623,6 @@ mod tests {
         assert!(!p.arena().exists());
         assert!(!p.entity_hnsw().exists());
         assert!(!p.statement_hnsw().exists());
-        assert!(!p.llm_cache_db().exists());
     }
 
     /// The aid-cache path has ONE definition, and both production routes to
@@ -665,8 +645,8 @@ mod tests {
             "the opener's path and the namespace's typed path are one file"
         );
         assert_ne!(
-            p.aids_cache(),
-            p.llm_cache_db(),
+            p.space(1).aids_cache(),
+            p.space(1).llm_cache_db(),
             "the aid cache and the LLM cache are different files"
         );
     }

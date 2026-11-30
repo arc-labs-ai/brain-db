@@ -921,7 +921,7 @@ pub fn entity_resolve_canonical_all_types_wtxn(
 }
 
 fn registered_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError> {
-    let types_t = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
+    let types_t = crate::schema::source::open_read(rtxn, ENTITY_TYPES_TABLE)?;
     let mut v = Vec::new();
     for entry in types_t.iter()? {
         let (k, _) = entry?;

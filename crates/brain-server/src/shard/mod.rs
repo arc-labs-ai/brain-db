@@ -14,7 +14,6 @@
 //!     shard.uuid            16 raw bytes; generated once on first open
 //!     arena.bin             mmap'd by ArenaFile
 //!     metadata.redb         the authoritative store
-//!     llm_cache.redb        LLM extractor response cache
 //!     wal/                  *.wal segments
 //!     ns/
 //!       <id>/
@@ -3561,12 +3560,6 @@ pub fn spawn_shard(
         }
     };
 
-    // The LLM extractor cache (`llm_cache.redb`) is opened exactly
-    // once per shard — inside the Glommio executor closure below via
-    // `llm_setup::build_llm_deps`. redb's lock is process-wide and
-    // inode-keyed; pre-opening here and dropping would race the
-    // executor's open (the closure runs concurrently with the rest
-    // of this function) and produce "Database already open".
     let wal_dir = paths.wal_dir();
     // `ensure_dirs` above already created wal_dir; this assertion documents
     // the precondition for the segment scan below.
@@ -3824,9 +3817,6 @@ pub fn spawn_shard(
     let arena_path_for_executor = arena_path.clone();
     let metadata_path_for_executor = metadata_path.clone();
     let snapshots_root_for_executor = dir.join("snapshots");
-    // The shard dir is also home to the per-shard LLM
-    // extractor response cache (`<shard_dir>/llm_cache.redb`).
-    let shard_dir_for_executor = dir.clone();
     // The lexical registry is built above and propagated into the closure.
     // The closure cannot downgrade lexical retrieval to `None`.
     let lexical_indexes_for_closure = lexical_indexes.clone();
@@ -4064,10 +4054,10 @@ pub fn spawn_shard(
             //
             // The LLM-tier deps the materializer needs: the per-namespace
             // credential resolver over Brain's credential store, and the
-            // per-shard `llm_cache.redb`. Both slots default to `None` so a
-            // shard started without either stays usable for writes.
+            // route to each space's own `llm_cache.redb`. A shard started
+            // without a credential store stays usable for writes.
             let llm_deps =
-                llm_setup::build_llm_deps(&shard_dir_for_executor, &llm_config_for_closure);
+                llm_setup::build_llm_deps(stores_for_closure.clone(), &llm_config_for_closure);
             // Every model-backed stage resolves its credential per namespace,
             // so a shard with no credential store has none of them. Writes
             // still land and the non-model derivation stages still run.
@@ -4080,7 +4070,6 @@ pub fn spawn_shard(
                      derivation stages still run",
                 );
             }
-            let llm_cache_for_ops = llm_deps.cache.clone();
             // Same resolver the extractor tier and HyPE use, handed to the ops
             // layer so ENCODE can reject a namespace with no provider key at
             // the door instead of acking a write it cannot ground.
@@ -4099,10 +4088,6 @@ pub fn spawn_shard(
             // is the largest LLM cost on the write path and the one most
             // visibly mis-billed if it used a single shard-wide client.
             let hype_resolver_for_worker = llm_deps.resolver.clone();
-
-            // Dedicated cache handle for the HyPE generator: `llm_cache_for_ops`
-            // is moved into OpsContext below, so snapshot the Arc now.
-            let hype_cache_for_worker = llm_deps.cache.clone();
 
             // Tantivy is opened (and any post-recovery rebuilds run)
             // before the executor closure spawns — see "Tantivy open
@@ -4480,7 +4465,6 @@ pub fn spawn_shard(
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
                 .with_classifier_config(classifier_config)
-                .with_llm_cache(llm_cache_for_ops)
                 .with_llm_credential_resolver(llm_resolver_for_ops)
                 .with_llm_credentials(llm_credentials_for_ops)
                 .with_tenant_embedder_resolver(tenant_embedder_for_ops)
@@ -4956,10 +4940,9 @@ pub fn spawn_shard(
                 .register(backfill_worker.clone(), ops.clone())
                 .expect("register BackfillWorker");
 
-            // LLM cache sweeper. Registered when enabled AND the shard
-            // actually has an LLM cache — without a cache the worker is a
-            // no-op, and the operator can opt out via `enabled = false`.
-            if llm_cache_sweep_spawn_cfg.enabled && ops.llm_cache.is_some() {
+            // LLM cache sweeper over every space's cache. The operator can
+            // opt out via `enabled = false`.
+            if llm_cache_sweep_spawn_cfg.enabled {
                 let sweeper = LlmCacheSweeper::new()
                     .with_interval_secs(llm_cache_sweep_spawn_cfg.interval_secs)
                     .with_metrics(llm_cache_sweep_metrics_for_closure.clone());
@@ -5320,18 +5303,16 @@ pub fn spawn_shard(
                 // number of questions per memory
                 // (`[extractors.hype] num_questions`, default 6).
                 //
-                // The `(resolver, cache)` slots are `Some` whenever the
-                // production entry point wired a credential store and a
-                // cache. They are `None` when `spawn_shard` is reached
-                // directly without them, in which case HyPE is inoperative
-                // and we skip wiring it rather than panic the executor
-                // thread.
+                // The resolver is `Some` whenever the production entry point
+                // wired a credential store. It is `None` when `spawn_shard` is
+                // reached directly without one, in which case HyPE is
+                // inoperative and we skip wiring it rather than panic the
+                // executor thread. Its response cache is each space's own.
                 match (
                     hype_resolver_for_worker.clone(),
-                    hype_cache_for_worker.clone(),
                     memory_text_dispatcher_for_hype,
                 ) {
-                    (Some(resolver), Some(cache), Some(text_dispatcher)) => {
+                    (Some(resolver), Some(text_dispatcher)) => {
                         let num_questions = extractor_tuning_spawn_cfg.hype_num_questions.max(1);
                         let generator = brain_workers::HypeGenerator::new(
                             resolver,
@@ -5339,7 +5320,6 @@ pub fn spawn_shard(
                             hype_hnsw_for_shard.clone(),
                             stores.clone(),
                             text_dispatcher,
-                            cache,
                             num_questions,
                         );
                         extractor_worker = extractor_worker.with_hype(generator);
@@ -5351,9 +5331,9 @@ pub fn spawn_shard(
                     _ => tracing::warn!(
                         target: "brain_server::shard",
                         shard_id,
-                        "HyPE (mandatory) is inoperative: no credential resolver or cache. \
-                         The server entry point wires both; reaching here means spawn_shard \
-                         was used directly without them",
+                        "HyPE (mandatory) is inoperative: no credential resolver. \
+                         The server entry point wires one; reaching here means spawn_shard \
+                         was used directly without it",
                     ),
                 }
                 scheduler
@@ -7236,10 +7216,13 @@ mod tests {
             "statement.hnsw is created on demand by its owning module, not by spawn"
         );
 
-        // llm_cache.redb — IS created by spawn.
+        // The LLM cache belongs to a space, not the shard.
         assert!(
-            paths.llm_cache_db().exists(),
-            "llm_cache.redb should be created by spawn (sub-task 15.4)"
+            !paths
+                .root()
+                .join(brain_storage::layout::LLM_CACHE_DB_FILE)
+                .exists(),
+            "the shard root holds no llm_cache.redb; each space opens its own"
         );
 
         // A lexical index belongs to a space, so spawn creates one only for a

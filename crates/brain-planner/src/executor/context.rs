@@ -250,6 +250,12 @@ impl SpaceCache {
     }
 }
 
+impl brain_metadata::SpaceStoreOf for NamespaceStores {
+    fn space_store(&self, id: brain_core::MemoryId) -> Option<SharedMetadataDb> {
+        self.memory_store(id).ok()
+    }
+}
+
 /// Prints shape only, including **whether** key sources are attached — the one
 /// thing worth seeing in a log line, since a keyless store refuses every write.
 /// Printing the sources themselves would put key material in that line.
@@ -500,6 +506,17 @@ impl NamespaceStores {
                  cache, which costs ranking and no answer",
             ),
         }
+        // §2's `llm_cache.redb`, for the same reason and with the same
+        // cold-cache fallback as the aids: a response is recomputable.
+        match brain_metadata::LlmCacheDb::open(paths.llm_cache_db()) {
+            Ok(llm) => db.set_llm_cache(Arc::new(parking_lot::Mutex::new(llm))),
+            Err(error) => tracing::warn!(
+                namespace = namespace.raw(),
+                %error,
+                "llm_cache.redb would not open; this space re-asks the model on every \
+                 derivation, which costs money and no answer",
+            ),
+        }
         self.attach_keys(&mut db, namespace);
         let handle: SharedMetadataDb = Arc::new(db);
         cache.insert((namespace, ord), &handle);
@@ -719,10 +736,11 @@ impl NamespaceStores {
 pub struct MemoryTables<K: redb::Key + 'static, V: redb::Value + 'static> {
     stores: NamespaceStores,
     definition: redb::TableDefinition<'static, K, V>,
-    open: std::cell::RefCell<
-        std::collections::HashMap<SpaceKey, Option<Rc<redb::ReadOnlyTable<K, V>>>>,
-    >,
+    open: std::cell::RefCell<OpenTables<K, V>>,
 }
+
+/// Each space's table, opened at most once per view; `None` when it would not.
+type OpenTables<K, V> = std::collections::HashMap<SpaceKey, Option<Rc<redb::ReadOnlyTable<K, V>>>>;
 
 impl<K: redb::Key + 'static, V: redb::Value + 'static> MemoryTables<K, V> {
     /// The table of the space `id` lives in, or `None` when that space's store

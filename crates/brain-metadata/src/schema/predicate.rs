@@ -279,7 +279,7 @@ pub fn predicate_get(
     rtxn: &ReadTransaction,
     id: PredicateId,
 ) -> Result<Option<Predicate>, PredicateOpError> {
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     let row: Option<PredicateDefinition> = t.get(&id.raw())?.map(|g| g.value());
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
@@ -313,7 +313,7 @@ pub fn predicate_retention_seconds(
     rtxn: &ReadTransaction,
     id: PredicateId,
 ) -> Result<u64, PredicateOpError> {
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     Ok(t.get(&id.raw())?
         .map(|g| g.value().retention_seconds)
         .unwrap_or(0))
@@ -362,7 +362,7 @@ pub fn predicate_is_volatile(
     rtxn: &ReadTransaction,
     id: PredicateId,
 ) -> Result<bool, PredicateOpError> {
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     let volatile = t.get(&id.raw())?.is_some_and(|g| g.value().is_volatile);
     Ok(volatile)
 }
@@ -387,7 +387,7 @@ fn scope_get_rtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, PredicateOpError> {
-    let idx = crate::schema::source::open_read(&rtxn, PREDICATES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(rtxn, PREDICATES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
         if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
@@ -480,7 +480,7 @@ fn scope_get_exact_wtxn(
 /// The namespace-wide base is the lowest space, so a qname declared both
 /// tenant-wide and in a space answers with the tenant-wide id.
 fn scope_any_rtxn(rtxn: &ReadTransaction, qname: &str) -> Result<Option<u32>, PredicateOpError> {
-    let idx = crate::schema::source::open_read(&rtxn, PREDICATES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(rtxn, PREDICATES_BY_SCOPE_TABLE)?;
     for entry in idx.iter()? {
         let (key, value) = entry?;
         if key.value().1 == qname {
@@ -510,7 +510,7 @@ pub fn predicate_lookup_by_qname(
         return Ok(None);
     };
 
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     let row: Option<PredicateDefinition> = t.get(&id_raw)?.map(|g| g.value());
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
@@ -532,7 +532,7 @@ pub fn predicates_active_for_schema(
     let (namespace, space) = (scope.namespace(), scope.space_id());
     validate_namespace(namespace)?;
     let resolved = resolved_predicate_ids(rtxn, space)?;
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     let mut out = HashSet::new();
     for id in resolved.into_values() {
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -558,7 +558,7 @@ fn resolved_predicate_ids(
     rtxn: &ReadTransaction,
     space: [u8; 16],
 ) -> Result<HashMap<String, u32>, PredicateOpError> {
-    let idx = crate::schema::source::open_read(&rtxn, PREDICATES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(rtxn, PREDICATES_BY_SCOPE_TABLE)?;
     let mut out: HashMap<String, u32> = HashMap::new();
     for sp in [SPACE_BASE, space] {
         for entry in idx.range((sp, "")..)? {
@@ -583,7 +583,7 @@ pub fn predicate_list(
     if let Some(ns) = namespace_filter {
         validate_namespace(ns)?;
     }
-    let t = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
     let mut out = Vec::new();
     for entry in t.iter()? {
         let (_, v) = entry?;
@@ -675,7 +675,7 @@ pub fn predicate_embedding_get(
     rtxn: &ReadTransaction,
     predicate_id: PredicateId,
 ) -> Result<Option<Vec<f32>>, PredicateOpError> {
-    let t = crate::schema::source::open_read(&rtxn, PREDICATE_EMBEDDINGS_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, PREDICATE_EMBEDDINGS_TABLE)?;
     let Some(g) = t.get(predicate_id.raw())? else {
         return Ok(None);
     };
@@ -700,7 +700,7 @@ fn qname_is_declared(rtxn: &ReadTransaction, qname: &str) -> Result<bool, Predic
 
     // Declared as a relation type in ANY space counts, for the same reason
     // it does for predicates below.
-    if let Ok(idx) = crate::schema::source::open_read(&rtxn, RELATION_TYPES_BY_SCOPE_TABLE) {
+    if let Ok(idx) = crate::schema::source::open_read(rtxn, RELATION_TYPES_BY_SCOPE_TABLE) {
         for entry in idx.iter()? {
             let (key, _) = entry?;
             if key.value().1 == qname {
@@ -714,7 +714,7 @@ fn qname_is_declared(rtxn: &ReadTransaction, qname: &str) -> Result<bool, Predic
     let Some(id) = scope_any_rtxn(rtxn, qname)? else {
         return Ok(false);
     };
-    let Ok(t) = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE) else {
+    let Ok(t) = crate::schema::source::open_read(rtxn, PREDICATES_TABLE) else {
         return Ok(false);
     };
     let origin = t.get(&id)?.map(|g| g.value().origin());
@@ -1343,8 +1343,8 @@ pub fn predicate_consolidation_candidates_rtxn(
     namespace: &str,
 ) -> Result<Vec<PredicateConsolidationCandidate>, PredicateOpError> {
     validate_namespace(namespace)?;
-    let preds = crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)?;
-    let embs = crate::schema::source::open_read(&rtxn, PREDICATE_EMBEDDINGS_TABLE)?;
+    let preds = crate::schema::source::open_read(rtxn, PREDICATES_TABLE)?;
+    let embs = crate::schema::source::open_read(rtxn, PREDICATE_EMBEDDINGS_TABLE)?;
     let mut out = Vec::new();
     for entry in preds.iter()? {
         let (k, v) = entry?;

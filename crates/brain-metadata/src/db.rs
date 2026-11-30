@@ -114,6 +114,10 @@ pub struct MetadataDb {
     /// whoever opened the store, because the cache is a sibling file and the
     /// opener is the one that knows the directory.
     aids: Option<Arc<crate::AidsCache>>,
+    /// This space's LLM response cache (§2's `llm_cache.redb`), beside the
+    /// store like `aids`. `None` is a cold cache: every lookup misses and the
+    /// model is asked again.
+    llm_cache: Option<crate::llm_cache::SharedLlmCache>,
     /// The namespace's `ns.meta`, for a space store: where the schema a
     /// replayed row interns lives. `None` for a store that holds every table.
     namespace_meta: Option<Arc<MetadataDb>>,
@@ -242,6 +246,7 @@ impl MetadataDb {
             entity_keys: None,
             space_keys: None,
             aids: None,
+            llm_cache: None,
             namespace_meta: None,
         })
     }
@@ -305,6 +310,17 @@ impl MetadataDb {
     /// Attach the retrieval-aid cache in place.
     pub fn set_aids(&mut self, aids: Arc<crate::AidsCache>) {
         self.aids = Some(aids);
+    }
+
+    /// Attach this space's LLM response cache in place.
+    pub fn set_llm_cache(&mut self, cache: crate::llm_cache::SharedLlmCache) {
+        self.llm_cache = Some(cache);
+    }
+
+    /// This space's LLM response cache, or `None` for a cold one.
+    #[must_use]
+    pub fn llm_cache(&self) -> Option<&crate::llm_cache::SharedLlmCache> {
+        self.llm_cache.as_ref()
     }
 
     /// This store's retrieval aids, or `None` for a cold cache.

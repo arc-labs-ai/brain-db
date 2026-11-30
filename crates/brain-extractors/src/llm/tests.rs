@@ -17,9 +17,7 @@ use brain_core::{
 use brain_llm::client::LlmFuture;
 use brain_llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
-use brain_metadata::LlmCacheDb;
 use brain_protocol::schema::ExtractorTarget;
-use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::extractor::{
@@ -125,7 +123,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
 
 fn build_ext(
     client: Arc<dyn LlmClient>,
-    cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    cache: Option<Arc<dyn brain_metadata::SpaceStoreOf>>,
     schema: Option<Value>,
 ) -> LlmExtractor {
     let schema_compiled = LlmExtractor::compile_schema(schema.as_ref()).unwrap();

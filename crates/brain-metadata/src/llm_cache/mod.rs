@@ -1,4 +1,4 @@
-//! Per-shard LLM extractor response cache.
+//! Per-space LLM response cache (`<space>/llm_cache.redb`).
 //!
 //! ## Why a separate redb file
 //!
@@ -17,6 +17,17 @@
 //!   `range(..=now)` order to evict expired rows.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A space's cache handle, shared by every model-backed stage writing to it.
+pub type SharedLlmCache = Arc<parking_lot::Mutex<LlmCacheDb>>;
+
+/// Finds the space store a memory lives in, for a stage that is handed memory
+/// ids from many spaces at once (the extractor's batches mix tenants).
+pub trait SpaceStoreOf: Send + Sync {
+    /// The open store holding `id`'s row, or `None` when it cannot be opened.
+    fn space_store(&self, id: brain_core::MemoryId) -> Option<Arc<crate::MetadataDb>>;
+}
 
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,

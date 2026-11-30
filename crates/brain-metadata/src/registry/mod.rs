@@ -278,7 +278,7 @@ pub fn space_get(
     namespace_id: u32,
     space_id: [u8; 16],
 ) -> Result<Option<SpaceMetadata>, RegistryError> {
-    let t = crate::schema::source::open_read(&rtxn, SPACES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, SPACES_TABLE)?;
     Ok(t.get(&space_key(namespace_id, space_id))?
         .map(|g| g.value()))
 }
@@ -290,7 +290,7 @@ pub fn space_list(
     namespace_id: u32,
     limit: usize,
 ) -> Result<Vec<SpaceListEntry>, RegistryError> {
-    let t = crate::schema::source::open_read(&rtxn, SPACES_TABLE)?;
+    let t = crate::schema::source::open_read(rtxn, SPACES_TABLE)?;
     let (start, end) = space_range_bounds(namespace_id);
     let mut out = Vec::new();
     for entry in t.range(start..=end)? {

@@ -19,10 +19,9 @@ use std::time::Duration;
 use brain_extractors::{ClassifierConfig, ExtractorRegistry};
 use brain_index::{EntityVectorIndex, GraphRetriever, LexicalRetriever, SemanticRetriever};
 use brain_llm::LlmCredentialResolver;
-use brain_metadata::LlmCacheDb;
 use brain_planner::{ExecutorContext, PlannerContext};
 use brain_rerank::RerankService;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::embed_credential::{
     EmbedKeyProbe, EmbedProviderRegistry, NoEmbedCredentialPolicy, TenantEmbedderResolver,
@@ -190,13 +189,6 @@ pub struct OpsContext {
     /// model path). Defaults to `unloaded`; operators wire
     /// `[extractors.classifier] model_path` via `with_classifier_config`.
     pub classifier_config: Arc<ClassifierConfig>,
-    /// Per-shard LLM extractor response cache.
-    /// `None` when no API keys are configured, the cache file
-    /// failed to open, or no LLM extractors are registered.
-    /// LLM extractors thread this into their cache lookups via
-    /// the registry; later ops (RECALL provenance lookups, cache
-    /// admin endpoints) can read through this field directly.
-    pub llm_cache: Option<Arc<Mutex<LlmCacheDb>>>,
     /// Per-namespace LLM credential resolution (BYOK).
     ///
     /// ENCODE consults this **synchronously** so a namespace with no usable
@@ -361,7 +353,6 @@ impl OpsContext {
             extractor_registry: Arc::new(RwLock::new(ExtractorRegistry::new())),
             extractors_dirty: Arc::new(AtomicBool::new(false)),
             classifier_config: Arc::new(ClassifierConfig::unloaded()),
-            llm_cache: None,
             llm_credential_resolver: None,
             embed_provider_registry: None,
             embed_key_probe: None,
@@ -479,16 +470,6 @@ impl OpsContext {
     #[must_use]
     pub fn with_classifier_config(mut self, cfg: ClassifierConfig) -> Self {
         self.classifier_config = Arc::new(cfg);
-        self
-    }
-
-    /// Install (or clear) the per-shard LLM cache handle. The server
-    /// calls this once at shard startup with an open
-    /// `LlmCacheDb`; no-schema deployments and tests pass
-    /// `None`.
-    #[must_use]
-    pub fn with_llm_cache(mut self, cache: Option<Arc<Mutex<LlmCacheDb>>>) -> Self {
-        self.llm_cache = cache;
         self
     }
 

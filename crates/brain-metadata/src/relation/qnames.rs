@@ -55,7 +55,7 @@ impl RelationTypeQnames {
             return hit.clone();
         }
         let row: Option<RelationTypeDefinition> =
-            crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)
+            crate::schema::source::open_read(rtxn, RELATION_TYPES_TABLE)
                 .ok()
                 .and_then(|t| t.get(&id.raw()).ok().flatten())
                 .map(|g| g.value());

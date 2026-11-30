@@ -108,11 +108,14 @@ pub use extractor::ops::{
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
     drop_subject as llm_cache_drop_subject, scoped_get as llm_cache_get,
-    scoped_put as llm_cache_put, sweep_expired_sealed as llm_cache_sweep_expired_sealed, CacheRead,
-    LlmCacheKeying, LlmCacheKeyingError, LlmCacheRequest, ScopedCacheError, SealedLlmResponse,
+    scoped_put as llm_cache_put, store_get as llm_cache_store_get,
+    store_put as llm_cache_store_put, sweep_expired_sealed as llm_cache_sweep_expired_sealed,
+    CacheRead, LlmCacheKeying, LlmCacheKeyingError, LlmCacheRequest, ScopedCacheError,
+    SealedLlmResponse,
 };
 pub use llm_cache::{
     sweep_expired as llm_cache_sweep_expired, LlmCacheDb, LlmCacheError, LlmResponse,
+    SharedLlmCache, SpaceStoreOf,
 };
 pub use llm_spend::ops::{
     llm_spend_add, llm_spend_get, llm_spend_iter, namespace_total_micro_usd, LlmSpendError,

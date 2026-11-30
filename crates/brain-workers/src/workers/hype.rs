@@ -29,15 +29,13 @@ use brain_embed::Dispatcher;
 use brain_index::HypeHnswIndex;
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
-use brain_metadata::llm_cache::{LlmCacheKey, LlmResponse as CachedResponse, LLM_RESPONSES_TABLE};
 use brain_metadata::{
     hype_generation_is_current, hype_generation_put, hype_vector_put, hype_vectors_delete_memory,
-    llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, LlmCacheDb,
-    HYPE_EXTRACTOR_VERSION,
+    llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, HYPE_EXTRACTOR_VERSION,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 /// Cache namespace for HyPE generations — ASCII "HYPE". Distinct from
 /// any extraction tier's id so the two never collide in the shared
@@ -79,7 +77,6 @@ pub struct HypeGenerator {
     /// the store needs no registry lookup.
     stores: NamespaceStores,
     text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
-    cache: Arc<Mutex<LlmCacheDb>>,
     /// How many questions to ask for per memory (clamped to
     /// [`MAX_QUESTIONS_PER_MEMORY`]).
     num_questions: usize,
@@ -136,7 +133,6 @@ impl HypeGenerator {
         index: Arc<RwLock<HypeHnswIndex>>,
         stores: NamespaceStores,
         text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
-        cache: Arc<Mutex<LlmCacheDb>>,
         num_questions: usize,
     ) -> Self {
         Self {
@@ -145,7 +141,6 @@ impl HypeGenerator {
             index,
             stores,
             text_dispatcher,
-            cache,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
         }
     }
@@ -196,6 +191,7 @@ impl HypeGenerator {
         let (questions, cost_micro) = match self
             .questions_for(
                 &store,
+                memory_id,
                 namespace,
                 text,
                 neighborhood,
@@ -425,6 +421,7 @@ impl HypeGenerator {
         let (questions, cost_micro) = match self
             .questions_for(
                 &store,
+                memory_id,
                 namespace,
                 text,
                 neighborhood,
@@ -625,11 +622,12 @@ impl HypeGenerator {
     }
 
     /// Return the generated questions and the LLM cost (0 on a cache
-    /// hit). Reads the shared LLM cache first; on a miss it calls the
+    /// hit). Reads the memory's space cache first; on a miss it calls the
     /// model and writes the reply back.
     async fn questions_for(
         &self,
         store: &SharedMetadataDb,
+        memory_id: MemoryId,
         namespace: &str,
         text: &str,
         neighborhood: &str,
@@ -662,7 +660,9 @@ impl HypeGenerator {
         let model_id_hash = client.model_id_hash();
         let scope = credential.scope.get();
 
-        if let Some(blob) = self.cache_get(input_hash, model_id_hash, scope) {
+        let content = cache_content(input_hash, scope);
+        let cache_req = cache_request(model_id_hash, &content);
+        if let Some(blob) = brain_metadata::llm_cache_store_get(store, memory_id, &cache_req) {
             let raw = String::from_utf8_lossy(&blob);
             return Ok((parse_questions(&raw, self.num_questions), 0));
         }
@@ -706,13 +706,17 @@ impl HypeGenerator {
             // Cache the raw reply so a re-ingest re-parses the same text
             // for free. A parse-empty reply is not cached (it may be a
             // transient model hiccup worth retrying next time).
-            self.cache_put(
-                input_hash,
-                model_id_hash,
-                scope,
-                resp.content.clone().into_bytes(),
+            if let Err(error) = brain_metadata::llm_cache_store_put(
+                store,
+                memory_id,
+                &cache_req,
+                resp.content.as_bytes(),
                 resp.tokens_out as u32,
-            );
+                now_unix_nanos(),
+                HYPE_CACHE_TTL,
+            ) {
+                tracing::debug!(target: "brain_workers::hype", %error, "hype cache write skipped");
+            }
         }
         Ok((questions, resp.cost_micro_usd))
     }
@@ -780,42 +784,6 @@ asking about an attribute of a person the text links to). Resolve names fully; \
 do not use pronouns.\n\nText:\n{text}\n\nConnected facts:\n{neighborhood}"
         )
     }
-
-    fn cache_get(&self, input_hash: [u8; 32], model_id_hash: u64, scope: u64) -> Option<Vec<u8>> {
-        let db = self.cache.lock();
-        let rtxn = db.read_txn().ok()?;
-        let t = rtxn.open_table(LLM_RESPONSES_TABLE).ok()?;
-        let key = cache_key(input_hash, model_id_hash, scope);
-        let row = t.get(&key).ok().flatten()?;
-        Some(row.value().response_blob)
-    }
-
-    fn cache_put(
-        &self,
-        input_hash: [u8; 32],
-        model_id_hash: u64,
-        scope: u64,
-        blob: Vec<u8>,
-        tokens: u32,
-    ) {
-        let now_nanos = now_unix_nanos();
-        let expires = now_nanos.saturating_add(HYPE_CACHE_TTL.as_nanos() as u64);
-        let mut db = self.cache.lock();
-        let Ok(wtxn) = db.write_txn() else {
-            return;
-        };
-        let key = cache_key(input_hash, model_id_hash, scope);
-        let value = CachedResponse::new(blob, now_nanos, expires, tokens, model_id_hash);
-        {
-            let Ok(mut t) = wtxn.open_table(LLM_RESPONSES_TABLE) else {
-                return;
-            };
-            if t.insert(&key, &value).is_err() {
-                return;
-            }
-        }
-        let _ = wtxn.commit();
-    }
 }
 
 /// Parse a newline-delimited question list, stripping common list noise
@@ -853,14 +821,22 @@ fn parse_questions(raw: &str, num_questions: usize) -> Vec<String> {
 /// and the response cache, so a bump reopens the gate and misses the cache
 /// together and the two cannot name different generators. Both the read and the
 /// write of the cache go through here, so neither can key on anything else.
-fn cache_key(input_hash: [u8; 32], model_id_hash: u64, scope: u64) -> LlmCacheKey {
-    (
-        input_hash,
-        HYPE_CACHE_EXTRACTOR_ID,
-        HYPE_EXTRACTOR_VERSION,
-        model_id_hash,
-        scope,
-    )
+fn cache_request(model_id_hash: u64, content: &[u8]) -> brain_metadata::LlmCacheRequest<'_> {
+    brain_metadata::LlmCacheRequest {
+        extractor_id: HYPE_CACHE_EXTRACTOR_ID,
+        extractor_version: HYPE_EXTRACTOR_VERSION,
+        model_id: model_id_hash,
+        content,
+    }
+}
+
+/// The bytes a HyPE cache entry is keyed on: the `(text, neighborhood)` hash
+/// and the credential scope that paid for the reply (BYOK).
+fn cache_content(input_hash: [u8; 32], scope: u64) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..32].copy_from_slice(&input_hash);
+    out[32..].copy_from_slice(&scope.to_le_bytes());
+    out
 }
 
 /// Hash of the `(text, neighborhood)` pair. Used both as the LLM-cache key
@@ -885,7 +861,7 @@ fn now_unix_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_key, input_hash, parse_questions, HypeGenerator};
+    use super::{cache_request, input_hash, parse_questions, HypeGenerator};
     use std::sync::Arc;
 
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, VECTOR_DIM};
@@ -896,13 +872,12 @@ mod tests {
     use brain_llm::{FixedResolver, LlmClient};
     use brain_metadata::aids::tables::HYPE_QUESTION_VECTORS_TABLE;
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-    use brain_metadata::LlmCacheDb;
     use brain_metadata::{
         hype_generation_get, hype_generation_put, HypeGeneration, MetadataDb,
         HYPE_EXTRACTOR_VERSION,
     };
     use brain_planner::executor::context::NamespaceStores;
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
     use tempfile::tempdir;
 
     struct UnparseableClient;
@@ -1019,9 +994,6 @@ mod tests {
         let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
             Arc::new(brain_planner::executor::context::FixtureKeySources),
         );
-        let cache = Arc::new(Mutex::new(
-            LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
-        ));
         let index = Arc::new(RwLock::new(
             HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
@@ -1034,7 +1006,6 @@ mod tests {
             index,
             stores.clone(),
             Arc::new(text_dispatcher),
-            cache,
             4,
         );
         (generator, stores, dir)
@@ -1051,9 +1022,6 @@ mod tests {
         let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
             Arc::new(brain_planner::executor::context::FixtureKeySources),
         );
-        let cache = Arc::new(Mutex::new(
-            LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap(),
-        ));
         let index = Arc::new(RwLock::new(
             HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
         ));
@@ -1066,7 +1034,6 @@ mod tests {
             index,
             stores.clone(),
             Arc::new(text_dispatcher),
-            cache,
             1,
         );
         (generator, stores, dir)
@@ -1161,14 +1128,14 @@ mod tests {
     /// it, which is a bump that silently did not happen.
     #[test]
     fn one_extractor_version_serves_both_the_gate_and_the_llm_cache_key() {
-        let key = cache_key([3u8; 32], 7, 9);
+        let key = cache_request(7, &[]).extractor_version;
         assert_eq!(
-            key.2, HYPE_EXTRACTOR_VERSION,
+            key, HYPE_EXTRACTOR_VERSION,
             "the cache key's version component IS the extractor version",
         );
         assert_eq!(
             HypeGeneration::current([3u8; 32]).extractor_version,
-            key.2,
+            key,
             "and it is the same number the stored generation record carries",
         );
     }

@@ -53,7 +53,7 @@ impl PredicateQnames {
             return hit.clone();
         }
         let row: Option<PredicateDefinition> =
-            crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)
+            crate::schema::source::open_read(rtxn, PREDICATES_TABLE)
                 .ok()
                 .and_then(|t| t.get(&id.raw()).ok().flatten())
                 .map(|g| g.value());

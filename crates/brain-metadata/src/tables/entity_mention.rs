@@ -583,6 +583,23 @@ impl SubjectDataKeys for InMemoryEntityKeys {
         Ok(self.ring_for(subject)?.open(sealed, aad.binding())?)
     }
 
+    /// From the subject's own key, as production's snapshot computes it, so
+    /// a fixture addresses the sealed LLM cache the way a deployment does
+    /// and a destroyed key leaves no address.
+    fn subject_keyed_digest(
+        &self,
+        subject: SubjectId,
+        _aad: &RowAad,
+        domain: &str,
+        preimage: &[u8],
+    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
+        let material = self
+            .dks
+            .get(&subject.to_bytes())
+            .ok_or(MentionKeyError::NoSubjectKey)?;
+        Ok(subject_keyed_digest_with(material, domain, preimage))
+    }
+
     fn holds_space_payload_key(&self) -> bool {
         self.space_payload.is_some()
     }

@@ -30,14 +30,11 @@ use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::LlmCacheDb;
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
-use parking_lot::Mutex;
 use redb::ReadTransaction;
 use serde_json::Value;
 
-use super::cache::{cache_get, cache_put};
 use super::validation::{parse_freeform, FreeformError, ResponseSchema};
 use crate::framework::extractor::{
     ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
@@ -114,7 +111,9 @@ pub struct LlmExtractorInner {
     /// it exactly; a store-backed one serves whatever model the namespace's
     /// own credential declares.
     pub model: String,
-    pub cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    /// Finds the space store whose `llm_cache.redb` holds a memory's cached
+    /// responses. `None` turns caching off.
+    pub cache: Option<Arc<dyn brain_metadata::SpaceStoreOf>>,
     pub prompt: String,
     pub examples: Option<Value>,
     /// The declared response schema, retaining both the raw provider
@@ -191,7 +190,7 @@ impl LlmExtractor {
         extractor_version: u32,
         resolver: Arc<dyn LlmCredentialResolver>,
         model: String,
-        cache: Option<Arc<Mutex<LlmCacheDb>>>,
+        cache: Option<Arc<dyn brain_metadata::SpaceStoreOf>>,
         prompt: String,
         examples: Option<Value>,
         response_schema: Option<ResponseSchema>,
@@ -1604,16 +1603,21 @@ impl Extractor for LlmExtractor {
             let extractor_version = self.extractor_version;
 
             // ----- 1. Cache lookup ---------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
-                if let Some(row) = cache_get(
-                    cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                ) {
-                    return match decode_cached(&row.response_blob) {
+            // The memory's own space holds its cache, sealed under its
+            // subject's key. The credential scope rides in the digested
+            // content, so a response one tenant's key paid for never serves
+            // another (BYOK).
+            let cache_content = cache_content(input_hash, credential_scope);
+            let cache_req = brain_metadata::LlmCacheRequest {
+                extractor_id: extractor_id_raw,
+                extractor_version,
+                model_id: model_id_hash,
+                content: &cache_content,
+            };
+            let cache_store = inner.cache.as_ref().and_then(|s| s.space_store(mem.id));
+            if let Some(store) = cache_store.as_deref() {
+                if let Some(blob) = brain_metadata::llm_cache_store_get(store, mem.id, &cache_req) {
+                    return match decode_cached(&blob) {
                         Ok(parsed) => {
                             let items = self.project_value(&parsed);
                             ExtractionResult::success(items, started, started)
@@ -1888,17 +1892,14 @@ impl Extractor for LlmExtractor {
             };
 
             // ----- 5. Cache write ----------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
+            if let Some(store) = cache_store.as_deref() {
                 let blob = parsed.to_string().into_bytes();
                 let token_count = total_tokens.try_into().unwrap_or(u32::MAX);
-                if let Err(e) = cache_put(
-                    cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                    blob,
+                if let Err(e) = brain_metadata::llm_cache_store_put(
+                    store,
+                    mem.id,
+                    &cache_req,
+                    &blob,
                     token_count,
                     started,
                     self.cache_ttl,
@@ -1917,6 +1918,15 @@ impl Extractor for LlmExtractor {
             ExtractionResult::success(items, started, started).with_cost(cost_micro)
         })
     }
+}
+
+/// The bytes a cache entry is keyed on: the prompt-input hash and the
+/// credential scope that paid for the response.
+fn cache_content(input_hash: [u8; 32], credential_scope: u64) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..32].copy_from_slice(&input_hash);
+    out[32..].copy_from_slice(&credential_scope.to_le_bytes());
+    out
 }
 
 fn decode_cached(blob: &[u8]) -> Result<Value, String> {

@@ -411,7 +411,7 @@ pub fn schema_get(
     version: u32,
 ) -> Result<Option<SchemaVersionRow>, SchemaStoreError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(rtxn, SCHEMA_VERSIONS_TABLE)?;
     let guard = versions.get(&(namespace, space, version))?;
     Ok(guard.map(|g| g.value()))
 }
@@ -452,7 +452,7 @@ pub fn schema_active_exact(
     scope: DeclScope<'_>,
 ) -> Result<Option<u32>, SchemaStoreError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
     let got = active.get(&(namespace, space))?.map(|g| g.value());
     Ok(got)
 }
@@ -508,7 +508,7 @@ pub fn schema_active(
     scope: DeclScope<'_>,
 ) -> Result<Option<u32>, SchemaStoreError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
     for sp in space_chain(space) {
         if let Some(v) = active.get(&(namespace, sp))?.map(|g| g.value()) {
             return Ok(Some(v));
@@ -553,7 +553,7 @@ pub fn schema_list(
     scope: DeclScope<'_>,
 ) -> Result<Vec<SchemaVersionRow>, SchemaStoreError> {
     let (namespace, space) = (scope.namespace(), scope.space_id());
-    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(rtxn, SCHEMA_VERSIONS_TABLE)?;
     let lo = (namespace, space, 0u32);
     let hi = (namespace, space, u32::MAX);
     let mut out = Vec::new();
@@ -570,7 +570,7 @@ pub fn schema_list(
 /// De-duplicated: a namespace whose base and two spaces each have a document
 /// is one namespace, and callers use this to enumerate tenants.
 pub fn schema_namespaces(rtxn: &ReadTransaction) -> Result<Vec<String>, SchemaStoreError> {
-    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
     let mut out: Vec<String> = Vec::new();
     for entry in active.iter()? {
         let (k, _v) = entry?;

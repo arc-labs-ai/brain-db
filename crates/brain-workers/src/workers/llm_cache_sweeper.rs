@@ -1,4 +1,4 @@
-//! Per-shard LLM extractor response cache sweeper.
+//! LLM response cache sweeper, over every space's `llm_cache.redb`.
 //!
 //! On every tick, ask the cache to delete every row whose
 //! `expires_at` is `<= now` — both from the main response table and
@@ -6,16 +6,13 @@
 //! grows unboundedly and long-running deployments eventually run out
 //! of disk.
 //!
-//! No-op when `OpsContext.llm_cache` is `None` (no LLM extractors
-//! configured) — the worker stays registered for introspection but
-//! its cycle returns 0 immediately.
+//! A space whose cache did not open is skipped: it holds nothing to expire.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_metadata::llm_cache::sweep_expired;
 use brain_ops::LlmCacheSweepMetrics;
 
 use crate::config::{WorkerConfig, WorkerKind};
@@ -74,31 +71,34 @@ impl LlmCacheSweeper {
     }
 
     async fn sweep_once(&self, ctx: &WorkerContext) -> Result<usize, WorkerError> {
-        let Some(cache) = ctx.ops.llm_cache.clone() else {
-            return Ok(0);
-        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let started = Instant::now();
-        // Lock the cache mutex only for the duration of the sweep,
-        // never across an `.await`. The sweep is one redb wtxn:
-        // bounded work, no IO awaits, no scheduler hand-offs.
-        let removed = {
+        // Each cache's mutex is held only for its own sweep, never across an
+        // `.await`: one redb wtxn of bounded work per space.
+        let mut removed = 0usize;
+        for store in ctx.ops.executor.stores.sweep_targets() {
+            let Some(cache) = store.llm_cache() else {
+                continue;
+            };
             let mut db = cache.lock();
-            match sweep_expired(&mut db, now) {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "brain_workers::llm_cache_sweep",
-                        error = %e,
-                        "llm cache sweep failed; retrying next tick",
-                    );
-                    return Ok(0);
-                }
+            let swept = db.write_txn().map_err(|e| e.to_string()).and_then(|wtxn| {
+                let n = brain_metadata::llm_cache_sweep_expired_sealed(&wtxn, now)
+                    .map_err(|e| e.to_string())?;
+                wtxn.commit().map_err(|e| e.to_string())?;
+                Ok(n)
+            });
+            match swept {
+                Ok(n) => removed += n,
+                Err(error) => tracing::warn!(
+                    target: "brain_workers::llm_cache_sweep",
+                    %error,
+                    "llm cache sweep failed for one space; retrying next tick",
+                ),
             }
-        };
+        }
         let elapsed = started.elapsed();
         if let Some(m) = self.metrics.as_ref() {
             m.inc_sweeps();
@@ -153,11 +153,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use brain_metadata::llm_cache::{
-        LlmCacheDb, LlmResponse, LLM_RESPONSES_TABLE, LLM_RESPONSE_TTL_TABLE,
-    };
-    use parking_lot::Mutex;
-
     use super::*;
 
     #[test]
@@ -167,51 +162,6 @@ mod tests {
     }
 
     // env-override parsing is tested once in crate::env.
-
-    #[test]
-    fn worker_tick_invokes_sweep_expired() {
-        // Seed an LlmCacheDb with one expired row + one fresh one,
-        // call the worker's sweep_once-equivalent (via the public
-        // helper), and assert only the expired row is removed.
-        // The worker delegates straight to `sweep_expired`, so this
-        // exercises the worker's "lock + call + count" wiring without
-        // pulling in the full WorkerContext stack.
-        let dir = tempfile::tempdir().unwrap();
-        let mut db = LlmCacheDb::open(dir.path().join("llm_cache.redb")).unwrap();
-        let resp = LlmResponse::new(vec![0u8; 8], 0, 0, 1, 0);
-        let now = 1_000_000u64;
-
-        let expired_hash = [0x01u8; 32];
-        let fresh_hash = [0x02u8; 32];
-        let wtxn = db.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(LLM_RESPONSES_TABLE).unwrap();
-            t.insert(&(expired_hash, 1u32, 1u32, 0u64, 0u64), &resp)
-                .unwrap();
-            t.insert(&(fresh_hash, 1u32, 1u32, 0u64, 0u64), &resp)
-                .unwrap();
-        }
-        {
-            let mut ttl = wtxn.open_table(LLM_RESPONSE_TTL_TABLE).unwrap();
-            ttl.insert(&(now - 1, expired_hash), &()).unwrap();
-            ttl.insert(&(now + 60, fresh_hash), &()).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let removed = sweep_expired(&mut db, now).unwrap();
-        assert_eq!(removed, 1, "exactly the expired row is removed");
-
-        // And the metrics path observes both `inc_sweeps` and the
-        // returned count: simulate the worker's post-sweep updates.
-        let metrics = Arc::new(LlmCacheSweepMetrics::new());
-        metrics.inc_sweeps();
-        metrics.add_rows_removed(removed as u64);
-        metrics.observe_sweep_duration(0.001);
-        let snap = metrics.snapshot();
-        assert_eq!(snap.sweeps_total, 1);
-        assert_eq!(snap.rows_removed_total, 1);
-        assert_eq!(snap.sweep_duration_seconds.count, 1);
-    }
 
     #[test]
     fn no_op_when_cache_unset() {
@@ -227,8 +177,5 @@ mod tests {
         // Use shutdown atomic just to silence the unused import on
         // CI configs that compile this without running tests.
         let _shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-        // And the Mutex/Arc imports are exercised by the seeded test
-        // above; this line documents the wire shape.
-        let _: Option<Arc<Mutex<LlmCacheDb>>> = None;
     }
 }

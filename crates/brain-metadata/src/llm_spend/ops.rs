@@ -47,7 +47,7 @@ pub fn llm_spend_get(
     namespace: &str,
     stage: u8,
 ) -> Result<u64, LlmSpendError> {
-    let table = match crate::schema::source::open_read(&rtxn, LLM_SPEND_TABLE) {
+    let table = match crate::schema::source::open_read(rtxn, LLM_SPEND_TABLE) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
         Err(e) => return Err(e.into()),
@@ -60,7 +60,7 @@ pub fn llm_spend_get(
 ///
 /// No production call site: nothing exposes the full ledger.
 pub fn llm_spend_iter(rtxn: &ReadTransaction) -> Result<Vec<(String, u8, u64)>, LlmSpendError> {
-    let table = match crate::schema::source::open_read(&rtxn, LLM_SPEND_TABLE) {
+    let table = match crate::schema::source::open_read(rtxn, LLM_SPEND_TABLE) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -98,7 +98,7 @@ pub fn namespace_total_micro_usd(
 
     let mut total: u64 = 0;
 
-    match crate::schema::source::open_read(&rtxn, LLM_SPEND_TABLE) {
+    match crate::schema::source::open_read(rtxn, LLM_SPEND_TABLE) {
         Ok(table) => {
             for entry in table.iter()? {
                 let (key, value) = entry?;

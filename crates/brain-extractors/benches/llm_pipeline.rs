@@ -28,7 +28,9 @@ use brain_extractors::{
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
-use brain_metadata::LlmCacheDb;
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+use brain_metadata::{LlmCacheDb, MetadataDb, SpaceStoreOf};
 use brain_protocol::schema::ExtractorTarget;
 use criterion::{black_box, criterion_group, Criterion};
 use futures_lite::future::block_on;
@@ -115,6 +117,47 @@ fn build_memory() -> Memory {
     }
 }
 
+/// One space's store holding [`build_memory`]'s row under the fixture
+/// subject, with its own `llm_cache.redb`.
+struct OneSpace(Arc<MetadataDb>);
+
+impl SpaceStoreOf for OneSpace {
+    fn space_store(&self, _id: MemoryId) -> Option<Arc<MetadataDb>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn open_space(dir: &std::path::Path) -> Arc<dyn SpaceStoreOf> {
+    let mut db = MetadataDb::open(dir.join("rows.redb")).expect("open store");
+    db.set_entity_keys(Arc::new(fixture_entity_keys()));
+    db.set_llm_cache(Arc::new(Mutex::new(
+        LlmCacheDb::open(dir.join("llm_cache.redb")).expect("open cache"),
+    )));
+    let id = MemoryId::pack(0, 1, 0);
+    let row = MemoryMetadata::new_active(
+        id,
+        brain_core::NamespaceId(0),
+        SpaceId::NIL,
+        SessionId(0),
+        1,
+        0,
+        Some(MemorySubject::new(FIXTURE_SUBJECT).expect("subject")),
+        brain_core::TrustTier::Observed,
+        MemoryKind::Episodic,
+        [0; 16],
+        1.0,
+        1,
+        0,
+    );
+    let wtxn = db.write_txn().expect("wtxn");
+    wtxn.open_table(MEMORIES_TABLE)
+        .expect("memories")
+        .insert(id.to_be_bytes(), &row)
+        .expect("insert");
+    wtxn.commit().expect("commit");
+    Arc::new(OneSpace(Arc::new(db)))
+}
+
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
         entity_type: "brain:Person".into(),
@@ -123,7 +166,7 @@ fn target() -> ExtractorTarget {
 
 fn build_extractor(
     client: Arc<dyn LlmClient>,
-    cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    cache: Option<Arc<dyn SpaceStoreOf>>,
 ) -> LlmExtractor {
     LlmExtractor::build(
         ExtractorId::from(EXT_ID),
@@ -163,9 +206,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
 
 fn bench_llm_cache_hit(c: &mut Criterion) {
     let dir = tempfile::tempdir().expect("tmp");
-    let cache = Arc::new(Mutex::new(
-        LlmCacheDb::open(dir.path().join("llm_cache.redb")).expect("open cache"),
-    ));
+    let cache = open_space(dir.path());
     // Prime the cache with one real call, then sub in an empty
     // scripted client so any cache-miss is loudly observable
     // (panic if hit).
@@ -203,9 +244,7 @@ fn bench_llm_cache_hit(c: &mut Criterion) {
 
 fn bench_llm_mock_miss(c: &mut Criterion) {
     let dir = tempfile::tempdir().expect("tmp");
-    let cache = Arc::new(Mutex::new(
-        LlmCacheDb::open(dir.path().join("llm_cache.redb")).expect("open cache"),
-    ));
+    let cache = open_space(dir.path());
     // Refill the queue every iteration via a closure — criterion's
     // `iter_batched` would be cleaner but `iter` keeps the file
     // small. We give the queue a very large number of responses to

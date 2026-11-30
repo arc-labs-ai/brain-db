@@ -19,10 +19,8 @@ use std::time::Duration;
 use brain_core::ExtractorKind;
 use brain_llm::LlmCredentialResolver;
 use brain_metadata::tables::extractor::ExtractorDefinition;
-use brain_metadata::LlmCacheDb;
 use brain_protocol::schema::ast::{CacheConfig, DurationAst, DurationUnit, TriggerExpr};
 use brain_protocol::schema::{ExtractorDef, ExtractorField};
-use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::classifier::{ClassifierExtractor, ClassifierModel, ClassifierOffload};
@@ -63,7 +61,7 @@ pub struct MaterializeDeps {
     /// that wants one fixed client passes a `RouterResolver` wrapping a
     /// `ModelRouter`.
     pub credential_resolver: Option<Arc<dyn LlmCredentialResolver>>,
-    pub llm_cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    pub llm_cache: Option<Arc<dyn brain_metadata::SpaceStoreOf>>,
     /// Output-token ceiling for one LLM extraction call
     /// (`[extractors.llm] max_tokens`). `None` uses
     /// [`crate::llm::DEFAULT_LLM_MAX_TOKENS`].

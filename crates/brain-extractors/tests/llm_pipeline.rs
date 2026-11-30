@@ -22,8 +22,10 @@ use brain_extractors::{
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmError, LlmMessage, LlmRequest, LlmResponse, LlmRole};
-use brain_metadata::llm_cache::LLM_RESPONSES_TABLE;
-use brain_metadata::LlmCacheDb;
+use brain_metadata::llm_cache::scoped::LLM_RESPONSES_SEALED_TABLE;
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+use brain_metadata::{LlmCacheDb, MetadataDb, SpaceStoreOf};
 use brain_protocol::schema::ExtractorTarget;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -140,7 +142,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
 
 fn build_extractor(
     client: Arc<dyn LlmClient>,
-    cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    cache: Option<Arc<dyn SpaceStoreOf>>,
     schema: Option<Value>,
     threshold: f32,
 ) -> LlmExtractor {
@@ -166,10 +168,66 @@ fn block_on<F: std::future::Future<Output = ExtractionResult>>(f: F) -> Extracti
     futures_lite::future::block_on(f)
 }
 
-fn open_cache_in(dir: &std::path::Path) -> Arc<Mutex<LlmCacheDb>> {
-    Arc::new(Mutex::new(
+/// One space's store: the row every test extracts, filed under the fixture
+/// subject, with that subject's key and the space's own `llm_cache.redb`.
+struct OneSpace(Arc<MetadataDb>);
+
+impl SpaceStoreOf for OneSpace {
+    fn space_store(&self, _id: MemoryId) -> Option<Arc<MetadataDb>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn open_cache_in(dir: &std::path::Path) -> Arc<dyn SpaceStoreOf> {
+    let mut db = MetadataDb::open(dir.join("rows.redb")).unwrap();
+    db.set_entity_keys(Arc::new(fixture_entity_keys()));
+    db.set_llm_cache(Arc::new(Mutex::new(
         LlmCacheDb::open(dir.join("llm_cache.redb")).unwrap(),
-    ))
+    )));
+    let row = MemoryMetadata::new_active(
+        MemoryId::pack(0, 1, 0),
+        brain_core::NamespaceId(0),
+        fixed_space(),
+        SessionId(0),
+        1,
+        0,
+        Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+        brain_core::TrustTier::Observed,
+        MemoryKind::Episodic,
+        [0; 16],
+        1.0,
+        1,
+        0,
+    );
+    let wtxn = db.write_txn().unwrap();
+    wtxn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(MemoryId::pack(0, 1, 0).to_be_bytes(), &row)
+        .unwrap();
+    wtxn.commit().unwrap();
+    Arc::new(OneSpace(Arc::new(db)))
+}
+
+/// Every sealed cache row in the store's cache, as `(token_count)`s.
+fn cached_token_counts(cache: &Arc<dyn SpaceStoreOf>) -> Vec<u32> {
+    use redb::ReadableTable as _;
+    let store = cache.space_store(MemoryId::pack(0, 1, 0)).unwrap();
+    let db = store.llm_cache().unwrap().lock();
+    let rtxn = db.read_txn().unwrap();
+    let t = rtxn.open_table(LLM_RESPONSES_SEALED_TABLE).unwrap();
+    t.iter()
+        .unwrap()
+        .map(|r| r.unwrap().1.value().token_count)
+        .collect()
+}
+
+/// Drop every sealed cache row, as an eviction would.
+fn evict_all(cache: &Arc<dyn SpaceStoreOf>) {
+    let store = cache.space_store(MemoryId::pack(0, 1, 0)).unwrap();
+    let mut db = store.llm_cache().unwrap().lock();
+    let wtxn = db.write_txn().unwrap();
+    wtxn.delete_table(LLM_RESPONSES_SEALED_TABLE).unwrap();
+    wtxn.commit().unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -232,26 +290,8 @@ fn cache_row_invalidation_re_arms_call() {
     let _ = block_on(ext.run(&ctx(&reg), &mem));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Manually evict the cache row. The input hash folds the full
-    // prompt context + tenant, so ask the extractor for the exact key
-    // it wrote rather than reconstructing it from the text alone.
-    let key = (
-        ext.cache_input_hash(&ctx(&reg), &mem),
-        EXT_ID_RAW,
-        EXT_VERSION,
-        model_id_hash("claude-haiku-4-5"),
-        // Credential scope: a FixedResolver bills every namespace to HOUSE.
-        brain_llm::CredentialScope::HOUSE.get(),
-    );
-    {
-        let mut db = cache.lock();
-        let wtxn = db.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(LLM_RESPONSES_TABLE).unwrap();
-            t.remove(&key).unwrap();
-        }
-        wtxn.commit().unwrap();
-    }
+    // Manually evict the cache row.
+    evict_all(&cache);
 
     // Next run misses → second scripted response is consumed.
     let r2 = block_on(ext.run(&ctx(&reg), &mem));
@@ -325,24 +365,9 @@ fn retry_cached_token_count_sums_both_calls() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "retried exactly once");
 
     // Inspect the cached row's token_count: 50 (first) + 80 (retry) = 130.
-    let key = (
-        ext.cache_input_hash(&ctx(&reg), &mem),
-        EXT_ID_RAW,
-        EXT_VERSION,
-        model_id_hash("claude-haiku-4-5"),
-        // Credential scope: a FixedResolver bills every namespace to HOUSE.
-        brain_llm::CredentialScope::HOUSE.get(),
-    );
-    let db = cache.lock();
-    let rtxn = db.read_txn().unwrap();
-    let t = rtxn.open_table(LLM_RESPONSES_TABLE).unwrap();
-    let row = t
-        .get(&key)
-        .unwrap()
-        .expect("cached row present after retry");
     assert_eq!(
-        row.value().token_count,
-        130,
+        cached_token_counts(&cache),
+        vec![130],
         "cached token_count must include both the first call and the retry"
     );
 }
@@ -455,7 +480,7 @@ fn ctx_full<'a>(
 
 fn build_extractor_prompt(
     client: Arc<dyn LlmClient>,
-    cache: Option<Arc<Mutex<LlmCacheDb>>>,
+    cache: Option<Arc<dyn SpaceStoreOf>>,
     prompt: &str,
 ) -> LlmExtractor {
     LlmExtractor::build(
