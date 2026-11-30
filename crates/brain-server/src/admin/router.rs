@@ -118,6 +118,15 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         rebuild::handle_index,
     );
 
+    // ──────── /v1/erasure/phase2 — §9a phase 2 ───────────────────────────
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/erasure/phase2",
+        state.clone(),
+        erasure::phase2,
+    );
+
     // ──────── /v1/space-residency ───────────────────────────────────────
     let r = with_state(
         r,

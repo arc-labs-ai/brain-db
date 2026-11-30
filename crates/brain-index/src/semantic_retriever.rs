@@ -74,6 +74,14 @@ pub trait SemanticRetriever: Send + Sync {
     /// Default: nothing held, nothing dropped.
     fn release_space(&self, _namespace_id: u32, _space: [u8; 16]) {}
 
+    /// Pay a space's read cost at activation (§14): decrypt its vectors once
+    /// into its resident view, so its reads score them without opening a
+    /// sealed row each. Called by an activation; [`Self::release_space`]
+    /// frees it.
+    ///
+    /// Default: nothing to build.
+    fn activate_space(&self, _namespace_id: u32, _space: [u8; 16]) {}
+
     /// Return a memory's stored embedding by id. Used to cue-condition
     /// graph-walk candidates — a structurally-walked node's score is
     /// multiplied by its cosine to the query — so the always-on entity-graph

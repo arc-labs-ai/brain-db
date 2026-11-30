@@ -978,3 +978,53 @@ async fn a_namespace_wide_read_catches_a_deferred_space_up_without_activating_it
         .map_or(0, |row| row.charged_bytes);
     assert_eq!(charged, 0, "and charges nothing to the budget");
 }
+
+/// Erasure phase 2's per-space step through the shard: the space's
+/// graph.hnsw is deleted (it may name an erased memory's id), and a space
+/// without one is no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_2_drops_a_spaces_persisted_graph() {
+    let dir = TempDir::new().unwrap();
+    let namespace = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let space = [9u8; 16];
+    {
+        let shared = Arc::new(
+            brain_metadata::MetadataDb::open_at(
+                shard_dir.join("metadata.redb"),
+                brain_metadata::StoreLevel::Shard,
+            )
+            .unwrap(),
+        );
+        let stores =
+            brain_planner::executor::context::NamespaceStores::new(shared, shard_dir.clone())
+                .with_key_sources(Arc::new(
+                    brain_planner::executor::context::FixtureKeySources,
+                ));
+        drop(stores.space(namespace, space).expect("space store"));
+        let graph = stores.space_paths(namespace, space).unwrap().graph_hnsw();
+        std::fs::write(&graph, b"structure").unwrap();
+    }
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
+    let graph = shard_dir.join(format!("ns/{}/1/graph.hnsw", namespace.raw()));
+    assert!(graph.exists());
+    handle
+        .drop_space_derived(namespace, space)
+        .await
+        .expect("phase 2 step");
+    assert!(!graph.exists(), "phase 2 leaves no graph.hnsw behind");
+    handle
+        .drop_space_derived(namespace, space)
+        .await
+        .expect("a space with no graph.hnsw is no error");
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .expect("blocking join")
+        .expect("join");
+}

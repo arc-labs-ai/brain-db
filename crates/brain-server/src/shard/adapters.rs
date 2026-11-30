@@ -581,7 +581,10 @@ impl SnapshotSource for ShardSnapshotSource {
                         ))
                     })?;
                 for (ord, store) in spaces {
-                    copies.push((space_rel(namespace, ord, brain_storage::ROWS_DB_FILE), store));
+                    copies.push((
+                        space_rel(namespace, ord, brain_storage::ROWS_DB_FILE),
+                        store,
+                    ));
                 }
                 // Offloaded spaces: `namespace_spaces` skips them because
                 // they do not open, so their archive is found by path.

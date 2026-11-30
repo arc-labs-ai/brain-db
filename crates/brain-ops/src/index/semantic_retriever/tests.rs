@@ -2406,3 +2406,152 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
         "the right namespace's graph holds exactly its own one row",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Resident view (§14: the cost goes to activation, not to reads)
+// ---------------------------------------------------------------------------
+
+/// Remove a memory's stored vector, so any later read that still decrypts
+/// per read can no longer score it.
+fn drop_stored_vector(stores: &NamespaceStores, space: SpaceId, id: MemoryId) {
+    let store = stores
+        .space(brain_core::NamespaceId::from(ns()), space)
+        .expect("space store");
+    let wtxn = store.write_txn().unwrap();
+    wtxn.open_table(brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE)
+        .unwrap()
+        .remove(&id.to_be_bytes())
+        .unwrap();
+    wtxn.commit().unwrap();
+}
+
+/// An Active exact-tier space is decrypted once into its resident view: a
+/// later read scores a memory even after its sealed vector row is gone, and
+/// releasing the space (eviction, erasure phase 2) drops the view.
+#[test]
+fn an_active_space_reads_its_resident_view_until_released() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let planted: Vec<MemoryId> = (1..=5usize)
+        .map(|n| plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false))
+        .collect();
+    register_space(&metadata, space, 5);
+    let retriever = build_retriever_for_query(stores.clone(), graded(1));
+    let config = space_config(space);
+
+    let first = ids(&retrieve_space(&retriever, &config, graded(1)));
+    assert_eq!(retriever.space_view_len(ns(), space.into()), Some(5));
+
+    drop_stored_vector(&stores, space, planted[0]);
+    let second = ids(&retrieve_space(&retriever, &config, graded(1)));
+    assert_eq!(
+        second, first,
+        "the view serves the read; nothing is decrypted again"
+    );
+
+    retriever.release_space(ns(), space.into());
+    assert_eq!(retriever.space_view_len(ns(), space.into()), None);
+    let third = ids(&retrieve_space(&retriever, &config, graded(1)));
+    assert!(
+        !third.contains(&planted[0]),
+        "a rebuilt view reads what the rows hold now"
+    );
+}
+
+/// Activation pays the bulk decrypt, and a cold space read by a broad
+/// read builds no view: it must not become resident (§8c).
+#[test]
+fn activation_builds_the_view_and_a_cold_read_builds_none() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let (hot, cold) = (SpaceId::new(), SpaceId::new());
+    for n in 1..=3usize {
+        plant_space_memory(&metadata, n as u64, hot, n as u64, graded(n), false);
+        plant_space_memory(&metadata, 10 + n as u64, cold, n as u64, graded(n), false);
+    }
+    register_space(&metadata, hot, 3);
+    register_space(&metadata, cold, 3);
+    {
+        let registry = registry_store(ns());
+        let registry = registry.as_deref().unwrap_or(&metadata);
+        let wtxn = registry.write_txn().unwrap();
+        {
+            let mut t = wtxn.open_table(SPACES_TABLE).unwrap();
+            let key = space_key(ns(), cold.into());
+            let mut meta = redb::ReadableTable::get(&t, &key).unwrap().unwrap().value();
+            meta.activity = brain_metadata::tables::space::SpaceActivity::Inactive;
+            t.insert(&key, &meta).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    let retriever = build_retriever_for_query(stores, graded(1));
+
+    retriever.activate_space(ns(), hot.into());
+    assert_eq!(retriever.space_view_len(ns(), hot.into()), Some(3));
+
+    let broad = namespace_config(ns());
+    let found = retrieve_with(&retriever, &broad, graded(1));
+    assert!(!found.is_empty());
+    assert_eq!(
+        retriever.space_view_len(ns(), cold.into()),
+        None,
+        "a cold space is read per read and holds nothing resident"
+    );
+}
+
+/// Make a memory's stored vector unopenable, as an erased subject's is: the
+/// row is there, sealed for another memory, so opening it fails.
+fn seal_as_erased(stores: &NamespaceStores, space: SpaceId, id: MemoryId, donor: MemoryId) {
+    use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
+    let store = stores
+        .space(brain_core::NamespaceId::from(ns()), space)
+        .expect("space store");
+    let wtxn = store.write_txn().unwrap();
+    {
+        let mut t = wtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
+        let sealed = redb::ReadableTable::get(&t, &donor.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        t.insert(&id.to_be_bytes(), &sealed).unwrap();
+    }
+    wtxn.commit().unwrap();
+}
+
+/// Erasure phase 2 over a graph-tier space: once its graph is released and
+/// its graph.hnsw gone, the warm pass rebuilds a graph holding only the rows
+/// whose vectors still open — the erased memory is not in it.
+#[test]
+fn a_graph_rebuilt_after_phase_2_holds_no_erased_memory() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let planted: Vec<MemoryId> = (1..=20usize)
+        .map(|n| plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false))
+        .collect();
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let config = space_config(space);
+    let retriever = build_retriever_for_query(stores.clone(), graded(1));
+    retrieve_space(&retriever, &config, graded(1));
+    warm(&retriever);
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(20));
+
+    // The erased subject's vector no longer opens.
+    seal_as_erased(&stores, space, planted[0], planted[1]);
+    // Phase 2: the RAM graph and the persisted structure are dropped.
+    retriever.release_space(ns(), space.into());
+    let graph_file = stores
+        .space_paths(brain_core::NamespaceId::from(ns()), space)
+        .unwrap()
+        .graph_hnsw();
+    std::fs::remove_file(&graph_file).unwrap();
+
+    retrieve_space(&retriever, &config, graded(1));
+    warm(&retriever);
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(19));
+    let found = ids(&retrieve_space(&retriever, &config, graded(1)));
+    assert!(!found.contains(&planted[0]));
+    let rebuilt = brain_index::space_graph::AdjacencyGraph::read(&graph_file).unwrap();
+    assert!(
+        !rebuilt.ids().contains(&planted[0]),
+        "the new graph.hnsw names no erased id"
+    );
+}

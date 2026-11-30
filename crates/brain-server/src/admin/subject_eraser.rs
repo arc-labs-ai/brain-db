@@ -69,6 +69,21 @@ fn mark_phase2(
     Ok(())
 }
 
+/// A namespace's receipt chain, opened once and shared: the chain is a redb
+/// file, which refuses a second open in one process.
+fn cached_log<'a>(
+    receipts: &'a mut HashMap<PathBuf, ReceiptLog>,
+    path: &PathBuf,
+) -> Result<&'a ReceiptLog, EraseError> {
+    if !receipts.contains_key(path) {
+        let log = ReceiptLog::open(path).map_err(|e| failed("receipt open", e))?;
+        receipts.insert(path.clone(), log);
+    }
+    receipts
+        .get(path)
+        .ok_or_else(|| failed("receipt", "namespace receipt chain is not open"))
+}
+
 fn failed(stage: &'static str, error: impl std::fmt::Display) -> EraseError {
     EraseError::Failed {
         stage,
@@ -132,6 +147,42 @@ impl StoreSubjectEraser {
 }
 
 impl SubjectEraser for StoreSubjectEraser {
+    fn phase2_target(
+        &self,
+        namespace: &str,
+        completes_seq: u64,
+    ) -> Result<super::handlers::erasure::Phase2Target, EraseError> {
+        use brain_metadata::erasure_receipt::ReceiptKind;
+        let store = self.namespace(namespace)?;
+        let shard_index = self
+            .shards
+            .iter()
+            .position(|shard| shard.shard_id() == store.shard)
+            .ok_or_else(|| failed("phase 2", "the namespace's shard is not running"))?;
+        let mut receipts = self.receipts.lock();
+        let log = cached_log(&mut receipts, &store.receipt_path)?;
+        let phase1 = log
+            .get(completes_seq)
+            .map_err(|e| failed("receipt read", e))?
+            .ok_or_else(|| failed("phase 2", format!("no receipt {completes_seq}")))?
+            .receipt;
+        if !matches!(phase1.kind, ReceiptKind::Phase1) {
+            return Err(failed(
+                "phase 2",
+                format!("receipt {completes_seq} is not a phase 1"),
+            ));
+        }
+        let completed = log
+            .completion_of(completes_seq)
+            .map_err(|e| failed("receipt read", e))?;
+        Ok(super::handlers::erasure::Phase2Target {
+            shard_index,
+            namespace_id: store.id,
+            phase1,
+            completed,
+        })
+    }
+
     fn spaces_holding(
         &self,
         namespace: &str,
@@ -235,14 +286,7 @@ impl SubjectEraser for StoreSubjectEraser {
         // One append at a time keeps the receipt's predecessor and sequence
         // bound to the chain head that the append extends.
         let mut receipts = self.receipts.lock();
-        if !receipts.contains_key(&store.receipt_path) {
-            let log =
-                ReceiptLog::open(&store.receipt_path).map_err(|e| failed("receipt open", e))?;
-            receipts.insert(store.receipt_path.clone(), log);
-        }
-        let log = receipts
-            .get(&store.receipt_path)
-            .ok_or_else(|| failed("receipt", "namespace receipt chain is not open"))?;
+        let log = cached_log(&mut receipts, &store.receipt_path)?;
         let signed = log
             .append(draft, &signer)
             .map_err(|e| failed("receipt append", e))?;

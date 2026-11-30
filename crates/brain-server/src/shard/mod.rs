@@ -223,6 +223,14 @@ pub(crate) enum ShardRequest {
     /// Offload an Inactive space to its `archive/`, or restore an Offloaded
     /// one (admin `POST /v1/space-residency`). Replies with the state the
     /// space is left in.
+    /// Drop one space's derived structures — its persisted `graph.hnsw`, its
+    /// RAM graph and resident view, and its vector pools — so they are
+    /// rebuilt from the rows that remain (erasure phase 2, §2/§9a).
+    DropSpaceDerived {
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        reply_tx: Sender<Result<(), String>>,
+    },
     SpaceResidency {
         namespace: brain_core::NamespaceId,
         space: [u8; 16],
@@ -1730,6 +1738,31 @@ impl ShardHandle {
     ///
     /// # Errors
     /// The shard is gone, or the transition was refused or failed.
+    /// Drop one space's derived structures. See `Shard::drop_space_derived`.
+    ///
+    /// # Errors
+    /// The shard is gone, or the graph file would not delete.
+    pub async fn drop_space_derived(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+    ) -> Result<(), ShardError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ShardRequest::DropSpaceDerived {
+                namespace,
+                space,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?
+            .map_err(ShardError::Snapshot)
+    }
+
     pub async fn space_residency(
         &self,
         namespace: brain_core::NamespaceId,
@@ -2532,6 +2565,36 @@ impl Shard {
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         self.do_rebuild_tantivy(target).await
+    }
+
+    /// Erasure phase 2 for one space: drop its RAM graph, resident view and
+    /// vector pools, then delete its `graph.hnsw`. Each may still carry an
+    /// erased subject's ids or points; each is rebuilt from the rows that
+    /// remain, where an erased vector no longer opens. RAM goes first, and
+    /// this runs on the shard main loop with the warm pass, so no build in
+    /// flight can write the old graph back after the file is gone.
+    fn drop_space_derived(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+    ) -> Result<(), String> {
+        let stores = &self.ops.executor.stores;
+        self.ops
+            .semantic_retriever
+            .release_space(namespace.raw(), space);
+        if let Ok(store) = stores.space(namespace, space) {
+            brain_planner::executor::pools::release(&store);
+        }
+        let paths = stores
+            .space_paths(namespace, space)
+            .map_err(|e| e.to_string())?;
+        match std::fs::remove_file(paths.graph_hnsw()) {
+            Ok(()) => std::fs::File::open(paths.root())
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!("sync space directory: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("delete graph.hnsw: {e}")),
+        }
     }
 
     /// Move one space between Inactive and Offloaded (§8c): `offload`
@@ -5618,6 +5681,19 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     warn!(
                         shard_id = shard.shard_id,
                         "BackfillProgressSnapshot reply dropped (caller gone)"
+                    );
+                }
+            }
+            ShardRequest::DropSpaceDerived {
+                namespace,
+                space,
+                reply_tx,
+            } => {
+                let result = shard.drop_space_derived(namespace, space);
+                if reply_tx.send_async(result).await.is_err() {
+                    warn!(
+                        shard_id = shard.shard_id,
+                        "DropSpaceDerived reply dropped (caller gone)"
                     );
                 }
             }

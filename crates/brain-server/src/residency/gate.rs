@@ -316,6 +316,9 @@ impl ShardResidency {
         self.open_for_activation(namespace, space)?;
         match super::commit_activation(db, namespace, space, vectors, now) {
             Ok(estimate) => {
+                // The space is Active: pay its read cost now (§14), so the
+                // measured activation includes the bulk decrypt.
+                self.semantic.activate_space(namespace, space);
                 let elapsed = started.elapsed();
                 self.metrics
                     .duration_ms

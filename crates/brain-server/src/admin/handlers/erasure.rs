@@ -152,6 +152,26 @@ pub trait SubjectEraser: Send + Sync {
         namespace: &str,
         space: [u8; 16],
     ) -> Result<Vec<LegalHold>, EraseError>;
+
+    /// What phase 2 of the phase 1 receipt `completes_seq` must reach: the
+    /// spaces that receipt names, the shard holding them, and the completion
+    /// already appended for it, if any.
+    fn phase2_target(
+        &self,
+        namespace: &str,
+        completes_seq: u64,
+    ) -> Result<Phase2Target, EraseError>;
+}
+
+/// See [`SubjectEraser::phase2_target`].
+pub struct Phase2Target {
+    /// Index of the namespace's shard in the admin plane's shard list.
+    pub shard_index: usize,
+    pub namespace_id: brain_core::NamespaceId,
+    /// The phase 1 receipt phase 2 completes.
+    pub phase1: brain_metadata::erasure_receipt::ErasureReceipt,
+    /// The completion already on the chain, when phase 2 has run.
+    pub completed: Option<SignedReceipt>,
 }
 
 /// Why an erasure or a hold operation could not proceed.
@@ -459,6 +479,98 @@ pub async fn erase(
         status,
         serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct Phase2Body {
+    namespace: String,
+    completes_seq: u64,
+}
+
+/// `POST /v1/erasure/phase2` — §9a phase 2 for one phase 1 receipt: every
+/// space that receipt reached has its derived structures dropped (its
+/// `graph.hnsw`, its RAM graph and resident view, its vector pools), to be
+/// rebuilt from the rows that remain, and only then is the completion
+/// receipt appended — so the completion claims nothing that has not
+/// happened. Idempotent: a receipt already completed answers with its
+/// completion.
+pub async fn phase2(
+    req: Request<Incoming>,
+    state: Arc<AdminState>,
+) -> brain_http::Result<Response<ResponseBody>> {
+    let Some(eraser) = state.subject_eraser.as_deref() else {
+        return Ok(unavailable());
+    };
+    let body = match read_bounded_body(req.into_body()).await {
+        Ok(b) => b,
+        Err(e) => return Ok(map_body_error(e)),
+    };
+    let Ok(parsed) = serde_json::from_slice::<Phase2Body>(&body) else {
+        return Ok(text_response(
+            StatusCode::BAD_REQUEST,
+            "invalid JSON body: expected namespace and completes_seq\n",
+        ));
+    };
+    let target = match eraser.phase2_target(&parsed.namespace, parsed.completes_seq) {
+        Ok(target) => target,
+        Err(EraseError::UnknownNamespace) => {
+            return Ok(text_response(StatusCode::NOT_FOUND, "unknown namespace\n"))
+        }
+        Err(e) => return Ok(text_response(StatusCode::CONFLICT, &format!("{e}\n"))),
+    };
+    let signed = if let Some(done) = target.completed {
+        done
+    } else {
+        let Some(shard) = state.shards.get(target.shard_index) else {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the namespace's shard is not running\n",
+            ));
+        };
+        for space in &target.phase1.spaces {
+            if let Err(e) = shard.drop_space_derived(target.namespace_id, *space).await {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "space {}: derived structures not dropped: {e}\n",
+                        hex32(space)
+                    ),
+                ));
+            }
+        }
+        let draft = ReceiptDraft {
+            kind: ReceiptKind::Phase2Completion {
+                completes_seq: parsed.completes_seq,
+            },
+            namespace: parsed.namespace.clone(),
+            subject_bytes: target.phase1.subject_bytes,
+            spaces: target.phase1.spaces.clone(),
+            destroyed_key_ids: Vec::new(),
+            destruction_seqs: Vec::new(),
+            counts: ErasureCounts::default(),
+            issued_at_unix_ms: now_unix_ms(),
+            phase2_deadline_unix_ms: target.phase1.phase2_deadline_unix_ms,
+            endpoints: Vec::new(),
+            endpoints_stated: false,
+        };
+        match eraser.emit_receipt(&parsed.namespace, draft) {
+            Ok(signed) => signed,
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("derived structures dropped; the completion was not recorded: {e}\n"),
+                ))
+            }
+        }
+    };
+    let body = serde_json::json!({
+        "namespace": parsed.namespace,
+        "completes_seq": parsed.completes_seq,
+        "receipt_seq": signed.receipt.seq,
+        "spaces": signed.receipt.spaces.iter().map(hex32).collect::<Vec<_>>(),
+        "receipt": signed.receipt.render(),
+    });
+    Ok(json_response(StatusCode::OK, format!("{body}\n")))
 }
 
 /// `GET /v1/legal-holds?namespace=&space=` — every hold in one space,

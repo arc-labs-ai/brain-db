@@ -184,11 +184,27 @@ impl SpaceGraph {
     }
 }
 
+/// One exact-tier space's resident view: its vectors decrypted once into
+/// anonymous memory, so an exact scan scores them without opening a sealed
+/// row per read. Filled by activation and by reads, pruned to the rows the
+/// space still lists, and dropped with the space's graph on eviction or
+/// erasure phase 2.
+#[derive(Default)]
+struct ExactView {
+    /// Each memory's decrypted vector, or `None` for a stored vector that
+    /// will not open — an erased subject's — so it is not retried per read.
+    vectors: HashMap<MemoryId, Option<Box<[f32; VECTOR_DIM]>>>,
+}
+
 /// The per-space graphs resident on this shard, keyed by
 /// `(namespace_id, space_id)`. Derived state: an entry may be dropped at any
 /// time and the space's next query rebuilds it.
 struct SpaceGraphCache {
     graphs: HashMap<(u32, [u8; 16]), SpaceGraph>,
+    /// The resident views of Active spaces in the exact tier (§14: "the cost
+    /// goes to activation, not to reads"). A space above the tier holds no
+    /// view here: its graph's [`ResidentVectors`] is its one resident copy.
+    views: HashMap<(u32, [u8; 16]), ExactView>,
     /// Monotonic query ordinal stamped into `last_used`.
     clock: u64,
 }
@@ -197,6 +213,7 @@ impl SpaceGraphCache {
     fn new() -> Self {
         Self {
             graphs: HashMap::new(),
+            views: HashMap::new(),
             clock: 0,
         }
     }
@@ -326,6 +343,56 @@ impl BrainSemanticRetriever {
     }
 
     #[cfg(test)]
+    fn space_view_len(&self, namespace_id: u32, space_bytes: [u8; 16]) -> Option<usize> {
+        self.space_graphs
+            .read()
+            .views
+            .get(&(namespace_id, space_bytes))
+            .map(|view| view.vectors.len())
+    }
+
+    /// Decrypt every vector `space` lists that its resident view does not
+    /// hold yet: the bulk decrypt an activation pays so reads do not.
+    fn fill_view(&self, namespace_id: u32, space_bytes: [u8; 16]) -> Result<(), SemanticError> {
+        let store = self.space_store(namespace_id, space_bytes)?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
+        let memories_t = rtxn
+            .open_table(MEMORIES_TABLE)
+            .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
+        let vectors = brain_metadata::VectorReader::open(
+            &rtxn,
+            store.subject_keys(),
+            brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
+        )
+        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
+        let mut cache = self.space_graphs.write();
+        let view = cache.views.entry((namespace_id, space_bytes)).or_default();
+        for entry in memories_t
+            .iter()
+            .map_err(|e| SemanticError::Internal(format!("memory scan: {e}")))?
+        {
+            let (key, _) =
+                entry.map_err(|e| SemanticError::Internal(format!("memory row read: {e}")))?;
+            let id = MemoryId::from_raw(u128::from_be_bytes(key.value()));
+            if view.vectors.contains_key(&id) {
+                continue;
+            }
+            match read_vector(&vectors, id) {
+                Ok(Some(v)) => {
+                    view.vectors.insert(id, Some(Box::new(v)));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    view.vectors.insert(id, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn space_graph_nodes(&self, namespace_id: u32, space_bytes: [u8; 16]) -> Option<usize> {
         self.space_graphs
             .read()
@@ -411,7 +478,13 @@ impl BrainSemanticRetriever {
             };
             match graph_hits {
                 Some(found) => hits.extend(found),
-                None => hits.extend(self.brute_force_memory(vector, config, filters, space)?),
+                None => hits.extend(self.brute_force_memory(
+                    vector,
+                    config,
+                    filters,
+                    space,
+                    active && rows <= SPACE_BRUTEFORCE_MAX,
+                )?),
             }
         }
         hits.sort_by(|a, b| {
@@ -938,6 +1011,7 @@ impl BrainSemanticRetriever {
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         space_bytes: [u8; 16],
+        resident: bool,
     ) -> Result<Vec<(MemoryId, f32)>, SemanticError> {
         let namespace_id = filters.namespace_id;
         let store = self.space_store(namespace_id, space_bytes)?;
@@ -959,12 +1033,24 @@ impl BrainSemanticRetriever {
         let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
         let query_norm = l2_norm(vector);
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
+        // An Active space reads its resident view and decrypts only the rows
+        // the view does not hold yet; anything else (a cold space a broad
+        // read touches) decrypts per read and builds nothing (§8c).
+        let mut cache = resident.then(|| self.space_graphs.write());
+        let mut view = cache
+            .as_mut()
+            .map(|cache| cache.views.entry((namespace_id, space_bytes)).or_default());
+        let mut listed: HashSet<MemoryId> = HashSet::new();
         let rows = memories_t
             .iter()
             .map_err(|e| SemanticError::Internal(format!("memory scan: {e}")))?;
         for entry in rows {
             let (key, row) =
                 entry.map_err(|e| SemanticError::Internal(format!("memory row read: {e}")))?;
+            let id = MemoryId::from_raw(u128::from_be_bytes(key.value()));
+            if view.is_some() {
+                listed.insert(id);
+            }
             if !memory_row_passes(
                 &row.value(),
                 namespace_id,
@@ -976,11 +1062,21 @@ impl BrainSemanticRetriever {
             ) {
                 continue;
             }
-            let id = MemoryId::from_raw(u128::from_be_bytes(key.value()));
-            let v = match vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
-                b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                    .transpose()
-            }) {
+            if let Some(Some(held)) = view.as_ref().and_then(|view| view.vectors.get(&id)) {
+                let cos = cosine_prenorm(vector, query_norm, held);
+                if cos >= config.similarity_threshold {
+                    hits.push((id, cos));
+                }
+                continue;
+            }
+            if view
+                .as_ref()
+                .is_some_and(|view| view.vectors.contains_key(&id))
+            {
+                // Held as "will not open": an erased subject's vector.
+                continue;
+            }
+            let v = match read_vector(&vectors, id) {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(e) => {
@@ -991,12 +1087,24 @@ impl BrainSemanticRetriever {
                         error = %e,
                         "space scan: stored vector did not open; candidate dropped",
                     );
+                    if let Some(view) = view.as_mut() {
+                        view.vectors.insert(id, None);
+                    }
                     continue;
                 }
             };
+            if let Some(view) = view.as_mut() {
+                view.vectors.insert(id, Some(Box::new(v)));
+            }
             let cos = cosine_prenorm(vector, query_norm, &v);
             if cos >= config.similarity_threshold {
                 hits.push((id, cos));
+            }
+        }
+        // A row the space no longer lists (a hard forget) leaves the view.
+        if let Some(view) = view {
+            if view.vectors.len() > listed.len() {
+                view.vectors.retain(|id, _| listed.contains(id));
             }
         }
         hits.sort_by(|a, b| {
@@ -1227,10 +1335,27 @@ impl SemanticRetriever for BrainSemanticRetriever {
     }
 
     fn release_space(&self, namespace_id: u32, space: [u8; 16]) {
-        self.space_graphs
-            .write()
-            .graphs
-            .remove(&(namespace_id, space));
+        let mut cache = self.space_graphs.write();
+        cache.graphs.remove(&(namespace_id, space));
+        cache.views.remove(&(namespace_id, space));
+    }
+
+    fn activate_space(&self, namespace_id: u32, space: [u8; 16]) {
+        let exact_tier = matches!(
+            self.space_row_count(namespace_id, space),
+            Ok(Some((rows, _))) if rows <= SPACE_BRUTEFORCE_MAX
+        );
+        if !exact_tier {
+            return;
+        }
+        if let Err(e) = self.fill_view(namespace_id, space) {
+            tracing::warn!(
+                target: "brain_ops::semantic_retriever",
+                namespace_id,
+                error = %e,
+                "activation: resident view not built; the first read builds it",
+            );
+        }
     }
 
     fn vector_for(

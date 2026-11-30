@@ -110,6 +110,18 @@ pub fn update_if_loaded(store: &MetadataDb, lane: Lane, change: impl FnOnce(&mut
     }
 }
 
+/// Drop every loaded pool of the space `store` holds, so the next use
+/// reloads it from the durable rows: what an erasure's phase 2 does to the
+/// derived structures, which may still carry an erased subject's points.
+pub fn release(store: &MetadataDb) {
+    let Some(pools) = store.resident_if_made::<SpacePools>() else {
+        return;
+    };
+    for lane in LANES {
+        *pools.slot(lane).write() = None;
+    }
+}
+
 /// Fold up to `budget` points into the graphs of every loaded pool above
 /// the exact tier, across the spaces whose stores are open. Returns how many
 /// were folded; `0` means nothing is left to do.
