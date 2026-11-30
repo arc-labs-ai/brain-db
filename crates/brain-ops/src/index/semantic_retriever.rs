@@ -1124,25 +1124,6 @@ impl BrainSemanticRetriever {
         }
         Ok(direct)
     }
-
-    fn merge_and_rerank(
-        &self,
-        memory: Vec<RankedItem>,
-        statement: Vec<RankedItem>,
-        config: &SemanticRetrieverConfig,
-    ) -> Vec<RankedItem> {
-        let mut combined: Vec<RankedItem> = memory.into_iter().chain(statement).collect();
-        combined.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        combined.truncate(config.top_k);
-        for (i, item) in combined.iter_mut().enumerate() {
-            item.rank = (i as u32) + 1;
-        }
-        combined
-    }
 }
 
 impl SemanticRetriever for BrainSemanticRetriever {
@@ -1180,7 +1161,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
             SemanticScope::Both => {
                 let memory = self.search_memory(&vector, config, &config.filters.0, None)?;
                 let statement = self.search_statement(&vector, config, &config.filters.0)?;
-                Ok(self.merge_and_rerank(memory, statement, config))
+                Ok(merge_and_rerank(memory, statement, config))
             }
         };
         let search_us = t_search.elapsed().as_micros();
@@ -1383,6 +1364,44 @@ fn narrow_to_spaces(
         space_ids: spaces,
         ..filters.clone()
     }
+}
+
+/// Order the lane's two corpora into the one ranked list fusion consumes.
+///
+/// Each corpus arrives ranked among itself, and the two are interleaved
+/// one for one with the memory taking the earlier slot. The merged list is
+/// never ordered by score across the two corpora: a statement cosine and a
+/// memory cosine are not comparable, because a statement is a single
+/// clause and a memory a whole passage, so the same cue scores
+/// systematically higher against the shorter text. Interleaving bounds
+/// what a statement hit can cost a memory at one rank position, so the
+/// best-matching memory reaches fusion at rank 1 or 2 whatever the
+/// statement corpus scored.
+///
+/// `top_k` therefore takes about half its slots from each corpus, and a
+/// memory is never crowded out of the pool by the statement corpus being
+/// the larger of the two.
+fn merge_and_rerank(
+    memory: Vec<RankedItem>,
+    statement: Vec<RankedItem>,
+    config: &SemanticRetrieverConfig,
+) -> Vec<RankedItem> {
+    let mut combined: Vec<RankedItem> = Vec::with_capacity(memory.len() + statement.len());
+    let mut memory = memory.into_iter();
+    let mut statement = statement.into_iter();
+    loop {
+        let (m, s) = (memory.next(), statement.next());
+        if m.is_none() && s.is_none() {
+            break;
+        }
+        combined.extend(m);
+        combined.extend(s);
+    }
+    combined.truncate(config.top_k);
+    for (i, item) in combined.iter_mut().enumerate() {
+        item.rank = (i as u32) + 1;
+    }
+    combined
 }
 
 /// Merge the hits several per-space lanes produced into one ranked list.

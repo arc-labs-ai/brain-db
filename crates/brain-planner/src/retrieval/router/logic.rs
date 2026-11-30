@@ -226,7 +226,14 @@ impl RetrievalProfile {
             QueryClass::Paraphrase => Self {
                 weights: PerRetrieverWeights {
                     semantic: 1.5,
-                    lexical: 1.0,
+                    // Lexical ranks within its own lane without displacing the
+                    // semantic ordering, and stays non-zero because it reaches
+                    // rows the semantic pool does not. A cue whose own terms
+                    // reach only a small slice of the corpus is served worse by
+                    // this weighting than by `ExactTerm`'s, and the router has
+                    // no corpus signal to tell the two apart: one weight serves
+                    // both shapes.
+                    lexical: 0.5,
                     // The unanchored memory-rider is a weak,
                     // lower-precision signal; keep it from swaying the
                     // semantic-led ordering on free-text queries.
@@ -244,7 +251,7 @@ impl RetrievalProfile {
             QueryClass::ListAggregation => Self {
                 weights: PerRetrieverWeights {
                     semantic: 1.5,
-                    lexical: 1.0,
+                    lexical: 0.5,
                     graph: 0.5,
                     temporal: 0.5,
                 },
@@ -502,9 +509,17 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
     // the unanchored memory-edge walk it used to pull in returned
     // low-precision neighbour memories that outranked direct semantic/lexical
     // hits. Similar-memory recall is the semantic retriever's job.
+    //
+    // A cue that reached this rule carries no anchor and no exact term.
+    // Lexical ranks within its own lane without displacing the semantic
+    // ordering, and stays non-zero because it still reaches rows the semantic
+    // pool does not. The `Paraphrase` and
+    // `ListAggregation` profiles carry the same weight: the planner takes the
+    // MAXIMUM of the rule's weight and the profile's, so raising either one
+    // alone raises the lane.
     if weights.is_empty() && features.has_text {
         upsert_max(&mut weights, Retriever::Semantic, 1.0);
-        upsert_max(&mut weights, Retriever::Lexical, 1.0);
+        upsert_max(&mut weights, Retriever::Lexical, 0.5);
     }
 
     // Rules 3 + 4 add no retrievers — they signal the filter chain.

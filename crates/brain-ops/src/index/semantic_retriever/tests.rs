@@ -2632,3 +2632,99 @@ fn a_stronger_knowledge_lane_cannot_push_the_own_space_answer_out_of_the_cut() {
         "the survivors still read in descending cosine",
     );
 }
+
+/// A statement is one clause and a memory a whole passage, so the same cue
+/// scores higher against the statement. The lane must not read that as the
+/// statement being the better answer: the best memory stays at the head.
+#[test]
+fn a_higher_scoring_statement_cannot_push_the_best_memory_off_the_lane_head() {
+    let mem = |slot: u64, score: f32| RankedItem {
+        id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
+        rank: 0,
+        score,
+        snippet: None,
+    };
+    let stmt = |b: u8, score: f32| RankedItem {
+        id: RankedItemId::Statement(brain_core::StatementId::from_bytes([b; 16])),
+        rank: 0,
+        score,
+        snippet: None,
+    };
+    // Every statement outscores every memory, which is the shape a paraphrased
+    // cue produces against this corpus.
+    let memory = vec![mem(1, 0.47), mem(2, 0.45), mem(3, 0.44)];
+    let best_memory = memory[0].id;
+    let statement = vec![stmt(9, 0.57), stmt(8, 0.55), stmt(7, 0.51), stmt(6, 0.50)];
+
+    let merged = super::merge_and_rerank(memory, statement, &bruteforce_config(0.0));
+
+    assert_eq!(
+        merged[0].id, best_memory,
+        "the best memory lost the lane head to a statement's higher cosine",
+    );
+    assert_eq!(
+        merged.iter().map(|i| i.rank).collect::<Vec<_>>(),
+        (1..=merged.len() as u32).collect::<Vec<_>>(),
+        "the lane must hand fusion a dense 1-based rank sequence",
+    );
+    assert!(
+        matches!(merged[1].id, RankedItemId::Statement(_)),
+        "the two corpora interleave, so the statement corpus takes rank 2",
+    );
+}
+
+/// `top_k` is spent on both corpora, so the statement corpus being the larger
+/// of the two cannot crowd memories out of the pool fusion sees.
+#[test]
+fn the_cut_spends_half_its_slots_on_each_corpus() {
+    let mem = |slot: u64| RankedItem {
+        id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
+        rank: 0,
+        // Every memory scores below every statement.
+        score: 0.30,
+        snippet: None,
+    };
+    let stmt = |b: u8| RankedItem {
+        id: RankedItemId::Statement(brain_core::StatementId::from_bytes([b; 16])),
+        rank: 0,
+        score: 0.90,
+        snippet: None,
+    };
+    let memory: Vec<RankedItem> = (1..=20_u64).map(mem).collect();
+    let statement: Vec<RankedItem> = (1..=60_u8).map(stmt).collect();
+    let mut cfg = bruteforce_config(0.0);
+    cfg.top_k = 10;
+
+    let merged = super::merge_and_rerank(memory, statement, &cfg);
+
+    assert_eq!(merged.len(), 10);
+    let memories = merged
+        .iter()
+        .filter(|i| matches!(i.id, RankedItemId::Memory(_)))
+        .count();
+    assert_eq!(
+        memories, 5,
+        "the larger statement corpus took more than its half of the cut",
+    );
+}
+
+/// One corpus empty is the single-lane case: the other keeps its own order.
+#[test]
+fn a_corpus_with_no_hits_leaves_the_other_untouched() {
+    let mem = |slot: u64, score: f32| RankedItem {
+        id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
+        rank: 0,
+        score,
+        snippet: None,
+    };
+    let memory = vec![mem(1, 0.9), mem(2, 0.8), mem(3, 0.7)];
+    let ids: Vec<_> = memory.iter().map(|i| i.id).collect();
+
+    let merged = super::merge_and_rerank(memory, Vec::new(), &bruteforce_config(0.0));
+
+    assert_eq!(merged.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+    assert_eq!(
+        merged.iter().map(|i| i.rank).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+}
