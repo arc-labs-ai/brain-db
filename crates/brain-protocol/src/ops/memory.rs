@@ -1409,8 +1409,12 @@ pub struct RecallResponseFrame {
     /// Per-stage read-pipeline trace. Populated only on the FINAL frame and
     /// only when the request set `trace = true`; `None` otherwise (and
     /// omitted from the wire map so `trace = false` recalls pay nothing).
+    ///
+    /// Boxed: an untraced frame is the common frame and must not carry the
+    /// footprint of a diagnostic it does not hold. The box is invisible on the
+    /// wire — the encoding is the trace's own.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub trace: Option<RecallTrace>,
+    pub trace: Option<Box<RecallTrace>>,
 }
 
 impl RecallResponseFrame {
@@ -1448,9 +1452,9 @@ pub struct RecallTrace {
     pub retrievers: Vec<RecallTraceRetriever>,
     /// Survivor counts after each filter-chain step.
     pub filter_chain: RecallTraceFilterChain,
-    /// The rerank stage's outcome. `None` when the cross-encoder isn't
-    /// loaded on this shard (operator opted out of rerank), so the result
-    /// is RRF-only ordered.
+    /// The post-fusion reorder report. Always `Some` on a traced recall,
+    /// including on a shard that loads no cross-encoder: that shard still
+    /// reorders in this region, and this block is what accounts for it.
     pub rerank: Option<RecallTraceRerank>,
     /// End-to-end wall-time of the retrieval execution, in milliseconds.
     pub total_latency_ms: f64,
@@ -1458,6 +1462,235 @@ pub struct RecallTrace {
     /// contributing lane. `None` when trace detail wasn't requested or
     /// fusion produced nothing.
     pub fusion: Option<RecallTraceFusion>,
+    /// What happened between the post-fusion order and the rows handed to
+    /// resolution. Always present on a traced recall: every stage it reports
+    /// runs on every recall, so an empty vector here means that stage removed
+    /// or moved nothing — not that it was skipped.
+    pub assembly: RecallTraceAssembly,
+    /// What resolution did with the assembled rows: the shape outcome, and
+    /// the per-stage ledger of what the answer cites and the caller did not
+    /// receive. Always present on a traced recall; `gaps` empty is the same
+    /// claim `evidence_complete = true` makes on the frame.
+    pub resolution: RecallTraceResolution,
+    /// What the cue cost to turn into vectors before any lane ran. Always
+    /// present on a traced recall.
+    pub embed: RecallTraceEmbed,
+}
+
+/// The cue's embed stage in a traced RECALL.
+///
+/// The cue is embedded twice on a provider that treats the query and passage
+/// sides differently, and once on a provider that does not. Both numbers are
+/// wall-time around the embed call, so a provider-served embed includes its
+/// network time.
+///
+/// Neither number says whether the embed was served from the shard's
+/// embedding cache: the cache's hit counters sit on the caching dispatcher and
+/// not on the `Dispatcher` surface the read path holds.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceEmbed {
+    /// Wall-time of the cue-side embed, in milliseconds. This is the vector
+    /// the graph lane's cue-relevance guard scores against.
+    pub cue_latency_ms: f64,
+    /// Wall-time of the query-side embed, in milliseconds — the vector the
+    /// semantic lane probes with. `0.0` when `query_reused_cue` is set and no
+    /// second embed was issued.
+    pub query_latency_ms: f64,
+    /// Whether the query side reused the cue's vector. True for a provider
+    /// that embeds both sides alike, in which case one embed answers for both.
+    pub query_reused_cue: bool,
+}
+
+/// What happened to the candidate order between the post-fusion capture
+/// ([`RecallTraceRerank::after_order`]) and the rows resolution was handed.
+///
+/// Three stages reorder or remove rows in this region: the cue-relevance guard
+/// demotes graph-only candidates to the tail, the projector maps each fused
+/// item to the memory it answers with, and the caller's own space takes
+/// precedence over the namespace's knowledge space. A row in
+/// `order_into_resolution` that is absent from `after_order` was reached
+/// through a statement hit; a row in `after_order` that is absent here was
+/// removed, and `projector_dropped` or [`RecallTraceResolution::gaps`] names
+/// by what.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceAssembly {
+    /// The candidates the cue-relevance guard moved to the tail: memories no
+    /// lane but the entity-graph walk surfaced. A demoted candidate is still
+    /// an answer and may still be returned — it is ranked behind every
+    /// candidate a cue-driven lane surfaced, whatever its fused score said.
+    /// Empty when the cue failed to embed, since the guard needs a cue vector
+    /// to judge relevance against.
+    pub graph_only_demoted: Vec<WireMemoryId>,
+    /// One entry per returned row that was reached through a statement hit
+    /// rather than through a memory lane. The memory inherits the STATEMENT's
+    /// fused position, so such a row carries a rank no memory-lane score
+    /// explains and is absent from the post-fusion order entirely.
+    pub statement_sourced: Vec<RecallTraceStatementSource>,
+    /// The candidates the projector removed, each with the cause.
+    ///
+    /// These are the removals the answer's gap ledger cannot carry: a
+    /// candidate that is not a memory, or whose memory row is gone, duplicated
+    /// or outside the caller's scope, is not the caller's missing evidence.
+    /// A candidate a post-fusion FILTER removed is missing evidence and
+    /// reaches the caller as a [`RecallTraceResolution::gaps`] entry instead.
+    pub projector_dropped: Vec<RecallTraceProjectorDrop>,
+    /// The order resolution was actually handed, which is the order the
+    /// returned rows are drawn from.
+    pub order_into_resolution: Vec<WireMemoryId>,
+}
+
+/// One returned memory that a statement hit, not a memory lane, surfaced.
+///
+/// RECALL is memory-centric: a statement is provenance and the memory it
+/// evidences is the answer, so a statement hit is replaced by its first
+/// evidence memory. The memory keeps the statement's fused position.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceStatementSource {
+    /// The memory the statement hit was replaced by — the row the caller
+    /// receives.
+    pub memory_id: WireMemoryId,
+    /// The statement that surfaced it. This is the handle `STATEMENT_GET`
+    /// names, so a caller can read the provenance the row came through.
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// The statement's zero-based position in the fused order the projector
+    /// walked. This is the position the memory inherited.
+    pub fused_rank: u32,
+    /// The statement's fused score, which the returned memory carries as its
+    /// own.
+    pub fused_score: f32,
+}
+
+/// Why the projector removed a candidate. Each variant is a removal the
+/// answer's gap ledger does not report, because none of them is evidence the
+/// caller is missing.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceProjectorDropCause {
+    /// An entity or relation hit. RECALL answers with memories, and these
+    /// carry none.
+    NotMemoryBacked = 0,
+    /// A statement hit whose statement is gone, tombstoned, or carries no
+    /// inline evidence memory, so it names no memory to answer with.
+    StatementHasNoEvidenceMemory = 1,
+    /// The memory was already surfaced by an earlier-ranked hit. Only the
+    /// first appearance is kept, so the answer set holds no duplicate.
+    DuplicateMemory = 2,
+    /// The memory row no longer exists.
+    MemoryRowMissing = 3,
+    /// The memory row is tombstoned. A deleted row is no longer evidence.
+    MemoryTombstoned = 4,
+    /// The row's own `(namespace, space)` owner is outside the caller's read
+    /// scope. The lexical and graph lanes do not push the scope down, so this
+    /// is where a foreign row is refused.
+    OutOfCallerScope = 5,
+    /// A drop cause this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report a cause
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// One candidate the projector removed, with the cause.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceProjectorDrop {
+    /// The removed candidate, kind-tagged: the projector drops `Statement`,
+    /// `Entity` and `Relation` items as well as `Memory` ones.
+    pub item: RecallTraceDroppedId,
+    pub cause: RecallTraceProjectorDropCause,
+}
+
+/// How the requested shape fared against the truth state, mirroring the
+/// pipeline-internal `ShapeOutcome` with the displacing state named.
+///
+/// Distinct from the frame's `shape_disposition`, which collapses every
+/// displacement to one value: here the state that displaced the request is on
+/// the wire.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceResolutionOutcome {
+    /// No `want` was declared, so the shape is `PASSAGES` by the omission
+    /// rule. Every RECALL reports this: the RECALL wire carries no predicate,
+    /// so no RECALL can declare a cell.
+    NotDeclared = 0,
+    /// The requested shape is the delivered shape.
+    Honoured = 1,
+    /// The cell index says the value is contested, so no single value exists.
+    DisplacedContested = 2,
+    /// The cell holds no row. Nothing was ever claimed there.
+    DisplacedEmptyNoCell = 3,
+    /// The cell exists and holds no current claim.
+    DisplacedEmptyNoCurrentClaim = 4,
+    /// Every claim in the cell is stored current and none is in force at the
+    /// read instant.
+    DisplacedEmptyNotInForce = 5,
+    /// The cell holds exactly one current claim, so there is nothing to
+    /// enumerate or to dispute.
+    DisplacedOneCurrentClaim = 6,
+    /// The predicate holds several current claims, so one value cannot be
+    /// returned without choosing.
+    DisplacedMultiValued = 7,
+    /// An outcome this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report an outcome
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// Which stage removed a row the answer cites, mirroring the
+/// pipeline-internal `DropReason`.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceDropReason {
+    /// A post-fusion filter step — the kind, session, salience, age-bound or
+    /// attribution gate.
+    Filter = 0,
+    /// The caller's `exclude` set subtraction.
+    Exclude = 1,
+    /// The token or cost ceiling.
+    Budget = 2,
+    /// The diversity penalty in assembly.
+    Diversity = 3,
+    /// A lane that declined, timed out or failed, so the row never entered
+    /// the candidate set at all.
+    LaneDeclined = 4,
+    /// A drop reason this build cannot name reads as unknown; the surrounding
+    /// trace still decodes, so a peer one version ahead can report a reason
+    /// this build does not know.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// One row the answer cites that the caller did not receive.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceGap {
+    /// The missing row, kind-tagged.
+    pub item: RecallTraceDroppedId,
+    /// Which stage took it. `None` means no stage recorded the removal: the
+    /// lanes never surfaced the row at all, which the per-stage counts say and
+    /// this ledger cannot attribute. An absent reason is therefore an answer,
+    /// not a missing value.
+    pub reason: Option<RecallTraceDropReason>,
+}
+
+/// What resolution did with the assembled rows: the shape outcome and the
+/// per-stage ledger behind `evidence_complete`.
+///
+/// `evidence_complete` on the frame says THAT the answer is short of what it
+/// cites; `gaps` says which rows and which stage took each one.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceResolution {
+    /// How the requested shape fared against the truth state.
+    pub outcome: RecallTraceResolutionOutcome,
+    /// What the answer cites and the caller did not receive. Empty exactly
+    /// when the frame reports `evidence_complete = true`.
+    pub gaps: Vec<RecallTraceGap>,
 }
 
 /// What one retriever lane did during a traced RECALL.
@@ -1621,22 +1854,37 @@ pub struct RecallTraceFilterChain {
     pub dropped_by_limit: Vec<RecallTraceDroppedId>,
 }
 
-/// Outcome of the cross-encoder rerank stage in a RECALL trace.
+/// The post-fusion reorder report in a RECALL trace.
+///
+/// `before_order` and `after_order` bracket the whole region that reorders
+/// the fused list — recency boost, then cross-encoder rerank, then
+/// diversity — so the pair accounts for every reorder the read pipeline
+/// performs after fusion, on every shard. `applied`, `candidates` and
+/// `latency_ms` report on the cross-encoder stage alone.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceRerank {
-    /// `true` when the cross-encoder ran and re-sorted the fused list;
-    /// `false` when it was loaded but had no candidates with fetchable text
-    /// (RRF order returned unchanged).
+    /// The cross-encoder's own verdict and nothing wider: `true` only when
+    /// it ran and re-sorted the fused list.
+    ///
+    /// `false` does not distinguish a shard that loads no cross-encoder from
+    /// one that loaded it and found no candidate with fetchable text —
+    /// neither moved anything. `GET /v1/capabilities` reports `rerank` for
+    /// whether the shard loads one.
     pub applied: bool,
     /// Number of candidates the cross-encoder scored. `0` when not applied.
     pub candidates: u32,
     /// Rerank wall-time in milliseconds. `0.0` when not applied.
     pub latency_ms: f64,
-    /// Full-detail mode only: the fused (pre-rerank) order, so the client
-    /// can show exactly what the cross-encoder moved.
+    /// Full-detail mode only: the id order entering the post-fusion reorder
+    /// region, captured before the recency boost.
     pub before_order: Vec<WireMemoryId>,
-    /// Full-detail mode only: the post-rerank order, so the client can show
-    /// exactly what the cross-encoder moved.
+    /// Full-detail mode only: the id order leaving the post-fusion reorder
+    /// region, captured after diversity and before the final `limit`
+    /// truncation.
+    ///
+    /// Any difference from `before_order` is a reorder the fused ranks alone
+    /// do not explain. It is not necessarily the cross-encoder's: `applied`
+    /// is what says whether that stage moved anything.
     pub after_order: Vec<WireMemoryId>,
 }
 

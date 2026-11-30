@@ -81,8 +81,11 @@ use brain_protocol::{
     ReasonTrace, ReasonTraceBase, ReasonTraceCandidate, ReasonTraceCentroid,
     ReasonTraceEdgeCandidate, ReasonTraceIdWithText, ReasonTraceScoreBreakdown,
     ReasonTraceScoredId, ReasonTraceWalk, RecallRequest, RecallResponseFrame, RecallTrace,
-    RecallTraceDroppedId, RecallTraceFilterChain, RecallTraceRerank, RecallTraceRetriever,
-    RecallTraceRetrieverStatus, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
+    RecallTraceAssembly, RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed,
+    RecallTraceFilterChain, RecallTraceGap, RecallTraceProjectorDrop,
+    RecallTraceProjectorDropCause, RecallTraceRerank, RecallTraceResolution,
+    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
+    RecallTraceStatementSource, RelationCreateRequest, RelationCreateResponse, RelationGetRequest,
     RelationGetResponse, RelationListFromRequest, RelationListFromResponseFrame,
     RelationListToRequest, RelationListToResponseFrame, RelationSupersedeRequest,
     RelationSupersedeResponse, RelationTombstoneRequest, RelationTombstoneResponse,
@@ -1681,7 +1684,7 @@ fn corpus() -> Vec<Case> {
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
-        trace: Some(RecallTrace {
+        trace: Some(Box::new(RecallTrace {
             retrievers: vec![
                 RecallTraceRetriever {
                     name: RetrieverNameWire::Semantic,
@@ -1735,7 +1738,48 @@ fn corpus() -> Vec<Case> {
             }),
             total_latency_ms: 4.75,
             fusion: None,
-        }),
+            assembly: RecallTraceAssembly {
+                graph_only_demoted: vec![mid()],
+                statement_sourced: vec![RecallTraceStatementSource {
+                    memory_id: mid(),
+                    statement_id: SID,
+                    fused_rank: 3,
+                    fused_score: 0.5,
+                }],
+                projector_dropped: vec![RecallTraceProjectorDrop {
+                    item: RecallTraceDroppedId {
+                        kind: RankedItemKindWire::Entity,
+                        id: mid(),
+                    },
+                    cause: RecallTraceProjectorDropCause::NotMemoryBacked,
+                }],
+                order_into_resolution: vec![mid()],
+            },
+            resolution: RecallTraceResolution {
+                outcome: RecallTraceResolutionOutcome::NotDeclared,
+                gaps: vec![
+                    RecallTraceGap {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Memory,
+                            id: mid(),
+                        },
+                        reason: Some(RecallTraceDropReason::Filter),
+                    },
+                    RecallTraceGap {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Memory,
+                            id: mid(),
+                        },
+                        reason: None,
+                    },
+                ],
+            },
+            embed: RecallTraceEmbed {
+                cue_latency_ms: 0.75,
+                query_latency_ms: 0.5,
+                query_reused_cue: false,
+            },
+        })),
     };
     cases.push(resp_case(
         "resp_recall_trace",

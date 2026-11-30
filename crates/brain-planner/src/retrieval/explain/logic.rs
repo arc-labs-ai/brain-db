@@ -2,12 +2,18 @@
 //!
 //! The plan-structure diagnostic format.
 //!
-//! - [`render_plan`] takes a `QueryPlan` and returns a
-//!   human-readable text report — no execution.
-//! - [`render_trace`] takes the plan + a `QueryMetadata`
-//!   and appends an EXECUTION block with per-retriever
-//!   latency / status / result count, filter-chain survivor
-//!   counts, and total wall-time.
+//! - [`render_plan`] takes a `QueryPlan` and the `QueryRequest`
+//!   it was planned from, and returns a human-readable text
+//!   report — no execution.
+//! - [`render_trace`] takes the plan + the request + a
+//!   `QueryMetadata` and appends an EXECUTION block with
+//!   per-retriever latency / status / result count,
+//!   filter-chain survivor counts, and total wall-time.
+//!
+//! Both carry the request because the plan does not: the cue text
+//! the report echoes on its `QUERY:` line is a property of the
+//! request, and a report that cannot name the query it explains
+//! cannot be matched to the query that produced it.
 //!
 //! Format is plain text, monospace-friendly, designed for
 //! `tracing`-style logs or wire-text frames. JSON serialisation
@@ -16,11 +22,18 @@
 use std::fmt::Write;
 
 use crate::retrieval::executor::{QueryMetadata, RetrieverStatus};
-use crate::retrieval::filters::{FilterChain, FilterChainStats};
+use crate::retrieval::filters::FilterChainStats;
 use crate::retrieval::planner::{
     pushdown_targets, PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig,
 };
-use crate::retrieval::router::{OverrideKind, Retriever};
+use crate::retrieval::router::{OverrideKind, QueryRequest, Retriever};
+
+/// Longest cue text the `QUERY:` line prints, in bytes.
+///
+/// The wire layer bounds a request's text at 16 KiB, which is not a line. Past
+/// this bound the line prints the prefix and the count of bytes it did not
+/// print, so one report stays one screen and a long query is still identifiable.
+const QUERY_ECHO_MAX_BYTES: usize = 512;
 
 /// Render a `QueryPlan` as a human-readable EXPLAIN report.
 ///
@@ -29,22 +42,22 @@ use crate::retrieval::router::{OverrideKind, Retriever};
 /// yet known; the fusion line reports `k=adaptive`. TRACE, which executes,
 /// renders the concrete effective k via [`render_trace`].
 #[must_use]
-pub fn render_plan(plan: &QueryPlan) -> String {
-    render_plan_inner(plan, None)
+pub fn render_plan(plan: &QueryPlan, request: &QueryRequest) -> String {
+    render_plan_inner(plan, request, None)
 }
 
 /// Shared plan renderer. `effective_k` is the RRF constant execution
 /// actually used (from [`QueryMetadata::effective_fusion_k`]); `None`
 /// means the plan-only EXPLAIN path where no execution has happened.
-fn render_plan_inner(plan: &QueryPlan, effective_k: Option<u32>) -> String {
+fn render_plan_inner(plan: &QueryPlan, request: &QueryRequest, effective_k: Option<u32>) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "QUERY: <see request text in calling layer>");
+    render_query(&mut s, request);
     let _ = writeln!(s, "PLAN:");
     render_routing(&mut s, plan);
     render_pre_filters(&mut s, plan);
     render_retrievers(&mut s, plan);
     render_fusion(&mut s, plan, effective_k);
-    render_post_filters(&mut s, &plan.post_filters);
+    render_post_filters(&mut s, plan);
     let _ = writeln!(s, "  LIMIT: {}", plan.limit);
     let _ = writeln!(s, "  ESTIMATED COST: {:.1}ms", plan.estimated_cost_ms);
     s
@@ -56,13 +69,42 @@ fn render_plan_inner(plan: &QueryPlan, effective_k: Option<u32>) -> String {
 /// ([`QueryMetadata::effective_fusion_k`]), so EXPLAIN/TRACE and execution
 /// agree rather than always printing the plan's nominal k.
 #[must_use]
-pub fn render_trace(plan: &QueryPlan, metadata: &QueryMetadata) -> String {
-    let mut s = render_plan_inner(plan, Some(metadata.effective_fusion_k));
+pub fn render_trace(plan: &QueryPlan, request: &QueryRequest, metadata: &QueryMetadata) -> String {
+    let mut s = render_plan_inner(plan, request, Some(metadata.effective_fusion_k));
     let _ = writeln!(s, "EXECUTION:");
     render_per_retriever(&mut s, metadata);
     render_filter_stats(&mut s, &metadata.filter_stats);
     let _ = writeln!(s, "  TOTAL LATENCY: {:.1}ms", metadata.total_latency_ms);
     s
+}
+
+/// The cue text this plan was built for, as the caller sent it.
+///
+/// Printed in its escaped form: the report is line-oriented and read by line
+/// prefix, and the text is caller-supplied, so a query carrying a newline
+/// cannot forge a second line of the report. A request with no cue text — a
+/// bare entity anchor is a real plan — prints `<none>`. Text past
+/// [`QUERY_ECHO_MAX_BYTES`] is cut at a character boundary and the bytes not
+/// printed are counted.
+fn render_query(s: &mut String, request: &QueryRequest) {
+    let Some(text) = request.text.as_deref() else {
+        let _ = writeln!(s, "QUERY: <none>");
+        return;
+    };
+    if text.len() <= QUERY_ECHO_MAX_BYTES {
+        let _ = writeln!(s, "QUERY: {text:?}");
+        return;
+    }
+    let mut cut = QUERY_ECHO_MAX_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let _ = writeln!(
+        s,
+        "QUERY: {:?} (+{} more bytes)",
+        &text[..cut],
+        text.len() - cut,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +342,23 @@ fn render_fusion(s: &mut String, plan: &QueryPlan, effective_k: Option<u32>) {
     );
 }
 
-fn render_post_filters(s: &mut String, chain: &FilterChain) {
+/// Everything the request runs after fusion, in the order it runs: the
+/// filter-chain predicates, then the reorder stages the plan selects.
+///
+/// The `!tombstoned` / `!superseded` guards run on every request and are named
+/// on every request. `recency` is named whenever the query carries a temporal
+/// signal — a temporal expression, an explicit time filter, or an `as_of`
+/// anchor; `diversity(mmr)` whenever the router detected list intent. Both
+/// reorder the fused list without dropping a row, and the pair
+/// `rerank_before_order` / `rerank_after_order` in a full-detail TRACE shows
+/// what they moved.
+///
+/// The cross-encoder rerank stage is not named here: whether it runs is a
+/// property of the shard, not of the plan, and TRACE reports it as `rerank`.
+/// `none` names a request that filters on nothing, admits tombstoned and
+/// superseded rows, and carries neither a temporal nor a list signal.
+fn render_post_filters(s: &mut String, plan: &QueryPlan) {
+    let chain = &plan.post_filters;
     let mut parts: Vec<String> = Vec::new();
     if !chain.kind_filter.is_empty() {
         parts.push(format!("kind in {:?}", chain.kind_filter));
@@ -314,16 +372,17 @@ fn render_post_filters(s: &mut String, chain: &FilterChain) {
     if let Some(c) = chain.confidence_min {
         parts.push(format!("confidence >= {c:.2}"));
     }
-    // !tombstoned / !superseded are implicit defaults — only
-    // surface them when the request also carries an explicit
-    // filter, so a no-filter EXPLAIN reads as `none` instead of
-    // listing the always-on guards.
-    let has_explicit_filter = !parts.is_empty();
-    if has_explicit_filter && !chain.include_tombstoned {
+    if !chain.include_tombstoned {
         parts.push("!tombstoned".into());
     }
-    if has_explicit_filter && !chain.include_superseded {
+    if !chain.include_superseded {
         parts.push("!superseded".into());
+    }
+    if plan.routing.temporal_pushdown || chain.as_of_record_time_unix_nanos.is_some() {
+        parts.push("recency".into());
+    }
+    if plan.routing.list_intent {
+        parts.push("diversity(mmr)".into());
     }
     let summary = if parts.is_empty() {
         "none".to_string()

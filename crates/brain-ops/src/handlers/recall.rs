@@ -59,16 +59,21 @@ use brain_planner::retrieval::router::{
 use brain_protocol::envelope::request::{MemoryKindWire, RecallRequest, RecallScopeWire};
 use brain_protocol::envelope::response::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
-    RecallResponseFrame, RecallTrace, RecallTraceCandidate, RecallTraceDroppedId,
-    RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem, RecallTraceRerank,
-    RecallTraceRetriever, RecallTraceRetrieverStatus,
+    RecallResponseFrame, RecallTrace, RecallTraceAssembly, RecallTraceCandidate,
+    RecallTraceDropReason, RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain,
+    RecallTraceFusion, RecallTraceFusionItem, RecallTraceGap, RecallTraceProjectorDrop,
+    RecallTraceProjectorDropCause, RecallTraceRerank, RecallTraceResolution,
+    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
+    RecallTraceStatementSource,
 };
 use brain_protocol::RetrieverNameWire;
 
 use brain_metadata::attribution::{
     attribution_admits, memory_binding, person_anchors, AttributionVerdict, MemoryBinding,
 };
-use brain_planner::resolution::{DropReason, EmptyReason, Shape, ShapeOutcome};
+use brain_planner::resolution::{
+    DisplacingState, DropReason, EmptyReason, EvidenceGap, Shape, ShapeOutcome,
+};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -221,7 +226,7 @@ struct RecallGathered {
     /// what makes `evidence_complete` false. Dropping a candidate without
     /// recording it here would report a complete answer over a thinned set.
     post_fusion_drops: PostFusionDrops,
-    trace: Option<RecallTrace>,
+    trace: Option<Box<RecallTrace>>,
     metric_sample: RecallMetricSample,
 }
 
@@ -238,20 +243,49 @@ async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGa
         &crate::handlers::embed_credential::caller_namespace_name(ctx),
         ctx.executor.caller_space.into(),
     );
+    // The embed stage is timed only for a traced recall; an untraced one takes
+    // no clock reading.
+    let cue_started = req.trace.then(Instant::now);
     let cue_vec = crate::embedding::embed_reactor_safe(&embedder, &req.cue_text)
         .await
         .ok();
-    let query_vec = crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
-        .await
-        .ok();
-    // The cue's anchors are the subject the caller DECLARED, never one mined
-    // from the cue. They seed two rank-side stages and nothing else: the
-    // entity-graph traversal lane, which `retrieve_memories` cue-conditions so
-    // the structural walk cannot re-introduce the subject-dump flood, and the
-    // attribution gate, which decides which subject within the caller's scope
-    // a candidate is about.
+    let cue_latency_ms = elapsed_ms(cue_started);
+    // A provider that embeds both sides of a text alike answers one vector
+    // for the cue and the query, so the cue's vector IS the query's and the
+    // second embed is not issued. One that marks its query side answers
+    // false and both sides are embedded.
+    let query_reused_cue = embedder.query_is_symmetric();
+    let query_started = (req.trace && !query_reused_cue).then(Instant::now);
+    let query_vec = if query_reused_cue {
+        cue_vec
+    } else {
+        crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
+            .await
+            .ok()
+    };
+    let embed = RecallTraceEmbed {
+        cue_latency_ms,
+        query_latency_ms: elapsed_ms(query_started),
+        query_reused_cue,
+    };
+    // The anchors THIS handler hands the planner are the subject the caller
+    // DECLARED, never one mined from the cue: an unanchored structural walk
+    // re-introduces the subject-dump flood. They seed two rank-side stages and
+    // nothing else: the entity-graph traversal lane, which `retrieve_memories`
+    // cue-conditions, and the attribution gate, which decides which subject
+    // within the caller's scope a candidate is about.
+    //
+    // The executor's graph expansion resolves anchors of its own from the cue
+    // text and is not bound by this; what it finds reaches fusion without
+    // passing through here.
     let anchors = resolve_cue_anchors(req, ctx);
-    retrieve_memories(req, ctx, &anchors, cue_vec.as_ref(), query_vec).await
+    retrieve_memories(req, ctx, &anchors, cue_vec.as_ref(), query_vec, embed).await
+}
+
+/// Milliseconds since a stage's start reading. A stage with no reading was not
+/// timed, which only a traced recall takes, and reports zero.
+fn elapsed_ms(started: Option<Instant>) -> f64 {
+    started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Stage 2 — resolve a candidate pool (this shard's, or the cross-shard merge)
@@ -272,7 +306,7 @@ fn resolve_gathered(
     let RecallGathered {
         memories,
         post_fusion_drops,
-        trace,
+        mut trace,
         metric_sample,
     } = gathered;
 
@@ -317,10 +351,21 @@ fn resolve_gathered(
         .filter_map(|id| by_id.remove(&id))
         .collect();
 
-    // `evidence_complete` reaches the caller on the frame; the per-stage gap
-    // ledger that explains it does not, so the drop count is logged here
-    // rather than dropped. A short answer therefore says SO on the wire and
-    // says WHY only in the log.
+    // The order resolution was handed, and what resolution did with it. A
+    // traced recall carries both: `order_into_resolution` is the order the
+    // returned rows are drawn from, and the gap ledger is what explains
+    // `evidence_complete` on the frame.
+    if let Some(trace) = trace.as_mut() {
+        trace.assembly.order_into_resolution = memory_ids_wire(&candidates);
+        trace.resolution = RecallTraceResolution {
+            outcome: resolution_outcome_wire(answer.reason.outcome),
+            gaps: answer.gaps.iter().map(gap_wire).collect(),
+        };
+    }
+
+    // An untraced recall still accounts for a short answer, in the log: the
+    // frame says THAT the evidence is short and the ledger that says which
+    // rows and which stage reaches a caller only through `trace = true`.
     if !answer.evidence_complete {
         tracing::debug!(
             target: "brain_ops::recall_trace",
@@ -365,6 +410,18 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
     // caller's mistake instead of answering a question they did not ask.
     validate_probability("confidence_threshold", req.confidence_threshold)?;
     validate_probability("salience_floor", req.salience_floor)?;
+
+    // The cue is trimmed once, here, before anything reads it. A client that
+    // appends a newline asks the same question as one that does not, and
+    // trimming at the boundary is what makes that ONE question: the cache key,
+    // the text the model is handed, the lexical lane's query and the trace all
+    // see the same bytes. Nothing else is folded — case, internal whitespace
+    // and punctuation each change what the model is handed, and the index this
+    // cue is matched against was built from un-folded text.
+    let trimmed = req.cue_text.trim();
+    if trimmed.len() != req.cue_text.len() {
+        req.cue_text = trimmed.to_owned();
+    }
 
     // A declared shape is honoured, refused, or displaced with the state
     // named — never approximated (I10). This handler resolves no declared
@@ -710,7 +767,7 @@ fn recall_frame(
     memories: Vec<MemoryResult>,
     answer: &brain_planner::resolution::Answer,
     declared_cell: Option<brain_protocol::envelope::response::ResolvedCell>,
-    trace: Option<RecallTrace>,
+    trace: Option<Box<RecallTrace>>,
 ) -> RecallResponseFrame {
     let shape = &answer.shape;
     let (claims, claims_next_cursor) = match shape {
@@ -947,9 +1004,16 @@ fn attribution_drop(
 /// caller did not name.
 const DECLARED_SUBJECT_RESOLVE_FLOOR: f32 = 0.9;
 
+/// Move every candidate no cue-driven lane surfaced behind every candidate one
+/// did, scaling its score by the cue's relevance to it.
+///
+/// `demoted` collects the candidates that moved, in the order they were
+/// reached. `None` collects nothing, which is what an untraced recall asks
+/// for.
 fn demote_graph_only(
     items: Vec<FusedItem>,
     relevance_of: &impl Fn(MemoryId) -> f32,
+    mut demoted: Option<&mut Vec<MemoryId>>,
 ) -> Vec<FusedItem> {
     let mut flagged: Vec<(bool, FusedItem)> = Vec::with_capacity(items.len());
     for mut item in items {
@@ -967,6 +1031,9 @@ fn demote_graph_only(
             continue;
         }
         item.fused_score *= f64::from(relevance_of(mid));
+        if let Some(demoted) = demoted.as_deref_mut() {
+            demoted.push(mid);
+        }
         flagged.push((true, item));
     }
     // Stable: within "kept" and within "demoted" the pipeline order holds.
@@ -985,6 +1052,7 @@ async fn retrieve_memories(
     anchors: &CueAnchors,
     cue_vec: Option<&[f32; brain_embed::VECTOR_DIM]>,
     query_vec: Option<[f32; brain_embed::VECTOR_DIM]>,
+    embed: RecallTraceEmbed,
 ) -> Result<RecallGathered, OpError> {
     let planner_req = build_planner_request(req, ctx, anchors.graph);
 
@@ -1044,6 +1112,10 @@ async fn retrieve_memories(
     // deliberate half of the change: the guard's stated job is keeping
     // graph-only noise out of the head, and a demoted item that lands at the
     // tail satisfies it as well as one that merely sinks.
+    // The candidates the guard moved, for a traced recall. They are removed
+    // from the head of the answer and nothing else in the trace accounts for
+    // it: the demotion happens past the post-fusion capture.
+    let mut graph_only_demoted: Vec<MemoryId> = Vec::new();
     if let Some(cue) = cue_vec {
         // Three answers, and each is handled where the demotion is decided
         // rather than collapsed inside the retriever. An absent embedding and
@@ -1071,7 +1143,11 @@ async fn retrieve_memories(
                 0.0
             }
         };
-        result.items = demote_graph_only(std::mem::take(&mut result.items), &relevance_of);
+        result.items = demote_graph_only(
+            std::mem::take(&mut result.items),
+            &relevance_of,
+            req.trace.then_some(&mut graph_only_demoted),
+        );
     }
 
     // Per-lane contribution trace: how many fused items each retriever lane
@@ -1120,13 +1196,15 @@ async fn retrieve_memories(
     // survivor counts, rerank outcome, total wall-time) for its own
     // observability; without `req.trace` we drop it exactly as before, so the
     // common path pays nothing. When asked, we hand it to the final frame.
-    let trace = if req.trace {
-        Some(build_recall_trace(
+    let mut trace = if req.trace {
+        Some(Box::new(build_recall_trace(
             &result.metadata,
             ctx,
             recall_scope_mode(req),
             req.session_filter.as_deref(),
-        )?)
+            &graph_only_demoted,
+            embed,
+        )?))
     } else {
         None
     };
@@ -1139,8 +1217,13 @@ async fn retrieve_memories(
     // once the answer shape is known.
     let metric_sample = RecallMetricSample::from_metadata(&result.metadata);
 
-    let (memory_results, post_fusion_drops) =
-        project_memory_results(&result, req, ctx, &anchors.attribution)?;
+    let (memory_results, post_fusion_drops) = project_memory_results(
+        &result,
+        req,
+        ctx,
+        &anchors.attribution,
+        trace.as_mut().map(|t| &mut t.assembly),
+    )?;
 
     // In-txn read-your-writes: overlay the txn's pending ENCODE
     // buffer on top of the committed retrieval result. Without this,
@@ -1192,11 +1275,22 @@ async fn retrieve_memories(
 /// disclosed only within the caller's `(namespace, space)` scope and, for
 /// statements, only within the sessions the caller asked for. `None` (no
 /// session filter) discloses every session inside the caller's own scope.
+/// `graph_only_demoted` is what the cue-relevance guard moved to the tail
+/// after the executor returned, and `embed` is what the cue cost to vectorise
+/// before any lane ran. Both happen outside the executor, so neither is in
+/// `meta`.
+///
+/// The assembly block's remaining fields and the resolution block are filled
+/// by the stages that produce them: the projector records what it dropped and
+/// what a statement hit surfaced, and `resolve_gathered` records the order
+/// resolution received and the outcome and gap ledger it produced.
 fn build_recall_trace(
     meta: &QueryMetadata,
     ctx: &OpsContext,
     mode: brain_metadata::ScopeMode,
     session_filter: Option<&[u64]>,
+    graph_only_demoted: &[MemoryId],
+    embed: RecallTraceEmbed,
 ) -> Result<RecallTrace, OpError> {
     let latency_of = |r: Retriever| -> f64 {
         meta.retriever_latencies_ms
@@ -1324,25 +1418,36 @@ fn build_recall_trace(
         dropped_by_limit: dropped_ids_wire(&s.dropped_by_limit),
     };
 
-    let rerank = meta.rerank.as_ref().map(|r| {
-        let (applied, candidates, latency_ms) = match r {
-            RerankOutcome::Applied {
-                candidates,
-                latency_ms,
-            } => (
-                true,
-                u32::try_from(*candidates).unwrap_or(u32::MAX),
-                *latency_ms,
-            ),
-            RerankOutcome::SkippedNoCandidates => (false, 0, 0.0),
-        };
-        RecallTraceRerank {
-            applied,
+    // The post-fusion reorder report, emitted on every traced recall.
+    //
+    // `before_order` / `after_order` bracket the whole post-fusion region —
+    // recency, cross-encoder rerank, diversity — so a shard that loads no
+    // cross-encoder still has a reorder to account for, and the block carries
+    // it. Any difference between the two vectors is a reorder the fused ranks
+    // alone cannot explain.
+    //
+    // `applied` is the cross-encoder's own verdict and nothing wider: `true`
+    // only when it re-sorted the fused list. It does not distinguish a shard
+    // that loads no cross-encoder from one that loaded it and found no
+    // candidate with fetchable text — both moved nothing and cost nothing.
+    // `GET /v1/capabilities` reports `rerank` for whether the shard loads one.
+    let (applied, candidates, latency_ms) = match meta.rerank.as_ref() {
+        Some(RerankOutcome::Applied {
             candidates,
             latency_ms,
-            before_order: memory_ids_wire(&meta.rerank_before_order),
-            after_order: memory_ids_wire(&meta.rerank_after_order),
-        }
+        }) => (
+            true,
+            u32::try_from(*candidates).unwrap_or(u32::MAX),
+            *latency_ms,
+        ),
+        Some(RerankOutcome::SkippedNoCandidates) | None => (false, 0, 0.0),
+    };
+    let rerank = Some(RecallTraceRerank {
+        applied,
+        candidates,
+        latency_ms,
+        before_order: memory_ids_wire(&meta.rerank_before_order),
+        after_order: memory_ids_wire(&meta.rerank_after_order),
     });
 
     // Full-detail mode only: per-fused-item lane-score breakdown. `None`
@@ -1377,7 +1482,60 @@ fn build_recall_trace(
         rerank,
         total_latency_ms: meta.total_latency_ms,
         fusion,
+        assembly: RecallTraceAssembly {
+            graph_only_demoted: graph_only_demoted
+                .iter()
+                .copied()
+                .map(MemoryId::raw)
+                .collect(),
+            statement_sourced: Vec::new(),
+            projector_dropped: Vec::new(),
+            order_into_resolution: Vec::new(),
+        },
+        resolution: RecallTraceResolution {
+            outcome: RecallTraceResolutionOutcome::NotDeclared,
+            gaps: Vec::new(),
+        },
+        embed,
     })
+}
+
+/// How the requested shape fared, on the wire. Unlike the frame's
+/// `shape_disposition`, a displacement names the state that caused it.
+fn resolution_outcome_wire(outcome: ShapeOutcome) -> RecallTraceResolutionOutcome {
+    use RecallTraceResolutionOutcome as O;
+    match outcome {
+        ShapeOutcome::NotDeclared => O::NotDeclared,
+        ShapeOutcome::Honoured => O::Honoured,
+        ShapeOutcome::Displaced(DisplacingState::Contested) => O::DisplacedContested,
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::NoSuchCell)) => {
+            O::DisplacedEmptyNoCell
+        }
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::State(_))) => {
+            O::DisplacedEmptyNoCurrentClaim
+        }
+        ShapeOutcome::Displaced(DisplacingState::Empty(EmptyReason::NotInForce)) => {
+            O::DisplacedEmptyNotInForce
+        }
+        ShapeOutcome::Displaced(DisplacingState::OneCurrentClaim) => O::DisplacedOneCurrentClaim,
+        ShapeOutcome::Displaced(DisplacingState::MultiValued) => O::DisplacedMultiValued,
+    }
+}
+
+/// One evidence gap on the wire. A gap with no reason is a row no stage
+/// recorded removing — the lanes never surfaced it — and stays reasonless
+/// here.
+fn gap_wire(gap: &EvidenceGap) -> RecallTraceGap {
+    RecallTraceGap {
+        item: dropped_id_wire(gap.item),
+        reason: gap.reason.map(|reason| match reason {
+            DropReason::Filter => RecallTraceDropReason::Filter,
+            DropReason::Exclude => RecallTraceDropReason::Exclude,
+            DropReason::Budget => RecallTraceDropReason::Budget,
+            DropReason::Diversity => RecallTraceDropReason::Diversity,
+            DropReason::LaneDeclined => RecallTraceDropReason::LaneDeclined,
+        }),
+    }
 }
 
 /// Filter a filter-chain / rerank-order list of the union `RankedItemId`
@@ -1404,26 +1562,29 @@ fn memory_ids_wire(ids: &[RankedItemId]) -> Vec<u128> {
 /// tagged `RecallTraceDroppedId` so the wire trace can tell a dropped
 /// statement from a dropped memory.
 fn dropped_ids_wire(ids: &[RankedItemId]) -> Vec<RecallTraceDroppedId> {
-    ids.iter()
-        .map(|id| match id {
-            RankedItemId::Memory(mid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Memory,
-                id: mid.raw(),
-            },
-            RankedItemId::Statement(sid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Statement,
-                id: sid.0.as_u128(),
-            },
-            RankedItemId::Entity(eid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Entity,
-                id: eid.0.as_u128(),
-            },
-            RankedItemId::Relation(rid) => RecallTraceDroppedId {
-                kind: RankedItemKindWire::Relation,
-                id: rid.0.as_u128(),
-            },
-        })
-        .collect()
+    ids.iter().copied().map(dropped_id_wire).collect()
+}
+
+/// One ranked item as its kind-tagged wire id.
+fn dropped_id_wire(id: RankedItemId) -> RecallTraceDroppedId {
+    match id {
+        RankedItemId::Memory(mid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Memory,
+            id: mid.raw(),
+        },
+        RankedItemId::Statement(sid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Statement,
+            id: sid.0.as_u128(),
+        },
+        RankedItemId::Entity(eid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Entity,
+            id: eid.0.as_u128(),
+        },
+        RankedItemId::Relation(rid) => RecallTraceDroppedId {
+            kind: RankedItemKindWire::Relation,
+            id: rid.0.as_u128(),
+        },
+    }
 }
 
 /// Fetch stored text for a set of memory ids in one batched redb read,
@@ -1769,6 +1930,9 @@ async fn overlay_txn_buffer(
         .as_ref()
         .map(|v| v.iter().copied().collect());
 
+    // Where the committed pool ends. Everything pushed after this is a
+    // buffered write, and the two are ordered differently below.
+    let committed_len = merged.len();
     for p in &pending {
         if tombstoned.contains(&p.memory_id) {
             continue;
@@ -1808,14 +1972,7 @@ async fn overlay_txn_buffer(
         merged.push(pending_to_memory_result(p, req, score));
     }
 
-    // Re-sort by similarity_score descending; pending hits are
-    // exact-cosine and committed hits carry semantic_score (also
-    // exact cosine) so the scale is consistent.
-    merged.sort_by(|a, b| {
-        b.similarity_score
-            .partial_cmp(&a.similarity_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    order_overlay(&mut merged, committed_len);
     // Candidate pool for membership, not the answer cap (applied downstream).
     merged.truncate(RECALL_CANDIDATE_POOL as usize);
     Ok(merged)
@@ -1834,6 +1991,53 @@ async fn overlay_txn_buffer(
 /// unset at `0.0`), which `salience >= 0.0` reproduces.
 fn pending_clears_confidence(salience: f32, confidence_threshold: f32) -> bool {
     salience >= confidence_threshold
+}
+
+/// Order the overlay: the committed pool keeps the fused order it arrived in,
+/// and each buffered write takes the place its cosine earns among the committed
+/// rows the semantic lane actually scored.
+///
+/// The committed pool is NOT re-ranked. `similarity_score` carries the semantic
+/// lane's own score, which is 0.0 for any hit that lane did not contribute, so
+/// sorting the whole pool by it puts every lexical-only and graph-only
+/// committed hit behind every semantic one whatever its fused rank. The overlay
+/// inserts writes; it does not re-rank what fusion already ranked.
+///
+/// A write whose cosine no committed row can be compared against — every
+/// committed row scoring 0.0 — goes after the committed pool rather than ahead
+/// of rows it was never measured against.
+fn order_overlay(merged: &mut Vec<MemoryResult>, committed_len: usize) {
+    if merged.len() <= committed_len {
+        return;
+    }
+    let committed: Vec<f32> = merged[..committed_len]
+        .iter()
+        .map(|m| m.similarity_score)
+        .collect();
+    let mut keyed: Vec<(f32, MemoryResult)> = merged
+        .drain(..)
+        .enumerate()
+        .map(|(i, m)| {
+            let key = if i < committed_len {
+                // A committed row keeps its arrival rank.
+                i as f32
+            } else {
+                // A write lands just ahead of the first committed row its
+                // cosine beats, among the rows carrying a comparable cosine.
+                committed
+                    .iter()
+                    .position(|cos| *cos > 0.0 && *cos <= m.similarity_score)
+                    .map_or(committed_len as f32, |at| at as f32 - 0.5)
+            };
+            (key, m)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.memory_id.cmp(&b.1.memory_id))
+    });
+    *merged = keyed.into_iter().map(|(_, m)| m).collect();
 }
 
 fn pending_to_memory_result(p: &BufferedEncode, req: &RecallRequest, score: f32) -> MemoryResult {
@@ -1948,11 +2152,17 @@ fn build_planner_request(
 ///
 /// `attribution_anchors` is the cue's PERSON anchors. An empty set leaves the
 /// gate inactive and every candidate is admitted.
+///
+/// `assembly` collects what this stage did to the fused order: which
+/// candidates it removed and why, and which returned rows a statement hit
+/// surfaced rather than a memory lane. `None` collects nothing, which is what
+/// an untraced recall asks for.
 fn project_memory_results(
     result: &QueryResult,
     req: &RecallRequest,
     ctx: &OpsContext,
     attribution_anchors: &HashSet<EntityId>,
+    mut assembly: Option<&mut RecallTraceAssembly>,
 ) -> Result<(Vec<MemoryResult>, PostFusionDrops), OpError> {
     // Pre-extract substrate post-filters from the request — the
     // fused list is small (≤ planner top_n), so we iterate once
@@ -2027,7 +2237,7 @@ fn project_memory_results(
     // keep only its first (highest-ranked) appearance so the answer set has
     // no duplicate memories.
     let mut seen: HashSet<MemoryId> = HashSet::new();
-    for fused in &result.items {
+    for (fused_rank, fused) in result.items.iter().enumerate() {
         // Resolve the fused item to the memory it answers with. A memory hit
         // is itself; a statement hit surfaces its first evidence memory (the
         // memory-DB contract — a statement is provenance, the memory is the
@@ -2039,19 +2249,58 @@ fn project_memory_results(
             // provenance, the memory is the answer). Entity / relation hits
             // carry no memory and are dropped.
             RankedItemId::Statement(sid) => match statement_evidence_memory(&rtxn, sid)? {
-                Some(mid) => mid,
-                None => continue,
+                Some(mid) => {
+                    // The memory inherits the statement's fused position, so a
+                    // traced recall records which statement put it there.
+                    if let Some(assembly) = assembly.as_deref_mut() {
+                        assembly.statement_sourced.push(RecallTraceStatementSource {
+                            memory_id: mid.raw(),
+                            statement_id: sid.to_bytes(),
+                            fused_rank: u32::try_from(fused_rank).unwrap_or(u32::MAX),
+                            #[allow(clippy::cast_possible_truncation)]
+                            fused_score: fused.fused_score as f32,
+                        });
+                    }
+                    mid
+                }
+                None => {
+                    record_projector_drop(
+                        assembly.as_deref_mut(),
+                        fused.id,
+                        RecallTraceProjectorDropCause::StatementHasNoEvidenceMemory,
+                    );
+                    continue;
+                }
             },
-            _ => continue,
+            _ => {
+                record_projector_drop(
+                    assembly.as_deref_mut(),
+                    fused.id,
+                    RecallTraceProjectorDropCause::NotMemoryBacked,
+                );
+                continue;
+            }
         };
         if !seen.insert(memory_id) {
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::DuplicateMemory,
+            );
             continue;
         }
 
         let row = match table.get(&memory_id.to_be_bytes()) {
             Ok(Some(guard)) => guard.value(),
             // A deleted row no longer exists as evidence and leaves no gap.
-            Ok(None) => continue,
+            Ok(None) => {
+                record_projector_drop(
+                    assembly.as_deref_mut(),
+                    RankedItemId::Memory(memory_id),
+                    RecallTraceProjectorDropCause::MemoryRowMissing,
+                );
+                continue;
+            }
             Err(e) => {
                 return Err(OpError::Internal(format!(
                     "retrieval recall MEMORIES_TABLE get: {e}",
@@ -2061,6 +2310,11 @@ fn project_memory_results(
 
         if row.is_tombstoned() {
             // A deleted row no longer exists as evidence and leaves no gap.
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::MemoryTombstoned,
+            );
             continue;
         }
 
@@ -2084,7 +2338,14 @@ fn project_memory_results(
             recall_scope_mode(req),
         ) {
             // Rows outside the caller's scope are not their missing evidence;
-            // the gap list must not disclose their ids.
+            // the gap list must not disclose their ids. The trace accounts for
+            // the refusal as an opaque id with no content, which is the same
+            // boundary its candidate rendering holds.
+            record_projector_drop(
+                assembly.as_deref_mut(),
+                RankedItemId::Memory(memory_id),
+                RecallTraceProjectorDropCause::OutOfCallerScope,
+            );
             continue;
         }
 
@@ -2285,6 +2546,22 @@ fn project_memory_results(
     Ok((out, post_fusion_drops))
 }
 
+/// Record a candidate the projector removed on a traced recall. These are the
+/// removals the answer's gap ledger does not carry: none of them is evidence
+/// the caller is missing.
+fn record_projector_drop(
+    assembly: Option<&mut RecallTraceAssembly>,
+    item: RankedItemId,
+    cause: RecallTraceProjectorDropCause,
+) {
+    if let Some(assembly) = assembly {
+        assembly.projector_dropped.push(RecallTraceProjectorDrop {
+            item: dropped_id_wire(item),
+            cause,
+        });
+    }
+}
+
 /// PRECEDENCE: where the caller's own space and the namespace's knowledge
 /// space both answer, the caller's own space wins.
 ///
@@ -2406,6 +2683,66 @@ mod tests {
 
     fn ids(pool: &[MemoryResult]) -> Vec<u128> {
         pool.iter().map(|m| m.memory_id).collect()
+    }
+
+    /// A committed hit the semantic lane did not contribute to keeps its fused
+    /// rank through the overlay.
+    ///
+    /// `similarity_score` carries the semantic lane's own score and is 0.0 for
+    /// a lexical-only or graph-only hit, so ordering the pool by that field put
+    /// such a hit behind every semantic one whatever its fused rank. The
+    /// overlay inserts buffered writes; the committed pool arrived ranked and
+    /// leaves in the same order.
+    #[test]
+    fn a_lexical_only_committed_hit_keeps_its_fused_rank_through_the_overlay() {
+        let mut merged = vec![
+            MemoryResult {
+                similarity_score: 0.0,
+                fused_score: 0.9,
+                ..mr_min(1)
+            },
+            MemoryResult {
+                similarity_score: 0.8,
+                fused_score: 0.5,
+                ..mr_min(2)
+            },
+        ];
+        order_overlay(&mut merged, 2);
+        assert_eq!(
+            ids(&merged),
+            vec![1, 2],
+            "the committed pool arrived in fused order and must leave in it",
+        );
+    }
+
+    /// A buffered write takes the place its cosine earns, and takes it WITHOUT
+    /// reordering the committed rows around it.
+    ///
+    /// The write beats the semantic row's cosine so it goes ahead of that row.
+    /// It carries no comparison against the lexical-only row at all, so that
+    /// row keeps its fused lead rather than being overtaken by a score it was
+    /// never measured against.
+    #[test]
+    fn a_buffered_write_is_inserted_without_re_ranking_the_committed_pool() {
+        let mut merged = vec![
+            MemoryResult {
+                similarity_score: 0.0,
+                fused_score: 0.9,
+                ..mr_min(1)
+            },
+            MemoryResult {
+                similarity_score: 0.8,
+                fused_score: 0.5,
+                ..mr_min(2)
+            },
+            MemoryResult {
+                similarity_score: 0.95,
+                fused_score: 0.0,
+                ..mr_min(3)
+            },
+        ];
+        order_overlay(&mut merged, 2);
+        assert_eq!(ids(&merged), vec![1, 3, 2]);
     }
 
     // ── Precedence: the caller's own space beats the knowledge space ───────
@@ -3088,7 +3425,7 @@ mod tests {
             fi(2, 0.90, &[R::Lexical]),
             fi(3, 0.50, &[R::Semantic, R::Lexical]),
         ];
-        let out = demote_graph_only(items, &|_| 1.0);
+        let out = demote_graph_only(items, &|_| 1.0, None);
         assert_eq!(
             fids(&out),
             vec![1, 2, 3],
@@ -3105,7 +3442,7 @@ mod tests {
             fi(3, 0.10, &[R::Lexical]),
         ];
         // Cue does not reach the graph-only hit.
-        let out = demote_graph_only(items, &|_| 0.0);
+        let out = demote_graph_only(items, &|_| 0.0, None);
         assert_eq!(
             fids(&out),
             vec![2, 3, 1],
@@ -3121,8 +3458,35 @@ mod tests {
             fi(2, 0.50, &[R::Semantic]),
             fi(3, 0.80, &[R::Graph]),
         ];
-        let out = demote_graph_only(items, &|_| 0.0);
+        let out = demote_graph_only(items, &|_| 0.0, None);
         assert_eq!(fids(&out), vec![2, 1, 3], "stable within each group");
+    }
+
+    /// A traced recall is told WHICH candidates the guard moved, in the order
+    /// it reached them. The returned order alone cannot say: a demoted item
+    /// and an item that merely ranked low are in the same place.
+    #[test]
+    fn the_demoted_candidates_are_collected_for_a_trace() {
+        use brain_planner::retrieval::router::Retriever as R;
+        let items = vec![
+            fi(1, 0.90, &[R::Graph]),
+            fi(2, 0.50, &[R::Semantic]),
+            fi(3, 0.80, &[R::Graph, R::Lexical]),
+            fi(4, 0.70, &[R::Graph]),
+        ];
+        let mut demoted: Vec<MemoryId> = Vec::new();
+        let out = demote_graph_only(items, &|_| 0.0, Some(&mut demoted));
+        assert_eq!(fids(&out), vec![2, 3, 1, 4]);
+        assert_eq!(
+            demoted
+                .iter()
+                .copied()
+                .map(MemoryId::raw)
+                .collect::<Vec<_>>(),
+            vec![1, 4],
+            "every candidate the guard moved is named, and one a cue-driven \
+             lane also surfaced is not",
+        );
     }
 
     /// Documents the deliberate half of the change: demotion is now binary.
@@ -3132,7 +3496,7 @@ mod tests {
     fn a_graph_only_item_is_demoted_even_when_the_cue_reaches_it() {
         use brain_planner::retrieval::router::Retriever as R;
         let items = vec![fi(1, 0.90, &[R::Graph]), fi(2, 0.10, &[R::Semantic])];
-        let out = demote_graph_only(items, &|_| 1.0);
+        let out = demote_graph_only(items, &|_| 1.0, None);
         assert_eq!(fids(&out), vec![2, 1]);
         assert!(
             (out[1].fused_score - 0.90).abs() < 1e-9,

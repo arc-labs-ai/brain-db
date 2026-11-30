@@ -670,8 +670,11 @@ mod tests {
     #[test]
     fn recall_response_round_trips_with_trace() {
         use crate::ops::memory::{
-            RankedItemKindWire, RecallTrace, RecallTraceDroppedId, RecallTraceFilterChain,
-            RecallTraceRerank, RecallTraceRetriever, RecallTraceRetrieverStatus,
+            RankedItemKindWire, RecallTrace, RecallTraceAssembly, RecallTraceDropReason,
+            RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain, RecallTraceGap,
+            RecallTraceProjectorDrop, RecallTraceProjectorDropCause, RecallTraceRerank,
+            RecallTraceResolution, RecallTraceResolutionOutcome, RecallTraceRetriever,
+            RecallTraceRetrieverStatus, RecallTraceStatementSource,
         };
         round_trip(ResponseBody::Recall(RecallResponseFrame {
             shape: AnswerShapeWire::Empty,
@@ -686,7 +689,7 @@ mod tests {
             is_final: true,
             cumulative_count: 0,
             estimated_remaining: Some(0),
-            trace: Some(RecallTrace {
+            trace: Some(Box::new(RecallTrace {
                 retrievers: vec![
                     RecallTraceRetriever {
                         name: crate::shared::enums::RetrieverNameWire::Semantic,
@@ -740,7 +743,51 @@ mod tests {
                 }),
                 total_latency_ms: 4.75,
                 fusion: None,
-            }),
+                assembly: RecallTraceAssembly {
+                    graph_only_demoted: vec![sample_memory_id()],
+                    statement_sourced: vec![RecallTraceStatementSource {
+                        memory_id: sample_memory_id(),
+                        statement_id: [0x5A; 16],
+                        fused_rank: 3,
+                        fused_score: 0.5,
+                    }],
+                    projector_dropped: vec![RecallTraceProjectorDrop {
+                        item: RecallTraceDroppedId {
+                            kind: RankedItemKindWire::Entity,
+                            id: sample_memory_id(),
+                        },
+                        cause: RecallTraceProjectorDropCause::NotMemoryBacked,
+                    }],
+                    order_into_resolution: vec![sample_memory_id()],
+                },
+                resolution: RecallTraceResolution {
+                    outcome: RecallTraceResolutionOutcome::NotDeclared,
+                    gaps: vec![
+                        RecallTraceGap {
+                            item: RecallTraceDroppedId {
+                                kind: RankedItemKindWire::Memory,
+                                id: sample_memory_id(),
+                            },
+                            reason: Some(RecallTraceDropReason::Filter),
+                        },
+                        // A row no stage recorded removing: the lanes never
+                        // surfaced it, and the absent reason must survive the
+                        // round trip as absent.
+                        RecallTraceGap {
+                            item: RecallTraceDroppedId {
+                                kind: RankedItemKindWire::Memory,
+                                id: sample_memory_id(),
+                            },
+                            reason: None,
+                        },
+                    ],
+                },
+                embed: RecallTraceEmbed {
+                    cue_latency_ms: 0.75,
+                    query_latency_ms: 0.5,
+                    query_reused_cue: false,
+                },
+            })),
         }));
     }
 
