@@ -339,6 +339,26 @@ fn space_row_exists(meta: &MetadataDb, byte: u8) -> bool {
         .is_some()
 }
 
+/// The registry row that makes one session addressable, or `None`.
+fn session_row_exists(meta: &MetadataDb, byte: u8, session_id: u64) -> bool {
+    let s = scope(byte);
+    let rtxn = meta.read_txn().unwrap();
+    brain_metadata::session_get(&rtxn, s.namespace_id, s.space_id_bytes, session_id)
+        .unwrap()
+        .is_some()
+}
+
+/// The sessions tenant `byte`'s space lists, by id.
+fn sessions_listed(meta: &MetadataDb, byte: u8) -> Vec<u64> {
+    let s = scope(byte);
+    let rtxn = meta.read_txn().unwrap();
+    brain_metadata::session_list(&rtxn, s.namespace_id, s.space_id_bytes, 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.session_id)
+        .collect()
+}
+
 fn memory_row_exists(meta: &MetadataDb, slot: u64) -> bool {
     let rtxn = meta.read_txn().unwrap();
     rtxn.open_table(MEMORIES_TABLE)
@@ -458,6 +478,21 @@ fn an_encode_into_a_space_a_purge_erased_replays_as_a_skip_and_the_boot_complete
         !space_row_exists(&meta, PURGED),
         "replay provisioned a registry row for a space whose key is destroyed",
     );
+
+    // The session the refused ENCODE named is not provisioned either. A
+    // session row is addressable on its own key, so one left behind by a
+    // write whose space was refused is a session in a space that does not
+    // exist.
+    assert!(
+        !session_row_exists(&meta, PURGED, 42),
+        "replay left the refused write's session row addressable in a space \
+         whose key is destroyed",
+    );
+    assert!(
+        sessions_listed(&meta, PURGED).is_empty(),
+        "the refused write's session must not reappear in its space's session \
+         listing",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +555,16 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
     assert!(
         !space_row_exists(&meta, PURGED),
         "a create for a space whose key is destroyed must provision nothing",
+    );
+    assert!(
+        !session_row_exists(&meta, PURGED, 77),
+        "a session create for a space whose key is destroyed must provision \
+         nothing: a session is never addressable without its space row",
+    );
+    assert!(
+        sessions_listed(&meta, PURGED).is_empty(),
+        "the refused session create must not reappear in its space's session \
+         listing",
     );
     assert!(
         brain_metadata::space_list(&meta.read_txn().unwrap(), scope(PURGED).namespace_id, 0)
