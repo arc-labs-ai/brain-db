@@ -495,7 +495,7 @@ fn executes_configured_fusion_k() {
         assert_eq!(result.items.len(), 1);
         let expected = f64::from(qp.fusion.weights.semantic) / (f64::from(qp.fusion.k) + 1.0);
         assert!((result.items[0].fused_score - expected).abs() < 1e-9);
-        let trace = render_trace(&qp, &result.metadata);
+        let trace = render_trace(&qp, &req, &result.metadata);
         assert!(
             trace.contains(&format!("FUSION: RRF(k={}", qp.fusion.k)),
             "configured k {:?}; trace fusion line mismatch:\n{trace}",
@@ -644,10 +644,13 @@ fn trace_detail_true_populates_per_item_fields() {
     assert!(lane_scores.contains(&(Retriever::Lexical, 0.8)));
     assert!(lane_scores.contains(&(Retriever::Graph, 0.7)));
 
-    // No cross-encoder loaded in this ctx, so the rerank-order fields
-    // stay empty even under full-detail trace.
-    assert!(result.metadata.rerank_before_order.is_empty());
-    assert!(result.metadata.rerank_after_order.is_empty());
+    // The pair brackets the whole post-fusion region, so it is populated with
+    // no cross-encoder loaded. This fixture carries neither a temporal cue nor
+    // list intent, so nothing after fusion reorders it and the two agree.
+    let only = RankedItemId::Memory(same_id);
+    assert!(result.metadata.rerank.is_none());
+    assert_eq!(result.metadata.rerank_before_order, vec![only]);
+    assert_eq!(result.metadata.rerank_after_order, vec![only]);
 }
 
 #[test]
@@ -711,6 +714,96 @@ fn trace_detail_false_leaves_dropped_by_limit_empty_at_real_truncation() {
 
     assert_eq!(result.items.len(), 1);
     assert!(result.metadata.filter_stats.dropped_by_limit.is_empty());
+}
+
+/// Rewrite one already-seeded slot's event time. `seed_active_memories` writes
+/// every row at `created_at = 0`, which decays every candidate identically and
+/// so cannot reorder anything; the recency boost needs a real age spread.
+fn set_memory_created_at(metadata: &MetadataDb, slot: u64, created_at_unix_nanos: u64) {
+    let id = MemoryId::pack(0, slot, 0);
+    let row = MemoryMetadata::new_active(
+        id,
+        brain_core::NamespaceId::SYSTEM,
+        SpaceId::default(),
+        SessionId::from(0),
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        MemoryKind::Semantic,
+        [0u8; 16],
+        0.5,
+        0,
+        created_at_unix_nanos,
+    );
+    let wtxn = metadata.write_txn().expect("wtxn");
+    {
+        let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open");
+        t.insert(&id.raw().to_be_bytes(), &row).expect("insert");
+    }
+    wtxn.commit().expect("commit");
+}
+
+/// `rerank_before_order` / `rerank_after_order` bracket EVERY post-fusion
+/// reorder, not the rerank step alone, and they do it on a shard that loads no
+/// cross-encoder — which is the shipping default. A pair gated on the
+/// cross-encoder is always empty there, and a reorder that happens anyway
+/// reaches the caller with nothing on the wire to show it.
+///
+/// Fixture: the semantic lane returns slot 1 at rank 1 and slot 2 at rank 2, so
+/// fusion ranks 1 above 2. Slot 1 keeps the seeded `created_at = 0` and slot 2
+/// is rewritten at wall-clock now, and the query text carries a temporal cue,
+/// so `apply_recency_boost` runs and lifts slot 2 over slot 1. No cross-encoder
+/// is loaded, so that reorder is the only thing in the bracket.
+#[test]
+fn post_fusion_reorder_is_bracketed_with_no_cross_encoder() {
+    let sem = MockSemantic::ok(vec![ranked_memory(1, 1, 0.95), ranked_memory(2, 2, 0.80)]);
+    let (_dir, ctx) = make_ctx(Some(sem), None, None);
+    assert!(
+        ctx.cross_encoder.is_none(),
+        "fixture must load no cross-encoder"
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    set_memory_created_at(ctx.metadata.as_ref(), 2, now);
+
+    let req = QueryRequest {
+        text: Some("what did we decide yesterday".into()),
+        retrievers: RetrieverSelection::Explicit(vec![Retriever::Semantic]),
+        ..Default::default()
+    };
+    let qp = plan(&req).expect("plan");
+    assert!(
+        qp.routing.temporal_pushdown,
+        "fixture must gate the recency boost"
+    );
+
+    let result =
+        futures_lite::future::block_on(execute(&qp, &req, false, true, &ctx)).expect("execute");
+
+    let one = RankedItemId::Memory(MemoryId::pack(0, 1, 0));
+    let two = RankedItemId::Memory(MemoryId::pack(0, 2, 0));
+
+    // The cross-encoder never ran and nothing was dropped, so the only thing
+    // that could have moved an id is the post-fusion reorder.
+    assert!(result.metadata.rerank.is_none());
+    assert_eq!(result.metadata.filter_stats.before, 2);
+    assert_eq!(result.items.len(), 2);
+
+    // Both ends of the bracket are populated, and they differ.
+    assert_eq!(result.metadata.rerank_before_order, vec![one, two]);
+    assert_eq!(result.metadata.rerank_after_order, vec![two, one]);
+    assert_ne!(
+        result.metadata.rerank_before_order,
+        result.metadata.rerank_after_order
+    );
+
+    // The closing order is the order the caller received.
+    let returned: Vec<RankedItemId> = result.items.iter().map(|f| f.id).collect();
+    assert_eq!(returned, result.metadata.rerank_after_order);
 }
 
 // ---------------------------------------------------------------------------

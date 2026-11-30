@@ -93,7 +93,7 @@ pub async fn handle_query_explain(
     let planner_req = wire_to_planner_request(req.query, predicate_ids, ctx)?;
     let qp = plan(&planner_req).map_err(map_plan_error)?;
     Ok(QueryExplainResponse {
-        plan_text: render_plan(&qp),
+        plan_text: render_plan(&qp, &planner_req),
         estimated_cost_ms: qp.estimated_cost_ms,
     })
 }
@@ -159,7 +159,7 @@ pub async fn handle_query_trace(
         .await
         .map_err(map_executor_error)?;
     Ok(QueryTraceResponse {
-        trace_text: render_trace(&qp, &result.metadata),
+        trace_text: render_trace(&qp, &planner_req, &result.metadata),
         total_latency_ms: result.metadata.total_latency_ms,
     })
 }

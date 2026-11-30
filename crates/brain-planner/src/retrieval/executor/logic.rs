@@ -145,9 +145,10 @@ pub type FusionBreakdownEntry = (RankedItemId, f64, Vec<(Retriever, f32)>);
 /// `trace_detail = true`. On the default (`false`) fast path every one
 /// of them stays an empty `Vec` and nothing extra is allocated or
 /// cloned — the data they would hold (raw retriever hits, fused
-/// contributions, rerank order) is already computed unconditionally
-/// elsewhere in the pipeline; `trace_detail` only gates whether it gets
-/// copied into `QueryMetadata` for a caller to inspect.
+/// contributions, the id order either side of the post-fusion reorder)
+/// is already computed unconditionally elsewhere in the pipeline;
+/// `trace_detail` only gates whether it gets copied into
+/// `QueryMetadata` for a caller to inspect.
 #[derive(Debug, Clone, Default)]
 pub struct QueryMetadata {
     pub retriever_latencies_ms: Vec<(Retriever, f64)>,
@@ -174,16 +175,31 @@ pub struct QueryMetadata {
     /// scores are that item's raw score in each retriever lane that
     /// contributed to it. Full-detail trace only; empty otherwise.
     pub fusion_breakdown: Vec<FusionBreakdownEntry>,
-    /// The post-filter, pre-rerank id order, captured immediately
-    /// before the rerank stage runs. Full-detail trace only, and only
-    /// when the cross-encoder is loaded (the stage that would reorder
-    /// anything); empty otherwise.
+    /// The id order entering the post-fusion reorder region: the
+    /// post-fusion, post-filter order, captured before recency,
+    /// cross-encoder rerank or diversity has moved anything.
+    ///
+    /// With `rerank_after_order` this pair brackets EVERY post-fusion
+    /// reorder — recency, then rerank, then diversity — not the rerank
+    /// stage alone, so a reorder is visible on a shard that loads no
+    /// cross-encoder. Which stage moved an id is read off the plan
+    /// (`routing.temporal_pushdown` / `post_filters.as_of_…` for
+    /// recency, `routing.list_intent` for diversity) and off `rerank`:
+    /// `Some(RerankOutcome::Applied { .. })` is the only statement that
+    /// the cross-encoder ran, and `None` means every difference between
+    /// the two vectors is recency and diversity.
+    ///
+    /// Full-detail trace only (`trace_detail = true`); empty otherwise.
     pub rerank_before_order: Vec<RankedItemId>,
-    /// The id order right after the rerank stage returns (before the
-    /// list/diversity reorder or the final `limit` truncation). Pairs
-    /// with `rerank_before_order` so a caller can see exactly what
-    /// the cross-encoder moved. Full-detail trace only; empty
-    /// otherwise.
+    /// The id order leaving the post-fusion reorder region: the order
+    /// after recency, cross-encoder rerank and diversity have all run,
+    /// and before the final `limit` truncation — which
+    /// `filter_stats.dropped_by_limit` reports separately.
+    ///
+    /// Equal to `rerank_before_order` exactly when nothing after fusion
+    /// moved anything; any difference between them is the post-fusion
+    /// reorder, which is otherwise invisible to a caller. Full-detail
+    /// trace only; empty otherwise.
     pub rerank_after_order: Vec<RankedItemId>,
 }
 
@@ -631,6 +647,33 @@ async fn execute_once(
     let graph_expanded =
         maybe_apply_graph_expansion(&mut outputs, plan, request, ctx, include_statements);
 
+    // A GRAPH lane the expansion created contributes candidates to fusion, so
+    // it belongs in the outcome ledger. Without an entry the trace reports a
+    // fan-out that never mentions it, and because a lane's candidates are
+    // looked up BY its outcome, they are orphaned and dropped from the trace
+    // as well — the engine considered them and says it did not. The plan never
+    // asked for this lane, so there is no planned entry to carry it and the
+    // ledger has to be told here.
+    if graph_expanded
+        && !plan
+            .retrievers
+            .iter()
+            .any(|planned| planned.retriever == Retriever::Graph)
+    {
+        let produced = outputs
+            .iter()
+            .find(|(retriever, _)| *retriever == Retriever::Graph)
+            .map_or(0, |(_, items)| items.len());
+        // The expansion runs inside the lexical pass that triggered it and has
+        // no fan-out of its own to time.
+        latencies.push((Retriever::Graph, 0.0));
+        totals.push((Retriever::Graph, produced));
+        outcomes.push(RetrieverOutcome {
+            retriever: Retriever::Graph,
+            status: RetrieverStatus::Success,
+        });
+    }
+
     // The caller's configured k reaches fusion through the plan.
     let fusion_k = plan.fusion.k;
     // NOTE: the graph-expansion lane is intentionally NOT down-weighted. It is
@@ -723,6 +766,16 @@ async fn execute_once(
         trace_detail,
     )?;
 
+    // Full-detail trace: the id order entering the post-fusion reorder
+    // region. Taken before recency so the pair with `rerank_after_order`
+    // brackets every reorder the post-fusion region performs, on every
+    // shard — a shard that loads no cross-encoder still reorders here.
+    let rerank_before_order: Vec<RankedItemId> = if trace_detail {
+        filtered.iter().map(|f| f.id).collect()
+    } else {
+        Vec::new()
+    };
+
     // Recency ranking (soft, additive, RRF-scale). Only when the query
     // carries a temporal signal — a temporal expression / explicit time
     // filter (`temporal_pushdown`) or an `as_of` anchor — so timeless
@@ -744,16 +797,6 @@ async fn execute_once(
         )?;
     }
 
-    // Full-detail trace: the id order the rerank stage is about to
-    // receive. Only worth capturing when the cross-encoder is loaded
-    // (the branch below actually runs the stage); otherwise there's
-    // nothing to compare a "before" order against.
-    let rerank_before_order: Vec<RankedItemId> = if trace_detail && ctx.cross_encoder.is_some() {
-        filtered.iter().map(|f| f.id).collect()
-    } else {
-        Vec::new()
-    };
-
     // Rerank is always-on: the stage fires whenever the shard has a
     // cross-encoder loaded, regardless of any request field. When
     // the operator disabled the load (`cross_encoder` is `None`),
@@ -762,14 +805,6 @@ async fn execute_once(
         rerank_stage(filtered, request, ctx).await
     } else {
         (filtered, None)
-    };
-
-    // Full-detail trace: the id order right after the rerank stage
-    // returned, before diversity/limit touch it further.
-    let rerank_after_order: Vec<RankedItemId> = if trace_detail && ctx.cross_encoder.is_some() {
-        reranked.iter().map(|f| f.id).collect()
-    } else {
-        Vec::new()
     };
 
     // Merge / diversity stage — internal, router-decided. Runs only when
@@ -781,6 +816,14 @@ async fn execute_once(
     if plan.routing.list_intent {
         apply_diversity(&mut items, ctx);
     }
+
+    // Full-detail trace: the id order leaving the post-fusion reorder
+    // region, before the final `limit` truncation.
+    let rerank_after_order: Vec<RankedItemId> = if trace_detail {
+        items.iter().map(|f| f.id).collect()
+    } else {
+        Vec::new()
+    };
 
     if plan.limit > 0 && items.len() > plan.limit as usize {
         // Full-detail trace: snapshot exactly which ids this truncation
