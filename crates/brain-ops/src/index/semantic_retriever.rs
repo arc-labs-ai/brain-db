@@ -46,9 +46,16 @@ use redb::ReadableTable;
 /// memory lane is an exact cosine scan of its own stored vectors (the by-id
 /// `MEMORY_VECTORS_TABLE` rows; recall = 1.0). Above it the space is served
 /// by its own graph ([`BrainSemanticRetriever::per_space_memory`]) once that
-/// graph covers it, and by the exact scan until then. This threshold is a fixed constant because the `[index]` TOML surface
-/// does not yet carry an index-tuning block, and the value is calibrated by
-/// the recall probe.
+/// graph covers it, and by the exact scan until then.
+///
+/// Not the latency crossover, deliberately. Measured
+/// (`spec/19_benchmarks/07_space_layout.md`, `point_pool::tests::crossover`):
+/// a space's graph ties the exact scan at ~500 vectors and wins on latency
+/// from ~1,000. 20,000 is kept because a graph is not free: it is RAM charged
+/// to the namespace's resident budget (more evictions), warm-pass build work,
+/// and approximate where the exact scan returns recall 1.0. The price is
+/// latency at the top of the tier: an exact scan of 20,000 vectors measured
+/// ~9 ms p50. Lower it toward the crossover only where per-space RAM is cheap.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
 
 /// Vectors one [`BrainSemanticRetriever::warm_space_graphs`] call folds, across

@@ -26,6 +26,14 @@ use crate::hnsw::HnswIndex;
 use crate::params::{IndexParams, VECTOR_DIM};
 
 /// Live points at or below which a pool is searched by exact scan.
+///
+/// Not the latency crossover, deliberately. Measured
+/// (`spec/19_benchmarks/07_space_layout.md`, `tests::crossover`): the exact
+/// scan still wins at 1,000 points and the graph wins from ~2,000. 20,000 is
+/// kept for the same reasons as the memory lane's tier — graph RAM against
+/// the namespace's resident budget, warm-pass build work, and exact recall
+/// 1.0 — at the cost of ~10–15 ms p50 for an exact scan at the top of the
+/// tier. Lower it only where per-space RAM is cheap.
 pub const POOL_EXACT_MAX: usize = 20_000;
 
 struct Point {
@@ -348,5 +356,116 @@ mod tests {
             graph.iter().all(|h| h.0 != owner(7)),
             "a removed owner never surfaces"
         );
+    }
+
+    /// Exact scan vs graph crossover for a space's memories and for a vector
+    /// pool (spec/19_benchmarks/07_space_layout.md). Run:
+    /// `cargo test --release -p brain-index --lib crossover -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: run with --release --ignored --nocapture"]
+    fn crossover() {
+        use crate::space_graph::AdjacencyGraph;
+        use std::time::Instant;
+
+        fn clustered(i: u64) -> [f32; VECTOR_DIM] {
+            let mut c = 1 + (i % 64);
+            let mut n = 10_000 + i;
+            let mut step = |s: &mut u64| {
+                *s = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                ((*s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+            };
+            let v: [f32; VECTOR_DIM] = std::array::from_fn(|_| step(&mut c) + 0.6 * step(&mut n));
+            let n = norm(&v);
+            v.map(|x| x / n)
+        }
+        fn pct(v: &mut [f64], p: f64) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        }
+        const Q: u64 = 60;
+        for n in [500u64, 1_000, 2_000, 5_000, 10_000, 20_000, 40_000, 80_000] {
+            let rows: Vec<[f32; VECTOR_DIM]> = (1..=n).map(clustered).collect();
+            let queries: Vec<[f32; VECTOR_DIM]> = (0..Q).map(|i| clustered(9_000_000 + i)).collect();
+            let truth: Vec<Vec<u64>> = queries
+                .iter()
+                .map(|q| {
+                    let mut s: Vec<(f32, u64)> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (q.iter().zip(v).map(|(a, b)| a * b).sum(), i as u64 + 1))
+                        .collect();
+                    s.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    s.into_iter().take(10).map(|(_, i)| i).collect()
+                })
+                .collect();
+            let mut report = |label: &str, f: &mut dyn FnMut(&[f32; VECTOR_DIM]) -> Vec<u64>| {
+                let mut lat = Vec::new();
+                let mut hit = 0;
+                for (q, t) in queries.iter().zip(&truth) {
+                    let start = Instant::now();
+                    let got = f(q);
+                    lat.push(start.elapsed().as_secs_f64() * 1e3);
+                    hit += got.iter().filter(|g| t.contains(g)).count();
+                }
+                println!(
+                    "CROSS {label:<14} n={n:<6} p50={:>8.3}ms p95={:>8.3}ms recall@10={:.3}",
+                    pct(&mut lat, 0.5),
+                    pct(&mut lat, 0.95),
+                    hit as f64 / (Q as f64 * 10.0)
+                );
+            };
+
+            // A space's memories: the resident view scanned exactly, against
+            // the persisted adjacency graph searched over the same view.
+            let mut index =
+                HnswIndex::with_capacity_hint(IndexParams::default_v1(), n as usize).unwrap();
+            for (i, v) in rows.iter().enumerate() {
+                index.insert(MemoryId::from_raw(i as u128 + 1), v).unwrap();
+            }
+            let (graph, view) = AdjacencyGraph::capture(&index);
+            drop(index);
+            let norms: Vec<f32> = rows.iter().map(norm).collect();
+            report("space exact", &mut |q| {
+                let qn = norm(q);
+                let mut s: Vec<(f32, u64)> = rows
+                    .iter()
+                    .zip(&norms)
+                    .enumerate()
+                    .map(|(i, (v, vn))| {
+                        (q.iter().zip(v).map(|(a, b)| a * b).sum::<f32>() / (qn * vn), i as u64 + 1)
+                    })
+                    .collect();
+                s.sort_by(|a, b| b.0.total_cmp(&a.0));
+                s.into_iter().take(10).map(|(_, i)| i).collect()
+            });
+            report("space graph", &mut |q| {
+                graph
+                    .search(&view, q, 10, 64, |_| true)
+                    .into_iter()
+                    .map(|(id, _)| id.raw() as u64)
+                    .collect()
+            });
+            drop((graph, view));
+
+            // A vector pool: the same rows, exact vs its warm-built graph.
+            let mut exact = PointPool::with_exact_max(usize::MAX);
+            let mut graphed = PointPool::with_exact_max(0);
+            for (i, v) in rows.iter().enumerate() {
+                let owner = (i as u128 + 1).to_be_bytes();
+                exact.insert(owner, 0, v);
+                graphed.insert(owner, 0, v);
+            }
+            while graphed.warm(1 << 20, IndexParams::default_v1()) > 0 {}
+            let owner_id = |o: [u8; 16]| u128::from_be_bytes(o) as u64;
+            report("pool exact", &mut |q| {
+                exact.search(q, 10, 64, |_| true).into_iter().map(|h| owner_id(h.0)).collect()
+            });
+            report("pool graph", &mut |q| {
+                graphed.search(q, 10, 64, |_| true).into_iter().map(|h| owner_id(h.0)).collect()
+            });
+        }
     }
 }
