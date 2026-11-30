@@ -674,6 +674,19 @@ async fn execute_once(
         });
     }
 
+    // A lane's reported total counts the candidates FUSION RECEIVES. The
+    // fan-out above counted what each lane returned on its own, before the
+    // PRF and graph-expansion passes merged their hits into the lexical and
+    // graph lanes, so a lane that was expanded would otherwise report a total
+    // that contradicts the candidate list beside it in the trace. A lane that
+    // declined, timed out or failed contributed no candidates and keeps its
+    // zero: it has no entry here to re-read.
+    for (retriever, total) in &mut totals {
+        if let Some((_, items)) = outputs.iter().find(|(r, _)| r == retriever) {
+            *total = items.len();
+        }
+    }
+
     // The caller's configured k reaches fusion through the plan.
     let fusion_k = plan.fusion.k;
     // NOTE: the graph-expansion lane is intentionally NOT down-weighted. It is

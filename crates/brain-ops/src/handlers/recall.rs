@@ -246,9 +246,7 @@ async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGa
     // The embed stage is timed only for a traced recall; an untraced one takes
     // no clock reading.
     let cue_started = req.trace.then(Instant::now);
-    let cue_vec = crate::embedding::embed_reactor_safe(&embedder, &req.cue_text)
-        .await
-        .ok();
+    let cue_vec = embed_or_report(&embedder, &req.cue_text, EmbedStage::Cue).await;
     let cue_latency_ms = elapsed_ms(cue_started);
     // A provider that embeds both sides of a text alike answers one vector
     // for the cue and the query, so the cue's vector IS the query's and the
@@ -259,9 +257,7 @@ async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGa
     let query_vec = if query_reused_cue {
         cue_vec
     } else {
-        crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
-            .await
-            .ok()
+        embed_or_report(&embedder, &req.cue_text, EmbedStage::Query).await
     };
     let embed = RecallTraceEmbed {
         cue_latency_ms,
@@ -286,6 +282,57 @@ async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGa
 /// timed, which only a traced recall takes, and reports zero.
 fn elapsed_ms(started: Option<Instant>) -> f64 {
     started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Which of a recall's two embeds a refusal came from.
+#[derive(Debug, Clone, Copy)]
+enum EmbedStage {
+    /// The cue vector, which probes the memory and statement vector indexes.
+    Cue,
+    /// The separately embedded query side, issued only by a provider whose
+    /// query vectors are not its document vectors.
+    Query,
+}
+
+impl EmbedStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cue => "cue",
+            Self::Query => "query",
+        }
+    }
+}
+
+/// Embed one side of a recall, recording a refusal instead of discarding it.
+///
+/// A cue the embedder refuses leaves the vector lanes with no probe, so the
+/// recall is answered by the term lanes alone — a narrower candidate set than
+/// the plan asked for, carrying none of the paraphrase reach the vector lanes
+/// provide. The refusal is recorded at WARN with the provider's own message,
+/// because nothing in the response separates an answer assembled without the
+/// vector lanes from one whose vector lanes ran and matched nothing: the
+/// shape, the memories and `evidence_complete` read the same either way.
+async fn embed_or_report(
+    embedder: &std::sync::Arc<dyn brain_embed::Dispatcher>,
+    text: &str,
+    stage: EmbedStage,
+) -> Option<[f32; brain_embed::VECTOR_DIM]> {
+    let embedded = match stage {
+        EmbedStage::Cue => crate::embedding::embed_reactor_safe(embedder, text).await,
+        EmbedStage::Query => crate::embedding::embed_query_reactor_safe(embedder, text).await,
+    };
+    match embedded {
+        Ok(vector) => Some(vector),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_ops::recall",
+                stage = stage.as_str(),
+                error = %e,
+                "cue embedding refused; recall answers from the term lanes alone",
+            );
+            None
+        }
+    }
 }
 
 /// Stage 2 — resolve a candidate pool (this shard's, or the cross-shard merge)

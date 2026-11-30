@@ -1563,6 +1563,129 @@ fn prf_reprobes_lexical_with_expansion_on_low_specificity_query() {
 }
 
 #[test]
+fn an_expanded_lane_reports_the_total_fusion_received() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
+    seed_active_memories(&mut metadata, 0..256);
+    seed_texts(
+        &metadata,
+        [
+            (1, "a gift from my grandma in my home country sweden"),
+            (2, "i still miss sweden and the long winters there"),
+            (3, "we moved away from sweden many years ago"),
+        ],
+    );
+
+    // The bare probe matches nothing and the expanded re-probe carries the
+    // lane's only two candidates, so a total taken before the merge would
+    // report a lane that produced nothing.
+    let semantic = MockSemantic::ok(vec![
+        ranked_memory(1, 1, 0.9),
+        ranked_memory(2, 2, 0.8),
+        ranked_memory(3, 3, 0.7),
+    ]);
+    let captured = Arc::new(StdMutex::new(Vec::new()));
+    let mut responses = std::collections::VecDeque::new();
+    responses.push_back(Vec::new());
+    responses.push_back(vec![ranked_memory(42, 1, 2.5), ranked_memory(43, 2, 1.5)]);
+    let lexical = RecordingLexical {
+        captured,
+        responses: Arc::new(StdMutex::new(responses)),
+    };
+
+    let ctx = RetrievalExecutorContext {
+        semantic: Arc::new(semantic),
+        lexical: Arc::new(lexical),
+        graph: Arc::new(MockGraph::ok(Vec::new())),
+        metadata: Arc::new(metadata),
+        caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
+        caller_space: brain_core::SpaceId::default(),
+        scope_mode: brain_metadata::ScopeMode::Space,
+        cross_encoder: None,
+        space_vectors: None,
+        semantic_query: Some(SemanticQuery::Text("test query".into())),
+    };
+
+    let req = prf_request("Where did Caroline move from?");
+    let qp = plan(&req).expect("plan");
+    let result =
+        futures_lite::future::block_on(execute(&qp, &req, false, true, &ctx)).expect("execute");
+
+    let total = result
+        .metadata
+        .retriever_total_results
+        .iter()
+        .find(|(r, _)| *r == Retriever::Lexical)
+        .map(|(_, c)| *c)
+        .expect("lexical total");
+    let candidates = result
+        .metadata
+        .retriever_candidates
+        .iter()
+        .find(|(r, _)| *r == Retriever::Lexical)
+        .map(|(_, c)| c.len())
+        .expect("lexical candidates");
+    assert_eq!(
+        total, candidates,
+        "the reported total counts the candidates fusion received",
+    );
+    assert_eq!(total, 2, "both expanded hits are counted");
+}
+
+#[test]
+fn a_declining_lane_reports_no_candidates() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut metadata = MetadataDb::open(dir.path().join("metadata.redb"))
+        .expect("open")
+        .with_entity_keys(std::sync::Arc::new(
+            brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        ));
+    seed_active_memories(&mut metadata, 0..256);
+
+    // A lane with no vector to probe contributes nothing, so re-reading the
+    // post-merge lanes must not invent a total for it.
+    let ctx = RetrievalExecutorContext {
+        semantic: Arc::new(MockSemantic::ok(vec![ranked_memory(1, 1, 0.9)])),
+        lexical: Arc::new(MockLexical::ok(vec![ranked_memory(7, 1, 3.0)])),
+        graph: Arc::new(MockGraph::ok(Vec::new())),
+        metadata: Arc::new(metadata),
+        caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
+        caller_space: brain_core::SpaceId::default(),
+        scope_mode: brain_metadata::ScopeMode::Space,
+        cross_encoder: None,
+        space_vectors: None,
+        semantic_query: None,
+    };
+
+    let req = prf_request("a cue whose content terms are plentiful enough to skip expansion");
+    let qp = plan(&req).expect("plan");
+    let result =
+        futures_lite::future::block_on(execute(&qp, &req, false, true, &ctx)).expect("execute");
+
+    let semantic_total = result
+        .metadata
+        .retriever_total_results
+        .iter()
+        .find(|(r, _)| *r == Retriever::Semantic)
+        .map(|(_, c)| *c)
+        .expect("semantic total");
+    assert_eq!(semantic_total, 0, "a lane that never ran reports zero");
+    assert!(
+        result
+            .metadata
+            .retriever_outcomes
+            .iter()
+            .any(|o| o.retriever == Retriever::Semantic
+                && matches!(o.status, RetrieverStatus::Skipped(_))),
+        "the skipped lane still names itself in the outcome ledger",
+    );
+}
+
+#[test]
 fn prf_skips_high_specificity_query() {
     let dir = TempDir::new().expect("tempdir");
     let mut metadata = MetadataDb::open(dir.path().join("metadata.redb"))
