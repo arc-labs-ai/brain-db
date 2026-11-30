@@ -16,7 +16,7 @@ use super::cell::{CellClaim, CellReading, DeclaredCell};
 use super::logic::{resolve, Resolution, ScalarInput};
 use super::shape::{
     DisplacingState, DropReason, EmptyReason, RefusalCause, Shape, ShapeOutcome, Want,
-    PASSAGE_LIMIT,
+    PASSAGE_LIMIT, PASSAGE_LIMIT_MAX,
 };
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -398,6 +398,52 @@ fn an_omitted_want_yields_passages() {
         answer.reason.declared_cell.is_some(),
         "the declared cell is still reported even though it did not pick the shape"
     );
+}
+
+/// An explicit cap REPLACES the default bound rather than being narrowed by it.
+///
+/// `select` has already applied `max_evidence` and ledgered the overflow as a
+/// budget drop by the time the shape bound runs, so taking the smaller of the
+/// two would let an unmeasured default overrule a number the caller chose —
+/// and that cut would carry no ledger entry, so nothing on the answer could
+/// say it happened. A caller asking for 25 of 25 gets 25.
+#[test]
+fn an_explicit_cap_above_the_default_passage_bound_is_honoured() {
+    let candidates: Vec<RankedItemId> = (0..25u128)
+        .map(|n| RankedItemId::Memory(memory(n + 1)))
+        .collect();
+    let absent = CellReading::absent(cell());
+    let mut req = Resolution::of_cell(Want::Passages, &absent, NOW);
+    req.candidates = &candidates;
+    req.max_evidence = Some(25);
+    let answer = resolve(&req).expect("not refused");
+    match &answer.shape {
+        Shape::Passages(ids) => assert_eq!(
+            ids.len(),
+            25,
+            "the caller asked for 25 of 25 and the default bound cut it to {}",
+            ids.len()
+        ),
+        other => panic!("PASSAGES carries the only K, got {other:?}"),
+    }
+}
+
+/// The ceiling still binds: past the pool's own width a caller is asking for
+/// candidates no lane produced.
+#[test]
+fn the_passage_ceiling_bounds_an_absurd_cap() {
+    let candidates: Vec<RankedItemId> = (0..(PASSAGE_LIMIT_MAX as u128 + 50))
+        .map(|n| RankedItemId::Memory(memory(n + 1)))
+        .collect();
+    let absent = CellReading::absent(cell());
+    let mut req = Resolution::of_cell(Want::Passages, &absent, NOW);
+    req.candidates = &candidates;
+    req.max_evidence = Some(1_000);
+    let answer = resolve(&req).expect("not refused");
+    match &answer.shape {
+        Shape::Passages(ids) => assert_eq!(ids.len(), PASSAGE_LIMIT_MAX),
+        other => panic!("PASSAGES carries the only K, got {other:?}"),
+    }
 }
 
 /// `PASSAGES` is the only shape with a bound, and the bound is `passage_limit`

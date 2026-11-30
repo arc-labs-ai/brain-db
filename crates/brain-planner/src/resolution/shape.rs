@@ -10,15 +10,27 @@ use brain_index::RankedItemId;
 
 use super::cell::DeclaredCell;
 
-/// `passage_limit`, in rows: the bound on the `PASSAGES` shape — the only shape
-/// that carries one, and the only count a caller ever sees.
+/// `passage_limit`, in rows: the bound `PASSAGES` carries WHEN THE CALLER NAMED
+/// NONE — the only shape that carries a default bound, and the only count a
+/// caller ever sees.
 ///
 /// Too small and a caller that genuinely wants to read the corpus cannot;
 /// too large and the response is a top-K list again, which is the thing the
-/// shaped answer replaces. The value here is a placeholder: the quantity it
-/// names is "the point beyond which one more memory tells the caller nothing
-/// new", and that has not been measured on this corpus.
+/// shaped answer replaces. The value is a placeholder: the quantity it names is
+/// "the point beyond which one more memory tells the caller nothing new", and
+/// that has not been measured on this corpus. Being a DEFAULT is what makes an
+/// unmeasured value safe to hold: it answers the caller that expressed no
+/// preference, and an explicit `max_evidence` replaces it rather than being
+/// narrowed by it.
 pub const PASSAGE_LIMIT: usize = 10;
+
+/// The ceiling on a `PASSAGES` answer, whatever the caller asked for.
+///
+/// 200 because that is the pool's own width: `MAX_TOP_N` caps every retriever
+/// lane at 200, so a request past it asks for candidates no lane produced.
+/// Distinct from `MAX_RECALL_RESULTS`, which guards the request buffer and says
+/// nothing about the corpus.
+pub const PASSAGE_LIMIT_MAX: usize = 200;
 
 /// The shape a caller declares it expects.
 ///

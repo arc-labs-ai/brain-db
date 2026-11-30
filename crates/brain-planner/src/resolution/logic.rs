@@ -27,7 +27,7 @@ use brain_index::RankedItemId;
 use super::cell::{CellClaim, CellReading};
 use super::shape::{
     Answer, DisplacingState, DropReason, EmptyReason, EvidenceGap, Refusal, RefusalCause, Shape,
-    ShapeOutcome, ShapeReason, Want, PASSAGE_LIMIT,
+    ShapeOutcome, ShapeReason, Want, PASSAGE_LIMIT, PASSAGE_LIMIT_MAX,
 };
 
 /// An aggregate the caller asked for, already computed over the filter set.
@@ -174,7 +174,17 @@ pub fn resolve(req: &Resolution<'_>) -> Result<Answer, Refusal> {
         // it. Counting it would make the field false on every pool larger than
         // the limit — almost always — and a field that is almost always false
         // carries nothing.
-        passages.truncate(PASSAGE_LIMIT);
+        // `passage_limit` is what PASSAGES is when the caller named no bound.
+        // An explicit `max_evidence` IS the caller's bound and `select` has
+        // already applied it, ledgering the overflow as a budget drop; taking
+        // the smaller of the two here would let an unmeasured default
+        // silently overrule a number the caller chose, and that cut would
+        // carry no ledger entry to say so. The ceiling still binds, because a
+        // request past the pool's width asks for candidates no lane produced.
+        let bound = req
+            .max_evidence
+            .map_or(PASSAGE_LIMIT, |m| m.min(PASSAGE_LIMIT_MAX));
+        passages.truncate(bound);
         // For PASSAGES the candidate set IS the evidence, so any drop above
         // makes the evidence short. There is no cell citation to compare
         // against.
