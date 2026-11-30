@@ -559,6 +559,52 @@ fn cost_estimate_is_positive() {
 }
 
 #[test]
+fn cost_estimate_tracks_a_measured_text_plan() {
+    // The default text plan is the shape the router builds for nearly every
+    // request: semantic at ef_search 64 and lexical, both at top_n 200. Measured
+    // retrieval traces for that plan over a few hundred memories with warm HNSW
+    // pages centre on ~11.5 ms. An estimate that drifts far from the figure a
+    // run reports is worse than no estimate, because a caller budgets against it.
+    let p = plan(&req_with_text("which weekly task runs in the small hours")).expect("plan");
+    assert!(
+        (8.0..=16.0).contains(&p.estimated_cost_ms),
+        "estimate {} ms is outside the measured band for a default text plan; \
+         re-measure RecallTrace::total_latency_ms before moving the coefficients",
+        p.estimated_cost_ms
+    );
+}
+
+#[test]
+fn cost_estimate_ignores_the_result_limit() {
+    // The filter chain walks the candidate pool the lanes surface; the result
+    // limit truncates after that walk. Two plans differing only in `limit`
+    // therefore cost the same, and a caller asking for more results is not
+    // quoted a higher price for work nobody does.
+    let few = plan(&QueryRequest {
+        text: Some("x".into()),
+        limit: 5,
+        ..Default::default()
+    })
+    .expect("plan");
+    let many = plan(&QueryRequest {
+        text: Some("x".into()),
+        limit: 50,
+        ..Default::default()
+    })
+    .expect("plan");
+    assert!(
+        (few.estimated_cost_ms - many.estimated_cost_ms).abs() < f32::EPSILON,
+        "limit moved the estimate: {} vs {}",
+        few.estimated_cost_ms,
+        many.estimated_cost_ms
+    );
+    assert_ne!(
+        few.limit, many.limit,
+        "the two plans must differ in `limit`"
+    );
+}
+
+#[test]
 fn cost_estimate_increases_with_retrievers() {
     let one_retriever = plan(&QueryRequest {
         text: Some("x".into()),

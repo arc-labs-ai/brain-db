@@ -63,6 +63,28 @@ const GRAPH_DEFAULT_MAX_BRANCHING: u32 = 200;
 // pipeline headroom without making genuinely stuck retrievers
 // invisible.
 const PER_RETRIEVER_TIMEOUT_MS: u32 = 1_000;
+
+// Cost-model coefficients for `estimate_cost`, in milliseconds. Calibrated
+// against measured retrieval traces: a ~400-candidate pool over a few hundred
+// memories, HNSW pages warm, `ef_search` 64 and `top_n` 200 on both lanes.
+//
+// Only the LEVEL is calibrated. Every plan the router builds probes at the same
+// `ef_search` and `top_n`, so the measurements fix one point per lane and say
+// nothing about the slopes; a caller reading a plan whose lanes were selected
+// explicitly with other probe widths is reading an extrapolation. The estimate
+// is a plan-time figure for comparing plans, never a latency guarantee —
+// `RecallTrace::total_latency_ms` is what a run actually cost.
+const SEMANTIC_FIXED_MS: f32 = 7.1;
+const SEMANTIC_PER_EF_SEARCH_MS: f32 = 0.05;
+const LEXICAL_FIXED_MS: f32 = 0.1;
+const LEXICAL_PER_CANDIDATE_MS: f32 = 0.0002;
+/// Graph-lane cost per unit of squared depth. Uncalibrated: the router did not
+/// select the graph lane in any measured plan.
+const GRAPH_PER_DEPTH_SQUARED_MS: f32 = 5.0;
+const FUSION_PER_LANE_MS: f32 = 0.1;
+/// Filter-chain cost per CANDIDATE the lanes surface, not per result returned:
+/// the chain walks the fused pool, so the result limit does not drive it.
+const FILTER_CHAIN_PER_CANDIDATE_MS: f32 = 0.002;
 /// Memory-from-semantic anchor count. Small budget for the
 /// per-anchor walk fan-out so total graph cost stays sub-ms.
 const GRAPH_DEFAULT_MEMORY_ANCHOR_TOP_K: u8 = 3;
@@ -324,7 +346,7 @@ pub fn plan(req: &QueryRequest) -> Result<QueryPlan, PlanError> {
 
     let fusion = build_fusion_step(req, &retrievers, &profile);
     let post_filters = build_post_filters(req);
-    let estimated_cost_ms = estimate_cost(&retrievers, limit);
+    let estimated_cost_ms = estimate_cost(&retrievers);
 
     Ok(QueryPlan {
         routing,
@@ -517,23 +539,32 @@ fn build_post_filters(req: &QueryRequest) -> FilterChain {
 // Cost estimate (linear-sum, ms units).
 // ---------------------------------------------------------------------------
 
-fn estimate_cost(retrievers: &[PlannedRetriever], limit: u32) -> f32 {
+/// Plan-time cost estimate in milliseconds: each lane's probe, fusion over the
+/// lanes, and the filter chain's walk of the candidate pool.
+///
+/// The pool is the sum of the lanes' `top_n`, which is what the filter chain
+/// walks. The caller's result limit truncates the answer after that walk and so
+/// does not enter the estimate.
+fn estimate_cost(retrievers: &[PlannedRetriever]) -> f32 {
     let mut cost = 0.0_f32;
+    let mut candidates = 0.0_f32;
     for r in retrievers {
+        candidates += r.top_n as f32;
         cost += match &r.config {
-            RetrieverConfig::Semantic { ef_search, .. } => 5.0 + (*ef_search as f32) * 0.05,
-            RetrieverConfig::Lexical { .. } => 10.0 + (r.top_n as f32) * 0.05,
+            RetrieverConfig::Semantic { ef_search, .. } => {
+                SEMANTIC_FIXED_MS + (*ef_search as f32) * SEMANTIC_PER_EF_SEARCH_MS
+            }
+            RetrieverConfig::Lexical { .. } => {
+                LEXICAL_FIXED_MS + (r.top_n as f32) * LEXICAL_PER_CANDIDATE_MS
+            }
             RetrieverConfig::Graph { max_depth, .. } => {
                 let d = f32::from(*max_depth);
-                5.0 * d * d
+                GRAPH_PER_DEPTH_SQUARED_MS * d * d
             }
         };
     }
-    // Fusion: ~0.1 ms per retriever (RRF is essentially free).
-    cost += 0.1 * retrievers.len() as f32;
-    // Filter chain: ~1 ms per result candidate (read-txn +
-    // metadata lookups).
-    cost += limit as f32;
+    cost += FUSION_PER_LANE_MS * retrievers.len() as f32;
+    cost += candidates * FILTER_CHAIN_PER_CANDIDATE_MS;
     cost
 }
 
