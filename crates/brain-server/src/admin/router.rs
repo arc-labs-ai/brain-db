@@ -24,7 +24,7 @@ use hyper::body::Incoming;
 
 use crate::admin::handlers::{
     api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract, healthz, memory,
-    metrics, readyz, rebuild, schema, shard, snapshot, space, worker,
+    metrics, readyz, rebuild, schema, shard, snapshot, space, space_residency, worker,
 };
 use crate::admin::AdminState;
 
@@ -116,6 +116,15 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         "/v1/rebuild",
         state.clone(),
         rebuild::handle_index,
+    );
+
+    // ──────── /v1/space-residency ───────────────────────────────────────
+    let r = with_state(
+        r,
+        Method::POST,
+        "/v1/space-residency",
+        state.clone(),
+        space_residency::handle,
     );
 
     // ──────── /v1/extract/backfill ─────────────────────────────────────

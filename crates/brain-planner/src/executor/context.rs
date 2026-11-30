@@ -419,6 +419,77 @@ impl NamespaceStores {
         Ok(())
     }
 
+    /// Move an Inactive space's row store into its `archive/` and drop the
+    /// droppable caches beside it — the graph, the aid cache and the LLM
+    /// cache, every one derived and refilled on use. The caller has already
+    /// recorded the space as Offloaded, so a crash after this leaves an
+    /// Offloaded space whose rows are archived or still in place, and
+    /// [`Self::unarchive_space`] restores either.
+    ///
+    /// # Errors
+    /// The store is still open somewhere (a write is using it), or a move
+    /// failed.
+    pub fn archive_space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<(), brain_metadata::MetadataDbError> {
+        use brain_metadata::MetadataDbError as E;
+        let ord = self.space_ord(namespace, space)?;
+        {
+            let mut cache = self
+                .per_space
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.resident.retain(|(k, _)| *k != (namespace, ord));
+            if cache
+                .open
+                .get(&(namespace, ord))
+                .is_some_and(|weak| weak.strong_count() > 0)
+            {
+                return Err(E::Archive(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "the space's store is still in use",
+                )));
+            }
+            cache.open.remove(&(namespace, ord));
+        }
+        let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
+        if paths.rows_db().exists() {
+            std::fs::create_dir_all(paths.archive()).map_err(E::Archive)?;
+            std::fs::rename(paths.rows_db(), paths.archived_rows_db()).map_err(E::Archive)?;
+            sync_dir(&paths.archive()).map_err(E::Archive)?;
+        }
+        for cache in [paths.graph_hnsw(), paths.aids_cache(), paths.llm_cache_db()] {
+            match std::fs::remove_file(&cache) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(E::Archive(e)),
+            }
+        }
+        sync_dir(paths.root()).map_err(E::Archive)
+    }
+
+    /// Move an Offloaded space's row store back out of `archive/`. A space
+    /// whose rows are already in place is left as it is.
+    ///
+    /// # Errors
+    /// The move failed.
+    pub fn unarchive_space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<(), brain_metadata::MetadataDbError> {
+        use brain_metadata::MetadataDbError as E;
+        let ord = self.space_ord(namespace, space)?;
+        let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
+        if !paths.rows_db().exists() && paths.archived_rows_db().exists() {
+            std::fs::rename(paths.archived_rows_db(), paths.rows_db()).map_err(E::Archive)?;
+            sync_dir(paths.root()).map_err(E::Archive)?;
+        }
+        Ok(())
+    }
+
     /// The space stores open right now: the resident set and any still held
     /// elsewhere. A background pass over resident RAM state walks these, and
     /// never opens a closed space to do it.
@@ -534,8 +605,13 @@ impl NamespaceStores {
             return Ok(found);
         }
         let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
-        let _ = std::fs::create_dir_all(paths.root());
         let path = paths.rows_db();
+        if !path.exists() && paths.archived_rows_db().exists() {
+            return Err(brain_metadata::MetadataDbError::Offloaded(
+                paths.archived_rows_db(),
+            ));
+        }
+        let _ = std::fs::create_dir_all(paths.root());
         let mut db = brain_metadata::MetadataDb::open_at(&path, brain_metadata::StoreLevel::Space)?;
         db.set_namespace_meta(self.namespace(namespace)?);
         // §2's `aids.cache`, beside the row store it was taken out of. Opened
@@ -1142,6 +1218,11 @@ impl ExecutorContext {
 // per-shard (single-writer-per-shard). The per-shard Glommio executor
 // is the containment boundary; no cross-thread sharing is required.
 
+/// Make a directory's entries durable after a rename into or out of it.
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 #[cfg(test)]
 mod namespace_stores_tests {
     use super::*;
@@ -1332,6 +1413,47 @@ mod namespace_stores_tests {
         );
         let id = brain_core::MemoryId::pack_in(1, 2, 9, 0);
         assert!(Arc::ptr_eq(&stores.memory_store(id).expect("by id"), &b));
+    }
+
+    /// An archived space does not open in place — that would create an
+    /// empty store and serve it as a space holding nothing — and restoring
+    /// it brings back the very file that was archived. Archiving refuses a
+    /// store something still holds.
+    #[test]
+    fn an_archived_space_refuses_to_open_until_restored() {
+        let (dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let held = stores.space(ns, [3u8; 16]).expect("open");
+        assert!(
+            stores.archive_space(ns, [3u8; 16]).is_err(),
+            "a held store is not archived"
+        );
+        drop(held);
+        let space = dir.path().join("ns/1/1");
+        std::fs::write(
+            space.join(brain_storage::layout::GRAPH_HNSW_FILE),
+            b"derived",
+        )
+        .unwrap();
+
+        stores.archive_space(ns, [3u8; 16]).expect("archive");
+        assert!(space.join("archive/rows.redb").exists());
+        assert!(!space.join("rows.redb").exists());
+        assert!(
+            !space.join(brain_storage::layout::GRAPH_HNSW_FILE).exists(),
+            "caches are dropped"
+        );
+        assert!(matches!(
+            stores.space(ns, [3u8; 16]),
+            Err(brain_metadata::MetadataDbError::Offloaded(_))
+        ));
+
+        stores.unarchive_space(ns, [3u8; 16]).expect("restore");
+        stores
+            .unarchive_space(ns, [3u8; 16])
+            .expect("restore is idempotent");
+        assert!(space.join("rows.redb").exists());
+        stores.space(ns, [3u8; 16]).expect("a restored space opens");
     }
 
     /// Each store holds only its own level's tables, so a read that reaches

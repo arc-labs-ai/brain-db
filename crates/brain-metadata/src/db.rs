@@ -169,6 +169,16 @@ pub enum MetadataDbError {
     /// A space could not be given its ordinal, so its directory is unknown.
     #[error("space ordinal: {0}")]
     SpaceOrdinal(#[from] crate::tables::space::SpaceOrdinalError),
+
+    /// The space is Offloaded: its rows lie in `archive/`, and it opens only
+    /// once restored. Opening it in place would create an empty store and
+    /// serve a space as if it held nothing.
+    #[error("space is offloaded; its rows are archived at {0}")]
+    Offloaded(std::path::PathBuf),
+
+    /// Moving a space's row store into or out of `archive/` failed.
+    #[error("archive move: {0}")]
+    Archive(std::io::Error),
 }
 
 impl MetadataDb {

@@ -581,3 +581,89 @@ async fn shard_shutdown_drains_workers_cleanly() {
         "shutdown took {elapsed:?}, expected < 10s"
     );
 }
+
+/// §8c's Inactive ↔ Offloaded edge, through the shard: offload archives an
+/// Inactive space's rows into `archive/`, a second offload is refused, and
+/// restore brings the rows back as Inactive. An Active space is refused —
+/// eviction, not offload, is what leaves Active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_is_offloaded_to_its_archive_and_restored() {
+    use brain_metadata::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
+    let dir = TempDir::new().unwrap();
+    let namespace = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let (inactive, active) = ([7u8; 16], [8u8; 16]);
+    {
+        let shared = Arc::new(
+            brain_metadata::MetadataDb::open_at(
+                shard_dir.join("metadata.redb"),
+                brain_metadata::StoreLevel::Shard,
+            )
+            .unwrap(),
+        );
+        let stores =
+            brain_planner::executor::context::NamespaceStores::new(shared, shard_dir.clone())
+                .with_key_sources(Arc::new(
+                    brain_planner::executor::context::FixtureKeySources,
+                ));
+        for (space, activity) in [
+            (inactive, SpaceActivity::Inactive),
+            (active, SpaceActivity::Active),
+        ] {
+            drop(stores.space(namespace, space).expect("space store"));
+            let ns = stores.namespace(namespace).unwrap();
+            let wtxn = ns.write_txn().unwrap();
+            let mut row = SpaceMetadata::new(1, String::new(), None);
+            row.activity = activity;
+            wtxn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(&space_key(namespace.raw(), space), &row)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+    }
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
+    let space_dir = shard_dir.join(format!("ns/{}/1", namespace.raw()));
+
+    assert!(
+        handle
+            .space_residency(namespace, active, true)
+            .await
+            .is_err(),
+        "an Active space is evicted, not offloaded"
+    );
+    assert_eq!(
+        handle
+            .space_residency(namespace, inactive, true)
+            .await
+            .expect("offload"),
+        SpaceActivity::Offloaded
+    );
+    assert!(space_dir.join("archive/rows.redb").exists());
+    assert!(!space_dir.join("rows.redb").exists());
+    assert!(
+        handle
+            .space_residency(namespace, inactive, true)
+            .await
+            .is_err(),
+        "an Offloaded space is not offloaded twice"
+    );
+    assert_eq!(
+        handle
+            .space_residency(namespace, inactive, false)
+            .await
+            .expect("restore"),
+        SpaceActivity::Inactive
+    );
+    assert!(space_dir.join("rows.redb").exists());
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .expect("blocking join")
+        .expect("join");
+}

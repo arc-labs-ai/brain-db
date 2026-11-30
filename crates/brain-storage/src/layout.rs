@@ -62,6 +62,11 @@ pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
 /// the snapshot set and rebuilt from rows when absent or damaged.
 pub const GRAPH_HNSW_FILE: &str = "graph.hnsw";
 
+/// `archive/` — a space's archived rows (§2): its authoritative row store
+/// while the space is Offloaded. Ciphertext under the same data keys, not
+/// indexed, and restored by moving it back.
+pub const ARCHIVE_DIR: &str = "archive";
+
 /// `lexical/` — a space's two BM25 indexes (architecture §2).
 pub const LEXICAL_DIR: &str = "lexical";
 
@@ -300,6 +305,18 @@ impl SpacePaths {
     #[must_use]
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
+    }
+
+    /// The space's `archive/` directory.
+    #[must_use]
+    pub fn archive(&self) -> PathBuf {
+        self.root.join(ARCHIVE_DIR)
+    }
+
+    /// Where an Offloaded space's row store lies: `archive/rows.redb`.
+    #[must_use]
+    pub fn archived_rows_db(&self) -> PathBuf {
+        self.archive().join(ROWS_DB_FILE)
     }
 
     /// The space's memory graph, `graph.hnsw` (ids and adjacency only).

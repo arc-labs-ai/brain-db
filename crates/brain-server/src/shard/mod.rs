@@ -220,6 +220,15 @@ pub(crate) enum ShardRequest {
         target: rebuild::RebuildTarget,
         reply_tx: Sender<Result<RebuildReport, String>>,
     },
+    /// Offload an Inactive space to its `archive/`, or restore an Offloaded
+    /// one (admin `POST /v1/space-residency`). Replies with the state the
+    /// space is left in.
+    SpaceResidency {
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        offload: bool,
+        reply_tx: Sender<Result<brain_metadata::tables::space::SpaceActivity, String>>,
+    },
     /// Sample the shard's on-disk storage footprint. Used by the
     /// admin `/metrics` path to emit `brain_wal_*`,
     /// `brain_metadata_size_bytes`, and `brain_arena_*` families. The
@@ -1702,6 +1711,34 @@ impl ShardHandle {
             .map_err(ShardError::Snapshot)
     }
 
+    /// Offload (`offload = true`) or restore one space. See
+    /// `Shard::do_space_residency`.
+    ///
+    /// # Errors
+    /// The shard is gone, or the transition was refused or failed.
+    pub async fn space_residency(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        offload: bool,
+    ) -> Result<brain_metadata::tables::space::SpaceActivity, ShardError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ShardRequest::SpaceResidency {
+                namespace,
+                space,
+                offload,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?
+            .map_err(ShardError::Snapshot)
+    }
+
     /// Dispatch a fully-decoded wire request through the shard's
     /// `OpsContext`. Returns the wire `ResponseBody` (variant chosen by
     /// `brain_ops::dispatch`). The frame-dispatcher's
@@ -2481,6 +2518,128 @@ impl Shard {
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
         self.do_rebuild_tantivy(target).await
+    }
+
+    /// Move one space between Inactive and Offloaded (§8c): `offload`
+    /// archives its rows, `restore` brings them back. Both run on the shard
+    /// main loop, so no read or write of the space interleaves.
+    ///
+    /// Offload refuses anything but an Inactive space — an Active one is
+    /// evicted first, so `Active → Offloaded` is refused like the doc's
+    /// diagonal. It records the space Offloaded, then drops the space's
+    /// keyword indexes (plaintext terms, derived) inside the indexers'
+    /// quiesce, then archives the row store and drops the droppable caches.
+    /// Recording first is what makes a crash safe: an Offloaded space never
+    /// opens in place, and restore finishes whichever half was done.
+    ///
+    /// Restore refuses anything but an Offloaded space. It moves the rows
+    /// back, rebuilds the keyword indexes from them, and records the space
+    /// Inactive; the next read activates it.
+    async fn do_space_residency(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        offload: bool,
+    ) -> Result<brain_metadata::tables::space::SpaceActivity, String> {
+        use brain_metadata::tables::space::SpaceActivity;
+        let stores = &self.ops.executor.stores;
+        let ns_db = stores.namespace(namespace).map_err(|e| e.to_string())?;
+        let current = {
+            let rtxn = ns_db.read_txn().map_err(|e| e.to_string())?;
+            brain_metadata::space_get(&rtxn, namespace.raw(), space)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "unknown space".to_owned())?
+                .activity
+        };
+        let (from, to) = if offload {
+            (SpaceActivity::Inactive, SpaceActivity::Offloaded)
+        } else {
+            (SpaceActivity::Offloaded, SpaceActivity::Inactive)
+        };
+        if current != from {
+            return Err(format!(
+                "{current:?} → {to:?} refused: only an {from:?} space can become {to:?}"
+            ));
+        }
+        let set_activity = |next: SpaceActivity| -> Result<(), String> {
+            let wtxn = ns_db.write_txn().map_err(|e| e.to_string())?;
+            brain_metadata::space_set_activity(&wtxn, namespace.raw(), space, next)
+                .map_err(|e| e.to_string())?;
+            wtxn.commit().map_err(|e| e.to_string())
+        };
+        let ord = stores
+            .space_ord(namespace, space)
+            .map_err(|e| e.to_string())?;
+        let key = brain_index::LexicalKey {
+            namespace,
+            space_ord: ord,
+        };
+        let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
+        self.ops
+            .semantic_retriever
+            .release_space(namespace.raw(), space);
+
+        if offload {
+            set_activity(to)?;
+            drive_tantivy_rebuild(
+                key,
+                self.memory_text_control.as_ref(),
+                self.statement_text_control.as_ref(),
+                |_, _| {
+                    self.lexical_indexes.release(key);
+                    let dropped = [paths.memory_text_tantivy(), paths.statements_tantivy()]
+                        .iter()
+                        .try_for_each(|dir| match std::fs::remove_dir_all(dir) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                            _ => Ok(()),
+                        })
+                        .map(|()| 0)
+                        .map_err(|e| format!("drop keyword indexes: {e}"));
+                    RebuildMiddle {
+                        rebuild_result: dropped,
+                        reopen_err: None,
+                    }
+                },
+            )
+            .await?;
+            stores
+                .archive_space(namespace, space)
+                .map_err(|e| e.to_string())?;
+        } else {
+            stores
+                .unarchive_space(namespace, space)
+                .map_err(|e| e.to_string())?;
+            let store = stores.space(namespace, space).map_err(|e| e.to_string())?;
+            let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&self.tantivy_dir);
+            drive_tantivy_rebuild(
+                key,
+                self.memory_text_control.as_ref(),
+                self.statement_text_control.as_ref(),
+                |_, _| {
+                    let rebuild_result =
+                        brain_ops::index::text_indexer::rebuild_memory_text(&dirs, key, &store)
+                            .and_then(|mem| {
+                                brain_ops::index::text_indexer::rebuild_statements(
+                                    &dirs, key, &store,
+                                )
+                                .map(|stmt| mem.rows_processed + stmt.rows_processed)
+                            })
+                            .map_err(|e| format!("rebuild keyword indexes: {e}"));
+                    let reopen_err = self
+                        .lexical_indexes
+                        .open_with_status(key)
+                        .err()
+                        .map(|e| format!("reopen keyword indexes: {e}"));
+                    RebuildMiddle {
+                        rebuild_result,
+                        reopen_err,
+                    }
+                },
+            )
+            .await?;
+            set_activity(to)?;
+        }
+        Ok(to)
     }
 
     /// Hot-rebuild each space's two tantivy (lexical) indexes from
@@ -5225,6 +5384,20 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     warn!(
                         shard_id = shard.shard_id,
                         "BackfillProgressSnapshot reply dropped (caller gone)"
+                    );
+                }
+            }
+            ShardRequest::SpaceResidency {
+                namespace,
+                space,
+                offload,
+                reply_tx,
+            } => {
+                let result = shard.do_space_residency(namespace, space, offload).await;
+                if reply_tx.send_async(result).await.is_err() {
+                    warn!(
+                        shard_id = shard.shard_id,
+                        "SpaceResidency reply dropped (caller gone)"
                     );
                 }
             }
