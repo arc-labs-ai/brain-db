@@ -16,7 +16,7 @@ use super::{
     LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, RankedItemId,
     TantivyLexicalRetriever,
 };
-use crate::tantivy_shard::{LexicalIndexes, LexicalScope, NamespaceLexical};
+use crate::tantivy_shard::{LexicalIndexes, LexicalScope, SpaceLexical};
 
 /// Resolves each namespace's index directories under one root.
 ///
@@ -29,23 +29,31 @@ struct TestDirs {
 }
 
 impl crate::tantivy_shard::LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> std::path::PathBuf {
+    fn dir(
+        &self,
+        key: crate::tantivy_shard::LexicalKey,
+        scope: LexicalScope,
+    ) -> std::path::PathBuf {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        self.root
+            .join(key.namespace.raw().to_string())
+            .join(key.space_ord.to_string())
+            .join(leaf)
     }
 }
 
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: crate::tantivy_shard::LexicalKey =
+    crate::tantivy_shard::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 1);
 
 fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
         Arc::new(TestDirs {
             root: root.to_path_buf(),
         }),
-        crate::tantivy_shard::DEFAULT_RESIDENT_NAMESPACES,
+        crate::tantivy_shard::DEFAULT_RESIDENT_SPACES,
         crate::tantivy_shard::WriterPermits::new(crate::tantivy_shard::DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -387,7 +395,7 @@ fn build_corpus() -> (Vec<CorpusDoc>, Vec<ProbeCorpus>, HashMap<MemoryId, SpaceI
     (docs, probes, by_id)
 }
 
-fn write_docs(shard: &NamespaceLexical, docs: &[CorpusDoc]) {
+fn write_docs(shard: &SpaceLexical, docs: &[CorpusDoc]) {
     let schema = shard.memory_text.index.schema();
     let id_field = schema.get_field("memory_id").expect("memory_id");
     let text_field = schema.get_field("text").expect("text");
@@ -413,10 +421,7 @@ fn write_docs(shard: &NamespaceLexical, docs: &[CorpusDoc]) {
     shard.memory_text.bump_commit_generation();
 }
 
-fn open_index(
-    dir: &TempDir,
-    docs: &[CorpusDoc],
-) -> (Arc<NamespaceLexical>, TantivyLexicalRetriever) {
+fn open_index(dir: &TempDir, docs: &[CorpusDoc]) -> (Arc<SpaceLexical>, TantivyLexicalRetriever) {
     let indexes = registry(dir.path());
     let lexical = indexes.get(NS).expect("open namespace indexes");
     write_docs(&lexical, docs);
@@ -503,13 +508,31 @@ fn run_measurement() -> Vec<ProbeResult> {
                 ..Default::default()
             };
             let unscoped = shared
-                .retrieve(NS, query, LexicalScope::MemoryText, &scoped_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    query,
+                    LexicalScope::MemoryText,
+                    &scoped_config,
+                )
                 .expect("unscoped");
             let scoped = shared
-                .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &scoped_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    &scoped_query,
+                    LexicalScope::MemoryText,
+                    &scoped_config,
+                )
                 .expect("scoped");
             let truth_hits = truth
-                .retrieve(NS, query, LexicalScope::MemoryText, &scoped_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    query,
+                    LexicalScope::MemoryText,
+                    &scoped_config,
+                )
                 .expect("truth");
             all_scoped_nonempty &= !scoped.is_empty();
             if ids(&scoped) != ids(&truth_hits) {
@@ -528,7 +551,13 @@ fn run_measurement() -> Vec<ProbeResult> {
             // A top-k scoped query fills its k slots from the space's own
             // matching documents whenever the space holds that many.
             let scoped_at_k = shared
-                .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &top_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    &scoped_query,
+                    LexicalScope::MemoryText,
+                    &top_config,
+                )
                 .expect("scoped top k");
             if scoped_at_k.len() != K.min(truth_hits.len()) {
                 short_top_k += 1;
@@ -544,10 +573,22 @@ fn run_measurement() -> Vec<ProbeResult> {
                 ..Default::default()
             };
             let scoped = shared
-                .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &top_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    &scoped_query,
+                    LexicalScope::MemoryText,
+                    &top_config,
+                )
                 .expect("scoped top k");
             let truth_hits = truth
-                .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    query,
+                    LexicalScope::MemoryText,
+                    &top_config,
+                )
                 .expect("truth top k");
             let truth_ids = ids(&truth_hits);
             let overlap = ids(&scoped).intersection(&truth_ids).count();
@@ -555,7 +596,13 @@ fn run_measurement() -> Vec<ProbeResult> {
             // The alternative the lane does not take: collect a shared top-k
             // first, then drop every document outside the space.
             let unscoped = shared
-                .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    query,
+                    LexicalScope::MemoryText,
+                    &top_config,
+                )
                 .expect("unscoped top k");
             let survivors: HashSet<MemoryId> = ids(&unscoped)
                 .into_iter()
@@ -578,17 +625,35 @@ fn run_measurement() -> Vec<ProbeResult> {
             };
             black_box(
                 shared
-                    .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &top_config)
+                    .retrieve(
+                        NS.namespace,
+                        &[NS.space_ord],
+                        &scoped_query,
+                        LexicalScope::MemoryText,
+                        &top_config,
+                    )
                     .expect("warm scoped"),
             );
             black_box(
                 truth
-                    .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                    .retrieve(
+                        NS.namespace,
+                        &[NS.space_ord],
+                        query,
+                        LexicalScope::MemoryText,
+                        &top_config,
+                    )
                     .expect("warm truth"),
             );
             black_box(
                 shared
-                    .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                    .retrieve(
+                        NS.namespace,
+                        &[NS.space_ord],
+                        query,
+                        LexicalScope::MemoryText,
+                        &top_config,
+                    )
                     .expect("warm unscoped"),
             );
         }
@@ -602,21 +667,39 @@ fn run_measurement() -> Vec<ProbeResult> {
                 let start = Instant::now();
                 black_box(
                     shared
-                        .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &top_config)
+                        .retrieve(
+                            NS.namespace,
+                            &[NS.space_ord],
+                            &scoped_query,
+                            LexicalScope::MemoryText,
+                            &top_config,
+                        )
                         .expect("timed scoped"),
                 );
                 scoped_times.push(start.elapsed().as_micros());
                 let start = Instant::now();
                 black_box(
                     truth
-                        .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                        .retrieve(
+                            NS.namespace,
+                            &[NS.space_ord],
+                            query,
+                            LexicalScope::MemoryText,
+                            &top_config,
+                        )
                         .expect("timed truth"),
                 );
                 truth_times.push(start.elapsed().as_micros());
                 let start = Instant::now();
                 black_box(
                     shared
-                        .retrieve(NS, query, LexicalScope::MemoryText, &top_config)
+                        .retrieve(
+                            NS.namespace,
+                            &[NS.space_ord],
+                            query,
+                            LexicalScope::MemoryText,
+                            &top_config,
+                        )
                         .expect("timed unscoped"),
                 );
                 unscoped_times.push(start.elapsed().as_micros());
@@ -796,10 +879,22 @@ fn sparse_space_keeps_its_own_hits_under_a_dense_shared_shard() {
         ..Default::default()
     };
     let scoped = retriever
-        .retrieve(NS, &scoped_query, LexicalScope::MemoryText, &config)
+        .retrieve(
+            NS.namespace,
+            &[NS.space_ord],
+            &scoped_query,
+            LexicalScope::MemoryText,
+            &config,
+        )
         .expect("scoped");
     let unscoped = retriever
-        .retrieve(NS, &query, LexicalScope::MemoryText, &config)
+        .retrieve(
+            NS.namespace,
+            &[NS.space_ord],
+            &query,
+            LexicalScope::MemoryText,
+            &config,
+        )
         .expect("unscoped");
 
     let target_ids: HashSet<MemoryId> = docs

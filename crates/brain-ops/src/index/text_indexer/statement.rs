@@ -1,9 +1,9 @@
 //! Statement text indexer worker.
 //!
 //! Hooks the statement create / supersede / tombstone / retract
-//! post-commit pipelines into each namespace's own `statements.tantivy/`
-//! index. An op is routed to the namespace it names, so a statement's
-//! lexical document is only ever written to its own tenant's index.
+//! post-commit pipelines into each space's own `statements.tantivy/` index.
+//! An op is routed to the space it names, so a statement's lexical document is
+//! only ever written to its own space's index.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,9 +25,9 @@ use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
 #[derive(Debug, Clone)]
 pub enum StatementTextOp {
     Upsert {
-        /// The namespace whose index this statement's document belongs to,
-        /// taken from the authenticated caller and never from the statement body.
-        namespace: brain_core::NamespaceId,
+        /// The space whose index this statement's document belongs to, taken
+        /// from the authenticated caller and never from the statement body.
+        key: brain_index::LexicalKey,
         id: StatementId,
         subject_canonical_name: String,
         predicate_id: u64,
@@ -42,30 +42,30 @@ pub enum StatementTextOp {
         session_id: u64,
     },
     Delete {
-        /// The namespace whose index this statement's document belongs to,
-        /// taken from the authenticated caller and never from the statement body.
-        namespace: brain_core::NamespaceId,
+        /// The space whose index this statement's document belongs to, taken
+        /// from the authenticated caller and never from the statement body.
+        key: brain_index::LexicalKey,
         id: StatementId,
     },
     /// Erase every lexical document the space owns and acknowledge after
     /// deleted segments have been physically merged.
     PurgeSpace {
-        /// The namespace that owns the space, carried rather than derived
-        /// because a `SpaceId` names no namespace.
-        namespace: brain_core::NamespaceId,
+        /// The space's index, carried rather than derived because a
+        /// `SpaceId` names no namespace and no ordinal.
+        key: brain_index::LexicalKey,
         space: SpaceId,
         ack: flume::Sender<()>,
     },
 }
 
-/// The namespace whose index this op is written to. Carried on every variant:
-/// neither a statement id nor a space id names a namespace.
+/// The space whose index this op is written to. Carried on every variant:
+/// neither a statement id nor a space id names a space ordinal.
 #[cfg(target_os = "linux")]
-fn op_namespace(op: &StatementTextOp) -> brain_core::NamespaceId {
+fn op_key(op: &StatementTextOp) -> brain_index::LexicalKey {
     match op {
-        StatementTextOp::Upsert { namespace, .. }
-        | StatementTextOp::Delete { namespace, .. }
-        | StatementTextOp::PurgeSpace { namespace, .. } => *namespace,
+        StatementTextOp::Upsert { key, .. }
+        | StatementTextOp::Delete { key, .. }
+        | StatementTextOp::PurgeSpace { key, .. } => *key,
     }
 }
 
@@ -161,7 +161,7 @@ pub fn spawn_statement_text_indexer_local(
     })
 }
 
-/// Run the namespace writer drain loop. The caller spawns this on the
+/// Run the space writer drain loop. The caller spawns this on the
 /// current Glommio executor — production
 /// goes through [`spawn_statement_text_indexer_local`]; tests
 /// `glommio::spawn_local` it and `.await` the returned task.
@@ -174,7 +174,7 @@ pub async fn run_statement_text_indexer(
     control: Receiver<super::IndexerControl>,
 ) {
     run_loop(
-        super::NamespaceWriters::new(indexes, brain_index::LexicalScope::StatementText),
+        super::SpaceWriters::new(indexes, brain_index::LexicalScope::StatementText),
         rx,
         policy,
         shutdown,
@@ -236,13 +236,13 @@ async fn wait_next<T: 'static>(
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
-    mut writers: super::NamespaceWriters<StatementFields>,
+    mut writers: super::SpaceWriters<StatementFields>,
     rx: Receiver<StatementTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) {
-    let mut pending: HashMap<brain_core::NamespaceId, Vec<StatementTextOp>> = HashMap::new();
+    let mut pending: HashMap<brain_index::LexicalKey, Vec<StatementTextOp>> = HashMap::new();
     let mut pending_total: usize = 0;
     let mut last_commit = Instant::now();
 
@@ -252,14 +252,12 @@ async fn run_loop(
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
             NextOp::Op(op) => {
-                let namespace = op_namespace(&op);
+                let key = op_key(&op);
                 let urgent = matches!(op, StatementTextOp::PurgeSpace { .. });
-                pending.entry(namespace).or_default().push(op);
+                pending.entry(key).or_default().push(op);
                 pending_total += 1;
                 if urgent {
-                    if !flush_namespace(&mut writers, &mut pending, &mut pending_total, namespace)
-                        .await
-                    {
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, key).await {
                         return;
                     }
                 } else if pending_total >= policy.n_writes {
@@ -273,8 +271,8 @@ async fn run_loop(
                 // Drain what is still queued before the final commit —
                 // see the matching arm in [`super::memory`].
                 while let Ok(op) = rx.try_recv() {
-                    let namespace = op_namespace(&op);
-                    pending.entry(namespace).or_default().push(op);
+                    let key = op_key(&op);
+                    pending.entry(key).or_default().push(op);
                     pending_total += 1;
                 }
                 let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
@@ -288,12 +286,12 @@ async fn run_loop(
                 }
                 last_commit = Instant::now();
             }
-            NextOp::Control(super::IndexerControl::Quiesce { namespace, ack }) => {
+            NextOp::Control(super::IndexerControl::Quiesce { key, ack }) => {
                 // The discarded batch is reconstructible because every op in
                 // it was applied after its redb commit. See the matching arm
                 // in [`super::memory`] for the rebuild guarantee.
-                writers.quiesce(namespace);
-                if let Some(ops) = pending.remove(&namespace) {
+                writers.quiesce(key);
+                if let Some(ops) = pending.remove(&key) {
                     pending_total = pending_total.saturating_sub(ops.len());
                     // A `PurgeSpace` ack rides in the batch. Dropping it
                     // closes the channel, which is what tells the purge
@@ -302,57 +300,59 @@ async fn run_loop(
                 }
                 let _ = ack.send_async(()).await;
             }
-            NextOp::Control(super::IndexerControl::Resume { namespace, ack }) => {
-                writers.resume(namespace);
+            NextOp::Control(super::IndexerControl::Resume { key, ack }) => {
+                writers.resume(key);
                 let _ = ack.send_async(()).await;
             }
         }
     }
 }
 
-/// Flush one namespace's batch. A space purge's acknowledgement is sent after
+/// Flush one space's batch. A space purge's acknowledgement is sent after
 /// the commit, so callers only observe completion after the delete is durable.
 #[cfg(target_os = "linux")]
-async fn flush_namespace(
-    writers: &mut super::NamespaceWriters<StatementFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<StatementTextOp>>,
+async fn flush_space(
+    writers: &mut super::SpaceWriters<StatementFields>,
+    pending: &mut HashMap<brain_index::LexicalKey, Vec<StatementTextOp>>,
     pending_total: &mut usize,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
 ) -> bool {
-    match pending.get(&namespace) {
+    match pending.get(&key) {
         None => return true,
         Some(ops) if ops.is_empty() => return true,
         Some(_) => {}
     }
 
-    let open = match writers.checkout(namespace, |handle| {
+    let open = match writers.checkout(key, |handle| {
         StatementFields::resolve(handle).map_err(|error| error.to_string())
     }) {
         super::Checkout::Quiesced => return true,
         super::Checkout::NoPermit => {
             tracing::debug!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = key.namespace.raw(),
+                space_ord = key.space_ord,
                 "statement text indexer writer permit unavailable; batch remains pending",
             );
             return true;
         }
         super::Checkout::Failed(message) => {
-            if let Some(ops) = pending.remove(&namespace) {
+            if let Some(ops) = pending.remove(&key) {
                 *pending_total = pending_total.saturating_sub(ops.len());
             }
             error!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = key.namespace.raw(),
+                space_ord = key.space_ord,
                 error = %message,
-                "namespace lexical index could not be written; batch dropped",
+                "space lexical index could not be written; batch dropped",
             );
             return true;
         }
         super::Checkout::Ready(open) => *open,
     };
 
-    let ops = pending.remove(&namespace).unwrap_or_default();
+    let ops = pending.remove(&key).unwrap_or_default();
     *pending_total = pending_total.saturating_sub(ops.len());
     let purge_acks: Vec<flume::Sender<()>> = ops
         .iter()
@@ -369,21 +369,21 @@ async fn flush_namespace(
     for ack in purge_acks {
         let _ = ack.send(());
     }
-    writers.give_back(namespace, open);
+    writers.give_back(key, open);
     true
 }
 
-/// Flush every namespace that has pending ops. Returns `false` on the first
-/// namespace whose commit failed twice.
+/// Flush every space that has pending ops. Returns `false` on the first
+/// space whose commit failed twice.
 #[cfg(target_os = "linux")]
 async fn flush_all(
-    writers: &mut super::NamespaceWriters<StatementFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<StatementTextOp>>,
+    writers: &mut super::SpaceWriters<StatementFields>,
+    pending: &mut HashMap<brain_index::LexicalKey, Vec<StatementTextOp>>,
     pending_total: &mut usize,
 ) -> bool {
-    let namespaces: Vec<_> = pending.keys().copied().collect();
-    for namespace in namespaces {
-        if !flush_namespace(writers, pending, pending_total, namespace).await {
+    let keys: Vec<_> = pending.keys().copied().collect();
+    for key in keys {
+        if !flush_space(writers, pending, pending_total, key).await {
             return false;
         }
     }
@@ -548,10 +548,10 @@ fn attempt_commit(writer: &mut IndexWriter) -> Result<(), TantivyError> {
 /// by joining against the metadata DB. Returns `None` when the
 /// metadata required for indexing is missing (corrupt entity row,
 /// pending subject, deleted predicate, etc.); the caller logs and
-/// skips the dispatch. The namespace comes from the authenticated caller, so
-/// a statement is only ever indexed into its own tenant's index.
+/// skips the dispatch. The space comes from the authenticated caller, so a
+/// statement is only ever indexed into its own space's index.
 pub fn upsert_op_from_statement(
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     statement: &Statement,
     metadata: &brain_metadata::MetadataDb,
 ) -> Option<StatementTextOp> {
@@ -598,7 +598,7 @@ pub fn upsert_op_from_statement(
     let subject_canonical_name = subject.canonical_name?;
 
     Some(StatementTextOp::Upsert {
-        namespace,
+        key,
         id: statement.id,
         subject_canonical_name,
         predicate_id: u64::from(predicate.id.raw()),
@@ -622,9 +622,9 @@ pub fn upsert_op_from_statement(
 /// the write txn commits (a rolled-back txn must never index a phantom
 /// row). A vanished statement or missing metadata is logged and skipped
 /// — text indexing is best-effort and never blocks the durable write. The
-/// namespace comes from the authenticated caller and is forwarded unchanged.
+/// space comes from the authenticated caller and is forwarded unchanged.
 pub async fn dispatch_statement_text_upsert(
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     metadata: &brain_metadata::MetadataDb,
     dispatcher: &StatementTextDispatcher,
     id: StatementId,
@@ -661,7 +661,7 @@ pub async fn dispatch_statement_text_upsert(
             }
         };
         drop(rtxn);
-        upsert_op_from_statement(namespace, &statement, metadata)
+        upsert_op_from_statement(key, &statement, metadata)
     };
 
     if let Some(op) = upsert_op {

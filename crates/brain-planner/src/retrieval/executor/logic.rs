@@ -1824,11 +1824,19 @@ fn invoke_lexical(
         timeout_ms,
     };
 
-    // The namespace is the authenticated caller's, so the probe reaches one
-    // namespace's index and no other namespace's documents are on its path.
+    // The namespace is the authenticated caller's and the spaces are the ones
+    // this read covers, so the probe reaches those spaces' indexes and no
+    // other space's documents are on its path.
     let namespace = brain_core::NamespaceId::from(ctx.caller_namespace);
+    let space_ords = lexical_space_ords(ctx, &query.filters.space_ids)?;
     let mut hits = handle
-        .retrieve(namespace, &query, LexicalScope::MemoryText, &config)
+        .retrieve(
+            namespace,
+            &space_ords,
+            &query,
+            LexicalScope::MemoryText,
+            &config,
+        )
         .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
 
     // Typed-graph QUERY also searches the statement-text index. The probe
@@ -1850,22 +1858,63 @@ fn invoke_lexical(
         // planner chose as its pre-filter; another of the caller's own spaces
         // would otherwise fill top-k and only be dropped (unlabelled)
         // afterwards. Namespace-wide reads leave it open, like the semantic
-        // lane. The namespace wall is the index itself, not this filter.
+        // lane. The wall is the set of space indexes read, not this filter.
         if stmt_filters.space_ids.is_empty() && ctx.scope_mode == brain_metadata::ScopeMode::Space {
             stmt_filters.space_ids = vec![ctx.caller_space];
         }
+        let stmt_space_ords = lexical_space_ords(ctx, &stmt_filters.space_ids)?;
         let stmt_query = LexicalQuery {
             terms: query.terms.clone(),
             phrase_clauses: Vec::new(),
             filters: stmt_filters,
         };
         let stmt_hits = handle
-            .retrieve(namespace, &stmt_query, LexicalScope::StatementText, &config)
+            .retrieve(
+                namespace,
+                &stmt_space_ords,
+                &stmt_query,
+                LexicalScope::StatementText,
+                &config,
+            )
             .map_err(|e| RetrieverInvocationError::Failure(e.to_string()))?;
         hits.extend(stmt_hits);
     }
 
     Ok(hits)
+}
+
+/// The ordinals of the spaces whose lexical indexes a probe reads: the
+/// caller's own space for a space-scoped read whatever the filter names;
+/// for a namespace-wide read, the spaces the filter names or, with none named,
+/// every space of the caller's namespace. Each space's index holds that
+/// space's documents alone, so this list is the probe's wall. A named space
+/// the namespace has never assigned holds no rows and is skipped. Ordinals are read from the namespace's `ns.meta`, which the
+/// caller's space store carries; a store without one (a store that holds every
+/// table, as unit fixtures build) has no spaces to fan out over and reads none.
+fn lexical_space_ords(
+    ctx: &RetrievalExecutorContext,
+    filter: &[brain_core::SpaceId],
+) -> Result<Vec<u16>, RetrieverInvocationError> {
+    let Some(ns_meta) = ctx.metadata.namespace_meta() else {
+        return Ok(Vec::new());
+    };
+    let ordinals = ns_meta
+        .space_ordinals(ctx.caller_namespace)
+        .map_err(|e| RetrieverInvocationError::Failure(format!("space ordinals: {e}")))?;
+    let wanted: Vec<[u8; 16]> = match ctx.scope_mode {
+        brain_metadata::ScopeMode::Space => vec![ctx.caller_space.into()],
+        brain_metadata::ScopeMode::Namespace if filter.is_empty() => {
+            return Ok(ordinals.into_iter().map(|(_, ord)| ord).collect());
+        }
+        brain_metadata::ScopeMode::Namespace => {
+            filter.iter().map(|space| (*space).into()).collect()
+        }
+    };
+    Ok(ordinals
+        .into_iter()
+        .filter(|(space, _)| wanted.contains(space))
+        .map(|(_, ord)| ord)
+        .collect())
 }
 
 /// Push one lexical probe's share of the plan's pre-filter set into its BM25

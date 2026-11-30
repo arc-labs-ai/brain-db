@@ -30,7 +30,8 @@ const PERSON_TYPE: &str = "brain:Person";
 /// The namespace these fixtures write into. A memory id packs its namespace,
 /// so the fixture ids and this constant must agree or the indexer routes the
 /// op to a different namespace's index than the test reads.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: brain_index::LexicalKey =
+    brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 0);
 
 fn lexical_dirs(dir: &TempDir) -> crate::index::text_indexer::ShardLexicalDirs {
     crate::index::text_indexer::ShardLexicalDirs::new(dir.path())
@@ -200,7 +201,7 @@ fn rebuild_memory_text_empty_db_yields_empty_index() {
     assert_eq!(report.scope, LexicalScope::MemoryText);
     assert_eq!(report.rows_processed, 0);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open after rebuild");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open after rebuild");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(
         matches!(
@@ -329,7 +330,7 @@ fn rebuild_statements_full_round_trip() {
     assert_eq!(report.rows_processed, 1);
 
     // Read the rebuilt namespace indexes back through the lexical resolver.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open");
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "subject_name", "alice"), 1);
@@ -379,7 +380,7 @@ fn rebuild_statements_skips_tombstoned() {
     let report = rebuild_statements(&dirs, NS, &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(count_text_hits(index, "object_text", "english"), 1);
     assert_eq!(count_text_hits(index, "object_text", "skateboard"), 0);
@@ -433,7 +434,7 @@ fn rebuild_after_corrupt_live_replaces_it() {
     rebuild_memory_text(&dirs, NS, &metadata).expect("second");
 
     // Re-open via namespace lexical open; status must be Ready.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
 }
 
@@ -446,7 +447,7 @@ fn rebuild_creates_payload_for_reopen() {
     rebuild_statements(&dirs, NS, &metadata).expect("rebuild stmts");
 
     // The whole point: namespace lexical open sees Ready after a rebuild.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert!(matches!(startup.statements_status, IndexStatus::Ready));
 }
@@ -514,7 +515,7 @@ fn rebuild_confidence_one_lands_in_bucket_ten_matching_live() {
     let report = rebuild_statements(&dirs, NS, &metadata).expect("rebuild");
     assert_eq!(report.rows_processed, 1);
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("open");
     let index = &startup.lexical.statements.index;
     assert_eq!(
         count_bucket_hits(index, 10),

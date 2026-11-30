@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 91ded6e2581aab7f7f660fc35e4ef98fff459d13b471e1156ea114445cb48d02 # shrinks to qnames = [("a", "a")]
+cc f55ea6d6c5573ac329273373f15ed9090fdd270382f97699a86c421bb595e365 # shrinks to qnames = [("q", "y__"), ("h__9", "i_97_a"), ("e_0", "uy_"), ("f43_5_", "s"), ("t", "oi_c"), ("fi", "g"), ("k", "g__7_"), ("p", "w0_m"), ("wjl_0t", "f_1_4_")]

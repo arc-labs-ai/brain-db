@@ -191,8 +191,8 @@ pub struct NamespaceStores {
     per_namespace: Arc<
         std::sync::RwLock<std::collections::HashMap<brain_core::NamespaceId, SharedMetadataDb>>,
     >,
-    /// Each space's `rows.redb`, opened on first use and cached.
-    per_space: Arc<std::sync::RwLock<std::collections::HashMap<SpaceKey, SharedMetadataDb>>>,
+    /// Each space's `rows.redb`, opened on first use: see [`SpaceCache`].
+    per_space: Arc<std::sync::Mutex<SpaceCache>>,
     /// The shard root. Every per-namespace path derives from it through
     /// `brain_storage`'s layout, which owns the on-disk shape.
     shard_root: std::path::PathBuf,
@@ -211,6 +211,45 @@ pub struct NamespaceStores {
 /// what a `MemoryId` carries.
 type SpaceKey = (brain_core::NamespaceId, brain_storage::SpaceOrd);
 
+/// The open space stores: a weak handle to every store that is open anywhere,
+/// and strong handles to the most recently used, bounded by
+/// [`brain_metadata::page_cache::RESIDENT_SPACE_STORES`].
+///
+/// A store leaves the resident set when it is least recently used, and closes
+/// once nothing else holds it. One still held elsewhere is found through its
+/// weak handle and handed back rather than opened again — redb refuses a
+/// second open of a file that is already open.
+#[derive(Default)]
+struct SpaceCache {
+    open: std::collections::HashMap<SpaceKey, std::sync::Weak<brain_metadata::MetadataDb>>,
+    resident: std::collections::VecDeque<(SpaceKey, SharedMetadataDb)>,
+}
+
+impl SpaceCache {
+    /// The open store for `key`, made most recently used.
+    fn get(&mut self, key: SpaceKey) -> Option<SharedMetadataDb> {
+        let store = self.open.get(&key)?.upgrade()?;
+        self.touch(key, &store);
+        Some(store)
+    }
+
+    /// Record `store` as open and most recently used, closing the least
+    /// recently used beyond the bound.
+    fn insert(&mut self, key: SpaceKey, store: &SharedMetadataDb) {
+        self.open.insert(key, Arc::downgrade(store));
+        self.touch(key, store);
+    }
+
+    fn touch(&mut self, key: SpaceKey, store: &SharedMetadataDb) {
+        self.resident.retain(|(k, _)| *k != key);
+        self.resident.push_back((key, Arc::clone(store)));
+        while self.resident.len() > brain_metadata::page_cache::RESIDENT_SPACE_STORES {
+            self.resident.pop_front();
+        }
+        self.open.retain(|_, weak| weak.strong_count() > 0);
+    }
+}
+
 /// Prints shape only, including **whether** key sources are attached — the one
 /// thing worth seeing in a log line, since a keyless store refuses every write.
 /// Printing the sources themselves would put key material in that line.
@@ -222,7 +261,10 @@ impl std::fmt::Debug for NamespaceStores {
                 "open_namespaces",
                 &self.per_namespace.read().map(|m| m.len()).ok(),
             )
-            .field("open_spaces", &self.per_space.read().map(|m| m.len()).ok())
+            .field(
+                "open_spaces",
+                &self.per_space.lock().map(|c| c.resident.len()).ok(),
+            )
             .field("has_key_sources", &self.keys.is_some())
             .finish()
     }
@@ -237,7 +279,7 @@ impl NamespaceStores {
         Self {
             shared,
             per_namespace: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            per_space: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            per_space: Arc::new(std::sync::Mutex::new(SpaceCache::default())),
             shard_root,
             keys: None,
         }
@@ -264,8 +306,8 @@ impl NamespaceStores {
             .unwrap_or_default()
             + self
                 .per_space
-                .read()
-                .map(|map| map.len())
+                .lock()
+                .map(|c| c.resident.len())
                 .unwrap_or_default();
         if already_open > 0 {
             tracing::warn!(
@@ -358,16 +400,81 @@ impl NamespaceStores {
         self.space_at(id.namespace(), id.space_ord())
     }
 
+    /// Release a deleted space's directory: drop it from the resident set,
+    /// move it under the namespace's `.trash/`, and remove it.
+    ///
+    /// Called once the space's purge has committed, so nothing it holds is
+    /// still owed to anyone. The move comes first and is the step that
+    /// matters: once it lands, no path a live space resolves to reaches the
+    /// directory, and a crash before the removal leaves only trash. The
+    /// ordinal stays assigned, so a later write to the same space id gets a
+    /// fresh, empty directory at the same place.
+    ///
+    /// # Errors
+    /// The ordinal lookup, or the move.
+    pub fn release_space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<(), brain_metadata::MetadataDbError> {
+        let ord = self.space_ord(namespace, space)?;
+        {
+            let mut cache = self
+                .per_space
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.open.remove(&(namespace, ord));
+            cache.resident.retain(|(k, _)| *k != (namespace, ord));
+        }
+        let ns_paths = brain_storage::NamespacePaths::at(&self.shard_root, namespace);
+        let from = ns_paths.space(ord).root().to_path_buf();
+        if !from.exists() {
+            return Ok(());
+        }
+        let trash = ns_paths.trash();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let to = trash.join(format!("{ord}-{unique}"));
+        let moved = std::fs::create_dir_all(&trash)
+            .and_then(|()| std::fs::rename(&from, &to))
+            .and_then(|()| std::fs::File::open(ns_paths.root()).and_then(|dir| dir.sync_all()));
+        if let Err(error) = moved {
+            tracing::warn!(
+                namespace = namespace.raw(),
+                ord,
+                %error,
+                "a deleted space's directory was not moved to trash; its rows are purged \
+                 and its key destroyed, so only the files remain",
+            );
+            return Ok(());
+        }
+        if let Err(error) = std::fs::remove_dir_all(&to) {
+            tracing::warn!(
+                namespace = namespace.raw(),
+                ord,
+                %error,
+                "a deleted space's trashed directory was not removed; it is swept next time",
+            );
+        }
+        Ok(())
+    }
+
     /// The store of space `ord` in `namespace`.
     pub fn space_at(
         &self,
         namespace: brain_core::NamespaceId,
         ord: brain_storage::SpaceOrd,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        if let Ok(map) = self.per_space.read() {
-            if let Some(found) = map.get(&(namespace, ord)) {
-                return Ok(Arc::clone(found));
-            }
+        // Held across the open: two callers missing at once would otherwise
+        // both open the file, and redb refuses the second.
+        let mut cache = self
+            .per_space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = cache.get((namespace, ord)) {
+            return Ok(found);
         }
         let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
         let _ = std::fs::create_dir_all(paths.root());
@@ -395,11 +502,8 @@ impl NamespaceStores {
         }
         self.attach_keys(&mut db, namespace);
         let handle: SharedMetadataDb = Arc::new(db);
-        let mut map = self
-            .per_space
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Arc::clone(map.entry((namespace, ord)).or_insert(handle)))
+        cache.insert((namespace, ord), &handle);
+        Ok(handle)
     }
 
     /// Mirror the shard registry's row for `namespace` into its `ns.meta`, so a
@@ -1126,6 +1230,52 @@ mod namespace_stores_tests {
             rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE),
             Err(redb::TableError::TableDoesNotExist(_))
         ));
+    }
+
+    /// The resolver keeps a bounded set of space stores resident. A store
+    /// pushed out of it while someone still holds it is handed back rather
+    /// than opened twice; one nobody holds closes and reopens cleanly.
+    #[test]
+    fn space_stores_beyond_the_resident_bound_close_and_reopen() {
+        let (_dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let held = stores.space(ns, [1u8; 16]).expect("first space");
+        let bound = brain_metadata::page_cache::RESIDENT_SPACE_STORES;
+        for i in 0..bound + 2 {
+            let mut space = [2u8; 16];
+            space[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            drop(stores.space(ns, space).expect("another space"));
+        }
+        let again = stores.space(ns, [1u8; 16]).expect("held space, reused");
+        assert!(
+            Arc::ptr_eq(&held, &again),
+            "a held store is reused, not reopened"
+        );
+        let mut first = [2u8; 16];
+        first[..8].copy_from_slice(&0u64.to_be_bytes());
+        stores
+            .space(ns, first)
+            .expect("an evicted, unheld store reopens");
+    }
+
+    /// Releasing a deleted space moves its directory out of the live tree and
+    /// removes it; the same space id written again gets a fresh store.
+    #[test]
+    fn a_released_space_leaves_no_directory_and_comes_back_empty() {
+        let (dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let store = stores.space(ns, [5u8; 16]).expect("space");
+        let path = store.path().to_path_buf();
+        drop(store);
+        stores.release_space(ns, [5u8; 16]).expect("release");
+        assert!(!path.exists(), "the deleted space's store is gone");
+        let trash = dir.path().join("ns/1/.trash");
+        assert!(
+            std::fs::read_dir(&trash).map(|d| d.count()).unwrap_or(0) == 0,
+            "nothing is left in trash"
+        );
+        let again = stores.space(ns, [5u8; 16]).expect("same space again");
+        assert_eq!(again.path(), path, "same ordinal, same place");
     }
 
     /// Resolving the same namespace twice reuses the open database rather than

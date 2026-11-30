@@ -36,12 +36,12 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
-/// Build a real `LexicalRetriever` over the namespace lexical registry rooted
-/// at `dir`. Tests pass a `tempfile::TempDir` so the indexes live for the
+/// Build a real `LexicalRetriever` over the space lexical registry rooted at
+/// `dir`. Tests pass a `tempfile::TempDir` so the indexes live for the
 /// duration of the test only.
 ///
-/// Nothing is opened here: a namespace's index is opened the first time that
-/// namespace is read or written, so this helper cannot fail.
+/// Nothing is opened here: a space's index is opened the first time that
+/// space is read or written, so this helper cannot fail.
 #[must_use]
 pub fn tantivy_for_tests(dir: &Path) -> Arc<dyn LexicalRetriever> {
     Arc::new(TantivyLexicalRetriever::new(
@@ -62,9 +62,9 @@ pub fn reindex_memory_lexical_for_tests(
     dir: &Path,
     ctx: &crate::OpsContext,
 ) -> Arc<dyn LexicalRetriever> {
-    // One rebuild per namespace: an index belongs to one namespace and its
-    // swap touches that namespace's directory alone, so every namespace the
-    // fixture seeded needs its own pass.
+    // One rebuild per space: an index belongs to one space and its swap
+    // touches that space's directory alone, so every space the fixture seeded
+    // needs its own pass.
     let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir);
     for (namespace, _) in ctx.executor.stores.sweep_namespaces() {
         let spaces = ctx
@@ -72,10 +72,14 @@ pub fn reindex_memory_lexical_for_tests(
             .stores
             .namespace_spaces(namespace)
             .expect("the namespace's space stores open");
-        let rows: Vec<&brain_metadata::MetadataDb> =
-            spaces.iter().map(|(_, store)| store.as_ref()).collect();
-        crate::index::text_indexer::rebuild_memory_text_from(&dirs, namespace, &rows)
+        for (ord, store) in spaces {
+            crate::index::text_indexer::rebuild_memory_text(
+                &dirs,
+                brain_index::LexicalKey::new(namespace, ord),
+                &store,
+            )
             .expect("rebuild_memory_text on a tempdir must succeed");
+        }
     }
     tantivy_for_tests(dir)
 }

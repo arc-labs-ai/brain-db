@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 use brain_core::{MemoryId, SpaceId};
 use brain_index::{
     LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
+    LexicalRetrieverConfig, LexicalScope, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
+    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
@@ -77,12 +77,15 @@ struct BenchDirs {
 }
 
 impl LexicalDirs for BenchDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> std::path::PathBuf {
+    fn dir(&self, key: brain_index::LexicalKey, scope: LexicalScope) -> std::path::PathBuf {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        self.root
+            .join(key.namespace.raw().to_string())
+            .join(key.space_ord.to_string())
+            .join(leaf)
     }
 }
 
@@ -107,7 +110,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
         Arc::new(BenchDirs {
             root: root.to_path_buf(),
         }),
-        DEFAULT_RESIDENT_NAMESPACES,
+        DEFAULT_RESIDENT_SPACES,
         WriterPermits::new(DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -122,10 +125,10 @@ struct Corpus {
     /// Held, not read: the victim is reached through `indexes`, and this
     /// handle keeps its index open for the whole run so no arm measures a
     /// reopen the recorded numbers never paid for.
-    _victim: Arc<NamespaceLexical>,
+    _victim: Arc<SpaceLexical>,
     /// `None` in the `solo` arm: a neighbour with no rows has no index, which
     /// is what "absent" now means.
-    neighbour: Option<Arc<NamespaceLexical>>,
+    neighbour: Option<Arc<SpaceLexical>>,
     victim_space: SpaceId,
     neighbour_space: SpaceId,
 }
@@ -145,8 +148,14 @@ struct Corpus {
 fn build(tenants: usize) -> Corpus {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
-    let victim = indexes.get(victim_ns()).expect("open victim");
-    let neighbour = (tenants > 1).then(|| indexes.get(neighbour_ns()).expect("open neighbour"));
+    let victim = indexes
+        .get(brain_index::LexicalKey::new(victim_ns(), 1))
+        .expect("open victim");
+    let neighbour = (tenants > 1).then(|| {
+        indexes
+            .get(brain_index::LexicalKey::new(neighbour_ns(), 1))
+            .expect("open neighbour")
+    });
 
     let victim_schema = victim.memory_text.index.schema();
     let victim_fields = (
@@ -286,13 +295,13 @@ fn sample(
 ) -> Stats {
     let cfg = LexicalRetrieverConfig::default();
     for _ in 0..WARMUP {
-        let _ = retriever.retrieve(namespace, q, LexicalScope::MemoryText, &cfg);
+        let _ = retriever.retrieve(namespace, &[1], q, LexicalScope::MemoryText, &cfg);
     }
     let mut out = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = Instant::now();
         let hits = retriever
-            .retrieve(namespace, q, LexicalScope::MemoryText, &cfg)
+            .retrieve(namespace, &[1], q, LexicalScope::MemoryText, &cfg)
             .expect("retrieve");
         let dt = t0.elapsed();
         assert!(!hits.is_empty(), "victim query must return rows");
@@ -343,7 +352,7 @@ fn cross_tenant_read_timing_spread() {
             handles.push(std::thread::spawn(move || {
                 let cfg = LexicalRetrieverConfig::default();
                 while !stop.load(Ordering::Relaxed) {
-                    let _ = r.retrieve(neighbour_ns(), &q, LexicalScope::MemoryText, &cfg);
+                    let _ = r.retrieve(neighbour_ns(), &[1], &q, LexicalScope::MemoryText, &cfg);
                     done.fetch_add(1, Ordering::Relaxed);
                 }
             }));
@@ -456,9 +465,14 @@ fn victim_read_cost_versus_neighbour_volume() {
     for multiple in [0usize, 1, 4] {
         let dir = TempDir::new().expect("tempdir");
         let indexes = registry(dir.path());
-        let victim = indexes.get(victim_ns()).expect("open victim");
-        let neighbour =
-            (multiple > 0).then(|| indexes.get(neighbour_ns()).expect("open neighbour"));
+        let victim = indexes
+            .get(brain_index::LexicalKey::new(victim_ns(), 1))
+            .expect("open victim");
+        let neighbour = (multiple > 0).then(|| {
+            indexes
+                .get(brain_index::LexicalKey::new(neighbour_ns(), 1))
+                .expect("open neighbour")
+        });
         let victim_schema = victim.memory_text.index.schema();
         let victim_fields = (
             victim_schema.get_field("memory_id").unwrap(),

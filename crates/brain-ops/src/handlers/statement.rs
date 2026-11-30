@@ -293,15 +293,14 @@ pub async fn handle_statement_create(
     // old id before the Upsert for the new one (mirroring the
     // supersede = Delete + Upsert pattern).
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        if let Some(old_id) = auto_superseded {
-            dispatcher
-                .dispatch(StatementTextOp::Delete {
-                    namespace: ctx.executor.caller_namespace,
-                    id: old_id,
-                })
-                .await;
+        if let Some(key) = crate::index::text_indexer::caller_lexical_key(ctx) {
+            if let Some(old_id) = auto_superseded {
+                dispatcher
+                    .dispatch(StatementTextOp::Delete { key, id: old_id })
+                    .await;
+            }
+            dispatch_upsert_for(ctx, key, created_id, dispatcher).await;
         }
-        dispatch_upsert_for(ctx, created_id, dispatcher).await;
     }
 
     Ok(StatementCreateResponse {
@@ -525,13 +524,12 @@ pub async fn handle_statement_supersede(
 
     // Lexical index: Delete old + Upsert new.
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id: old_id,
-            })
-            .await;
-        dispatch_upsert_for(ctx, new_id, dispatcher).await;
+        if let Some(key) = crate::index::text_indexer::caller_lexical_key(ctx) {
+            dispatcher
+                .dispatch(StatementTextOp::Delete { key, id: old_id })
+                .await;
+            dispatch_upsert_for(ctx, key, new_id, dispatcher).await;
+        }
     }
 
     Ok(StatementSupersedeResponse {
@@ -607,12 +605,11 @@ pub async fn handle_statement_tombstone(
     .await;
 
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id,
-            })
-            .await;
+        if let Some(key) = crate::index::text_indexer::caller_lexical_key(ctx) {
+            dispatcher
+                .dispatch(StatementTextOp::Delete { key, id })
+                .await;
+        }
     }
 
     Ok(StatementTombstoneResponse {
@@ -703,12 +700,11 @@ pub async fn handle_statement_retract(
     // period only affects when the metadata is zeroed; the
     // statement is invisible to retrieval immediately).
     if let Some(dispatcher) = ctx.statement_text_dispatcher.as_ref() {
-        dispatcher
-            .dispatch(StatementTextOp::Delete {
-                namespace: ctx.executor.caller_namespace,
-                id,
-            })
-            .await;
+        if let Some(key) = crate::index::text_indexer::caller_lexical_key(ctx) {
+            dispatcher
+                .dispatch(StatementTextOp::Delete { key, id })
+                .await;
+        }
     }
 
     Ok(StatementRetractResponse {
@@ -1871,6 +1867,7 @@ fn map_writer_err(err: WriterError) -> OpError {
 /// not as a statement-op failure.
 async fn dispatch_upsert_for(
     ctx: &OpsContext,
+    key: brain_index::LexicalKey,
     id: StatementId,
     dispatcher: &crate::index::text_indexer::StatementTextDispatcher,
 ) {
@@ -1883,7 +1880,7 @@ async fn dispatch_upsert_for(
         return;
     };
     crate::index::text_indexer::statement::dispatch_statement_text_upsert(
-        ctx.executor.caller_namespace,
+        key,
         store.as_ref(),
         dispatcher,
         id,

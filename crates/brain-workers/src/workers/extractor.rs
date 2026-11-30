@@ -3907,7 +3907,7 @@ async fn apply_outcome_in_store(
         let metadata = store;
         for sid in &created_statement_ids {
             brain_ops::index::text_indexer::statement::dispatch_statement_text_upsert(
-                memory_id.namespace(),
+                brain_index::LexicalKey::of_memory(memory_id),
                 metadata,
                 dispatcher,
                 *sid,

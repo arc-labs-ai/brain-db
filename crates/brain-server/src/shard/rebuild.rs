@@ -112,12 +112,8 @@ pub(crate) trait TenantStores {
 /// for which partial coverage is worse than no rebuild at all.
 #[derive(Debug)]
 pub(crate) struct NamespaceSweep {
-    /// Each namespace with its `ns.meta` and the stores of all its spaces.
-    namespaces: Vec<(
-        brain_core::NamespaceId,
-        SharedMetadataDb,
-        Vec<SharedMetadataDb>,
-    )>,
+    /// Every space store with the space it belongs to, in namespace order.
+    spaces: Vec<(brain_index::LexicalKey, SharedMetadataDb)>,
     /// Every space store, flat, in namespace order.
     stores: Vec<SharedMetadataDb>,
 }
@@ -152,7 +148,7 @@ impl NamespaceSweep {
             }
         };
         ids.sort_unstable();
-        let mut namespaces = Vec::with_capacity(ids.len());
+        let mut spaces_opened = Vec::with_capacity(ids.len());
         let mut stores_opened = Vec::with_capacity(ids.len());
         for id in ids {
             let namespace = brain_core::NamespaceId::from(id);
@@ -162,41 +158,27 @@ impl NamespaceSweep {
                      derived index that would report its rows as absent"
                 )
             };
-            let meta = stores.namespace(namespace).map_err(refused)?;
-            let spaces: Vec<SharedMetadataDb> = stores
-                .namespace_spaces(namespace)
-                .map_err(refused)?
-                .into_iter()
-                .map(|(_, store)| store)
-                .collect();
-            stores_opened.extend(spaces.iter().cloned());
-            namespaces.push((namespace, meta, spaces));
+            for (ord, store) in stores.namespace_spaces(namespace).map_err(refused)? {
+                stores_opened.push(Arc::clone(&store));
+                spaces_opened.push((brain_index::LexicalKey::new(namespace, ord), store));
+            }
         }
         Ok(Self {
-            namespaces,
+            spaces: spaces_opened,
             stores: stores_opened,
         })
     }
 
-    /// Each namespace with its `ns.meta` and the stores its rows live in, one
-    /// per space, in ascending namespace order.
+    /// Each space with its store, in ascending namespace order.
     ///
-    /// A per-namespace derived index — either lexical index — is addressed by
-    /// namespace, so a caller rebuilding one needs the id as well as the
-    /// store. A shard-wide index does not, which is what
+    /// A per-space derived index — either lexical index — is addressed by
+    /// space, so a caller rebuilding one needs the key as well as the store.
+    /// A shard-wide index does not, which is what
     /// [`TenantStores::tenant_stores`] still answers.
-    pub(crate) fn pairs(
+    pub(crate) fn spaces(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            brain_core::NamespaceId,
-            &SharedMetadataDb,
-            &[SharedMetadataDb],
-        ),
-    > {
-        self.namespaces
-            .iter()
-            .map(|(namespace, meta, spaces)| (*namespace, meta, spaces.as_slice()))
+    ) -> impl Iterator<Item = (brain_index::LexicalKey, &SharedMetadataDb)> {
+        self.spaces.iter().map(|(key, store)| (*key, store))
     }
 }
 

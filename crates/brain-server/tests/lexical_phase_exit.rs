@@ -15,7 +15,7 @@
 
 use brain_index::{
     IndexStatus, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-    NamespaceLexical, RankedItemId, TantivyLexicalRetriever,
+    RankedItemId, SpaceLexical, TantivyLexicalRetriever,
 };
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -151,16 +151,15 @@ fn forget_request(memory_id: u128) -> RequestBody {
     })
 }
 
-/// Open the namespace's memory-text index after the server has stopped and
+/// Open the memory.s space memory-text index after the server has stopped and
 /// query through the public retriever.
 fn retrieve_memory_hits(
     shard_dir: &std::path::Path,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     term: &str,
 ) -> Vec<RankedItemId> {
     let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(shard_dir);
-    let startup =
-        NamespaceLexical::open(&dirs, namespace).expect("open namespace lexical index post-stop");
+    let startup = SpaceLexical::open(&dirs, key).expect("open space lexical index post-stop");
     {
         assert!(
             matches!(startup.memory_status, IndexStatus::Ready),
@@ -173,7 +172,8 @@ fn retrieve_memory_hits(
     let retriever = TantivyLexicalRetriever::new(indexes);
     retriever
         .retrieve(
-            namespace,
+            key.namespace,
+            &[key.space_ord],
             &LexicalQuery {
                 terms: vec![term.into()],
                 ..Default::default()
@@ -218,7 +218,7 @@ async fn encode_then_lexical_retrieve_returns_hit() {
 
     let hits = retrieve_memory_hits(
         &data_dir.path().join("0"),
-        memory_id.namespace(),
+        brain_index::LexicalKey::of_memory(memory_id),
         "acme-1247",
     );
     assert_eq!(
@@ -260,7 +260,7 @@ async fn forget_removes_memory_from_lexical_index() {
 
     let hits = retrieve_memory_hits(
         &data_dir.path().join("0"),
-        brain_core::MemoryId::from_raw(memory_id_bytes).namespace(),
+        brain_index::LexicalKey::of_memory(brain_core::MemoryId::from_raw(memory_id_bytes)),
         "pineappl",
     );
     assert!(
@@ -325,13 +325,21 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
     // 4. Stop (flushes the resumed indexer) and read the on-disk index.
     server.stop().await;
 
-    let acme = retrieve_memory_hits(&data_dir.path().join("0"), mem1.namespace(), "acme-1247");
+    let acme = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        brain_index::LexicalKey::of_memory(mem1),
+        "acme-1247",
+    );
     assert_eq!(
         acme,
         vec![RankedItemId::Memory(mem1)],
         "pre-rebuild memory survives the live rebuild (rebuilt from redb)",
     );
-    let sprocket = retrieve_memory_hits(&data_dir.path().join("0"), mem2.namespace(), "sprocket-9");
+    let sprocket = retrieve_memory_hits(
+        &data_dir.path().join("0"),
+        brain_index::LexicalKey::of_memory(mem2),
+        "sprocket-9",
+    );
     assert_eq!(
         sprocket,
         vec![RankedItemId::Memory(mem2)],

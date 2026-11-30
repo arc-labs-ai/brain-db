@@ -26,15 +26,16 @@ use brain_core::StatementKind;
 use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
 use brain_index::{
     LexicalDirs, LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever,
-    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
+    LexicalRetrieverConfig, LexicalScope, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
+    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
 };
 use criterion::{black_box, criterion_group, Criterion};
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
 
 const CORPUS: usize = 10_000;
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: brain_index::LexicalKey =
+    brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 1);
 
 #[derive(Debug)]
 struct TestDirs {
@@ -42,12 +43,15 @@ struct TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf {
+    fn dir(&self, key: brain_index::LexicalKey, scope: LexicalScope) -> PathBuf {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        self.root
+            .join(key.namespace.raw().to_string())
+            .join(key.space_ord.to_string())
+            .join(leaf)
     }
 }
 
@@ -59,7 +63,7 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
         // Above the namespaces this bench touches, so no index is ever closed
         // and reopened mid-run: a reopen hands the retriever fresh readers and
         // shows up as a latency step the bench itself caused.
-        DEFAULT_RESIDENT_NAMESPACES,
+        DEFAULT_RESIDENT_SPACES,
         WriterPermits::new(DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -68,7 +72,7 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
 // Corpus builders. Reused across bench groups so setup is amortised.
 // ---------------------------------------------------------------------------
 
-fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>) {
+fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
     let lexical = indexes.get(NS).expect("open");
@@ -106,7 +110,7 @@ fn build_memory_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>
     (dir, indexes, lexical)
 }
 
-fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<NamespaceLexical>) {
+fn build_statement_corpus() -> (TempDir, Arc<LexicalIndexes>, Arc<SpaceLexical>) {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
     let lexical = indexes.get(NS).expect("open");
@@ -163,7 +167,13 @@ fn bench_memory_single_term(c: &mut Criterion) {
     c.bench_function("lexical memory single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -187,7 +197,13 @@ fn bench_memory_multi_term_filter(c: &mut Criterion) {
     c.bench_function("lexical memory multi-term + filter @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::MemoryText, &config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    black_box(&query),
+                    LexicalScope::MemoryText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });
@@ -206,7 +222,13 @@ fn bench_statement_single_term(c: &mut Criterion) {
     c.bench_function("lexical statement single-term @ 10K", |b| {
         b.iter(|| {
             let r = retriever
-                .retrieve(NS, black_box(&query), LexicalScope::StatementText, &config)
+                .retrieve(
+                    NS.namespace,
+                    &[NS.space_ord],
+                    black_box(&query),
+                    LexicalScope::StatementText,
+                    &config,
+                )
                 .expect("retrieve");
             black_box(r);
         });

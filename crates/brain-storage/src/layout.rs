@@ -65,19 +65,22 @@ pub const ENTITY_HNSW_FILE: &str = "entity.hnsw";
 /// `statement.hnsw` — HNSW index over statement embeddings.
 pub const STATEMENT_HNSW_FILE: &str = "statement.hnsw";
 
-/// `statements.tantivy/` — BM25 index over one namespace's statement text.
+/// `lexical/` — a space's two BM25 indexes (architecture §2).
+pub const LEXICAL_DIR: &str = "lexical";
+
+/// `statements.tantivy/` — BM25 index over one space's statement text.
 ///
-/// Per namespace, and only per namespace: a shard-wide statement index puts
-/// every tenant's postings on every tenant's query path, where a space filter
-/// can only remove a neighbour's rows after they have already been walked.
-/// [`NamespacePaths::statements_tantivy`] is the single definition of this
+/// Per space, and only per space: a wider index puts every neighbour's
+/// postings on this space's query path, where a space filter can only remove
+/// a neighbour's rows after they have already been walked.
+/// [`SpacePaths::statements_tantivy`] is the single definition of this
 /// directory's location.
 pub const STATEMENTS_TANTIVY_DIR: &str = "statements.tantivy";
 
-/// `memory_text.tantivy/` — BM25 index over one namespace's memory text.
+/// `memory_text.tantivy/` — BM25 index over one space's memory text.
 ///
-/// Per namespace, for the same reason as [`STATEMENTS_TANTIVY_DIR`].
-/// [`NamespacePaths::memory_text_tantivy`] is the single definition of this
+/// Per space, for the same reason as [`STATEMENTS_TANTIVY_DIR`].
+/// [`SpacePaths::memory_text_tantivy`] is the single definition of this
 /// directory's location.
 pub const MEMORY_TEXT_TANTIVY_DIR: &str = "memory_text.tantivy";
 
@@ -97,6 +100,11 @@ pub const AIDS_CACHE_FILE: &str = "aids.cache";
 /// `ns.meta` — a namespace's own store: its spaces and their ordinals, its
 /// holds and budgets, and its schema (architecture §2).
 pub const NS_META_FILE: &str = "ns.meta";
+
+/// `.trash/` — under a namespace's directory, where a deleted space's directory
+/// is moved before it is removed, so a crash mid-removal leaves it out of
+/// every path a live space resolves to.
+pub const TRASH_DIR: &str = ".trash";
 
 /// `rows.redb` — one space's store: every row the space owns.
 pub const ROWS_DB_FILE: &str = "rows.redb";
@@ -249,18 +257,6 @@ impl NamespacePaths {
     }
 
     #[must_use]
-    /// The namespace's derived memory-text index directory.
-    pub fn memory_text_tantivy(&self) -> PathBuf {
-        self.root.join(MEMORY_TEXT_TANTIVY_DIR)
-    }
-
-    #[must_use]
-    /// The namespace's derived statements index directory.
-    pub fn statements_tantivy(&self) -> PathBuf {
-        self.root.join(STATEMENTS_TANTIVY_DIR)
-    }
-
-    #[must_use]
     /// The namespace's derived entity HNSW file.
     pub fn entity_hnsw(&self) -> PathBuf {
         self.root.join(ENTITY_HNSW_FILE)
@@ -290,6 +286,12 @@ impl NamespacePaths {
     #[must_use]
     pub fn ns_meta(&self) -> PathBuf {
         self.root.join(NS_META_FILE)
+    }
+
+    /// Where this namespace's deleted space directories wait to be removed.
+    #[must_use]
+    pub fn trash(&self) -> PathBuf {
+        self.root.join(TRASH_DIR)
     }
 
     /// The typed paths owned by one of this namespace's spaces.
@@ -336,6 +338,18 @@ impl SpacePaths {
     #[must_use]
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
+    }
+
+    /// The space's derived memory-text index directory.
+    #[must_use]
+    pub fn memory_text_tantivy(&self) -> PathBuf {
+        self.root.join(LEXICAL_DIR).join(MEMORY_TEXT_TANTIVY_DIR)
+    }
+
+    /// The space's derived statements index directory.
+    #[must_use]
+    pub fn statements_tantivy(&self) -> PathBuf {
+        self.root.join(LEXICAL_DIR).join(STATEMENTS_TANTIVY_DIR)
     }
 }
 
@@ -408,8 +422,9 @@ pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create the directories one namespace's stores need: its own directory
-/// and the two tantivy index directories inside it. Idempotent.
+/// Create the directory one namespace's stores live in. Idempotent. Its
+/// spaces' directories, lexical indexes included, are created by their owners
+/// on first use.
 ///
 /// The files (`metadata.redb`, `arena.bin`, the HNSW snapshots,
 /// `llm_cache.redb`) are created by their owning module on first use.
@@ -419,8 +434,6 @@ pub fn ensure_namespace_dirs(
 ) -> std::io::Result<()> {
     let p = NamespacePaths::at(shard_root, namespace);
     std::fs::create_dir_all(p.root())?;
-    std::fs::create_dir_all(p.memory_text_tantivy())?;
-    std::fs::create_dir_all(p.statements_tantivy())?;
     Ok(())
 }
 
@@ -572,14 +585,6 @@ mod tests {
         );
         assert_eq!(p.arena(), PathBuf::from("/data/shard-007/ns/42/arena.bin"));
         assert_eq!(
-            p.memory_text_tantivy(),
-            PathBuf::from("/data/shard-007/ns/42/memory_text.tantivy")
-        );
-        assert_eq!(
-            p.statements_tantivy(),
-            PathBuf::from("/data/shard-007/ns/42/statements.tantivy")
-        );
-        assert_eq!(
             p.entity_hnsw(),
             PathBuf::from("/data/shard-007/ns/42/entity.hnsw")
         );
@@ -612,8 +617,6 @@ mod tests {
         let one_paths = [
             one.metadata_db(),
             one.arena(),
-            one.memory_text_tantivy(),
-            one.statements_tantivy(),
             one.entity_hnsw(),
             one.statement_hnsw(),
             one.llm_cache_db(),
@@ -621,8 +624,6 @@ mod tests {
         let two_paths = [
             two.metadata_db(),
             two.arena(),
-            two.memory_text_tantivy(),
-            two.statements_tantivy(),
             two.entity_hnsw(),
             two.statement_hnsw(),
             two.llm_cache_db(),
@@ -631,13 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn ensure_namespace_dirs_creates_the_namespace_and_its_tantivy_directories() {
+    fn ensure_namespace_dirs_creates_the_namespace_directory_only() {
         let dir = tempfile::tempdir().unwrap();
         ensure_namespace_dirs(dir.path(), brain_core::NamespaceId::from(7)).unwrap();
         let p = NamespacePaths::at(dir.path(), brain_core::NamespaceId::from(7));
         assert!(p.root().is_dir());
-        assert!(p.memory_text_tantivy().is_dir());
-        assert!(p.statements_tantivy().is_dir());
+        assert!(!p.space(1).memory_text_tantivy().exists());
         assert!(!p.metadata_db().exists());
         assert!(!p.arena().exists());
         assert!(!p.entity_hnsw().exists());
@@ -769,20 +769,23 @@ mod tests {
         );
     }
 
-    /// A namespace's lexical directories sit inside its own store directory,
-    /// so one namespace's index can never be the file another namespace opens.
+    /// A space's lexical directories sit inside its own directory, so one
+    /// space's index can never be the file a sibling space or another
+    /// namespace opens.
     #[test]
-    fn each_namespace_owns_its_own_lexical_directories() {
-        let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
-        let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
+    fn each_space_owns_its_own_lexical_directories() {
+        let one = SpacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1), 1);
+        let two = SpacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1), 2);
+        let other_ns = SpacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2), 1);
         assert_eq!(
             one.memory_text_tantivy(),
-            PathBuf::from("/data/shard-007/ns/1/memory_text.tantivy")
+            PathBuf::from("/data/shard-007/ns/1/1/lexical/memory_text.tantivy")
         );
         assert_eq!(
             one.statements_tantivy(),
-            PathBuf::from("/data/shard-007/ns/1/statements.tantivy")
+            PathBuf::from("/data/shard-007/ns/1/1/lexical/statements.tantivy")
         );
+        assert_ne!(one.memory_text_tantivy(), other_ns.memory_text_tantivy());
         assert_ne!(one.memory_text_tantivy(), two.memory_text_tantivy());
         assert_ne!(one.statements_tantivy(), two.statements_tantivy());
         assert!(one.memory_text_tantivy().starts_with(one.root()));

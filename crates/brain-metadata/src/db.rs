@@ -199,8 +199,15 @@ impl MetadataDb {
         // Every shard opens one of these, so the default is not a gibibyte of
         // cache intent but a gibibyte per shard, and nothing would evict until
         // the kernel did.
+        // A space's or namespace's store shares the shard's budget with the
+        // other stores the shard keeps open; the shard store has it whole.
+        let cache_bytes = if matches!(level, Some(StoreLevel::Namespace | StoreLevel::Space)) {
+            crate::page_cache::store_bytes()
+        } else {
+            crate::page_cache::metadata_bytes()
+        };
         let db = Database::builder()
-            .set_cache_size(crate::page_cache::metadata_bytes())
+            .set_cache_size(cache_bytes)
             .create(&path)?;
         let schema_version = crate::storage_version::open_or_init_schema_at(&db, level)?;
 

@@ -115,12 +115,17 @@ pub async fn handle_space_delete(
         }
     };
 
-    if existed {
+    let lexical_key = if existed {
+        crate::index::text_indexer::caller_lexical_key(ctx)
+    } else {
+        None
+    };
+    if let Some(key) = lexical_key {
         if let Some(dispatcher) = ctx.memory_text_dispatcher.as_ref() {
             let (ack_tx, ack_rx) = flume::bounded(1);
             dispatcher
                 .dispatch(crate::index::text_indexer::MemoryTextOp::PurgeSpace {
-                    namespace: ctx.executor.caller_namespace,
+                    key,
                     space: ctx.executor.caller_space,
                     ack: ack_tx,
                 })
@@ -133,7 +138,7 @@ pub async fn handle_space_delete(
             let (ack_tx, ack_rx) = flume::bounded(1);
             dispatcher
                 .dispatch(crate::index::text_indexer::StatementTextOp::PurgeSpace {
-                    namespace: ctx.executor.caller_namespace,
+                    key,
                     space: ctx.executor.caller_space,
                     ack: ack_tx,
                 })
@@ -141,6 +146,18 @@ pub async fn handle_space_delete(
             if ack_rx.recv_async().await.is_err() {
                 tracing::warn!(target: "brain_ops::space", "statement text indexer closed during space purge");
             }
+        }
+    }
+    // The rows are purged; dropping the space's directory (via `.trash/`)
+    // takes the store file, aids cache and lexical index with it. A failure
+    // here leaves an empty directory behind, never live data, so it warns.
+    if existed {
+        if let Err(e) = ctx
+            .executor
+            .stores
+            .release_space(ctx.executor.caller_namespace, ctx.executor.caller_space)
+        {
+            tracing::warn!(target: "brain_ops::space", error = %e, "space directory release failed");
         }
     }
 

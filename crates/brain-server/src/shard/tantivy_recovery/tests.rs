@@ -40,8 +40,9 @@ fn fresh() -> (
     (dir, metadata, dirs)
 }
 
-/// The namespace these tests recover.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+/// The space these tests recover.
+const NS: brain_index::LexicalKey =
+    brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 1);
 
 fn registry(root: &std::path::Path) -> std::sync::Arc<brain_index::LexicalIndexes> {
     brain_ops::index::text_indexer::lexical_indexes_at(root)
@@ -53,7 +54,7 @@ fn registry(root: &std::path::Path) -> std::sync::Arc<brain_index::LexicalIndexe
 /// that costs an empty, stamped index.
 fn recover_makes_a_fresh_namespace_ready() {
     let (dir, metadata, dirs) = fresh();
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("first open");
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild {
@@ -69,10 +70,9 @@ fn recover_makes_a_fresh_namespace_ready() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
-        .expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
 
-    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after recovery");
+    let after = brain_index::SpaceLexical::open(&dirs, NS).expect("after recovery");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
     assert!(matches!(after.statements_status, IndexStatus::Ready));
     drop(after);
@@ -94,7 +94,7 @@ fn recover_makes_a_fresh_namespace_ready() {
 #[test]
 fn recover_with_corrupt_memory_index_rebuilds() {
     let (dir, metadata, dirs) = fresh();
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
 
     // Corrupt memory_text/meta.json.
@@ -102,7 +102,7 @@ fn recover_with_corrupt_memory_index_rebuilds() {
         .join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild { .. }
@@ -119,11 +119,10 @@ fn recover_with_corrupt_memory_index_rebuilds() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
-        .expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
 
     // Re-open again — both scopes Ready.
-    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
+    let after = brain_index::SpaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
     assert!(matches!(after.statements_status, IndexStatus::Ready));
 }
@@ -131,7 +130,7 @@ fn recover_with_corrupt_memory_index_rebuilds() {
 #[test]
 fn recover_with_version_mismatch_rebuilds() {
     let (dir, metadata, dirs) = fresh();
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
 
     // Stamp a stale payload directly into meta.json (matches the
@@ -145,7 +144,7 @@ fn recover_with_version_mismatch_rebuilds() {
     );
     fs::write(&meta_path, serde_json::to_vec_pretty(&json).expect("ser")).expect("write");
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.memory_status,
         IndexStatus::NeedsRebuild { .. }
@@ -162,9 +161,8 @@ fn recover_with_version_mismatch_rebuilds() {
     );
     drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
-        .expect("recovery");
-    let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    let after = brain_index::SpaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
 }
 
@@ -239,14 +237,14 @@ fn recover_rebuilds_statements_with_join() {
 
     // Open the namespace indexes so they exist; then corrupt the statements
     // metadata.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
     let stmt_meta =
         brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::StatementText)
             .join("meta.json");
     fs::write(&stmt_meta, b"not-json").expect("corrupt");
 
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let startup = brain_index::SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.statements_status,
         IndexStatus::NeedsRebuild { .. }
@@ -254,8 +252,7 @@ fn recover_rebuilds_statements_with_join() {
 
     drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
-        .expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
 
     // Verify the rebuilt statements index has the row via the
     // public LexicalRetriever surface.
@@ -266,7 +263,8 @@ fn recover_rebuilds_statements_with_join() {
     let retriever = TantivyLexicalRetriever::new(indexes);
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["bob".into()],
                 ..Default::default()

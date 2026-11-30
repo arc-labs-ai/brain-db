@@ -12,11 +12,11 @@ use tempfile::TempDir;
 use super::{
     active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
     statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes,
-    LexicalScope, NamespaceLexical, RebuildReason, WriterPermits, BRAIN_SCHEMA_VERSION,
+    LexicalKey, LexicalScope, RebuildReason, SpaceLexical, WriterPermits, BRAIN_SCHEMA_VERSION,
     BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
 };
 
-/// Resolves each namespace's index directories under one root.
+/// Resolves each space's index directories under one root.
 ///
 /// The leaf names here are this resolver's own choice. The engine's directory
 /// names belong to the storage layout, which sits below this crate, and no
@@ -35,20 +35,24 @@ impl TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf {
+    fn dir(&self, key: LexicalKey, scope: LexicalScope) -> PathBuf {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        self.root
+            .join(key.namespace.raw().to_string())
+            .join(key.space_ord.to_string())
+            .join(leaf)
     }
 }
 
-/// The namespace most tests open.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+/// The space most tests open.
+const NS: LexicalKey = LexicalKey::new(brain_core::NamespaceId::SYSTEM, 1);
 
-fn ns(raw: u32) -> brain_core::NamespaceId {
-    brain_core::NamespaceId::from(raw)
+/// Space 1 of namespace `raw`.
+fn ns(raw: u32) -> LexicalKey {
+    LexicalKey::new(brain_core::NamespaceId::from(raw), 1)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -145,7 +149,7 @@ fn statements_schema_matches_spec() {
 fn a_fresh_directory_asks_to_be_rebuilt_rather_than_reporting_ready() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
 
     assert!(matches!(
         startup.memory_status,
@@ -166,17 +170,17 @@ fn a_fresh_directory_asks_to_be_rebuilt_rather_than_reporting_ready() {
         startup.lexical.statements.scope,
         LexicalScope::StatementText
     );
-    assert_eq!(startup.lexical.memory_text.namespace, NS);
-    assert_eq!(startup.lexical.statements.namespace, NS);
-    assert_eq!(startup.lexical.namespace, NS);
+    assert_eq!(startup.lexical.memory_text.key, NS);
+    assert_eq!(startup.lexical.statements.key, NS);
+    assert_eq!(startup.lexical.key, NS);
 }
 
 #[test]
 fn reopening_a_never_committed_directory_still_asks_to_be_rebuilt() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
-    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let _ = SpaceLexical::open(&dirs, NS).expect("first open");
+    let again = SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         again.memory_status,
         IndexStatus::NeedsRebuild {
@@ -196,7 +200,7 @@ fn a_committed_index_reopens_ready() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     build_completed_memory_index(&dirs.dir(NS, LexicalScope::MemoryText), "committed");
-    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let again = SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(again.memory_status, IndexStatus::Ready));
 }
 
@@ -210,7 +214,7 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     // commit-with-payload flow, but for this test the
     // file-level edit is the smallest reproducer).
     let dirs = TestDirs::at(dir.path());
-    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
+    let _ = SpaceLexical::open(&dirs, NS).expect("first open");
 
     let meta_path = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
@@ -227,7 +231,7 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     )
     .expect("write meta.json");
 
-    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let again = SpaceLexical::open(&dirs, NS).expect("re-open");
     match again.memory_status {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::SchemaVersionMismatch { found, expected },
@@ -243,14 +247,14 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
 fn open_returns_needs_rebuild_on_corrupt_meta() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
+    let _ = SpaceLexical::open(&dirs, NS).expect("first open");
 
     // Corrupt meta.json. tantivy's directory layout puts it at the
     // top of the index dir.
     let meta = dirs.dir(NS, LexicalScope::MemoryText).join("meta.json");
     fs::write(&meta, b"not-json").expect("corrupt meta");
 
-    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let again = SpaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         again.memory_status,
         IndexStatus::NeedsRebuild {
@@ -287,7 +291,7 @@ fn brain_index_active_language() -> String {
 fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
+    let _ = SpaceLexical::open(&dirs, NS).expect("first open");
 
     // Stamp a payload whose schema version is current but whose terms were
     // produced by another stemmer: the index holds words this process would
@@ -307,7 +311,7 @@ fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     )
     .expect("write meta.json");
 
-    let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
+    let again = SpaceLexical::open(&dirs, NS).expect("re-open");
     match again.memory_status {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::LexicalLanguageMismatch { found, expected },
@@ -426,8 +430,8 @@ fn marker_hits(index: &Index, marker: &str) -> usize {
 fn a_neighbours_documents_are_absent_from_this_namespaces_index() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let one = NamespaceLexical::open(&dirs, ns(1)).expect("open one");
-    let two = NamespaceLexical::open(&dirs, ns(2)).expect("open two");
+    let one = SpaceLexical::open(&dirs, ns(1)).expect("open one");
+    let two = SpaceLexical::open(&dirs, ns(2)).expect("open two");
     // Single tokens that share no stem: the analyzer splits on separators and
     // the query parser ORs the terms it produces, so a shared token would
     // report a hit that is not a leak.
@@ -467,8 +471,8 @@ fn a_neighbours_documents_are_absent_from_this_namespaces_index() {
 fn a_neighbours_commit_leaves_this_namespaces_commit_generation_untouched() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let one = NamespaceLexical::open(&dirs, ns(1)).expect("open one");
-    let two = NamespaceLexical::open(&dirs, ns(2)).expect("open two");
+    let one = SpaceLexical::open(&dirs, ns(1)).expect("open one");
+    let two = SpaceLexical::open(&dirs, ns(2)).expect("open two");
     let memory_generation = one.lexical.memory_text.commit_generation();
     let statement_generation = one.lexical.statements.commit_generation();
     commit_memory_docs(&two.lexical.memory_text, "zarbletop", 1);
@@ -494,7 +498,7 @@ fn a_neighbours_commit_leaves_this_namespaces_commit_generation_untouched() {
 fn the_two_scopes_of_one_namespace_keep_separate_commit_generations() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
     commit_memory_docs(&startup.lexical.memory_text, "quillfeather", 1);
     startup.lexical.memory_text.bump_commit_generation();
     assert_eq!(startup.lexical.memory_text.commit_generation(), 1);
@@ -585,12 +589,12 @@ fn each_namespace_gets_its_own_open_indexes() {
     let one = indexes.get(ns(1)).expect("open one");
     let two = indexes.get(ns(2)).expect("open two");
     assert!(!Arc::ptr_eq(&one, &two));
-    assert_eq!(one.namespace, ns(1));
-    assert_eq!(two.namespace, ns(2));
-    assert_eq!(one.memory_text.namespace, ns(1));
-    assert_eq!(two.memory_text.namespace, ns(2));
-    assert_eq!(one.statements.namespace, ns(1));
-    assert_eq!(two.statements.namespace, ns(2));
+    assert_eq!(one.key, ns(1));
+    assert_eq!(two.key, ns(2));
+    assert_eq!(one.memory_text.key, ns(1));
+    assert_eq!(two.memory_text.key, ns(2));
+    assert_eq!(one.statements.key, ns(1));
+    assert_eq!(two.statements.key, ns(2));
     assert!(Arc::ptr_eq(&one, &indexes.get(ns(1)).expect("cached one")));
 }
 
@@ -626,7 +630,7 @@ fn open_completes_interrupted_swap_from_rebuild_dir() {
         "live must be absent to model the crash window"
     );
 
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
 
     // The promoted index must be Ready AND carry the rebuilt doc — never a
     // fresh-empty one (invariant #7).
@@ -656,7 +660,7 @@ fn open_restores_from_old_dir_when_rebuild_absent() {
     build_completed_memory_index(&old, "prior data doc");
     assert!(!live.exists());
 
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
 
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert_eq!(
@@ -686,7 +690,7 @@ fn open_prefers_rebuild_over_old_and_cleans_both() {
     build_completed_memory_index(&rebuild, "fresh doc alpha beta gamma");
     assert!(!live.exists());
 
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
     assert!(matches!(startup.memory_status, IndexStatus::Ready));
     assert_eq!(num_docs(&startup.lexical.memory_text.index), 1);
     assert!(live.exists());
@@ -728,7 +732,7 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
     assert!(rebuild.join("meta.json").exists());
     assert!(!live.exists());
 
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
     // The half-built rebuild was discarded and the namespace asks to be rebuilt from rows.
     assert!(matches!(
         startup.memory_status,
@@ -751,7 +755,7 @@ fn open_ignores_incomplete_rebuild_and_creates_fresh() {
 fn commit_generation_starts_at_zero_and_is_shared_across_clones() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
-    let shard = NamespaceLexical::open(&dirs, NS).expect("open").lexical;
+    let shard = SpaceLexical::open(&dirs, NS).expect("open").lexical;
 
     assert_eq!(shard.memory_text.commit_generation(), 0, "starts at 0");
     assert_eq!(shard.statements.commit_generation(), 0, "starts at 0");

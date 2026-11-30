@@ -119,6 +119,7 @@ impl LexicalRetriever for MockLexical {
     fn retrieve(
         &self,
         namespace: brain_core::NamespaceId,
+        _space_ords: &[u16],
         query: &LexicalQuery,
         scope: LexicalScope,
         config: &LexicalRetrieverConfig,
@@ -171,6 +172,7 @@ impl LexicalRetriever for StrictLexical {
     fn retrieve(
         &self,
         _namespace: brain_core::NamespaceId,
+        _space_ords: &[u16],
         query: &LexicalQuery,
         scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -1297,6 +1299,7 @@ impl LexicalRetriever for RecordingLexical {
     fn retrieve(
         &self,
         _namespace: brain_core::NamespaceId,
+        _space_ords: &[u16],
         query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,

@@ -1,10 +1,10 @@
 //! Index rebuild worker.
 //!
-//! Recovers one namespace's tantivy indexes from that namespace's own
-//! authoritative redb tables when the open path reports
-//! `IndexStatus::NeedsRebuild` — a fresh directory, corrupt segments, missing
-//! files, or a schema-version mismatch. A rebuild reads one store and swaps
-//! one namespace's directory, so no other tenant's documents are at stake.
+//! Recovers one space's tantivy indexes from that space's own authoritative
+//! redb tables when the open path reports `IndexStatus::NeedsRebuild` — a
+//! fresh directory, corrupt segments, missing files, or a schema-version
+//! mismatch. A rebuild reads one store and swaps one space's directory, so no
+//! other space's documents are at stake.
 //!
 //! ## v1 simplifications
 //!
@@ -63,41 +63,21 @@ pub enum RebuildError {
     Metadata(String),
 }
 
-/// Rebuild one namespace's `memory_text.tantivy/`. Iterates
-/// `MEMORIES_TABLE` (active rows only) and joins against
+/// Rebuild one space's `memory_text.tantivy/` from `metadata`, that space's
+/// store. Iterates `MEMORIES_TABLE` (active rows only) and joins against
 /// `TEXTS_TABLE` for the text body and `MEMORY_ARTIFACTS_TABLE` for persisted
-/// HyPE questions, projecting each to the memory-text lexical schema.
-/// It rebuilds one namespace's index from that namespace's own store, and the
-/// swap at the end therefore touches no other tenant's documents.
+/// HyPE questions, projecting each to the memory-text lexical schema. The swap
+/// at the end touches no other space's documents.
 pub fn rebuild_memory_text(
     dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    rebuild_memory_text_from(dirs, namespace, &[metadata])
-}
-
-/// [`rebuild_memory_text`] over every store a namespace's rows live in: one
-/// per space. The index is rebuilt once, from all of them.
-///
-/// # Errors
-/// As [`rebuild_memory_text`].
-pub fn rebuild_memory_text_from(
-    dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
-    stores: &[&MetadataDb],
-) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::MemoryText),
+        &dirs.dir(key, LexicalScope::MemoryText),
         memory_text_schema(),
         LexicalScope::MemoryText,
-        |writer, rebuild_index| {
-            let mut rows = 0;
-            for metadata in stores {
-                rows += iterate_memories(writer, rebuild_index, metadata)?;
-            }
-            Ok(rows)
-        },
+        |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
     )
 }
 
@@ -235,42 +215,25 @@ fn iterate_memories(
     Ok(count)
 }
 
-/// Rebuild one namespace's `statements.tantivy/`. Iterates
-/// `STATEMENTS_TABLE` and joins against `ENTITIES_TABLE` (subject
-/// canonical_name) + `PREDICATES_TABLE` (predicate name), then
-/// projects the row to the lexical-index schema.
-/// It rebuilds one namespace's index from that namespace's own store, and the
-/// swap at the end therefore touches no other tenant's documents.
+/// Rebuild one space's `statements.tantivy/` from `metadata`, that space's
+/// store. Iterates `STATEMENTS_TABLE` and joins against `ENTITIES_TABLE`
+/// (subject canonical_name) + `PREDICATES_TABLE` (predicate name), then
+/// projects the row to the lexical-index schema. Predicate names are schema,
+/// read from the namespace's `ns.meta` the space store carries; a store that
+/// holds every table itself (no `ns.meta` attached) is its own schema store.
+/// The swap at the end touches no other space's documents.
 pub fn rebuild_statements(
     dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    rebuild_statements_from(dirs, namespace, metadata, &[metadata])
-}
-
-/// [`rebuild_statements`] over every store a namespace's rows live in, with
-/// predicate names read from `schema_store`, the namespace's `ns.meta`.
-///
-/// # Errors
-/// As [`rebuild_statements`].
-pub fn rebuild_statements_from(
-    dirs: &dyn brain_index::LexicalDirs,
-    namespace: brain_core::NamespaceId,
-    schema_store: &MetadataDb,
-    stores: &[&MetadataDb],
-) -> Result<RebuildReport, RebuildError> {
+    let ns_meta = metadata.namespace_meta();
+    let schema_store = ns_meta.as_deref().unwrap_or(metadata);
     rebuild_with(
-        &dirs.dir(namespace, LexicalScope::StatementText),
+        &dirs.dir(key, LexicalScope::StatementText),
         statements_schema(),
         LexicalScope::StatementText,
-        |writer, rebuild_index| {
-            let mut rows = 0;
-            for metadata in stores {
-                rows += iterate_statements(writer, rebuild_index, schema_store, metadata)?;
-            }
-            Ok(rows)
-        },
+        |writer, rebuild_index| iterate_statements(writer, rebuild_index, schema_store, metadata),
     )
 }
 

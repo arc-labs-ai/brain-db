@@ -1,8 +1,8 @@
-//! This module owns one namespace's two lexical indexes and the shard's registry
-//! of them. A namespace's documents are in that namespace's own index and in no
-//! other, so a read never walks a neighbour's postings and a neighbour's commit
-//! never advances this namespace's reader generation. Readers are resident per
-//! namespace under a cap; writers are borrowed from a bounded pool because
+//! This module owns one space's two lexical indexes and the shard's registry
+//! of them. A space's documents are in that space's own index and in no other,
+//! so a read never walks a neighbour's postings and a neighbour's commit never
+//! advances this space's reader generation. Readers are resident per space
+//! under a cap; writers are borrowed from a bounded, shard-wide pool because
 //! their heap has a hard floor.
 
 use std::collections::HashMap;
@@ -58,25 +58,49 @@ pub const OLD_SUFFIX: &str = ".old";
 /// can dispatch without an extra lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LexicalScope {
-    /// The namespace's memory-text index directory — `RankedItem.id` is a `MemoryId`.
+    /// The space's memory-text index directory — `RankedItem.id` is a `MemoryId`.
     MemoryText,
-    /// The namespace's statement index directory — `RankedItem.id` is a `StatementId`.
+    /// The space's statement index directory — `RankedItem.id` is a `StatementId`.
     StatementText,
 }
 
-/// The one directory question this crate cannot answer about itself. A lexical
-/// index directory belongs to a namespace and its name is defined in the
-/// storage layout, which sits below this crate in the dependency graph; an
-/// implementor resolves `(namespace, scope)` to that directory and is the only
-/// thing that knows the spelling. Two namespaces must never resolve to one
-/// directory, and the implementation must be a pure function of its arguments
-/// — the registry caches by namespace and will not notice a resolver that
-/// changes its mind.
-pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf;
+/// The space a pair of lexical indexes belongs to: its namespace and its
+/// ordinal there, which is what a `MemoryId` carries and what names the space's
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LexicalKey {
+    pub namespace: brain_core::NamespaceId,
+    pub space_ord: u16,
 }
 
-/// An open tantivy `Index` plus the scope and namespace it serves.
+impl LexicalKey {
+    #[must_use]
+    pub const fn new(namespace: brain_core::NamespaceId, space_ord: u16) -> Self {
+        Self {
+            namespace,
+            space_ord,
+        }
+    }
+
+    /// The space a memory lives in, read off its id.
+    #[must_use]
+    pub const fn of_memory(id: brain_core::MemoryId) -> Self {
+        Self::new(id.namespace(), id.space_ord())
+    }
+}
+
+/// The one directory question this crate cannot answer about itself. A lexical
+/// index directory belongs to a space and its name is defined in the storage
+/// layout, which sits below this crate in the dependency graph; an implementor
+/// resolves `(key, scope)` to that directory and is the only thing that knows
+/// the spelling. Two spaces must never resolve to one directory, and the
+/// implementation must be a pure function of its arguments — the registry
+/// caches by key and will not notice a resolver that changes its mind.
+pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
+    fn dir(&self, key: LexicalKey, scope: LexicalScope) -> PathBuf;
+}
+
+/// An open tantivy `Index` plus the scope and space it serves.
 ///
 /// `tantivy::Index` is internally `Arc`-backed, so cloning is
 /// cheap and shares the same underlying tokenizer / directory
@@ -89,25 +113,24 @@ pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
 /// writer has committed since its last `IndexReader::reload()` — reloading
 /// only when the generation advanced instead of on every query, while still
 /// serving every committed write (read-your-commits, invariant #7). The
-/// counter is now per namespace per scope, which is the point of this change:
-/// a neighbour's commit cannot advance this namespace's generation, so it
-/// cannot force this namespace's reader to reload.
+/// counter is per space per scope: a neighbour's commit cannot advance this
+/// space's generation, so it cannot force this space's reader to reload.
 #[derive(Clone)]
 pub struct IndexHandle {
     pub index: Index,
     pub scope: LexicalScope,
-    pub namespace: brain_core::NamespaceId,
+    pub key: LexicalKey,
     commit_generation: Arc<AtomicU64>,
 }
 
 impl IndexHandle {
     /// Build a handle with a fresh commit-generation counter (starts at 0).
     #[must_use]
-    pub fn new(index: Index, scope: LexicalScope, namespace: brain_core::NamespaceId) -> Self {
+    pub fn new(index: Index, scope: LexicalScope, key: LexicalKey) -> Self {
         Self {
             index,
             scope,
-            namespace,
+            key,
             commit_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -139,31 +162,31 @@ impl std::fmt::Debug for IndexHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexHandle")
             .field("scope", &self.scope)
-            .field("namespace", &self.namespace)
+            .field("key", &self.key)
             .field("commit_generation", &self.commit_generation())
             .finish()
     }
 }
 
-/// One namespace's lexical handle bundle. Always carries both indexes.
+/// One space's lexical handle bundle. Always carries both indexes.
 #[derive(Debug)]
-pub struct NamespaceLexical {
-    pub namespace: brain_core::NamespaceId,
+pub struct SpaceLexical {
+    pub key: LexicalKey,
     pub memory_text: IndexHandle,
     pub statements: IndexHandle,
 }
 
-/// Result of [`NamespaceLexical::open`]. The caller must act on the status
+/// Result of [`SpaceLexical::open`]. The caller must act on the status
 /// arms itself: an index reporting `NeedsRebuild` serves reads from whatever
 /// it holds, and nothing in this crate schedules the rebuild.
 #[derive(Debug)]
-pub struct NamespaceLexicalStartup {
-    pub lexical: Arc<NamespaceLexical>,
+pub struct SpaceLexicalStartup {
+    pub lexical: Arc<SpaceLexical>,
     pub memory_status: IndexStatus,
     pub statements_status: IndexStatus,
 }
 
-/// Per-index readiness reported by [`NamespaceLexical::open`].
+/// Per-index readiness reported by [`SpaceLexical::open`].
 #[derive(Debug)]
 pub enum IndexStatus {
     /// Index opened cleanly; schema version matches.
@@ -175,12 +198,12 @@ pub enum IndexStatus {
 /// Why an index needs to be rebuilt.
 #[derive(Debug)]
 pub enum RebuildReason {
-    /// The namespace's index directory held no committed index.
+    /// The space's index directory held no committed index.
     ///
     /// A lexical index is derived from rows, so an absent directory means
-    /// "rebuild me from this namespace's own store", never "this namespace has no
-    /// documents". Reporting it `Ready` would leave a namespace holding rows and
-    /// an empty index, with nothing scheduled to notice. For a namespace that
+    /// "rebuild me from this space's own store", never "this space has no
+    /// documents". Reporting it `Ready` would leave a space holding rows and
+    /// an empty index, with nothing scheduled to notice. For a space that
     /// genuinely holds no rows the rebuild reads nothing and costs a stamped,
     /// empty index — which is the state the open path could not otherwise produce.
     FreshDirectory,
@@ -201,16 +224,16 @@ pub enum RebuildReason {
 
 #[derive(Debug, Error)]
 pub enum LexicalOpenError {
-    #[error("create namespace index directory for `{namespace:?}` at `{path}`: {source}")]
+    #[error("create space index directory for `{key:?}` at `{path}`: {source}")]
     Mkdir {
-        namespace: brain_core::NamespaceId,
+        key: LexicalKey,
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("create namespace lexical index for `{namespace:?}` at `{path}`: {source}")]
+    #[error("create space lexical index for `{key:?}` at `{path}`: {source}")]
     Create {
-        namespace: brain_core::NamespaceId,
+        key: LexicalKey,
         path: PathBuf,
         #[source]
         source: tantivy::TantivyError,
@@ -230,23 +253,15 @@ enum OpenError {
 }
 
 impl OpenError {
-    fn into_public(self, namespace: brain_core::NamespaceId) -> LexicalOpenError {
+    fn into_public(self, key: LexicalKey) -> LexicalOpenError {
         match self {
-            Self::Mkdir { path, source } => LexicalOpenError::Mkdir {
-                namespace,
-                path,
-                source,
-            },
-            Self::Create { path, source } => LexicalOpenError::Create {
-                namespace,
-                path,
-                source,
-            },
+            Self::Mkdir { path, source } => LexicalOpenError::Mkdir { key, path, source },
+            Self::Create { path, source } => LexicalOpenError::Create { key, path, source },
         }
     }
 }
 
-/// Schema for the namespace's memory-text index directory, whose `text` field holds the memory text
+/// Schema for the space's memory-text index directory, whose `text` field holds the memory text
 /// followed by its HyPE questions.
 #[must_use]
 pub fn memory_text_schema() -> Schema {
@@ -290,7 +305,7 @@ pub fn expanded_memory_body(text: &str, questions: &[String]) -> String {
     body
 }
 
-/// Schema for the namespace's statement index directory.
+/// Schema for the space's statement index directory.
 #[must_use]
 pub fn statements_schema() -> Schema {
     let mut sb = Schema::builder();
@@ -332,8 +347,8 @@ pub struct BrainSchemaPayload {
     pub lexical_language: String,
 }
 
-impl NamespaceLexical {
-    /// Open (or create) the two namespace index directories.
+impl SpaceLexical {
+    /// Open (or create) the space's two index directories.
     ///
     /// * If a directory is absent: create a fresh `Index` with the
     ///   bound schema. Payload stays empty until the first commit
@@ -345,15 +360,15 @@ impl NamespaceLexical {
     ///   the `tantivy::TantivyError` message attached.
     pub fn open(
         dirs: &dyn LexicalDirs,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<NamespaceLexicalStartup, LexicalOpenError> {
-        let memory_dir = dirs.dir(namespace, LexicalScope::MemoryText);
-        let statement_dir = dirs.dir(namespace, LexicalScope::StatementText);
+        key: LexicalKey,
+    ) -> Result<SpaceLexicalStartup, LexicalOpenError> {
+        let memory_dir = dirs.dir(key, LexicalScope::MemoryText);
+        let statement_dir = dirs.dir(key, LexicalScope::StatementText);
         let (memory_index, memory_status) = open_or_create(&memory_dir, memory_text_schema())
-            .map_err(|error| error.into_public(namespace))?;
+            .map_err(|error| error.into_public(key))?;
         let (statements_index, statements_status) =
             open_or_create(&statement_dir, statements_schema())
-                .map_err(|error| error.into_public(namespace))?;
+                .map_err(|error| error.into_public(key))?;
 
         // Register the brain analyzer on both indexes. Override
         // of tantivy's built-in `"default"` name so the TEXT
@@ -365,13 +380,13 @@ impl NamespaceLexical {
             .tokenizers()
             .register(BRAIN_TOKENIZER_NAME, build_analyzer());
 
-        let lexical = Arc::new(NamespaceLexical {
-            namespace,
-            memory_text: IndexHandle::new(memory_index, LexicalScope::MemoryText, namespace),
-            statements: IndexHandle::new(statements_index, LexicalScope::StatementText, namespace),
+        let lexical = Arc::new(SpaceLexical {
+            key,
+            memory_text: IndexHandle::new(memory_index, LexicalScope::MemoryText, key),
+            statements: IndexHandle::new(statements_index, LexicalScope::StatementText, key),
         });
 
-        Ok(NamespaceLexicalStartup {
+        Ok(SpaceLexicalStartup {
             lexical,
             memory_status,
             statements_status,
@@ -403,7 +418,7 @@ fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), Op
         source,
     })?;
 
-    // A bare mkdir by the namespace directory bootstrap leaves the directory
+    // A bare mkdir by a directory bootstrap leaves the directory
     // empty, and an empty directory has no index to open. `meta.json` decides
     // only whether tantivy can open this directory; whether the index inside
     // it was ever committed against is the payload stamp's answer, in
@@ -541,7 +556,7 @@ fn is_completed_index(dir: &Path) -> bool {
 /// requires a stamped payload whose version and language both match. An index
 /// carrying no payload has never been committed against, which is
 /// [`RebuildReason::FreshDirectory`] however many times it is re-opened: the
-/// stamp is the only thing that distinguishes a namespace whose rows are
+/// stamp is the only thing that distinguishes a space whose rows are
 /// indexed and empty from one whose rows were never indexed, and only a
 /// rebuild writes it.
 fn inspect_payload(index: &Index) -> IndexStatus {
@@ -556,7 +571,7 @@ fn inspect_payload(index: &Index) -> IndexStatus {
 
     let Some(raw) = meta.payload.as_ref() else {
         // Created and never committed against. Reads are not refused — they
-        // match nothing — but the namespace's rows are not in this index and
+        // match nothing — but the space's rows are not in this index and
         // nothing but a rebuild can put them there.
         return IndexStatus::NeedsRebuild {
             reason: RebuildReason::FreshDirectory,
@@ -596,20 +611,21 @@ fn create_fresh(dir: &Path, schema: Schema) -> Result<Index, OpenError> {
 }
 
 /// How many lexical writers this shard holds open at once, across every
-/// namespace and both scopes.
+/// space and both scopes.
 ///
 /// A writer's heap will not go below
 /// [`brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES`], so this count times the
 /// heap in force is the whole lexical writer footprint of the shard, whatever
-/// its namespace count.
+/// its space count.
 pub const DEFAULT_WRITER_PERMITS: usize = 4;
 
 /// A shared, non-blocking checkout pool for lexical writers. A tantivy
 /// writer's heap has a hard floor
 /// ([`brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES`]), so writers are
 /// borrowed: the whole lexical writer heap is `total()` floors regardless of
-/// namespace count, idle namespaces hold no writer, and a single-namespace
-/// deployment pays one or two floors rather than `total()`.
+/// space count, idle spaces hold no writer, and a single-space deployment
+/// pays one or two floors rather than `total()`. The pool is per shard, never
+/// per space.
 #[derive(Clone, Debug)]
 pub struct WriterPermits {
     total: usize,
@@ -679,15 +695,14 @@ impl Drop for WriterPermit {
     }
 }
 
-/// How many namespaces' lexical indexes stay open at once.
-pub const DEFAULT_RESIDENT_NAMESPACES: usize = 64;
+/// How many spaces' lexical indexes stay open at once.
+pub const DEFAULT_RESIDENT_SPACES: usize = 64;
 
-/// Namespace lexical index registry. One namespace open costs one entry. A
-/// thousand-namespace shard holds at most `resident_cap` open at once and
-/// reopens the rest on next touch; it never allocates a thousand of anything.
-/// Nothing is opened eagerly: an unused namespace costs nothing here, and a
-/// namespace with rows but no traffic costs nothing after it falls out of the
-/// cap. `resident_cap` is a stated limit in this crate; the shard-wide
+/// Space lexical index registry. One space open costs one entry. A
+/// thousand-space shard holds at most `resident_cap` open at once and reopens
+/// the rest on next touch; it never allocates a thousand of anything. Nothing
+/// is opened eagerly: an unused space costs nothing here, and a space with
+/// rows but no traffic costs nothing after it falls out of the cap. `resident_cap` is a stated limit in this crate; the shard-wide
 /// resident budget in architecture.md section 8c is unimplemented. When that
 /// residency manager lands, this cap must become one of its inputs rather than
 /// remain a constant here.
@@ -700,11 +715,11 @@ pub struct LexicalIndexes {
 }
 
 struct Resident {
-    open: HashMap<brain_core::NamespaceId, Entry>,
+    open: HashMap<LexicalKey, Entry>,
 }
 
 struct Entry {
-    lexical: Arc<NamespaceLexical>,
+    lexical: Arc<SpaceLexical>,
     last_used: AtomicU64,
 }
 
@@ -747,39 +762,32 @@ impl LexicalIndexes {
     }
 
     #[must_use]
-    pub fn is_resident(&self, namespace: brain_core::NamespaceId) -> bool {
+    pub fn is_resident(&self, key: LexicalKey) -> bool {
         let resident = self
             .resident
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        resident.open.contains_key(&namespace)
+        resident.open.contains_key(&key)
     }
 
     /// A cached hit takes a read guard and touches one atomic, so a read in
-    /// one namespace is never serialised behind a read in another.
-    pub fn get(
-        &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<Arc<NamespaceLexical>, LexicalOpenError> {
+    /// one space is never serialised behind a read in another.
+    pub fn get(&self, key: LexicalKey) -> Result<Arc<SpaceLexical>, LexicalOpenError> {
         {
             let resident = self
                 .resident
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = resident.open.get(&namespace) {
+            if let Some(entry) = resident.open.get(&key) {
                 let lexical = Arc::clone(&entry.lexical);
                 entry.last_used.store(self.tick(), Ordering::Relaxed);
                 return Ok(lexical);
             }
         }
 
-        let startup = NamespaceLexical::open(self.dirs.as_ref(), namespace)?;
-        self.record_status(namespace, LexicalScope::MemoryText, &startup.memory_status);
-        self.record_status(
-            namespace,
-            LexicalScope::StatementText,
-            &startup.statements_status,
-        );
+        let startup = SpaceLexical::open(self.dirs.as_ref(), key)?;
+        Self::record_status(key, LexicalScope::MemoryText, &startup.memory_status);
+        Self::record_status(key, LexicalScope::StatementText, &startup.statements_status);
         let lexical = startup.lexical;
         self.insert(Arc::clone(&lexical));
         Ok(lexical)
@@ -787,40 +795,36 @@ impl LexicalIndexes {
 
     pub fn open_with_status(
         &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<NamespaceLexicalStartup, LexicalOpenError> {
-        let startup = NamespaceLexical::open(self.dirs.as_ref(), namespace)?;
-        self.record_status(namespace, LexicalScope::MemoryText, &startup.memory_status);
-        self.record_status(
-            namespace,
-            LexicalScope::StatementText,
-            &startup.statements_status,
-        );
+        key: LexicalKey,
+    ) -> Result<SpaceLexicalStartup, LexicalOpenError> {
+        let startup = SpaceLexical::open(self.dirs.as_ref(), key)?;
+        Self::record_status(key, LexicalScope::MemoryText, &startup.memory_status);
+        Self::record_status(key, LexicalScope::StatementText, &startup.statements_status);
         self.replace(Arc::clone(&startup.lexical));
         Ok(startup)
     }
 
-    pub fn replace(&self, lexical: Arc<NamespaceLexical>) {
+    pub fn replace(&self, lexical: Arc<SpaceLexical>) {
         self.insert(lexical);
     }
 
-    pub fn release(&self, namespace: brain_core::NamespaceId) -> bool {
+    pub fn release(&self, key: LexicalKey) -> bool {
         let mut resident = self
             .resident
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        resident.open.remove(&namespace).is_some()
+        resident.open.remove(&key).is_some()
     }
 
-    fn insert(&self, lexical: Arc<NamespaceLexical>) {
+    fn insert(&self, lexical: Arc<SpaceLexical>) {
         let mut resident = self
             .resident
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let namespace = lexical.namespace;
+        let key = lexical.key;
         let last_used = self.tick();
         resident.open.insert(
-            namespace,
+            key,
             Entry {
                 lexical,
                 last_used: AtomicU64::new(last_used),
@@ -831,7 +835,7 @@ impl LexicalIndexes {
                 .open
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
-                .map(|(namespace, _)| *namespace)
+                .map(|(key, _)| *key)
                 .expect("resident is non-empty while over its cap");
             // A holder that already took the Arc continues serving it until it
             // drops it; the resident set is the cap plus in-flight holders.
@@ -843,7 +847,7 @@ impl LexicalIndexes {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Log a namespace's index as incomplete. This REPORTS and schedules
+    /// Log a space's index as incomplete. This REPORTS and schedules
     /// nothing: no rebuild is queued and the handle the caller already holds
     /// still answers reads from whatever the index contains, which for a fresh
     /// directory is nothing.
@@ -852,24 +856,20 @@ impl LexicalIndexes {
     /// elsewhere, which is why no queue is kept here. A fresh directory is
     /// stamped complete by the indexer's first commit. A schema-version or
     /// stemming-language mismatch is fixed for the life of the process, so it
-    /// can only be found at the first open of a namespace and is rebuilt by
+    /// can only be found at the first open of a space and is rebuilt by
     /// boot recovery. A failed rebuild swap returns its own error to the
     /// operator who asked for the rebuild.
-    fn record_status(
-        &self,
-        namespace: brain_core::NamespaceId,
-        scope: LexicalScope,
-        status: &IndexStatus,
-    ) {
+    fn record_status(key: LexicalKey, scope: LexicalScope, status: &IndexStatus) {
         let IndexStatus::NeedsRebuild { reason } = status else {
             return;
         };
         tracing::warn!(
             target: "brain_index::lexical",
-            namespace = namespace.raw(),
+            namespace = key.namespace.raw(),
+            space_ord = key.space_ord,
             ?scope,
             ?reason,
-            "namespace lexical index needs rebuild before its reads are complete"
+            "space lexical index needs rebuild before its reads are complete"
         );
     }
 }
@@ -892,8 +892,8 @@ mod tests;
 /// Measured per-unit storage floor for the lexical indexes: what the two
 /// tantivy directories cost EMPTY, before a single document. Multiplied by the
 /// unit count, this is the number that decides how finely physical storage can
-/// be split. The per-unit floor is now paid per NAMESPACE, which is what the
-/// resident cap in `LexicalIndexes` bounds.
+/// be split. The per-unit floor is paid per SPACE, which is what the resident
+/// cap in `LexicalIndexes` bounds.
 #[cfg(all(test, not(miri)))]
 mod tantivy_floor {
     use super::*;

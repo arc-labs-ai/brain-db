@@ -2668,35 +2668,33 @@ impl Shard {
         }
     }
 
-    /// Hot-rebuild each namespace's two tantivy (lexical) indexes from
+    /// Hot-rebuild each space's two tantivy (lexical) indexes from
     /// authoritative redb while the shard keeps serving, then publish the
-    /// reopened namespace and resume its indexer writers.
+    /// reopened space and resume its indexer writers.
     ///
     /// A tantivy index cannot be rebuilt in place: the running indexer
     /// holds tantivy's exclusive per-directory writer lock, and the
     /// retriever's cached readers are bound to the `Index` opened at spawn.
-    /// The per-namespace dance resolves both:
+    /// The per-space dance resolves both:
     ///
-    /// 1. **Quiesce** both indexers for one namespace — each drops that
-    ///    namespace's writer, releasing its directory lock; other namespaces
-    ///    keep draining.
-    /// 2. **Rebuild** both of that namespace's on-disk indexes from its store
+    /// 1. **Quiesce** both indexers for one space — each drops that space's
+    ///    writer, releasing its directory lock; other spaces keep draining.
+    /// 2. **Rebuild** both of that space's on-disk indexes from its store
     ///    into their rebuild directories and atomically rename them over the
     ///    live directories.
-    /// 3. **Reopen** that namespace into the registry, publishing the rebuilt
+    /// 3. **Reopen** that space into the registry, publishing the rebuilt
     ///    handles for readers and indexers.
-    /// 4. **Resume** both indexers for that namespace; buffered ops re-drain
+    /// 4. **Resume** both indexers for that space; buffered ops re-drain
     ///    idempotently against the reopened indexes.
     ///
-    /// Both indexes are rebuilt for every namespace regardless of the
-    /// requested `target`: a quiesced indexer discards its uncommitted batch,
-    /// which is safe because that namespace's index is reconstructed from its
+    /// Both indexes are rebuilt for every space regardless of the requested
+    /// `target`: a quiesced indexer discards its uncommitted batch, which is
+    /// safe because that space's index is reconstructed from its
     /// authoritative rows. The whole method runs on the single-threaded shard
-    /// main loop, so no read is dispatched between a namespace's quiesce and
-    /// its resume. A namespace whose dance fails is recorded and the loop
-    /// continues, because leaving a later namespace quiesced would wedge its
-    /// writes forever; the first failure is returned once every namespace has
-    /// been resumed.
+    /// main loop, so no read is dispatched between a space's quiesce and its
+    /// resume. A space whose dance fails is recorded and the loop continues,
+    /// because leaving a later space quiesced would wedge its writes forever;
+    /// the first failure is returned once every space has been resumed.
     async fn do_rebuild_tantivy(
         &self,
         target: rebuild::RebuildTarget,
@@ -2707,35 +2705,24 @@ impl Shard {
 
         let mut entries: u64 = 0;
         let mut first_error: Option<String> = None;
-        for (namespace, meta, spaces) in sweep.pairs() {
-            let space_rows: Vec<&brain_metadata::MetadataDb> =
-                spaces.iter().map(AsRef::as_ref).collect();
+        for (key, store) in sweep.spaces() {
             let outcome = drive_tantivy_rebuild(
-                namespace,
+                key,
                 self.memory_text_control.as_ref(),
                 self.statement_text_control.as_ref(),
                 |mem_quiesced, stmt_quiesced| {
                     let rebuild_result: Result<u64, String> = (|| {
                         let mem = if mem_quiesced {
-                            brain_ops::index::text_indexer::rebuild_memory_text_from(
-                                &dirs,
-                                namespace,
-                                &space_rows,
-                            )
-                            .map_err(|e| format!("memory text rebuild: {e}"))?
-                            .rows_processed
+                            brain_ops::index::text_indexer::rebuild_memory_text(&dirs, key, store)
+                                .map_err(|e| format!("memory text rebuild: {e}"))?
+                                .rows_processed
                         } else {
                             0
                         };
                         let stmt = if stmt_quiesced {
-                            brain_ops::index::text_indexer::rebuild_statements_from(
-                                &dirs,
-                                namespace,
-                                meta.as_ref(),
-                                &space_rows,
-                            )
-                            .map_err(|e| format!("statement text rebuild: {e}"))?
-                            .rows_processed
+                            brain_ops::index::text_indexer::rebuild_statements(&dirs, key, store)
+                                .map_err(|e| format!("statement text rebuild: {e}"))?
+                                .rows_processed
                         } else {
                             0
                         };
@@ -2744,9 +2731,9 @@ impl Shard {
 
                     let reopen_err = self
                         .lexical_indexes
-                        .open_with_status(namespace)
+                        .open_with_status(key)
                         .err()
-                        .map(|e| format!("reopen namespace lexical index after rebuild: {e}"));
+                        .map(|e| format!("reopen space lexical index after rebuild: {e}"));
 
                     RebuildMiddle {
                         rebuild_result,
@@ -2760,9 +2747,10 @@ impl Shard {
                 Err(error) => {
                     tracing::error!(
                         shard_id = self.shard_id,
-                        namespace = namespace.raw(),
+                        namespace = key.namespace.raw(),
+                        space_ord = key.space_ord,
                         %error,
-                        "namespace lexical rebuild failed; remaining namespaces still run",
+                        "space lexical rebuild failed; remaining spaces still run",
                     );
                     first_error.get_or_insert(error);
                 }
@@ -2777,7 +2765,7 @@ impl Shard {
             ?target,
             entries,
             elapsed_ms = start.elapsed().as_millis() as u64,
-            "tantivy indexes rebuilt live per namespace",
+            "tantivy indexes rebuilt live per space",
         );
         Ok(RebuildReport {
             entries: entries as usize,
@@ -2792,35 +2780,35 @@ impl Shard {
 /// guards against a dead/wedged indexer task.
 const INDEXER_CONTROL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Middle phase of the hot tantivy rebuild, produced between a namespace's
-/// quiesce and its resume: that namespace's rebuild outcome and reopen result.
+/// Middle phase of the hot tantivy rebuild, produced between a space's
+/// quiesce and its resume: that space's rebuild outcome and reopen result.
 #[cfg(target_os = "linux")]
 struct RebuildMiddle {
-    /// Rows reindexed across this namespace's (possibly-skipped) memory +
+    /// Rows reindexed across this space's (possibly-skipped) memory +
     /// statement rebuilds, or the first rebuild error.
     rebuild_result: Result<u64, String>,
-    /// Error reopening this namespace's indexes into the registry after the
+    /// Error reopening this space's indexes into the registry after the
     /// rebuild, if any. An indexer resumes by re-asking the registry, so a
     /// failed reopen leaves it to open the on-disk state itself.
     reopen_err: Option<String>,
 }
 
-/// Drive the quiesce → rebuild → reopen → resume dance for one namespace's two
+/// Drive the quiesce → rebuild → reopen → resume dance for one space's two
 /// lexical indexers, returning the rows reindexed or the first fail-stop.
 ///
 /// The ordering is invariant #7's load-bearing part: once an indexer receives
 /// `Quiesce` it drops its writer and parks, so a quiesced-but-never-resumed
 /// indexer is wedged forever and every later ENCODE/FORGET silently loses its
 /// lexical op. Therefore NOTHING between the first quiesce and the resume
-/// region may short-circuit — a quiesced-but-never-resumed namespace loses
+/// region may short-circuit — a quiesced-but-never-resumed space loses
 /// every later lexical op for that tenant. Instead BOTH quiesce results are
 /// recorded (never `?`), `middle` runs synchronously to rebuild/reopen, and
-/// BOTH indexers are resumed independently for this namespace — even the one
+/// BOTH indexers are resumed independently for this space — even the one
 /// whose own quiesce ack failed. Only after both are resumed are the recorded
 /// failures surfaced, in dependency order, as fail-stop.
 #[cfg(target_os = "linux")]
 async fn drive_tantivy_rebuild<M>(
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     memory_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     statement_control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
     middle: M,
@@ -2831,10 +2819,10 @@ where
     // 1. Quiesce both indexers (release the per-directory writer locks).
     //    Record — never `?` — BOTH quiesce results. An early return here would
     //    strand an already-parked indexer with its writer dropped.
-    let mem_quiesce_err = quiesce_indexer(memory_control, namespace, "memory_text")
+    let mem_quiesce_err = quiesce_indexer(memory_control, key, "memory_text")
         .await
         .err();
-    let stmt_quiesce_err = quiesce_indexer(statement_control, namespace, "statements")
+    let stmt_quiesce_err = quiesce_indexer(statement_control, key, "statements")
         .await
         .err();
 
@@ -2847,12 +2835,12 @@ where
 
     // 4. Resume BOTH indexers independently: a failed first resume must never
     //    skip the second. This region runs on every path above so no quiesced
-    //    namespace is left parked.
+    //    space is left parked.
     let mut resume_err: Option<String> = None;
-    if let Err(e) = resume_indexer(memory_control, namespace, "memory_text").await {
+    if let Err(e) = resume_indexer(memory_control, key, "memory_text").await {
         resume_err.get_or_insert(e);
     }
-    if let Err(e) = resume_indexer(statement_control, namespace, "statements").await {
+    if let Err(e) = resume_indexer(statement_control, key, "statements").await {
         resume_err.get_or_insert(e);
     }
 
@@ -2874,15 +2862,15 @@ where
     Ok(entries)
 }
 
-/// Send `Quiesce` for one namespace to an indexer (if it is running) and await
-/// its ack. The indexer drops that namespace's writer, releasing its lock,
-/// while continuing to drain every other namespace. A `None` control channel
+/// Send `Quiesce` for one space to an indexer (if it is running) and await
+/// its ack. The indexer drops that space's writer, releasing its lock,
+/// while continuing to drain every other space. A `None` control channel
 /// means the indexer never spawned — nothing holds the lock, so this is a
 /// no-op.
 #[cfg(target_os = "linux")]
 async fn quiesce_indexer(
     control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     label: &str,
 ) -> Result<(), String> {
     let Some(control) = control else {
@@ -2890,27 +2878,19 @@ async fn quiesce_indexer(
     };
     let (ack_tx, ack_rx) = flume::bounded::<()>(1);
     control
-        .send_async(brain_ops::index::text_indexer::IndexerControl::Quiesce {
-            namespace,
-            ack: ack_tx,
-        })
+        .send_async(brain_ops::index::text_indexer::IndexerControl::Quiesce { key, ack: ack_tx })
         .await
-        .map_err(|_| {
-            format!(
-                "{label} indexer control channel closed (quiesce, namespace {})",
-                namespace.raw()
-            )
-        })?;
+        .map_err(|_| format!("{label} indexer control channel closed (quiesce, space {key:?})"))?;
     await_ack(&ack_rx, label, "quiesce").await
 }
 
-/// Send `Resume` for one namespace and await the ack. The indexer re-asks the
-/// registry for that namespace's handle, picking up the reopened index and its
+/// Send `Resume` for one space and await the ack. The indexer re-asks the
+/// registry for that space's handle, picking up the reopened index and its
 /// commit generation. A `None` control channel is a no-op.
 #[cfg(target_os = "linux")]
 async fn resume_indexer(
     control: Option<&flume::Sender<brain_ops::index::text_indexer::IndexerControl>>,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     label: &str,
 ) -> Result<(), String> {
     let Some(control) = control else {
@@ -2918,17 +2898,9 @@ async fn resume_indexer(
     };
     let (ack_tx, ack_rx) = flume::bounded::<()>(1);
     control
-        .send_async(brain_ops::index::text_indexer::IndexerControl::Resume {
-            namespace,
-            ack: ack_tx,
-        })
+        .send_async(brain_ops::index::text_indexer::IndexerControl::Resume { key, ack: ack_tx })
         .await
-        .map_err(|_| {
-            format!(
-                "{label} indexer control channel closed (resume, namespace {})",
-                namespace.raw()
-            )
-        })?;
+        .map_err(|_| format!("{label} indexer control channel closed (resume, space {key:?})"))?;
     await_ack(&ack_rx, label, "resume").await
 }
 
@@ -3654,20 +3626,14 @@ pub fn spawn_shard(
                     source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
                 }
             })?;
-        let namespaces: Vec<crate::shard::tantivy_recovery::NamespaceRows<'_>> = sweep
-            .pairs()
-            .map(|(namespace, meta, spaces)| {
-                (
-                    namespace,
-                    meta.as_ref(),
-                    spaces.iter().map(AsRef::as_ref).collect(),
-                )
-            })
+        let spaces: Vec<crate::shard::tantivy_recovery::SpaceRows<'_>> = sweep
+            .spaces()
+            .map(|(key, store)| (key, store.as_ref()))
             .collect();
         crate::shard::tantivy_recovery::recover_tantivy_on_open(
             &lexical_indexes,
             &lexical_dirs,
-            &namespaces,
+            &spaces,
         )
         .map_err(|source| ShardError::TantivyRecoveryFailed { source })?;
     }
@@ -7059,7 +7025,7 @@ mod tests {
                     let mem_rebuild_run = mem_rebuild_run.clone();
                     let stmt_rebuild_run = stmt_rebuild_run.clone();
                     drive_tantivy_rebuild(
-                        brain_core::NamespaceId::SYSTEM,
+                        brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 0),
                         Some(&mem_tx),
                         Some(&stmt_tx),
                         move |mem_ok, stmt_ok| {
@@ -7276,41 +7242,39 @@ mod tests {
             "llm_cache.redb should be created by spawn (sub-task 15.4)"
         );
 
-        // A lexical index belongs to a namespace, so spawn creates one only
-        // for a namespace the shard holds. For every namespace directory
-        // present, spawn opened both of its indexes: the `meta.json` is the
-        // observable proof, because a bare mkdir leaves the directory empty.
+        // A lexical index belongs to a space, so spawn creates one only for a
+        // space the shard holds. For every space directory present, spawn
+        // opened both of its indexes: the `meta.json` is the observable proof,
+        // because a bare mkdir leaves the directory empty.
         let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&shard_dir);
-        let mut namespaces_checked = 0usize;
-        for entry in std::fs::read_dir(paths.ns_root())
-            .expect("read ns/")
-            .flatten()
-        {
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
+        let numbered = |dir: &std::path::Path| -> Vec<u32> {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.path().is_dir())
+                        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for id in numbered(&paths.ns_root()) {
             let namespace = brain_core::NamespaceId::from(id);
-            for scope in [
-                brain_index::LexicalScope::MemoryText,
-                brain_index::LexicalScope::StatementText,
-            ] {
-                let index_dir = brain_index::LexicalDirs::dir(&dirs, namespace, scope);
-                assert!(
-                    index_dir.is_dir(),
-                    "namespace {id}'s {scope:?} index directory should exist after spawn"
-                );
-                assert!(
-                    index_dir.join("meta.json").exists(),
-                    "namespace {id}'s {scope:?} index should be opened, not just mkdir'd"
-                );
+            let ns_dir = brain_storage::NamespacePaths::at(&shard_dir, namespace);
+            for ord in numbered(ns_dir.root()) {
+                let key = brain_index::LexicalKey::new(namespace, ord as u16);
+                for scope in [
+                    brain_index::LexicalScope::MemoryText,
+                    brain_index::LexicalScope::StatementText,
+                ] {
+                    let index_dir = brain_index::LexicalDirs::dir(&dirs, key, scope);
+                    assert!(
+                        index_dir.join("meta.json").exists(),
+                        "space {key:?}'s {scope:?} index should be opened, not just mkdir'd"
+                    );
+                }
             }
-            namespaces_checked += 1;
         }
-        let _ = namespaces_checked;
     }
 
     #[test]

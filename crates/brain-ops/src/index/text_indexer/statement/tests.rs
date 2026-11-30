@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use brain_core::{StatementId, StatementKind};
-use brain_index::{IndexStatus, NamespaceLexical};
+use brain_index::{IndexStatus, SpaceLexical};
 use glommio::timer::sleep;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
@@ -25,7 +25,8 @@ use crate::test_support::run_in_glommio;
 /// The namespace these fixtures write into. A memory id packs its namespace,
 /// so the fixture ids and this constant must agree or the indexer routes the
 /// op to a different namespace's index than the test reads.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: brain_index::LexicalKey =
+    brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 0);
 
 fn fresh_shard() -> (
     TempDir,
@@ -34,7 +35,7 @@ fn fresh_shard() -> (
 ) {
     let dir = TempDir::new().expect("tempdir");
     let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
     assert!(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
@@ -102,7 +103,7 @@ fn dispatch_upsert_then_query_returns_hit() {
         let id = StatementId::from([7u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id,
                 subject_canonical_name: "Alice Wong".into(),
                 predicate_id: 42,
@@ -148,7 +149,7 @@ fn delete_removes_doc() {
         let id = StatementId::from([13u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id,
                 subject_canonical_name: "Bob".into(),
                 predicate_id: 1,
@@ -162,7 +163,7 @@ fn delete_removes_doc() {
             })
             .await;
         dispatcher
-            .dispatch(StatementTextOp::Delete { namespace: NS, id })
+            .dispatch(StatementTextOp::Delete { key: NS, id })
             .await;
         drop(dispatcher);
         task.await;
@@ -183,7 +184,7 @@ fn supersede_pattern_delete_then_upsert() {
 
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id: old_id,
                 subject_canonical_name: "Carol".into(),
                 predicate_id: 1,
@@ -198,13 +199,13 @@ fn supersede_pattern_delete_then_upsert() {
             .await;
         dispatcher
             .dispatch(StatementTextOp::Delete {
-                namespace: NS,
+                key: NS,
                 id: old_id,
             })
             .await;
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id: new_id,
                 subject_canonical_name: "Carol".into(),
                 predicate_id: 1,
@@ -240,7 +241,7 @@ fn commit_by_time_flushes_below_n() {
 
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id: StatementId::from([99u8; 16]),
                 subject_canonical_name: "Dora".into(),
                 predicate_id: 1,
@@ -279,7 +280,7 @@ fn upsert_round_trips_metadata_fields() {
         let id = StatementId::from([3u8; 16]);
         dispatcher
             .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
+                key: NS,
                 id,
                 subject_canonical_name: "Eve".into(),
                 predicate_id: 7,

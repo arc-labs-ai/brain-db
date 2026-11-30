@@ -11,7 +11,7 @@ use super::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
     RankedItemId, TantivyLexicalRetriever,
 };
-use crate::tantivy_shard::{LexicalDirs, LexicalIndexes, LexicalScope, NamespaceLexical};
+use crate::tantivy_shard::{LexicalDirs, LexicalIndexes, LexicalScope, SpaceLexical};
 
 /// Resolves each namespace's index directories under one root.
 ///
@@ -24,20 +24,28 @@ struct TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> std::path::PathBuf {
+    fn dir(
+        &self,
+        key: crate::tantivy_shard::LexicalKey,
+        scope: LexicalScope,
+    ) -> std::path::PathBuf {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        self.root
+            .join(key.namespace.raw().to_string())
+            .join(key.space_ord.to_string())
+            .join(leaf)
     }
 }
 
 /// The namespace these tests read and write.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: crate::tantivy_shard::LexicalKey =
+    crate::tantivy_shard::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 1);
 
-fn ns(raw: u32) -> brain_core::NamespaceId {
-    brain_core::NamespaceId::from(raw)
+fn ns(raw: u32) -> crate::tantivy_shard::LexicalKey {
+    crate::tantivy_shard::LexicalKey::new(brain_core::NamespaceId::from(raw), 1)
 }
 
 fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
@@ -45,7 +53,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
         Arc::new(TestDirs {
             root: root.to_path_buf(),
         }),
-        crate::tantivy_shard::DEFAULT_RESIDENT_NAMESPACES,
+        crate::tantivy_shard::DEFAULT_RESIDENT_SPACES,
         crate::tantivy_shard::WriterPermits::new(crate::tantivy_shard::DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -54,7 +62,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
 /// holds them. The retriever resolves `NS` through the same registry, so a
 /// document written through the returned handles is the document the
 /// retriever reads.
-fn fresh() -> (TempDir, Arc<NamespaceLexical>, TantivyLexicalRetriever) {
+fn fresh() -> (TempDir, Arc<SpaceLexical>, TantivyLexicalRetriever) {
     let dir = TempDir::new().expect("tempdir");
     let indexes = registry(dir.path());
     let lexical = indexes.get(NS).expect("open namespace indexes");
@@ -65,7 +73,7 @@ fn fresh() -> (TempDir, Arc<NamespaceLexical>, TantivyLexicalRetriever) {
 /// Index a memory carrying no session — session `0`, which is what the write
 /// path stamps when the caller named none.
 fn write_memory(
-    shard: &NamespaceLexical,
+    shard: &SpaceLexical,
     id: MemoryId,
     text: &str,
     space: SpaceId,
@@ -80,7 +88,7 @@ fn write_memory(
 /// session's documents under session `0` and not under "field absent".
 #[allow(clippy::too_many_arguments)]
 fn write_memory_in_session(
-    shard: &NamespaceLexical,
+    shard: &SpaceLexical,
     id: MemoryId,
     text: &str,
     space: SpaceId,
@@ -129,7 +137,7 @@ fn write_memory_in_session(
 // the test sites.
 #[allow(clippy::too_many_arguments)]
 fn write_statement(
-    shard: &NamespaceLexical,
+    shard: &SpaceLexical,
     id: StatementId,
     subject_name: &str,
     predicate_name: &str,
@@ -156,7 +164,7 @@ fn write_statement(
 
 #[allow(clippy::too_many_arguments)]
 fn write_statement_in(
-    shard: &NamespaceLexical,
+    shard: &SpaceLexical,
     space: [u8; 16],
     id: StatementId,
     subject_name: &str,
@@ -184,7 +192,7 @@ fn write_statement_in(
 
 #[allow(clippy::too_many_arguments)]
 fn write_statement_in_session(
-    shard: &NamespaceLexical,
+    shard: &SpaceLexical,
     space: [u8; 16],
     id: StatementId,
     subject_name: &str,
@@ -260,7 +268,8 @@ fn terms_query_returns_hits_in_memory_scope() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("quick"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -279,7 +288,8 @@ fn empty_result_is_ok_not_error() {
     let (_dir, _shard, retriever) = fresh();
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("nonexistent"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -309,7 +319,8 @@ fn ranks_are_dense_and_one_based() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig {
@@ -352,7 +363,8 @@ fn space_id_filter_includes_matches() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["common".into()],
                 filters: LexicalFilters {
@@ -409,7 +421,8 @@ fn space_ids_filter_or_groups_match_any() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["common".into()],
                 filters: LexicalFilters {
@@ -470,7 +483,8 @@ fn created_at_range_filter_narrows() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["hello".into()],
                 filters: LexicalFilters {
@@ -501,7 +515,7 @@ fn created_at_range_filter_narrows() {
 /// Three memories with identical text in one space, in sessions 7, 9 and the
 /// default (0). Slot number identifies each: slot 7 → session 7, slot 9 →
 /// session 9, slot 1 → session 0.
-fn three_sessions() -> (TempDir, Arc<NamespaceLexical>, TantivyLexicalRetriever) {
+fn three_sessions() -> (TempDir, Arc<SpaceLexical>, TantivyLexicalRetriever) {
     let (dir, shard, retriever) = fresh();
     let space = SpaceId::new();
     for (slot, session) in [(7u64, 7u64), (9, 9), (1, 0)] {
@@ -521,7 +535,8 @@ fn three_sessions() -> (TempDir, Arc<NamespaceLexical>, TantivyLexicalRetriever)
 fn session_hit_slots(retriever: &TantivyLexicalRetriever, session_ids: Vec<u64>) -> Vec<u64> {
     let mut slots: Vec<u64> = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["standup".into()],
                 filters: LexicalFilters {
@@ -620,7 +635,8 @@ fn session_filter_never_widens_the_space_filter() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["standup".into()],
                 filters: LexicalFilters {
@@ -646,7 +662,8 @@ fn predicate_id_filter_on_memory_scope_errors() {
     let (_dir, _shard, retriever) = fresh();
     let err = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["x".into()],
                 filters: LexicalFilters {
@@ -684,7 +701,8 @@ fn min_score_filter_drops_low_hits() {
 
     let unfiltered = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("rare"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -695,7 +713,8 @@ fn min_score_filter_drops_low_hits() {
 
     let filtered = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("rare"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig {
@@ -731,7 +750,8 @@ fn statement_terms_query_returns_hits() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("paris"),
             LexicalScope::StatementText,
             &LexicalRetrieverConfig::default(),
@@ -763,7 +783,8 @@ fn statement_session_filter_excludes_other_and_unscoped_sessions() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["standup".into()],
                 filters: LexicalFilters {
@@ -823,7 +844,8 @@ fn confidence_bucket_range_filter() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["bike".into()],
                 filters: LexicalFilters {
@@ -861,7 +883,8 @@ fn space_id_filter_walls_statement_hits() {
     }
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["billing".into()],
                 filters: LexicalFilters {
@@ -909,7 +932,8 @@ fn predicate_id_filter_narrows_statement_hits() {
 
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery {
                 terms: vec!["trees".into()],
                 filters: LexicalFilters {
@@ -939,7 +963,8 @@ fn empty_query_returns_empty_result() {
     );
     let result = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &LexicalQuery::default(),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -979,7 +1004,8 @@ fn a_republished_namespace_is_what_the_retriever_serves_next() {
     );
     let hits = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -1004,7 +1030,8 @@ fn a_republished_namespace_is_what_the_retriever_serves_next() {
 
     let after_beta = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("beta"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -1015,7 +1042,8 @@ fn a_republished_namespace_is_what_the_retriever_serves_next() {
 
     let after_alpha = retriever
         .retrieve(
-            NS,
+            NS.namespace,
+            &[NS.space_ord],
             &term_query("alpha"),
             LexicalScope::MemoryText,
             &LexicalRetrieverConfig::default(),
@@ -1062,7 +1090,8 @@ fn repeated_republication_always_serves_the_latest_index() {
         );
         let hits = retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query(term),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -1100,7 +1129,8 @@ fn a_read_in_one_namespace_cannot_reach_another_namespaces_documents() {
 
     let victim_hits = retriever
         .retrieve(
-            ns(1),
+            ns(1).namespace,
+            &[ns(1).space_ord],
             &LexicalQuery {
                 terms: vec!["victim".into()],
                 filters: LexicalFilters::default(),
@@ -1113,7 +1143,8 @@ fn a_read_in_one_namespace_cannot_reach_another_namespaces_documents() {
     assert_eq!(victim_hits.len(), 1);
     let victim_neighbour_hits = retriever
         .retrieve(
-            ns(1),
+            ns(1).namespace,
+            &[ns(1).space_ord],
             &LexicalQuery {
                 terms: vec!["neighbour".into()],
                 filters: LexicalFilters::default(),
@@ -1126,7 +1157,8 @@ fn a_read_in_one_namespace_cannot_reach_another_namespaces_documents() {
     assert!(victim_neighbour_hits.is_empty());
     let neighbour_hits = retriever
         .retrieve(
-            ns(2),
+            ns(2).namespace,
+            &[ns(2).space_ord],
             &LexicalQuery {
                 terms: vec!["neighbour".into()],
                 filters: LexicalFilters::default(),
@@ -1139,7 +1171,8 @@ fn a_read_in_one_namespace_cannot_reach_another_namespaces_documents() {
     assert_eq!(neighbour_hits.len(), 1);
     let neighbour_victim_hits = retriever
         .retrieve(
-            ns(2),
+            ns(2).namespace,
+            &[ns(2).space_ord],
             &LexicalQuery {
                 terms: vec!["victim".into()],
                 filters: LexicalFilters::default(),
@@ -1180,7 +1213,8 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     assert_eq!(
         retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query("alpha"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -1203,7 +1237,8 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     assert_eq!(
         retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query("beta"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -1226,7 +1261,8 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     assert_eq!(
         retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query("gamma"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -1242,7 +1278,8 @@ fn retrieve_observes_each_commit_as_the_generation_advances() {
     assert_eq!(
         retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query("alpha"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),
@@ -1273,7 +1310,8 @@ fn retrieve_is_stable_across_repeated_queries_without_new_commits() {
     for _ in 0..3 {
         let hits = retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &term_query("stable"),
                 LexicalScope::MemoryText,
                 &LexicalRetrieverConfig::default(),

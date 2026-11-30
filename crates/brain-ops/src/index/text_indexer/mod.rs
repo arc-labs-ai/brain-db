@@ -3,9 +3,9 @@
 //! Implements the post-commit text-indexing pipeline.
 //!
 //! Two indexers per shard (memory + statement), one per lexical scope. Each
-//! drains operations for every namespace and routes each operation to that
-//! namespace's own index. A namespace's documents are written only to that
-//! namespace's index. Both:
+//! drains operations for every space and routes each operation to that
+//! space's own index. A space's documents are written only to that space's
+//! index. Both:
 //!
 //! - Run as detached `glommio::spawn_local` tasks in the shard
 //!   executor's default task queue — the same lane the request path
@@ -13,7 +13,7 @@
 //! - Use a bounded `flume` channel; on overflow the foreground
 //!   awaits the send (backpressure).
 //! - Drain via an async loop that borrows writers from a bounded pool; at most
-//!   one writer per namespace per scope is open at a time.
+//!   one writer per space per scope is open at a time.
 //! - Group-commit on N=256 writes OR T=1 s, both overridable through
 //!   the `[index]` config keys `tantivy_commit_n` / `tantivy_commit_ms`.
 //! - Stamp the brain schema-version payload on
@@ -30,16 +30,13 @@ pub mod writer_heap;
 pub use memory::{
     reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
 };
-pub use rebuild::{
-    rebuild_memory_text, rebuild_memory_text_from, rebuild_statements, rebuild_statements_from,
-    RebuildError, RebuildReport,
-};
+pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
 
-/// Resolves a namespace's lexical index directories through the shard's
-/// storage layout. A namespace's lexical index directories sit inside that
-/// namespace's own store directory, and `brain_storage`'s layout is the single
-/// definition of where. Two namespaces never resolve to one directory.
+/// Resolves a space's lexical index directories through the shard's storage
+/// layout. A space's lexical index directories sit inside that space's own
+/// directory, and `brain_storage`'s layout is the single definition of where.
+/// Two spaces never resolve to one directory.
 #[derive(Debug, Clone)]
 pub struct ShardLexicalDirs {
     shard_root: std::path::PathBuf,
@@ -62,13 +59,36 @@ impl ShardLexicalDirs {
 impl brain_index::LexicalDirs for ShardLexicalDirs {
     fn dir(
         &self,
-        namespace: brain_core::NamespaceId,
+        key: brain_index::LexicalKey,
         scope: brain_index::LexicalScope,
     ) -> std::path::PathBuf {
-        let paths = brain_storage::NamespacePaths::at(&self.shard_root, namespace);
+        let paths = brain_storage::SpacePaths::at(&self.shard_root, key.namespace, key.space_ord);
         match scope {
             brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
             brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+        }
+    }
+}
+
+/// The caller's own space's lexical index, or `None` (logged) when its
+/// ordinal cannot be read — the op is then skipped, as every other indexer
+/// dispatch failure is: the rows are in redb and a rebuild restores the index.
+pub(crate) fn caller_lexical_key(ctx: &crate::OpsContext) -> Option<brain_index::LexicalKey> {
+    let namespace = ctx.executor.caller_namespace;
+    match ctx
+        .executor
+        .stores
+        .space_ord(namespace, ctx.executor.caller_space)
+    {
+        Ok(ord) => Some(brain_index::LexicalKey::new(namespace, ord)),
+        Err(error) => {
+            tracing::warn!(
+                target: "brain_ops::text_indexer",
+                namespace = namespace.raw(),
+                %error,
+                "caller's space ordinal unreadable; lexical op skipped",
+            );
+            None
         }
     }
 }
@@ -80,7 +100,7 @@ pub fn lexical_indexes_at(
 ) -> std::sync::Arc<brain_index::LexicalIndexes> {
     std::sync::Arc::new(brain_index::LexicalIndexes::new(
         std::sync::Arc::new(ShardLexicalDirs::new(shard_root)),
-        brain_index::DEFAULT_RESIDENT_NAMESPACES,
+        brain_index::DEFAULT_RESIDENT_SPACES,
         brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
     ))
 }
@@ -106,23 +126,23 @@ use std::time::Duration;
 /// Control-plane message for a live tantivy rebuild.
 #[cfg(target_os = "linux")]
 pub enum IndexerControl {
-    /// Close one namespace's writer, releasing tantivy's exclusive
-    /// per-directory lock so that namespace's index can be rebuilt from
-    /// authoritative redb and swapped into place. Every other namespace keeps
-    /// draining. Acked once the writer is closed. The namespace's uncommitted
+    /// Close one space's writer, releasing tantivy's exclusive
+    /// per-directory lock so that space's index can be rebuilt from
+    /// authoritative redb and swapped into place. Every other space keeps
+    /// draining. Acked once the writer is closed. The space's uncommitted
     /// batch is discarded, not flushed: every op in it was applied after its
     /// redb commit, so the authoritative rows are in redb and the rebuild
     /// reconstructs them.
     Quiesce {
-        namespace: brain_core::NamespaceId,
+        key: brain_index::LexicalKey,
         ack: flume::Sender<()>,
     },
-    /// Resume draining for one namespace. The indexer asks the registry for
-    /// that namespace's handle again, so it picks up the post-swap index and
+    /// Resume draining for one space. The indexer asks the registry for
+    /// that space's handle again, so it picks up the post-swap index and
     /// its commit generation. Acked once running again. A `Resume` for a
-    /// namespace that was never quiesced is acked and does nothing.
+    /// space that was never quiesced is acked and does nothing.
     Resume {
-        namespace: brain_core::NamespaceId,
+        key: brain_index::LexicalKey,
         ack: flume::Sender<()>,
     },
 }
@@ -141,20 +161,20 @@ pub(crate) fn build_indexer_writer(
         .writer_with_num_threads(1, writer_heap::bytes())
 }
 
-/// A per-scope writer pool that guarantees at most one writer per namespace
-/// per scope, and at most `WriterPermits::total()` writer heaps in the process
-/// across both scopes and every namespace. A namespace that is not being
-/// written to holds no writer, so a thousand-namespace shard allocates no more
-/// writer heap than a one-namespace shard under the same write load. Writers
+/// A per-scope writer pool that guarantees at most one writer per space per
+/// scope, and at most `WriterPermits::total()` writer heaps in the process
+/// across both scopes and every space. A space that is not being written to
+/// holds no writer, so a thousand-space shard allocates no more writer heap
+/// than a one-space shard under the same write load. Writers
 /// sitting in the pool are always freshly committed. When no permit is free,
 /// the caller defers; nothing is dropped and no heap is allocated past the
 /// pool.
 #[cfg(target_os = "linux")]
-pub(crate) struct NamespaceWriters<F> {
+pub(crate) struct SpaceWriters<F> {
     indexes: std::sync::Arc<brain_index::LexicalIndexes>,
     scope: brain_index::LexicalScope,
-    open: std::collections::HashMap<brain_core::NamespaceId, OpenWriter<F>>,
-    quiesced: std::collections::HashSet<brain_core::NamespaceId>,
+    open: std::collections::HashMap<brain_index::LexicalKey, OpenWriter<F>>,
+    quiesced: std::collections::HashSet<brain_index::LexicalKey>,
     clock: u64,
 }
 
@@ -171,22 +191,22 @@ pub(crate) struct OpenWriter<F> {
 
 #[cfg(target_os = "linux")]
 pub(crate) enum Checkout<F> {
-    /// The namespace's writer, removed from the pool. The caller must return
+    /// The space's writer, removed from the pool. The caller must return
     /// it with `give_back` or drop it with `discard`. Boxed so the three
     /// payload-free variants don't each carry the writer's footprint.
     Ready(Box<OpenWriter<F>>),
-    /// This namespace is quiesced for a rebuild. Its ops stay batched.
+    /// This space is quiesced for a rebuild. Its ops stay batched.
     Quiesced,
     /// Every writer permit is held and no open writer could be closed to free
     /// one. The caller leaves the batch pending and retries on its next pass.
     NoPermit,
-    /// The namespace's index, writer, or schema fields could not be opened or
-    /// resolved. The caller logs and drops this namespace's batch only.
+    /// The space's index, writer, or schema fields could not be opened or
+    /// resolved. The caller logs and drops this space's batch only.
     Failed(String),
 }
 
 #[cfg(target_os = "linux")]
-impl<F> NamespaceWriters<F> {
+impl<F> SpaceWriters<F> {
     pub(crate) fn new(
         indexes: std::sync::Arc<brain_index::LexicalIndexes>,
         scope: brain_index::LexicalScope,
@@ -200,32 +220,28 @@ impl<F> NamespaceWriters<F> {
         }
     }
 
-    pub(crate) fn quiesce(&mut self, namespace: brain_core::NamespaceId) -> bool {
-        let was_open = self.open.remove(&namespace).is_some();
-        self.quiesced.insert(namespace);
+    pub(crate) fn quiesce(&mut self, key: brain_index::LexicalKey) -> bool {
+        let was_open = self.open.remove(&key).is_some();
+        self.quiesced.insert(key);
         was_open
     }
 
-    pub(crate) fn resume(&mut self, namespace: brain_core::NamespaceId) -> bool {
-        self.quiesced.remove(&namespace)
+    pub(crate) fn resume(&mut self, key: brain_index::LexicalKey) -> bool {
+        self.quiesced.remove(&key)
     }
 
-    pub(crate) fn checkout<R>(
-        &mut self,
-        namespace: brain_core::NamespaceId,
-        resolve: R,
-    ) -> Checkout<F>
+    pub(crate) fn checkout<R>(&mut self, key: brain_index::LexicalKey, resolve: R) -> Checkout<F>
     where
         R: FnOnce(&brain_index::IndexHandle) -> Result<F, String>,
     {
-        if self.quiesced.contains(&namespace) {
+        if self.quiesced.contains(&key) {
             return Checkout::Quiesced;
         }
-        if let Some(open) = self.open.remove(&namespace) {
+        if let Some(open) = self.open.remove(&key) {
             return Checkout::Ready(Box::new(open));
         }
 
-        let lexical = match self.indexes.get(namespace) {
+        let lexical = match self.indexes.get(key) {
             Ok(lexical) => lexical,
             Err(error) => return Checkout::Failed(error.to_string()),
         };
@@ -247,9 +263,9 @@ impl<F> NamespaceWriters<F> {
                     .open
                     .iter()
                     .min_by_key(|(_, open)| open.last_used)
-                    .map(|(namespace, _)| *namespace);
-                if let Some(namespace) = least_recent {
-                    drop(self.open.remove(&namespace));
+                    .map(|(key, _)| *key);
+                if let Some(key) = least_recent {
+                    drop(self.open.remove(&key));
                 }
                 match writers.try_acquire() {
                     Some(permit) => permit,
@@ -270,13 +286,9 @@ impl<F> NamespaceWriters<F> {
         }))
     }
 
-    pub(crate) fn give_back(
-        &mut self,
-        namespace: brain_core::NamespaceId,
-        mut open: OpenWriter<F>,
-    ) {
+    pub(crate) fn give_back(&mut self, key: brain_index::LexicalKey, mut open: OpenWriter<F>) {
         open.last_used = self.tick();
-        self.open.insert(namespace, open);
+        self.open.insert(key, open);
     }
 
     /// Drop a writer rather than returning it to the pool, releasing its
@@ -338,5 +350,89 @@ mod tests {
         let p = CommitPolicy::default();
         assert_eq!(p.n_writes, 256);
         assert_eq!(p.interval, Duration::from_millis(1000));
+    }
+
+    /// Two spaces of one namespace get two index directories, each under its
+    /// own space directory, and a space-scoped read never returns the sibling
+    /// space's row — even for a term both spaces hold and with no filter.
+    #[test]
+    fn each_space_has_its_own_lexical_index() {
+        use brain_core::{MemoryId, NamespaceId};
+        use brain_index::{
+            LexicalDirs, LexicalKey, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
+            LexicalScope, RankedItemId, TantivyLexicalRetriever,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ns = NamespaceId::from(7);
+        let (one, two) = (LexicalKey::new(ns, 1), LexicalKey::new(ns, 2));
+        let indexes = lexical_indexes_at(dir.path());
+        let dirs = ShardLexicalDirs::new(dir.path());
+
+        let mut ids = Vec::new();
+        for key in [one, two] {
+            let space = brain_storage::SpacePaths::at(dir.path(), ns, key.space_ord);
+            assert_eq!(
+                dirs.dir(key, LexicalScope::MemoryText),
+                space.memory_text_tantivy()
+            );
+            assert_eq!(
+                dirs.dir(key, LexicalScope::StatementText),
+                space.statements_tantivy()
+            );
+            let handle = &indexes.get(key).expect("open space").memory_text;
+            assert!(space.memory_text_tantivy().join("meta.json").exists());
+            assert!(space.statements_tantivy().join("meta.json").exists());
+
+            let id = MemoryId::pack_in(ns.raw(), key.space_ord, 1, 0);
+            let schema = handle.index.schema();
+            let field = |name| schema.get_field(name).expect("field");
+            let mut doc = tantivy::TantivyDocument::default();
+            doc.add_bytes(field("memory_id"), &id.raw().to_be_bytes());
+            doc.add_text(field("text"), "sharedword");
+            doc.add_bytes(field("space_id"), &[key.space_ord as u8; 16]);
+            doc.add_u64(field("kind"), 0);
+            doc.add_u64(field("created_at"), 0);
+            doc.add_u64(field("session"), 0);
+            let mut writer = handle
+                .index
+                .writer_with_num_threads(1, 15_000_000)
+                .expect("writer");
+            writer.add_document(doc).expect("add");
+            writer.commit().expect("commit");
+            handle.bump_commit_generation();
+            ids.push(RankedItemId::Memory(id));
+        }
+        assert_ne!(
+            dirs.dir(one, LexicalScope::MemoryText),
+            dirs.dir(two, LexicalScope::MemoryText)
+        );
+
+        let retriever = TantivyLexicalRetriever::new(indexes);
+        let query = LexicalQuery {
+            terms: vec!["sharedword".into()],
+            ..Default::default()
+        };
+        let read = |ords: &[u16]| -> Vec<RankedItemId> {
+            retriever
+                .retrieve(
+                    ns,
+                    ords,
+                    &query,
+                    LexicalScope::MemoryText,
+                    &LexicalRetrieverConfig::default(),
+                )
+                .expect("retrieve")
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect()
+        };
+        assert_eq!(read(&[1]), vec![ids[0]], "space 1 reads its own row only");
+        assert_eq!(read(&[2]), vec![ids[1]], "space 2 reads its own row only");
+        let mut both = read(&[1, 2]);
+        both.sort_by_key(|id| format!("{id:?}"));
+        let mut want = ids.clone();
+        want.sort_by_key(|id| format!("{id:?}"));
+        assert_eq!(both, want, "a namespace-wide read fans out over both");
     }
 }

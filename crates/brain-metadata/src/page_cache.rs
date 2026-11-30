@@ -23,6 +23,21 @@ pub fn metadata_bytes() -> usize {
     usize::try_from(brain_core::bounds::active().metadata_page_cache_bytes).unwrap_or(usize::MAX)
 }
 
+/// How many space stores a shard keeps open at once (architecture §2's
+/// Active set, bounded): the resolver closes the least recently used beyond it.
+///
+/// ponytail: a fixed count; derive it from the residency budget (§8c) when the
+/// residency manager is wired to the store cache.
+pub const RESIDENT_SPACE_STORES: usize = 64;
+
+/// The cache size a space's or a namespace's store gives redb: the shard's
+/// metadata budget shared across the stores it keeps open, so opening many
+/// spaces does not multiply the budget. Never below 4 MiB.
+#[must_use]
+pub fn store_bytes() -> usize {
+    (metadata_bytes() / RESIDENT_SPACE_STORES).max(4 * 1024 * 1024)
+}
+
 /// The cache size [`crate::llm_cache::LlmCacheDb::open`] gives redb. The figure
 /// is fixed for the life of the process because `active()` guarantees it. A
 /// size beyond what this machine can address is clamped rather than wrapped,

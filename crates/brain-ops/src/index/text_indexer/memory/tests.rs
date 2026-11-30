@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use brain_index::{expanded_memory_body, IndexStatus, NamespaceLexical};
+use brain_index::{expanded_memory_body, IndexStatus, SpaceLexical};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use futures_lite::FutureExt;
@@ -30,7 +30,8 @@ use crate::test_support::run_in_glommio;
 /// The namespace these fixtures write into. A memory id packs its namespace,
 /// so the fixture ids and this constant must agree or the indexer routes the
 /// op to a different namespace's index than the test reads.
-const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
+const NS: brain_index::LexicalKey =
+    brain_index::LexicalKey::new(brain_core::NamespaceId::SYSTEM, 0);
 
 /// Spin up a fresh namespace lexical registry and harvest its memory handle.
 fn fresh_shard() -> (
@@ -40,7 +41,7 @@ fn fresh_shard() -> (
 ) {
     let dir = TempDir::new().expect("tempdir");
     let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
-    let startup = NamespaceLexical::open(&dirs, NS).expect("open");
+    let startup = SpaceLexical::open(&dirs, NS).expect("open");
     assert!(
         matches!(startup.memory_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the namespace's rows have not been indexed, which a rebuild is what settles",
@@ -498,7 +499,7 @@ fn payload_stamped_on_commit_survives_reopen() {
         }
 
         let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
-        let reopen = NamespaceLexical::open(&dirs, NS).expect("reopen");
+        let reopen = SpaceLexical::open(&dirs, NS).expect("reopen");
         assert!(
             matches!(reopen.memory_status, IndexStatus::Ready),
             "stamped payload must round-trip as Ready, got {:?}",
@@ -804,7 +805,8 @@ fn end_to_end_indexer_to_retriever() {
         let retriever = TantivyLexicalRetriever::new(indexes.clone());
         let result = retriever
             .retrieve(
-                NS,
+                NS.namespace,
+                &[NS.space_ord],
                 &LexicalQuery {
                     terms: vec!["acme-1247".into()],
                     ..Default::default()
@@ -890,7 +892,8 @@ fn live_retriever_observes_commit_via_shared_generation() {
         for _ in 0..400 {
             let hits = retriever
                 .retrieve(
-                    NS,
+                    NS.namespace,
+                    &[NS.space_ord],
                     &LexicalQuery {
                         terms: vec![last_nonce.clone()],
                         ..Default::default()
@@ -917,7 +920,8 @@ fn live_retriever_observes_commit_via_shared_generation() {
         for (id, nonce) in ids.iter().zip(&nonces) {
             let hits = retriever
                 .retrieve(
-                    NS,
+                    NS.namespace,
+                    &[NS.space_ord],
                     &LexicalQuery {
                         terms: vec![nonce.clone()],
                         ..Default::default()
@@ -994,7 +998,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
             .send_async(IndexerControl::Quiesce {
-                namespace: NS,
+                key: NS,
                 ack: ack_tx,
             })
             .await
@@ -1006,7 +1010,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         //    Write beta through it, mimicking the rebuild populating the dir.
         {
             let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
-            let startup = NamespaceLexical::open(&dirs, NS).expect("reopen for rebuild");
+            let startup = SpaceLexical::open(&dirs, NS).expect("reopen for rebuild");
             let idx = &startup.lexical.memory_text.index;
             let mut w = idx
                 .writer_with_num_threads(1, 50_000_000)
@@ -1030,7 +1034,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
         let (ack_tx, ack_rx) = flume::bounded::<()>(1);
         control_tx
             .send_async(IndexerControl::Resume {
-                namespace: NS,
+                key: NS,
                 ack: ack_tx,
             })
             .await
@@ -1104,7 +1108,7 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
         // Hold NS's per-directory writer lock for the whole test, so the
         // indexer cannot build a writer for NS.
         let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir.path());
-        let blocked = brain_index::NamespaceLexical::open(&dirs, NS)
+        let blocked = brain_index::SpaceLexical::open(&dirs, NS)
             .expect("open NS")
             .lexical;
         let lock_hog = blocked
@@ -1129,7 +1133,7 @@ fn a_namespace_whose_writer_cannot_be_built_does_not_stop_the_others() {
         // An op for a DIFFERENT namespace still lands. Its arrival is the
         // assertion: the drain loop is alive and serving, and the refusal was
         // scoped to NS.
-        let other = NamespaceId::from(9);
+        let other = brain_index::LexicalKey::of_memory(MemoryId::pack(9, 1, 0));
         dispatcher
             .dispatch(MemoryTextOp::Upsert {
                 id: MemoryId::pack(9, 1, 0),
@@ -1214,7 +1218,7 @@ fn purge_space_removes_every_document_the_space_owns() {
         let (ack_tx, ack_rx) = flume::bounded(1);
         dispatcher
             .dispatch(MemoryTextOp::PurgeSpace {
-                namespace: NS,
+                key: NS,
                 space: doomed,
                 ack: ack_tx,
             })

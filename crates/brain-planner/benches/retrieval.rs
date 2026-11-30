@@ -70,6 +70,7 @@ impl LexicalRetriever for CannedLexicalRetriever {
     fn retrieve(
         &self,
         _namespace: brain_core::NamespaceId,
+        _space_ords: &[u16],
         _query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,

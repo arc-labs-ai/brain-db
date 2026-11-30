@@ -1,9 +1,9 @@
 //! Memory text indexer worker.
 //!
-//! Hooks the ENCODE / FORGET post-commit pipelines into each namespace's own
-//! memory-text index. An op is routed by the namespace in its memory id, or
-//! by the namespace a space purge names, so a memory's lexical document is
-//! only ever written to its own tenant's index.
+//! Hooks the ENCODE / FORGET post-commit pipelines into each space's own
+//! memory-text index. An op is routed by the namespace and space ordinal in its
+//! memory id, or by the space a purge names, so a memory's lexical document is
+//! only ever written to its own space's index.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,23 +55,24 @@ pub enum MemoryTextOp {
     /// Erase every lexical document the space owns. The plaintext leaves the
     /// on-disk segments before the ack, so an erased space is no longer searchable.
     ///
-    /// The namespace is carried rather than derived: a `SpaceId` is a bare
-    /// UUID that names no namespace, and the documents to delete are in one
-    /// namespace's index.
+    /// The space's index is carried rather than derived: a `SpaceId` is a
+    /// bare UUID that names no namespace and no ordinal.
     PurgeSpace {
-        namespace: brain_core::NamespaceId,
+        key: brain_index::LexicalKey,
         space: SpaceId,
         ack: flume::Sender<()>,
     },
 }
 
-/// The namespace whose index this op is written to. An `Upsert` and a `Forget`
+/// The space whose index this op is written to. An `Upsert` and a `Forget`
 /// carry it inside the memory id; a space purge carries it explicitly.
 #[cfg(target_os = "linux")]
-fn op_namespace(op: &MemoryTextOp) -> brain_core::NamespaceId {
+fn op_key(op: &MemoryTextOp) -> brain_index::LexicalKey {
     match op {
-        MemoryTextOp::Upsert { id, .. } | MemoryTextOp::Forget { id, .. } => id.namespace(),
-        MemoryTextOp::PurgeSpace { namespace, .. } => *namespace,
+        MemoryTextOp::Upsert { id, .. } | MemoryTextOp::Forget { id, .. } => {
+            brain_index::LexicalKey::of_memory(*id)
+        }
+        MemoryTextOp::PurgeSpace { key, .. } => *key,
     }
 }
 
@@ -255,7 +256,7 @@ pub fn spawn_memory_text_indexer_local(
     })
 }
 
-/// Run the namespace writer drain loop. The caller spawns this on the
+/// Run the space writer drain loop. The caller spawns this on the
 /// current Glommio executor — production
 /// goes through [`spawn_memory_text_indexer_local`] which detaches;
 /// tests `glommio::spawn_local` it and `.await` the returned task.
@@ -268,7 +269,7 @@ pub async fn run_memory_text_indexer(
     control: Receiver<super::IndexerControl>,
 ) {
     run_loop(
-        super::NamespaceWriters::new(indexes, brain_index::LexicalScope::MemoryText),
+        super::SpaceWriters::new(indexes, brain_index::LexicalScope::MemoryText),
         rx,
         policy,
         shutdown,
@@ -346,13 +347,13 @@ async fn wait_next<T: 'static>(
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
-    mut writers: super::NamespaceWriters<MemoryFields>,
+    mut writers: super::SpaceWriters<MemoryFields>,
     rx: Receiver<MemoryTextOp>,
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
 ) {
-    let mut pending: HashMap<brain_core::NamespaceId, Vec<MemoryTextOp>> = HashMap::new();
+    let mut pending: HashMap<brain_index::LexicalKey, Vec<MemoryTextOp>> = HashMap::new();
     let mut pending_total: usize = 0;
     let mut last_commit = Instant::now();
 
@@ -362,22 +363,15 @@ async fn run_loop(
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
             NextOp::Op(op) => {
-                let namespace = op_namespace(&op);
+                let key = op_key(&op);
                 let urgent = matches!(
                     op,
                     MemoryTextOp::Forget { hard: true, .. } | MemoryTextOp::PurgeSpace { .. }
                 );
-                pending.entry(namespace).or_default().push(op);
+                pending.entry(key).or_default().push(op);
                 pending_total += 1;
                 if urgent {
-                    if !flush_namespace(
-                        &mut writers,
-                        &mut pending,
-                        &mut pending_total,
-                        namespace,
-                        true,
-                    )
-                    .await
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, key, true).await
                     {
                         return;
                     }
@@ -395,8 +389,8 @@ async fn run_loop(
                 // it — a FORGET's lexical delete is typically the last
                 // op enqueued and would otherwise be the one lost.
                 while let Ok(op) = rx.try_recv() {
-                    let namespace = op_namespace(&op);
-                    pending.entry(namespace).or_default().push(op);
+                    let key = op_key(&op);
+                    pending.entry(key).or_default().push(op);
                     pending_total += 1;
                 }
                 let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
@@ -410,11 +404,11 @@ async fn run_loop(
                 }
                 last_commit = Instant::now();
             }
-            NextOp::Control(super::IndexerControl::Quiesce { namespace, ack }) => {
+            NextOp::Control(super::IndexerControl::Quiesce { key, ack }) => {
                 // The discarded batch is reconstructible because every op in
                 // it was applied after its redb commit.
-                writers.quiesce(namespace);
-                if let Some(ops) = pending.remove(&namespace) {
+                writers.quiesce(key);
+                if let Some(ops) = pending.remove(&key) {
                     pending_total = pending_total.saturating_sub(ops.len());
                     // A `PurgeSpace` ack rides in the batch. Dropping it
                     // closes the channel, which is what tells the purge
@@ -423,58 +417,60 @@ async fn run_loop(
                 }
                 let _ = ack.send_async(()).await;
             }
-            NextOp::Control(super::IndexerControl::Resume { namespace, ack }) => {
-                writers.resume(namespace);
+            NextOp::Control(super::IndexerControl::Resume { key, ack }) => {
+                writers.resume(key);
                 let _ = ack.send_async(()).await;
             }
         }
     }
 }
 
-/// Flush one namespace's batch. Returns `false` only when its commit failed
+/// Flush one space's batch. Returns `false` only when its commit failed
 /// twice, which is shard-fatal.
 #[cfg(target_os = "linux")]
-async fn flush_namespace(
-    writers: &mut super::NamespaceWriters<MemoryFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<MemoryTextOp>>,
+async fn flush_space(
+    writers: &mut super::SpaceWriters<MemoryFields>,
+    pending: &mut HashMap<brain_index::LexicalKey, Vec<MemoryTextOp>>,
     pending_total: &mut usize,
-    namespace: brain_core::NamespaceId,
+    key: brain_index::LexicalKey,
     purge_now: bool,
 ) -> bool {
-    match pending.get(&namespace) {
+    match pending.get(&key) {
         None => return true,
         Some(ops) if ops.is_empty() => return true,
         Some(_) => {}
     }
 
-    let open = match writers.checkout(namespace, |handle| {
+    let open = match writers.checkout(key, |handle| {
         MemoryFields::resolve(handle).map_err(|error| error.to_string())
     }) {
         super::Checkout::Quiesced => return true,
         super::Checkout::NoPermit => {
             tracing::debug!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = key.namespace.raw(),
+                space_ord = key.space_ord,
                 "memory text indexer writer permit unavailable; batch remains pending",
             );
             return true;
         }
         super::Checkout::Failed(message) => {
-            if let Some(ops) = pending.remove(&namespace) {
+            if let Some(ops) = pending.remove(&key) {
                 *pending_total = pending_total.saturating_sub(ops.len());
             }
             error!(
                 target: "brain_ops::text_indexer",
-                namespace = namespace.raw(),
+                namespace = key.namespace.raw(),
+                space_ord = key.space_ord,
                 error = %message,
-                "namespace lexical index could not be written; batch dropped",
+                "space lexical index could not be written; batch dropped",
             );
             return true;
         }
         super::Checkout::Ready(open) => *open,
     };
 
-    let ops = pending.remove(&namespace).unwrap_or_default();
+    let ops = pending.remove(&key).unwrap_or_default();
     *pending_total = pending_total.saturating_sub(ops.len());
     let purge_acks: Vec<flume::Sender<()>> = ops
         .iter()
@@ -494,21 +490,21 @@ async fn flush_namespace(
     for ack in purge_acks {
         let _ = ack.send(());
     }
-    writers.give_back(namespace, open);
+    writers.give_back(key, open);
     true
 }
 
-/// Flush every namespace that has pending ops. Returns `false` on the first
-/// namespace whose commit failed twice.
+/// Flush every space that has pending ops. Returns `false` on the first
+/// space whose commit failed twice.
 #[cfg(target_os = "linux")]
 async fn flush_all(
-    writers: &mut super::NamespaceWriters<MemoryFields>,
-    pending: &mut HashMap<brain_core::NamespaceId, Vec<MemoryTextOp>>,
+    writers: &mut super::SpaceWriters<MemoryFields>,
+    pending: &mut HashMap<brain_index::LexicalKey, Vec<MemoryTextOp>>,
     pending_total: &mut usize,
 ) -> bool {
-    let namespaces: Vec<_> = pending.keys().copied().collect();
-    for namespace in namespaces {
-        if !flush_namespace(writers, pending, pending_total, namespace, false).await {
+    let keys: Vec<_> = pending.keys().copied().collect();
+    for key in keys {
+        if !flush_space(writers, pending, pending_total, key, false).await {
             return false;
         }
     }
