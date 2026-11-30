@@ -1,8 +1,8 @@
 # GLiNER v2.1 inference module
 
-Standalone, zero-shot named-entity recognition. The module lives at
-`crates/brain-extractors/src/gliner/` and is not yet wired into the
-classifier extractor — the follow-up "swap" slice will land that.
+Zero-shot named-entity recognition. The module lives at
+`crates/brain-extractors/src/classifier/gliner/`, which the classifier
+extractor drives through the `ClassifierModel` trait.
 
 ## Architecture
 
@@ -61,13 +61,26 @@ casing.
 |------|---------|--------|
 | `max_width` (words per span) | 12 | gliner_config.json |
 | `max_len` (subtokens) | 384 | gliner_config.json |
-| `max_labels` | 25 | upstream tooling heuristic |
+| `max_labels` | 25 | training-time `max_types` default |
 | `threshold` | 0.5 | upstream default |
 
 Predictions reject inputs whose total subtoken count (including
 markers + the two `[SEP]` tokens) exceeds `max_len`, returning
-`GlinerError::InputTooLong`. Labels beyond `max_labels` are rejected
-with `GlinerError::TooManyLabels`.
+`GlinerError::InputTooLong`.
+
+Two layers treat `max_labels` differently. `GlinerModel` refuses: a
+`predict` / `predict_batch` call carrying more labels than the cap
+returns `GlinerError::TooManyLabels` and classifies nothing. The
+classifier extractor narrows: it passes the leading `max_labels` of the
+active schema's entity-type set and logs a `WARN` naming how many it
+dropped, so a workspace whose set has outgrown the cap keeps a degraded
+classifier tier instead of losing it for every memory in the batch.
+
+25 is GLiNER's training-time `max_types` default, so a call carrying
+much past 25-30 labels is outside the distribution the model was trained
+on. That is why the extractor narrows the set rather than raising the
+cap: a larger cap buys label coverage with unmeasured quality loss
+across every label in the call.
 
 ## Performance characteristics
 
