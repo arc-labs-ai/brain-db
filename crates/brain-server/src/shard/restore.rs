@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use brain_storage::ShardPaths;
 
-use crate::shard::snapshot_manifest::{blake3_hex, SnapshotManifest, MANIFEST_FILE};
+use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
 
 /// Outcome of a successful restore.
 #[derive(Debug, Clone)]
@@ -34,6 +34,38 @@ pub struct RestoreReport {
     pub checkpoint_id: u64,
     /// Number of WAL segment files placed into the target `wal/` dir.
     pub wal_segments_placed: usize,
+    /// Spaces whose bundled store failed verification and were left out of
+    /// the restore, as `ns/<namespace>/<ordinal>`. Their siblings restore
+    /// (architecture §4b: a space that fails verification is quarantined on
+    /// its own).
+    pub quarantined_spaces: Vec<String>,
+}
+
+/// The space a bundle path belongs to, as `ns/<namespace>/<ordinal>`, when it
+/// is a space's file rather than shard- or namespace-level state.
+fn space_of(rel: &str) -> Option<String> {
+    let mut parts = rel.split('/');
+    let (Some("ns"), Some(ns), Some(ord), Some(_file)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    ord.parse::<u16>().ok()?;
+    Some(format!("ns/{ns}/{ord}"))
+}
+
+/// Check one bundle file against its manifest digest.
+fn verify_file(snapshot_dir: &Path, rel: &str, digest: &FileDigest) -> Result<(), String> {
+    let path = snapshot_dir.join(rel);
+    let meta = std::fs::metadata(&path).map_err(|e| format!("stat failed: {e}"))?;
+    if meta.len() != digest.size {
+        return Err(format!("size {} != manifest {}", meta.len(), digest.size));
+    }
+    let actual = blake3_hex(&path).map_err(|e| format!("hash failed: {e}"))?;
+    if actual != digest.blake3 {
+        return Err(format!("blake3 {actual} != manifest {}", digest.blake3));
+    }
+    Ok(())
 }
 
 /// Errors restore can surface. All are pre-swap except [`Self::Place`],
@@ -96,28 +128,17 @@ pub fn verify_snapshot(
         });
     }
 
+    // Shard- and namespace-level files must all verify. A space's own file is
+    // verified when it is placed, so one bad space is quarantined rather than
+    // failing every other space's restore.
     for (rel, digest) in &manifest.files {
-        let path = snapshot_dir.join(rel);
-        let meta = std::fs::metadata(&path).map_err(|e| RestoreError::Integrity {
-            file: rel.clone(),
-            detail: format!("stat failed: {e}"),
-        })?;
-        if meta.len() != digest.size {
-            return Err(RestoreError::Integrity {
-                file: rel.clone(),
-                detail: format!("size {} != manifest {}", meta.len(), digest.size),
-            });
+        if space_of(rel).is_some() {
+            continue;
         }
-        let actual = blake3_hex(&path).map_err(|e| RestoreError::Integrity {
+        verify_file(snapshot_dir, rel, digest).map_err(|detail| RestoreError::Integrity {
             file: rel.clone(),
-            detail: format!("hash failed: {e}"),
+            detail,
         })?;
-        if actual != digest.blake3 {
-            return Err(RestoreError::Integrity {
-                file: rel.clone(),
-                detail: format!("blake3 {actual} != manifest {}", digest.blake3),
-            });
-        }
     }
 
     Ok(manifest)
@@ -180,10 +201,49 @@ pub fn restore_snapshot(
         source,
     })?;
 
+    // The bundle's namespaces and spaces replace the target's whole `ns/`
+    // tree: a space created after the snapshot must not survive a restore to
+    // a point before it existed. Derived files under it (lexical indexes,
+    // aids) are rebuilt or refilled from the restored rows.
+    let ns_root = paths.ns_root();
+    if ns_root.exists() {
+        std::fs::remove_dir_all(&ns_root).map_err(|source| RestoreError::Place {
+            file: "ns/".to_string(),
+            source,
+        })?;
+    }
+    let mut quarantined: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (rel, digest) in &manifest.files {
+        if let Some(space) = space_of(rel) {
+            if let Err(detail) = verify_file(snapshot_dir, rel, digest) {
+                tracing::warn!(
+                    target: "brain_server::restore",
+                    space = %space,
+                    file = %rel,
+                    %detail,
+                    "a space's bundled store failed verification; quarantined, its siblings restore",
+                );
+                quarantined.insert(space);
+            }
+        }
+    }
+
     let mut wal_segments_placed = 0usize;
     for rel in manifest.files.keys() {
         let src = snapshot_dir.join(rel);
-        let dst = if rel == "arena.bin" {
+        let dst = if rel.starts_with("ns/") {
+            if space_of(rel).is_some_and(|space| quarantined.contains(&space)) {
+                continue;
+            }
+            let dst = target_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| RestoreError::Place {
+                    file: rel.clone(),
+                    source,
+                })?;
+            }
+            dst
+        } else if rel == "arena.bin" {
             paths.arena()
         } else if rel == "metadata.redb" {
             paths.metadata_db()
@@ -219,6 +279,7 @@ pub fn restore_snapshot(
         snapshot_lsn: manifest.snapshot_lsn,
         checkpoint_id: manifest.checkpoint_id,
         wal_segments_placed,
+        quarantined_spaces: quarantined.into_iter().collect(),
     })
 }
 

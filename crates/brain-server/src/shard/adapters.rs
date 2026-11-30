@@ -749,6 +749,53 @@ impl SnapshotSource for ShardSnapshotSource {
                 }
             }
 
+            // 6c. Each namespace's `ns.meta` and each space's `rows.redb`, at
+            //     their own relative paths (architecture I2: a snapshot is
+            //     every space's rows). Each is copied while a read txn pins a
+            //     consistent point in it. The payloads are ciphertext and the
+            //     keys are not in the bundle, so a key destroyed after this
+            //     snapshot leaves its rows unreadable in it too.
+            let mut store_rel_paths: Vec<String> = Vec::new();
+            for (namespace, meta) in self.tenant_stores.sweep_namespaces() {
+                let mut copies = vec![(
+                    format!("ns/{}/{}", namespace.raw(), brain_storage::NS_META_FILE),
+                    meta,
+                )];
+                let spaces = self
+                    .tenant_stores
+                    .namespace_spaces(namespace)
+                    .map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "namespace {} spaces: {e}",
+                            namespace.raw()
+                        ))
+                    })?;
+                for (ord, store) in spaces {
+                    copies.push((
+                        format!(
+                            "ns/{}/{ord}/{}",
+                            namespace.raw(),
+                            brain_storage::ROWS_DB_FILE
+                        ),
+                        store,
+                    ));
+                }
+                for (rel, store) in copies {
+                    let dst = dir.join(&rel);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            SnapshotSourceError::Failed(format!("mkdir {}: {e}", parent.display()))
+                        })?;
+                    }
+                    let _rtxn = store
+                        .read_txn()
+                        .map_err(|e| SnapshotSourceError::Failed(format!("{rel} read_txn: {e}")))?;
+                    brain_storage::reflink_or_copy(store.path(), &dst)
+                        .map_err(|e| SnapshotSourceError::Failed(format!("reflink {rel}: {e}")))?;
+                    store_rel_paths.push(rel);
+                }
+            }
+
             // 6b. Copy the WAL tail. A snapshot that can't be replayed
             //     back to its LSN is useless, so the bundle must carry
             //     every segment that covers [.. durable_lsn]. We copy
@@ -830,6 +877,7 @@ impl SnapshotSource for ShardSnapshotSource {
             let mut files = std::collections::BTreeMap::new();
             for rel in std::iter::once("arena.bin".to_string())
                 .chain(std::iter::once("metadata.redb".to_string()))
+                .chain(store_rel_paths.iter().cloned())
                 .chain(wal_segment_rel_paths.iter().cloned())
             {
                 let path = dir.join(&rel);
