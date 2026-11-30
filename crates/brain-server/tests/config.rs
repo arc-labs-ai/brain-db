@@ -140,7 +140,7 @@ fn only_dev_toml_lets_a_tenant_endpoint_reach_the_loopback() {
 #[test]
 fn docker_toml_ships_no_admin_token() {
     let cfg =
-        Config::load_with_env(&docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
+        Config::load_with_env(docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
     assert!(!cfg.admin.has_token());
 }
 
