@@ -89,6 +89,12 @@ pub trait EmbeddingProvider: Send + Sync {
     /// What this provider wants in front of a retrieval query, or the empty
     /// string when it wants nothing.
     fn query_prefix(&self) -> &str;
+
+    /// Whether this provider answers one vector for a query and a passage of
+    /// the same text. False unless the provider states otherwise.
+    fn query_is_symmetric(&self) -> bool {
+        false
+    }
 }
 
 /// Dispatches embeds to a hosted model.
@@ -261,6 +267,10 @@ impl<P: EmbeddingProvider> Dispatcher for ApiDispatcher<P> {
 
     fn query_prefix(&self) -> &str {
         self.provider.query_prefix()
+    }
+
+    fn query_is_symmetric(&self) -> bool {
+        self.provider.query_is_symmetric()
     }
 
     fn max_concurrent_passes(&self) -> usize {

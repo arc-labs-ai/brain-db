@@ -258,11 +258,24 @@ impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
         self.inner.query_prefix()
     }
 
+    fn query_is_symmetric(&self) -> bool {
+        self.inner.query_is_symmetric()
+    }
+
     /// Cached under the caller's text on the query side, and answered by
     /// the inner dispatcher's own query path on a miss — so whatever marks
     /// a query for that provider is applied exactly once.
     fn embed_query<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
-        self.cached(EmbedRole::Query, text)
+        // A provider whose two sides are one vector shares ONE row for both,
+        // so a text already embedded as a passage answers a later query for
+        // it without reaching the provider again. A provider that marks its
+        // query side keeps the sides in separate rows.
+        let role = if self.inner.query_is_symmetric() {
+            EmbedRole::Passage
+        } else {
+            EmbedRole::Query
+        };
+        self.cached(role, text)
     }
 
     /// The wrapped provider's bound, not this decorator's. The cache runs no
@@ -436,6 +449,68 @@ mod tests {
         assert_eq!(stats.evictions, 0);
         assert_eq!(stats.size, 1);
         assert!((stats.hit_rate().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    /// An empty query prefix is not a claim of symmetry: a provider that has
+    /// not declared its two sides identical keeps them in separate rows and
+    /// is reached once for each.
+    #[test]
+    fn an_empty_prefix_alone_does_not_share_the_row() {
+        let cache = CachingDispatcher::new(CountingMock::new(fp(0x41)), room_for(10));
+        block_on(cache.embed("cue")).unwrap();
+        block_on(cache.embed_query("cue")).unwrap();
+        assert_eq!(
+            cache.inner().calls(),
+            2,
+            "an undeclared provider's two sides must be fetched apart",
+        );
+        assert_eq!(cache.stats().size, 2, "and must occupy two rows");
+    }
+
+    /// A provider whose two sides are one vector shares a single row, so a
+    /// text embedded as a passage answers a later query for it without
+    /// reaching the provider again.
+    #[test]
+    fn a_symmetric_provider_answers_a_query_from_the_passage_row() {
+        struct Symmetric {
+            calls: AtomicU64,
+        }
+        impl Dispatcher for Symmetric {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    Ok([0.5f32; VECTOR_DIM])
+                })
+            }
+            fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(texts.iter().map(|_| [0.5f32; VECTOR_DIM]).collect()) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn query_is_symmetric(&self) -> bool {
+                true
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [7; 16]
+            }
+        }
+
+        let cache = CachingDispatcher::new(
+            Symmetric {
+                calls: AtomicU64::new(0),
+            },
+            room_for(10),
+        );
+        let passage = block_on(cache.embed("cue")).unwrap();
+        let query = block_on(cache.embed_query("cue")).unwrap();
+        assert_eq!(passage, query);
+        assert_eq!(
+            cache.inner().calls.load(Ordering::Relaxed),
+            1,
+            "a symmetric provider must be reached once for both sides",
+        );
+        assert_eq!(cache.stats().size, 1, "and both sides share one row");
     }
 
     #[test]

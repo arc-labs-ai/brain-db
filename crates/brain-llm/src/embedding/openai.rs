@@ -210,6 +210,10 @@ impl EmbeddingProvider for OpenAiEmbeddings {
     fn query_prefix(&self) -> &str {
         ""
     }
+
+    fn query_is_symmetric(&self) -> bool {
+        true
+    }
 }
 
 /// Decode one base64 row into its lanes.
@@ -483,6 +487,14 @@ mod tests {
     #[test]
     fn the_query_side_carries_no_prefix() {
         assert_eq!(client().query_prefix(), "");
+    }
+
+    /// Both sides of one text are the same vector here, which is what lets a
+    /// caller holding the passage vector use it as the query vector instead
+    /// of asking for a second one.
+    #[test]
+    fn the_query_side_is_symmetric() {
+        assert!(client().query_is_symmetric());
     }
 
     #[test]
