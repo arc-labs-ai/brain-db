@@ -29,12 +29,16 @@ struct TestDirs {
 }
 
 impl crate::tantivy_shard::LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> std::path::PathBuf {
+    fn dir(
+        &self,
+        namespace: brain_core::NamespaceId,
+        scope: LexicalScope,
+    ) -> Result<std::path::PathBuf, crate::tantivy_shard::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
     }
 }
 

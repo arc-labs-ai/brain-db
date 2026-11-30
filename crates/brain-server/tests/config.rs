@@ -135,6 +135,15 @@ fn only_dev_toml_lets_a_tenant_endpoint_reach_the_loopback() {
     assert!(dev.egress.allow_loopback);
 }
 
+/// The shipped image carries no admin secret: the operator supplies one, and
+/// the admin listener refuses to start without it.
+#[test]
+fn docker_toml_ships_no_admin_token() {
+    let cfg =
+        Config::load_with_env(&docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
+    assert!(!cfg.admin.has_token());
+}
+
 /// A shipped image does not treat a loopback peer as a confidential transport,
 /// and a config that says nothing keeps the local-development behaviour.
 #[test]

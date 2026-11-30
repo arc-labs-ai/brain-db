@@ -237,11 +237,10 @@ fn rebuild_memory_text_round_trip() {
     assert_eq!(report.rows_processed, 2, "both active memories indexed");
 
     // Re-open the rebuilt index and confirm each is lexically findable.
-    let index = Index::open_in_dir(brain_index::LexicalDirs::dir(
-        &dirs,
-        NS,
-        LexicalScope::MemoryText,
-    ))
+    let index = Index::open_in_dir(
+        brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+            .expect("a lexical directory"),
+    )
     .expect("open index");
     index
         .tokenizers()
@@ -284,11 +283,10 @@ fn rebuild_memory_text_includes_persisted_hype_questions() {
 
     let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
-    let index = Index::open_in_dir(brain_index::LexicalDirs::dir(
-        &dirs,
-        NS,
-        LexicalScope::MemoryText,
-    ))
+    let index = Index::open_in_dir(
+        brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+            .expect("a lexical directory"),
+    )
     .expect("open index");
     index
         .tokenizers()
@@ -406,7 +404,8 @@ fn atomic_swap_leaves_no_stale_dirs() {
 
     let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, NS, &metadata).expect("rebuild");
-    let live = brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText);
+    let live = brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     assert!(live.is_dir());
     assert!(!path_with_suffix(&live, ".old").exists());
     assert!(!path_with_suffix(&live, ".rebuild").exists());
@@ -420,8 +419,9 @@ fn rebuild_after_corrupt_live_replaces_it() {
     // First-time rebuild creates a valid live dir.
     let dirs = lexical_dirs(&dir);
     rebuild_memory_text(&dirs, NS, &metadata).expect("first");
-    let meta_path =
-        brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText).join("meta.json");
+    let meta_path = brain_index::LexicalDirs::dir(&dirs, NS, LexicalScope::MemoryText)
+        .expect("a lexical directory")
+        .join("meta.json");
     assert!(meta_path.exists());
 
     // Corrupt the meta.json.

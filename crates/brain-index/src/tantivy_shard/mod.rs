@@ -64,11 +64,22 @@ pub enum LexicalScope {
 /// storage layout, which sits below this crate in the dependency graph; an
 /// implementor resolves `(namespace, scope)` to that directory and is the only
 /// thing that knows the spelling. Two namespaces must never resolve to one
-/// directory, and the implementation must be a pure function of its arguments
-/// — the registry caches by namespace and will not notice a resolver that
-/// changes its mind.
+/// directory.
+///
+/// An implementor either names the namespace's own directory or refuses; it
+/// never names a stand-in. The registry caches the index it opens under the
+/// namespace and will not notice the directory was a placeholder, so a stand-in
+/// returned during a transient fault would stay in service after the fault
+/// cleared.
 pub trait LexicalDirs: std::fmt::Debug + Send + Sync {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf;
+    /// # Errors
+    /// [`LexicalOpenError::Unaddressed`] when the namespace's directory cannot
+    /// be named right now.
+    fn dir(
+        &self,
+        namespace: brain_core::NamespaceId,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, LexicalOpenError>;
 }
 
 /// An open tantivy `Index` plus the scope and namespace it serves.
@@ -210,6 +221,13 @@ pub enum LexicalOpenError {
         #[source]
         source: tantivy::TantivyError,
     },
+    /// The namespace's directory could not be named, so nothing was opened and
+    /// nothing is cached. A later call retries.
+    #[error("the lexical index directory for `{namespace:?}` cannot be named: {reason}")]
+    Unaddressed {
+        namespace: brain_core::NamespaceId,
+        reason: String,
+    },
 }
 
 #[derive(Debug)]
@@ -342,8 +360,8 @@ impl NamespaceLexical {
         dirs: &dyn LexicalDirs,
         namespace: brain_core::NamespaceId,
     ) -> Result<NamespaceLexicalStartup, LexicalOpenError> {
-        let memory_dir = dirs.dir(namespace, LexicalScope::MemoryText);
-        let statement_dir = dirs.dir(namespace, LexicalScope::StatementText);
+        let memory_dir = dirs.dir(namespace, LexicalScope::MemoryText)?;
+        let statement_dir = dirs.dir(namespace, LexicalScope::StatementText)?;
         let (memory_index, memory_status) = open_or_create(&memory_dir, memory_text_schema())
             .map_err(|error| error.into_public(namespace))?;
         let (statements_index, statements_status) =

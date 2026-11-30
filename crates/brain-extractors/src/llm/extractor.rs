@@ -30,7 +30,7 @@ use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::{JudgeError, JudgeVerdict};
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::LlmCacheDb;
+use brain_metadata::{LlmCacheDb, LlmCacheRequest};
 use brain_protocol::schema::ast::{StatementKindAst, TriggerExpr};
 use brain_protocol::schema::ExtractorTarget;
 use parking_lot::Mutex;
@@ -1599,21 +1599,41 @@ impl Extractor for LlmExtractor {
             // another for byte-identical text.
             let input_hash = self.cache_input_hash(ctx, mem);
             let model_id_hash = client.model_id_hash();
-            let credential_scope = credential.scope.get();
             let extractor_id_raw = self.id.raw();
             let extractor_version = self.extractor_version;
+            // The cache is reached only for a memory whose row names a subject:
+            // the entry is sealed under that subject's key, and an entry no
+            // erasure could reach is one the engine declines to create.
+            let cache_entry = inner
+                .cache
+                .as_ref()
+                .zip(ctx.llm_cache)
+                .and_then(|(cache, scope)| {
+                    scope
+                        .keying
+                        .get(&mem.id)
+                        .map(|keying| (cache, keying, scope.keys))
+                });
+            let cache_request = LlmCacheRequest {
+                extractor_id: extractor_id_raw,
+                extractor_version,
+                model_id: model_id_hash,
+                content: &input_hash,
+            };
 
             // ----- 1. Cache lookup ---------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
-                if let Some(row) = cache_get(
-                    cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                ) {
-                    return match decode_cached(&row.response_blob) {
+            if let Some((cache, keying, keys)) = cache_entry {
+                let read = cache_get(cache, keys, keying, &cache_request);
+                if let Some(reason) = read.miss_reason() {
+                    tracing::debug!(
+                        target: "brain_extractors::llm",
+                        extractor_id = extractor_id_raw,
+                        reason,
+                        "llm cache miss",
+                    );
+                }
+                if let Some(response_blob) = read.into_hit() {
+                    return match decode_cached(&response_blob) {
                         Ok(parsed) => {
                             let items = self.project_value(&parsed);
                             ExtractionResult::success(items, started, started)
@@ -1888,17 +1908,15 @@ impl Extractor for LlmExtractor {
             };
 
             // ----- 5. Cache write ----------------------------------------------
-            if let Some(cache) = inner.cache.as_ref() {
+            if let Some((cache, keying, keys)) = cache_entry {
                 let blob = parsed.to_string().into_bytes();
                 let token_count = total_tokens.try_into().unwrap_or(u32::MAX);
                 if let Err(e) = cache_put(
                     cache,
-                    input_hash,
-                    extractor_id_raw,
-                    extractor_version,
-                    model_id_hash,
-                    credential_scope,
-                    blob,
+                    keys,
+                    keying,
+                    &cache_request,
+                    &blob,
                     token_count,
                     started,
                     self.cache_ttl,

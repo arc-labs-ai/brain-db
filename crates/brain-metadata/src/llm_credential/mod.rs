@@ -150,6 +150,11 @@ pub enum LlmCredentialError {
     /// directory that is not that namespace's own.
     #[error("locating the namespace's credential store: {0}")]
     Directory(String),
+
+    /// This shard holds no namespace by that name. Not a fault: a namespace
+    /// lives on one shard, and every other shard answers this for it.
+    #[error("this shard holds no namespace named `{0}`")]
+    UnknownNamespace(String),
 }
 
 /// Standalone wrapper for the credential redb file.
@@ -1221,7 +1226,10 @@ mod tests {
         let err = access
             .resolve("never-interned", SPACE_BASE, CHAT)
             .expect_err("an unknown namespace has no directory");
-        assert!(matches!(err, LlmCredentialError::Directory(_)), "{err:?}");
+        assert!(
+            matches!(err, LlmCredentialError::UnknownNamespace(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1251,10 +1259,24 @@ pub trait NamespaceDirectory: Send + Sync {
     /// The directory `namespace` owns.
     ///
     /// # Errors
-    /// When this deployment cannot name that directory — an unknown
-    /// namespace, or a catalog it cannot read. Refused rather than guessed:
-    /// a guessed directory is another tenant's.
-    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, String>;
+    /// [`NamespaceDirectoryError::Unknown`] when this deployment holds no such
+    /// namespace, and [`NamespaceDirectoryError::Unavailable`] when it cannot
+    /// say — a registry or catalog it cannot read. Refused rather than
+    /// guessed: a guessed directory is another tenant's. The two are kept
+    /// apart because the first means "look elsewhere" and the second means
+    /// "the answer may exist and is out of reach".
+    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, NamespaceDirectoryError>;
+}
+
+/// Why a [`NamespaceDirectory`] could not name a namespace's directory.
+#[derive(thiserror::Error, Debug)]
+pub enum NamespaceDirectoryError {
+    /// The deployment holds no namespace by that name.
+    #[error("this shard holds no namespace named `{0}`")]
+    Unknown(String),
+    /// The deployment could not read what names the directory.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// The shard's answer: its registry names the namespace, its catalog
@@ -1287,17 +1309,20 @@ impl ShardNamespaceDirectory {
 }
 
 impl NamespaceDirectory for ShardNamespaceDirectory {
-    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, String> {
+    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, NamespaceDirectoryError> {
+        let unavailable = |what: &str, e: &dyn std::fmt::Display| {
+            NamespaceDirectoryError::Unavailable(format!("{what}: {e}"))
+        };
         let rtxn = self
             .shard
             .read_txn()
-            .map_err(|e| format!("reading the namespace registry: {e}"))?;
+            .map_err(|e| unavailable("reading the namespace registry", &e))?;
         let id = crate::namespace::namespace_lookup_by_name(&rtxn, namespace)
-            .map_err(|e| format!("reading the namespace registry: {e}"))?
-            .ok_or_else(|| format!("this shard holds no namespace named `{namespace}`"))?;
+            .map_err(|e| unavailable("reading the namespace registry", &e))?
+            .ok_or_else(|| NamespaceDirectoryError::Unknown(namespace.to_owned()))?;
         drop(rtxn);
         NamespacePaths::resolve(&self.shard_root, id)
-            .map_err(|e| format!("resolving the namespace's directory: {e}"))
+            .map_err(|e| unavailable("resolving the namespace's directory", &e))
     }
 }
 
@@ -1345,10 +1370,10 @@ impl LlmCredentialAccess {
         &self,
         namespace: &str,
     ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
-        let paths = self
-            .dirs
-            .paths_for(namespace)
-            .map_err(LlmCredentialError::Directory)?;
+        let paths = self.dirs.paths_for(namespace).map_err(|e| match e {
+            NamespaceDirectoryError::Unknown(name) => LlmCredentialError::UnknownNamespace(name),
+            NamespaceDirectoryError::Unavailable(detail) => LlmCredentialError::Directory(detail),
+        })?;
         let uuid = paths.uuid();
         if let Some(found) = self.open.read().get(&uuid) {
             return Ok(Arc::clone(found));
