@@ -1,6 +1,7 @@
 //! The arena file: open, mmap, read/write slots, grow.
 //!
-//! `ArenaFile` owns one `arena.bin` and the mmap'd view of it. The file
+//! `ArenaFile` owns one space's `vectors.arena` and the mmap'd view of it.
+//! The file
 //! has a 4096-byte header followed by a contiguous array of fixed-size
 //! `Slot` (64 bytes each).
 //!
@@ -204,7 +205,7 @@ pub enum ArenaGrowError {
 // ArenaFile.
 // ---------------------------------------------------------------------------
 
-/// Owns one shard's `arena.bin` and the mmap'd view of it.
+/// Owns one space's `vectors.arena` and the mmap'd view of it.
 pub struct ArenaFile {
     file: File,
     base: NonNull<u8>,
@@ -456,7 +457,7 @@ impl ArenaFile {
         unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).vector_dim }
     }
 
-    /// The shard's bound embedding model, or `None` before binding.
+    /// The embedding model stamped into this arena, or `None` before binding.
     #[must_use]
     pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
         // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
@@ -470,7 +471,7 @@ impl ArenaFile {
         Some(fp)
     }
 
-    /// Bind the shard's embedding model and report the binding.
+    /// Stamp the shard's embedding model into this arena and report it.
     ///
     /// An unbound arena records the first real model offered. A bound arena
     /// keeps its model; the caller enforces compatibility for the shard's

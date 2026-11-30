@@ -144,6 +144,9 @@ pub fn partition(namespace: u32, space_ord: u16) -> String {
 
 const PART: &str = "part-00000.parquet";
 const SUCCESS: &str = "_SUCCESS";
+/// The space's slot arena (§2, part of I2's snapshot set), carried verbatim
+/// beside the rows: slot metadata only, no payload.
+const ARENA: &str = brain_storage::layout::VECTORS_ARENA_FILE;
 
 const SCHEMA: &str = "
 message space_archive {
@@ -161,6 +164,9 @@ message space_archive {
 pub struct Manifest {
     pub rows: u64,
     pub digest: String,
+    /// BLAKE3 of the space's `vectors.arena`, when it had one.
+    #[serde(default)]
+    pub arena_digest: Option<String>,
 }
 
 /// One archived row, as read in place.
@@ -343,9 +349,27 @@ pub fn export_space(
     store
         .put(&part, &encode(&rows)?)
         .map_err(|e| e.to_string())?;
+    // The arena is the file beside the rows (§2).
+    let arena_path = rows_path.with_file_name(ARENA);
+    let arena_digest = if arena_path.exists() {
+        let bytes = std::fs::read(&arena_path).map_err(|e| e.to_string())?;
+        let key = format!("{prefix}/{ARENA}");
+        store.put(&key, &bytes).map_err(|e| e.to_string())?;
+        let back = store
+            .get(&key)
+            .map_err(|e| e.to_string())?
+            .ok_or("the archived arena vanished after its write")?;
+        if back != bytes {
+            return Err("the archived arena read back differs from the space's".into());
+        }
+        Some(blake3::hash(&bytes).to_hex().to_string())
+    } else {
+        None
+    };
     let manifest = Manifest {
         rows: rows.len() as u64,
         digest: digest(&rows),
+        arena_digest,
     };
     let back: Vec<RawRow> = decode(
         store
@@ -392,10 +416,20 @@ fn read_complete(
     if raws.len() as u64 != manifest.rows || digest(&raws) != manifest.digest {
         return Err("the archive does not match its manifest".into());
     }
+    if let Some(expected) = &manifest.arena_digest {
+        let bytes = store
+            .get(&format!("{prefix}/{ARENA}"))
+            .map_err(|e| e.to_string())?
+            .ok_or("the archive is marked complete but its arena is missing")?;
+        if &blake3::hash(&bytes).to_hex().to_string() != expected {
+            return Err("the archived arena does not match its manifest".into());
+        }
+    }
     Ok((manifest, rows))
 }
 
-/// Write the archived space back as a store at `dest`.
+/// Write the archived space back as a store at `dest`, and its arena, when
+/// it had one, as the `vectors.arena` beside it.
 ///
 /// # Errors
 /// No complete archive, a check failed, or the write failed.
@@ -405,9 +439,21 @@ pub fn import_space(
     space_ord: u16,
     dest: &Path,
 ) -> Result<(), String> {
-    let (_, rows) = read_complete(store, namespace, space_ord)?;
+    let (manifest, rows) = read_complete(store, namespace, space_ord)?;
     let raws: Vec<RawRow> = rows.into_iter().map(|(raw, _)| raw).collect();
-    raw_rows::write_store(dest, &raws).map_err(|e| e.to_string())
+    raw_rows::write_store(dest, &raws).map_err(|e| e.to_string())?;
+    if manifest.arena_digest.is_some() {
+        let prefix = partition(namespace, space_ord);
+        let bytes = store
+            .get(&format!("{prefix}/{ARENA}"))
+            .map_err(|e| e.to_string())?
+            .ok_or("the archived arena is missing")?;
+        let arena = dest.with_file_name(ARENA);
+        std::fs::write(&arena, bytes)
+            .and_then(|()| std::fs::File::open(&arena)?.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Read an archived space in place: up to `limit` rows, of `table` when one
@@ -455,10 +501,16 @@ mod tests {
                 .unwrap(),
         );
         let before = raw_rows::dump(&redb::Database::open(&rows_path).unwrap()).unwrap();
+        let arena_bytes = b"arena-slot-metadata".to_vec();
+        std::fs::write(dir.path().join(ARENA), &arena_bytes).unwrap();
         let archive = LocalArchive::new(dir.path().join("archive"));
 
         let manifest = export_space(archive.as_ref(), 3, 7, &rows_path).unwrap();
         assert_eq!(manifest.rows, before.len() as u64);
+        assert!(
+            manifest.arena_digest.is_some(),
+            "the space's arena is archived"
+        );
         assert!(dir
             .path()
             .join("archive/ns=3/space=7/part-00000.parquet")
@@ -468,10 +520,17 @@ mod tests {
         let seen = read_space(archive.as_ref(), 3, 7, None, usize::MAX).unwrap();
         assert_eq!(seen.len(), before.len());
 
-        let restored = dir.path().join("restored.redb");
+        let back = dir.path().join("back");
+        std::fs::create_dir_all(&back).unwrap();
+        let restored = back.join("rows.redb");
         import_space(archive.as_ref(), 3, 7, &restored).unwrap();
         let after = raw_rows::dump(&redb::Database::open(&restored).unwrap()).unwrap();
         assert_eq!(after, before);
+        assert_eq!(
+            std::fs::read(back.join(ARENA)).unwrap(),
+            arena_bytes,
+            "the arena comes back byte for byte beside the rows"
+        );
 
         std::fs::remove_file(dir.path().join("archive/ns=3/space=7/_SUCCESS")).unwrap();
         assert!(read_space(archive.as_ref(), 3, 7, None, 1).is_err());

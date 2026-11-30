@@ -157,10 +157,9 @@ impl Slot {
     /// freshly-`refresh_crc`'d slot; `false` if any covered byte was
     /// mutated without refreshing.
     ///
-    /// No production call site. The arena's production readers are the
-    /// allocator's free-list rebuild and its alloc-time re-verification,
-    /// which read `flags` and `slot_version` without verifying the CRC, so
-    /// a corrupt slot is served, not rejected. Only tests call this.
+    /// No production call site: nothing in production reads a slot back to
+    /// make a decision, so no reader would act on a corrupt one. Only tests
+    /// call this.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.metadata.metadata_crc32c == self.compute_crc()

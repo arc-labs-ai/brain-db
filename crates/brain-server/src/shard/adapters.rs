@@ -38,7 +38,6 @@ use brain_core::{SlotIndex, SlotVersion};
 use brain_index::{SpaceVectorSource, VECTOR_DIM};
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
-use brain_storage::arena::ArenaFile;
 use brain_storage::wal::payload::{CheckpointBeginPayload, CheckpointEndPayload, WalPayload};
 use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
@@ -75,15 +74,7 @@ use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, 
 /// scores comes from the sealed by-id row, which is the embedding's only
 /// durable home.
 ///
-/// It takes the shared arena handle and drops it, so the shard's wiring is
-/// unchanged and nothing holds a borrow across an `.await`.
 pub(crate) struct ArenaSpaceVectorSource;
-
-impl ArenaSpaceVectorSource {
-    pub(crate) fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
-        Self
-    }
-}
 
 impl SpaceVectorSource for ArenaSpaceVectorSource {
     /// Always `None`: the arena carries no embedding.
@@ -276,10 +267,8 @@ impl WalRetentionSource for WalDirRetentionSource {
 pub(crate) struct ShardSnapshotSource {
     shard_uuid: [u8; 16],
     snapshots_root: PathBuf,
-    arena_path: PathBuf,
     metadata_path: PathBuf,
     wal_dir: PathBuf,
-    arena: Rc<RefCell<ArenaFile>>,
     wal: Rc<RefCell<Option<Wal>>>,
     metadata: SharedMetadataDb,
     /// Namespace→store resolution: the bundle carries each namespace's
@@ -303,9 +292,7 @@ impl ShardSnapshotSource {
     pub(crate) fn new(
         shard_uuid: [u8; 16],
         snapshots_root: PathBuf,
-        arena_path: PathBuf,
         metadata_path: PathBuf,
-        arena: Rc<RefCell<ArenaFile>>,
         wal: Rc<RefCell<Option<Wal>>>,
         metadata: SharedMetadataDb,
         tenant_stores: brain_planner::executor::context::NamespaceStores,
@@ -328,10 +315,8 @@ impl ShardSnapshotSource {
         Self {
             shard_uuid,
             snapshots_root,
-            arena_path,
             metadata_path,
             wal_dir,
-            arena,
             wal,
             metadata,
             tenant_stores,
@@ -425,14 +410,10 @@ impl SnapshotSource for ShardSnapshotSource {
             }
             self.metadata.note_checkpoint_begin(ckpt_id, started);
 
-            // Step 3: msync arena (sync). Short mutex-style borrow.
-            let arena_capacity_at_checkpoint = {
-                let arena = self.arena.borrow();
-                arena
-                    .msync_all()
-                    .map_err(|e| SnapshotSourceError::Failed(format!("arena msync_all: {e}")))?;
-                arena.capacity_slots()
-            };
+            // Step 3: nothing to msync. Each space's arena is opened by the
+            // operation that writes it and synced as that operation ends
+            // (replay, a hard forget), on this same reactor, so every arena
+            // write before the sampled durable_lsn is already on disk.
 
             // The checkpoint's durable_lsn is the redb-committed
             // watermark, NOT the WAL-appended tail (`target_lsn_hint`).
@@ -452,7 +433,9 @@ impl SnapshotSource for ShardSnapshotSource {
             let end_payload = CheckpointEndPayload {
                 checkpoint_id: ckpt_id,
                 durable_lsn: checkpoint_durable_lsn,
-                arena_capacity: arena_capacity_at_checkpoint,
+                // Informational, and per-space arenas (§2) have no single
+                // capacity; each space's file records its own.
+                arena_capacity: 0,
             };
             let completed_at = now_unix_nanos();
             let end_lsn = {
@@ -491,20 +474,6 @@ impl SnapshotSource for ShardSnapshotSource {
             let dir = self.snapshot_dir(snap_id);
             std::fs::create_dir_all(&dir).map_err(|e| {
                 SnapshotSourceError::Failed(format!("create_dir_all {}: {e}", dir.display()))
-            })?;
-
-            // 5. Reflink arena.bin. The checkpoint-sequence msync has already
-            //    put every reactor-side arena write on disk. This image is a
-            //    derived copy; the bundle's authoritative record of the
-            //    checkpoint's durable_lsn is metadata.redb. The reflink
-            //    (FICLONE) shares blocks copy-on-write where the filesystem
-            //    supports it, falling back to a full copy.
-            let arena_dst = dir.join("arena.bin");
-            brain_storage::reflink_or_copy(&self.arena_path, &arena_dst).map_err(|e| {
-                SnapshotSourceError::Failed(format!(
-                    "reflink arena.bin → {}: {e}",
-                    arena_dst.display()
-                ))
             })?;
 
             // 6. Reflink metadata.redb. Take a read txn first to flush
@@ -550,7 +519,8 @@ impl SnapshotSource for ShardSnapshotSource {
             }
 
             // 6c. Each namespace's `ns.meta`, each space's `rows.redb` and
-            //     each Offloaded space's `archive/`, at their own relative
+            //     `vectors.arena`, and each Offloaded space's `archive/`, at
+            //     their own relative
             //     paths (architecture I2: the snapshot set is rows + arena +
             //     archive, and the archive is authoritative — an Offloaded
             //     space's rows exist nowhere else). A live store is copied
@@ -580,21 +550,43 @@ impl SnapshotSource for ShardSnapshotSource {
                             namespace.raw()
                         ))
                     })?;
+                let shard_root = self
+                    .metadata_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
                 for (ord, store) in spaces {
                     copies.push((
                         space_rel(namespace, ord, brain_storage::ROWS_DB_FILE),
                         store,
                     ));
+                    // The space's arena (§2, I2's snapshot set). Closed
+                    // between the operations that write it, each of which
+                    // runs on this reactor and syncs before it ends.
+                    let arena =
+                        brain_storage::SpacePaths::at(shard_root, namespace, ord).vectors_arena();
+                    if arena.exists() {
+                        let rel =
+                            space_rel(namespace, ord, brain_storage::layout::VECTORS_ARENA_FILE);
+                        let dst = dir.join(&rel);
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                SnapshotSourceError::Failed(format!(
+                                    "mkdir {}: {e}",
+                                    parent.display()
+                                ))
+                            })?;
+                        }
+                        brain_storage::reflink_or_copy(&arena, &dst).map_err(|e| {
+                            SnapshotSourceError::Failed(format!("reflink {rel}: {e}"))
+                        })?;
+                        store_rel_paths.push(rel);
+                    }
                 }
                 // Offloaded spaces: their rows are in the archive store, not
                 // in a store `namespace_spaces` opens. Each object of their
                 // partition is bundled at `archive/<key>`, where restore puts
                 // it back into the archive store.
-                let archive = crate::archive::shard_archive(
-                    self.metadata_path
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new(".")),
-                );
+                let archive = crate::archive::shard_archive(shard_root);
                 for (_, ord) in ordinals {
                     let prefix = crate::archive::partition(namespace.raw(), ord);
                     let keys = crate::archive::ArchiveStore::list(archive.as_ref(), &prefix)
@@ -687,8 +679,7 @@ impl SnapshotSource for ShardSnapshotSource {
             //    segment) with BLAKE3 so restore can verify integrity
             //    before swapping files into the live data dir.
             let mut files = std::collections::BTreeMap::new();
-            for rel in std::iter::once("arena.bin".to_string())
-                .chain(std::iter::once("metadata.redb".to_string()))
+            for rel in std::iter::once("metadata.redb".to_string())
                 .chain(store_rel_paths.iter().cloned())
                 .chain(wal_segment_rel_paths.iter().cloned())
             {
@@ -867,7 +858,6 @@ mod tests {
     use super::*;
     use brain_embed::VECTOR_DIM;
     use brain_metadata::MetadataDb;
-    use brain_storage::arena::ArenaFile;
     use brain_storage::wal::{Wal, WalConfig};
     use glommio::LocalExecutorBuilder;
     use std::sync::Arc;
@@ -996,7 +986,6 @@ mod tests {
     fn wal_segments_are_retired_after_a_runtime_checkpoint() {
         let tmp = TempDir::new().unwrap();
         let snapshots_root = tmp.path().join("snapshots");
-        let arena_path = tmp.path().join("arena.bin");
         let metadata_path = tmp.path().join("metadata.redb");
         let wal_dir = tmp.path().join("wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
@@ -1012,12 +1001,9 @@ mod tests {
         let (doomed, active_segment_seq) = glommio_run({
             let metadata = metadata.clone();
             let snapshots_root = snapshots_root.clone();
-            let arena_path = arena_path.clone();
             let metadata_path = metadata_path.clone();
             let wal_dir = wal_dir.clone();
             move || async move {
-                let arena = ArenaFile::open(&arena_path, uuid, 64).expect("ArenaFile::open");
-                let arena_cell = Rc::new(RefCell::new(arena));
                 let wal = Wal::create_with_config(
                     &wal_dir,
                     uuid,
@@ -1050,9 +1036,7 @@ mod tests {
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root,
-                    arena_path,
                     metadata_path,
-                    arena_cell,
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
@@ -1098,7 +1082,6 @@ mod tests {
         let snapshots_root = tmp.path().join("snapshots");
         // metadata.redb at the root, wal/ as a sibling — the layout
         // ShardSnapshotSource::new derives the WAL dir from.
-        let arena_path = tmp.path().join("arena.bin");
         let md_path = tmp.path().join("metadata.redb");
         let wal_dir = tmp.path().join("wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
@@ -1132,8 +1115,6 @@ mod tests {
             aids_path.is_file(),
             "the aid cache is on disk beside the row store"
         );
-
-        let arena_path_cloned = arena_path.clone();
         let md_path_cloned = md_path.clone();
         let snapshots_root_cloned = snapshots_root.clone();
         let wal_dir_cloned = wal_dir.clone();
@@ -1141,18 +1122,6 @@ mod tests {
         let snap_dir = glommio_run({
             let metadata = metadata.clone();
             move || async move {
-                let mut arena =
-                    ArenaFile::open(&arena_path_cloned, uuid, 8).expect("ArenaFile::open");
-                // Occupy a slot so the arena image isn't all-zero.
-                {
-                    let s = arena.slot_mut(0);
-                    s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
-                    s.metadata.slot_version = 1;
-                    s.refresh_crc();
-                }
-                arena.msync_all().expect("arena msync");
-                let arena_cell = Rc::new(RefCell::new(arena));
-
                 let wal = Wal::create_with_config(&wal_dir_cloned, uuid, WalConfig::default())
                     .await
                     .expect("Wal::create_with_config");
@@ -1161,9 +1130,7 @@ mod tests {
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root_cloned.clone(),
-                    arena_path_cloned,
                     md_path_cloned,
-                    arena_cell,
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
@@ -1192,7 +1159,10 @@ mod tests {
         });
 
         // Bundle assertions (sync, outside the executor).
-        assert!(snap_dir.join("arena.bin").is_file(), "arena.bin present");
+        assert!(
+            !snap_dir.join("arena.bin").exists(),
+            "no shard-wide arena: each space's vectors.arena rides with its rows"
+        );
         assert!(
             snap_dir.join("metadata.redb").is_file(),
             "metadata.redb present"
@@ -1227,7 +1197,7 @@ mod tests {
 
         let manifest =
             SnapshotManifest::read_from(&snap_dir.join(MANIFEST_FILE)).expect("manifest.json");
-        assert!(manifest.files.contains_key("arena.bin"));
+        assert!(!manifest.files.contains_key("arena.bin"));
         assert!(manifest.files.contains_key("metadata.redb"));
         assert!(
             manifest.files.keys().any(|k| k.starts_with("wal/")),
@@ -1294,18 +1264,13 @@ mod tests {
         glommio_run({
             let metadata = metadata.clone();
             let snapshots_root = snapshots_root.clone();
-            let arena_path = arena_path.clone();
             let md_path = md_path.clone();
             move || async move {
-                let arena = ArenaFile::open(&arena_path, uuid, 8).expect("reopen arena");
-                let arena_cell = Rc::new(RefCell::new(arena));
                 let wal_cell = Rc::new(RefCell::new(None));
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root,
-                    arena_path,
                     md_path,
-                    arena_cell,
                     wal_cell,
                     metadata.clone(),
                     test_resolver(&metadata),
@@ -1341,7 +1306,6 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let shard_root = tmp.path().to_path_buf();
-        let arena_path = tmp.path().join("arena.bin");
         let md_path = brain_storage::ShardPaths::at(&shard_root).metadata_db();
         let wal_dir = tmp.path().join("wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
@@ -1400,15 +1364,12 @@ mod tests {
         }
 
         let (snap_dir, durable_lsn) = glommio_run({
-            let arena_path = arena_path.clone();
             let md_path = md_path.clone();
             let snapshots_root = snapshots_root.clone();
             let wal_dir = wal_dir.clone();
             let shard_store = shard_store.clone();
             let resolver = resolver.clone();
             move || async move {
-                let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
-                let arena_cell = Rc::new(RefCell::new(arena));
                 let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
                     .await
                     .expect("Wal::create_with_config");
@@ -1416,9 +1377,7 @@ mod tests {
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root.clone(),
-                    arena_path,
                     md_path,
-                    arena_cell,
                     wal_cell.clone(),
                     shard_store.clone(),
                     resolver,
@@ -1436,14 +1395,6 @@ mod tests {
         });
 
         assert!(durable_lsn > 0, "the checkpoint must advance durable_lsn");
-        let bundled_arena =
-            ArenaFile::open(snap_dir.join("arena.bin"), uuid, 8).expect("open bundled arena");
-        for idx in 0..bundled_arena.capacity_slots() {
-            assert!(
-                !bundled_arena.slot(idx).is_occupied(),
-                "the arena contributed nothing to this checkpoint"
-            );
-        }
 
         assert!(
             snap_dir.join("metadata.redb").exists(),
@@ -1504,7 +1455,6 @@ mod tests {
             for id in [1u64, 2, 3] {
                 std::fs::create_dir_all(snapshots_root.join(format!("{id:020}"))).unwrap();
             }
-            let arena_path = tmp_path.join("arena.bin");
             let md_path = tmp_path.join("metadata.redb");
             let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
             let md = MetadataDb::open(&md_path)
@@ -1513,15 +1463,11 @@ mod tests {
                     brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 ));
             let metadata: SharedMetadataDb = Arc::new(md);
-            let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
-            let arena_cell = Rc::new(RefCell::new(arena));
             let wal_cell = Rc::new(RefCell::new(None));
             let src = ShardSnapshotSource::new(
                 uuid,
                 snapshots_root,
-                arena_path,
                 md_path,
-                arena_cell,
                 wal_cell,
                 metadata.clone(),
                 test_resolver(&metadata),
@@ -1602,14 +1548,11 @@ mod tests {
         let wm = RedbCommittedWatermark::sealed_through(watermark);
 
         {
-            let arena_path = arena_path.clone();
             let md_path = md_path.clone();
             let wal_dir = wal_dir.clone();
             let snap_root = base.join("snapshots");
             let metadata = metadata.clone();
             glommio_run(move || async move {
-                let arena = ArenaFile::open(&arena_path, uuid, 16).expect("ArenaFile::open");
-                let arena_cell = Rc::new(RefCell::new(arena));
                 let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
                     .await
                     .expect("Wal::create_with_config");
@@ -1620,9 +1563,7 @@ mod tests {
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snap_root,
-                    arena_path.clone(),
                     md_path,
-                    arena_cell,
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
@@ -1642,7 +1583,6 @@ mod tests {
     fn crossing_the_total_bound_runs_the_shard_checkpoint() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().to_path_buf();
-        let arena_path = base.join("arena.bin");
         let metadata_path = base.join("metadata.redb");
         let wal_dir = base.join("wal");
         let snapshots_root = base.join("snapshots");
@@ -1664,8 +1604,6 @@ mod tests {
 
         let snapshot_root_for_executor = snapshots_root.clone();
         glommio_run(move || async move {
-            let arena = ArenaFile::open(&arena_path, uuid, 16).expect("ArenaFile::open");
-            let arena_cell = Rc::new(RefCell::new(arena));
             let wal = Wal::create_with_config(&wal_dir, uuid, cfg)
                 .await
                 .expect("Wal::create_with_config");
@@ -1674,9 +1612,7 @@ mod tests {
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 snapshot_root_for_executor,
-                arena_path,
                 metadata_path,
-                arena_cell,
                 wal_cell.clone(),
                 metadata.clone(),
                 test_resolver(&metadata),
@@ -1705,17 +1641,13 @@ mod tests {
             snapshot_dir.join(MANIFEST_FILE).is_file(),
             "crossing the log's total bound must run the shard's checkpoint"
         );
-        assert!(
-            snapshot_dir.join("arena.bin").is_file(),
-            "crossing the log's total bound must write the checkpoint arena"
-        );
+        assert!(!snapshot_dir.join("arena.bin").exists());
     }
 
     #[test]
     fn the_barrier_reports_the_redb_committed_frontier() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().to_path_buf();
-        let arena_path = base.join("arena.bin");
         let metadata_path = base.join("metadata.redb");
         let wal_dir = base.join("wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
@@ -1729,8 +1661,6 @@ mod tests {
         );
         let watermark = RedbCommittedWatermark::sealed_through(3);
         glommio_run(move || async move {
-            let arena = ArenaFile::open(&arena_path, uuid, 16).expect("ArenaFile::open");
-            let arena_cell = Rc::new(RefCell::new(arena));
             let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
                 .await
                 .expect("Wal::create_with_config");
@@ -1738,9 +1668,7 @@ mod tests {
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 base.join("snapshots"),
-                arena_path,
                 metadata_path,
-                arena_cell,
                 wal_cell.clone(),
                 metadata.clone(),
                 test_resolver(&metadata),
@@ -1773,9 +1701,10 @@ mod tests {
 
         // Pass 1 (fresh sink): reads the CHECKPOINT_END record, which
         // carries durable_lsn = watermark.
-        let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
+        let mut arena =
+            brain_storage::arena::ArenaSet::new(arena_path.with_file_name("shard"), uuid, 16, None);
         let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
-        let (report1, _alloc) = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
+        let report1 = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
             .expect("recover pass 1");
         assert_eq!(
             sink.durable_lsn(),
@@ -1793,12 +1722,12 @@ mod tests {
         // Pass 2 (sink seeded with the checkpoint's durable_lsn): proves
         // recovery REPLAYS the WAL-durable-but-redb-uncommitted records
         // rather than skipping them.
-        let mut arena2 = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena 2");
+        let mut arena2 =
+            brain_storage::arena::ArenaSet::new(arena_path.with_file_name("shard"), uuid, 16, None);
         let sink2 = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
         sink2.set_durable_lsn(sink.durable_lsn());
-        let (report2, _alloc2) =
-            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
-                .expect("recover pass 2");
+        let report2 = brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
+            .expect("recover pass 2");
         assert!(
             sink2.applied_everywhere().contains_key(&2),
             "LSN 2 (WAL-durable, redb-uncommitted) must be REPLAYED",
@@ -1824,7 +1753,8 @@ mod tests {
         // clamped to the WAL tail (the CHECKPOINT_BEGIN LSN, 4).
         let (_tmp, wal_dir, uuid, arena_path) = snapshot_with_watermark(3, u64::MAX);
 
-        let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
+        let mut arena =
+            brain_storage::arena::ArenaSet::new(arena_path.with_file_name("shard"), uuid, 16, None);
         let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
         brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink).expect("recover");
         // Three data records (1,2,3) + CHECKPOINT_BEGIN (4); the tail
@@ -1857,9 +1787,10 @@ mod tests {
         let (_tmp, wal_dir, uuid, arena_path) = snapshot_with_watermark(n_data, watermark);
 
         // Pass 1 (fresh sink): CHECKPOINT_END carries durable_lsn = watermark.
-        let mut arena = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena");
+        let mut arena =
+            brain_storage::arena::ArenaSet::new(arena_path.with_file_name("shard"), uuid, 16, None);
         let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
-        let (report1, _alloc) = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
+        let report1 = brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sink)
             .expect("recover pass 1");
         assert_eq!(
             sink.durable_lsn(),
@@ -1875,12 +1806,12 @@ mod tests {
 
         // Pass 2 (sink seeded with the checkpoint's durable_lsn): every
         // uncommitted record is replayed; exactly `watermark` are skipped.
-        let mut arena2 = ArenaFile::open(&arena_path, uuid, 16).expect("reopen arena 2");
+        let mut arena2 =
+            brain_storage::arena::ArenaSet::new(arena_path.with_file_name("shard"), uuid, 16, None);
         let sink2 = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
         sink2.set_durable_lsn(sink.durable_lsn());
-        let (report2, _alloc2) =
-            brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
-                .expect("recover pass 2");
+        let report2 = brain_storage::recovery::recover(&mut arena2, &wal_dir, uuid, &sink2)
+            .expect("recover pass 2");
         for lsn in (watermark + 1)..=n_data {
             assert!(
                 sink2.applied_everywhere().contains_key(&lsn),
@@ -1936,17 +1867,7 @@ mod tests {
     /// Even an occupied metadata slot has no vector region to read.
     #[test]
     fn the_arena_vector_source_returns_no_vector_for_a_live_slot() {
-        let tmp = TempDir::new().unwrap();
-        let arena_path = tmp.path().join("arena.bin");
-        let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-        let mut arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
-        {
-            let s = arena.slot_mut(3);
-            s.metadata.flags = brain_storage::arena::slot::flags::OCCUPIED;
-            s.metadata.slot_version = 1;
-            s.refresh_crc();
-        }
-        let source = ArenaSpaceVectorSource::new(Rc::new(RefCell::new(arena)));
+        let source = ArenaSpaceVectorSource;
         assert!(
             source.vector_at(3, 1).is_none(),
             "the arena holds no embedding, and a zeroed or stale slot read as \

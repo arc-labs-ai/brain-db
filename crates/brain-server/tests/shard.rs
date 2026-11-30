@@ -19,7 +19,7 @@ use tempfile::TempDir;
 // silence the dead-code lint from this binary's perspective.
 use brain_server::shard;
 
-use shard::{spawn_shard, ShardError, ShardHandle, ShardSpawnConfig};
+use shard::{spawn_shard, ShardHandle, ShardSpawnConfig};
 
 /// File-local stub: the substrate tests in this file don't exercise
 /// embedding quality. The real dispatcher is built in production by
@@ -105,7 +105,10 @@ async fn arena_first_spawn_creates_files() {
 
     let shard_dir = dir.path().join("0");
     assert!(shard_dir.is_dir(), "shard dir created at {shard_dir:?}");
-    assert!(shard_dir.join("arena.bin").is_file(), "arena.bin present");
+    assert!(
+        !shard_dir.join("arena.bin").exists(),
+        "no shard-wide arena: each space's vectors.arena lives in its space (§2)"
+    );
     assert!(shard_dir.join("shard.uuid").is_file(), "shard.uuid present");
     let uuid_bytes = std::fs::read(shard_dir.join("shard.uuid")).unwrap();
     assert_eq!(uuid_bytes.len(), 16);
@@ -141,52 +144,63 @@ async fn rebuild_index_dispatches_each_target() {
         .expect("join");
 }
 
+/// §2/§3: each space has its own `vectors.arena`, and a slot is an offset
+/// into its space's own arena. Two spaces' memories at the SAME slot number
+/// replay into two files, independently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn arena_alloc_returns_sequential_indices() {
+async fn each_space_replays_into_its_own_arena() {
     let dir = TempDir::new().unwrap();
-    let (handle, joiner) = spawn_shard(
-        0,
-        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
-    )
-    .expect("spawn");
-    let a = handle.alloc_slot().await.expect("alloc 1");
-    let b = handle.alloc_slot().await.expect("alloc 2");
-    let c = handle.alloc_slot().await.expect("alloc 3");
-    // A fresh arena hands out slots 0, 1, 2 in order.
-    assert_eq!(a.0, 0);
-    assert_eq!(b.0, 1);
-    assert_eq!(c.0, 2);
-    // A fresh slot carries version 1.
-    assert_eq!(a.1, 1);
-    assert_eq!(b.1, 1);
-    assert_eq!(c.1, 1);
-    drop(handle);
-    tokio::task::spawn_blocking(move || joiner.join())
-        .await
-        .expect("blocking join")
-        .expect("join");
+    let ns = register_tenant(dir.path());
+    let in_space =
+        |ord: u16, byte: u8| encode_record_at(ns, MemoryId::pack_in(ns.raw(), ord, 5, 1), byte);
+    for round in 0..2 {
+        let (handle, joiner) = spawn_shard(
+            0,
+            ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+        )
+        .expect("spawn");
+        if round == 0 {
+            handle.append_wal_record(in_space(7, 1)).await.unwrap();
+            handle.append_wal_record(in_space(8, 2)).await.unwrap();
+        }
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .expect("blocking join")
+            .expect("join");
+    }
+    let shard_dir = dir.path().join("0");
+    let uuid = read_shard_uuid(&shard_dir);
+    for ord in [7u16, 8] {
+        let path = shard_dir.join(format!("ns/{}/{ord}/vectors.arena", ns.raw()));
+        let arena = brain_storage::arena::ArenaFile::open(&path, uuid, 16)
+            .unwrap_or_else(|e| panic!("space {ord} has its own arena: {e}"));
+        assert!(
+            arena.slot(5).is_occupied(),
+            "slot 5 of space {ord} is occupied in that space's arena"
+        );
+    }
+    assert!(!shard_dir.join("arena.bin").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arena_uuid_persists_across_restarts() {
     let dir = TempDir::new().unwrap();
-    let arena_path = dir.path().join("0").join("arena.bin");
     let uuid_path = dir.path().join("0").join("shard.uuid");
 
-    let (uuid_before, arena_len_before) = {
+    let uuid_before = {
         let (handle, joiner) = spawn_shard(
             0,
             ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
         )
         .expect("spawn 1st");
         let u = std::fs::read(&uuid_path).unwrap();
-        let len = std::fs::metadata(&arena_path).unwrap().len();
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
             .expect("blocking 1")
             .expect("join 1");
-        (u, len)
+        u
     };
     // Re-spawn on the same dir.
     {
@@ -197,11 +211,6 @@ async fn arena_uuid_persists_across_restarts() {
         .expect("spawn 2nd");
         let uuid_after = std::fs::read(&uuid_path).unwrap();
         assert_eq!(uuid_before, uuid_after, "UUID must persist across restarts");
-        let arena_len_after = std::fs::metadata(&arena_path).unwrap().len();
-        assert_eq!(
-            arena_len_before, arena_len_after,
-            "arena.bin size must persist (capacity unchanged)"
-        );
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
@@ -269,8 +278,8 @@ async fn shard_uuid_mismatch_errors_on_reopen() {
         .expect("blocking")
         .expect("join");
 
-    // Corrupt shard.uuid with a different value while arena.bin still
-    // carries the original.
+    // Corrupt shard.uuid with a different value while the WAL segment the
+    // first spawn wrote still carries the original.
     let uuid_path = dir.path().join("0").join("shard.uuid");
     std::fs::write(&uuid_path, [0u8; 16]).unwrap();
 
@@ -279,19 +288,15 @@ async fn shard_uuid_mismatch_errors_on_reopen() {
         ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
     ) {
         Ok(_) => panic!("expected mismatch error"),
-        Err(ShardError::ArenaOpen(e)) => {
-            // Either ShardUuidMismatch (the spec-shaped case) or one of
-            // the surrounding header errors — both are acceptable signals
-            // that we refused the mismatched UUID file.
-            let msg = e.to_string();
+        Err(e) => {
+            // The WAL's segment header names the shard it belongs to, so
+            // recovery refuses a log written under another UUID.
+            let msg = format!("{e:?}").to_lowercase();
             assert!(
-                msg.contains("shard_uuid mismatch")
-                    || msg.contains("header")
-                    || msg.contains("UUID"),
-                "expected uuid-mismatch-shaped error, got: {msg}"
+                msg.contains("uuid") || msg.contains("header"),
+                "expected uuid-mismatch-shaped error, got: {e:?}"
             );
         }
-        Err(other) => panic!("expected ArenaOpen error, got: {other:?}"),
     }
 }
 
@@ -310,7 +315,7 @@ async fn data_dir_under_nested_path() {
         .await
         .expect("blocking join")
         .expect("join");
-    assert!(nested.join("7").join("arena.bin").is_file());
+    assert!(nested.join("7").join("shard.uuid").is_file());
 }
 
 // ---------------------------------------------------------------------------
@@ -363,18 +368,26 @@ fn register_tenant(data_dir: &std::path::Path) -> brain_core::NamespaceId {
 /// because replay refuses a record whose two statements disagree. `byte` only
 /// varies the record's other fields.
 fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> WalRecord {
+    encode_record_at(namespace, MemoryId::pack(namespace.raw(), slot, 1), byte)
+}
+
+fn encode_record_at(
+    namespace: brain_core::NamespaceId,
+    memory_id: MemoryId,
+    byte: u8,
+) -> WalRecord {
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
     let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
         Some(&keys as &dyn brain_metadata::SubjectDataKeys),
         brain_metadata::RowScope::new(namespace, SpaceId::from([byte; 16])),
-        MemoryId::pack(namespace.raw(), slot, 1),
+        memory_id,
         None,
-        &format!("memory {slot}"),
+        &format!("memory {byte}"),
         &vec![0.0f32; brain_core::VECTOR_DIM],
     )
     .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {
-        memory_id: MemoryId::pack(namespace.raw(), slot, 1),
+        memory_id,
         request_id: RequestId::from([byte; 16]),
         space_id: SpaceId::from([byte; 16]),
         namespace_id: namespace,

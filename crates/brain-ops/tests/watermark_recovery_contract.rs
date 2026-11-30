@@ -14,7 +14,7 @@ use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceI
 use brain_embed::VECTOR_DIM;
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::RedbCommittedWatermark;
-use brain_storage::arena::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord};
 
@@ -115,13 +115,13 @@ fn recovery_replays_records_the_frontier_has_not_claimed() {
     watermark.reserve(lsns[2], lsns[3]);
     watermark.commit(lsns[2], lsns[3]);
 
-    let mut arena = ArenaFile::open(dir.path().join("arena.bin"), SHARD_UUID, 16).unwrap();
+    let mut arena = ArenaSet::new(dir.path().join("shard"), SHARD_UUID, 16, None);
     // The fixture's records name the system namespace, so that is the one tenant
     // the router registers; every other namespace is refused. The durable point
     // is shard-level, so it is seeded on the shard sink the router owns.
     let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
     sink.set_durable_lsn(watermark.load());
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
+    let report = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
 
     assert_eq!(
         report.records_skipped, 0,
@@ -152,13 +152,13 @@ fn recovery_skips_records_the_frontier_has_claimed() {
     watermark.commit(lsns[0], lsns[1]);
     assert_eq!(watermark.load(), lsns[3]);
 
-    let mut arena = ArenaFile::open(dir.path().join("arena.bin"), SHARD_UUID, 16).unwrap();
+    let mut arena = ArenaSet::new(dir.path().join("shard"), SHARD_UUID, 16, None);
     // The fixture's records name the system namespace, so that is the one tenant
     // the router registers; every other namespace is refused. The durable point
     // is shard-level, so it is seeded on the shard sink the router owns.
     let sink = RoutedInMemorySinks::for_namespace(brain_core::NamespaceId::SYSTEM.raw());
     sink.set_durable_lsn(watermark.load());
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
+    let report = recover(&mut arena, &wal_dir, SHARD_UUID, &sink).unwrap();
 
     assert_eq!(report.records_replayed, 0);
     assert_eq!(report.records_skipped, 4);

@@ -39,9 +39,12 @@
 //! namespace that simply has no rows yet, and that is exactly the distinction
 //! that decides whether a replay overwrites live data.
 //!
-//! The arena is NOT routed. One arena file per shard, one slot cursor above
-//! every slot the shard ever assigned, so a slot index means the same thing in
-//! every namespace on the shard.
+//! The arena is routed too: each space has its own `vectors.arena` (§2), and
+//! a record's slot is written into the arena of the space its memory id
+//! names. A record deferred to its space's activation leaves that space's
+//! arena untouched until [`replay_space`] applies it; its slot is never
+//! reissued meanwhile, because slot numbers come from the space's own cursor
+//! in its row store, which the reservation committed before the append.
 //!
 //! The driver:
 //!
@@ -51,9 +54,8 @@
 //! 4. Maintains a TXN buffer: records between
 //!    `TXN_BEGIN` and the matching `TXN_COMMIT` are queued; `COMMIT`
 //!    flushes them; `ABORT` or end-of-WAL with no commit discards them.
-//! 5. For each applied record, writes the slot's METADATA to the arena — no
-//!    payload, see below — and calls `sink.apply`.
-//! 6. Rebuilds the slot allocator from the post-replay arena.
+//! 5. For each applied record, writes the slot's METADATA to its space's
+//!    arena — no payload, see below — and calls `sink.apply`.
 //!
 //! ## The arena holds no payload
 //!
@@ -69,7 +71,7 @@
 //! false. A replayed memory's embedding is read from the sealed by-id row in
 //! the metadata store, which is where every index rebuild reads it.
 //!
-//! Returns a [`RecoveryReport`] and the rebuilt [`SlotAllocator`].
+//! Returns a [`RecoveryReport`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -78,8 +80,8 @@ use std::sync::{Arc, Mutex};
 
 use brain_core::{NamespaceId, TxnId};
 
-use crate::arena::allocator::SlotAllocator;
 use crate::arena::file::{ArenaFile, ArenaGrowError};
+use crate::arena::set::{ArenaSet, ArenaSetError};
 use crate::arena::slot::flags;
 use crate::wal::kinds::WalRecordKind;
 use crate::wal::payload::{
@@ -560,6 +562,13 @@ pub enum RecoveryError {
         source: WalPayloadError,
     },
 
+    #[error("the arena of the space LSN {lsn} names would not open: {source}")]
+    Arena {
+        lsn: u64,
+        #[source]
+        source: ArenaSetError,
+    },
+
     #[error("failed to grow arena to fit slot {idx} at LSN {lsn}: {source}")]
     ArenaGrow {
         idx: u64,
@@ -683,15 +692,15 @@ pub struct WalHoleDiscard {
 // recover().
 // ---------------------------------------------------------------------------
 
-/// Replay every WAL record under `wal_dir` onto `arena` and, per record, onto
-/// the store in `sinks` that owns that record's namespace, then rebuild the
-/// slot allocator. See the module docs for the full algorithm.
+/// Replay every WAL record under `wal_dir` onto its space's arena in
+/// `arenas` and, per record, onto the store in `sinks` that owns it. See the
+/// module docs for the full algorithm.
 pub fn recover(
-    arena: &mut ArenaFile,
+    arenas: &mut ArenaSet,
     wal_dir: &Path,
     shard_uuid: [u8; 16],
     sinks: &dyn RecoverySinks,
-) -> Result<(RecoveryReport, SlotAllocator), RecoveryError> {
+) -> Result<RecoveryReport, RecoveryError> {
     let durable_lsn = sinks.durable_lsn();
     let min_pending = sinks.min_pending_lsn();
     let mut reader = WalReader::open(wal_dir, shard_uuid)?;
@@ -826,7 +835,7 @@ pub fn recover(
                     active_txn_expected = 0;
                     for (b_record, b_payload) in &buffered {
                         match apply(
-                            arena,
+                            arenas,
                             sinks,
                             b_record,
                             b_payload,
@@ -900,7 +909,7 @@ pub fn recover(
                     // until we see the matching commit.
                 }
                 _ => {
-                    match apply(arena, sinks, &record, &payload, durable_lsn, &mut deferred)? {
+                    match apply(arenas, sinks, &record, &payload, durable_lsn, &mut deferred)? {
                         Applied::Yes => records_replayed += 1,
                         Applied::No => records_skipped += 1,
                     }
@@ -965,19 +974,15 @@ pub fn recover(
         },
     );
 
-    let allocator = SlotAllocator::rebuild_from_arena(arena);
-    Ok((
-        RecoveryReport {
-            records_replayed,
-            records_skipped,
-            records_discarded,
-            next_lsn,
-            tail,
-            hole_discard,
-            deferred,
-        },
-        allocator,
-    ))
+    Ok(RecoveryReport {
+        records_replayed,
+        records_skipped,
+        records_discarded,
+        next_lsn,
+        tail,
+        hole_discard,
+        deferred,
+    })
 }
 
 /// Advance the durably-good tail to the record the reader just yielded.
@@ -1007,7 +1012,7 @@ enum Applied {
 }
 
 fn apply(
-    arena: &mut ArenaFile,
+    arenas: &mut ArenaSet,
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
     payload: &WalPayload,
@@ -1015,17 +1020,14 @@ fn apply(
     deferred: &mut BTreeMap<(NamespaceId, brain_core::SpaceId), u64>,
 ) -> Result<Applied, RecoveryError> {
     let lsn = record.lsn.raw();
-    // The arena is shard-wide: every record above the checkpoint reaches it,
-    // deferred or not, so the slot allocator never hands out a deferred
-    // memory's slot.
-    if lsn > durable_lsn {
-        apply_to_arena(arena, record, payload)?;
-    }
     // The store is chosen before the apply, and a record that names no store
     // this shard owns stops the boot here rather than landing anywhere.
     let sink = match record_scope(sinks, lsn, payload)? {
         None if lsn <= durable_lsn => return Ok(Applied::No),
-        None => sinks.shard_sink(),
+        None => {
+            apply_to_arena(arenas, record, payload)?;
+            sinks.shard_sink()
+        }
         Some(scope) => match sinks
             .disposition(scope, lsn, durable_lsn)
             .map_err(|source| RecoveryError::Routing { lsn, source })?
@@ -1035,9 +1037,14 @@ fn apply(
                 deferred.entry((namespace, space)).or_insert(lsn);
                 return Ok(Applied::No);
             }
-            Disposition::Replay => sinks
-                .scope_sink(scope)
-                .map_err(|source| RecoveryError::Routing { lsn, source })?,
+            // A space's arena advances with its store: a deferred record
+            // reaches neither until the space's own replay.
+            Disposition::Replay => {
+                apply_to_arena(arenas, record, payload)?;
+                sinks
+                    .scope_sink(scope)
+                    .map_err(|source| RecoveryError::Routing { lsn, source })?
+            }
         },
     };
     sink.apply(lsn, record.timestamp_ns, payload)
@@ -1140,8 +1147,8 @@ fn record_scope(
 }
 
 /// Replay one space's deferred records (§4b): every record from `from_lsn`
-/// on whose scope `sinks` resolves into the space `admits`, applied through
-/// the same store routing a boot uses. Transactions are honoured — a member
+/// on whose scope `sinks` resolves into the space `admits`, applied to the
+/// space's arena in `arenas` and through the same store routing a boot uses. Transactions are honoured — a member
 /// applies only once its commit is read — and a torn tail on the active
 /// segment ends the read, as it does at boot. Returns the records applied.
 ///
@@ -1151,6 +1158,7 @@ fn record_scope(
 /// # Errors
 /// A WAL read, decode, routing or store failure.
 pub fn replay_space(
+    arenas: &mut ArenaSet,
     wal_dir: &Path,
     shard_uuid: [u8; 16],
     sinks: &dyn RecoverySinks,
@@ -1169,6 +1177,7 @@ pub fn replay_space(
         if !admits(scope) {
             return Ok(());
         }
+        apply_to_arena(arenas, record, payload)?;
         sinks
             .scope_sink(scope)
             .map_err(|source| RecoveryError::Routing { lsn, source })?
@@ -1216,16 +1225,23 @@ pub fn replay_space(
 }
 
 fn apply_to_arena(
-    arena: &mut ArenaFile,
+    arenas: &mut ArenaSet,
     record: &WalRecord,
     payload: &WalPayload,
 ) -> Result<(), RecoveryError> {
+    let lsn = record.lsn.raw();
     match payload {
-        WalPayload::Encode(p) => write_encoded_slot(arena, record, p),
-        WalPayload::Forget(p) => mark_slot_tombstoned(arena, record, p),
-        WalPayload::Reclaim(p) => reclaim_slot(arena, record, p),
-        WalPayload::Consolidate(p) => write_consolidated_slot(arena, record, p),
-        WalPayload::MigrateEmbedding(p) => update_slot_embedding_fingerprint(arena, record, p),
+        WalPayload::Encode(p) => write_encoded_slot(space_arena(arenas, p.memory_id, lsn)?, record, p),
+        WalPayload::Forget(p) => {
+            mark_slot_tombstoned(space_arena(arenas, p.memory_id, lsn)?, record, p)
+        }
+        WalPayload::Reclaim(p) => reclaim_slot(space_arena(arenas, p.memory_id, lsn)?, record, p),
+        WalPayload::Consolidate(p) => {
+            write_consolidated_slot(space_arena(arenas, p.new_memory_id, lsn)?, record, p)
+        }
+        WalPayload::MigrateEmbedding(p) => {
+            update_slot_embedding_fingerprint(space_arena(arenas, p.memory_id, lsn)?, record, p)
+        }
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
         | WalPayload::Unlink(_)
@@ -1260,6 +1276,17 @@ fn apply_to_arena(
 /// sealed, and the arena is inside the snapshot set, so a decrypted copy here
 /// would put a plaintext payload in every snapshot of every Active space. The
 /// embedding's durable home is the sealed by-id row in the metadata store.
+/// The arena of the space `id` lives in.
+fn space_arena(
+    arenas: &mut ArenaSet,
+    id: brain_core::MemoryId,
+    lsn: u64,
+) -> Result<&mut ArenaFile, RecoveryError> {
+    arenas
+        .for_memory(id)
+        .map_err(|source| RecoveryError::Arena { lsn, source })
+}
+
 fn write_encoded_slot(
     arena: &mut ArenaFile,
     record: &WalRecord,
@@ -1444,8 +1471,22 @@ mod tests {
         b.into()
     }
 
-    fn fresh_arena(dir: &tempfile::TempDir, capacity: u64) -> ArenaFile {
-        ArenaFile::open(dir.path().join("arena.bin"), uuid(1), capacity).unwrap()
+    /// One arena file, for the tests that drive an arena helper directly.
+    fn fresh_file(dir: &tempfile::TempDir, capacity: u64) -> ArenaFile {
+        ArenaFile::open(dir.path().join("vectors.arena"), uuid(1), capacity).unwrap()
+    }
+
+    /// The per-space arenas a replay writes, under the test directory.
+    fn fresh_arena(dir: &tempfile::TempDir, capacity: u64) -> ArenaSet {
+        ArenaSet::new(dir.path().join("shard"), uuid(1), capacity, None)
+    }
+
+    /// The arena of the fixture tenant's space 0, where `MemoryId::pack` puts
+    /// every fixture memory.
+    fn fixture_arena(arenas: &mut ArenaSet) -> &mut ArenaFile {
+        arenas
+            .space(NamespaceId::from(FIXTURE_NAMESPACE), 0)
+            .unwrap()
     }
 
     fn fresh_wal_dir(parent: &tempfile::TempDir) -> PathBuf {
@@ -1710,7 +1751,7 @@ mod tests {
         // Empty WAL dir → WalReader will see 0 segments.
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(report.records_discarded, 0);
@@ -1812,7 +1853,7 @@ mod tests {
             deferred_space: Some(brain_core::SpaceId::from(a)),
             pending: None,
         };
-        let (report, alloc) = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
         assert_eq!(report.records_replayed, 1);
         assert_eq!(
             sinks.inner.applied().keys().copied().collect::<Vec<_>>(),
@@ -1829,10 +1870,9 @@ mod tests {
             )])
         );
         assert_eq!(report.next_lsn, 4);
-        let _ = alloc;
 
         // Activation: only the deferred space's records, from its first LSN.
-        let applied = replay_space(&wal_dir, uuid(1), &sinks.inner, 1, &|scope| {
+        let applied = replay_space(&mut arena, &wal_dir, uuid(1), &sinks.inner, 1, &|scope| {
             scope
                 == RecordScope::Space(
                     NamespaceId::from(FIXTURE_NAMESPACE),
@@ -1868,7 +1908,7 @@ mod tests {
             deferred_space: None,
             pending: Some((brain_core::SpaceId::from(a), 1)),
         };
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
         assert_eq!(report.records_replayed, 2);
         assert_eq!(
             sinks.inner.applied().keys().copied().collect::<Vec<_>>(),
@@ -1891,7 +1931,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::with_durable_lsn(100);
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_skipped, 10);
         assert!(sink.applied().is_empty());
@@ -1915,7 +1955,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 32);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(report.records_replayed, 12);
         let tail = report.tail.unwrap();
@@ -1960,21 +2000,19 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 64);
         let sink = Sinks::new();
-        let (report, alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 20);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(report.next_lsn, 21);
         assert_eq!(sink.applied().len(), 20);
 
-        // Every targeted slot is OCCUPIED with version 1; allocator's
-        // next_fresh advances past the last slot we wrote (slot 19).
+        // Every targeted slot is OCCUPIED with version 1.
         for slot in 0..20u64 {
-            let s = arena.slot(slot);
+            let s = fixture_arena(&mut arena).slot(slot);
             assert!(s.is_occupied(), "slot {slot} should be occupied");
             assert_eq!(s.metadata.slot_version, 1);
             assert!(s.is_valid());
         }
-        assert!(alloc.next_fresh() >= 20);
     }
 
     /// A hard FORGET stamps the slot and has no plaintext to wipe.
@@ -1993,7 +2031,7 @@ mod tests {
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
-        let s = arena.slot(0);
+        let s = fixture_arena(&mut arena).slot(0);
         assert!(s.is_tombstoned(), "hard forget tombstones the slot");
         assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
         assert_eq!(core::mem::size_of_val(s), 64, "slot holds metadata only");
@@ -2012,7 +2050,7 @@ mod tests {
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
-        let s = arena.slot(0);
+        let s = fixture_arena(&mut arena).slot(0);
         assert!(s.is_tombstoned());
         assert!(
             !s.is_hard_forgotten(),
@@ -2031,21 +2069,18 @@ mod tests {
         // First pass.
         let mut arena = fresh_arena(&dir, 32);
         let sink = Sinks::new();
-        let (report1, alloc1) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report1 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let applied1: Vec<u64> = sink.applied().keys().copied().collect();
-        let next_fresh1 = alloc1.next_fresh();
         drop(arena);
 
         // Second pass on a fresh arena + sink.
         let mut arena = fresh_arena(&dir, 32);
         let sink = Sinks::new();
-        let (report2, alloc2) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report2 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         let applied2: Vec<u64> = sink.applied().keys().copied().collect();
-        let next_fresh2 = alloc2.next_fresh();
 
         assert_eq!(report1, report2);
         assert_eq!(applied1, applied2);
-        assert_eq!(next_fresh1, next_fresh2);
     }
 
     // ----- Torn tail ----------------------------------------------------
@@ -2069,7 +2104,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 32);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         // Last record was torn; 9 surviving records were applied.
         assert_eq!(report.records_replayed, 9);
         assert_eq!(report.next_lsn, 10);
@@ -2092,7 +2127,7 @@ mod tests {
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-        let s = arena.slot(7);
+        let s = fixture_arena(&mut arena).slot(7);
         assert!(s.is_valid());
         assert!(s.is_occupied());
         assert_eq!(s.metadata.slot_version, 1);
@@ -2114,7 +2149,7 @@ mod tests {
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
-        let s = arena.slot(2);
+        let s = fixture_arena(&mut arena).slot(2);
         let as_bytes = bytemuck::bytes_of(s);
         assert_eq!(as_bytes.len(), 64);
         assert!(
@@ -2132,7 +2167,7 @@ mod tests {
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-        let s = arena.slot(3);
+        let s = fixture_arena(&mut arena).slot(3);
         // "active but tombstoned" — both bits set.
         assert!(s.is_occupied(), "OCCUPIED stays set through soft FORGET");
         assert!(s.is_tombstoned());
@@ -2155,7 +2190,7 @@ mod tests {
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
         recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-        let s = arena.slot(5);
+        let s = fixture_arena(&mut arena).slot(5);
         assert!(!s.is_occupied());
         assert!(!s.is_tombstoned());
         assert_eq!(s.metadata.slot_version, 2);
@@ -2165,7 +2200,7 @@ mod tests {
     #[test]
     fn replayed_reclaim_preserves_a_newer_occupant_and_never_lowers_its_version() {
         let dir = tempfile::tempdir().unwrap();
-        let mut arena = fresh_arena(&dir, 16);
+        let mut arena = fresh_file(&dir, 16);
         let slot = arena.slot_mut(5);
         slot.metadata.slot_version = 9;
         slot.metadata.flags = flags::OCCUPIED;
@@ -2186,7 +2221,7 @@ mod tests {
     #[test]
     fn malformed_reclaim_is_rejected_before_changing_the_arena() {
         let dir = tempfile::tempdir().unwrap();
-        let mut arena = fresh_arena(&dir, 16);
+        let mut arena = fresh_file(&dir, 16);
         let record = reclaim_record(5, 1, 2);
         let mut payload = ReclaimPayload {
             slot_id: 5,
@@ -2236,14 +2271,14 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         // All 5 records (begin, r1, r2, r3, commit) are "replayed".
         assert_eq!(report.records_replayed, 5);
         assert_eq!(report.records_discarded, 0);
         // The 3 encode records' slots are occupied.
         for slot in 1..=3u64 {
             assert!(
-                arena.slot(slot).is_occupied(),
+                fixture_arena(&mut arena).slot(slot).is_occupied(),
                 "slot {slot} should be occupied"
             );
         }
@@ -2273,12 +2308,12 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 0);
         assert_eq!(report.records_discarded, 3);
         // The encode records inside the (uncommitted) txn were NOT applied.
-        assert!(!arena.slot(1).is_occupied());
-        assert!(!arena.slot(2).is_occupied());
+        assert!(!fixture_arena(&mut arena).slot(1).is_occupied());
+        assert!(!fixture_arena(&mut arena).slot(2).is_occupied());
         assert!(sink.applied().is_empty());
     }
 
@@ -2308,19 +2343,19 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(report.records_replayed, 1);
         // Grew by doubling from 16 until slot 9999 (needs capacity ≥ 10000)
         // was addressable: 16 → … → 16384.
         assert!(
-            arena.capacity_slots() >= 10000,
+            fixture_arena(&mut arena).capacity_slots() >= 10000,
             "arena should have grown to fit slot 9999, got {}",
-            arena.capacity_slots()
+            fixture_arena(&mut arena).capacity_slots()
         );
-        assert_eq!(arena.capacity_slots(), 16384);
+        assert_eq!(fixture_arena(&mut arena).capacity_slots(), 16384);
         // The replayed slot is live with the right version.
-        let slot = arena.slot(9999);
+        let slot = fixture_arena(&mut arena).slot(9999);
         assert_eq!(slot.metadata.flags & flags::OCCUPIED, flags::OCCUPIED);
         assert_eq!(slot.metadata.slot_version, 1);
     }
@@ -2370,7 +2405,7 @@ mod tests {
         // routes to the shard store by nature.
         sink.with_phase_body(vec![0xDE, 0xAD, 0xBE, 0xEF], FIXTURE_NAMESPACE);
         sink.with_phase_body(Vec::new(), FIXTURE_NAMESPACE);
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         // All 6 records counted as replayed (typed-graph no-ops still
         // advance the LSN watermark).
@@ -2380,7 +2415,7 @@ mod tests {
 
         // Substrate slots 0/1/2 are populated by the Encode records.
         for slot in 0..3u64 {
-            let s = arena.slot(slot);
+            let s = fixture_arena(&mut arena).slot(slot);
             assert!(s.is_occupied(), "slot {slot} should be occupied");
             assert_eq!(s.metadata.slot_version, 1);
         }
@@ -2441,7 +2476,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
 
         assert_eq!(
             report.records_replayed, 2,
@@ -2456,7 +2491,7 @@ mod tests {
         // Substrate slots 0/1 populated normally; the flagged record
         // never reached the sink.
         for slot in 0..2u64 {
-            let s = arena.slot(slot);
+            let s = fixture_arena(&mut arena).slot(slot);
             assert!(s.is_occupied(), "slot {slot} should be occupied");
         }
         let applied = sink.applied();
@@ -2513,7 +2548,7 @@ mod tests {
         // Recover #1: 9 good, torn record dropped.
         let mut arena = fresh_arena(&dir, 64);
         let sink = Sinks::new();
-        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report1 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 9);
         assert_eq!(report1.next_lsn, 10);
         let tail1 = report1.tail.unwrap();
@@ -2545,7 +2580,7 @@ mod tests {
         // Recover #2 on a fresh arena.
         let mut arena2 = fresh_arena(&dir, 64);
         let sink2 = Sinks::new();
-        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
+        let report2 = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
 
         // BUG 1 regression: all 14 records (9 original + 5 post-reopen)
         // replay. The old code buried the torn bytes and a second recovery
@@ -2556,11 +2591,20 @@ mod tests {
         // No divergence: slots 0..=8 and 10..=14 occupied; the torn slot 9
         // never came back.
         for slot in 0..9u64 {
-            assert!(arena2.slot(slot).is_occupied(), "slot {slot} lost");
+            assert!(
+                fixture_arena(&mut arena2).slot(slot).is_occupied(),
+                "slot {slot} lost"
+            );
         }
-        assert!(!arena2.slot(9).is_occupied(), "torn slot 9 resurrected");
+        assert!(
+            !fixture_arena(&mut arena2).slot(9).is_occupied(),
+            "torn slot 9 resurrected"
+        );
         for slot in 10..15u64 {
-            assert!(arena2.slot(slot).is_occupied(), "new slot {slot} lost");
+            assert!(
+                fixture_arena(&mut arena2).slot(slot).is_occupied(),
+                "new slot {slot} lost"
+            );
         }
 
         // No LSN reuse: contiguous 1..=14 on disk.
@@ -2591,13 +2635,13 @@ mod tests {
         // discarded; tail lands after LSN 1, before the begin.
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report1, _a) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report1 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 1);
         assert_eq!(report1.records_discarded, 3);
         assert_eq!(report1.next_lsn, 2, "resume before the dangling begin");
-        assert!(arena.slot(0).is_occupied());
-        assert!(!arena.slot(1).is_occupied());
-        assert!(!arena.slot(2).is_occupied());
+        assert!(fixture_arena(&mut arena).slot(0).is_occupied());
+        assert!(!fixture_arena(&mut arena).slot(1).is_occupied());
+        assert!(!fixture_arena(&mut arena).slot(2).is_occupied());
 
         // Reopen: truncate away the dangling prefix, append 2 real
         // committed encodes (LSN 2,3 / slots 1,2), shut down.
@@ -2625,12 +2669,15 @@ mod tests {
         // discarded them at EOL).
         let mut arena2 = fresh_arena(&dir, 16);
         let sink2 = Sinks::new();
-        let (report2, _a2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
+        let report2 = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 3, "committed records lost");
         assert_eq!(report2.records_discarded, 0, "no dangling txn remains");
         assert_eq!(report2.next_lsn, 4);
         for slot in 0..3u64 {
-            assert!(arena2.slot(slot).is_occupied(), "slot {slot} lost");
+            assert!(
+                fixture_arena(&mut arena2).slot(slot).is_occupied(),
+                "slot {slot} lost"
+            );
         }
         let reader = WalReader::open(&wal_dir, uuid(1)).unwrap();
         let lsns: Vec<u64> = reader.map(|r| r.unwrap().lsn.raw()).collect();
@@ -2653,7 +2700,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 3);
         assert_eq!(report.next_lsn, 4);
         assert_eq!(
@@ -2693,7 +2740,7 @@ mod tests {
 
         let mut arena2 = fresh_arena(&dir, 16);
         let sink2 = Sinks::new();
-        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
+        let report2 = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 5);
         let reader = WalReader::open(&wal_dir, uuid(1)).unwrap();
         let lsns: Vec<_> = reader.map(|record| record.unwrap().lsn.raw()).collect();
@@ -2780,7 +2827,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report1, _alloc1) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report1 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 1);
         assert_eq!(report1.records_discarded, 3);
         assert_eq!(report1.next_lsn, 2);
@@ -2805,7 +2852,7 @@ mod tests {
 
         let mut arena2 = fresh_arena(&dir, 16);
         let sink2 = Sinks::new();
-        let (report2, _alloc2) = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
+        let report2 = recover(&mut arena2, &wal_dir, uuid(1), &sink2).unwrap();
         assert_eq!(report2.records_replayed, 3);
         assert_eq!(report2.records_discarded, 0);
         assert_eq!(report2.next_lsn, 4);
@@ -2867,7 +2914,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 2);
 
         let tenant = sink.tenant().applied();
@@ -2992,7 +3039,7 @@ mod tests {
 
         let mut arena = fresh_arena(&dir, 16);
         let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_replayed, 1, "the boot completes");
         assert_eq!(
             sink.tenant().applied().len(),
@@ -3027,7 +3074,7 @@ mod tests {
         // The middle record's payload is the one that will not open.
         sink.tenant().refuse_payload_at_lsn(2);
 
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(
             report.records_replayed, 3,
             "the boot completes: a payload that will not open is one record's \

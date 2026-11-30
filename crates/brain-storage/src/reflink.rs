@@ -1,7 +1,8 @@
 //! Copy-on-write file cloning via the Linux `FICLONE` ioctl, with a
 //! full-copy fallback.
 //!
-//! Snapshots clone `arena.bin`, `metadata.redb`, and each WAL segment.
+//! Snapshots clone each space's `rows.redb` and `vectors.arena`, the
+//! shard's `metadata.redb`, and each WAL segment.
 //! On reflink-capable filesystems (btrfs, xfs with `reflink=1`) the
 //! clone shares disk blocks copy-on-write — a multi-gigabyte arena is
 //! captured in milliseconds with no extra space until one side is

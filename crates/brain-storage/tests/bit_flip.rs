@@ -28,7 +28,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId, VECTOR_DIM};
-use brain_storage::arena::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord, WAL_SEGMENT_HEADER_LEN};
 
@@ -107,10 +107,6 @@ fn gen_record(slot: u64) -> WalRecord {
     )
 }
 
-fn pre_create_arena(arena_path: &Path) {
-    let _arena = ArenaFile::open(arena_path, shard_uuid(), 256).expect("arena open");
-}
-
 fn write_records(wal_dir: &Path) -> Vec<usize> {
     let wal_dir_buf = wal_dir.to_path_buf();
     glommio::LocalExecutorBuilder::default()
@@ -170,7 +166,7 @@ fn flip_bit(path: &Path, byte_offset: u64, bit_offset: u8) {
 /// count) or `Err(_)`. Either is acceptable — the assertion is
 /// "no silent corruption", not a specific error shape.
 fn recover_count(wal_dir: &Path, arena_path: &Path) -> Result<u64, String> {
-    let mut arena = ArenaFile::open(arena_path, shard_uuid(), 256).expect("arena open");
+    let mut arena = ArenaSet::new(arena_path.with_file_name("shard"), shard_uuid(), 256, None);
     let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
     match recover(&mut arena, wal_dir, shard_uuid(), &sink) {
         // Across every sink, because the count is what this asserts and not
@@ -186,7 +182,6 @@ fn flipping_bit_in_record_payload_is_detected() {
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
     fs::create_dir_all(&wal_dir).expect("mkdir");
-    pre_create_arena(&arena_path);
 
     let record_lens = write_records(&wal_dir);
     assert_eq!(record_lens.len(), N_RECORDS as usize);
@@ -230,7 +225,6 @@ fn flipping_bit_in_segment_header_is_detected() {
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
     fs::create_dir_all(&wal_dir).expect("mkdir");
-    pre_create_arena(&arena_path);
 
     let _record_lens = write_records(&wal_dir);
     let seg_path = find_segment(&wal_dir);

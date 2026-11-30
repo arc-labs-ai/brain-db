@@ -77,7 +77,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
+use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::IndexParams;
 use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
@@ -87,9 +87,7 @@ use brain_ops::subscribe::EventEnvelope;
 use brain_ops::{OpsContext, RealWriterHandle};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::{ForgetMode, RequestBody};
-use brain_storage::arena::{
-    AllocError, ArenaFile, ArenaOpenError, SlotAllocator, DEFAULT_INITIAL_CAPACITY_SLOTS,
-};
+use brain_storage::arena::{ArenaSet, DEFAULT_INITIAL_CAPACITY_SLOTS};
 use brain_storage::recovery::{
     recover, MetadataSink, RecoveryError, RecoverySinks, SinkRouteError, WalTail,
 };
@@ -138,10 +136,6 @@ pub(crate) enum ShardRequest {
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
         reply_tx: Sender<Option<[f32; VECTOR_DIM]>>,
-    },
-    /// Allocate a fresh slot. Returns `(slot_idx, slot_version)`.
-    AllocSlot {
-        reply_tx: Sender<Result<(u64, SlotVersion), ShardOpError>>,
     },
     /// Dispatch a wire `RequestBody` through `brain_ops::dispatch` and
     /// return the resulting `ResponseBody`. The
@@ -1053,15 +1047,12 @@ pub enum ShardError {
     #[error("audit query failed: {0}")]
     AuditQuery(String),
 
-    #[error("failed to open arena: {0}")]
-    ArenaOpen(#[from] ArenaOpenError),
-
-    /// The model an empty arena was bound to could not be made durable.
+    /// The model a fresh shard was bound to could not be made durable.
     /// Without it the shard cannot tell which model its vectors came
     /// from, so it refuses to start rather than accept writes it could
     /// never prove comparable.
     #[error("failed to bind the shard's embedding model: {0}")]
-    EmbeddingModelBind(#[from] brain_storage::arena::ArenaBindError),
+    EmbeddingModelBind(String),
 
     #[error("failed to create shard directory at {path}: {source}")]
     DirCreate {
@@ -1155,8 +1146,6 @@ impl ShardError {
 /// `MetadataConflict`, ...
 #[derive(Debug, thiserror::Error)]
 pub enum ShardOpError {
-    #[error("arena allocation failed: {0}")]
-    ArenaFull(#[from] AllocError),
     #[error("WAL append failed: {0}")]
     Wal(#[from] WalError),
 }
@@ -1442,21 +1431,6 @@ impl ShardHandle {
             .recv_async()
             .await
             .map_err(|_| ShardError::ShardDisconnected)
-    }
-
-    /// Ask the shard's allocator for a fresh slot. Returns the slot
-    /// index and its version stamp.
-    pub async fn alloc_slot(&self) -> Result<(u64, SlotVersion), AllocSlotError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.tx
-            .send_async(ShardRequest::AllocSlot { reply_tx })
-            .await
-            .map_err(|_| AllocSlotError::ShardDisconnected)?;
-        reply_rx
-            .recv_async()
-            .await
-            .map_err(|_| AllocSlotError::ShardDisconnected)?
-            .map_err(AllocSlotError::Op)
     }
 
     /// Append a pre-built `WalRecord` to the shard's WAL. Returns the
@@ -1972,16 +1946,6 @@ impl ShardHandle {
     }
 }
 
-/// Caller-facing error for [`ShardHandle::alloc_slot`]. Either the shard
-/// is gone (lifecycle) or the allocator declined the request (op-time).
-#[derive(Debug, thiserror::Error)]
-pub enum AllocSlotError {
-    #[error("shard has shut down or is unreachable")]
-    ShardDisconnected,
-    #[error(transparent)]
-    Op(#[from] ShardOpError),
-}
-
 /// Caller-facing error for [`ShardHandle::append_wal_record`].
 #[derive(Debug, thiserror::Error)]
 pub enum AppendWalError {
@@ -2049,17 +2013,56 @@ impl Drop for ShardJoiner {
 // Per-shard owned state
 // ---------------------------------------------------------------------------
 
+/// Bytes every space's `vectors.arena` under `shard_root` occupies.
+fn spaces_arena_bytes(shard_root: &std::path::Path) -> u64 {
+    let ns_root = brain_storage::ShardPaths::at(shard_root).ns_root();
+    let dirs = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>()
+    };
+    dirs(&ns_root)
+        .iter()
+        .flat_map(|ns| dirs(ns))
+        .filter_map(|space| {
+            std::fs::metadata(space.join(brain_storage::layout::VECTORS_ARENA_FILE)).ok()
+        })
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// What a shard opens its per-space arenas with.
+#[derive(Clone)]
+pub(crate) struct ArenaParams {
+    pub(crate) shard_root: std::path::PathBuf,
+    pub(crate) shard_uuid: [u8; 16],
+    pub(crate) initial_slots: u64,
+    pub(crate) model_fp: Option<[u8; 16]>,
+}
+
+impl ArenaParams {
+    /// A fresh set: opens a space's arena on first touch, syncs on drop.
+    pub(crate) fn open(&self) -> ArenaSet {
+        ArenaSet::new(
+            self.shard_root.clone(),
+            self.shard_uuid,
+            self.initial_slots,
+            self.model_fp,
+        )
+    }
+}
+
 struct Shard {
     shard_id: ShardId,
-    /// `Rc<RefCell<…>>` so the shard's worker adapters — `ShardSnapshotSource`
-    /// among them — can hold an
-    /// independent handle into the same on-disk arena. The main loop's
-    /// `AllocSlot` handler borrows mutably for the duration of one
-    /// `allocator.alloc(&mut arena)` call (no `.await` while held);
-    /// adapters borrow immutably inside their futures. The single-
-    /// threaded Glommio executor guarantees no concurrent borrows.
-    arena: Rc<RefCell<ArenaFile>>,
-    allocator: SlotAllocator,
+    /// What opens this shard's per-space arenas (§2: `vectors.arena` is
+    /// space-local). Nothing holds an arena open between operations: each
+    /// one that writes a slot opens the spaces it touches and syncs them as
+    /// it finishes.
+    arenas: ArenaParams,
     /// `Rc<RefCell<Option<Wal>>>` so `ShardSnapshotSource` can call
     /// `Wal::append` (via `write_checkpoint`) while the main loop also
     /// holds a handle. `Option` so the shutdown path can `.take()`
@@ -2520,8 +2523,8 @@ impl Shard {
             .unwrap_or_else(|| shard_metadata_path.clone());
         let (wal_size_bytes, wal_segments) = brain_storage::wal_segment_stats(&wal_dir);
 
-        let capacity_slots = self.arena.borrow().capacity_slots();
-        let arena_capacity_bytes = capacity_slots * brain_storage::SLOT_SIZE_BYTES as u64;
+        // Every space's `vectors.arena` on disk, summed (§2: one per space).
+        let arena_capacity_bytes = spaces_arena_bytes(&self.arenas.shard_root);
         let arena_slots_used = self.memory_row_count();
         // The free-list reclamation worker isn't wired yet, so there are
         // no reclaimed-and-reusable slots to report.
@@ -3777,48 +3780,6 @@ pub fn spawn_shard(
     let uuid_path = paths.shard_uuid();
     let shard_uuid = read_or_generate_uuid(&uuid_path)?;
 
-    // ---- 3. Arena open / create -------------------------------------------
-    let arena_path = paths.arena();
-    let mut arena = ArenaFile::open(&arena_path, shard_uuid, cfg.arena_initial_capacity_slots)?;
-    info!(
-        shard_id,
-        path = %arena_path.display(),
-        capacity = arena.capacity_slots(),
-        "arena opened"
-    );
-
-    // ---- 3b. The shard's embedding model ----------------------------------
-    //
-    // A shard's vectors come from one embedding model; vectors from two
-    // models are not comparable. An empty arena is bound to the model
-    // this process loaded, a populated one keeps the model its vectors
-    // came from, and the writer and the retriever are both seeded with
-    // whichever that is.
-    //
-    // When the loaded model is not the one the arena holds, the shard
-    // still serves reads, lexical recall and the graph lanes; every
-    // vector-bearing write and every semantic query is refused, naming
-    // the mismatch. The operator restores the original model directory
-    // or re-ingests into a fresh data set.
-    let loaded_model_fp = cfg.dispatcher.fingerprint();
-    let embedding_model_fp_active = arena.bind_embedding_model(loaded_model_fp)?;
-    match embedding_model_fp_active {
-        Some(fp) if fp == loaded_model_fp => {
-            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
-        }
-        Some(fp) => {
-            error!(
-                shard_id,
-                arena_embedding_model_fp = ?fp,
-                loaded_embedding_model_fp = ?loaded_model_fp,
-                "loaded embedding model is not the one this shard's vectors came from; every \
-                 vector-bearing write and every semantic query will be refused until the \
-                 original model is restored or the data set is re-ingested"
-            );
-        }
-        None => {}
-    }
-
     // ---- 4. MetadataDb open + the namespace-store resolver ----------------
     //
     // The shard store holds what is never split by namespace: the namespace
@@ -3841,6 +3802,49 @@ pub fn spawn_shard(
         &metadata_path,
         brain_metadata::StoreLevel::Shard,
     )?);
+
+    // ---- 3b. The shard's embedding model ----------------------------------
+    //
+    // A shard's vectors come from one embedding model; vectors from two
+    // models are not comparable. A fresh shard store is bound to the model
+    // this process loaded, a bound one keeps the model its vectors came
+    // from, and the writer, the retriever and every space's arena header are
+    // seeded with whichever that is. The binding lives in the shard store:
+    // arenas are per space (§2), so none of them can speak for the shard.
+    //
+    // When the loaded model is not the one the arena holds, the shard
+    // still serves reads, lexical recall and the graph lanes; every
+    // vector-bearing write and every semantic query is refused, naming
+    // the mismatch. The operator restores the original model directory
+    // or re-ingests into a fresh data set.
+    let loaded_model_fp = cfg.dispatcher.fingerprint();
+    let embedding_model_fp_active = {
+        let wtxn = metadata
+            .write_txn()
+            .map_err(|e| ShardError::EmbeddingModelBind(e.to_string()))?;
+        let bound =
+            brain_metadata::tables::id_cursor::bind_shard_embedding_model(&wtxn, loaded_model_fp)
+                .map_err(|e| ShardError::EmbeddingModelBind(e.to_string()))?;
+        wtxn.commit()
+            .map_err(|e| ShardError::EmbeddingModelBind(e.to_string()))?;
+        bound
+    };
+    match embedding_model_fp_active {
+        Some(fp) if fp == loaded_model_fp => {
+            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
+        }
+        Some(fp) => {
+            error!(
+                shard_id,
+                bound_embedding_model_fp = ?fp,
+                loaded_embedding_model_fp = ?loaded_model_fp,
+                "loaded embedding model is not the one this shard's vectors came from; every \
+                 vector-bearing write and every semantic query will be refused until the \
+                 original model is restored or the data set is re-ingested"
+            );
+        }
+        None => {}
+    }
 
     // Namespace→store resolution, keyed once here and shared by WAL recovery,
     // the writer, the executor, the lexical rebuild and every derived-index
@@ -3887,7 +3891,15 @@ pub fn spawn_shard(
     // `Wal::open_existing` so a crash-left torn tail or never-committed
     // dangling-transaction prefix is dropped rather than appended past.
     let recovered_tail: Option<WalTail>;
-    let allocator = if segments_present {
+    // Each space's `vectors.arena` (§2), opened only for the spaces a
+    // replayed record touches and synced when the replay is done.
+    let arena_params = ArenaParams {
+        shard_root: dir.clone(),
+        shard_uuid,
+        initial_slots: cfg.arena_initial_capacity_slots,
+        model_fp: embedding_model_fp_active,
+    };
+    if segments_present {
         // Each record goes to the store that owns its namespace. A record
         // naming a namespace this shard does not own refuses the spawn rather
         // than landing in the shard store, where it would be present and
@@ -3895,7 +3907,7 @@ pub fn spawn_shard(
         // would find nothing, and a namespace with no rows yet looks exactly
         // the same.
         let sinks = ShardRecoverySinks::new(stores.clone(), cfg.lazy_replay);
-        let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
+        let report = recover(&mut arena_params.open(), &wal_dir, shard_uuid, &sinks)?;
         settle_replay_pending(&stores, &sinks.pending, &report.deferred).map_err(|reason| {
             ShardError::TantivyRecoveryFailed {
                 source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
@@ -3920,12 +3932,10 @@ pub fn spawn_shard(
         );
         next_lsn_after_recovery = report.next_lsn;
         recovered_tail = report.tail;
-        alloc
     } else {
         next_lsn_after_recovery = 1;
         recovered_tail = None;
-        SlotAllocator::rebuild_from_arena(&arena)
-    };
+    }
     reconcile_namespace_catalog(&dir, &metadata)?;
 
     // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
@@ -4148,7 +4158,7 @@ pub fn spawn_shard(
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
     let index_params_for_closure = cfg.index_params;
     let wal_dir_for_executor = wal_dir.clone();
-    let arena_path_for_executor = arena_path.clone();
+    let arena_params_for_executor = arena_params.clone();
     let metadata_path_for_executor = metadata_path.clone();
     let snapshots_root_for_executor = dir.join("snapshots");
     // The lexical registry is built above and propagated into the closure.
@@ -4165,6 +4175,7 @@ pub fn spawn_shard(
     let deferred_replay: Arc<crate::residency::gate::DeferredReplay> = {
         let stores = stores.clone();
         let wal_dir = wal_dir.clone();
+        let arena_params = arena_params.clone();
         Arc::new(move |namespace: u32, space: [u8; 16], from_lsn: u64| {
             use brain_storage::recovery::RecordScope;
             let namespace = brain_core::NamespaceId::from(namespace);
@@ -4172,7 +4183,10 @@ pub fn spawn_shard(
                 .space_ord(namespace, space)
                 .map_err(|e| e.to_string())?;
             let sinks = ShardRecoverySinks::new(stores.clone(), false);
+            // The space's own arena advances with its store: a deferred
+            // record reached neither at boot.
             brain_storage::recovery::replay_space(
+                &mut arena_params.open(),
                 &wal_dir,
                 shard_uuid,
                 &sinks,
@@ -4638,15 +4652,7 @@ pub fn spawn_shard(
                 .with_wal_sink(wal_sink)
                 .with_writer_metrics(writer_metrics_for_closure.clone())
                 .with_redb_committed_watermark(redb_committed_watermark.clone());
-            // A shard that cannot reserve arena slots refuses to start: handing out slots
-            // from the start of the space over live memories overwrites them.
-            real_writer.open_slot_run().unwrap_or_else(|e| {
-                panic!(
-                    "shard {shard_id}: cannot reserve a run of arena slots: {e}. Refusing to \
-                     start: a shard that issues slots a live memory already holds overwrites it."
-                )
-            });
-            // Bind the writer to the model the arena holds, so a
+            // Bind the writer to the shard's model, so a
             // vector-bearing write carrying any other fingerprint is
             // refused before the WAL append.
             if let Some(fp) = embedding_model_fp_active {
@@ -4685,13 +4691,6 @@ pub fn spawn_shard(
             real_writer.set_schema_flag_sweep_sender(schema_flag_sweep_sender);
             real_writer.set_schema_flag_sweep_metrics(schema_migration_metrics.clone());
             let writer: Arc<dyn WriterHandle> = Arc::new(real_writer);
-            // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
-            // open below) so the by-slot vector source can be built and
-            // handed to the ExecutorContext here. Single-threaded executor →
-            // sound; the discipline is "drop the borrow before .await", and
-            // `arena` isn't touched again before this point.
-            let arena_cell = Rc::new(RefCell::new(arena));
-
             // Construct the resumable BackfillWorker up front so the same
             // `Arc` can be both threaded onto the executor context (giving
             // the ADMIN_BACKFILL / ADMIN_BACKFILL_CANCEL dispatch path a
@@ -4709,7 +4708,7 @@ pub fn spawn_shard(
             )
             // Per-space brute-force retrieval lane: exact cosine scan of a
             // small single-space query's own arena vectors.
-            .with_space_vectors(Rc::new(ArenaSpaceVectorSource::new(arena_cell.clone())))
+            .with_space_vectors(Rc::new(ArenaSpaceVectorSource))
             // Backfill control handle — same Arc registered in the
             // scheduler below.
             .with_backfill_handle(backfill_worker.clone());
@@ -4860,9 +4859,8 @@ pub fn spawn_shard(
             };
 
             // Wrap the WAL in `Rc<RefCell<…>>` so adapters can share the
-            // handle with the main loop. `arena_cell` was wrapped earlier
-            // (before the ExecutorContext build). Single-threaded executor →
-            // sound; the discipline is "drop the borrow before .await".
+            // handle with the main loop. Single-threaded executor → sound;
+            // the discipline is "drop the borrow before .await".
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
 
             // WAL drain task: forwards every record the writer's
@@ -4949,9 +4947,7 @@ pub fn spawn_shard(
             let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 shard_uuid,
                 snapshots_root_for_executor,
-                arena_path_for_executor,
                 metadata_path_for_executor,
-                arena_cell.clone(),
                 wal_cell.clone(),
                 metadata.clone(),
                 stores.clone(),
@@ -5431,8 +5427,7 @@ pub fn spawn_shard(
 
             let shard = Shard {
                 shard_id,
-                arena: arena_cell,
-                allocator,
+                arenas: arena_params_for_executor,
                 wal: wal_cell,
                 ops,
                 scheduler: Some(scheduler),
@@ -5563,24 +5558,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     warn!(
                         shard_id = shard.shard_id,
                         "GetMemoryVector reply dropped (caller gone)"
-                    );
-                }
-            }
-            ShardRequest::AllocSlot { reply_tx } => {
-                // Borrow mutably for the duration of the (synchronous)
-                // allocator call. The borrow is dropped before the
-                // following `.await`, satisfying the RefCell discipline.
-                let out = {
-                    let mut arena = shard.arena.borrow_mut();
-                    shard
-                        .allocator
-                        .alloc(&mut arena)
-                        .map_err(ShardOpError::from)
-                };
-                if reply_tx.send_async(out).await.is_err() {
-                    warn!(
-                        shard_id = shard.shard_id,
-                        "AllocSlot reply dropped (caller gone)"
                     );
                 }
             }
@@ -5895,8 +5872,9 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 // plaintext-derived embedding is "no longer recoverable from
                 // the file" immediately (invariant #6). The arena is the one
                 // at-rest home the apply layer can't reach — it holds only
-                // the redb wtxn, whereas the arena lives here on the shard —
-                // so we zero it at this boundary once the forget commits.
+                // the redb wtxn, whereas the arenas live here on the shard —
+                // so we stamp the memory's own space's arena at this boundary
+                // once the forget commits.
                 // Transactional forgets (`txn_id.is_some()`) are buffered and
                 // applied at COMMIT_TXN, and a rollback must not leave a
                 // zeroed slot, so they are covered by the recovery replay
@@ -5908,9 +5886,9 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     _ => None,
                 };
                 let ops = shard.ops.clone();
-                let arena = shard.arena.clone();
+                let arenas = shard.arenas.clone();
                 let shard_id = shard.shard_id;
-                // Parking this receive also parks Ping, AllocSlot, and the
+                // Parking this receive also parks Ping, and the
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
@@ -5927,9 +5905,18 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     // at-rest copy and is either zeroed or provably belongs to
                     // someone else.
                     if let (Some(id), Ok(_)) = (hard_forget_id, &out) {
-                        let zeroed = {
-                            let mut arena = arena.borrow_mut();
-                            arena.hard_forget_slot(id.slot(), id.version())
+                        let zeroed = match arenas.open().for_memory(id) {
+                            Ok(arena) => arena.hard_forget_slot(id.slot(), id.version()),
+                            Err(error) => {
+                                warn!(
+                                    shard_id,
+                                    memory_id = ?id,
+                                    %error,
+                                    "hard forget: the space's arena would not open; replay \
+                                     stamps the slot"
+                                );
+                                false
+                            }
                         };
                         if zeroed {
                             tracing::debug!(
@@ -6150,13 +6137,6 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 "wal shutdown failed"
             );
         }
-    }
-    if let Err(e) = shard.arena.borrow().msync_all() {
-        warn!(
-            shard_id = shard.shard_id,
-            error = %e,
-            "msync_all at shutdown failed"
-        );
     }
     info!(
         shard_id = shard.shard_id,
@@ -7163,8 +7143,12 @@ mod tests {
             );
         }
 
-        // Substrate files are present (arena + metadata + uuid).
-        assert!(paths.arena().exists(), "arena.bin should exist");
+        // Shard-level files are present (metadata + uuid), and no shard-wide
+        // arena: each space's vectors.arena lives in its space (§2).
+        assert!(
+            !shard_dir.join("arena.bin").exists(),
+            "no shard-root arena.bin"
+        );
         assert!(paths.metadata_db().exists(), "metadata.redb should exist");
         assert!(paths.shard_uuid().exists(), "shard.uuid should exist");
 
@@ -7430,11 +7414,9 @@ mod tests {
         }
 
         fn replay(&self) -> Result<u64, ShardError> {
-            let mut arena =
-                ArenaFile::open(self.paths.arena(), self.shard_uuid, 16).expect("open arena");
+            let mut arenas = ArenaSet::new(self.paths.root(), self.shard_uuid, 16, None);
             let sinks = ShardRecoverySinks::new(self.stores.clone(), false);
-            let (report, _alloc) =
-                recover(&mut arena, &self.paths.wal_dir(), self.shard_uuid, &sinks)?;
+            let report = recover(&mut arenas, &self.paths.wal_dir(), self.shard_uuid, &sinks)?;
             Ok(report.records_replayed)
         }
     }

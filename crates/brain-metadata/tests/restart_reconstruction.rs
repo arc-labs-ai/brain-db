@@ -59,7 +59,7 @@ use brain_metadata::tables::memory::{
 use brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE;
 use brain_metadata::{AidsCache, MetadataDb, RowScope, AIDS_CACHE_FILE};
 use brain_protocol::envelope::response::EncodeStageArtifact;
-use brain_storage::arena::file::ArenaFile;
+use brain_storage::arena::{ArenaFile, ArenaSet};
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{EdgePayload, EncodePayload, WalPayload};
 use brain_storage::wal::record::{Lsn, WalRecord};
@@ -168,8 +168,12 @@ impl Restart {
     /// `tenant` is borrowed rather than opened here: redb takes an exclusive
     /// lock per file, so the router cannot open a store the test already holds.
     fn replay_into(&self, tenant: &Arc<MetadataDb>) {
-        let mut arena = ArenaFile::open(&self.arena_path, SHARD_UUID, ARENA_CAPACITY_SLOTS)
-            .expect("open arena");
+        let mut arena = ArenaSet::new(
+            self.arena_path.with_file_name("shard"),
+            SHARD_UUID,
+            ARENA_CAPACITY_SLOTS,
+            None,
+        );
         let sinks = RestartSinks {
             tenant: Arc::clone(tenant),
             shard: Arc::new(self.open_shard_store()),
@@ -207,8 +211,15 @@ impl Restart {
         )
     }
 
-    fn arena(&self) -> ArenaFile {
-        ArenaFile::open(&self.arena_path, SHARD_UUID, ARENA_CAPACITY_SLOTS).expect("open arena")
+    /// The arena of the space `id` lives in (§2: one per space).
+    fn arena_of(&self, id: MemoryId) -> ArenaFile {
+        let path = brain_storage::SpacePaths::at(
+            self.arena_path.with_file_name("shard"),
+            id.namespace(),
+            id.space_ord(),
+        )
+        .vectors_arena();
+        ArenaFile::open(path, SHARD_UUID, ARENA_CAPACITY_SLOTS).expect("open arena")
     }
 
     /// Every byte of every WAL segment on disk, concatenated.
@@ -560,12 +571,12 @@ fn every_replayed_memory_row_has_an_openable_embedding_for_the_startup_reseed() 
 #[test]
 fn the_arena_copy_of_a_replayed_embedding_is_absent() {
     let (env, id) = replayed(Some(fixture_subject()));
-    let arena = env.arena();
+    let arena = env.arena_of(id);
     let slot = arena.slot(id.slot());
 
     assert!(
         slot.is_occupied(),
-        "the slot metadata IS replayed — the allocator rebuild reads it",
+        "the slot metadata IS replayed, into the memory's own space's arena",
     );
     assert_eq!(slot.metadata.slot_version, id.version());
     assert_eq!(slot.metadata.embedding_model_fp_short, [0xEF; 16]);

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId, VECTOR_DIM};
-use brain_storage::arena::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoverySinks, SinkRouteError,
 };
@@ -235,7 +235,7 @@ impl RecoverySinks for FaultingSinks {
 }
 
 fn run_recover(wal_dir: &Path, arena_path: &Path, sinks: &FaultingSinks) -> Result<(), String> {
-    let mut arena = ArenaFile::open(arena_path, shard_uuid(), 256).expect("arena open");
+    let mut arena = ArenaSet::new(arena_path.with_file_name("shard"), shard_uuid(), 256, None);
     match recover(&mut arena, wal_dir, shard_uuid(), sinks) {
         Ok(_summary) => Ok(()),
         Err(e) => Err(format!("recover: {e:?}")),
@@ -248,7 +248,6 @@ fn recovery_propagates_sink_error_at_fixed_call() {
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
     fs::create_dir_all(&wal_dir).expect("mkdir");
-    let _arena = ArenaFile::open(&arena_path, shard_uuid(), 256).expect("arena pre-create");
     write_records(&wal_dir);
 
     let sinks = FaultingSinks::new(5);
@@ -269,7 +268,6 @@ fn recovery_replays_cleanly_after_sink_recovers() {
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
     fs::create_dir_all(&wal_dir).expect("mkdir");
-    let _arena = ArenaFile::open(&arena_path, shard_uuid(), 256).expect("arena pre-create");
     write_records(&wal_dir);
 
     // First attempt fails partway.
@@ -303,7 +301,6 @@ fn first_call_failure_yields_zero_partial_state() {
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
     fs::create_dir_all(&wal_dir).expect("mkdir");
-    let _arena = ArenaFile::open(&arena_path, shard_uuid(), 256).expect("arena pre-create");
     write_records(&wal_dir);
 
     let sinks = FaultingSinks::new(1);

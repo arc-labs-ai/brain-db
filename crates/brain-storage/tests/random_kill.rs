@@ -30,7 +30,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use brain_core::{MemoryId, MemoryKind, RequestId, SessionId, SpaceId};
-use brain_storage::arena::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, RoutedInMemorySinks};
 use brain_storage::wal::{EncodePayload, Lsn, Wal, WalPayload, WalRecord, WAL_SEGMENT_HEADER_LEN};
 use std::fs;
@@ -151,14 +151,6 @@ fn gen_record(rng: &mut u64, slot: u64) -> WalRecord {
     )
 }
 
-/// Pre-create the arena file so `recover` can reopen it after the WAL is
-/// torn. Capacity sized for N_RECORDS plus headroom.
-fn pre_create_arena(arena_path: &Path, shard_uuid: [u8; 16]) {
-    let _arena =
-        ArenaFile::open(arena_path, shard_uuid, 256).expect("arena pre-create should succeed");
-    // Drop closes the file via munmap.
-}
-
 /// Write N records via `Wal::append`. Returns each record's encoded size and
 /// the updated RNG state.
 ///
@@ -234,8 +226,6 @@ fn run_iteration(seed: u64, trunc_strategy: TruncStrategy) -> Result<(), String>
     let arena_path = tmp.path().join("arena.bin");
     let wal_dir = tmp.path().join("wal");
 
-    pre_create_arena(&arena_path, shard_uuid);
-
     let record_lens = write_records(&wal_dir, shard_uuid, &mut rng)?;
 
     let seg_path = wal_dir.join("0000000000.wal");
@@ -265,10 +255,9 @@ fn run_iteration(seed: u64, trunc_strategy: TruncStrategy) -> Result<(), String>
     truncate_segment(&seg_path, trunc_offset)?;
     let expected = expected_count_for_truncation(&record_lens, trunc_offset);
 
-    let mut arena =
-        ArenaFile::open(&arena_path, shard_uuid, 256).map_err(|e| format!("arena reopen: {e}"))?;
+    let mut arena = ArenaSet::new(arena_path.with_file_name("shard"), shard_uuid, 256, None);
     let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
-    let (report, _allocator) =
+    let report =
         recover(&mut arena, &wal_dir, shard_uuid, &sink).map_err(|e| format!("recover: {e}"))?;
 
     // -- Assertions. --

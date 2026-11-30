@@ -320,14 +320,14 @@ mod tests {
 
         // First recovery on a fresh sink — replays everything; the sink
         // ends with durable_lsn=10 from the CHECKPOINT_END payload.
-        let mut arena = fresh_arena(&dir, 32);
+        let mut arena = crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 32, None);
         let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
-        let (report1, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let report1 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 12);
         assert_eq!(sink.durable_lsn(), 10);
 
-        let mut arena = fresh_arena(&dir, 32);
-        let (report2, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let mut arena = crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 32, None);
+        let report2 = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report2.records_skipped, 10);
         assert_eq!(report2.records_replayed, 2);
         assert_eq!(sink.durable_lsn(), 10);
@@ -370,13 +370,13 @@ mod tests {
             wal.shutdown().await.unwrap();
         });
 
-        let mut arena = fresh_arena(&dir, 32);
+        let mut arena = crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 32, None);
         let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
         let _ = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(sink.durable_lsn(), 22);
 
-        let mut arena = fresh_arena(&dir, 32);
-        let (report, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+        let mut arena = crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 32, None);
+        let report = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_skipped, 22);
         assert_eq!(report.records_replayed, 2);
         assert_eq!(sink.durable_lsn(), 22);
@@ -409,8 +409,9 @@ mod tests {
         let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
         let mut reports = Vec::new();
         for _ in 0..3 {
-            let mut arena = fresh_arena(&dir, 32);
-            let (r, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
+            let mut arena =
+                crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 32, None);
+            let r = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
             reports.push(r);
         }
         assert_eq!(reports[1].records_replayed, reports[2].records_replayed);
@@ -450,7 +451,7 @@ mod tests {
             seg.close().await.unwrap();
         });
 
-        let mut arena = fresh_arena(&dir, 16);
+        let mut arena = crate::arena::ArenaSet::new(dir.path().join("shard"), uuid(1), 16, None);
         let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
         let _ = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(sink.durable_lsn(), 0);

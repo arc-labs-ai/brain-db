@@ -1,21 +1,20 @@
 //! Per-shard on-disk file/dir layout.
 //!
 //! Centralizes the names of files and directories that live inside a
-//! shard's data root. Substrate names (`arena.bin`, `metadata.redb`,
-//! `wal/`, `shard.uuid`) coexist with opaque-body names.
+//! shard's data root.
 //!
-//! ## Layout (per shard)
+//! ## Layout (per shard, architecture §2)
 //!
 //! ```text
 //! <data_dir>/<shard_id>/
-//!   shard.uuid                 (substrate)
-//!   arena.bin                  (substrate)
-//!   metadata.redb              (substrate + typed-graph tables)
-//!   wal/                       (substrate — directory)
-//!   ns/<id>/metadata.redb      (typed-graph — file, per namespace)
-//!   ns/<id>/aids.cache         (typed-graph — file, per namespace)
-//!   ns/<id>/statements.tantivy/   (typed-graph — directory, per namespace)
-//!   ns/<id>/memory_text.tantivy/  (typed-graph — directory, per namespace)
+//!   shard.uuid
+//!   metadata.redb              the shard store: namespace registry, checkpoints
+//!   wal/                       one log for the shard
+//!   archive/                   Parquet partitions of Offloaded spaces
+//!   ns/<id>/ns.meta            the namespace catalog
+//!   ns/<id>/<ord>/             one space: rows.redb, vectors.arena, lexical/,
+//!                              graph.hnsw, aids.cache, llm_cache.redb
+//!   ns/<id>/kb/                the namespace knowledge base, same file set
 //! ```
 //!
 //! Files are created by their owning module on first use (`graph.hnsw`
@@ -37,8 +36,9 @@ use std::path::{Path, PathBuf};
 /// (generated on first open).
 pub const SHARD_UUID_FILE: &str = "shard.uuid";
 
-/// `arena.bin` — memory-mapped vector arena.
-pub const ARENA_FILE: &str = "arena.bin";
+/// `vectors.arena` — a space's memory-mapped slot arena (§2: "space-local";
+/// §3: a memory id's `slot` is the offset into its space's own arena).
+pub const VECTORS_ARENA_FILE: &str = "vectors.arena";
 
 /// `metadata.redb` — substrate + opaque-body redb tables
 pub const METADATA_DB_FILE: &str = "metadata.redb";
@@ -157,11 +157,6 @@ impl ShardPaths {
     }
 
     #[must_use]
-    pub fn arena(&self) -> PathBuf {
-        self.root.join(ARENA_FILE)
-    }
-
-    #[must_use]
     pub fn metadata_db(&self) -> PathBuf {
         self.root.join(METADATA_DB_FILE)
     }
@@ -210,8 +205,8 @@ pub fn aids_cache_beside(metadata_db: &Path) -> PathBuf {
 ///
 /// Every store a namespace owns resolves through here, so no caller can
 /// address a store at the shard root and have two namespaces land on the
-/// same file. `metadata.redb` is the authoritative one; the arena, the two
-/// tantivy indexes and the HNSW files are derived from it.
+/// same file. Its `ns.meta` is the catalog; each space's files live in the
+/// space's own directory ([`SpacePaths`]).
 #[derive(Debug, Clone)]
 pub struct NamespacePaths {
     /// The namespace's store directory.
@@ -240,12 +235,6 @@ impl NamespacePaths {
     /// The namespace's authoritative metadata database.
     pub fn metadata_db(&self) -> PathBuf {
         self.root.join(METADATA_DB_FILE)
-    }
-
-    #[must_use]
-    /// The namespace's derived arena file.
-    pub fn arena(&self) -> PathBuf {
-        self.root.join(ARENA_FILE)
     }
 
     #[must_use]
@@ -323,6 +312,12 @@ impl SpacePaths {
     #[must_use]
     pub fn offloaded_marker(&self) -> PathBuf {
         self.root.join(OFFLOADED_MARKER)
+    }
+
+    /// The space's slot arena, `vectors.arena`.
+    #[must_use]
+    pub fn vectors_arena(&self) -> PathBuf {
+        self.root.join(VECTORS_ARENA_FILE)
     }
 
     /// The space's memory graph, `graph.hnsw` (ids and adjacency only).
@@ -406,8 +401,7 @@ pub fn wal_segment_stats(wal_dir: &Path) -> (u64, u64) {
 /// shard root: both belong to a namespace and are created by
 /// [`ensure_namespace_dirs`].
 ///
-/// Files (`arena.bin`, `metadata.redb`, `*.hnsw`, `llm_cache.redb`)
-/// are NOT created here — their owning modules open or create them on
+/// Files (`metadata.redb`, and every per-space file) are NOT created here — their owning modules open or create them on
 /// demand. Existing files in the shard root are left untouched.
 ///
 /// Returns `Ok(())` when every directory is present after the call.
@@ -423,8 +417,9 @@ pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
 /// spaces' directories, lexical indexes included, are created by their owners
 /// on first use.
 ///
-/// The files (`metadata.redb`, `arena.bin`, the HNSW snapshots,
-/// `llm_cache.redb`) are created by their owning module on first use.
+/// The files (`ns.meta`, and each space's `rows.redb`, `vectors.arena`,
+/// `graph.hnsw`, `llm_cache.redb`) are created by their owning module on
+/// first use.
 pub fn ensure_namespace_dirs(
     shard_root: &Path,
     namespace: brain_core::NamespaceId,
@@ -456,7 +451,6 @@ mod tests {
     fn shard_paths_join_correctly() {
         let p = ShardPaths::at("/data/shard-007");
         assert_eq!(p.shard_uuid(), PathBuf::from("/data/shard-007/shard.uuid"));
-        assert_eq!(p.arena(), PathBuf::from("/data/shard-007/arena.bin"));
         assert_eq!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
@@ -485,7 +479,6 @@ mod tests {
 
         // Files are NOT created by ensure_dirs.
         assert!(!p.shard_uuid().exists(), "shard.uuid not created here");
-        assert!(!p.arena().exists(), "arena.bin not created here");
         assert!(!p.metadata_db().exists(), "metadata.redb not created here");
     }
 
@@ -527,18 +520,16 @@ mod tests {
     #[test]
     fn ensure_dirs_preserves_existing_substrate_files() {
         // Simulate an upgrade: a pre-existing shard with no schema
-        // declared yet — arena.bin, metadata.redb, shard.uuid, and a
+        // declared yet — metadata.redb, shard.uuid, and a
         // WAL segment, but no opaque-body files on disk.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("shard-0");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(root.join(WAL_DIR)).unwrap();
 
-        let arena = root.join(ARENA_FILE);
         let metadata = root.join(METADATA_DB_FILE);
         let uuid_file = root.join(SHARD_UUID_FILE);
         let seg = root.join(WAL_DIR).join("0000000001.wal");
-        std::fs::write(&arena, b"existing-arena-marker").unwrap();
         std::fs::write(&metadata, b"existing-metadata-marker").unwrap();
         std::fs::write(&uuid_file, [0xAB; 16]).unwrap();
         std::fs::write(&seg, b"existing-wal-segment").unwrap();
@@ -546,7 +537,6 @@ mod tests {
         ensure_dirs(&root).expect("ensure_dirs over existing shard");
 
         // Pre-existing files: byte-for-byte untouched.
-        assert_eq!(std::fs::read(&arena).unwrap(), b"existing-arena-marker");
         assert_eq!(
             std::fs::read(&metadata).unwrap(),
             b"existing-metadata-marker"
@@ -567,7 +557,10 @@ mod tests {
             p.metadata_db(),
             PathBuf::from("/data/shard-007/ns/42/metadata.redb")
         );
-        assert_eq!(p.arena(), PathBuf::from("/data/shard-007/ns/42/arena.bin"));
+        assert_eq!(
+            p.space(3).vectors_arena(),
+            PathBuf::from("/data/shard-007/ns/42/3/vectors.arena")
+        );
         assert_ne!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
@@ -586,8 +579,16 @@ mod tests {
     fn two_namespaces_resolve_to_disjoint_store_directories() {
         let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
         let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
-        let one_paths = [one.metadata_db(), one.arena(), one.space(1).graph_hnsw()];
-        let two_paths = [two.metadata_db(), two.arena(), two.space(1).graph_hnsw()];
+        let one_paths = [
+            one.metadata_db(),
+            one.space(1).vectors_arena(),
+            one.space(1).graph_hnsw(),
+        ];
+        let two_paths = [
+            two.metadata_db(),
+            two.space(1).vectors_arena(),
+            two.space(1).graph_hnsw(),
+        ];
         assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
     }
 
@@ -599,7 +600,6 @@ mod tests {
         assert!(p.root().is_dir());
         assert!(!p.space(1).memory_text_tantivy().exists());
         assert!(!p.metadata_db().exists());
-        assert!(!p.arena().exists());
     }
 
     /// The aid-cache path has ONE definition, and both production routes to

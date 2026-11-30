@@ -1,16 +1,15 @@
 //! # brain-storage
 //!
-//! The durable storage layer: a memory-mapped vector arena and a
-//! write-ahead log (WAL).
+//! The durable storage layer: memory-mapped slot arenas and a write-ahead
+//! log (WAL).
 //!
-//! - **Arena**: 64-byte metadata-only slots, 64-byte
-//!   aligned, behind a 4096-byte header. Per-slot CRC32C, refreshed on
-//!   every write and never verified on read. The arena is populated only
-//!   by WAL recovery — the live write path keeps a memory's vector in the
-//!   metadata store — and is read once per restart to rebuild the index.
-//!   A hard FORGET is the one live arena write: it zeroes the slot.
-//!   The allocator keeps a per-shard free list and bumps a slot's version
-//!   at allocation, not at free.
+//! - **Arena**: one `vectors.arena` per space (§2), 64-byte metadata-only
+//!   slots, 64-byte aligned, behind a 4096-byte header. Per-slot CRC32C,
+//!   refreshed on every write and never verified on read. A space's arena is
+//!   populated by WAL replay — the live write path keeps a memory's vector in
+//!   the space's row store — and a hard FORGET is the one live arena write:
+//!   it stamps the slot. Slot numbers come from each space's own cursor in
+//!   its row store, so two spaces use the same slot numbers independently.
 //! - **WAL**: per-shard, 256 MiB segments over `glommio::io::BufferedFile`
 //!   (io_uring, buffered — not `O_DIRECT`), group commit via `write_at` +
 //!   `fdatasync`. Records carry CRC32C and an LSN.

@@ -1,7 +1,7 @@
 //! Cross-crate recovery integration test.
 //!
 //! Drives `brain_storage::Wal::append` → "crash" (drop everything) →
-//! `brain_storage::recovery::recover(&mut ArenaFile, &Path, [u8;16], &dyn RecoverySinks)`,
+//! `brain_storage::recovery::recover(&mut ArenaSet, &Path, [u8;16], &dyn RecoverySinks)`,
 //! then asserts the final state in [`brain_metadata::MetadataDb`] matches
 //! what we wrote.
 //!
@@ -40,7 +40,7 @@ use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::MemoryPayload;
 use brain_metadata::MetadataDb;
 use brain_protocol::envelope::response::EncodeStageArtifact;
-use brain_storage::arena::file::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{
     CheckpointBeginPayload, CheckpointEndPayload, EncodePayload, ForgetMode, ForgetPayload,
@@ -148,8 +148,13 @@ impl Env {
         )
     }
 
-    fn open_arena(&self) -> ArenaFile {
-        ArenaFile::open(&self.arena_path, SHARD_UUID, ARENA_CAPACITY_SLOTS).expect("open arena")
+    fn open_arena(&self) -> ArenaSet {
+        ArenaSet::new(self.shard_root(), SHARD_UUID, ARENA_CAPACITY_SLOTS, None)
+    }
+
+    /// Where the per-space arenas live: beside the WAL.
+    fn shard_root(&self) -> PathBuf {
+        self.arena_path.with_file_name("shard")
     }
 }
 
@@ -334,7 +339,7 @@ fn scenario_a_basic_write_then_recover() {
     // Crash + recover.
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _allocator) =
+    let report =
         recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 4);
     assert_eq!(report.records_skipped, 0);
@@ -416,7 +421,7 @@ fn scenario_encode_replay_restores_derived_state() {
     env.write_wal_records(vec![record(WalPayload::Encode(payload.clone()), T0 + 7)]);
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     assert_eq!(report.records_replayed, 1);
 
     let first_state = {
@@ -517,7 +522,7 @@ fn scenario_encode_replay_restores_derived_state() {
         )
     };
 
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     assert_eq!(report.records_replayed, 1);
     let second_state = {
         let rtxn = meta.read_txn().unwrap();
@@ -635,7 +640,7 @@ fn scenario_a2_cross_tenant_mutations_leave_the_owners_rows_and_the_boot_complet
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _allocator) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
         .expect("a cross-tenant record must not fail the boot");
     assert_eq!(report.records_replayed, 5);
     assert_eq!(
@@ -710,8 +715,7 @@ fn scenario_b_checkpoint_shortens_replay() {
     {
         let mut arena = env.open_arena();
         let meta = env.open_meta();
-        let (report, _) =
-            recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+        let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         assert_eq!(report.records_replayed, 6);
         assert_eq!(report.records_skipped, 0);
         assert_eq!(meta.durable_lsn(), 4);
@@ -733,8 +737,7 @@ fn scenario_b_checkpoint_shortens_replay() {
     {
         let mut arena = env.open_arena();
         let meta = env.open_meta();
-        let (report, _) =
-            recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+        let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
         assert_eq!(report.records_skipped, 4);
         assert_eq!(report.records_replayed, 2);
     }
@@ -800,7 +803,7 @@ fn scenario_c_txn_commit_vs_abort() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // 1 outside + 4 committed (begin+2 encodes+commit) = 5 replayed.
     // 2 inside aborted bracket (begin + encode) discarded.
     assert_eq!(report.records_replayed, 5);
@@ -842,7 +845,7 @@ fn scenario_d_orphan_txn_at_tail() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // The 2 orphan records (begin + encode) are discarded.
     assert_eq!(report.records_discarded, 2);
     assert_eq!(report.records_replayed, 0);
@@ -875,7 +878,7 @@ fn scenario_e_recover_is_idempotent() {
     let mut arena = env.open_arena();
     let meta = env.open_meta();
 
-    let (report1, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report1 = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     assert_eq!(report1.records_replayed, 3);
 
     let row_count_after_first = {
@@ -890,7 +893,7 @@ fn scenario_e_recover_is_idempotent() {
     // Second recover on the same in-memory state. Records aren't
     // skipped on a fresh sink, but redb's `insert` overwrites — so the
     // table state is unchanged.
-    let (report2, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
+    let report2 = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).unwrap();
     // The sink's durable_lsn doesn't advance on Encode (only on
     // CheckpointEnd), so records aren't skipped; they re-apply.
     assert_eq!(report2.records_replayed, 3);
@@ -1331,7 +1334,7 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _alloc) =
+    let report =
         recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 4);
     assert_eq!(report.records_discarded, 0);
@@ -1464,7 +1467,7 @@ fn scenario_i_entity_create_phase_body_replays() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _alloc) =
+    let report =
         recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 1, "only the durable row replays");
     assert_eq!(
@@ -1650,7 +1653,7 @@ fn scenario_l_sink_never_points_below_a_deleted_record() {
         assert!(*deleted_last_lsn <= MetadataSink::durable_lsn(&*db));
     }
     let mut arena = env.open_arena();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
     assert_eq!(report.records_skipped, 0);
     for (seq, _, _) in segments.iter().filter(|s| s.2 > point) {
         assert!(env.wal_dir.join(format!("{:010}.wal", seq)).exists());
@@ -1684,7 +1687,7 @@ fn scenario_m_without_a_recorded_checkpoint_every_segment_is_still_needed() {
         "a log with no recorded checkpoint retires nothing"
     );
     let mut arena = env.open_arena();
-    let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&db)).unwrap();
     assert_eq!(
         report.records_skipped, 0,
         "every record is still needed, so recovery replays the whole log"

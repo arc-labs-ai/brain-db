@@ -29,7 +29,7 @@ use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{Phase, RealWriterHandle, TombstoneTarget, Write, WriteId};
-use brain_storage::arena::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::record::WalRecord;
@@ -97,15 +97,14 @@ fn replay_into_fresh_store(
     replayed.set_space_keys(std::sync::Arc::new(
         brain_metadata::registry::keys::InMemorySpaceKeys::new(),
     ));
-    let mut arena =
-        ArenaFile::open(dir.join("arena.bin"), SHARD_UUID, ARENA_CAPACITY_SLOTS).unwrap();
+    let mut arena = ArenaSet::new(dir.join("shard"), SHARD_UUID, ARENA_CAPACITY_SLOTS, None);
     // One store, standing in for both the shard store and the tenant a record
     // names. Routing is by the namespace the record's own field carries, and a
     // refused cross-tenant record names a tenant on purpose: it routes to the
     // issuer's store, finds no row that tenant owns, and is refused there —
     // which is the whole subject of this file.
     let replayed: Arc<MetadataDb> = Arc::new(replayed);
-    let (report, _allocator) = recover(&mut arena, &wal_dir, SHARD_UUID, &OneStore::of(&replayed))
+    let report = recover(&mut arena, &wal_dir, SHARD_UUID, &OneStore::of(&replayed))
         .expect("a refused record must not fail the boot");
     let replayed_count = report.records_replayed;
     (replayed, replayed_count)

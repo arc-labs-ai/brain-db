@@ -21,7 +21,7 @@ use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use brain_metadata::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MemoryPayload, MemoryPayloadError, MetadataDb, RowScope};
-use brain_storage::arena::file::ArenaFile;
+use brain_storage::arena::ArenaSet;
 use brain_storage::recovery::{recover, MetadataSink, RecoverySinks, SinkRouteError};
 use brain_storage::wal::payload::{
     EncodePayload, LinkPayload, RelationLinkPayload, RelationTombstonePayload, WalPayload,
@@ -93,8 +93,13 @@ impl Env {
         )
     }
 
-    fn open_arena(&self) -> ArenaFile {
-        ArenaFile::open(&self.arena_path, SHARD_UUID, ARENA_CAPACITY_SLOTS).expect("open arena")
+    fn open_arena(&self) -> ArenaSet {
+        ArenaSet::new(self.shard_root(), SHARD_UUID, ARENA_CAPACITY_SLOTS, None)
+    }
+
+    /// Where the per-space arenas live: beside the WAL.
+    fn shard_root(&self) -> PathBuf {
+        self.arena_path.with_file_name("shard")
     }
 
     /// Truncate the first WAL segment to `total_bytes` (including the
@@ -331,7 +336,7 @@ fn truncated_relation_link_rejected_prior_records_replay() {
     // returning an error if the truncation lands inside the record
     // header). Either outcome is acceptable; what is NOT acceptable
     // is the partial relation appearing in the sidecar.
-    let (report, _alloc) = result.expect("truncated tail: recovery stops, does not panic");
+    let report = result.expect("truncated tail: recovery stops, does not panic");
     assert!(
         report.records_replayed >= 2,
         "first two Encode records must replay (got {})",
@@ -390,7 +395,7 @@ fn complete_relation_link_recovers_atomically() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _alloc) =
+    let report =
         recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
     assert_eq!(report.records_replayed, 1);
 
@@ -450,7 +455,7 @@ fn replay_idempotent_relation_link_no_duplicates() {
     let counts_after_first = {
         let mut arena = env.open_arena();
         let meta = env.open_meta();
-        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .expect("first recover");
         assert_eq!(report.records_replayed, 3);
 
@@ -483,7 +488,7 @@ fn replay_idempotent_relation_link_no_duplicates() {
     {
         let mut arena = env.open_arena();
         let meta = env.open_meta();
-        let (report, _) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .expect("second recover");
         assert_eq!(report.records_replayed, 3, "all 3 records re-apply");
     }
@@ -545,7 +550,7 @@ fn tombstone_without_sidecar_is_skipped_and_the_boot_completes() {
     {
         let mut arena = env.open_arena();
         let meta = env.open_meta();
-        let (report, _alloc) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+        let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
             .expect("a refused tombstone must not fail the boot");
         assert_eq!(report.records_replayed, 1);
         assert_eq!(report.records_discarded, 0);
@@ -631,7 +636,7 @@ fn a_boot_with_no_payload_key_copies_the_ciphertext_in_and_the_read_refuses() {
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
-    let (report, _alloc) = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
+    let report = recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta))
         .expect("a payload this store cannot read must not fail the boot");
     assert_eq!(report.records_replayed, 1);
 

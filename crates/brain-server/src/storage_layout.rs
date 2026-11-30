@@ -22,10 +22,14 @@ pub const LAYOUT_FILE: &str = "layout.json";
 
 /// Bumped only when the record's own meaning changes, never for the values.
 ///
-/// Version 2 is the space layout (architecture §2): each space's rows in its
+/// Version 2 was the space layout (architecture §2): each space's rows in its
 /// own `ns/<namespace>/<ordinal>/` directory, and a space ordinal in every
-/// `MemoryId`. Nothing reads a version-1 directory, so one is refused.
-const LAYOUT_VERSION: u32 = 2;
+/// `MemoryId`. Version 3 moves the slot arena into each space too
+/// (`<space>/vectors.arena`, slot numbers from each space's own cursor) and
+/// the shard's embedding-model binding into the shard store, so a version-2
+/// directory's shard-root `arena.bin` and shard-wide cursor are read by
+/// nothing. Older versions are refused, never migrated.
+const LAYOUT_VERSION: u32 = 3;
 
 /// What the data directory was initialised with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +80,7 @@ impl std::fmt::Display for LayoutError {
             Self::OlderLayout { found } => write!(
                 f,
                 "this data directory uses storage layout version {found}; this brain-server \
-                 reads only version {LAYOUT_VERSION} (one store per space) and does not migrate. \
+                 reads only version {LAYOUT_VERSION} (one store and one arena per space) and does not migrate. \
                  Point storage.data_dir at an empty directory."
             ),
             Self::Io(e) => write!(f, "storage layout: {e}"),

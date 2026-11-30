@@ -16,19 +16,49 @@ pub const ENTITY_TYPE_ID_CURSOR_TABLE: TableDefinition<'static, (), u32> =
 pub const KIND_BYTE_CURSOR_TABLE: TableDefinition<'static, (), u8> =
     TableDefinition::new("kind_byte_cursor");
 
-/// The persisted high-water mark for arena slot indices.
+/// The persisted high-water mark for one space's arena slot indices.
+///
+/// A space store's own table (§3: a memory id's `slot` is the offset into
+/// its space's own arena), so two spaces hand out the same slot numbers
+/// independently — the id's `space_ord` keeps their memories apart.
 pub const ARENA_SLOT_CURSOR_TABLE: TableDefinition<'static, (), u64> =
     TableDefinition::new("arena_slot_cursor");
 
-/// Witness that this store has handed out at least one run of arena slots.
+/// The shard's embedding model: the one fingerprint every space's vectors on
+/// this shard come from. Bound once, by the first real model offered, and
+/// kept; a shard-store table because no single space's arena header can
+/// speak for the shard.
+pub const SHARD_EMBEDDING_MODEL_TABLE: TableDefinition<'static, (), [u8; 16]> =
+    TableDefinition::new("shard_embedding_model");
+
+/// Bind the shard's embedding model in the caller's write transaction and
+/// report the binding: the model already bound, else `fp` when it is a real
+/// model, else `None` (the all-zero "no model" sentinel is never recorded).
+///
+/// # Errors
+/// redb failure.
+pub fn bind_shard_embedding_model(
+    wtxn: &WriteTransaction,
+    fp: [u8; 16],
+) -> Result<Option<[u8; 16]>, redb::Error> {
+    let mut table = wtxn.open_table(SHARD_EMBEDDING_MODEL_TABLE)?;
+    if let Some(bound) = table.get(&())? {
+        return Ok(Some(bound.value()));
+    }
+    if fp == [0; 16] {
+        return Ok(None);
+    }
+    table.insert(&(), &fp)?;
+    Ok(Some(fp))
+}
+
+/// Witness that this space store has handed out at least one run of arena
+/// slots.
 ///
 /// One unkeyed row, written in the transaction that writes the store's first
 /// cursor mark and never updated again; its value is the last slot of that
-/// first run. It exists because the shard-root store holds no memory rows —
-/// those live in each namespace's own store — so the cursor row is otherwise
-/// the only thing here that distinguishes a store that has never allocated
-/// from one whose cursor row is gone. Shard-wide, like the cursor: never
-/// removed by a space erase or a tenant delete.
+/// first run. It distinguishes a store that has never allocated from one
+/// whose cursor row is gone, without scanning its memory rows.
 pub const ARENA_SLOT_CURSOR_WITNESS_TABLE: TableDefinition<'static, (), u64> =
     TableDefinition::new("arena_slot_cursor_witness");
 
@@ -59,17 +89,13 @@ pub enum ArenaSlotError {
 /// The cursor advances to the end of the run before the caller hands out any
 /// of it, so a crash between reservation and use skips the rest of the run
 /// rather than issuing a slot twice. A slot is never reused, so the run sits
-/// above every slot the store has ever assigned — under any tenant — and a
-/// reclaimed slot's index is never handed back.
+/// above every slot the space has ever assigned, and a reclaimed slot's
+/// index is never handed back.
 ///
 /// A store with no cursor row has either never reserved a run or lost the
 /// row. The two are told apart by [`ARENA_SLOT_CURSOR_WITNESS_TABLE`]: the
 /// first run writes the witness alongside the cursor, so a missing cursor
-/// under a present witness is a lost row and is refused. A store that loses
-/// both rows at once is indistinguishable from a fresh one and allocates from
-/// the start of the space; nothing in this store can tell those apart,
-/// because the rows that could — the memories themselves — live in each
-/// namespace's own store, which this transaction cannot reach.
+/// under a present witness is a lost row and is refused.
 ///
 /// # Errors
 /// [`ArenaSlotError::CursorLost`] for a store that has reserved slots before

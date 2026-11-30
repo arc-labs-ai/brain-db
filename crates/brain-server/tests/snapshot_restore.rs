@@ -415,9 +415,9 @@ async fn restore_rejects_corrupt_bundle() {
     bytes[0] ^= 0xFF;
     std::fs::write(&target, bytes).expect("write corrupt metadata");
 
-    // Snapshot the live arena before the attempted restore.
-    let live_arena = shard_root(dir.path()).join("arena.bin");
-    let before = std::fs::read(&live_arena).expect("read live arena");
+    // Snapshot the live shard store before the attempted restore.
+    let live_metadata = shard_root(dir.path()).join("metadata.redb");
+    let before = std::fs::read(&live_metadata).expect("read live metadata");
 
     let err = shard::restore::restore_snapshot(&snap, &shard_root(dir.path()), uuid)
         .expect_err("corrupt bundle must be rejected");
@@ -427,9 +427,9 @@ async fn restore_rejects_corrupt_bundle() {
     );
 
     // The data dir was not touched — verification runs before placement.
-    let after = std::fs::read(&live_arena).expect("read live arena after");
+    let after = std::fs::read(&live_metadata).expect("read live metadata after");
     assert_eq!(
         before, after,
-        "arena must be untouched on a rejected restore"
+        "the shard store must be untouched on a rejected restore"
     );
 }

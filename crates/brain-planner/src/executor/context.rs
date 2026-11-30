@@ -466,6 +466,13 @@ impl NamespaceStores {
             sync_dir(paths.root()).map_err(E::Archive)?;
             std::fs::remove_file(paths.rows_db()).map_err(E::Archive)?;
         }
+        // The arena went with the rows (the export carries it); a crash
+        // between the two deletes leaves an arena restore overwrites.
+        match std::fs::remove_file(paths.vectors_arena()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(E::Archive(e)),
+        }
         for cache in [paths.graph_hnsw(), paths.aids_cache(), paths.llm_cache_db()] {
             match std::fs::remove_file(&cache) {
                 Ok(()) => {}

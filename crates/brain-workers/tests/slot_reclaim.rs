@@ -307,22 +307,24 @@ fn worker_reclaim_survives_real_wal_recovery_over_an_older_snapshot() {
         assert!(!memory_exists(&fix.metadata, id));
         wal.shutdown().await.unwrap();
 
-        let mut arena = brain_storage::arena::file::ArenaFile::open(
-            snapshot._tempdir.path().join("arena.bin"),
+        let mut arena = brain_storage::arena::ArenaSet::new(
+            snapshot._tempdir.path().join("shard"),
             uuid,
             32,
-        )
-        .unwrap();
+            None,
+        );
         let sinks = Snapshot(snapshot.metadata.clone());
         for _ in 0..2 {
             brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sinks).unwrap();
             assert!(!memory_exists(&snapshot.metadata, id));
             assert!(!has_hype_vectors(&snapshot.metadata, id));
+            let space_arena = arena.for_memory(id).unwrap();
             assert_eq!(
-                arena.slot(id.slot()).metadata.slot_version,
-                id.version() + 1
+                space_arena.slot(id.slot()).metadata.slot_version,
+                id.version() + 1,
+                "the retirement lands in the memory's own space's arena"
             );
-            assert!(!arena.slot(id.slot()).is_occupied());
+            assert!(!space_arena.slot(id.slot()).is_occupied());
             let txn = snapshot.metadata.read_txn().unwrap();
             assert_eq!(
                 txn.open_table(brain_metadata::tables::slot_version::SLOT_VERSIONS_TABLE)

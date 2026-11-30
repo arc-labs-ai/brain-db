@@ -30,7 +30,7 @@
 //!   (`removed=false`), not an error. Successful unlink decrements
 //!   both counts.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,11 +55,12 @@ pub struct RealWriterHandle {
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
     /// an owned reservation spans WAL awaits without holding a mutex guard.
     memory_lifecycle: Mutex<HashSet<MemoryId>>,
-    /// The run of arena slots this writer may still hand out, as a half-open
-    /// `[next, end)` of slot indices reserved from the store's persisted cursor.
-    /// A slot is never handed out before the cursor has already moved past it, so
-    /// a crash loses the rest of the run instead of re-issuing a live slot.
-    slots: Mutex<SlotRun>,
+    /// Per space, the run of arena slots this writer may still hand out, as a
+    /// half-open `[next, end)` reserved from that space's persisted cursor
+    /// (§3: a slot is an offset into its space's own arena). A slot is never
+    /// handed out before the cursor has already moved past it, so a crash
+    /// loses the rest of the run instead of re-issuing a live slot.
+    slots: Mutex<HashMap<(NamespaceId, u16), SlotRun>>,
     /// The embedding model this shard's vectors were produced by,
     /// read from the arena header at boot by
     /// [`RealWriterHandle::seed_embedding_model`]. Every vector-bearing
@@ -620,7 +621,7 @@ impl RealWriterHandle {
         Self {
             stores,
             memory_lifecycle: Mutex::new(HashSet::new()),
-            slots: Mutex::new(SlotRun { next: 1, end: 1 }),
+            slots: Mutex::new(HashMap::new()),
             embedding_model_fp_active: None,
             space_id: SpaceId(Uuid::nil()),
             events: None,
@@ -661,14 +662,31 @@ impl RealWriterHandle {
         &self.redb_committed_watermark
     }
 
-    /// Reserve the next run of arena slots from the store's persisted cursor.
+    /// Hand out the next arena slot of space `ord` of `namespace`, reserving a
+    /// fresh run from the space's own cursor when this writer's run for it is
+    /// spent. The slot is above every slot that space has assigned, so it holds
+    /// no live memory there; another space may hand out the same number, and
+    /// the id's `space_ord` keeps the two apart.
     ///
     /// # Errors
-    /// Refuses a store that holds memories no cursor accounts for: handing out
-    /// slots from the start of the space would overwrite live memories.
-    pub fn open_slot_run(&self) -> Result<(), WriterError> {
-        let wtxn = self
-            .shared_store()
+    /// The space store would not open, its cursor row is lost, or its slot
+    /// space is exhausted.
+    fn take_arena_slot(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+        ord: u16,
+    ) -> Result<u64, WriterError> {
+        if let Some(run) = self.slots.lock().get_mut(&(namespace, ord)) {
+            if run.next < run.end {
+                run.next += 1;
+                return Ok(run.next - 1);
+            }
+        }
+        let store = self
+            .store_for(namespace, space)
+            .map_err(|e| WriterError::Internal(format!("arena slot run store: {e}")))?;
+        let wtxn = store
             .write_txn()
             .map_err(|e| WriterError::Internal(format!("arena slot run: {e:?}")))?;
         let (first, last) = brain_metadata::tables::id_cursor::reserve_arena_slot_run(
@@ -678,34 +696,14 @@ impl RealWriterHandle {
         .map_err(|e| WriterError::Internal(format!("arena slot run: {e}")))?;
         wtxn.commit()
             .map_err(|e| WriterError::Internal(format!("arena slot run commit: {e:?}")))?;
-        let mut run = self.slots.lock();
-        run.next = first;
-        run.end = last + 1;
-        Ok(())
-    }
-
-    /// Hand out the next arena slot, reserving a fresh run when this writer's
-    /// run is spent. The slot is above every slot the store has assigned under
-    /// any tenant, so it holds no live memory.
-    fn take_arena_slot(&self) -> Result<u64, WriterError> {
-        {
-            let mut run = self.slots.lock();
-            if run.next < run.end {
-                let slot = run.next;
-                run.next += 1;
-                return Ok(slot);
-            }
-        }
-        self.open_slot_run()?;
-        let mut run = self.slots.lock();
-        if run.next >= run.end {
-            return Err(WriterError::Internal(
-                "arena slot space exhausted".to_string(),
-            ));
-        }
-        let slot = run.next;
-        run.next += 1;
-        Ok(slot)
+        self.slots.lock().insert(
+            (namespace, ord),
+            SlotRun {
+                next: first + 1,
+                end: last + 1,
+            },
+        );
+        Ok(first)
     }
 
     /// Bind this writer to the embedding model the shard's arena is
@@ -866,13 +864,6 @@ impl RealWriterHandle {
         space: SpaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
         self.store_for(namespace, space)
-    }
-
-    /// The shard-level store: the namespace registry and anything a boot must
-    /// read before it knows which namespaces exist. Never tenant rows.
-    #[must_use]
-    pub(crate) fn shared_store(&self) -> &SharedMetadataDb {
-        self.stores.shared()
     }
 
     /// Accessor for the optional EventBus. Lets [`submit::submit`]
@@ -1106,7 +1097,7 @@ impl WriterHandle for RealWriterHandle {
                 .stores
                 .space_ord(namespace, space)
                 .map_err(|e| WriterError::Internal(format!("reserve space ordinal: {e}")))?;
-            let slot = self.take_arena_slot()?;
+            let slot = self.take_arena_slot(namespace, space, ord)?;
             // The version a slot's next occupant carries is read from the store
             // that holds `namespace`'s rows, because that is the one store a
             // retirement can commit in: it commits in the same transaction that
@@ -1487,7 +1478,6 @@ mod cursor_tests {
             brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
         );
         let a = writer(metadata.clone());
-        a.open_slot_run().unwrap();
         let ids: Vec<_> = (0..3)
             .map(|_| {
                 block_on(a.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap()
@@ -1509,53 +1499,44 @@ mod cursor_tests {
         txn.commit().unwrap();
         drop(a);
         let b = writer(metadata.clone());
-        b.open_slot_run().unwrap();
         let next = block_on(b.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap();
         assert!(next.slot() > ids.iter().map(|id| id.slot()).max().unwrap());
         assert!(ids.iter().all(|id| *id != next));
     }
 
-    /// Arena slots are unique across every tenant the store serves, so a
-    /// restart must resume above the highest slot the store has assigned —
-    /// not above the highest slot of whichever tenant happens to sort last.
-    /// A slot re-issued under one tenant while another still holds it
-    /// overwrites that tenant's memory.
+    /// Slots are per space (§3): two spaces hand out the same slot numbers
+    /// independently, their ids still differ by `space_ord`, and a restart
+    /// resumes each space above the highest slot that space has assigned.
     #[test]
-    fn a_restart_never_re_issues_a_slot_another_namespace_holds() {
+    fn two_spaces_hand_out_the_same_slots_and_ids_still_differ() {
         let tempdir = tempfile::tempdir().unwrap();
         let metadata: brain_planner::SharedMetadataDb = std::sync::Arc::new(
             brain_metadata::MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap(),
         );
+        let ns = NamespaceId::from(1);
+        let (one, two) = (SpaceId::from([1u8; 16]), SpaceId::from([2u8; 16]));
         let a = writer(metadata.clone());
-        a.open_slot_run().unwrap();
-        // The tenant that sorts last takes the lowest slot, so the last row in
-        // the table is the one that has assigned the least.
-        let trailing =
-            block_on(a.reserve_memory_id(NamespaceId::from(9), SpaceId::default())).unwrap();
-        put_memory(&metadata, trailing);
-        let leading: Vec<_> = (0..40)
-            .map(|_| {
-                block_on(a.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap()
-            })
+        let in_one: Vec<_> = (0..3)
+            .map(|_| block_on(a.reserve_memory_id(ns, one)).unwrap())
             .collect();
-        for id in leading.iter().copied() {
-            put_memory(&metadata, id);
-        }
-        let highest = leading.iter().map(|id| id.slot()).max().unwrap();
-        assert!(
-            highest > trailing.slot(),
-            "the trailing tenant must hold the lower slot"
+        let in_two: Vec<_> = (0..3)
+            .map(|_| block_on(a.reserve_memory_id(ns, two)).unwrap())
+            .collect();
+        let slots = |ids: &[MemoryId]| ids.iter().map(|id| id.slot()).collect::<Vec<_>>();
+        assert_eq!(
+            slots(&in_one),
+            slots(&in_two),
+            "each space numbers its own slots"
         );
+        for (x, y) in in_one.iter().zip(&in_two) {
+            assert_ne!(x, y, "equal slots in two spaces are two ids");
+            assert_ne!(x.space_ord(), y.space_ord());
+        }
         drop(a);
 
-        let b = writer(metadata.clone());
-        b.open_slot_run().unwrap();
-        let next = block_on(b.reserve_memory_id(NamespaceId::from(9), SpaceId::default())).unwrap();
-        assert!(
-            next.slot() > highest,
-            "resumed at slot {} which another tenant already holds (highest assigned {highest})",
-            next.slot(),
-        );
+        let b = writer(metadata);
+        let next = block_on(b.reserve_memory_id(ns, one)).unwrap();
+        assert!(next.slot() > slots(&in_one).into_iter().max().unwrap());
     }
 
     #[test]
@@ -1575,13 +1556,10 @@ mod cursor_tests {
         assert!(slots.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
-    /// Point the shard's arena cursor so the next run opens at `slot`, letting
-    /// a test plant rows at the slot the next mint will land on.
-    ///
-    /// The cursor stays in the shard store, which is the one thing about this
-    /// area's placement that is deliberate: a slot is unique across every
-    /// tenant the shard serves. The witness is written alongside it, because a
-    /// cursor present without one is a store that is about to be refused.
+    /// Point a space's arena cursor so its next run opens at `slot`, letting a
+    /// test plant rows at the slot the next mint will land on. The witness is
+    /// written alongside it, because a cursor present without one is a store
+    /// that is about to be refused.
     fn seed_next_slot(shared: &brain_metadata::MetadataDb, slot: u64) {
         use brain_metadata::tables::id_cursor::{
             ARENA_SLOT_CURSOR_TABLE, ARENA_SLOT_CURSOR_WITNESS_TABLE,
@@ -1614,7 +1592,7 @@ mod cursor_tests {
         let w = writer(metadata.clone());
         let namespace = NamespaceId::from(1);
         let slot = 4096u64;
-        seed_next_slot(&metadata, slot);
+        seed_next_slot(&w.store_for_tests(namespace).unwrap(), slot);
 
         {
             let ns_store = w.store_for_tests(namespace).unwrap();
@@ -1625,8 +1603,6 @@ mod cursor_tests {
             }
             txn.commit().unwrap();
         }
-
-        w.open_slot_run().unwrap();
         let minted = block_on(w.reserve_memory_id(namespace, SpaceId::default())).unwrap();
         assert_eq!(minted.slot(), slot);
         assert_eq!(
@@ -1649,7 +1625,7 @@ mod cursor_tests {
         let w = writer(metadata.clone());
         let namespace = NamespaceId::from(1);
         let slot = 4096u64;
-        seed_next_slot(&metadata, slot);
+        seed_next_slot(&w.store_for_tests(namespace).unwrap(), slot);
 
         {
             let txn = metadata.write_txn().unwrap();
@@ -1659,8 +1635,6 @@ mod cursor_tests {
             }
             txn.commit().unwrap();
         }
-
-        w.open_slot_run().unwrap();
         let minted = block_on(w.reserve_memory_id(namespace, SpaceId::default())).unwrap();
         assert_eq!(minted.slot(), slot);
         assert_eq!(
@@ -1687,14 +1661,12 @@ mod cursor_tests {
         let w = writer(metadata.clone());
         let namespace = NamespaceId::from(1);
         let slot = 4096u64;
-        seed_next_slot(&metadata, slot);
+        seed_next_slot(&w.store_for_tests(namespace).unwrap(), slot);
 
         {
             let ns_store = w.store_for_tests(namespace).unwrap();
             put_memory(&ns_store, MemoryId::pack(namespace.raw(), slot, 1));
         }
-
-        w.open_slot_run().unwrap();
         assert!(
             block_on(w.reserve_memory_id(namespace, SpaceId::default())).is_err(),
             "minting onto a slot the namespace still holds would hand out an \

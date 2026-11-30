@@ -265,8 +265,8 @@ mod all_table_imports {
     pub(super) use super::fingerprint::{DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE};
     pub(super) use super::forget_undo::FORGET_UNDO_LOG_TABLE;
     pub(super) use super::id_cursor::{
-        ARENA_SLOT_CURSOR_TABLE, ENTITY_TYPE_ID_CURSOR_TABLE, KIND_BYTE_CURSOR_TABLE,
-        NAMESPACE_ID_CURSOR_TABLE,
+        ARENA_SLOT_CURSOR_TABLE, ARENA_SLOT_CURSOR_WITNESS_TABLE, ENTITY_TYPE_ID_CURSOR_TABLE,
+        KIND_BYTE_CURSOR_TABLE, NAMESPACE_ID_CURSOR_TABLE, SHARD_EMBEDDING_MODEL_TABLE,
     };
     pub(super) use super::idempotency::IDEMPOTENCY_TABLE;
     pub(super) use super::kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE};
@@ -328,7 +328,7 @@ pub fn materialize_every_store_tables(
 pub fn materialize_shard_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::redb::TableError> {
     use self::all_table_imports::*;
     let _ = wtxn.open_table(CHECKPOINTS_TABLE)?;
-    let _ = wtxn.open_table(ARENA_SLOT_CURSOR_TABLE)?;
+    let _ = wtxn.open_table(SHARD_EMBEDDING_MODEL_TABLE)?;
     let _ = wtxn.open_table(NAMESPACE_BY_NAME_TABLE)?;
     let _ = wtxn.open_table(NAMESPACE_ID_CURSOR_TABLE)?;
     let _ = wtxn.open_table(NAMESPACES_TABLE)?;
@@ -377,6 +377,8 @@ pub fn materialize_namespace_tables(
 pub fn materialize_space_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::redb::TableError> {
     use self::all_table_imports::*;
     let _ = wtxn.open_table(MEMORY_VECTORS_TABLE)?;
+    let _ = wtxn.open_table(ARENA_SLOT_CURSOR_TABLE)?;
+    let _ = wtxn.open_table(ARENA_SLOT_CURSOR_WITNESS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?;

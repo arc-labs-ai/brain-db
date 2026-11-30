@@ -9,7 +9,7 @@
 //! [`restore_snapshot`], and for re-spawning it
 //! ([`crate::shard::spawn_shard`]) **after**. The existing WAL-recovery
 //! path then replays the bundled WAL up to `snapshot_lsn` and rebuilds
-//! the HNSW from the restored arena.
+//! the HNSW from the restored arenas.
 //!
 //! Restore is same-shard only: the bundle's `shard_uuid` must equal the
 //! target shard's UUID. Every bundle file is BLAKE3-
@@ -157,11 +157,11 @@ pub fn verify_snapshot(
 ///    every file. Nothing is overwritten if verification fails.
 /// 2. Removes the target's existing `wal/` segments so a stale tail
 ///    can't shadow the restored one, then re-creates an empty `wal/`.
-/// 3. Reflink-copies `arena.bin`, `metadata.redb`, and each bundled WAL
+/// 3. Reflink-copies each space's `vectors.arena`, `metadata.redb`, and each bundled WAL
 ///    segment into their `ShardPaths` locations.
 ///
 /// HNSW is intentionally not placed — it's rebuilt on the next spawn
-/// from the restored arena.
+/// from the restored arenas.
 ///
 /// # Errors
 ///
@@ -261,8 +261,6 @@ pub fn restore_snapshot(
                 })?;
             }
             dst
-        } else if rel == "arena.bin" {
-            paths.arena()
         } else if rel == "metadata.redb" {
             paths.metadata_db()
         } else if let Some(seg) = rel.strip_prefix("wal/") {
@@ -318,7 +316,8 @@ mod tests {
 
     fn write_bundle(dir: &Path, uuid: [u8; 16]) -> SnapshotManifest {
         std::fs::create_dir_all(dir.join("wal")).unwrap();
-        std::fs::write(dir.join("arena.bin"), b"arena-bytes").unwrap();
+        std::fs::create_dir_all(dir.join("ns/1/2")).unwrap();
+        std::fs::write(dir.join("ns/1/2/vectors.arena"), b"arena-bytes").unwrap();
         std::fs::write(dir.join("metadata.redb"), b"redb-bytes").unwrap();
         std::fs::write(dir.join("wal/0000000000.wal"), b"wal-seg-0").unwrap();
         std::fs::create_dir_all(dir.join("archive/ns=1/space=2")).unwrap();
@@ -326,7 +325,7 @@ mod tests {
 
         let mut files = BTreeMap::new();
         for rel in [
-            "arena.bin",
+            "ns/1/2/vectors.arena",
             "metadata.redb",
             "wal/0000000000.wal",
             "archive/ns=1/space=2/_SUCCESS",
@@ -377,15 +376,15 @@ mod tests {
         let snap = tmp.path().join("snap");
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
         write_bundle(&snap, uuid);
-        // Flip one byte of arena.bin without touching the manifest.
-        let arena = snap.join("arena.bin");
+        // Flip one byte of a shard-level file without touching the manifest.
+        let arena = snap.join("metadata.redb");
         let mut bytes = std::fs::read(&arena).unwrap();
         bytes[0] ^= 0xFF;
         std::fs::write(&arena, bytes).unwrap();
 
         let err = verify_snapshot(&snap, uuid).unwrap_err();
         match err {
-            RestoreError::Integrity { file, .. } => assert_eq!(file, "arena.bin"),
+            RestoreError::Integrity { file, .. } => assert_eq!(file, "metadata.redb"),
             other => panic!("expected Integrity, got {other:?}"),
         }
     }
@@ -410,7 +409,11 @@ mod tests {
         assert_eq!(report.wal_segments_placed, 1);
 
         let paths = ShardPaths::at(&target);
-        assert_eq!(std::fs::read(paths.arena()).unwrap(), b"arena-bytes");
+        assert_eq!(
+            std::fs::read(target.join("ns/1/2/vectors.arena")).unwrap(),
+            b"arena-bytes",
+            "a space's arena is placed back in its space"
+        );
         assert_eq!(std::fs::read(paths.metadata_db()).unwrap(), b"redb-bytes");
         assert_eq!(
             std::fs::read(target.join("wal/0000000000.wal")).unwrap(),
@@ -439,17 +442,17 @@ mod tests {
         let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
         write_bundle(&snap, uuid);
         brain_storage::ensure_dirs(&target).unwrap();
-        std::fs::write(ShardPaths::at(&target).arena(), b"original-arena").unwrap();
+        std::fs::write(ShardPaths::at(&target).metadata_db(), b"original-store").unwrap();
 
         // Corrupt the bundle.
         std::fs::write(snap.join("metadata.redb"), b"tampered").unwrap();
 
         let err = restore_snapshot(&snap, &target, uuid).unwrap_err();
         assert!(matches!(err, RestoreError::Integrity { .. }));
-        // Target arena untouched — verification ran before any placement.
+        // Target untouched — verification ran before any placement.
         assert_eq!(
-            std::fs::read(ShardPaths::at(&target).arena()).unwrap(),
-            b"original-arena"
+            std::fs::read(ShardPaths::at(&target).metadata_db()).unwrap(),
+            b"original-store"
         );
     }
 }
