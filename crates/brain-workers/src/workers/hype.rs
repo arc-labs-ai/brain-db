@@ -29,11 +29,13 @@ use brain_embed::Dispatcher;
 use brain_index::HypeHnswIndex;
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
-use brain_metadata::llm_cache::{LlmCacheKey, LlmResponse as CachedResponse, LLM_RESPONSES_TABLE};
 use brain_metadata::{
     hype_generation_is_current, hype_generation_put, hype_vector_put, hype_vectors_delete_memory,
     llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, LlmCacheDb,
     HYPE_EXTRACTOR_VERSION,
+};
+use brain_metadata::{
+    llm_cache_get, llm_cache_put, LlmCacheKeying, LlmCacheRequest, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
@@ -196,6 +198,7 @@ impl HypeGenerator {
         let (questions, cost_micro) = match self
             .questions_for(
                 &store,
+                memory_id,
                 namespace,
                 text,
                 neighborhood,
@@ -425,6 +428,7 @@ impl HypeGenerator {
         let (questions, cost_micro) = match self
             .questions_for(
                 &store,
+                memory_id,
                 namespace,
                 text,
                 neighborhood,
@@ -630,6 +634,7 @@ impl HypeGenerator {
     async fn questions_for(
         &self,
         store: &SharedMetadataDb,
+        memory_id: MemoryId,
         namespace: &str,
         text: &str,
         neighborhood: &str,
@@ -640,9 +645,8 @@ impl HypeGenerator {
         // questions), so a neighborhood change must miss the cache.
         let input_hash = input_hash(text, neighborhood);
 
-        // Resolve before touching the cache: the credential scope is part of
-        // the cache key, so a lookup without it could serve a row another
-        // tenant's key paid for.
+        // Resolve the credential first: with none there is no model to ask, and
+        // nothing a cache could usefully answer.
         let credential = match self.resolver.client_for(namespace, None).await {
             CredentialOutcome::Ready(c) => c,
             CredentialOutcome::Missing => {
@@ -660,9 +664,16 @@ impl HypeGenerator {
         };
         let client = credential.client.clone();
         let model_id_hash = client.model_id_hash();
-        let scope = credential.scope.get();
 
-        if let Some(blob) = self.cache_get(input_hash, model_id_hash, scope) {
+        // The cache holds the generation sealed under the memory's own subject
+        // key, because the questions quote the text. A memory naming no subject
+        // is not cached.
+        let cache_entry = cache_keying(store, memory_id);
+        let cache_request = cache_request(&input_hash, model_id_hash);
+        if let Some(blob) = cache_entry
+            .as_ref()
+            .and_then(|keying| self.cache_get(store, keying, &cache_request))
+        {
             let raw = String::from_utf8_lossy(&blob);
             return Ok((parse_questions(&raw, self.num_questions), 0));
         }
@@ -706,13 +717,15 @@ impl HypeGenerator {
             // Cache the raw reply so a re-ingest re-parses the same text
             // for free. A parse-empty reply is not cached (it may be a
             // transient model hiccup worth retrying next time).
-            self.cache_put(
-                input_hash,
-                model_id_hash,
-                scope,
-                resp.content.clone().into_bytes(),
-                resp.tokens_out as u32,
-            );
+            if let Some(keying) = cache_entry.as_ref() {
+                self.cache_put(
+                    store,
+                    keying,
+                    &cache_request,
+                    resp.content.as_bytes(),
+                    resp.tokens_out as u32,
+                );
+            }
         }
         Ok((questions, resp.cost_micro_usd))
     }
@@ -781,41 +794,71 @@ do not use pronouns.\n\nText:\n{text}\n\nConnected facts:\n{neighborhood}"
         )
     }
 
-    fn cache_get(&self, input_hash: [u8; 32], model_id_hash: u64, scope: u64) -> Option<Vec<u8>> {
+    fn cache_get(
+        &self,
+        store: &SharedMetadataDb,
+        keying: &LlmCacheKeying,
+        request: &LlmCacheRequest<'_>,
+    ) -> Option<Vec<u8>> {
+        let keys = store.entity_keys().ok()?;
         let db = self.cache.lock();
         let rtxn = db.read_txn().ok()?;
-        let t = rtxn.open_table(LLM_RESPONSES_TABLE).ok()?;
-        let key = cache_key(input_hash, model_id_hash, scope);
-        let row = t.get(&key).ok().flatten()?;
-        Some(row.value().response_blob)
+        llm_cache_get(&rtxn, Some(keys as &dyn SubjectDataKeys), keying, request).into_hit()
     }
 
     fn cache_put(
         &self,
-        input_hash: [u8; 32],
-        model_id_hash: u64,
-        scope: u64,
-        blob: Vec<u8>,
+        store: &SharedMetadataDb,
+        keying: &LlmCacheKeying,
+        request: &LlmCacheRequest<'_>,
+        blob: &[u8],
         tokens: u32,
     ) {
-        let now_nanos = now_unix_nanos();
-        let expires = now_nanos.saturating_add(HYPE_CACHE_TTL.as_nanos() as u64);
+        let Ok(keys) = store.entity_keys() else {
+            return;
+        };
         let mut db = self.cache.lock();
         let Ok(wtxn) = db.write_txn() else {
             return;
         };
-        let key = cache_key(input_hash, model_id_hash, scope);
-        let value = CachedResponse::new(blob, now_nanos, expires, tokens, model_id_hash);
-        {
-            let Ok(mut t) = wtxn.open_table(LLM_RESPONSES_TABLE) else {
-                return;
-            };
-            if t.insert(&key, &value).is_err() {
-                return;
-            }
+        let written = llm_cache_put(
+            &wtxn,
+            Some(keys as &dyn SubjectDataKeys),
+            keying,
+            request,
+            blob,
+            tokens,
+            now_unix_nanos(),
+            HYPE_CACHE_TTL,
+        );
+        if written.is_ok() {
+            let _ = wtxn.commit();
         }
-        let _ = wtxn.commit();
     }
+}
+
+/// The cache request for one HyPE generation.
+///
+/// Its version component is [`HYPE_EXTRACTOR_VERSION`], the same number that
+/// stamps the stored generation record: one constant serves the generation gate
+/// and the response cache, so a bump reopens the gate and misses the cache
+/// together and the two cannot name different generators. Both the read and the
+/// write of the cache go through here, so neither can key on anything else.
+fn cache_request(input_hash: &[u8; 32], model_id_hash: u64) -> LlmCacheRequest<'_> {
+    LlmCacheRequest {
+        extractor_id: HYPE_CACHE_EXTRACTOR_ID,
+        extractor_version: HYPE_EXTRACTOR_VERSION,
+        model_id: model_id_hash,
+        content: input_hash,
+    }
+}
+
+/// What the sealed cache keys one memory's HyPE generation by, read off the
+/// memory's own committed row. `None` when the row is absent or names no
+/// subject: such a memory is not cached.
+fn cache_keying(store: &SharedMetadataDb, memory_id: MemoryId) -> Option<LlmCacheKeying> {
+    let rtxn = store.read_txn().ok()?;
+    LlmCacheKeying::of_memory(&rtxn, memory_id).ok()
 }
 
 /// Parse a newline-delimited question list, stripping common list noise
@@ -846,23 +889,6 @@ fn parse_questions(raw: &str, num_questions: usize) -> Vec<String> {
     out
 }
 
-/// The LLM response cache key for one HyPE generation.
-///
-/// Its version component is [`HYPE_EXTRACTOR_VERSION`], the same number that
-/// stamps the stored generation record: one constant serves the generation gate
-/// and the response cache, so a bump reopens the gate and misses the cache
-/// together and the two cannot name different generators. Both the read and the
-/// write of the cache go through here, so neither can key on anything else.
-fn cache_key(input_hash: [u8; 32], model_id_hash: u64, scope: u64) -> LlmCacheKey {
-    (
-        input_hash,
-        HYPE_CACHE_EXTRACTOR_ID,
-        HYPE_EXTRACTOR_VERSION,
-        model_id_hash,
-        scope,
-    )
-}
-
 /// Hash of the `(text, neighborhood)` pair. Used both as the LLM-cache key
 /// (a changed neighborhood must miss the cache and regenerate) and as the input
 /// half of the stored generation record the refresh gate compares against. A
@@ -885,7 +911,7 @@ fn now_unix_nanos() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_key, input_hash, parse_questions, HypeGenerator};
+    use super::{cache_request, input_hash, parse_questions, HypeGenerator};
     use std::sync::Arc;
 
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, VECTOR_DIM};
@@ -1203,6 +1229,103 @@ mod tests {
         wtxn.commit().unwrap();
     }
 
+    /// A memory row that names a subject, with that subject's data key minted in
+    /// the store's own key source: what a first-party write leaves behind.
+    fn seed_memory_naming_a_subject(metadata: &MetadataDb, memory_id: MemoryId) {
+        use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        let row = MemoryMetadata::new_active(
+            memory_id,
+            NamespaceId(1),
+            SpaceId::NIL,
+            SessionId::DEFAULT,
+            0,
+            0,
+            Some(brain_metadata::tables::memory::MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            1.0,
+            1,
+            0,
+        );
+        let wtxn = metadata.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&memory_id.to_be_bytes(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+        // The store's key source mints a subject's data key at its first seal.
+        metadata
+            .entity_keys()
+            .unwrap()
+            .seal_subject_payload(
+                FIXTURE_SUBJECT,
+                &brain_metadata::RowAad::new("ns-test".into(), "probe".into(), "probe"),
+                b"mint",
+            )
+            .unwrap();
+    }
+
+    /// A generation quotes the memory it came from, so it is cached sealed
+    /// under that memory's subject key and is not readable from the cache file.
+    #[tokio::test]
+    async fn a_generation_is_cached_sealed_under_the_memorys_subject() {
+        use redb::ReadableTableMetadata;
+        let (generator, stores, dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([31; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_memory_naming_a_subject(&metadata, memory_id);
+
+        let outcome = generator
+            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
+            .await;
+        assert_ne!(outcome.questions_written, 0);
+
+        let sealed_rows = {
+            let db = generator.cache.lock();
+            let rtxn = db.read_txn().unwrap();
+            rtxn.open_table(brain_metadata::llm_cache::scoped::LLM_RESPONSES_SEALED_TABLE)
+                .unwrap()
+                .len()
+                .unwrap()
+        };
+        assert_eq!(
+            sealed_rows, 1,
+            "the generation was cached under the subject"
+        );
+
+        let needle = b"What is this memory?";
+        let raw = std::fs::read(dir.path().join("llm_cache.redb")).unwrap();
+        assert!(
+            !raw.windows(needle.len()).any(|w| w == needle),
+            "the cached generation must not be readable from the cache file",
+        );
+    }
+
+    /// A memory naming no subject is not cached: an entry no subject's erasure
+    /// could reach is one the engine declines to create.
+    #[tokio::test]
+    async fn a_generation_for_a_memory_naming_no_subject_is_not_cached() {
+        use redb::ReadableTableMetadata;
+        let (generator, stores, _dir) = generator_with_question_llm();
+        let memory_id = MemoryId::from_be_bytes([32; 16]);
+        let metadata = stores.get(memory_id.namespace()).unwrap();
+        seed_invalid_memory_kind(&metadata, memory_id);
+
+        let _ = generator
+            .generate_for("ns-test", memory_id, "A memory with a question.", "facts")
+            .await;
+
+        let db = generator.cache.lock();
+        let rtxn = db.read_txn().unwrap();
+        let rows = rtxn
+            .open_table(brain_metadata::llm_cache::scoped::LLM_RESPONSES_SEALED_TABLE)
+            .unwrap()
+            .len()
+            .unwrap();
+        assert_eq!(rows, 0, "nothing was cached for a subject-less memory");
+    }
+
     /// The aid cache a namespace store opened beside itself. Every store this
     /// module's tests use is a real per-namespace store, so it has one.
     fn aids(metadata: &MetadataDb) -> &brain_metadata::AidsCache {
@@ -1258,14 +1381,14 @@ mod tests {
     /// it, which is a bump that silently did not happen.
     #[test]
     fn one_extractor_version_serves_both_the_gate_and_the_llm_cache_key() {
-        let key = cache_key([3u8; 32], 7, 9);
+        let request = cache_request(&[3u8; 32], 7);
         assert_eq!(
-            key.2, HYPE_EXTRACTOR_VERSION,
-            "the cache key's version component IS the extractor version",
+            request.extractor_version, HYPE_EXTRACTOR_VERSION,
+            "the cache request's version component IS the extractor version",
         );
         assert_eq!(
             HypeGeneration::current([3u8; 32]).extractor_version,
-            key.2,
+            request.extractor_version,
             "and it is the same number the stored generation record carries",
         );
     }

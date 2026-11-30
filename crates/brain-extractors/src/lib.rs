@@ -60,8 +60,8 @@ pub use enricher_hook::{run_pipeline_enrichers, EnricherHook, EnricherHookOutcom
 pub use framework::{
     evaluate_trigger_on_encode, EntityMention, ExtractedItem, ExtractionContext,
     ExtractionFailureClass, ExtractionFuture, ExtractionResult, ExtractionStatus, Extractor,
-    ExtractorContext, ExtractorError, ExtractorRegistry, NeighborMemory, RelationMention,
-    StatementMention, TriggerDecision, SYSTEM_NAMESPACE,
+    ExtractorContext, ExtractorError, ExtractorRegistry, LlmCacheContext, NeighborMemory,
+    RelationMention, StatementMention, TriggerDecision, SYSTEM_NAMESPACE,
 };
 pub use llm::{LlmExtractor, LlmExtractorInner, ResponseSchema};
 pub use materialize::{

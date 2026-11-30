@@ -195,9 +195,9 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
 
 [admin]
 # Operator admin secret gating the /v1/* admin HTTP plane (key mint /
-# revoke / stats). The admin listener refuses to start without it. Override
-# with BRAIN__ADMIN__TOKEN; never reuse this placeholder in production.
-token = "docker-admin-token"
+# revoke / stats). Deliberately not set here: the image ships no secret, and
+# the admin listener refuses to start without one. Supply it as
+# BRAIN__ADMIN__TOKEN (docker-compose.yml requires it).
 
 [monitoring.logging]
 level = "info"

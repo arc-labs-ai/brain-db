@@ -42,12 +42,16 @@ struct TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> PathBuf {
+    fn dir(
+        &self,
+        namespace: brain_core::NamespaceId,
+        scope: LexicalScope,
+    ) -> Result<PathBuf, brain_index::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
     }
 }
 

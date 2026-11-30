@@ -7229,7 +7229,8 @@ mod tests {
                 brain_index::LexicalScope::MemoryText,
                 brain_index::LexicalScope::StatementText,
             ] {
-                let index_dir = brain_index::LexicalDirs::dir(&dirs, namespace, scope);
+                let index_dir = brain_index::LexicalDirs::dir(&dirs, namespace, scope)
+                    .expect("a lexical directory");
                 assert!(
                     index_dir.is_dir(),
                     "namespace {id}'s {scope:?} index directory should exist after spawn"

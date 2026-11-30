@@ -24,12 +24,16 @@ struct TestDirs {
 }
 
 impl LexicalDirs for TestDirs {
-    fn dir(&self, namespace: brain_core::NamespaceId, scope: LexicalScope) -> std::path::PathBuf {
+    fn dir(
+        &self,
+        namespace: brain_core::NamespaceId,
+        scope: LexicalScope,
+    ) -> Result<std::path::PathBuf, crate::tantivy_shard::LexicalOpenError> {
         let leaf = match scope {
             LexicalScope::MemoryText => "memory-text",
             LexicalScope::StatementText => "statement-text",
         };
-        self.root.join(namespace.raw().to_string()).join(leaf)
+        Ok(self.root.join(namespace.raw().to_string()).join(leaf))
     }
 }
 
@@ -988,7 +992,9 @@ fn a_republished_namespace_is_what_the_retriever_serves_next() {
     assert_eq!(hits.len(), 1, "old index serves alpha before swap");
     assert_eq!(hits[0].id, RankedItemId::Memory(alpha));
 
-    let memory_dir = dirs.dir(NS, LexicalScope::MemoryText);
+    let memory_dir = dirs
+        .dir(NS, LexicalScope::MemoryText)
+        .expect("a lexical directory");
     std::fs::remove_dir_all(memory_dir).expect("remove old memory index");
     indexes.release(NS);
     let shard_b = indexes.get(NS).expect("reopen namespace indexes");
@@ -1048,7 +1054,9 @@ fn repeated_republication_always_serves_the_latest_index() {
     );
 
     for (i, term) in ["second", "third"].iter().enumerate() {
-        let memory_dir = dirs.dir(NS, LexicalScope::MemoryText);
+        let memory_dir = dirs
+            .dir(NS, LexicalScope::MemoryText)
+            .expect("a lexical directory");
         std::fs::remove_dir_all(memory_dir).expect("remove old memory index");
         indexes.release(NS);
         let shard = indexes.get(NS).expect("reopen namespace indexes");

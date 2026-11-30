@@ -62,39 +62,21 @@ impl brain_index::LexicalDirs for ShardLexicalDirs {
         &self,
         namespace: brain_core::NamespaceId,
         scope: brain_index::LexicalScope,
-    ) -> std::path::PathBuf {
-        match brain_storage::NamespacePaths::resolve(&self.shard_root, namespace) {
-            Ok(paths) => match scope {
-                brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
-                brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+    ) -> Result<std::path::PathBuf, brain_index::LexicalOpenError> {
+        // A namespace whose address cannot be read has no directory yet, and
+        // naming another would put its postings where a neighbour's, or its
+        // own once the catalog recovers, belong. The registry caches what it
+        // opens, so the refusal is what keeps a transient fault transient.
+        let paths = brain_storage::NamespacePaths::resolve(&self.shard_root, namespace).map_err(
+            |error| brain_index::LexicalOpenError::Unaddressed {
+                namespace,
+                reason: error.to_string(),
             },
-            Err(error) => {
-                tracing::error!(
-                    namespace = namespace.raw(),
-                    %error,
-                    "this namespace's storage address is unreadable, so its lexical index has \
-                     no directory; this pass writes under a reserved name nothing reads",
-                );
-                // A reserved component no address can ever spell: an address is
-                // 36 characters of lowercase hexadecimal and hyphens and never
-                // begins with `.`. A pass taken while the catalog is unreadable
-                // therefore cannot put one namespace's postings in another's
-                // directory. A lexical index is rebuildable; a neighbour's
-                // postings inside it would not be.
-                let unaddressed = self
-                    .shard_root
-                    .join(brain_storage::NS_DIR)
-                    .join(format!(".unaddressed-{}", namespace.raw()));
-                match scope {
-                    brain_index::LexicalScope::MemoryText => {
-                        unaddressed.join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR)
-                    }
-                    brain_index::LexicalScope::StatementText => {
-                        unaddressed.join(brain_storage::layout::STATEMENTS_TANTIVY_DIR)
-                    }
-                }
-            }
-        }
+        )?;
+        Ok(match scope {
+            brain_index::LexicalScope::MemoryText => paths.memory_text_tantivy(),
+            brain_index::LexicalScope::StatementText => paths.statements_tantivy(),
+        })
     }
 }
 
@@ -363,5 +345,54 @@ mod tests {
         let p = CommitPolicy::default();
         assert_eq!(p.n_writes, 256);
         assert_eq!(p.interval, Duration::from_millis(1000));
+    }
+
+    /// A namespace opened while the catalog is unreadable is refused and not
+    /// cached. Once the catalog reads again the same registry opens the
+    /// namespace's own directory, so no stand-in index outlives the fault.
+    #[test]
+    fn an_unreadable_catalog_refuses_the_open_and_caches_nothing() {
+        let root = tempfile::tempdir().expect("a shard root");
+        let indexes = lexical_indexes_at(root.path());
+        // A populated `ns/` is what makes an unreadable catalog a fault and
+        // not a fresh shard.
+        indexes
+            .get(brain_core::NamespaceId::from(2))
+            .expect("an addressable namespace opens");
+        let catalog = brain_storage::ShardPaths::at(root.path()).namespace_catalog();
+        let good = std::fs::read(&catalog).expect("the catalog was written");
+        std::fs::write(&catalog, b"not a catalog").expect("corrupt the catalog");
+
+        let namespace = brain_core::NamespaceId::from(1);
+        let refused = indexes.get(namespace);
+        assert!(
+            matches!(
+                refused,
+                Err(brain_index::LexicalOpenError::Unaddressed { .. })
+            ),
+            "an unaddressable namespace must be refused, got {refused:?}",
+        );
+        assert!(!indexes.is_resident(namespace), "a refusal caches nothing");
+
+        std::fs::write(&catalog, good).expect("repair the catalog");
+        indexes
+            .get(namespace)
+            .expect("the open succeeds once it can be addressed");
+        let own = brain_storage::NamespacePaths::resolve(root.path(), namespace)
+            .expect("the namespace's address")
+            .memory_text_tantivy();
+        assert!(
+            own.is_dir(),
+            "the index lives in the namespace's own directory"
+        );
+        let strays: Vec<_> = std::fs::read_dir(root.path().join(brain_storage::NS_DIR))
+            .expect("the ns directory")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "no reserved stand-in directory: {strays:?}"
+        );
     }
 }
