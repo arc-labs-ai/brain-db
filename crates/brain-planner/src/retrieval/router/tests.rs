@@ -86,7 +86,10 @@ fn lowercase_text_doesnt_trigger_all_caps_path() {
 fn rule_5_default_free_text_picks_semantic_lexical_only() {
     let d = route(&req_with_text("budget pushback"));
     assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(1.0));
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(1.0));
+    // Semantic-led: a cue with no anchor and no exact term shares few words
+    // with the passage that answers it, so lexical orders within its own lane
+    // without displacing the semantic ordering.
+    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(0.5));
     // No graph on the default free-text path: the graph lane needs a
     // resolved entity anchor, and the unanchored memory-edge walk buried
     // direct semantic/lexical hits.
@@ -294,7 +297,7 @@ fn title_case_mention_alone_does_not_select_graph() {
     // path: semantic + lexical only.
     assert_eq!(retriever_weight(&d, Retriever::Graph), None);
     assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(1.0));
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(1.0));
+    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(0.5));
 }
 
 #[test]

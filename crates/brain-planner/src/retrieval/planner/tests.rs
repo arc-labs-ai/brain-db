@@ -44,7 +44,10 @@ fn default_free_text_plan() {
     // fires only on a resolved entity anchor.
     assert_eq!(p.retrievers.len(), 2);
     assert_eq!(weight_of(&p, Retriever::Semantic), Some(1.0));
-    assert_eq!(weight_of(&p, Retriever::Lexical), Some(1.0));
+    // The rule's own weight. `a_free_text_cue_resolves_lexical_below_semantic`
+    // pins what fusion ends up using, which is the max of this and the class
+    // profile's.
+    assert_eq!(weight_of(&p, Retriever::Lexical), Some(0.5));
     assert!(!has_retriever(&p, Retriever::Graph));
     assert_eq!(p.fusion.k, DEFAULT_K);
 }
@@ -419,6 +422,35 @@ fn fusion_weights_take_router_value_when_request_default() {
     };
     let p = plan(&req).expect("plan");
     assert!((p.fusion.weights.graph - 2.0).abs() < 1e-6);
+}
+
+/// A free-text cue with no anchor and no exact term is semantic-led: lexical
+/// orders within its own lane and does not displace the semantic ordering.
+///
+/// The resolved weight is the MAXIMUM of the router rule's and the class
+/// profile's, so this asserts the end-to-end value rather than either source:
+/// a rule and a profile that disagree silently take the larger of the two.
+#[test]
+fn a_free_text_cue_resolves_lexical_below_semantic() {
+    let req = QueryRequest {
+        text: Some("how should I label a computed column".into()),
+        ..Default::default()
+    };
+    let p = plan(&req).expect("plan");
+    assert!(
+        (p.fusion.weights.lexical - 0.5).abs() < 1e-6,
+        "free-text lexical weight resolved to {}, not 0.5 — a router rule or a \
+         class profile is holding it up",
+        p.fusion.weights.lexical,
+    );
+    assert!(
+        p.fusion.weights.semantic > p.fusion.weights.lexical,
+        "a free-text cue must stay semantic-led",
+    );
+    assert!(
+        p.fusion.weights.lexical > 0.0,
+        "lexical still reaches rows the semantic pool does not",
+    );
 }
 
 // ---------------------------------------------------------------------------
