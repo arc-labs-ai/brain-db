@@ -490,6 +490,37 @@ impl NamespaceStores {
         Ok(())
     }
 
+    /// Whether something besides this resolver's own resident set holds
+    /// space `ord`'s store open — a write in flight, a request mid-read, a
+    /// sweep. Never opens the store. What an eviction must not cut under
+    /// (§8c): closing a space a write is using would drop the RAM state it is
+    /// keeping current.
+    #[must_use]
+    pub fn space_in_use_at(
+        &self,
+        namespace: brain_core::NamespaceId,
+        ord: brain_storage::SpaceOrd,
+    ) -> bool {
+        let cache = self
+            .per_space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(store) = cache
+            .open
+            .get(&(namespace, ord))
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return false;
+        };
+        let held_by_cache = cache
+            .resident
+            .iter()
+            .filter(|(key, _)| *key == (namespace, ord))
+            .count();
+        // One reference is the upgrade just taken.
+        Arc::strong_count(&store) > held_by_cache + 1
+    }
+
     /// The space stores open right now: the resident set and any still held
     /// elsewhere. A background pass over resident RAM state walks these, and
     /// never opens a closed space to do it.

@@ -250,6 +250,10 @@ fn active_candidates(
             .unwrap_or_default();
         let excluded = if has_hold_read(rtxn, namespace_id, id)? {
             Some(policy::Exclusion::LegalHold)
+        } else if brain_metadata::tables::residency::phase2_pending_get(rtxn, namespace_id, id)?
+            .is_some()
+        {
+            Some(policy::Exclusion::ErasurePhaseTwoOutstanding)
         } else {
             runtime_exclusion_for(runtime_exclusions, id)
         };
@@ -275,6 +279,7 @@ pub fn over_budget_victims(
     db: &brain_metadata::MetadataDb,
     namespace_id: u32,
     now_unix_nanos: u64,
+    runtime_exclusions: &[([u8; 16], policy::Exclusion)],
 ) -> Result<Vec<[u8; 16]>, ResidencyManagerError> {
     let rtxn = db.read_txn()?;
     let budget = budget_get(&rtxn, namespace_id)?.require(namespace_id)?;
@@ -283,7 +288,7 @@ pub fn over_budget_victims(
     if bytes <= budget.bytes_limit && spaces <= budget.space_limit {
         return Ok(Vec::new());
     }
-    let candidates = active_candidates(&rtxn, namespace_id, None, &[])?;
+    let candidates = active_candidates(&rtxn, namespace_id, None, runtime_exclusions)?;
     let mut victims = Vec::new();
     for candidate in
         policy::eviction_order(&candidates, now_unix_nanos, budget.minimum_residency_nanos)
@@ -396,6 +401,19 @@ pub fn evict(
     }
     if has_hold_write(&wtxn, namespace_id, space_id)? {
         return Err(refused(space_id, "legal hold"));
+    }
+    {
+        use redb::ReadableTable as _;
+        let pending = wtxn.open_table(brain_metadata::tables::residency::PHASE2_PENDING_TABLE)?;
+        if pending
+            .get(&brain_metadata::tables::space::space_key(
+                namespace_id,
+                space_id,
+            ))?
+            .is_some()
+        {
+            return Err(refused(space_id, "erasure phase 2 outstanding"));
+        }
     }
     if let Some(exclusion) = runtime_exclusion {
         return Err(refused(space_id, format!("{exclusion:?}")));

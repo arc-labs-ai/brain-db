@@ -51,6 +51,40 @@ impl Default for ResidencyLimits {
 /// from_lsn)` → records applied.
 pub type DeferredReplay = dyn Fn(u32, [u8; 16], u64) -> Result<u64, String> + Send + Sync;
 
+/// Activation measurements (§8c): how long each activation took and how big
+/// the space was. The activation estimate is in bytes because no time model
+/// has data behind it; these histograms are that data.
+#[derive(Debug)]
+pub struct ActivationMetrics {
+    /// Wall time of each activation, deferred replay and keyword-index
+    /// recovery included, in ms.
+    pub duration_ms: crate::metrics::histogram::Histogram,
+    /// The vector count of each activated space.
+    pub vectors: crate::metrics::histogram::Histogram,
+}
+
+/// Vector-count buckets for [`ActivationMetrics::vectors`]: around the
+/// brute-force tier and the resident-graph ceiling.
+const ACTIVATION_VECTOR_BUCKETS: &[f64] = &[
+    100.0,
+    1_000.0,
+    5_000.0,
+    20_000.0,
+    50_000.0,
+    100_000.0,
+    250_000.0,
+    1_000_000.0,
+];
+
+impl Default for ActivationMetrics {
+    fn default() -> Self {
+        Self {
+            duration_ms: crate::metrics::histogram::Histogram::new_default_ms(),
+            vectors: crate::metrics::histogram::Histogram::new(ACTIVATION_VECTOR_BUCKETS),
+        }
+    }
+}
+
 /// Recalls of one space since the last pass: `(latest, count)`.
 type RecallCount = (u64, u64);
 
@@ -70,6 +104,11 @@ pub struct ShardResidency {
     lexical: Option<(Arc<brain_index::LexicalIndexes>, std::path::PathBuf)>,
     /// Replays a space's records a lazy boot deferred, before it activates.
     deferred_replay: Option<Arc<DeferredReplay>>,
+    /// Open transactions, so a space with one is never evicted. Set once the
+    /// ops context that owns the store exists.
+    txns: std::sync::OnceLock<Arc<brain_ops::TxnStore>>,
+    /// Activation durations and sizes.
+    metrics: Arc<ActivationMetrics>,
 }
 
 impl ShardResidency {
@@ -86,7 +125,46 @@ impl ShardResidency {
             recalls: Mutex::new(HashMap::new()),
             lexical: None,
             deferred_replay: None,
+            txns: std::sync::OnceLock::new(),
+            metrics: Arc::new(ActivationMetrics::default()),
         }
+    }
+
+    /// Record activations into `metrics` (shared with `/metrics`).
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ActivationMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Consult `txns` so a space with an open transaction is never evicted.
+    pub fn set_txn_store(&self, txns: Arc<brain_ops::TxnStore>) {
+        let _ = self.txns.set(txns);
+    }
+
+    /// Whether `space` (ordinal `ord`) has a write in flight — its store
+    /// held beyond the resident set — or a transaction open (§8c).
+    fn busy(&self, namespace: NamespaceId, space: [u8; 16], ord: u16) -> bool {
+        self.stores.space_in_use_at(namespace, ord)
+            || self
+                .txns
+                .get()
+                .is_some_and(|txns| txns.has_open_txn(namespace, SpaceId::from(space)))
+    }
+
+    /// The runtime exclusions of `namespace`'s spaces: every busy one.
+    fn runtime_exclusions(
+        &self,
+        db: &brain_metadata::MetadataDb,
+        namespace: u32,
+    ) -> Vec<([u8; 16], super::policy::Exclusion)> {
+        let id = NamespaceId::from(namespace);
+        db.space_ordinals(namespace)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(space, ord)| self.busy(id, *space, *ord))
+            .map(|(space, _)| (space, super::policy::Exclusion::InFlightWrite))
+            .collect()
     }
 
     /// Replay each activated space's deferred WAL records (§4b) through
@@ -201,10 +279,14 @@ impl ShardResidency {
         space: [u8; 16],
         vectors: u64,
     ) -> Result<cost::ActivationEstimate, OpError> {
+        let started = std::time::Instant::now();
         self.ensure_budget(db, namespace).map_err(internal)?;
         let now = now_nanos();
         let estimate = cost::ActivationEstimate::for_space(vectors);
-        match super::plan_activation(db, namespace, space, vectors, now, &[]).map_err(internal)? {
+        let exclusions = self.runtime_exclusions(db, namespace);
+        match super::plan_activation(db, namespace, space, vectors, now, &exclusions)
+            .map_err(internal)?
+        {
             Plan::Fits => {}
             Plan::EvictFirst(victims) => {
                 for victim in victims {
@@ -233,7 +315,23 @@ impl ShardResidency {
         self.replay_deferred(db, namespace, space)?;
         self.open_for_activation(namespace, space)?;
         match super::commit_activation(db, namespace, space, vectors, now) {
-            Ok(estimate) => Ok(estimate),
+            Ok(estimate) => {
+                let elapsed = started.elapsed();
+                self.metrics
+                    .duration_ms
+                    .observe_ms(elapsed.as_secs_f64() * 1000.0);
+                #[allow(clippy::cast_precision_loss)]
+                self.metrics.vectors.observe(vectors as f64);
+                tracing::info!(
+                    target: "brain_server::residency",
+                    namespace,
+                    vectors,
+                    estimate_bytes = estimate.bytes,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "space activated",
+                );
+                Ok(estimate)
+            }
             Err(ResidencyManagerError::BudgetExceeded {
                 bytes, headroom, ..
             }) => Err(OpError::ActivationRefused(format!(
@@ -252,7 +350,19 @@ impl ShardResidency {
         space: [u8; 16],
         now: u64,
     ) -> Result<(), ResidencyManagerError> {
-        super::evict(db, namespace, space, now, None)?;
+        let busy = db
+            .space_ordinals(namespace)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(id, _)| *id == space)
+            .is_some_and(|(_, ord)| self.busy(NamespaceId::from(namespace), space, ord));
+        super::evict(
+            db,
+            namespace,
+            space,
+            now,
+            busy.then_some(super::policy::Exclusion::InFlightWrite),
+        )?;
         self.release_ram(namespace, space);
         Ok(())
     }
@@ -298,7 +408,8 @@ impl ShardResidency {
                 let vectors = space_vectors(&db, namespace, space).unwrap_or(0);
                 super::commit_activation(&db, namespace, space, vectors, now)?;
             }
-            for victim in super::over_budget_victims(&db, namespace, now)? {
+            let exclusions = self.runtime_exclusions(&db, namespace);
+            for victim in super::over_budget_victims(&db, namespace, now, &exclusions)? {
                 if evicted >= max_evictions {
                     break;
                 }
@@ -308,7 +419,7 @@ impl ShardResidency {
                     Err(e) => return Err(e),
                 }
             }
-            if !super::over_budget_victims(&db, namespace, now)?.is_empty() {
+            if !super::over_budget_victims(&db, namespace, now, &exclusions)?.is_empty() {
                 report.still_over_budget += 1;
             }
         }
@@ -358,6 +469,23 @@ impl ResidencyGate for ShardResidency {
                 })
             }
         }
+    }
+
+    fn catch_up(&self, namespace: NamespaceId, space: SpaceId) -> Result<(), OpError> {
+        self.catch_up_space(namespace.raw(), space.into())
+    }
+}
+
+impl ShardResidency {
+    /// See [`ResidencyGate::catch_up`]. Reads only the pending marker unless
+    /// the space has one, so a namespace-wide read over caught-up spaces
+    /// opens nothing.
+    fn catch_up_space(&self, namespace: u32, space: [u8; 16]) -> Result<(), OpError> {
+        let db = self
+            .stores
+            .namespace(NamespaceId::from(namespace))
+            .map_err(|e| OpError::Internal(format!("namespace store: {e}")))?;
+        self.replay_deferred(&db, namespace, space)
     }
 }
 
@@ -614,5 +742,86 @@ mod tests {
         assert_eq!(report.evicted, 1);
         assert_eq!(activity(&f, [8; 16]), SpaceActivity::Inactive);
         assert_eq!(activity(&f, [9; 16]), SpaceActivity::Active);
+    }
+
+    /// A namespace over its space ceiling with two Active spaces; the
+    /// recalled one is `keep`, so the other is the coldest.
+    fn over_by_one(f: &Fixture, cold: [u8; 16], keep: [u8; 16]) {
+        seed(f, cold, SpaceActivity::Active, 1);
+        seed(f, keep, SpaceActivity::Active, 1);
+        read(f, keep).unwrap();
+    }
+
+    /// A space whose store something holds — a write in flight — is skipped
+    /// by eviction even when it is the coldest (§8c).
+    #[test]
+    fn a_space_with_a_write_in_flight_is_never_evicted() {
+        let f = fixture(ResidencyLimits {
+            spaces_per_namespace: 1,
+            ..no_minimum()
+        });
+        over_by_one(&f, [11; 16], [12; 16]);
+        let held = f.stores.space(NamespaceId::from(NS), [11; 16]).unwrap();
+        f.gate.pass(16).unwrap();
+        assert_eq!(
+            activity(&f, [11; 16]),
+            SpaceActivity::Active,
+            "the busy space is excluded though it is the coldest"
+        );
+        assert_eq!(
+            activity(&f, [12; 16]),
+            SpaceActivity::Inactive,
+            "the other one goes"
+        );
+        drop(held);
+        let db = ns_db(&f);
+        f.gate
+            .evict(&db, NS, [11; 16], now_nanos())
+            .expect("once the write lets go it is evictable");
+    }
+
+    /// A space with erasure phase 2 outstanding is never evicted, by the
+    /// pass or directly, until the completion clears its marker.
+    #[test]
+    fn a_space_owing_erasure_phase_two_is_never_evicted() {
+        use brain_metadata::tables::residency::{phase2_pending_complete, phase2_pending_note};
+        let f = fixture(ResidencyLimits {
+            spaces_per_namespace: 1,
+            ..no_minimum()
+        });
+        over_by_one(&f, [13; 16], [14; 16]);
+        let db = ns_db(&f);
+        let wtxn = db.write_txn().unwrap();
+        phase2_pending_note(&wtxn, NS, [13; 16], 7).unwrap();
+        wtxn.commit().unwrap();
+
+        f.gate.pass(16).unwrap();
+        assert_eq!(activity(&f, [13; 16]), SpaceActivity::Active);
+        assert!(matches!(
+            f.gate.evict(&db, NS, [13; 16], now_nanos()),
+            Err(ResidencyManagerError::EvictionRefused { .. })
+        ));
+
+        let wtxn = db.write_txn().unwrap();
+        assert_eq!(phase2_pending_complete(&wtxn, NS, 7).unwrap(), 1);
+        wtxn.commit().unwrap();
+        f.gate
+            .evict(&db, NS, [13; 16], now_nanos())
+            .expect("evictable once phase 2 completes");
+    }
+
+    /// Each activation is measured: its duration and the space's size.
+    #[test]
+    fn an_activation_is_measured() {
+        let f = fixture(no_minimum());
+        seed(&f, [15; 16], SpaceActivity::Inactive, 42);
+        assert!(matches!(
+            read(&f, [15; 16]),
+            Err(OpError::SpaceActivating { .. })
+        ));
+        assert_eq!(f.gate.metrics.duration_ms.snapshot().count, 1);
+        let vectors = f.gate.metrics.vectors.snapshot();
+        assert_eq!(vectors.count, 1);
+        assert_eq!(vectors.sum, 42.0);
     }
 }

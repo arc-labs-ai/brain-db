@@ -1208,6 +1208,9 @@ pub struct ShardHandle {
     /// End-to-end RECALL (query) metrics. Same shared-by-`Arc` shape as
     /// [`Self::retriever_metrics`].
     query_metrics: Arc<brain_ops::QueryMetrics>,
+    /// Space activation durations and sizes (§8c). Shared by `Arc` with the
+    /// shard's residency manager, which records each activation.
+    activation_metrics: Arc<crate::residency::gate::ActivationMetrics>,
     /// Write-path metrics: per-phase submit counters and the ack
     /// path's per-stage latency histograms. Always wired — every shard
     /// serves writes. Shared by `Arc` with the shard's
@@ -1241,6 +1244,7 @@ impl ShardHandle {
             confidence_sweep_metrics: Arc::new(brain_ops::ConfidenceSweepMetrics::new()),
             retriever_metrics: Arc::new(brain_ops::RetrieverMetrics::new()),
             query_metrics: Arc::new(brain_ops::QueryMetrics::new()),
+            activation_metrics: Arc::default(),
             writer_metrics: Arc::new(brain_ops::WriterMetrics::new()),
         }
     }
@@ -1336,6 +1340,12 @@ impl ShardHandle {
     #[must_use]
     pub fn retriever_metrics(&self) -> Arc<brain_ops::RetrieverMetrics> {
         self.retriever_metrics.clone()
+    }
+
+    /// Read-only handle to the space-activation metrics.
+    #[must_use]
+    pub fn activation_metrics(&self) -> Arc<crate::residency::gate::ActivationMetrics> {
+        self.activation_metrics.clone()
     }
 
     /// Read-only handle to the end-to-end RECALL (query) metric state.
@@ -3956,6 +3966,9 @@ pub fn spawn_shard(
     let retriever_metrics_for_handle: Arc<brain_ops::RetrieverMetrics> =
         Arc::new(brain_ops::RetrieverMetrics::new());
     let retriever_metrics_for_closure = retriever_metrics_for_handle.clone();
+    let activation_metrics_for_handle: Arc<crate::residency::gate::ActivationMetrics> =
+        Arc::default();
+    let activation_metrics_for_closure = activation_metrics_for_handle.clone();
     let query_metrics_for_handle: Arc<brain_ops::QueryMetrics> =
         Arc::new(brain_ops::QueryMetrics::new());
     let query_metrics_for_closure = query_metrics_for_handle.clone();
@@ -4584,7 +4597,9 @@ pub fn spawn_shard(
                 residency_limits,
             )
             .with_lexical(lexical_indexes_for_residency, tantivy_dir_for_residency)
-            .with_deferred_replay(deferred_replay));
+            .with_deferred_replay(deferred_replay)
+            .with_metrics(activation_metrics_for_closure));
+            let residency_for_txns = residency.clone();
             let residency_for_worker: Arc<dyn brain_workers::ResidencySource> = residency.clone();
             let ops = Rc::new(
                 OpsContext::new(
@@ -4610,6 +4625,7 @@ pub fn spawn_shard(
                 .with_shard_count(total_shards_for_ops)
                 .with_residency(residency),
             );
+            residency_for_txns.set_txn_store(ops.txn_store.clone());
 
             // Spawn the per-shard fanout task: drains the in-process
             // broadcast EventBus (`ops.events`) into the cross-shard
@@ -5292,6 +5308,7 @@ pub fn spawn_shard(
         statement_embed_metrics: statement_embed_metrics_for_handle,
         confidence_sweep_metrics: confidence_sweep_metrics_for_handle,
         retriever_metrics: retriever_metrics_for_handle,
+        activation_metrics: activation_metrics_for_handle,
         query_metrics: query_metrics_for_handle,
         writer_metrics: writer_metrics_for_handle,
     };

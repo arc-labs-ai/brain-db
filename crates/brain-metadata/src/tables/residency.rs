@@ -745,3 +745,81 @@ mod tests {
         assert_eq!(row.recall_count, 2);
     }
 }
+
+/// Per-space "erasure phase 2 outstanding" (§9a, §8c), keyed like
+/// [`SPACE_RESIDENCY_TABLE`]: the sequence of the phase 1 receipt whose
+/// structural rebuild has not completed. Set when a phase 1 receipt naming the
+/// space is appended, cleared when the phase 2 completion naming that receipt
+/// is. While a row exists the space is never evicted — an eviction mid-rebuild
+/// would drop the half-rebuilt structures and rebuild them from rows later,
+/// leaving the receipt's completion claim ahead of the structures it covers.
+/// Kept here, beside the residency rows eviction reads, because the receipt
+/// chain is a separate file the eraser holds open.
+pub const PHASE2_PENDING_TABLE: TableDefinition<'static, [u8; 20], u64> =
+    TableDefinition::new("erasure_phase2_pending");
+
+/// The phase 1 receipt `space` has phase 2 outstanding for, if any.
+///
+/// # Errors
+/// A redb failure other than a missing table.
+pub fn phase2_pending_get(
+    rtxn: &ReadTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<Option<u64>, ResidencyError> {
+    let table = match rtxn.open_table(PHASE2_PENDING_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(table
+        .get(&residency_key(namespace_id, space_id))?
+        .map(|v| v.value()))
+}
+
+/// Record that `space` has phase 2 outstanding for phase 1 receipt `seq`.
+/// An earlier outstanding receipt is kept: the space stays pinned until the
+/// oldest one completes.
+///
+/// # Errors
+/// A redb failure.
+pub fn phase2_pending_note(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    seq: u64,
+) -> Result<(), ResidencyError> {
+    let mut table = wtxn.open_table(PHASE2_PENDING_TABLE)?;
+    let key = residency_key(namespace_id, space_id);
+    let keep = table.get(&key)?.map_or(seq, |v| v.value().min(seq));
+    table.insert(&key, keep)?;
+    Ok(())
+}
+
+/// Clear every space of `namespace_id` whose outstanding phase 2 is the one
+/// phase 1 receipt `seq` names. Returns how many were cleared.
+///
+/// # Errors
+/// A redb failure other than a missing table.
+pub fn phase2_pending_complete(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    seq: u64,
+) -> Result<usize, ResidencyError> {
+    let mut table = match wtxn.open_table(PHASE2_PENDING_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let (start, end) = residency_range_bounds(namespace_id);
+    let done: Vec<[u8; 20]> = table
+        .range(start..=end)?
+        .filter_map(Result::ok)
+        .filter(|(_, v)| v.value() == seq)
+        .map(|(k, _)| k.value())
+        .collect();
+    for key in &done {
+        table.remove(key)?;
+    }
+    Ok(done.len())
+}

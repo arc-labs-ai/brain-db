@@ -46,6 +46,29 @@ impl NamespaceStore {
     }
 }
 
+/// Keep the per-space phase 2 marker eviction reads (§8c) in step with a
+/// receipt: a phase 1 receipt pins every space it reached, and its phase 2
+/// completion releases them.
+fn mark_phase2(
+    wtxn: &redb::WriteTransaction,
+    namespace_id: u32,
+    receipt: &brain_metadata::erasure_receipt::ErasureReceipt,
+) -> Result<(), brain_metadata::tables::residency::ResidencyError> {
+    use brain_metadata::erasure_receipt::ReceiptKind;
+    use brain_metadata::tables::residency::{phase2_pending_complete, phase2_pending_note};
+    match receipt.kind {
+        ReceiptKind::Phase1 => {
+            for space in &receipt.spaces {
+                phase2_pending_note(wtxn, namespace_id, *space, receipt.seq)?;
+            }
+        }
+        ReceiptKind::Phase2Completion { completes_seq } => {
+            phase2_pending_complete(wtxn, namespace_id, completes_seq)?;
+        }
+    }
+    Ok(())
+}
+
 fn failed(stage: &'static str, error: impl std::fmt::Display) -> EraseError {
     EraseError::Failed {
         stage,
@@ -220,8 +243,20 @@ impl SubjectEraser for StoreSubjectEraser {
         let log = receipts
             .get(&store.receipt_path)
             .ok_or_else(|| failed("receipt", "namespace receipt chain is not open"))?;
-        log.append(draft, &signer)
-            .map_err(|e| failed("receipt append", e))
+        let signed = log
+            .append(draft, &signer)
+            .map_err(|e| failed("receipt append", e))?;
+        // The per-space phase 2 marker eviction reads (§8c): a phase 1 pins
+        // every space it reached until its completion is appended.
+        let wtxn = store
+            .db
+            .write_txn()
+            .map_err(|e| failed("phase 2 marker transaction", e))?;
+        mark_phase2(&wtxn, store.id.raw(), &signed.receipt)
+            .map_err(|e| failed("phase 2 marker", e))?;
+        wtxn.commit()
+            .map_err(|e| failed("phase 2 marker commit", e))?;
+        Ok(signed)
     }
 
     fn hold_set(
@@ -283,5 +318,64 @@ impl SubjectEraser for StoreSubjectEraser {
         // without knowing whether the subject's data must be preserved.
         legal_holds_in_space(&rtxn, RowScope::from_bytes(store.id.raw(), space))
             .map_err(|e| failed("hold read", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_metadata::erasure_receipt::{ErasureCounts, ErasureReceipt, ReceiptKind};
+    use brain_metadata::tables::residency::phase2_pending_get;
+
+    fn receipt(seq: u64, kind: ReceiptKind, spaces: Vec<[u8; 16]>) -> ErasureReceipt {
+        ErasureReceipt {
+            seq,
+            prev: [0; 32],
+            kind,
+            namespace: "acme".into(),
+            subject_bytes: [9; 16],
+            spaces,
+            destroyed_key_ids: Vec::new(),
+            destruction_seqs: Vec::new(),
+            counts: ErasureCounts::default(),
+            issued_at_unix_ms: 0,
+            phase2_deadline_unix_ms: 0,
+            not_reached_count: 0,
+            not_reached_digest: [0; 32],
+            endpoints: Vec::new(),
+            endpoints_stated: false,
+            verifier: [0; 32],
+        }
+    }
+
+    /// A phase 1 receipt pins every space it reached against eviction, and
+    /// its phase 2 completion releases exactly those spaces (§8c).
+    #[test]
+    fn a_phase1_receipt_pins_its_spaces_until_its_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("ns.meta")).unwrap();
+        let (a, b, other) = ([1; 16], [2; 16], [3; 16]);
+
+        let wtxn = db.write_txn().unwrap();
+        mark_phase2(&wtxn, 1, &receipt(7, ReceiptKind::Phase1, vec![a, b])).unwrap();
+        mark_phase2(&wtxn, 1, &receipt(8, ReceiptKind::Phase1, vec![other])).unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(phase2_pending_get(&rtxn, 1, a).unwrap(), Some(7));
+        assert_eq!(phase2_pending_get(&rtxn, 1, b).unwrap(), Some(7));
+        drop(rtxn);
+
+        let wtxn = db.write_txn().unwrap();
+        let completion = ReceiptKind::Phase2Completion { completes_seq: 7 };
+        mark_phase2(&wtxn, 1, &receipt(9, completion, Vec::new())).unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(phase2_pending_get(&rtxn, 1, a).unwrap(), None);
+        assert_eq!(phase2_pending_get(&rtxn, 1, b).unwrap(), None);
+        assert_eq!(
+            phase2_pending_get(&rtxn, 1, other).unwrap(),
+            Some(8),
+            "another erasure's pin is untouched"
+        );
     }
 }

@@ -104,6 +104,10 @@ pub struct TxnEntry {
     /// Frozen delegated identity for a txn begun with `act_as`. `None` for a
     /// non-delegated txn, which commits as the connection's own identity.
     pub delegated: Option<DelegatedIdentity>,
+    /// The `(namespace, space)` the txn buffers writes for — the caller's own
+    /// at TXN_BEGIN, delegated or not. A space with an open txn is never
+    /// evicted (§8c): its commit would land in a space no longer resident.
+    pub scope: (brain_core::NamespaceId, brain_core::SpaceId),
     /// Wire-level session that opened this txn. The connection layer
     /// fans out [`TxnStore::abort_orphaned_for_connection`] when this
     /// session's TCP/TLS connection drops, so buffered work doesn't
@@ -283,6 +287,20 @@ pub(crate) enum CommitClaim {
 }
 
 impl TxnStore {
+    /// Whether a txn buffering for `(namespace, space)` is open — Active or
+    /// mid-commit.
+    #[must_use]
+    pub fn has_open_txn(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+    ) -> bool {
+        self.entries.lock().values().any(|entry| {
+            entry.scope == (namespace, space)
+                && matches!(entry.state, TxnState::Active | TxnState::Committing)
+        })
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -595,6 +613,7 @@ pub async fn handle_txn_begin(
         final_response: None,
         buffer: Some(TxnBuffer::default()),
         delegated,
+        scope: (ctx.executor.caller_namespace, ctx.executor.caller_space),
         connection_id,
     };
     entries.insert(req.txn_id, entry);
@@ -1003,6 +1022,7 @@ mod tests {
                 final_response: None,
                 buffer: Some(buffer),
                 delegated: None,
+                scope: (brain_core::NamespaceId::SYSTEM, brain_core::SpaceId::NIL),
                 connection_id: [0u8; 16],
             },
         );
@@ -1042,6 +1062,7 @@ mod tests {
                 final_response: None,
                 buffer: Some(buffer),
                 delegated: None,
+                scope: (brain_core::NamespaceId::SYSTEM, brain_core::SpaceId::NIL),
                 connection_id: [0u8; 16],
             },
         );
@@ -1051,5 +1072,32 @@ mod tests {
             .expect("active txn must be abortable");
         assert_eq!(response.txn_id, id);
         assert_eq!(response.operations_discarded, 2);
+    }
+
+    /// A txn is open for the scope it began in until it commits or aborts:
+    /// what keeps a space with one from being evicted (§8c).
+    #[test]
+    fn an_open_txn_is_reported_for_its_own_scope_only() {
+        let store = TxnStore::new();
+        let ns = brain_core::NamespaceId::from(3u32);
+        let space = brain_core::SpaceId::from([5u8; 16]);
+        store.entries.lock().insert(
+            [1u8; 16],
+            TxnEntry {
+                state: TxnState::Active,
+                started_at_unix_nanos: 1,
+                expires_at_unix_nanos: u64::MAX,
+                timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+                final_response: None,
+                buffer: Some(TxnBuffer::default()),
+                delegated: None,
+                scope: (ns, space),
+                connection_id: [0u8; 16],
+            },
+        );
+        assert!(store.has_open_txn(ns, space));
+        assert!(!store.has_open_txn(ns, brain_core::SpaceId::from([6u8; 16])));
+        store.entries.lock().get_mut(&[1u8; 16]).unwrap().state = TxnState::Committed;
+        assert!(!store.has_open_txn(ns, space));
     }
 }

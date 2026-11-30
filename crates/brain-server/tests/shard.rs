@@ -875,3 +875,87 @@ async fn an_eager_boot_replays_an_inactive_space_and_a_stranded_deferral() {
     run_shard(dir.path(), false, async |_| {}).await;
     assert_eq!(space_state(&shard_dir, ns, inactive), (1, None));
 }
+
+/// Replayed is not resident (§4b, §8c): a namespace-wide recall over a space
+/// a lazy boot deferred applies the deferred records to its rows before it
+/// reads them, and leaves the space Inactive and uncharged — a broad read
+/// never makes every space it touches resident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespace_wide_read_catches_a_deferred_space_up_without_activating_it() {
+    use brain_metadata::tables::space::SpaceActivity;
+    use brain_protocol::ops::memory::{RecallRequest, RecallScopeWire};
+    let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let (inactive, active) = ([7u8; 16], [8u8; 16]);
+    seed_space_states(
+        &shard_dir,
+        ns,
+        &[
+            (inactive, SpaceActivity::Inactive),
+            (active, SpaceActivity::Active),
+        ],
+    );
+    run_shard(dir.path(), false, async |h| {
+        h.append_wal_record(encode_record(ns, 0, 7)).await.unwrap();
+    })
+    .await;
+
+    run_shard(dir.path(), true, async |h| {
+        let caller = brain_ops::RequestCaller::from_scope(
+            SpaceId::from(active),
+            [0u8; 16],
+            [0u8; 16],
+            "acme".into(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        let req = RecallRequest {
+            scope: RecallScopeWire::Namespace,
+            trace: false,
+            cue_text: "anything".into(),
+            subject_name: String::new(),
+            max_results: 20,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: true,
+            request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
+            txn_id: None,
+            act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+            include_kb: false,
+        };
+        h.recall_gather(req, caller, tracing::Span::none())
+            .await
+            .expect("namespace-wide gather");
+    })
+    .await;
+
+    assert_eq!(
+        space_state(&shard_dir, ns, inactive),
+        (1, None),
+        "the deferred record is applied and the marker cleared"
+    );
+    let stores = offline_stores(&shard_dir);
+    let meta = stores.namespace(ns).unwrap();
+    let rtxn = meta.read_txn().unwrap();
+    assert_eq!(
+        brain_metadata::space_get(&rtxn, ns.raw(), inactive)
+            .unwrap()
+            .unwrap()
+            .activity,
+        SpaceActivity::Inactive,
+        "a broad read does not activate the space"
+    );
+    let charged = brain_metadata::tables::residency::residency_get(&rtxn, ns.raw(), inactive)
+        .unwrap()
+        .map_or(0, |row| row.charged_bytes);
+    assert_eq!(charged, 0, "and charges nothing to the budget");
+}

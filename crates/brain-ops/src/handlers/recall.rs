@@ -442,11 +442,33 @@ pub async fn recall_gather_namespace(
     // Force the widened read scope regardless of the wire value that reached
     // this shard — this entry point IS the namespace fan-out.
     req.scope = RecallScopeWire::Namespace;
+    catch_up_namespace(ctx)?;
     let gathered = gather_recall(&req, ctx).await?;
     Ok(NamespaceRecallPartial {
         memories: gathered.memories,
         post_fusion_drops: gathered.post_fusion_drops,
     })
+}
+
+/// Bring every space of the caller's namespace on this shard up to date
+/// before a namespace-wide read fans out over them: a space whose WAL
+/// records a lazy boot deferred gets them applied to its rows on disk —
+/// without being activated, so the read does not make every space it touches
+/// resident (§4b, §8c). A context with no residency gate has nothing deferred.
+fn catch_up_namespace(ctx: &OpsContext) -> Result<(), OpError> {
+    let Some(gate) = ctx.residency.as_ref() else {
+        return Ok(());
+    };
+    let namespace = ctx.executor.caller_namespace;
+    let ordinals = ctx
+        .executor
+        .namespace_store()?
+        .space_ordinals(namespace.raw())
+        .map_err(brain_metadata::MetadataDbError::from)?;
+    for (space, _) in ordinals {
+        gate.catch_up(namespace, brain_core::SpaceId::from(space))?;
+    }
+    Ok(())
 }
 
 /// Merge every shard's gather partial into one global candidate pool

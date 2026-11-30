@@ -73,6 +73,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_confidence_sweep_metrics(&mut s, snap.shards);
     emit_llm_cache_sweep_metrics(&mut s, snap.shards);
     emit_retriever_metrics(&mut s, snap.shards);
+    emit_activation_metrics(&mut s, snap.shards);
     emit_query_metrics(&mut s, snap.shards);
     emit_read_degrade_metrics(&mut s);
     emit_writer_metrics(&mut s, snap.shards);
@@ -1195,6 +1196,41 @@ fn emit_llm_cache_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
 /// unbounded cardinality). Same dispatch shape as
 /// [`emit_statement_embed_metrics`]; recorded by the RECALL handler
 /// after each `execute`.
+fn emit_activation_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_space_activation_ms",
+        "Wall time of each space activation, deferred replay and keyword-index recovery included.",
+        "histogram",
+    );
+    for shard in shards {
+        let labels = format!("shard=\"{}\"", shard.shard_id());
+        let metrics = shard.activation_metrics();
+        emit_histogram(
+            out,
+            "brain_space_activation_ms",
+            &labels,
+            &metrics.duration_ms,
+        );
+    }
+    emit_header(
+        out,
+        "brain_space_activation_vectors",
+        "Vector count of each activated space.",
+        "histogram",
+    );
+    for shard in shards {
+        let labels = format!("shard=\"{}\"", shard.shard_id());
+        let metrics = shard.activation_metrics();
+        emit_histogram(
+            out,
+            "brain_space_activation_vectors",
+            &labels,
+            &metrics.vectors,
+        );
+    }
+}
+
 fn emit_retriever_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,

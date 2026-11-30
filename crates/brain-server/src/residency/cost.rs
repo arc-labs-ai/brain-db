@@ -41,8 +41,11 @@ pub fn space_resident_bytes(vector_count: u64) -> u64 {
 
 /// What activating a space will make resident, and under which model.
 ///
-/// The estimate is in **bytes**, not in time. No activation has ever run here,
-/// so there is no measured spread of actual against estimated duration, and a
+/// The estimate is in **bytes**, not in time. Every activation records its
+/// wall time and the space's vector count (`brain_space_activation_ms`,
+/// `brain_space_activation_vectors`); a time model is fitted from those once
+/// they hold data, and not before. Until then there is
+/// no measured spread of actual against estimated duration, and a
 /// latency this module invented would be a promise with no basis. A caller is
 /// told what will become resident; it is not told how long that will take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

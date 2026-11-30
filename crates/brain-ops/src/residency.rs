@@ -25,4 +25,21 @@ pub trait ResidencyGate: Send + Sync {
         space: brain_core::SpaceId,
         read: bool,
     ) -> Result<(), OpError>;
+
+    /// Bring `space`'s rows up to date without making it resident: apply the
+    /// WAL records a lazy boot deferred for it (§4b) to its rows on disk and
+    /// clear its pending marker. No activation, no budget charge, no RAM
+    /// structure. A namespace-wide read calls this for every space it fans
+    /// out to, so it never reads a deferred space's stale rows — and never
+    /// makes every space it touches resident. A no-op when nothing is pending.
+    ///
+    /// # Errors
+    /// The pending marker or the replay failed.
+    fn catch_up(
+        &self,
+        _namespace: brain_core::NamespaceId,
+        _space: brain_core::SpaceId,
+    ) -> Result<(), OpError> {
+        Ok(())
+    }
 }

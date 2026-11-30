@@ -2259,7 +2259,8 @@ fn the_space_registry_row_is_read_from_the_namespaces_own_store() {
     assert_eq!(
         retriever
             .space_row_count(ns(), space.into())
-            .expect("space_row_count"),
+            .expect("space_row_count")
+            .map(|(rows, _)| rows),
         Some(9),
         "the count must come from the namespace's own registry row, not the shard store's",
     );
@@ -2275,7 +2276,8 @@ fn the_brute_force_fallthrough_does_not_fire_when_the_registry_row_is_where_it_b
     assert_eq!(
         retriever
             .space_row_count(ns(), space.into())
-            .expect("space_row_count"),
+            .expect("space_row_count")
+            .map(|(rows, _)| rows),
         Some(3),
         "a registry row in the namespace's own store is found, so the routing gate reads a \
          count instead of falling through to a scan of a store with nothing in it",

@@ -393,13 +393,18 @@ impl BrainSemanticRetriever {
         };
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
         for &space in &spaces {
-            let Some(rows) = self.space_row_count(namespace_id, space)? else {
+            let Some((rows, active)) = self.space_row_count(namespace_id, space)? else {
                 continue;
             };
             // A read that admits forgotten memories is served exactly: a
             // space's graph is folded from its live timeline and cannot
-            // promise to hold a memory forgotten before it was folded.
-            let graph_hits = if rows > SPACE_BRUTEFORCE_MAX && !filters.include_tombstoned {
+            // promise to hold a memory forgotten before it was folded. A
+            // space that is not Active is served exactly too: a graph is RAM
+            // the residency manager charges at activation, and a
+            // namespace-wide read touching a cold space must not make it
+            // resident (§8c).
+            let graph_hits = if active && rows > SPACE_BRUTEFORCE_MAX && !filters.include_tombstoned
+            {
                 self.per_space_memory(vector, config, filters, space, rows)?
             } else {
                 None
@@ -433,14 +438,19 @@ impl BrainSemanticRetriever {
         &self,
         namespace_id: u32,
         space_bytes: [u8; 16],
-    ) -> Result<Option<u64>, SemanticError> {
+    ) -> Result<Option<(u64, bool)>, SemanticError> {
         let store = self.namespace_store(namespace_id)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
         let count = brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
             .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
-            .map(|meta| meta.memory_count);
+            .map(|meta| {
+                (
+                    meta.memory_count,
+                    meta.activity == brain_metadata::tables::space::SpaceActivity::Active,
+                )
+            });
         if count.is_none() {
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",
