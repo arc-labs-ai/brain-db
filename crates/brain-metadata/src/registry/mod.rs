@@ -86,6 +86,10 @@ pub struct SessionListEntry {
 /// A write that brings a space into being mints that space's key. A
 /// write into a space whose key cannot be minted is **refused**, so no
 /// memory lands in a space the entity graph cannot serve.
+///
+/// The owning space's row is written before the session's, so a refused
+/// write leaves no session row either: a session is never addressable
+/// without the space that owns it.
 #[allow(clippy::too_many_arguments)]
 pub fn touch_on_write(
     wtxn: &WriteTransaction,
@@ -97,6 +101,14 @@ pub fn touch_on_write(
     at_unix_nanos: u64,
     memory_is_new: bool,
 ) -> Result<(), RegistryError> {
+    ensure_space_row(
+        wtxn,
+        space_keys,
+        namespace_id,
+        space_id,
+        space_string,
+        at_unix_nanos,
+    )?;
     let session_created = touch_session_row(
         wtxn,
         namespace_id,
@@ -105,16 +117,7 @@ pub fn touch_on_write(
         at_unix_nanos,
         memory_is_new,
     )?;
-    touch_space_row(
-        wtxn,
-        space_keys,
-        namespace_id,
-        space_id,
-        space_string,
-        at_unix_nanos,
-        session_created,
-        memory_is_new,
-    )?;
+    bump_space_counts(wtxn, namespace_id, space_id, session_created, memory_is_new)?;
     Ok(())
 }
 
@@ -179,16 +182,21 @@ fn touch_session_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn touch_space_row(
+/// Bring the owning space's registry row into being, or advance it, BEFORE
+/// any row that belongs to it is written.
+///
+/// A write that brings a space into being mints that space's key here, and a
+/// mint the keystore refuses refuses the write. This runs first so that a
+/// refusal leaves nothing addressable in a space that has no row: a session
+/// or memory row committed alongside a refused mint would belong to a space
+/// that does not exist.
+fn ensure_space_row(
     wtxn: &WriteTransaction,
     space_keys: &dyn SpaceKeys,
     namespace_id: u32,
     space_id: [u8; 16],
     space_string: &str,
     at: u64,
-    session_created: bool,
-    memory_is_new: bool,
 ) -> Result<(), RegistryError> {
     let key = space_key(namespace_id, space_id);
     let mut spaces = wtxn.open_table(SPACES_TABLE)?;
@@ -199,12 +207,6 @@ fn touch_space_row(
     match existing {
         Some(mut m) => {
             m.last_active_unix_nanos = m.last_active_unix_nanos.max(at);
-            if memory_is_new {
-                m.memory_count = m.memory_count.saturating_add(1);
-            }
-            if session_created {
-                m.session_count = m.session_count.saturating_add(1);
-            }
             // Back-fill the human string on a row first created without one
             // (e.g. an implicit touch that preceded any string-bearing write).
             if m.space_string.is_empty() && !space_string.is_empty() {
@@ -218,12 +220,46 @@ fn touch_space_row(
             // the row is written, so a refusal leaves no registry row
             // for a space with no key.
             mint_space_key(space_keys, namespace_id, space_id)?;
-            let mut m = SpaceMetadata::new(at, space_string.to_string(), None);
-            m.memory_count = u64::from(memory_is_new);
-            m.session_count = u32::from(session_created);
+            let m = SpaceMetadata::new(at, space_string.to_string(), None);
             spaces.insert(&key, &m)?;
         }
     }
+    Ok(())
+}
+
+/// Raise the owning space's denormalized counts once the rows they count
+/// have landed in this transaction.
+///
+/// The row is present because [`ensure_space_row`] ran first; an absent row
+/// leaves the counts alone rather than minting a space here, because a space
+/// row written after its children is the ordering this split exists to
+/// prevent.
+fn bump_space_counts(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_created: bool,
+    memory_is_new: bool,
+) -> Result<(), RegistryError> {
+    if !session_created && !memory_is_new {
+        return Ok(());
+    }
+    let key = space_key(namespace_id, space_id);
+    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
+    let existing = {
+        let g = spaces.get(&key)?;
+        g.map(|v| v.value())
+    };
+    let Some(mut m) = existing else {
+        return Ok(());
+    };
+    if memory_is_new {
+        m.memory_count = m.memory_count.saturating_add(1);
+    }
+    if session_created {
+        m.session_count = m.session_count.saturating_add(1);
+    }
+    spaces.insert(&key, &m)?;
     Ok(())
 }
 
@@ -327,6 +363,10 @@ pub fn space_delete_registry(
 /// `(namespace, space, session_id)` returns the existing row. Ensures the
 /// owning space registry row exists (creating it on first sight). Returns
 /// `(row, created)`.
+///
+/// The owning space row is written before the session row, so a create whose
+/// space cannot be provisioned writes no session: a session is never
+/// addressable without the space that owns it.
 #[allow(clippy::too_many_arguments)]
 pub fn session_create(
     wtxn: &WriteTransaction,
@@ -348,6 +388,11 @@ pub fn session_create(
             return Ok((m, false));
         }
     }
+    // Create the owning space row on first sight, before the session row, so
+    // a session never becomes addressable without its parent. A session
+    // create carries no space string of its own; the owning space's string is
+    // set by its own create / first string-bearing write.
+    ensure_space_row(wtxn, space_keys, namespace_id, space_id, "", at_unix_nanos)?;
     let m = SessionMetadata::new(at_unix_nanos, title);
     {
         let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
@@ -358,20 +403,8 @@ pub fn session_create(
             &(),
         )?;
     }
-    // Keep the owning space's session_count coherent; create the space row on
-    // first sight so a session never dangles without its parent. A session
-    // create carries no space string of its own; the owning space's string is
-    // set by its own create / first string-bearing write.
-    touch_space_row(
-        wtxn,
-        space_keys,
-        namespace_id,
-        space_id,
-        "",
-        at_unix_nanos,
-        true,
-        false,
-    )?;
+    // Keep the owning space's session_count coherent.
+    bump_space_counts(wtxn, namespace_id, space_id, true, false)?;
     Ok((m, true))
 }
 
@@ -635,6 +668,48 @@ mod tests {
         assert!(
             space_get(&r, 7, space).unwrap().is_none(),
             "a refused provision leaves no registry row behind"
+        );
+    }
+
+    #[test]
+    fn a_refused_space_leaves_no_session_row_behind() {
+        // A session row is addressable on its own key, so one committed
+        // alongside a refused space mint is a session in a space that does
+        // not exist. The space row is written first, which is what makes the
+        // refusal take the session with it — including for a caller that
+        // commits the transaction anyway, as WAL replay does when it files a
+        // refusal and advances the LSN.
+        let (_d, db) = db();
+        let refuse = RefuseSpaceKeys;
+        let space = [0xA1; 16];
+
+        let w = db.write_txn().unwrap();
+        assert!(matches!(
+            session_create(&w, &refuse, 11, space, 5, 10, None),
+            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+        ));
+        assert!(matches!(
+            touch_on_write(&w, &refuse, 11, space, "u:a1", 6, 20, true),
+            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
+        ));
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert!(
+            space_get(&r, 11, space).unwrap().is_none(),
+            "a refused provision leaves no space row behind"
+        );
+        assert!(
+            session_get(&r, 11, space, 5).unwrap().is_none(),
+            "a refused session create committed its session row"
+        );
+        assert!(
+            session_get(&r, 11, space, 6).unwrap().is_none(),
+            "a refused first write committed its session row"
+        );
+        assert!(
+            session_list(&r, 11, space, 0).unwrap().is_empty(),
+            "a refused write left a row in the session scope index"
         );
     }
 
