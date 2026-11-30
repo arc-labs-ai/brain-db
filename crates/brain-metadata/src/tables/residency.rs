@@ -32,6 +32,14 @@ pub use crate::tables::space::{
 pub const SPACE_RESIDENCY_TABLE: TableDefinition<'static, [u8; 20], ResidencyRow> =
     TableDefinition::new("space_residency");
 
+/// Per-space "replay pending from LSN" (§4b lazy replay), keyed like
+/// [`SPACE_RESIDENCY_TABLE`]. A row names the first WAL record of the space a
+/// boot deferred instead of applying; the space replays from there when it is
+/// activated, and the row is removed once it has. While any row exists the
+/// WAL keeps every segment from its LSN on. Created by its first write.
+pub const REPLAY_PENDING_TABLE: TableDefinition<'static, [u8; 20], u64> =
+    TableDefinition::new("replay_pending");
+
 /// One namespace's resident budget, keyed by `namespace_id`.
 ///
 /// Although a per-namespace store holds exactly one namespace's budget, the key
@@ -479,6 +487,87 @@ pub fn residency_view(
         activity,
         accounting,
     })
+}
+
+/// The LSN `space` has replay pending from, if any.
+///
+/// # Errors
+/// A redb failure other than a missing table.
+pub fn replay_pending_get(
+    rtxn: &ReadTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<Option<u64>, ResidencyError> {
+    let table = match rtxn.open_table(REPLAY_PENDING_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(table
+        .get(&residency_key(namespace_id, space_id))?
+        .map(|v| v.value()))
+}
+
+/// Every space of this store with replay pending: `(space, from_lsn)`.
+///
+/// # Errors
+/// A redb failure other than a missing table.
+pub fn replay_pending_all(
+    rtxn: &ReadTransaction,
+    namespace_id: u32,
+) -> Result<Vec<([u8; 16], u64)>, ResidencyError> {
+    let table = match rtxn.open_table(REPLAY_PENDING_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let (start, end) = residency_range_bounds(namespace_id);
+    let mut out = Vec::new();
+    for item in table.range(start..=end)? {
+        let (key, value) = item?;
+        let mut space = [0u8; 16];
+        space.copy_from_slice(&key.value()[4..20]);
+        out.push((space, value.value()));
+    }
+    Ok(out)
+}
+
+/// Record that `space` has replay pending from `lsn`, keeping the lower of
+/// this and any LSN already recorded.
+///
+/// # Errors
+/// A redb failure.
+pub fn replay_pending_note(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    lsn: u64,
+) -> Result<(), ResidencyError> {
+    let mut table = wtxn.open_table(REPLAY_PENDING_TABLE)?;
+    let key = residency_key(namespace_id, space_id);
+    let from = table.get(&key)?.map_or(lsn, |v| v.value().min(lsn));
+    table.insert(&key, from)?;
+    Ok(())
+}
+
+/// Clear `space`'s pending replay once it has replayed.
+///
+/// # Errors
+/// A redb failure other than a missing table.
+pub fn replay_pending_clear(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<bool, ResidencyError> {
+    let mut table = match wtxn.open_table(REPLAY_PENDING_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let removed = table
+        .remove(&residency_key(namespace_id, space_id))?
+        .is_some();
+    Ok(removed)
 }
 
 #[cfg(all(test, not(miri)))]

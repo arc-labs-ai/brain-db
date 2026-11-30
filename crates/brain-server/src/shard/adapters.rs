@@ -118,6 +118,9 @@ pub(crate) struct WalDirRetentionSource {
     wal_dir: PathBuf,
     shard_uuid: [u8; 16],
     metadata: SharedMetadataDb,
+    /// Where each namespace's pending replay is recorded (§4b). A segment
+    /// holding a deferred record is never retired, whatever the checkpoint.
+    stores: Option<brain_planner::executor::context::NamespaceStores>,
 }
 
 impl WalDirRetentionSource {
@@ -126,7 +129,29 @@ impl WalDirRetentionSource {
             wal_dir,
             shard_uuid,
             metadata,
+            stores: None,
         }
+    }
+
+    /// Cap retirement below every space's pending-replay LSN.
+    #[must_use]
+    pub(crate) fn with_replay_pending(
+        mut self,
+        stores: brain_planner::executor::context::NamespaceStores,
+    ) -> Self {
+        self.stores = Some(stores);
+        self
+    }
+
+    /// The highest LSN retention may retire through: the checkpoint, held
+    /// below the first record any deferred space still needs.
+    fn retirement_floor(&self) -> u64 {
+        let durable = brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
+        let pending = self
+            .stores
+            .as_ref()
+            .and_then(|stores| crate::shard::replay_pending(stores).into_values().min());
+        retirement_floor(durable, pending)
     }
 
     fn segment_path(&self, segment_seq: u64) -> PathBuf {
@@ -137,15 +162,18 @@ impl WalDirRetentionSource {
     }
 }
 
+/// The highest LSN retention may retire through: `durable`, held below
+/// `pending_from`, the first record a deferred space still has to read.
+fn retirement_floor(durable: u64, pending_from: Option<u64>) -> u64 {
+    pending_from.map_or(durable, |from| durable.min(from.saturating_sub(1)))
+}
+
 impl WalRetentionSource for WalDirRetentionSource {
     fn current_checkpoint(&self) -> CheckpointFuture<'_> {
-        let metadata = self.metadata.clone();
-        Box::pin(async move {
-            // brain_metadata::MetadataDb caches durable_lsn in memory;
-            // the lookup is a single u64 read.
-            let lsn = brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
-            Ok(CheckpointDesc { durable_lsn: lsn })
-        })
+        // The checkpoint, capped below any space's pending replay (§4b): a
+        // segment a deferred space still has to read is never retired.
+        let lsn = self.retirement_floor();
+        Box::pin(async move { Ok(CheckpointDesc { durable_lsn: lsn }) })
     }
 
     fn list_segments(&self) -> SegmentListFuture<'_> {
@@ -821,6 +849,16 @@ mod tests {
             .spawn(move || async move { f().await })
             .expect("spawn glommio executor");
         handle.join().expect("join glommio executor")
+    }
+
+    /// A segment a deferred space still has to read is never retired: the
+    /// floor stops below its first pending record, whatever the checkpoint.
+    #[test]
+    fn retention_stops_below_the_first_pending_replay() {
+        assert_eq!(super::retirement_floor(100, None), 100);
+        assert_eq!(super::retirement_floor(100, Some(40)), 39);
+        assert_eq!(super::retirement_floor(10, Some(40)), 10);
+        assert_eq!(super::retirement_floor(100, Some(0)), 0);
     }
 
     #[test]

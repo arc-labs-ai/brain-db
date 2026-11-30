@@ -561,6 +561,9 @@ pub struct ShardSpawnConfig {
     pub index: IndexSpawnConfig,
     /// Each namespace's resident allowance (§8c), from `[residency]`.
     pub residency: crate::residency::gate::ResidencyLimits,
+    /// Defer an Inactive space's WAL records to its activation (§4b), from
+    /// `[shard] lazy_replay`. Off: every record replays at boot.
+    pub lazy_replay: bool,
     /// Text → vector dispatcher used inside the shard's executor.
     ///
     /// The same `Arc` is cloned into every shard at process startup, so one
@@ -963,6 +966,7 @@ impl ShardSpawnConfig {
             extractor_tuning: ExtractorTuningSpawnConfig::default(),
             index: IndexSpawnConfig::default(),
             residency: crate::residency::gate::ResidencyLimits::default(),
+            lazy_replay: false,
             dispatcher,
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
@@ -3158,6 +3162,67 @@ fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Resu
 // The stores WAL recovery replays into
 // ---------------------------------------------------------------------------
 
+/// Every space with replay pending (§4b), across the shard's namespaces:
+/// `(namespace, space) → from_lsn`. Reads `ns.meta` only; no space store is
+/// opened.
+pub(crate) fn replay_pending(
+    stores: &brain_planner::executor::context::NamespaceStores,
+) -> std::collections::BTreeMap<(u32, [u8; 16]), u64> {
+    let mut out = std::collections::BTreeMap::new();
+    for (namespace, meta) in stores.sweep_namespaces() {
+        let Ok(rtxn) = meta.read_txn() else {
+            continue;
+        };
+        if let Ok(rows) =
+            brain_metadata::tables::residency::replay_pending_all(&rtxn, namespace.raw())
+        {
+            for (space, from) in rows {
+                out.insert((namespace.raw(), space), from);
+            }
+        }
+    }
+    out
+}
+
+/// After a boot's replay: record every space this boot deferred, keeping the
+/// lower of the new and any earlier pending LSN, and clear every pending
+/// space this boot replayed in full.
+fn settle_replay_pending(
+    stores: &brain_planner::executor::context::NamespaceStores,
+    before: &std::collections::BTreeMap<(u32, [u8; 16]), u64>,
+    deferred: &std::collections::BTreeMap<(brain_core::NamespaceId, brain_core::SpaceId), u64>,
+) -> Result<(), String> {
+    use brain_metadata::tables::residency::{replay_pending_clear, replay_pending_note};
+    let deferred: std::collections::BTreeMap<(u32, [u8; 16]), u64> = deferred
+        .iter()
+        .map(|((n, s), lsn)| ((n.raw(), (*s).into()), *lsn))
+        .collect();
+    let touched: std::collections::BTreeSet<u32> = deferred
+        .keys()
+        .chain(before.keys())
+        .map(|(n, _)| *n)
+        .collect();
+    for namespace in touched {
+        let meta = stores
+            .namespace(brain_core::NamespaceId::from(namespace))
+            .map_err(|e| format!("ns.meta {namespace}: {e}"))?;
+        let wtxn = meta.write_txn().map_err(|e| e.to_string())?;
+        for ((n, space), lsn) in deferred.range((namespace, [0u8; 16])..=(namespace, [0xFF; 16])) {
+            replay_pending_note(&wtxn, *n, *space, *lsn).map_err(|e| e.to_string())?;
+        }
+        for (n, space) in before
+            .range((namespace, [0u8; 16])..=(namespace, [0xFF; 16]))
+            .map(|(k, _)| *k)
+        {
+            if !deferred.contains_key(&(n, space)) {
+                replay_pending_clear(&wtxn, n, space).map_err(|e| e.to_string())?;
+            }
+        }
+        wtxn.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The stores a WAL replay writes into: one per namespace, plus the shard
 /// store.
 ///
@@ -3174,13 +3239,73 @@ fn reconcile_namespace_catalog(shard_root: &Path, metadata: &MetadataDb) -> Resu
 /// Stores open lazily, one per namespace the log actually names — never one per
 /// record, and never batched by namespace, because the log decides order and a
 /// batch would replay a namespace's records out of it.
-struct ShardRecoverySinks {
+pub(crate) struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
+    /// Defer an Inactive space's records to its activation (§4b).
+    lazy: bool,
+    /// Spaces with replay pending from an earlier deferral, read from every
+    /// namespace's `ns.meta` when the sinks are built. Their records are read
+    /// again from the pending LSN even below the checkpoint, whether or not
+    /// this boot is lazy: turning the flag off must not strand them.
+    pending: std::collections::BTreeMap<(u32, [u8; 16]), u64>,
 }
 
 impl ShardRecoverySinks {
-    fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
-        Self { stores }
+    pub(crate) fn new(
+        stores: brain_planner::executor::context::NamespaceStores,
+        lazy: bool,
+    ) -> Self {
+        let pending = replay_pending(&stores);
+        Self {
+            stores,
+            lazy,
+            pending,
+        }
+    }
+
+    /// The space a record scope names: a memory's by its id's ordinal.
+    fn scope_space(
+        &self,
+        scope: brain_storage::recovery::RecordScope,
+    ) -> Result<Option<(brain_core::NamespaceId, [u8; 16])>, SinkRouteError> {
+        use brain_storage::recovery::RecordScope;
+        Ok(match scope {
+            RecordScope::Namespace(_) => None,
+            RecordScope::Space(namespace, space) => Some((namespace, space.into())),
+            RecordScope::Memory(id) => {
+                let namespace = id.namespace();
+                let unavailable = |reason: String| SinkRouteError::StoreUnavailable {
+                    namespace: namespace.raw(),
+                    reason,
+                };
+                let ordinals = self
+                    .stores
+                    .namespace(namespace)
+                    .map_err(|e| unavailable(e.to_string()))?
+                    .space_ordinals(namespace.raw())
+                    .map_err(|e| unavailable(e.to_string()))?;
+                ordinals
+                    .into_iter()
+                    .find(|(_, ord)| *ord == id.space_ord())
+                    .map(|(space, _)| (namespace, space))
+            }
+        })
+    }
+
+    /// Whether `space` is Active (or has no registry row, which every space
+    /// written before lifecycle states were recorded is taken to be).
+    fn is_active(&self, namespace: brain_core::NamespaceId, space: [u8; 16]) -> bool {
+        use brain_metadata::tables::space::SpaceActivity;
+        let Ok(meta) = self.stores.namespace(namespace) else {
+            return true;
+        };
+        let Ok(rtxn) = meta.read_txn() else {
+            return true;
+        };
+        brain_metadata::space_get(&rtxn, namespace.raw(), space)
+            .ok()
+            .flatten()
+            .is_none_or(|m| m.activity == SpaceActivity::Active)
     }
 
     /// Whether this shard owns `namespace`.
@@ -3271,6 +3396,46 @@ impl RecoverySinks for ShardRecoverySinks {
 
     fn shard_sink(&self) -> Arc<dyn MetadataSink> {
         Arc::clone(self.stores.shared()) as Arc<dyn MetadataSink>
+    }
+
+    /// §4b: an Inactive space's records wait for its activation when the boot
+    /// is lazy; a space with replay pending is read again from its pending
+    /// LSN; the KB and every Active space replay as an eager boot would.
+    fn disposition(
+        &self,
+        scope: brain_storage::recovery::RecordScope,
+        lsn: u64,
+        durable_lsn: u64,
+    ) -> Result<brain_storage::recovery::Disposition, SinkRouteError> {
+        use brain_storage::recovery::Disposition;
+        let Some((namespace, space)) = self.scope_space(scope)? else {
+            return Ok(if lsn <= durable_lsn {
+                Disposition::Skip
+            } else {
+                Disposition::Replay
+            });
+        };
+        let pending = self
+            .pending
+            .get(&(namespace.raw(), space))
+            .is_some_and(|from| lsn >= *from);
+        if lsn <= durable_lsn && !pending {
+            return Ok(Disposition::Skip);
+        }
+        if self.lazy
+            && space != <[u8; 16]>::from(brain_core::SpaceId::KB)
+            && !self.is_active(namespace, space)
+        {
+            return Ok(Disposition::Defer(
+                namespace,
+                brain_core::SpaceId::from(space),
+            ));
+        }
+        Ok(Disposition::Replay)
+    }
+
+    fn min_pending_lsn(&self) -> Option<u64> {
+        self.pending.values().copied().min()
     }
 
     /// The namespace a phase body was written under, read out of the body.
@@ -3558,8 +3723,20 @@ pub fn spawn_shard(
         // unreadable: a tenant read resolving through the namespace store
         // would find nothing, and a namespace with no rows yet looks exactly
         // the same.
-        let sinks = ShardRecoverySinks::new(stores.clone());
+        let sinks = ShardRecoverySinks::new(stores.clone(), cfg.lazy_replay);
         let (report, alloc) = recover(&mut arena, &wal_dir, shard_uuid, &sinks)?;
+        settle_replay_pending(&stores, &sinks.pending, &report.deferred).map_err(|reason| {
+            ShardError::TantivyRecoveryFailed {
+                source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
+            }
+        })?;
+        if !report.deferred.is_empty() {
+            info!(
+                shard_id,
+                deferred_spaces = report.deferred.len(),
+                "WAL recovery deferred Inactive spaces to their activation"
+            );
+        }
         info!(
             shard_id,
             records_replayed = report.records_replayed,
@@ -3809,6 +3986,32 @@ pub fn spawn_shard(
     let lexical_indexes_for_shard = lexical_indexes.clone();
     let tantivy_dir_for_closure = dir.clone();
     let lexical_indexes_for_residency = lexical_indexes.clone();
+    // An activation replays the space's deferred WAL records (§4b) through
+    // the same store routing a boot uses.
+    let deferred_replay: Arc<crate::residency::gate::DeferredReplay> = {
+        let stores = stores.clone();
+        let wal_dir = wal_dir.clone();
+        Arc::new(move |namespace: u32, space: [u8; 16], from_lsn: u64| {
+            use brain_storage::recovery::RecordScope;
+            let namespace = brain_core::NamespaceId::from(namespace);
+            let ord = stores
+                .space_ord(namespace, space)
+                .map_err(|e| e.to_string())?;
+            let sinks = ShardRecoverySinks::new(stores.clone(), false);
+            brain_storage::recovery::replay_space(
+                &wal_dir,
+                shard_uuid,
+                &sinks,
+                from_lsn,
+                &|scope| match scope {
+                    RecordScope::Space(n, s) => n == namespace && <[u8; 16]>::from(s) == space,
+                    RecordScope::Memory(id) => id.namespace() == namespace && id.space_ord() == ord,
+                    RecordScope::Namespace(_) => false,
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+    };
     let tantivy_dir_for_residency = dir.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
@@ -4380,7 +4583,8 @@ pub fn spawn_shard(
                 semantic_retriever_for_ops.clone(),
                 residency_limits,
             )
-            .with_lexical(lexical_indexes_for_residency, tantivy_dir_for_residency));
+            .with_lexical(lexical_indexes_for_residency, tantivy_dir_for_residency)
+            .with_deferred_replay(deferred_replay));
             let residency_for_worker: Arc<dyn brain_workers::ResidencySource> = residency.clone();
             let ops = Rc::new(
                 OpsContext::new(
@@ -4557,11 +4761,14 @@ pub fn spawn_shard(
             });
 
             let wal_retention_source: Arc<dyn WalRetentionSource> =
-                Arc::new(WalDirRetentionSource::new(
-                    wal_dir_for_executor.clone(),
-                    shard_uuid,
-                    metadata.clone(),
-                ));
+                Arc::new(
+                    WalDirRetentionSource::new(
+                        wal_dir_for_executor.clone(),
+                        shard_uuid,
+                        metadata.clone(),
+                    )
+                    .with_replay_pending(ops.executor.stores.clone()),
+                );
             let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 shard_uuid,
                 snapshots_root_for_executor,
@@ -7019,7 +7226,7 @@ mod tests {
         fn replay(&self) -> Result<u64, ShardError> {
             let mut arena =
                 ArenaFile::open(self.paths.arena(), self.shard_uuid, 16).expect("open arena");
-            let sinks = ShardRecoverySinks::new(self.stores.clone());
+            let sinks = ShardRecoverySinks::new(self.stores.clone(), false);
             let (report, _alloc) =
                 recover(&mut arena, &self.paths.wal_dir(), self.shard_uuid, &sinks)?;
             Ok(report.records_replayed)

@@ -470,6 +470,12 @@ pub struct ShardConfig {
     /// `GET /v1/bounds`.
     #[serde(default, deserialize_with = "deserialize_optional_human_bytes")]
     pub wal_batch_bytes: Option<u64>,
+    /// Replay only Active spaces at boot (§4b): an Inactive space's WAL
+    /// records are deferred and replay when it is activated, so a boot costs
+    /// the working set rather than the corpus. Off by default — every record
+    /// replays at boot, as before.
+    #[serde(default)]
+    pub lazy_replay: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2220,6 +2226,7 @@ impl Config {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
                 wal_batch_bytes: None,
+                lazy_replay: false,
             },
             hnsw: HnswConfig {
                 m: 16,

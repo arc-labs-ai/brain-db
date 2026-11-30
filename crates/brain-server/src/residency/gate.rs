@@ -47,6 +47,10 @@ impl Default for ResidencyLimits {
     }
 }
 
+/// Replays one space's deferred WAL records (§4b): `(namespace, space,
+/// from_lsn)` → records applied.
+pub type DeferredReplay = dyn Fn(u32, [u8; 16], u64) -> Result<u64, String> + Send + Sync;
+
 /// Recalls of one space since the last pass: `(latest, count)`.
 type RecallCount = (u64, u64);
 
@@ -64,6 +68,8 @@ pub struct ShardResidency {
     /// boot recovers Active spaces only, so an Inactive space's are first
     /// checked when it is activated.
     lexical: Option<(Arc<brain_index::LexicalIndexes>, std::path::PathBuf)>,
+    /// Replays a space's records a lazy boot deferred, before it activates.
+    deferred_replay: Option<Arc<DeferredReplay>>,
 }
 
 impl ShardResidency {
@@ -79,7 +85,59 @@ impl ShardResidency {
             limits,
             recalls: Mutex::new(HashMap::new()),
             lexical: None,
+            deferred_replay: None,
         }
+    }
+
+    /// Replay each activated space's deferred WAL records (§4b) through
+    /// `replay` before it serves.
+    #[must_use]
+    pub fn with_deferred_replay(mut self, replay: Arc<DeferredReplay>) -> Self {
+        self.deferred_replay = Some(replay);
+        self
+    }
+
+    /// Replay what a lazy boot deferred for `space`, then clear its pending
+    /// row. Nothing to do when the space has none. Writes to the space are
+    /// held off by this gate while it is Inactive, so no record of it can
+    /// be appended behind the read.
+    fn replay_deferred(
+        &self,
+        db: &brain_metadata::MetadataDb,
+        namespace: u32,
+        space: [u8; 16],
+    ) -> Result<(), OpError> {
+        use brain_metadata::tables::residency::{replay_pending_clear, replay_pending_get};
+        let from = {
+            let rtxn = db
+                .read_txn()
+                .map_err(|e| OpError::Internal(format!("activation: read_txn: {e}")))?;
+            replay_pending_get(&rtxn, namespace, space)
+                .map_err(|e| OpError::Internal(format!("activation: pending replay: {e}")))?
+        };
+        let Some(from) = from else {
+            return Ok(());
+        };
+        let replay = self.deferred_replay.as_ref().ok_or_else(|| {
+            OpError::Internal("activation: the space has deferred records and no replay".into())
+        })?;
+        let applied = replay(namespace, space, from)
+            .map_err(|e| OpError::Internal(format!("activation: deferred replay: {e}")))?;
+        let wtxn = db
+            .write_txn()
+            .map_err(|e| OpError::Internal(format!("activation: write_txn: {e}")))?;
+        replay_pending_clear(&wtxn, namespace, space)
+            .map_err(|e| OpError::Internal(format!("activation: clear pending: {e}")))?;
+        wtxn.commit()
+            .map_err(|e| OpError::Internal(format!("activation: commit: {e}")))?;
+        tracing::info!(
+            target: "brain_server::residency",
+            namespace,
+            from_lsn = from,
+            applied,
+            "activated space replayed its deferred WAL records",
+        );
+        Ok(())
     }
 
     /// Recover each activated space's keyword indexes in `indexes`, whose
@@ -172,6 +230,7 @@ impl ShardResidency {
                 }));
             }
         }
+        self.replay_deferred(db, namespace, space)?;
         self.open_for_activation(namespace, space)?;
         match super::commit_activation(db, namespace, space, vectors, now) {
             Ok(estimate) => Ok(estimate),

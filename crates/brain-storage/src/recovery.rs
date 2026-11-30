@@ -202,6 +202,48 @@ pub trait RecoverySinks {
         self.phase_body_namespace(record)
             .map(RecordScope::Namespace)
     }
+
+    /// What replay does with a record of `scope` at `lsn` (§4b lazy replay).
+    ///
+    /// The default is the eager boot: a record at or below `durable_lsn` is
+    /// already applied, every other one replays. A sink set that replays
+    /// lazily defers an Inactive space's records — they replay when the space
+    /// is activated — and replays a space's records below `durable_lsn` again
+    /// when that space still has replay pending from an earlier deferral.
+    ///
+    /// # Errors
+    /// As [`Self::scope_sink`]: the scope's space could not be resolved.
+    fn disposition(
+        &self,
+        scope: RecordScope,
+        lsn: u64,
+        durable_lsn: u64,
+    ) -> Result<Disposition, SinkRouteError> {
+        let _ = scope;
+        Ok(if lsn <= durable_lsn {
+            Disposition::Skip
+        } else {
+            Disposition::Replay
+        })
+    }
+
+    /// The lowest LSN any space still has replay pending from, when one
+    /// does. Records from it on are read even below `durable_lsn`, so a
+    /// deferred space's records are reached again on the next boot.
+    fn min_pending_lsn(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// What replay does with one record. See [`RecoverySinks::disposition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Apply it to its store.
+    Replay,
+    /// Already applied.
+    Skip,
+    /// Leave it for the activation of this space: its store is not opened.
+    Defer(NamespaceId, brain_core::SpaceId),
 }
 
 /// Where a record's rows live.
@@ -609,6 +651,9 @@ pub struct RecoveryReport {
     /// client. Operators need the exact extent, so it is reported rather than
     /// merely logged.
     pub hole_discard: Option<WalHoleDiscard>,
+    /// Spaces whose records were deferred (§4b lazy replay), each with the
+    /// first LSN deferred: the space replays from there when activated.
+    pub deferred: BTreeMap<(NamespaceId, brain_core::SpaceId), u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,7 +693,9 @@ pub fn recover(
     sinks: &dyn RecoverySinks,
 ) -> Result<(RecoveryReport, SlotAllocator), RecoveryError> {
     let durable_lsn = sinks.durable_lsn();
+    let min_pending = sinks.min_pending_lsn();
     let mut reader = WalReader::open(wal_dir, shard_uuid)?;
+    let mut deferred: BTreeMap<(NamespaceId, brain_core::SpaceId), u64> = BTreeMap::new();
 
     let mut records_replayed: u64 = 0;
     let mut records_skipped: u64 = 0;
@@ -731,7 +778,7 @@ pub fn recover(
         // tail; but they can never sit inside an open transaction (the
         // checkpoint boundary is itself a commit boundary), so this is
         // always a clean boundary.
-        if lsn <= durable_lsn {
+        if lsn <= durable_lsn && min_pending.is_none_or(|floor| lsn < floor) {
             records_skipped += 1;
             advance_tail(
                 &reader,
@@ -778,9 +825,18 @@ pub fn recover(
                     active_txn = None;
                     active_txn_expected = 0;
                     for (b_record, b_payload) in &buffered {
-                        apply(arena, sinks, b_record, b_payload)?;
+                        match apply(
+                            arena,
+                            sinks,
+                            b_record,
+                            b_payload,
+                            durable_lsn,
+                            &mut deferred,
+                        )? {
+                            Applied::Yes => records_replayed += 1,
+                            Applied::No => records_skipped += 1,
+                        }
                     }
-                    records_replayed += buffered.len() as u64;
                     // Commit closes the txn: this is a clean boundary.
                     advance_tail(
                         &reader,
@@ -844,8 +900,10 @@ pub fn recover(
                     // until we see the matching commit.
                 }
                 _ => {
-                    apply(arena, sinks, &record, &payload)?;
-                    records_replayed += 1;
+                    match apply(arena, sinks, &record, &payload, durable_lsn, &mut deferred)? {
+                        Applied::Yes => records_replayed += 1,
+                        Applied::No => records_skipped += 1,
+                    }
                     advance_tail(
                         &reader,
                         lsn,
@@ -916,6 +974,7 @@ pub fn recover(
             next_lsn,
             tail,
             hole_discard,
+            deferred,
         },
         allocator,
     ))
@@ -940,20 +999,50 @@ fn advance_tail(
 // Apply helpers.
 // ---------------------------------------------------------------------------
 
+/// Whether [`apply`] applied the record to its store.
+enum Applied {
+    Yes,
+    /// Already applied, or deferred to its space's activation.
+    No,
+}
+
 fn apply(
     arena: &mut ArenaFile,
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
     payload: &WalPayload,
-) -> Result<(), RecoveryError> {
-    apply_to_arena(arena, record, payload)?;
+    durable_lsn: u64,
+    deferred: &mut BTreeMap<(NamespaceId, brain_core::SpaceId), u64>,
+) -> Result<Applied, RecoveryError> {
     let lsn = record.lsn.raw();
+    // The arena is shard-wide: every record above the checkpoint reaches it,
+    // deferred or not, so the slot allocator never hands out a deferred
+    // memory's slot.
+    if lsn > durable_lsn {
+        apply_to_arena(arena, record, payload)?;
+    }
     // The store is chosen before the apply, and a record that names no store
     // this shard owns stops the boot here rather than landing anywhere.
-    let sink = resolve_sink(sinks, lsn, payload)?;
+    let sink = match record_scope(sinks, lsn, payload)? {
+        None if lsn <= durable_lsn => return Ok(Applied::No),
+        None => sinks.shard_sink(),
+        Some(scope) => match sinks
+            .disposition(scope, lsn, durable_lsn)
+            .map_err(|source| RecoveryError::Routing { lsn, source })?
+        {
+            Disposition::Skip => return Ok(Applied::No),
+            Disposition::Defer(namespace, space) => {
+                deferred.entry((namespace, space)).or_insert(lsn);
+                return Ok(Applied::No);
+            }
+            Disposition::Replay => sinks
+                .scope_sink(scope)
+                .map_err(|source| RecoveryError::Routing { lsn, source })?,
+        },
+    };
     sink.apply(lsn, record.timestamp_ns, payload)
         .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-    Ok(())
+    Ok(Applied::Yes)
 }
 
 /// Where a record's rows belong, as the record itself states it.
@@ -1033,22 +1122,97 @@ fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryEr
     }
 }
 
-/// The store this record's rows belong in.
-fn resolve_sink(
+/// The scope this record's rows belong in; `None` for shard-level state.
+fn record_scope(
     sinks: &dyn RecoverySinks,
     lsn: u64,
     payload: &WalPayload,
-) -> Result<Arc<dyn MetadataSink>, RecoveryError> {
-    let scope = match home_of(lsn, payload)? {
-        Home::Shard => return Ok(sinks.shard_sink()),
-        Home::Scope(scope) => scope,
-        Home::Body(record) => sinks
-            .phase_body_scope(record)
-            .map_err(|source| RecoveryError::Routing { lsn, source })?,
+) -> Result<Option<RecordScope>, RecoveryError> {
+    Ok(match home_of(lsn, payload)? {
+        Home::Shard => None,
+        Home::Scope(scope) => Some(scope),
+        Home::Body(record) => Some(
+            sinks
+                .phase_body_scope(record)
+                .map_err(|source| RecoveryError::Routing { lsn, source })?,
+        ),
+    })
+}
+
+/// Replay one space's deferred records (§4b): every record from `from_lsn`
+/// on whose scope `sinks` resolves into the space `admits`, applied through
+/// the same store routing a boot uses. Transactions are honoured — a member
+/// applies only once its commit is read — and a torn tail on the active
+/// segment ends the read, as it does at boot. Returns the records applied.
+///
+/// The caller holds every write to the space off while this runs, so no
+/// record of it can be appended behind the read.
+///
+/// # Errors
+/// A WAL read, decode, routing or store failure.
+pub fn replay_space(
+    wal_dir: &Path,
+    shard_uuid: [u8; 16],
+    sinks: &dyn RecoverySinks,
+    from_lsn: u64,
+    admits: &dyn Fn(RecordScope) -> bool,
+) -> Result<u64, RecoveryError> {
+    let mut reader = WalReader::open(wal_dir, shard_uuid)?;
+    let mut applied = 0u64;
+    let mut txn: Option<TxnId> = None;
+    let mut buffer: Vec<(WalRecord, WalPayload)> = Vec::new();
+    let mut apply_one = |record: &WalRecord, payload: &WalPayload| -> Result<(), RecoveryError> {
+        let lsn = record.lsn.raw();
+        let Some(scope) = record_scope(sinks, lsn, payload)? else {
+            return Ok(());
+        };
+        if !admits(scope) {
+            return Ok(());
+        }
+        sinks
+            .scope_sink(scope)
+            .map_err(|source| RecoveryError::Routing { lsn, source })?
+            .apply(lsn, record.timestamp_ns, payload)
+            .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+        applied += 1;
+        Ok(())
     };
-    sinks
-        .scope_sink(scope)
-        .map_err(|source| RecoveryError::Routing { lsn, source })
+    for item in reader.by_ref() {
+        let record = match item {
+            Ok(record) => record,
+            Err(WalReadError::MidSegmentCorruption {
+                in_active_segment: true,
+                ..
+            }) => break,
+            Err(e) => return Err(e.into()),
+        };
+        if record.lsn.raw() < from_lsn || record.flags & FLAG_SUBSCRIBE_EVENT != 0 {
+            continue;
+        }
+        let lsn = record.lsn.raw();
+        let payload = record
+            .typed_payload()
+            .map_err(|source| RecoveryError::PayloadDecodeError { lsn, source })?;
+        match (&payload, txn) {
+            (WalPayload::TxnBegin(p), _) => {
+                buffer.clear();
+                txn = Some(p.txn_id);
+            }
+            (WalPayload::TxnCommit(p), Some(open)) if p.txn_id == open => {
+                for (r, pl) in std::mem::take(&mut buffer) {
+                    apply_one(&r, &pl)?;
+                }
+                txn = None;
+            }
+            (WalPayload::TxnAbort(p), Some(open)) if p.txn_id == open => {
+                buffer.clear();
+                txn = None;
+            }
+            (_, Some(_)) => buffer.push((record, payload)),
+            (_, None) => apply_one(&record, &payload)?,
+        }
+    }
+    Ok(applied)
 }
 
 fn apply_to_arena(
@@ -1552,6 +1716,165 @@ mod tests {
         assert_eq!(report.records_discarded, 0);
         assert_eq!(report.next_lsn, 1);
         assert!(sink.applied().is_empty());
+    }
+
+    /// Defers the records of one space (§4b lazy replay) and reads a pending
+    /// space's records below the checkpoint; delegates everything else.
+    struct LazySinks {
+        inner: Sinks,
+        deferred_space: Option<brain_core::SpaceId>,
+        pending: Option<(brain_core::SpaceId, u64)>,
+    }
+
+    impl RecoverySinks for LazySinks {
+        fn durable_lsn(&self) -> u64 {
+            self.inner.durable_lsn()
+        }
+        fn namespace_sink(
+            &self,
+            namespace: NamespaceId,
+        ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+            self.inner.namespace_sink(namespace)
+        }
+        fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+            self.inner.shard_sink()
+        }
+        fn phase_body_namespace(
+            &self,
+            record: &PhaseBodyRecord,
+        ) -> Result<NamespaceId, SinkRouteError> {
+            self.inner.phase_body_namespace(record)
+        }
+        fn disposition(
+            &self,
+            scope: RecordScope,
+            lsn: u64,
+            durable_lsn: u64,
+        ) -> Result<Disposition, SinkRouteError> {
+            let RecordScope::Space(namespace, space) = scope else {
+                return Ok(if lsn <= durable_lsn {
+                    Disposition::Skip
+                } else {
+                    Disposition::Replay
+                });
+            };
+            let pending = self
+                .pending
+                .is_some_and(|(s, from)| s == space && lsn >= from);
+            if lsn <= durable_lsn && !pending {
+                return Ok(Disposition::Skip);
+            }
+            if Some(space) == self.deferred_space {
+                return Ok(Disposition::Defer(namespace, space));
+            }
+            Ok(Disposition::Replay)
+        }
+        fn min_pending_lsn(&self) -> Option<u64> {
+            self.pending.map(|(_, from)| from)
+        }
+    }
+
+    fn encode_in_space(slot: u64, lsn: u64, space: [u8; 16]) -> WalRecord {
+        let WalPayload::Encode(mut p) = encode_record(slot).typed_payload().unwrap() else {
+            panic!("encode_record builds an Encode payload");
+        };
+        p.space_id = brain_core::SpaceId::from(space);
+        let mut r = WalRecord::from_typed(
+            Lsn(0),
+            0,
+            1_700_000_000_000_000_000,
+            0xCAFE,
+            &WalPayload::Encode(p),
+        );
+        r.lsn = Lsn(lsn);
+        r
+    }
+
+    /// A deferred space's records are not applied and are reported with the
+    /// first LSN deferred; another space's replay as usual; and the arena
+    /// still records every slot, so no deferred slot is handed out again.
+    #[test]
+    fn a_deferred_spaces_records_wait_and_are_reported_from_their_first_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        let (a, b) = ([0xAA; 16], [0xBB; 16]);
+        write_via_wal(
+            &wal_dir,
+            vec![
+                encode_in_space(0, 1, a),
+                encode_in_space(1, 2, b),
+                encode_in_space(2, 3, a),
+            ],
+        );
+        let mut arena = fresh_arena(&dir, 16);
+        let sinks = LazySinks {
+            inner: Sinks::new(),
+            deferred_space: Some(brain_core::SpaceId::from(a)),
+            pending: None,
+        };
+        let (report, alloc) = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
+        assert_eq!(report.records_replayed, 1);
+        assert_eq!(
+            sinks.inner.applied().keys().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(
+            report.deferred,
+            BTreeMap::from([(
+                (
+                    NamespaceId::from(FIXTURE_NAMESPACE),
+                    brain_core::SpaceId::from(a)
+                ),
+                1
+            )])
+        );
+        assert_eq!(report.next_lsn, 4);
+        let _ = alloc;
+
+        // Activation: only the deferred space's records, from its first LSN.
+        let applied = replay_space(&wal_dir, uuid(1), &sinks.inner, 1, &|scope| {
+            scope
+                == RecordScope::Space(
+                    NamespaceId::from(FIXTURE_NAMESPACE),
+                    brain_core::SpaceId::from(a),
+                )
+        })
+        .unwrap();
+        assert_eq!(applied, 2);
+        assert_eq!(
+            sinks.inner.applied().keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    /// A space with replay pending is read again below the checkpoint; every
+    /// other space's records there stay skipped.
+    #[test]
+    fn a_pending_space_is_replayed_below_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = fresh_wal_dir(&dir);
+        let (a, b) = ([0xAA; 16], [0xBB; 16]);
+        write_via_wal(
+            &wal_dir,
+            vec![
+                encode_in_space(0, 1, a),
+                encode_in_space(1, 2, b),
+                encode_in_space(2, 3, a),
+            ],
+        );
+        let mut arena = fresh_arena(&dir, 16);
+        let sinks = LazySinks {
+            inner: Sinks::with_durable_lsn(100),
+            deferred_space: None,
+            pending: Some((brain_core::SpaceId::from(a), 1)),
+        };
+        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sinks).unwrap();
+        assert_eq!(report.records_replayed, 2);
+        assert_eq!(
+            sinks.inner.applied().keys().copied().collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(report.deferred.is_empty());
     }
 
     #[test]

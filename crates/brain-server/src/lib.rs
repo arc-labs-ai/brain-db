@@ -1221,6 +1221,7 @@ mod linux_main {
             );
             // Ferry the tantivy commit cadence.
             spawn_cfg.residency = cfg.residency.limits();
+            spawn_cfg.lazy_replay = cfg.shard.lazy_replay;
             spawn_cfg.index = IndexSpawnConfig {
                 tantivy_commit_n: cfg.index.tantivy_commit_n,
                 tantivy_commit_ms: cfg.index.tantivy_commit_ms,

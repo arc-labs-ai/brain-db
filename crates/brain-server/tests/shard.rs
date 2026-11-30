@@ -672,3 +672,206 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
         .expect("blocking join")
         .expect("join");
 }
+
+/// Seed `(space, activity)` registry rows in `namespace`'s `ns.meta` and open
+/// each space's store once, with the shard stopped.
+fn seed_space_states(
+    shard_dir: &std::path::Path,
+    namespace: brain_core::NamespaceId,
+    spaces: &[([u8; 16], brain_metadata::tables::space::SpaceActivity)],
+) {
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    let stores = offline_stores(shard_dir);
+    for (space, activity) in spaces {
+        drop(stores.space(namespace, *space).expect("space store"));
+        let ns = stores.namespace(namespace).unwrap();
+        let wtxn = ns.write_txn().unwrap();
+        let mut row = SpaceMetadata::new(1, String::new(), None);
+        row.activity = *activity;
+        wtxn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(&space_key(namespace.raw(), *space), &row)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+}
+
+/// The shard's stores, opened with the shard stopped.
+fn offline_stores(
+    shard_dir: &std::path::Path,
+) -> brain_planner::executor::context::NamespaceStores {
+    let shared = Arc::new(
+        brain_metadata::MetadataDb::open_at(
+            shard_dir.join("metadata.redb"),
+            brain_metadata::StoreLevel::Shard,
+        )
+        .unwrap(),
+    );
+    brain_planner::executor::context::NamespaceStores::new(shared, shard_dir.to_path_buf())
+        .with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ))
+}
+
+/// `(memories in space, pending replay LSN)`, read with the shard stopped.
+fn space_state(
+    shard_dir: &std::path::Path,
+    namespace: brain_core::NamespaceId,
+    space: [u8; 16],
+) -> (u64, Option<u64>) {
+    use redb::ReadableTableMetadata;
+    let stores = offline_stores(shard_dir);
+    let store = stores.space(namespace, space).unwrap();
+    let rows = store
+        .read_txn()
+        .unwrap()
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .unwrap()
+        .len()
+        .unwrap();
+    let ns = stores.namespace(namespace).unwrap();
+    let pending = brain_metadata::tables::residency::replay_pending_get(
+        &ns.read_txn().unwrap(),
+        namespace.raw(),
+        space,
+    )
+    .unwrap();
+    (rows, pending)
+}
+
+async fn run_shard(data_dir: &std::path::Path, lazy: bool, body: impl AsyncFnOnce(&ShardHandle)) {
+    let mut cfg = ShardSpawnConfig::new(data_dir, stub()).with_fixture_key_sources();
+    cfg.lazy_replay = lazy;
+    let (handle, joiner) = spawn_shard(0, cfg).expect("spawn");
+    body(&handle).await;
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .expect("blocking join")
+        .expect("join");
+}
+
+fn list_request() -> brain_protocol::envelope::request::RequestBody {
+    use brain_protocol::ops::memory::{
+        MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
+    };
+    brain_protocol::envelope::request::RequestBody::MemoryList(MemoryListRequest {
+        sort: MemoryListSortWire::Created,
+        dir: MemoryListDirWire::Desc,
+        limit: 100,
+        cursor: Vec::new(),
+        kinds: Vec::new(),
+        include_tombstoned: false,
+        time_axis: MemoryListTimeAxisWire::Created,
+        from_unix_nanos: 0,
+        to_unix_nanos: 0,
+        salience_min: 0.0,
+        salience_max: 1.0,
+        text_contains: String::new(),
+        act_as: None,
+    })
+}
+
+/// §4b lazy replay, across crashes: a lazy boot replays the Active space and
+/// defers the Inactive one, recording where it must start; a restart before
+/// activation keeps the deferral and the WAL behind it; a read activates the
+/// space, which replays its deferred records and clears the deferral; and a
+/// restart after that replays nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lazy_boot_defers_an_inactive_space_until_it_is_activated() {
+    use brain_metadata::tables::space::SpaceActivity;
+    let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let (inactive, active) = ([7u8; 16], [8u8; 16]);
+    seed_space_states(
+        &shard_dir,
+        ns,
+        &[
+            (inactive, SpaceActivity::Inactive),
+            (active, SpaceActivity::Active),
+        ],
+    );
+
+    // The records reach the WAL only; the next boot is what replays them.
+    run_shard(dir.path(), false, async |h| {
+        assert_eq!(
+            h.append_wal_record(encode_record(ns, 0, 7)).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            h.append_wal_record(encode_record(ns, 1, 8)).await.unwrap(),
+            2
+        );
+    })
+    .await;
+
+    // (a)/(d) A lazy boot: the Active space replays, the Inactive one waits.
+    run_shard(dir.path(), true, async |_| {}).await;
+    assert_eq!(space_state(&shard_dir, ns, active), (1, None));
+    assert_eq!(space_state(&shard_dir, ns, inactive), (0, Some(1)));
+
+    // (b) A restart before activation keeps the deferral and its WAL record.
+    run_shard(dir.path(), true, async |_| {}).await;
+    assert_eq!(space_state(&shard_dir, ns, inactive), (0, Some(1)));
+    let uuid = read_shard_uuid(&shard_dir);
+    assert!(
+        WalReader::open(shard_dir.join("wal"), uuid)
+            .unwrap()
+            .any(|r| r.unwrap().lsn.raw() == 1),
+        "the deferred record's segment is retained"
+    );
+
+    // A read activates the space, which replays what was deferred.
+    run_shard(dir.path(), true, async |h| {
+        let caller = brain_ops::RequestCaller::from_scope(
+            SpaceId::from(inactive),
+            [0u8; 16],
+            [0u8; 16],
+            "acme".into(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        let first = h
+            .dispatch_op(list_request(), caller.clone(), tracing::Span::none())
+            .await;
+        assert!(
+            matches!(
+                first,
+                Err(shard::DispatchError::Op(
+                    brain_ops::OpError::SpaceActivating { .. }
+                ))
+            ),
+            "the first read activates: {first:?}"
+        );
+        h.dispatch_op(list_request(), caller, tracing::Span::none())
+            .await
+            .expect("the activated space serves");
+    })
+    .await;
+    assert_eq!(space_state(&shard_dir, ns, inactive), (1, None));
+
+    // (c) A restart after activation: nothing pending, nothing replayed twice.
+    run_shard(dir.path(), true, async |_| {}).await;
+    assert_eq!(space_state(&shard_dir, ns, inactive), (1, None));
+    assert_eq!(space_state(&shard_dir, ns, active), (1, None));
+}
+
+/// With the flag off, every space replays at boot whatever its state, and a
+/// deferral recorded by an earlier lazy boot is honoured rather than stranded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_boot_replays_an_inactive_space_and_a_stranded_deferral() {
+    use brain_metadata::tables::space::SpaceActivity;
+    let dir = TempDir::new().unwrap();
+    let ns = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let inactive = [7u8; 16];
+    seed_space_states(&shard_dir, ns, &[(inactive, SpaceActivity::Inactive)]);
+    run_shard(dir.path(), false, async |h| {
+        h.append_wal_record(encode_record(ns, 0, 7)).await.unwrap();
+    })
+    .await;
+    run_shard(dir.path(), true, async |_| {}).await;
+    assert_eq!(space_state(&shard_dir, ns, inactive), (0, Some(1)));
+    run_shard(dir.path(), false, async |_| {}).await;
+    assert_eq!(space_state(&shard_dir, ns, inactive), (1, None));
+}
