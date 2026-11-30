@@ -603,9 +603,9 @@ fn a_session_scope_changes_nothing_the_engine_enforces() {
     );
 }
 
-/// ---------------------------------------------------------------------------
-/// The QUERY echo.
-/// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The QUERY echo.
+// ---------------------------------------------------------------------------
 
 /// The report names the query it explains. This line reaches an HTTP client as
 /// `plan_text` on `POST /v1/query/explain`, and a report that cannot name its
