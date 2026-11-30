@@ -22,6 +22,7 @@ pub mod machine;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod network;
+pub mod read_log;
 #[cfg(target_os = "linux")]
 pub mod residency;
 #[cfg(target_os = "linux")]

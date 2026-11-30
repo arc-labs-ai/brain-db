@@ -27,14 +27,15 @@ use crate::params::{IndexParams, VECTOR_DIM};
 
 /// Live points at or below which a pool is searched by exact scan.
 ///
-/// Not the latency crossover, deliberately. Measured
-/// (`spec/19_benchmarks/07_space_layout.md`, `tests::crossover`): the exact
-/// scan still wins at 1,000 points and the graph wins from ~2,000. 20,000 is
-/// kept for the same reasons as the memory lane's tier — graph RAM against
-/// the namespace's resident budget, warm-pass build work, and exact recall
-/// 1.0 — at the cost of ~10–15 ms p50 for an exact scan at the top of the
-/// tier. Lower it only where per-space RAM is cheap.
-pub const POOL_EXACT_MAX: usize = 20_000;
+/// Measured (`spec/19_benchmarks/07_space_layout.md`, `tests::crossover`):
+/// the pool's graph wins from ~2,000 points by the kernel alone. The tier
+/// sits at 5,000, above that, because the pool has no end-to-end bench of
+/// its own and the space lane's showed the end-to-end crossover at or above
+/// the kernel one. At 5,000 the exact scan costs ~2.5 ms against ~0.7 ms
+/// for the graph, with recall 1.0 on both.
+// ponytail: 5,000 is the spec's pool recommendation, not an end-to-end
+// measurement; bench a pool lane through the retriever to tighten it.
+pub const POOL_EXACT_MAX: usize = 5_000;
 
 struct Point {
     owner: [u8; 16],

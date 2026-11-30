@@ -48,15 +48,14 @@ use redb::ReadableTable;
 /// by its own graph ([`BrainSemanticRetriever::per_space_memory`]) once that
 /// graph covers it, and by the exact scan until then.
 ///
-/// Not the latency crossover, deliberately. Measured
-/// (`spec/19_benchmarks/07_space_layout.md`, `point_pool::tests::crossover`):
-/// a space's graph ties the exact scan at ~500 vectors and wins on latency
-/// from ~1,000. 20,000 is kept because a graph is not free: it is RAM charged
-/// to the namespace's resident budget (more evictions), warm-pass build work,
-/// and approximate where the exact scan returns recall 1.0. The price is
-/// latency at the top of the tier: an exact scan of 20,000 vectors measured
-/// ~9 ms p50. Lower it toward the crossover only where per-space RAM is cheap.
-pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
+/// The measured end-to-end crossover (`spec/19_benchmarks/07_space_layout.md`,
+/// `tests::crossover_end_to_end`, through this retriever's own lane
+/// functions): at 2,000 vectors the exact scan and the graph tie (0.84 vs
+/// 0.78 ms p50, both recall 1.0); above it the graph wins, 3x at 5,000 and
+/// 7x at 20,000 (14.2 vs 2.1 ms). A space above the tier pays for a resident
+/// graph (RAM against the namespace's budget, warm-pass build work) and
+/// approximate recall (0.995 at 20,000).
+pub const SPACE_BRUTEFORCE_MAX: u64 = 2_000;
 
 /// Vectors one [`BrainSemanticRetriever::warm_space_graphs`] call folds, across
 /// every resident graph. It bounds how long the warm pass holds the shard's

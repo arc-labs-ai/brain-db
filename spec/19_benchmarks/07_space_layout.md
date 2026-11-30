@@ -76,34 +76,38 @@ kernel alone. The 30k graph query measured 3.0 ms end to end, against
 0.4–1.0 ms for the kernel. So the end-to-end crossover lies somewhat above
 the kernel crossover.
 
-## Recommendation: keep both tiers at 20,000
+## End-to-end crossover (memory lane)
 
-`SPACE_BRUTEFORCE_MAX` and `POOL_EXACT_MAX` stay at **20,000**, even though
-the latency crossover is ~1,000–2,000. The tier is not a latency-only choice:
+`semantic_retriever::tests::crossover_end_to_end` times one space through
+the retriever's own lane functions (store open, read txn, row predicate,
+resident view / per-space graph), same corpus and queries as above:
 
-- **RAM.** A graph is resident per space, and that memory is charged against
-  the namespace's resident budget (§8c). More graphs mean more evictions and
-  more activations.
-- **Build work.** Every space above the tier needs a warm-pass build
-  (~1.1 ms per vector), plus rebuilds after deltas and erasure.
-- **Recall.** The exact scan is recall 1.0 by construction. The graph is
-  approximate (0.995 at 20k here, and worse on harder corpora). The doc's
-  tuning table names "recall loss and eager aid cost" as the price of a tier
-  that is too low.
+| N vectors | Exact p50 (p95) | Graph p50 (p95) | Graph recall@10 |
+|---|---|---|---|
+| 500 | 0.19 ms (0.24) | 0.38 ms (0.42) | 1.000 |
+| 1,000 | 0.38 ms (0.40) | 0.60 ms (0.72) | 1.000 |
+| 2,000 | 0.84 ms (0.96) | 0.78 ms (0.85) | 1.000 |
+| 5,000 | 3.2 ms (7.2) | 0.94 ms (1.03) | 1.000 |
+| 10,000 | 6.2 ms (7.2) | 1.34 ms (1.53) | 1.000 |
+| 20,000 | 14.2 ms (15.5) | 2.07 ms (2.22) | 0.995 |
 
-**The cost of keeping 20,000** is latency at the top of the tier: an exact
-scan of 20,000 vectors is ~9 ms p50 for a space and ~10–15 ms for a pool.
-Its p95 (9.4 ms for a space) sits well under the 25 ms p99 target (p99 was
-not measured), but the p50 misses the 5 ms target. The typical
-space (~500 memories) sits at the crossover anyway, where the two paths cost
-the same.
+The end-to-end crossover is **~2,000**, above the kernel's ~500–1,000 as
+the caveat predicted: the graph path's fixed cost is ~0.35 ms higher end to
+end.
 
-**When to lower it.** Where per-space RAM is cheap (resident budgets well
-above working sets, eviction rare), lowering the space tier toward ~2,000 and
-the pool tier toward ~5,000 buys up to ~20× on large-space latency with no
-measured recall loss at those sizes. Before doing so, measure the end-to-end
-crossover (see the caveat above) and check eviction rates under the new graph
-footprint.
+## Tiers: space 2,000, pool 5,000
+
+- `SPACE_BRUTEFORCE_MAX` = **2,000**, the measured end-to-end crossover.
+  Above it the exact scan only loses (3x at 5k, 7x at 20k), and 20,000 put
+  the p50 at 14 ms against the 5 ms target.
+- `POOL_EXACT_MAX` = **5,000**. The pool kernel crosses at ~2,000; there is
+  no end-to-end pool bench yet, so the tier sits above the kernel crossover
+  with margin. Tighten it once a pool lane is measured through the retriever.
+
+The price of the lower tiers: more spaces carry a resident graph (RAM
+against the namespace's resident budget, §8c), more warm-pass build work
+(~1.1 ms per vector), and graph recall below 1.0 from ~20k. Watch eviction
+rates under the new graph footprint.
 
 ## Other findings
 
@@ -119,6 +123,12 @@ The crossover:
 ```
 cargo test --release -p brain-index --lib point_pool::tests::crossover \
   -- --ignored --nocapture --test-threads 1
+```
+
+The end-to-end crossover (~2 minutes):
+
+```
+cargo test --release -p brain-ops --lib crossover_end_to_end -- --ignored --nocapture
 ```
 
 This takes ~12 minutes; the 80k row dominates. The old-vs-new workload table

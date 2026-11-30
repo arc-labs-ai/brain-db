@@ -2555,3 +2555,143 @@ fn a_graph_rebuilt_after_phase_2_holds_no_erased_memory() {
         "the new graph.hnsw names no erased id"
     );
 }
+
+/// End-to-end crossover for the memory lane: one space's exact scan over its
+/// resident view against the same space's warmed graph, both through the
+/// retriever's own lane functions (store, read txn, row predicate and all).
+/// Sets `SPACE_BRUTEFORCE_MAX` (spec/19_benchmarks/07_space_layout.md). Run:
+/// `cargo test --release -p brain-ops --lib crossover_end_to_end -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn crossover_end_to_end() {
+    use std::time::Instant;
+
+    fn clustered(i: u64) -> [f32; VECTOR_DIM] {
+        let mut c = 1 + (i % 64);
+        let mut n = 10_000 + i;
+        let step = |s: &mut u64| {
+            *s = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            ((*s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+        };
+        let v: [f32; VECTOR_DIM] = std::array::from_fn(|_| step(&mut c) + 0.6 * step(&mut n));
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.map(|x| x / n)
+    }
+    fn pct(v: &mut [f64], p: f64) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    }
+    const Q: u64 = 60;
+    for n in [500u64, 1_000, 2_000, 5_000, 10_000, 20_000] {
+        let (_dir, stores, metadata) = fresh_metadata();
+        let space = SpaceId::new();
+        let rows: Vec<[f32; VECTOR_DIM]> = (1..=n).map(clustered).collect();
+        let (store, _) = space_store_and_id(0, space, 1, 1);
+        let store = store.expect("space store");
+        let space_bytes: [u8; 16] = space.into();
+        let mut ids = Vec::with_capacity(n as usize);
+        for chunk in (1..=n).collect::<Vec<_>>().chunks(1_000) {
+            let wtxn = store.write_txn().expect("wtxn");
+            let mut planted = Vec::new();
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).expect("memories");
+                let mut tl = wtxn
+                    .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                    .expect("timeline");
+                for &slot in chunk {
+                    let (_, id) = space_store_and_id(0, space, slot, 1);
+                    let mem = MemoryMetadata::new_active(
+                        id,
+                        brain_core::NamespaceId::SYSTEM,
+                        space,
+                        SessionId::from(0u64),
+                        id.slot(),
+                        id.version(),
+                        None,
+                        brain_core::TrustTier::Observed,
+                        MemoryKind::Semantic,
+                        [0u8; 16],
+                        0.5,
+                        0,
+                        slot * 1_000_000,
+                    );
+                    t.insert(&id.raw().to_be_bytes(), &mem).expect("row");
+                    let key = space_timeline_key(
+                        ns(),
+                        space_bytes,
+                        slot * 1_000_000,
+                        0,
+                        id.raw().to_be_bytes(),
+                    );
+                    tl.insert(&key[..], &()).expect("timeline row");
+                    planted.push((id, slot));
+                }
+            }
+            for (id, slot) in planted {
+                plant_vector(&wtxn, id, &rows[slot as usize - 1]);
+                ids.push(id);
+            }
+            wtxn.commit().expect("commit");
+        }
+        register_space(&metadata, space, n);
+        let retriever = build_retriever_for_query(stores, rows[0]);
+        let mut config = space_config(space);
+        config.similarity_threshold = f32::NEG_INFINITY;
+        let filters = config.filters.0.clone();
+
+        let queries: Vec<[f32; VECTOR_DIM]> = (0..Q).map(|i| clustered(9_000_000 + i)).collect();
+        let truth: Vec<Vec<MemoryId>> = queries
+            .iter()
+            .map(|q| {
+                let mut s: Vec<(f32, MemoryId)> = rows
+                    .iter()
+                    .zip(&ids)
+                    .map(|(v, id)| (q.iter().zip(v).map(|(a, b)| a * b).sum(), *id))
+                    .collect();
+                s.sort_by(|a, b| b.0.total_cmp(&a.0));
+                s.into_iter().take(10).map(|(_, id)| id).collect()
+            })
+            .collect();
+        let report = |label: &str, f: &mut dyn FnMut(&[f32; VECTOR_DIM]) -> Vec<MemoryId>| {
+            let mut lat = Vec::new();
+            let mut hit = 0;
+            for (q, t) in queries.iter().zip(&truth) {
+                let start = Instant::now();
+                let got = f(q);
+                lat.push(start.elapsed().as_secs_f64() * 1e3);
+                hit += got.iter().filter(|g| t.contains(g)).count();
+            }
+            println!(
+                "E2E {label:<12} n={n:<6} p50={:>8.3}ms p95={:>8.3}ms recall@10={:.3}",
+                pct(&mut lat, 0.5),
+                pct(&mut lat, 0.95),
+                hit as f64 / (Q as f64 * 10.0)
+            );
+        };
+
+        // The exact tier: the resident view, built by the first read.
+        let ids_of = |hits: Vec<(MemoryId, f32)>| hits.into_iter().map(|(id, _)| id).collect();
+        let _ = retriever.brute_force_memory(&queries[0], &config, &filters, space_bytes, true);
+        report("exact", &mut |q| {
+            ids_of(
+                retriever
+                    .brute_force_memory(q, &config, &filters, space_bytes, true)
+                    .expect("exact"),
+            )
+        });
+        // The graph tier: the same space's own graph, warmed to cover it.
+        let _ = retriever.per_space_memory(&queries[0], &config, &filters, space_bytes, n);
+        while retriever.warm_space_graphs(1 << 20) > 0 {}
+        report("graph", &mut |q| {
+            ids_of(
+                retriever
+                    .per_space_memory(q, &config, &filters, space_bytes, n)
+                    .expect("graph")
+                    .expect("graph covers the space"),
+            )
+        });
+    }
+}

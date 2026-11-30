@@ -1,9 +1,13 @@
-//! `GET /v1/space-archive?namespace=<u32>&space=<uuid>&shard=<n>[&table=<name>][&limit=<n>]`
+//! `GET /v1/space-archive?namespace=<u32>&space=<uuid>&shard=<n>[&table=<name>|&dataset=<name>][&limit=<n>]`
 //!
 //! Reads an Offloaded space's archive in place (§8c: "queryable in place by
-//! the operator plane"), without restoring the space. Each row is its table,
-//! its key in hex and its value's size; a memory row also carries its
-//! decoded scope columns. Payloads are ciphertext and are never returned.
+//! the operator plane"), without restoring the space. Without `dataset`,
+//! each row is its table, its key in hex and its value's size (a memory row
+//! also carries its decoded scope columns). With `dataset=<memories|
+//! statements|entities|relations|sessions|edges>`, rows are that typed
+//! dataset's columns; a `*_ciphertext` column is returned as its size only.
+//! Payloads are never returned. Every read — served or refused — lands in
+//! the namespace's read log (§12) under the caller's token identity.
 
 use std::sync::Arc;
 
@@ -60,12 +64,24 @@ pub async fn handle(
         return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
     };
     let table = param(&q, "table").map(str::to_owned);
+    let dataset = param(&q, "dataset").map(str::to_owned);
+    // Who read, for the read log: a digest of the presented admin token,
+    // never the token itself.
+    let token = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let principal = format!("admin:{}", &blake3::hash(token.as_bytes()).to_hex()[..16]);
     match shard
         .read_archive(
             brain_core::NamespaceId::from(namespace),
             *space.as_bytes(),
             table,
+            dataset,
             limit,
+            principal,
         )
         .await
     {

@@ -679,17 +679,34 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
 
     // Queryable in place, without restoring the space.
     let rows = handle
-        .read_archive(namespace, inactive, None, usize::MAX)
+        .read_archive(
+            namespace,
+            inactive,
+            None,
+            None,
+            usize::MAX,
+            "admin:t".into(),
+        )
         .await
         .expect("read in place");
-    assert_eq!(rows.len(), before.len());
+    assert_eq!(rows.as_array().map(Vec::len), Some(before.len()));
     assert!(
         handle
-            .read_archive(namespace, active, None, 1)
+            .read_archive(namespace, active, None, None, 1, "admin:t".into())
             .await
             .is_err(),
         "only an Offloaded space is read from the archive"
     );
+    // §12: both reads — the served one and the refused one — are in the
+    // namespace's read log, chained, with who read and how many rows.
+    let log =
+        brain_server::read_log::read_verified(&shard_dir.join(format!("ns/{}", namespace.raw())))
+            .expect("an intact read log");
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].principal, "admin:t");
+    assert_eq!(log[0].rows_returned, before.len() as u64);
+    assert_eq!(log[0].outcome, "served");
+    assert!(log[1].outcome.starts_with("refused"));
     assert!(
         handle
             .space_residency(namespace, inactive, true)

@@ -237,8 +237,10 @@ pub(crate) enum ShardRequest {
         namespace: brain_core::NamespaceId,
         space: [u8; 16],
         table: Option<String>,
+        dataset: Option<String>,
         limit: usize,
-        reply_tx: Sender<Result<Vec<crate::archive::ArchivedRow>, String>>,
+        principal: String,
+        reply_tx: Sender<Result<serde_json::Value, String>>,
     },
     /// Sample the shard's on-disk storage footprint. Used by the
     /// admin `/metrics` path to emit `brain_wal_*`,
@@ -1775,20 +1777,25 @@ impl ShardHandle {
     /// # Errors
     /// The shard is gone, the space is not Offloaded, or the archive is
     /// incomplete or fails its check.
+    #[allow(clippy::too_many_arguments)]
     pub async fn read_archive(
         &self,
         namespace: brain_core::NamespaceId,
         space: [u8; 16],
         table: Option<String>,
+        dataset: Option<String>,
         limit: usize,
-    ) -> Result<Vec<crate::archive::ArchivedRow>, ShardError> {
+        principal: String,
+    ) -> Result<serde_json::Value, ShardError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
             .send_async(ShardRequest::ReadArchive {
                 namespace,
                 space,
                 table,
+                dataset,
                 limit,
+                principal,
                 reply_tx,
             })
             .await
@@ -2640,6 +2647,83 @@ impl Shard {
         }
     }
 
+    /// An Offloaded space's archive, read in place (§8c, §11a): its raw
+    /// rows, or one typed dataset when `dataset` names it. Scope-checked —
+    /// the namespace and space must exist on this shard and the space must
+    /// be Offloaded — and every attempt, served or refused, is appended to
+    /// the namespace's read log (§12) with the caller and the row count.
+    fn read_archive(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        table: Option<&str>,
+        dataset: Option<&str>,
+        limit: usize,
+        principal: &str,
+    ) -> Result<serde_json::Value, String> {
+        let stores = &self.ops.executor.stores;
+        let ns_db = stores.namespace(namespace).map_err(|e| e.to_string())?;
+        let operation = match dataset {
+            Some(name) => format!("space-archive dataset={name}"),
+            None => format!("space-archive table={}", table.unwrap_or("*")),
+        };
+        let result = (|| {
+            let rtxn = ns_db.read_txn().map_err(|e| e.to_string())?;
+            let activity = brain_metadata::space_get(&rtxn, namespace.raw(), space)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "unknown space".to_owned())?
+                .activity;
+            if activity != brain_metadata::tables::space::SpaceActivity::Offloaded {
+                return Err(format!(
+                    "the space is {activity:?}, not Offloaded: refused (read it through the space)"
+                ));
+            }
+            let ord = ns_db
+                .space_ordinals(namespace.raw())
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find_map(|(id, ord)| (id == space).then_some(ord))
+                .ok_or_else(|| "unknown space".to_owned())?;
+            let archive = crate::archive::shard_archive(&self.shard_root);
+            match dataset {
+                Some(name) => crate::archive::read_dataset(
+                    archive.as_ref(),
+                    namespace.raw(),
+                    ord,
+                    name,
+                    limit,
+                )
+                .map(serde_json::Value::Array),
+                None => {
+                    crate::archive::read_space(archive.as_ref(), namespace.raw(), ord, table, limit)
+                        .and_then(|rows| serde_json::to_value(rows).map_err(|e| e.to_string()))
+                }
+            }
+        })();
+        let (rows, outcome) = match &result {
+            Ok(value) => (
+                value.as_array().map_or(0, Vec::len) as u64,
+                "served".to_owned(),
+            ),
+            Err(e) => (0, format!("refused: {e}")),
+        };
+        let dir = ns_db
+            .path()
+            .parent()
+            .ok_or("the namespace store has no directory")?;
+        crate::read_log::append(
+            dir,
+            principal,
+            namespace.raw(),
+            space,
+            &operation,
+            rows,
+            &outcome,
+        )
+        .map_err(|e| format!("read log: {e}; the read is not served unlogged"))?;
+        result
+    }
+
     /// Move one space between Inactive and Offloaded (§8c): `offload`
     /// archives its rows, `restore` brings them back. Both run on the shard
     /// main loop, so no read or write of the space interleaves.
@@ -2659,41 +2743,6 @@ impl Shard {
     /// deleting them), rebuilds the keyword indexes, records the space
     /// Inactive, and deletes the archive partition; the next read activates
     /// it.
-    /// An Offloaded space's archived rows, read in place.
-    fn read_archive(
-        &self,
-        namespace: brain_core::NamespaceId,
-        space: [u8; 16],
-        table: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<crate::archive::ArchivedRow>, String> {
-        let stores = &self.ops.executor.stores;
-        let ns_db = stores.namespace(namespace).map_err(|e| e.to_string())?;
-        let rtxn = ns_db.read_txn().map_err(|e| e.to_string())?;
-        let activity = brain_metadata::space_get(&rtxn, namespace.raw(), space)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "unknown space".to_owned())?
-            .activity;
-        if activity != brain_metadata::tables::space::SpaceActivity::Offloaded {
-            return Err(format!(
-                "the space is {activity:?}, not Offloaded: refused (read it through the space)"
-            ));
-        }
-        let ord = ns_db
-            .space_ordinals(namespace.raw())
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find_map(|(id, ord)| (id == space).then_some(ord))
-            .ok_or_else(|| "unknown space".to_owned())?;
-        crate::archive::read_space(
-            crate::archive::shard_archive(&self.shard_root).as_ref(),
-            namespace.raw(),
-            ord,
-            table,
-            limit,
-        )
-    }
-
     async fn do_space_residency(
         &self,
         namespace: brain_core::NamespaceId,
@@ -5776,10 +5825,19 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                 namespace,
                 space,
                 table,
+                dataset,
                 limit,
+                principal,
                 reply_tx,
             } => {
-                let result = shard.read_archive(namespace, space, table.as_deref(), limit);
+                let result = shard.read_archive(
+                    namespace,
+                    space,
+                    table.as_deref(),
+                    dataset.as_deref(),
+                    limit,
+                    &principal,
+                );
                 if reply_tx.send_async(result).await.is_err() {
                     warn!(
                         shard_id = shard.shard_id,
