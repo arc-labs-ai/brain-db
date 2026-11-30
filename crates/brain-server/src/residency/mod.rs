@@ -5,6 +5,7 @@
 //! Inactive until the complete activation commits, then it is Active.
 
 pub mod cost;
+pub mod gate;
 pub mod policy;
 
 use brain_metadata::legal_hold::{LegalHoldRow, LEGAL_HOLDS_TABLE};
@@ -167,6 +168,38 @@ pub fn note_recall(
 ///
 /// # Errors
 /// Returns a manager error when the budget, tables, or read transaction fails.
+/// Fold `count` recalls, the latest at `last_at_unix_nanos`, into a space's
+/// recency pair in one write. The read path counts recalls in RAM and the
+/// residency pass flushes them here, so a read never pays a commit.
+///
+/// # Errors
+/// [`ResidencyManagerError::UnknownSpace`] for a space with no registry row,
+/// or a storage failure.
+pub fn note_recalls(
+    db: &brain_metadata::MetadataDb,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    last_at_unix_nanos: u64,
+    count: u64,
+) -> Result<(), ResidencyManagerError> {
+    let wtxn = db.write_txn()?;
+    if residency_view_in_write(&wtxn, namespace_id, space_id)?
+        .activity
+        .is_none()
+    {
+        return Err(ResidencyManagerError::UnknownSpace {
+            namespace_id,
+            space_id,
+        });
+    }
+    let mut row = residency_get_in_write(&wtxn, namespace_id, space_id)?.unwrap_or_default();
+    row.last_recalled_at_unix_nanos = row.last_recalled_at_unix_nanos.max(last_at_unix_nanos);
+    row.recall_count = row.recall_count.saturating_add(count);
+    residency_write(&wtxn, namespace_id, space_id, &row)?;
+    wtxn.commit()?;
+    Ok(())
+}
+
 pub fn plan_activation(
     db: &brain_metadata::MetadataDb,
     namespace_id: u32,
@@ -177,30 +210,40 @@ pub fn plan_activation(
 ) -> Result<policy::Plan, ResidencyManagerError> {
     let rtxn = db.read_txn()?;
     let budget = budget_get(&rtxn, namespace_id)?.require(namespace_id)?;
+    let candidates = active_candidates(&rtxn, namespace_id, Some(space_id), runtime_exclusions)?;
+    Ok(policy::plan(
+        &budget,
+        cost::space_resident_bytes(vector_count),
+        &candidates,
+        now_unix_nanos,
+    ))
+}
+
+/// The Active spaces of `namespace_id` an eviction may consider, less
+/// `skip`, each carrying its charge, recency and any exclusion.
+fn active_candidates(
+    rtxn: &redb::ReadTransaction,
+    namespace_id: u32,
+    skip: Option<[u8; 16]>,
+    runtime_exclusions: &[([u8; 16], policy::Exclusion)],
+) -> Result<Vec<policy::Candidate>, ResidencyManagerError> {
     let mut candidates = Vec::new();
     let (start, end) = space_range_bounds(namespace_id);
     let table = match rtxn.open_table(SPACES_TABLE) {
         Ok(t) => t,
-        Err(TableError::TableDoesNotExist(_)) => {
-            return Ok(policy::plan(
-                &budget,
-                cost::space_resident_bytes(vector_count),
-                &[],
-                now_unix_nanos,
-            ))
-        }
+        Err(TableError::TableDoesNotExist(_)) => return Ok(candidates),
         Err(e) => return Err(e.into()),
     };
     for item in table.range(start..=end)? {
         let (key, value) = item?;
         let id = id_from_key(&key.value());
         let metadata = value.value();
-        if id == space_id || metadata.activity != SpaceActivity::Active {
+        if Some(id) == skip || metadata.activity != SpaceActivity::Active {
             continue;
         }
-        let row = brain_metadata::tables::residency::residency_get(&rtxn, namespace_id, id)?
+        let row = brain_metadata::tables::residency::residency_get(rtxn, namespace_id, id)?
             .unwrap_or_default();
-        let excluded = if has_hold_read(&rtxn, namespace_id, id)? {
+        let excluded = if has_hold_read(rtxn, namespace_id, id)? {
             Some(policy::Exclusion::LegalHold)
         } else {
             runtime_exclusion_for(runtime_exclusions, id)
@@ -213,12 +256,41 @@ pub fn plan_activation(
             excluded,
         });
     }
-    Ok(policy::plan(
-        &budget,
-        cost::space_resident_bytes(vector_count),
-        &candidates,
-        now_unix_nanos,
-    ))
+    Ok(candidates)
+}
+
+/// The spaces to evict, coldest first, to bring `namespace_id` back inside
+/// both of its ceilings — empty when it is inside them. Excluded spaces and
+/// spaces inside their minimum residency are never chosen, so the result
+/// may leave the namespace over budget; the next pass tries again.
+///
+/// # Errors
+/// The budget or the registry could not be read.
+pub fn over_budget_victims(
+    db: &brain_metadata::MetadataDb,
+    namespace_id: u32,
+    now_unix_nanos: u64,
+) -> Result<Vec<[u8; 16]>, ResidencyManagerError> {
+    let rtxn = db.read_txn()?;
+    let budget = budget_get(&rtxn, namespace_id)?.require(namespace_id)?;
+    let mut bytes = budget.charged_bytes;
+    let mut spaces = budget.charged_spaces;
+    if bytes <= budget.bytes_limit && spaces <= budget.space_limit {
+        return Ok(Vec::new());
+    }
+    let candidates = active_candidates(&rtxn, namespace_id, None, &[])?;
+    let mut victims = Vec::new();
+    for candidate in
+        policy::eviction_order(&candidates, now_unix_nanos, budget.minimum_residency_nanos)
+    {
+        if bytes <= budget.bytes_limit && spaces <= budget.space_limit {
+            break;
+        }
+        bytes = bytes.saturating_sub(candidate.charged_bytes);
+        spaces = spaces.saturating_sub(1);
+        victims.push(candidate.space_id);
+    }
+    Ok(victims)
 }
 
 /// Commits activation in the `MetadataDb` holding the namespace's rows.
@@ -243,18 +315,24 @@ pub fn commit_activation(
         space_id,
     });
     let estimate = cost::ActivationEstimate::for_space(vector_count);
-    if activity? == SpaceActivity::Active {
+    let already_active = activity? == SpaceActivity::Active;
+    if already_active && view.accounting.is_some_and(|row| row.charged_bytes > 0) {
         wtxn.commit()?;
         return Ok(estimate);
     }
-    if !budget.admits(estimate.bytes) {
+    // An Active space that was never charged — every space is created Active
+    // — is charged now without an admission check: it is already resident,
+    // and refusing to account for it would only hide it from eviction.
+    if !already_active && !budget.admits(estimate.bytes) {
         return Err(ResidencyManagerError::BudgetExceeded {
             namespace_id,
             bytes: estimate.bytes,
             headroom: budget.bytes_headroom(),
         });
     }
-    brain_metadata::space_set_activity(&wtxn, namespace_id, space_id, SpaceActivity::Active)?;
+    if !already_active {
+        brain_metadata::space_set_activity(&wtxn, namespace_id, space_id, SpaceActivity::Active)?;
+    }
     let old = view.accounting.unwrap_or_default();
     let row = ResidencyRow {
         charged_bytes: estimate.bytes,
@@ -266,7 +344,11 @@ pub fn commit_activation(
     };
     residency_write(&wtxn, namespace_id, space_id, &row)?;
     budget.charged_bytes = budget.charged_bytes.saturating_add(estimate.bytes);
-    budget.charged_spaces = budget.charged_spaces.saturating_add(1);
+    // An already-Active space is in the count already: reconciliation counts
+    // every Active space, charged or not, so only its bytes are new here.
+    if !already_active {
+        budget.charged_spaces = budget.charged_spaces.saturating_add(1);
+    }
     budget_write(&wtxn, namespace_id, &budget)?;
     wtxn.commit()?;
     Ok(estimate)

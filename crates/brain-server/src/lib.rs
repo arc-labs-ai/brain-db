@@ -1220,6 +1220,7 @@ mod linux_main {
                 cfg.shard.wal_segment_size_bytes,
             );
             // Ferry the tantivy commit cadence.
+            spawn_cfg.residency = cfg.residency.limits();
             spawn_cfg.index = IndexSpawnConfig {
                 tantivy_commit_n: cfg.index.tantivy_commit_n,
                 tantivy_commit_ms: cfg.index.tantivy_commit_ms,

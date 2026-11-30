@@ -34,6 +34,7 @@ pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
+pub mod residency;
 pub mod resolution;
 pub mod state;
 #[doc(hidden)]

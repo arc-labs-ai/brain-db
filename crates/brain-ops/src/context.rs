@@ -289,6 +289,9 @@ pub struct OpsContext {
     /// recall with the end-to-end latency, effective fusion `k`, rerank
     /// flag, and answer shape.
     pub query_metrics: Arc<QueryMetrics>,
+    /// The residency gate every read of a space's data passes (§8c).
+    /// `None` treats every space as resident.
+    pub residency: Option<Arc<dyn crate::residency::ResidencyGate>>,
 }
 
 impl OpsContext {
@@ -363,7 +366,15 @@ impl OpsContext {
             wal_sink: None,
             retriever_metrics: Arc::new(RetrieverMetrics::new()),
             query_metrics: Arc::new(QueryMetrics::new()),
+            residency: None,
         }
+    }
+
+    /// Install the shard's residency gate.
+    #[must_use]
+    pub fn with_residency(mut self, gate: Arc<dyn crate::residency::ResidencyGate>) -> Self {
+        self.residency = Some(gate);
+        self
     }
 
     /// Record the deployment's shard count. Set once by the shard-spawn

@@ -70,10 +70,11 @@ pub const SPACE_GRAPH_WARM_BUDGET: usize = 16;
 /// warm pass and served by the exact scan until it is covered.
 const SPACE_GRAPH_CATCHUP_MAX: usize = 4;
 
-/// Resident bytes the per-space graphs may hold across every space on a
-/// shard. A node costs one full-precision vector plus its edge lists; the
-/// budget is divided by that to get the node ceiling, so it holds whatever
-/// `VECTOR_DIM` is in force.
+/// Resident bytes one space's graph may hold. A node costs one
+/// full-precision vector plus its edge lists; the budget is divided by that
+/// to get the node ceiling, so it holds whatever `VECTOR_DIM` is in force.
+/// How many spaces hold a graph at once is the residency manager's call,
+/// per namespace (§8c) — never a shard-wide recency race between tenants.
 const SPACE_HNSW_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Bytes one graph node occupies: the full-precision vector it stores plus
@@ -82,12 +83,8 @@ const SPACE_HNSW_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// after.
 const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
 
-/// Spaces that may hold a graph at once. The node budget bounds the memory;
-/// this bounds how many tenants divide it.
-const SPACE_HNSW_MAX_SPACES: usize = 4;
-
-/// Nodes the per-space graphs may hold across every space on a shard. A space
-/// whose row count alone exceeds this is scanned exactly.
+/// Nodes one space's graph may hold. A space whose row count alone exceeds
+/// this is scanned exactly.
 const fn space_hnsw_max_nodes() -> usize {
     SPACE_HNSW_BUDGET_BYTES / SPACE_HNSW_BYTES_PER_NODE
 }
@@ -204,29 +201,19 @@ impl SpaceGraphCache {
         }
     }
 
-    fn resident_nodes(&self) -> usize {
-        self.graphs.values().map(SpaceGraph::nodes).sum()
-    }
-
     /// Borrow a space's graph entry, making an empty one when the space has
     /// none. Returns `None` when `rows` exceeds the resident node ceiling —
     /// such a space is scanned exactly.
     fn entry(&mut self, key: (u32, [u8; 16]), rows: usize) -> Option<&mut SpaceGraph> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
-        if !self.graphs.contains_key(&key) {
-            if rows > space_hnsw_max_nodes() {
-                return None;
-            }
-            while self.graphs.len() >= SPACE_HNSW_MAX_SPACES
-                || self.resident_nodes().saturating_add(rows) > space_hnsw_max_nodes()
-            {
-                let (&oldest, _) = self.graphs.iter().min_by_key(|(_, g)| g.last_used)?;
-                self.graphs.remove(&oldest);
-            }
-            self.graphs.insert(
-                key,
-                SpaceGraph {
+        let graph = match self.graphs.entry(key) {
+            std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if rows > space_hnsw_max_nodes() {
+                    return None;
+                }
+                slot.insert(SpaceGraph {
                     builder: None,
                     served: None,
                     rows_hint: rows,
@@ -234,10 +221,9 @@ impl SpaceGraphCache {
                     last_used: clock,
                     warm_cursor: None,
                     warm_complete: false,
-                },
-            );
-        }
-        let graph = self.graphs.get_mut(&key)?;
+                })
+            }
+        };
         graph.last_used = clock;
         Some(graph)
     }
@@ -245,8 +231,8 @@ impl SpaceGraphCache {
     /// The resident graphs that still have rows to fold, most recently
     /// queried first — so the warm pass serves the tenant somebody is
     /// querying before one that has gone quiet. A space holds a graph only
-    /// because a query asked for it, and eviction cancels its warming, so
-    /// this is bounded by [`SPACE_HNSW_MAX_SPACES`].
+    /// because a query asked for it, and an eviction (§8c) drops it with
+    /// its warming, so this is bounded by the spaces resident.
     fn warm_order(&self) -> Vec<(u32, [u8; 16])> {
         let mut keys: Vec<(u32, [u8; 16])> = self
             .graphs
@@ -1228,6 +1214,13 @@ impl SemanticRetriever for BrainSemanticRetriever {
 
     fn warm_space_graphs(&self, budget: usize) -> usize {
         BrainSemanticRetriever::warm_space_graphs(self, budget)
+    }
+
+    fn release_space(&self, namespace_id: u32, space: [u8; 16]) {
+        self.space_graphs
+            .write()
+            .graphs
+            .remove(&(namespace_id, space));
     }
 
     fn vector_for(

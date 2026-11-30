@@ -1450,6 +1450,14 @@ fn error_frame_from_op_error(stream_id: u32, e: &OpError) -> Frame {
             (ErrorCode::LlmCredentialMissing, None)
         }
         brain_ops::error::ErrorCode::Overloaded => (ErrorCode::Overloaded, Some(1000u32)),
+        brain_ops::error::ErrorCode::SpaceActivating => (
+            ErrorCode::SpaceActivating,
+            match e {
+                OpError::SpaceActivating { retry_after_ms, .. } => Some((*retry_after_ms).max(1)),
+                _ => Some(1),
+            },
+        ),
+        brain_ops::error::ErrorCode::ActivationRefused => (ErrorCode::ActivationRefused, None),
         brain_ops::error::ErrorCode::RetrievalUnavailable => (ErrorCode::ShardUnavailable, None),
         brain_ops::error::ErrorCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         brain_ops::error::ErrorCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),

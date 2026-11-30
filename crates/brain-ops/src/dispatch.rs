@@ -331,6 +331,13 @@ pub async fn dispatch(
 
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
+    // Third gate: a read of the space's data finds the space resident, or is
+    // answered with the activation it started or the refusal (§8c).
+    if reads_space_data(&req) {
+        if let Some(gate) = ctx.residency.as_ref() {
+            gate.admit_read(ctx.executor.caller_namespace, ctx.executor.caller_space)?;
+        }
+    }
     // Shorthand: one frame, wrap into DispatchOutcome::Single.
     let single = DispatchOutcome::Single;
     match req {
@@ -1058,6 +1065,26 @@ fn handle_list_pending_contradictions(
 /// Map each `RequestBody` variant to the permission bit it needs and
 /// fail with `Unauthorized` when the caller's bitfield lacks it.
 fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
+    match required_permission(req) {
+        Some((op_bit, what)) => caller.require(op_bit, what),
+        None => Ok(()),
+    }
+}
+
+/// Whether `req` reads the caller's space's data, and so must find the space
+/// resident (§8c). The RECALL-capability ops, less the three that read no
+/// space's rows: a subscription, a schema read and a registry listing.
+fn reads_space_data(req: &RequestBody) -> bool {
+    matches!(
+        required_permission(req),
+        Some((bit, what)) if bit == perm_bits::RECALL
+            && !matches!(what, "SUBSCRIBE" | "SCHEMA_READ" | "REGISTRY_LIST")
+    )
+}
+
+/// The capability bit `req` requires and its name; `None` for the
+/// connection-lifecycle and introspection ops every caller may send.
+fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
     let (op_bit, what): (u32, &'static str) = match req {
         // Cognitive primitives.
         RequestBody::Encode(_) => (perm_bits::ENCODE, "ENCODE"),
@@ -1202,15 +1229,15 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::Auth(_)
         | RequestBody::Bye(_)
         | RequestBody::Ping(_)
-        | RequestBody::ClientPong(_) => return Ok(()),
+        | RequestBody::ClientPong(_) => return None,
 
         // Capability introspection is open to every authenticated
         // caller — same model as the keepalive / handshake ops above.
         // Capability bits don't reveal sensitive state and clients need
         // them at session warm-up.
-        RequestBody::GetCapabilities(_) => return Ok(()),
+        RequestBody::GetCapabilities(_) => return None,
     };
-    caller.require(op_bit, what)
+    Some((op_bit, what))
 }
 
 /// Reject namespace-touching ops whose target namespace doesn't match

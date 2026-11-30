@@ -398,6 +398,27 @@ impl NamespaceStores {
             .space_ordinal_assign(namespace.raw(), space.into())?)
     }
 
+    /// Take `space`'s store out of the resident set, so it closes — and the
+    /// RAM state hanging off it (its vector pools) is freed — once no one
+    /// else holds it. An eviction's half of §8c: nothing on disk changes, and
+    /// a writer still holding the store keeps it open until it is done.
+    ///
+    /// # Errors
+    /// The ordinal lookup.
+    pub fn close_space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<(), brain_metadata::MetadataDbError> {
+        let ord = self.space_ord(namespace, space)?;
+        let mut cache = self
+            .per_space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.resident.retain(|(k, _)| *k != (namespace, ord));
+        Ok(())
+    }
+
     /// The space stores open right now: the resident set and any still held
     /// elsewhere. A background pass over resident RAM state walks these, and
     /// never opens a closed space to do it.

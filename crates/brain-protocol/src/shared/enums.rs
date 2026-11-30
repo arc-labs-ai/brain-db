@@ -555,6 +555,7 @@ pub enum ErrorCodeWire {
     StreamLimitExceeded = 0x0074,
     TransactionLimitExceeded = 0x0076,
     TransactionTooLarge = 0x0077,
+    ActivationRefused = 0x0078,
     // Internal
     Internal = 0x0080,
     StorageError = 0x0081,
@@ -569,6 +570,7 @@ pub enum ErrorCodeWire {
     Maintenance = 0x0093,
     RetrieverDegraded = 0x0094,
     LlmCredentialUnavailable = 0x0095,
+    SpaceActivating = 0x0096,
 
     // Operator intervention
     ShardStorageFaulted = 0x00A0,
@@ -637,6 +639,7 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::StreamLimitExceeded => Self::StreamLimitExceeded,
             ErrorCode::TransactionLimitExceeded => Self::TransactionLimitExceeded,
             ErrorCode::TransactionTooLarge => Self::TransactionTooLarge,
+            ErrorCode::ActivationRefused => Self::ActivationRefused,
             ErrorCode::Internal => Self::Internal,
             ErrorCode::StorageError => Self::StorageError,
             ErrorCode::IndexError => Self::IndexError,
@@ -649,6 +652,7 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::Maintenance => Self::Maintenance,
             ErrorCode::RetrieverDegraded => Self::RetrieverDegraded,
             ErrorCode::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
+            ErrorCode::SpaceActivating => Self::SpaceActivating,
             ErrorCode::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal => Self::UnrecoverableInternal,
             // Typed-graph codes (0x01xx).
@@ -715,6 +719,7 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::StreamLimitExceeded => Self::StreamLimitExceeded,
             ErrorCodeWire::TransactionLimitExceeded => Self::TransactionLimitExceeded,
             ErrorCodeWire::TransactionTooLarge => Self::TransactionTooLarge,
+            ErrorCodeWire::ActivationRefused => Self::ActivationRefused,
             ErrorCodeWire::Internal => Self::Internal,
             ErrorCodeWire::StorageError => Self::StorageError,
             ErrorCodeWire::IndexError => Self::IndexError,
@@ -727,6 +732,7 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::Maintenance => Self::Maintenance,
             ErrorCodeWire::RetrieverDegraded => Self::RetrieverDegraded,
             ErrorCodeWire::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
+            ErrorCodeWire::SpaceActivating => Self::SpaceActivating,
             ErrorCodeWire::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCodeWire::UnrecoverableInternal => Self::UnrecoverableInternal,
             // Typed-graph codes (0x01xx).
@@ -797,6 +803,7 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0074 => Ok(Self::StreamLimitExceeded),
             0x0076 => Ok(Self::TransactionLimitExceeded),
             0x0077 => Ok(Self::TransactionTooLarge),
+            0x0078 => Ok(Self::ActivationRefused),
             0x0080 => Ok(Self::Internal),
             0x0081 => Ok(Self::StorageError),
             0x0082 => Ok(Self::IndexError),
@@ -809,6 +816,7 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0093 => Ok(Self::Maintenance),
             0x0094 => Ok(Self::RetrieverDegraded),
             0x0095 => Ok(Self::LlmCredentialUnavailable),
+            0x0096 => Ok(Self::SpaceActivating),
             0x00A0 => Ok(Self::ShardStorageFaulted),
             0x00A1 => Ok(Self::UnrecoverableInternal),
             0x0121 => Ok(Self::SchemaMigrationRequired),
@@ -1142,6 +1150,8 @@ mod tests {
         let codes = [
             ErrorCode::Cancelled,
             ErrorCode::RetrieverDegraded,
+            ErrorCode::ActivationRefused,
+            ErrorCode::SpaceActivating,
             ErrorCode::LlmCredentialMissing,
             ErrorCode::LlmCredentialUnavailable,
             ErrorCode::ShardStorageFaulted,

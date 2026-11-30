@@ -57,7 +57,7 @@ pub trait SemanticRetriever: Send + Sync {
     /// A space's own graph holds only that space's vectors, so a read scoped
     /// to one large tenant walks its own graph instead of a shared one. No
     /// query builds that graph: a query over a space whose graph does not yet
-    /// cover it is served by the shared path and marks the space for this
+    /// cover it is served by an exact scan and marks the space for this
     /// pass, so index construction never costs a caller latency. `budget`
     /// bounds the vectors one call folds, so the driver can hand the
     /// executor back between chunks.
@@ -66,6 +66,13 @@ pub trait SemanticRetriever: Send + Sync {
     fn warm_space_graphs(&self, _budget: usize) -> usize {
         0
     }
+
+    /// Drop the RAM one space's graph holds — its builder, its captured
+    /// structure and its resident view. Called by an eviction (§8c); the
+    /// persisted `graph.hnsw` stays, so the next activation reloads it.
+    ///
+    /// Default: nothing held, nothing dropped.
+    fn release_space(&self, _namespace_id: u32, _space: [u8; 16]) {}
 
     /// Return a memory's stored embedding by id. Used to cue-condition
     /// graph-walk candidates — a structurally-walked node's score is

@@ -131,6 +131,7 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `StreamLimitExceeded` | Per-connection concurrent stream limit |
 | `TransactionLimitExceeded` (0x0076) | Per-space active-transaction limit |
 | `TransactionTooLarge` (0x0077) | A transaction exceeded the per-transaction operation cap |
+| `ActivationRefused` (0x0078) | The read named a space its namespace's resident budget cannot admit even after evicting every evictable space, or an Offloaded space that must be restored first. The message names the reason and the estimate (§8c). |
 
 The connection caps in §10 are enforced at accept, before TLS and before the handshake, so an over-cap connection is dropped rather than answered. There is no negotiated session and no stream on which an error frame could be sent, which is the point: shedding a connection flood must cost less than serving it.
 
@@ -155,6 +156,7 @@ The connection caps in §10 are enforced at accept, before TLS and before the ha
 | `Maintenance` (0x0093) | Server is in maintenance mode |
 | `RetrieverDegraded` (0x0094) | Reserved for admin and diagnostic surfaces (`/readyz`, `/metrics`) when a shard reports a degraded retriever set — e.g. a tantivy segment corruption or a graph-store `pwritev2` failure observed after spawn. Never returned to a normal RECALL: shards refuse to spawn if a required retriever is unwired, so a wired retriever failing at query time propagates as an internal error rather than a downgrade signal. There is no client-visible recovery action; the remedy is operator intervention. |
 | `LlmCredentialUnavailable` (0x0095) | The per-namespace credential could not be resolved right now — the credential store could not answer, or the key that sealed the row is no longer loaded. Retryable, unlike `LlmCredentialMissing`. |
+| `SpaceActivating` (0x0096) | The read named an Inactive space. Its activation has started; `retry_after_ms` carries the activation estimate. A caller that would rather wait retries after it (§8c). |
 
 ##### 3.9a The two LLM-credential codes
 

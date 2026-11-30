@@ -550,6 +550,8 @@ pub struct ShardSpawnConfig {
     pub extractor_tuning: ExtractorTuningSpawnConfig,
     /// Index-pipeline tuning (tantivy commit cadence).
     pub index: IndexSpawnConfig,
+    /// Each namespace's resident allowance (§8c), from `[residency]`.
+    pub residency: crate::residency::gate::ResidencyLimits,
     /// Text → vector dispatcher used inside the shard's executor.
     ///
     /// The same `Arc` is cloned into every shard at process startup, so one
@@ -951,6 +953,7 @@ impl ShardSpawnConfig {
             llm_cache_sweep: LlmCacheSweepSpawnConfig::default(),
             extractor_tuning: ExtractorTuningSpawnConfig::default(),
             index: IndexSpawnConfig::default(),
+            residency: crate::residency::gate::ResidencyLimits::default(),
             dispatcher,
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
@@ -2756,6 +2759,7 @@ fn register_phase8_workers(
     snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     summarizer: Arc<dyn Summarizer>,
+    residency_source: Arc<dyn brain_workers::ResidencySource>,
 ) -> Result<(), brain_workers::WorkerError> {
     // Register a worker on the cadence `[workers]` declares for the kind the
     // worker itself reports. Reading the kind off the instance is what keeps a
@@ -2787,6 +2791,7 @@ fn register_phase8_workers(
     register_tuned!(StatisticsUpdateWorker::new());
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
+    register_tuned!(brain_workers::ResidencyWorker::new(residency_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));
     register_tuned!(SnapshotWorker::new(snapshot_source));
     Ok(())
@@ -3475,6 +3480,7 @@ pub fn spawn_shard(
     let llm_cache_sweep_spawn_cfg = cfg.llm_cache_sweep;
     let extractor_tuning_spawn_cfg = cfg.extractor_tuning.clone();
     let index_spawn_cfg = cfg.index;
+    let residency_limits = cfg.residency;
     let maintenance_worker_configs = cfg.maintenance_worker_configs;
 
     // ---- Cross-encoder (rerank) capability gate ----------------------------
@@ -4200,6 +4206,13 @@ pub fn spawn_shard(
                 });
 
             let memory_text_dispatcher_for_hype = memory_text_dispatcher_for_ops.clone();
+            // §8c's residency manager: the read gate and the worker's source.
+            let residency = Arc::new(crate::residency::gate::ShardResidency::new(
+                executor_ctx.stores.clone(),
+                semantic_retriever_for_ops.clone(),
+                residency_limits,
+            ));
+            let residency_for_worker: Arc<dyn brain_workers::ResidencySource> = residency.clone();
             let ops = Rc::new(
                 OpsContext::new(
                     executor_ctx,
@@ -4221,7 +4234,8 @@ pub fn spawn_shard(
                     retriever_metrics_for_closure.clone(),
                     query_metrics_for_closure.clone(),
                 )
-                .with_shard_count(total_shards_for_ops),
+                .with_shard_count(total_shards_for_ops)
+                .with_residency(residency),
             );
 
             // Spawn the per-shard fanout task: drains the in-process
@@ -4417,6 +4431,7 @@ pub fn spawn_shard(
                 snapshot_source.clone(),
                 cache_eviction_source,
                 summarizer,
+                residency_for_worker,
             )
             .expect("register Phase-8 workers");
 
@@ -5899,6 +5914,7 @@ mod tests {
                     Rc::new(brain_workers::DisabledSnapshotSource),
                     Arc::new(DisabledCacheEvictionSource),
                     Arc::new(DisabledSummarizer),
+                    Arc::new(brain_workers::DisabledResidencySource),
                 )
                 .expect("registration");
                 let names: Vec<String> =

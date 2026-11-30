@@ -1,0 +1,491 @@
+//! The shard's residency manager, installed: the read gate every read of a
+//! space's data passes, and the source the residency worker runs (§8c).
+//!
+//! What it holds resident and drops: a space's own graph (builder, captured
+//! structure, resident view) and its vector pools. Rows, the arena and the
+//! archive are authoritative and never touched. Eviction closes the space's
+//! store handle and drops its graph; a writer still holding the store keeps
+//! it open until it finishes, so an in-flight write is never cut short — the
+//! store it writes to stays open and only the derived RAM is released once
+//! the write lets go.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use brain_core::{NamespaceId, SpaceId};
+use brain_index::SemanticRetriever;
+use brain_metadata::tables::space::SpaceActivity;
+use brain_ops::error::OpError;
+use brain_ops::residency::ResidencyGate;
+use brain_planner::executor::context::NamespaceStores;
+use brain_workers::{ResidencyPass, ResidencyPassError, ResidencyPassFuture, ResidencySource};
+use parking_lot::Mutex;
+
+use super::policy::{FloorReason, Plan};
+use super::{cost, ResidencyManagerError};
+
+/// A namespace's resident allowance, applied when its budget is first
+/// provisioned. From the `[residency]` config section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidencyLimits {
+    /// Bytes a namespace's Active spaces may hold resident together.
+    pub bytes_per_namespace: u64,
+    /// Spaces a namespace may hold Active at once.
+    pub spaces_per_namespace: u32,
+    /// How long a space stays resident after activation before it may be
+    /// evicted, so two spaces cannot thrash each other.
+    pub minimum_residency_nanos: u64,
+}
+
+impl Default for ResidencyLimits {
+    fn default() -> Self {
+        Self {
+            bytes_per_namespace: 2 * 1024 * 1024 * 1024,
+            spaces_per_namespace: 256,
+            minimum_residency_nanos: 300 * 1_000_000_000,
+        }
+    }
+}
+
+/// Recalls of one space since the last pass: `(latest, count)`.
+type RecallCount = (u64, u64);
+
+/// The installed residency manager. Cheap to share; one per shard.
+pub struct ShardResidency {
+    stores: NamespaceStores,
+    semantic: Arc<dyn SemanticRetriever>,
+    limits: ResidencyLimits,
+    /// Recalls counted since the last pass, per space: `(latest, count)`.
+    /// Counted in RAM so a read never pays a commit; the pass folds them
+    /// into each space's recency pair.
+    recalls: Mutex<HashMap<(u32, [u8; 16]), RecallCount>>,
+}
+
+impl ShardResidency {
+    #[must_use]
+    pub fn new(
+        stores: NamespaceStores,
+        semantic: Arc<dyn SemanticRetriever>,
+        limits: ResidencyLimits,
+    ) -> Self {
+        Self {
+            stores,
+            semantic,
+            limits,
+            recalls: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Provision `namespace`'s budget from the configured limits when it has
+    /// none. A provisioned budget is never overwritten here.
+    fn ensure_budget(
+        &self,
+        db: &brain_metadata::MetadataDb,
+        namespace: u32,
+    ) -> Result<(), ResidencyManagerError> {
+        super::provision(
+            db,
+            namespace,
+            self.limits.bytes_per_namespace,
+            self.limits.spaces_per_namespace,
+            self.limits.minimum_residency_nanos,
+        )
+        .map(|_| ())
+    }
+
+    /// Make an Inactive space Active, evicting what the plan names first.
+    fn activate(
+        &self,
+        db: &brain_metadata::MetadataDb,
+        namespace: u32,
+        space: [u8; 16],
+        vectors: u64,
+    ) -> Result<cost::ActivationEstimate, OpError> {
+        self.ensure_budget(db, namespace).map_err(internal)?;
+        let now = now_nanos();
+        let estimate = cost::ActivationEstimate::for_space(vectors);
+        match super::plan_activation(db, namespace, space, vectors, now, &[]).map_err(internal)? {
+            Plan::Fits => {}
+            Plan::EvictFirst(victims) => {
+                for victim in victims {
+                    self.evict(db, namespace, victim.space_id, now)
+                        .map_err(internal)?;
+                }
+            }
+            Plan::Refused(reason) => {
+                return Err(OpError::ActivationRefused(match reason {
+                    FloorReason::LargerThanBudget { bytes, bytes_limit } => format!(
+                        "the space makes {bytes} bytes resident, more than the namespace's \
+                         whole allowance of {bytes_limit} bytes"
+                    ),
+                    FloorReason::NoEvictableSpace {
+                        bytes_short,
+                        spaces_short,
+                    } => format!(
+                        "the namespace is at its resident floor: evicting every evictable space \
+                         still leaves {bytes_short} bytes and {spaces_short} spaces short of \
+                         the {} bytes this space makes resident",
+                        estimate.bytes
+                    ),
+                }));
+            }
+        }
+        match super::commit_activation(db, namespace, space, vectors, now) {
+            Ok(estimate) => Ok(estimate),
+            Err(ResidencyManagerError::BudgetExceeded {
+                bytes, headroom, ..
+            }) => Err(OpError::ActivationRefused(format!(
+                "the space makes {bytes} bytes resident and the namespace has {headroom} \
+                     bytes of headroom"
+            ))),
+            Err(e) => Err(internal(e)),
+        }
+    }
+
+    /// Evict one space: its state goes Inactive and its RAM is released.
+    fn evict(
+        &self,
+        db: &brain_metadata::MetadataDb,
+        namespace: u32,
+        space: [u8; 16],
+        now: u64,
+    ) -> Result<(), ResidencyManagerError> {
+        super::evict(db, namespace, space, now, None)?;
+        self.release_ram(namespace, space);
+        Ok(())
+    }
+
+    fn release_ram(&self, namespace: u32, space: [u8; 16]) {
+        self.semantic.release_space(namespace, space);
+        if let Err(error) = self.stores.close_space(NamespaceId::from(namespace), space) {
+            tracing::warn!(
+                target: "brain_server::residency",
+                namespace,
+                %error,
+                "an evicted space's store stayed in the resident set; it closes when the set \
+                 next turns over",
+            );
+        }
+    }
+
+    /// One bounded pass: fold counted recalls into recency rows, then for
+    /// every namespace reconcile its charges, charge the Active spaces never
+    /// charged, and evict coldest-first while it is over a ceiling.
+    fn pass(&self, max_evictions: usize) -> Result<ResidencyPass, ResidencyManagerError> {
+        let mut report = ResidencyPass::default();
+        let recalls = std::mem::take(&mut *self.recalls.lock());
+        for ((namespace, space), (last, count)) in recalls {
+            let Ok(db) = self.stores.namespace(NamespaceId::from(namespace)) else {
+                continue;
+            };
+            match super::note_recalls(&db, namespace, space, last, count) {
+                Ok(()) | Err(ResidencyManagerError::UnknownSpace { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let now = now_nanos();
+        let mut evicted = 0usize;
+        for (namespace, db) in self.stores.sweep_namespaces() {
+            let namespace = namespace.raw();
+            self.ensure_budget(&db, namespace)?;
+            let reconciled = super::reconcile(&db, namespace)?;
+            if reconciled.drifted() {
+                report.reconciled += 1;
+            }
+            for space in reconciled.active_but_uncharged {
+                let vectors = space_vectors(&db, namespace, space).unwrap_or(0);
+                super::commit_activation(&db, namespace, space, vectors, now)?;
+            }
+            for victim in super::over_budget_victims(&db, namespace, now)? {
+                if evicted >= max_evictions {
+                    break;
+                }
+                match self.evict(&db, namespace, victim, now) {
+                    Ok(()) => evicted += 1,
+                    Err(ResidencyManagerError::EvictionRefused { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !super::over_budget_victims(&db, namespace, now)?.is_empty() {
+                report.still_over_budget += 1;
+            }
+        }
+        report.evicted = evicted;
+        Ok(report)
+    }
+}
+
+impl ResidencyGate for ShardResidency {
+    fn admit_read(&self, namespace: NamespaceId, space: SpaceId) -> Result<(), OpError> {
+        let namespace = namespace.raw();
+        let space: [u8; 16] = space.into();
+        let db = self
+            .stores
+            .namespace(NamespaceId::from(namespace))
+            .map_err(|e| OpError::Internal(format!("namespace store: {e}")))?;
+        let meta = {
+            let rtxn = db
+                .read_txn()
+                .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+            brain_metadata::space_get(&rtxn, namespace, space)
+                .map_err(|e| OpError::Internal(format!("space registry: {e}")))?
+        };
+        // A space with no registry row holds nothing to make resident.
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+        match meta.activity {
+            SpaceActivity::Active => {
+                let mut recalls = self.recalls.lock();
+                let entry = recalls.entry((namespace, space)).or_insert((0, 0));
+                entry.0 = now_nanos();
+                entry.1 = entry.1.saturating_add(1);
+                Ok(())
+            }
+            SpaceActivity::Offloaded => Err(OpError::ActivationRefused(
+                "the space is Offloaded; restore it to Inactive before it can be activated".into(),
+            )),
+            SpaceActivity::Inactive => {
+                let estimate = self.activate(&db, namespace, space, meta.memory_count)?;
+                Err(OpError::SpaceActivating {
+                    estimate_bytes: estimate.bytes,
+                    // The activation has committed by the time this answer
+                    // leaves, so asking again at once is served.
+                    retry_after_ms: 1,
+                })
+            }
+        }
+    }
+}
+
+impl ResidencySource for ShardResidency {
+    fn run_pass(&self, max_evictions: usize) -> ResidencyPassFuture<'_> {
+        let outcome = self
+            .pass(max_evictions)
+            .map_err(|e| ResidencyPassError::Failed(e.to_string()));
+        Box::pin(async move { outcome })
+    }
+}
+
+/// The vector count a space's charge is computed from: its live memories.
+fn space_vectors(db: &brain_metadata::MetadataDb, namespace: u32, space: [u8; 16]) -> Option<u64> {
+    let rtxn = db.read_txn().ok()?;
+    brain_metadata::space_get(&rtxn, namespace, space)
+        .ok()
+        .flatten()
+        .map(|meta| meta.memory_count)
+}
+
+fn internal(e: ResidencyManagerError) -> OpError {
+    OpError::Internal(format!("residency: {e}"))
+}
+
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_index::{
+        RankedItem, SemanticError, SemanticQuery, SemanticRetrieverConfig, SemanticScope,
+    };
+    use brain_metadata::tables::residency::residency_get;
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::MetadataDb;
+    use brain_planner::executor::context::FixtureKeySources;
+
+    const NS: u32 = 1;
+
+    /// Records which spaces had their graph released.
+    #[derive(Default)]
+    struct Released(Mutex<Vec<(u32, [u8; 16])>>);
+
+    impl SemanticRetriever for Released {
+        fn retrieve(
+            &self,
+            _query: &SemanticQuery,
+            _scope: SemanticScope,
+            _config: &SemanticRetrieverConfig,
+            _arena: Option<&dyn brain_index::SpaceVectorSource>,
+        ) -> Result<Vec<RankedItem>, SemanticError> {
+            Ok(Vec::new())
+        }
+        fn release_space(&self, namespace_id: u32, space: [u8; 16]) {
+            self.0.lock().push((namespace_id, space));
+        }
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        stores: NamespaceStores,
+        released: Arc<Released>,
+        gate: ShardResidency,
+    }
+
+    fn fixture(limits: ResidencyLimits) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let shard = Arc::new(
+            MetadataDb::open(brain_storage::ShardPaths::at(root.path()).metadata_db()).unwrap(),
+        );
+        let stores = NamespaceStores::new(shard, root.path().to_path_buf())
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let released = Arc::new(Released::default());
+        let gate = ShardResidency::new(stores.clone(), released.clone(), limits);
+        Fixture {
+            _root: root,
+            stores,
+            released,
+            gate,
+        }
+    }
+
+    fn ns_db(f: &Fixture) -> Arc<MetadataDb> {
+        f.stores.namespace(NamespaceId::from(NS)).unwrap()
+    }
+
+    fn seed(f: &Fixture, space: [u8; 16], activity: SpaceActivity, memories: u64) {
+        let db = ns_db(f);
+        let wtxn = db.write_txn().unwrap();
+        let mut row = SpaceMetadata::new(1, String::new(), None);
+        row.activity = activity;
+        row.memory_count = memories;
+        wtxn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(&space_key(NS, space), &row)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    fn activity(f: &Fixture, space: [u8; 16]) -> SpaceActivity {
+        let db = ns_db(f);
+        let rtxn = db.read_txn().unwrap();
+        brain_metadata::space_get(&rtxn, NS, space)
+            .unwrap()
+            .unwrap()
+            .activity
+    }
+
+    fn read(f: &Fixture, space: [u8; 16]) -> Result<(), OpError> {
+        f.gate
+            .admit_read(NamespaceId::from(NS), SpaceId::from(space))
+    }
+
+    fn no_minimum() -> ResidencyLimits {
+        ResidencyLimits {
+            minimum_residency_nanos: 0,
+            ..ResidencyLimits::default()
+        }
+    }
+
+    /// A read of an Active space is admitted and counted; the pass folds the
+    /// count into the space's recency pair, which is what eviction orders by.
+    #[test]
+    fn an_active_read_is_admitted_and_its_recall_reaches_the_recency_row() {
+        let f = fixture(no_minimum());
+        seed(&f, [1; 16], SpaceActivity::Active, 10);
+        read(&f, [1; 16]).unwrap();
+        read(&f, [1; 16]).unwrap();
+        f.gate.pass(16).unwrap();
+        let db = ns_db(&f);
+        let row = residency_get(&db.read_txn().unwrap(), NS, [1; 16])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.recall_count, 2);
+        assert!(row.last_recalled_at_unix_nanos > 0);
+        assert!(
+            row.charged_bytes > 0,
+            "an Active space is charged by the first pass"
+        );
+    }
+
+    /// A read of an Inactive space starts its activation and is answered
+    /// with `SpaceActivating`; the next read is served.
+    #[test]
+    fn an_inactive_read_activates_the_space_and_says_so() {
+        let f = fixture(no_minimum());
+        seed(&f, [2; 16], SpaceActivity::Inactive, 10);
+        match read(&f, [2; 16]) {
+            Err(OpError::SpaceActivating { estimate_bytes, .. }) => {
+                assert_eq!(estimate_bytes, cost::space_resident_bytes(10));
+            }
+            other => panic!("expected SpaceActivating, got {other:?}"),
+        }
+        assert_eq!(activity(&f, [2; 16]), SpaceActivity::Active);
+        read(&f, [2; 16]).unwrap();
+    }
+
+    /// An Offloaded space is never activated by a read.
+    #[test]
+    fn an_offloaded_read_is_refused() {
+        let f = fixture(no_minimum());
+        seed(&f, [3; 16], SpaceActivity::Offloaded, 10);
+        assert!(matches!(
+            read(&f, [3; 16]),
+            Err(OpError::ActivationRefused(_))
+        ));
+        assert_eq!(activity(&f, [3; 16]), SpaceActivity::Offloaded);
+    }
+
+    /// A space larger than the namespace's whole allowance is refused, with
+    /// the reason, rather than thrashing everything else out.
+    #[test]
+    fn a_space_larger_than_the_allowance_is_refused() {
+        let f = fixture(ResidencyLimits {
+            bytes_per_namespace: cost::space_resident_bytes(5),
+            ..no_minimum()
+        });
+        seed(&f, [4; 16], SpaceActivity::Inactive, 6);
+        match read(&f, [4; 16]) {
+            Err(OpError::ActivationRefused(why)) => assert!(why.contains("allowance"), "{why}"),
+            other => panic!("expected ActivationRefused, got {other:?}"),
+        }
+        assert_eq!(activity(&f, [4; 16]), SpaceActivity::Inactive);
+    }
+
+    /// Activating into a full namespace evicts its coldest space first, and
+    /// the eviction releases that space's RAM.
+    #[test]
+    fn activation_into_a_full_namespace_evicts_the_coldest_space() {
+        let f = fixture(ResidencyLimits {
+            spaces_per_namespace: 2,
+            ..no_minimum()
+        });
+        seed(&f, [5; 16], SpaceActivity::Active, 1);
+        seed(&f, [6; 16], SpaceActivity::Active, 1);
+        seed(&f, [7; 16], SpaceActivity::Inactive, 1);
+        f.gate.pass(16).unwrap();
+        // [6] is the one recalled; [5] is the coldest.
+        read(&f, [6; 16]).unwrap();
+        f.gate.pass(16).unwrap();
+
+        assert!(matches!(
+            read(&f, [7; 16]),
+            Err(OpError::SpaceActivating { .. })
+        ));
+        assert_eq!(activity(&f, [5; 16]), SpaceActivity::Inactive);
+        assert_eq!(activity(&f, [6; 16]), SpaceActivity::Active);
+        assert_eq!(activity(&f, [7; 16]), SpaceActivity::Active);
+        assert_eq!(*f.released.0.lock(), vec![(NS, [5; 16])]);
+    }
+
+    /// One namespace's spaces never evict another namespace's: budgets are
+    /// partitioned, so the pass only trims the namespace that is over.
+    #[test]
+    fn the_pass_evicts_only_inside_the_namespace_that_is_over() {
+        let f = fixture(ResidencyLimits {
+            spaces_per_namespace: 1,
+            ..no_minimum()
+        });
+        seed(&f, [8; 16], SpaceActivity::Active, 1);
+        seed(&f, [9; 16], SpaceActivity::Active, 1);
+        read(&f, [9; 16]).unwrap();
+        let report = f.gate.pass(16).unwrap();
+        assert_eq!(report.evicted, 1);
+        assert_eq!(activity(&f, [8; 16]), SpaceActivity::Inactive);
+        assert_eq!(activity(&f, [9; 16]), SpaceActivity::Active);
+    }
+}

@@ -168,6 +168,11 @@ pub enum ErrorCode {
     /// the append guard). The client should split the work into multiple
     /// transactions.
     TransactionTooLarge,
+    /// A read named a space that cannot be made resident: its namespace's
+    /// resident budget cannot admit it even after evicting every evictable
+    /// space, or the space is Offloaded and must be restored first (§8c).
+    /// The message names the reason and the activation estimate.
+    ActivationRefused,
 
     // Internal
     Internal,
@@ -196,6 +201,10 @@ pub enum ErrorCode {
     /// failed transiently. **Retryable.** See [`Self::LlmCredentialMissing`]
     /// for the terminal counterpart.
     LlmCredentialUnavailable,
+    /// A read named an Inactive space; its activation has started and
+    /// `retry_after_ms` carries the estimate (§8c). A caller that would
+    /// rather wait retries after it, which is the default retry policy.
+    SpaceActivating,
 
     // Operator intervention
     /// This shard's write-ahead log has entered its terminal broken state
@@ -308,7 +317,8 @@ impl ErrorCode {
             | Self::RateLimited
             | Self::StreamLimitExceeded
             | Self::TransactionLimitExceeded
-            | Self::TransactionTooLarge => ErrorCategory::ResourceExhausted,
+            | Self::TransactionTooLarge
+            | Self::ActivationRefused => ErrorCategory::ResourceExhausted,
 
             // Internal codes.
             Self::Internal
@@ -326,6 +336,7 @@ impl ErrorCode {
             | Self::Maintenance
             | Self::RetrieverDegraded
             | Self::LlmCredentialUnavailable
+            | Self::SpaceActivating
             | Self::QueryTimeout => ErrorCategory::Unavailable,
 
             // Operator-intervention codes.

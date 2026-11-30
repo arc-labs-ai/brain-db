@@ -143,6 +143,10 @@ pub struct Config {
     /// omitted; every field defaults.
     #[serde(default)]
     pub index: IndexConfig,
+    /// Each namespace's resident allowance (§8c). Section may be omitted;
+    /// every field defaults.
+    #[serde(default)]
+    pub residency: ResidencyConfig,
     #[serde(default)]
     pub retrieval: RetrievalConfig,
     #[serde(default)]
@@ -1277,6 +1281,57 @@ fn default_tantivy_commit_ms() -> u64 {
     worker_defaults::TEXT_INDEX_COMMIT_MS
 }
 
+/// `[residency]` TOML section: the resident budget every namespace is
+/// provisioned with when it is first seen (§8c). A namespace's budget is
+/// partitioned from every other's, so one tenant's traffic never decides
+/// another's eviction.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResidencyConfig {
+    /// Bytes a namespace's Active spaces may hold resident together.
+    #[serde(default = "default_residency_bytes")]
+    pub bytes_per_namespace: u64,
+    /// Spaces a namespace may hold Active at once.
+    #[serde(default = "default_residency_spaces")]
+    pub spaces_per_namespace: u32,
+    /// Seconds a space stays resident after activation before it may be
+    /// evicted, so two spaces cannot thrash each other.
+    #[serde(default = "default_residency_minimum_secs")]
+    pub minimum_residency_secs: u64,
+}
+
+impl Default for ResidencyConfig {
+    fn default() -> Self {
+        Self {
+            bytes_per_namespace: default_residency_bytes(),
+            spaces_per_namespace: default_residency_spaces(),
+            minimum_residency_secs: default_residency_minimum_secs(),
+        }
+    }
+}
+
+impl ResidencyConfig {
+    /// The limits a shard provisions each namespace with.
+    #[must_use]
+    pub fn limits(&self) -> crate::residency::gate::ResidencyLimits {
+        crate::residency::gate::ResidencyLimits {
+            bytes_per_namespace: self.bytes_per_namespace,
+            spaces_per_namespace: self.spaces_per_namespace,
+            minimum_residency_nanos: self.minimum_residency_secs.saturating_mul(1_000_000_000),
+        }
+    }
+}
+
+fn default_residency_bytes() -> u64 {
+    crate::residency::gate::ResidencyLimits::default().bytes_per_namespace
+}
+fn default_residency_spaces() -> u32 {
+    crate::residency::gate::ResidencyLimits::default().spaces_per_namespace
+}
+fn default_residency_minimum_secs() -> u64 {
+    crate::residency::gate::ResidencyLimits::default().minimum_residency_nanos / 1_000_000_000
+}
+
 /// `[retrieval]` TOML section. Deploy-time read-path tuning for the planner /
 /// retriever / RECALL handler, declared in one place rather than read deep
 /// inside each of them. Every field has a default, so the section may be
@@ -2183,6 +2238,7 @@ impl Config {
             extractors: ExtractorsConfig::default(),
             workers: WorkersConfig::default(),
             index: IndexConfig::default(),
+            residency: ResidencyConfig::default(),
             retrieval: RetrievalConfig::default(),
             monitoring: MonitoringConfig::default(),
             admin: AdminConfig {

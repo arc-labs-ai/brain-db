@@ -285,7 +285,7 @@ impl WorkerConfig {
             // Disabled deliberately: the only residency source that exists is
             // the inert one, and a live source would evict against budgets
             // nobody has provisioned yet.
-            WorkerKind::Residency => (false, Duration::from_secs(60), 16, 30_000),
+            WorkerKind::Residency => (true, Duration::from_secs(60), 16, 30_000),
         };
         Self {
             enabled,

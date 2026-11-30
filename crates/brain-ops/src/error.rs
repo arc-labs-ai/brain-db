@@ -100,6 +100,23 @@ pub enum OpError {
     #[error("overloaded: {0}")]
     Overloaded(String),
 
+    /// The read named an Inactive space whose activation has now started
+    /// (§8c). Maps to wire `SpaceActivating`; the message carries the
+    /// estimate — the bytes the space makes resident, the one quantity the
+    /// cost model measures — and `retry_after_ms` says when to ask again, so
+    /// a caller that would rather wait retries after it.
+    #[error("space is activating; it makes an estimated {estimate_bytes} bytes resident")]
+    SpaceActivating {
+        estimate_bytes: u64,
+        retry_after_ms: u32,
+    },
+
+    /// The read named a space that cannot be made resident: the namespace's
+    /// budget cannot admit it, or it is Offloaded. Maps to wire
+    /// `ActivationRefused`; the message carries the reason and estimate.
+    #[error("activation refused: {0}")]
+    ActivationRefused(String),
+
     /// — single FORGET targets > 100 000 memories.
     #[error("too many memories targeted by one request")]
     TooManyMemories,
@@ -282,6 +299,10 @@ pub enum ErrorCode {
     /// Terminal — clients must not retry it.
     LlmCredentialMissing,
     Overloaded,
+    /// See [`OpError::SpaceActivating`].
+    SpaceActivating,
+    /// See [`OpError::ActivationRefused`].
+    ActivationRefused,
     /// Retrieval is unavailable on this shard. Wire code
     /// reserved for admin / health diagnostics only; a normal
     /// client RECALL never sees this — the server picks the path
@@ -329,6 +350,8 @@ impl OpError {
             Self::QuotaExceeded(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
             Self::Overloaded(_) => ErrorCode::Overloaded,
+            Self::SpaceActivating { .. } => ErrorCode::SpaceActivating,
+            Self::ActivationRefused(_) => ErrorCode::ActivationRefused,
             Self::RetrievalUnavailable(_) => ErrorCode::RetrievalUnavailable,
             // Operator opted out of this capability — surfaces as an
             // invalid request because the client can fix it without
