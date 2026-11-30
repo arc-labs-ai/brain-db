@@ -93,8 +93,8 @@ pub enum WorkerKind {
     /// Drains the per-shard `STATEMENT_EMBED_QUEUE` redb table,
     /// embeds each pending statement's `subject + predicate + object`
     /// text via the shared BGE dispatcher, and inserts the resulting
-    /// 1024-d vector into the per-shard `StatementHnswIndex`. Without
-    /// this worker the statement HNSW stays empty forever and the
+    /// 1024-d vector into the space's statement pool. Without
+    /// this worker the space's statement pool stays empty forever and the
     /// retrieval query path's statement-corpus semantic retriever returns
     /// zero hits — retrieval recall over statements degenerates to
     /// BM25 + graph only.
@@ -108,7 +108,7 @@ pub enum WorkerKind {
     ConfidenceSweep,
     /// Sweeps the `merge_review_queue` re-evaluating Pending entity-
     /// merge proposals that the resolver filed in the
-    /// `[0.7, 0.78)` partial-match band. As the entity HNSW absorbs
+    /// `[0.7, 0.78)` partial-match band. As the space's entity pool absorbs
     /// new aliases and paraphrases, the cosine between a queued
     /// `source` and its `candidate` shifts; this worker promotes
     /// proposals whose recomputed cosine clears the auto-apply

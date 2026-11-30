@@ -68,7 +68,6 @@ use brain_extractors::{
     ExtractionStatus, Extractor, ExtractorContext, ExtractorRegistry, MaterializeDeps,
     StatementMention, TemporalExtractor, TriggerDecision, SYSTEM_NAMESPACE,
 };
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::audit_write;
 use brain_metadata::relation::types::relation_type_intern_or_get;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -106,7 +105,7 @@ use brain_protocol::shared::enums::{
 };
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use redb::ReadableTable;
 use tracing::{debug, trace, warn};
 
@@ -244,18 +243,12 @@ pub struct ExtractorWorker {
     /// newly-written statement's qname against `whitelist_qnames` and
     /// `try_send`s matching `StatementId`s.
     causal_edge: Option<CausalEdgeFeed>,
-    /// Per-shard question-bridge pool. When wired, a statement this worker
-    /// retires — the predecessor of an auto-superseding write, or a statement
-    /// an extracted retraction tombstoned — has its question points tombstoned
-    /// so the pool stops spending probe slots on it. `None` on a shard with no
-    /// bridge, where there are no probe slots to reclaim.
-    question_bridge: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Optional entity-HNSW + embedder bundle passed through to the
     /// resolver as tier-3b. `None` means the resolver runs in plain
     /// 4-tier mode (no embedding probe, no synchronous HNSW population
     /// on entity create). Substrate-only deployments and tests that
     /// don't care about entity-paraphrase resolution leave this unset;
-    /// production shards stamp the per-shard `EntityHnswIndex` +
+    /// production shards stamp the space entity pool source +
     /// shared embedder dispatcher.
     embed_deps: Option<EmbeddingDeps>,
     /// Optional disambiguator consulted when the embedding probe lands
@@ -323,7 +316,6 @@ impl ExtractorWorker {
             queue,
             metrics: Arc::new(ExtractorMetrics::new()),
             causal_edge: None,
-            question_bridge: None,
             embed_deps: None,
             entity_disambiguator: None,
             hype: None,
@@ -366,7 +358,7 @@ impl ExtractorWorker {
     /// Wire the resolver's tier-3b embedding path. Without this call
     /// the resolver runs without HNSW + embedder and never returns
     /// `ResolutionTier::Embedding`. Production shards always set this
-    /// from their per-shard `EntityHnswIndex` + the shared BGE
+    /// from their space entity pool source + the shared BGE
     /// dispatcher; tests opt out by leaving the bundle unset.
     #[must_use]
     pub fn with_embed_deps(mut self, deps: EmbeddingDeps) -> Self {
@@ -392,15 +384,6 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_causal_edge_feed(mut self, feed: CausalEdgeFeed) -> Self {
         self.causal_edge = Some(feed);
-        self
-    }
-
-    /// Wire the per-shard question-bridge pool. Without this call the worker
-    /// retires statements in redb but leaves their question points spending
-    /// probe slots until the shard restarts.
-    #[must_use]
-    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
-        self.question_bridge = Some(bridge);
         self
     }
 
@@ -3321,7 +3304,7 @@ fn normalize_surface(text: &str) -> String {
 /// payments and duplicate charges") and pure quantity tokens
 /// ("180 people", "40 million dollars") as entity surfaces; these
 /// are prose / quantities, not entities, and accepting them pollutes
-/// the entity table + the entity HNSW. The three guards:
+/// the entity table + the space's entity pool. The three guards:
 ///
 /// 1. **Non-empty after trim.** Pure-whitespace surfaces always
 ///    drop.
@@ -3334,7 +3317,7 @@ fn normalize_surface(text: &str) -> String {
 ///    through a statement's `event_at` (its reified Time slot), never as
 ///    a node of its own — an orphan date node has no referent, joins
 ///    unrelated memories that merely share a month, and pollutes the
-///    entity HNSW. The tiers guard their own entity projections, but a
+///    entity pool. The tiers guard their own entity projections, but a
 ///    date also arrives here as a coined statement subject / object /
 ///    relation endpoint (via [`statement_subject_mintable`]), which no
 ///    tier guard covers — so the apply layer, the last place before an
@@ -3849,22 +3832,18 @@ async fn apply_outcome_in_store(
         staged_entity_vectors,
     } = body;
 
-    // Publish the committed pass's entity vectors into the in-RAM entity
-    // HNSW. Post-commit for the same reason the fan-outs below are: the
-    // HNSW cannot un-insert, so a vector must never precede the durable
-    // row it describes. This is what keeps tier-3b alive — without it the
-    // index stays empty for the whole session and every paraphrase the
-    // trigram tiers miss mints a duplicate entity.
-    if let Some(deps) = worker.embed_deps.as_ref() {
-        let inserted = staged_entity_vectors.flush_into_hnsw(deps);
-        if inserted > 0 {
-            trace!(
-                target: "brain_workers::extractor",
-                memory_id = ?memory_id,
-                inserted,
-                "published new entity vectors into the entity HNSW",
-            );
-        }
+    // Publish the committed pass's entity vectors into the space's loaded
+    // entity pool. Post-commit, so a vector never precedes the durable row
+    // it describes. This is what keeps tier-3b current within a session —
+    // without it every paraphrase the trigram tiers miss mints a duplicate.
+    let inserted = staged_entity_vectors.flush_into_pool(store);
+    if inserted > 0 {
+        trace!(
+            target: "brain_workers::extractor",
+            memory_id = ?memory_id,
+            inserted,
+            "published new entity vectors into the space's entity pool",
+        );
     }
 
     // Fan out to the CausalEdgeWorker only after the commit succeeds —
@@ -3920,22 +3899,21 @@ async fn apply_outcome_in_store(
     // current statement each auto-superseding write replaced, and every
     // statement an extracted retraction tombstoned. The replaced statement is
     // named by the committed replacement's `supersedes` field, which is why the
-    // read-back runs after the commit. A shard with no question-bridge pool has
-    // no probe slots to reclaim and reads nothing back.
-    if let Some(bridge) = worker.question_bridge.as_ref() {
+    // read-back runs after the commit.
+    {
         let mut retired = retracted_statement_ids;
         retired.extend(crate::workers::question_bridge::replaced_statement_ids(
             store,
             &created_statement_ids,
         ));
         let retired_count =
-            crate::workers::question_bridge::retire_question_points(bridge, &retired);
+            crate::workers::question_bridge::retire_question_points(store, &retired);
         if retired_count > 0 {
             trace!(
                 target: "brain_workers::extractor",
                 memory_id = ?memory_id,
                 retired_count,
-                "retired question points for statements this extraction replaced or retracted",
+                "retired the vectors of statements this extraction replaced or retracted",
             );
         }
     }
@@ -4287,8 +4265,10 @@ fn run_apply_body(
     // phrase — runs on the credential the source memory's own namespace
     // registered, at the narrowest scope holding one. A namespace with none
     // embeds on the operator's key.
+    // The entity pool probed is the one of the space this apply writes:
+    // `store`, the store `wtxn` is open on.
     let tenant_embed_deps = worker.embed_deps.as_ref().map(|d| EmbeddingDeps {
-        hnsw: d.hnsw.clone(),
+        pools: Arc::new(Arc::clone(store)),
         embedder: brain_ops::handlers::embed_credential::embedder_for(
             &ctx.ops,
             &mem_ns,
@@ -13158,12 +13138,7 @@ mod tests {
 
         let (worker, ctx, metadata) = __join_env();
         let worker = worker.with_embed_deps(EmbeddingDeps {
-            hnsw: std::sync::Arc::new(parking_lot::RwLock::new(
-                brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
-                )
-                .unwrap(),
-            )),
+            pools: std::sync::Arc::new(()),
             embedder: std::sync::Arc::new(ConstEmbed) as std::sync::Arc<dyn Dispatcher>,
             embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
         });
@@ -13287,12 +13262,7 @@ mod tests {
         let wired_calls = Arc::new(AtomicUsize::new(0));
         let tenant_calls = Arc::new(AtomicUsize::new(0));
         let worker = worker.with_embed_deps(EmbeddingDeps {
-            hnsw: Arc::new(parking_lot::RwLock::new(
-                brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
-                )
-                .unwrap(),
-            )),
+            pools: std::sync::Arc::new(()),
             embedder: Arc::new(CountingEmbedder {
                 calls: wired_calls.clone(),
             }) as Arc<dyn Dispatcher>,

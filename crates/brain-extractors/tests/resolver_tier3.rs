@@ -14,11 +14,10 @@ use brain_extractors::resolver::{
     resolve_or_create_with_deps, Disambiguation, EmbeddingDeps, Resolution, ResolutionTier,
     ResolverError, StagedEntityVectors, EMBED_RESOLVE_THRESHOLD,
 };
-use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
-use parking_lot::RwLock;
+use brain_planner::executor::pools::{self as entity_pools, Lane};
 use tempfile::TempDir;
 
 /// The key source these tests name entities under: a fixed name-tag key, so a
@@ -129,15 +128,18 @@ fn fresh_db() -> (TempDir, MetadataDb) {
     (dir, db)
 }
 
-fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
-    Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-    ))
+/// A space store whose entity pool the embedding tier probes, loaded
+/// (empty) up front so every later publish lands in it.
+fn fresh_hnsw() -> Arc<MetadataDb> {
+    let dir = TempDir::new().unwrap().keep();
+    let store = Arc::new(MetadataDb::open(dir.join("pool.redb")).unwrap());
+    entity_pools::with_pool(&store, Lane::Entity, |_| ());
+    store
 }
 
-fn deps_for(embedder: Arc<ScriptedEmbedder>, hnsw: Arc<RwLock<EntityHnswIndex>>) -> EmbeddingDeps {
+fn deps_for(embedder: Arc<ScriptedEmbedder>, hnsw: Arc<MetadataDb>) -> EmbeddingDeps {
     EmbeddingDeps {
-        hnsw,
+        pools: Arc::new(hnsw),
         embedder: embedder as Arc<dyn Dispatcher>,
         embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
     }
@@ -169,15 +171,15 @@ fn resolve_and_publish(
         &mut staged,
         &mut Disambiguation::Off,
     );
-    if let Some(deps) = embed_deps {
-        staged.flush_into_hnsw(deps);
+    if let Some(store) = embed_deps.and_then(|deps| deps.pools.entity_store(scope)) {
+        staged.flush_into_pool(&store);
     }
     res
 }
 
 fn seed_entity(
     db: &mut MetadataDb,
-    hnsw: &Arc<RwLock<EntityHnswIndex>>,
+    hnsw: &Arc<MetadataDb>,
     type_id: EntityTypeId,
     canonical: &str,
     vector: [f32; VECTOR_DIM],
@@ -203,7 +205,7 @@ fn seed_entity(
     )
     .unwrap();
     wtxn.commit().unwrap();
-    hnsw.write().insert(id, &vector).unwrap();
+    entity_pools::update_if_loaded(hnsw, Lane::Entity, |p| p.insert(id.to_bytes(), 0, &vector));
     id
 }
 
@@ -291,8 +293,9 @@ fn tier_embedding_below_threshold_creates_new_entity() {
 
     assert_eq!(res.tier, ResolutionTier::Created);
     assert_ne!(res.entity_id, seed_id, "below-threshold must not reuse");
-    // Tier-4 also populates the entity HNSW.
-    assert!(hnsw.read().contains(res.entity_id));
+    // Tier-4 also populates the space's entity pool.
+    assert!(entity_pools::with_pool(&hnsw, Lane::Entity, |p| p
+        .contains_owner(&res.entity_id.to_bytes())));
 }
 
 #[test]
@@ -391,7 +394,8 @@ fn tier_create_populates_hnsw_for_next_paraphrase() {
     .unwrap();
     wtxn.commit().unwrap();
     assert_eq!(r1.tier, ResolutionTier::Created);
-    assert!(hnsw.read().contains(r1.entity_id));
+    assert!(entity_pools::with_pool(&hnsw, Lane::Entity, |p| p
+        .contains_owner(&r1.entity_id.to_bytes())));
 
     let wtxn = db.write_txn().unwrap();
     let r2 = resolve_and_publish(

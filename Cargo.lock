@@ -375,6 +375,7 @@ dependencies = [
  "brain-index",
  "brain-llm",
  "brain-metadata",
+ "brain-planner",
  "brain-protocol",
  "candle-core",
  "candle-nn",
@@ -428,7 +429,6 @@ dependencies = [
 name = "brain-index"
 version = "0.4.3"
 dependencies = [
- "blake3",
  "brain-core",
  "crc32c",
  "criterion",

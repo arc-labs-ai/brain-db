@@ -249,8 +249,8 @@ pub fn hype_generation_is_current(
 pub type HypeRebuildRow = (MemoryId, [f32; VECTOR_DIM]);
 
 /// Iterate every stored question vector, returning `(MemoryId, vector)`
-/// pairs in key order. The boot rebuild feeds these straight into a fresh
-/// `HypeHnswIndex` — no LLM, no embedder.
+/// pairs in key order. A pool load feeds these straight into a fresh
+/// space's HyPE pool — no LLM, no embedder.
 pub fn hype_iter_all_vectors(rtxn: &AidRead) -> Result<Vec<HypeRebuildRow>, HypeOpError> {
     let t = rtxn.inner().open_table(HYPE_QUESTION_VECTORS_TABLE)?;
     let mut out = Vec::new();

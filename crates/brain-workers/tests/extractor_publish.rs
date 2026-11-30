@@ -32,7 +32,6 @@ use brain_protocol::shared::enums::{
     EventType, StageAuditStatus, StageHypePayload, StageKind, StageOutcome, StagePayload,
 };
 use brain_workers::{ExtractorWorker, HypeGenerator, Worker, WorkerContext};
-use parking_lot::RwLock as PLRwLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -861,10 +860,6 @@ fn build_hype_generator_inner(
     cost_micro_usd: u64,
     fail_with: Option<&str>,
 ) -> HypeGenerator {
-    let index = Arc::new(PLRwLock::new(
-        brain_index::HypeHnswIndex::new(brain_index::hype_default_params())
-            .expect("HypeHnswIndex::new"),
-    ));
     let client: Arc<dyn LlmClient> = Arc::new(FakeHypeLlmClient {
         reply: reply.to_string(),
         cost_micro_usd,
@@ -876,7 +871,6 @@ fn build_hype_generator_inner(
     HypeGenerator::new(
         Arc::new(brain_llm::FixedResolver::new(client)),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        index,
         stores,
         Arc::new(text_dispatcher),
         6,

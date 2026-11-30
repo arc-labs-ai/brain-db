@@ -9,6 +9,7 @@ pub mod analogical;
 pub mod context;
 pub mod error;
 pub mod path;
+pub mod pools;
 pub mod reason;
 pub mod result;
 pub mod stance;

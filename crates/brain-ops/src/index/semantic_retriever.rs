@@ -7,13 +7,10 @@
 //! - `brain-embed::Dispatcher` — for the `SemanticQuery::Text` path.
 //! - per-space memory graphs, built from a space's own rows for spaces above
 //!   the brute-force tier; smaller spaces are scanned exactly.
-//! - `brain-index::StatementHnswIndex` — statement HNSW, populated by
-//!   the statement-embedding worker. A production shard wires it; it
-//!   is `None` only in a fixture built without one.
-//! - `brain-index::HypeHnswIndex` and
-//!   `brain-index::StatementQuestionHnswIndex` — the two
-//!   question-bridge pools, unioned into the memory and statement
-//!   lanes respectively when wired.
+//! - each space's vector pools (`brain_planner::executor::pools`): HyPE
+//!   questions unioned into the memory lane, statement embeddings and
+//!   statement question-bridge questions for the statement lane. A pool
+//!   holds one space's points, so a read searches only the spaces it covers.
 //! - `brain-planner`'s `NamespaceStores` — for HNSW filter push-down over
 //!   `MemoryMetadata` rows. Every row this retriever reads belongs to one
 //!   namespace and lives in that namespace's own database, so each read
@@ -27,10 +24,7 @@ use std::sync::Arc;
 
 use brain_core::MemoryId;
 use brain_embed::Dispatcher;
-use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::space_graph::{AdjacencyGraph, ResidentVectors, SpaceGraphFileError};
-use brain_index::statement_hnsw::StatementHnswIndex;
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
     ensure_embedder_match, project_memory_hits, project_statement_hits, validate_semantic_filters,
     HnswIndex, IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
@@ -43,6 +37,7 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
+use brain_planner::executor::pools::{self, Lane};
 use futures_lite::future::block_on;
 use parking_lot::RwLock;
 use redb::ReadableTable;
@@ -270,21 +265,6 @@ impl SpaceGraphCache {
 #[derive(Clone)]
 pub struct BrainSemanticRetriever {
     embedder: Arc<dyn Dispatcher>,
-    statement_index: Option<Arc<RwLock<StatementHnswIndex>>>,
-    /// Optional HyPE pool. When wired, a memory-scope search also probes
-    /// the hypothetical-question embeddings with the same query vector and
-    /// unions the best-per-memory hits into the direct cosine hits —
-    /// surfacing memories the user's phrasing matches only via a generated
-    /// question. `None` means the shard has no HyPE index (disabled, or no
-    /// LLM tier to generate questions).
-    hype_index: Option<Arc<RwLock<HypeHnswIndex>>>,
-    /// Optional per-statement question-bridge pool. When wired, a
-    /// statement-scope search also probes the templated-question embeddings
-    /// and unions the best-per-statement hits into the direct statement
-    /// cosine hits — the per-statement analogue of `hype_index`. A hit is a
-    /// `StatementId`, which the RECALL projector maps back to its evidence
-    /// memory. `None` when the bridge capability is off.
-    statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Resolves a namespace to the database holding its rows. A tenant's
     /// memories, statements and space-registry rows are in that tenant's own
     /// file, never in the shard store, so every read below picks its store
@@ -305,16 +285,9 @@ pub struct BrainSemanticRetriever {
 
 impl BrainSemanticRetriever {
     #[must_use]
-    pub fn new(
-        embedder: Arc<dyn Dispatcher>,
-        statement_index: Option<Arc<RwLock<StatementHnswIndex>>>,
-        stores: NamespaceStores,
-    ) -> Self {
+    pub fn new(embedder: Arc<dyn Dispatcher>, stores: NamespaceStores) -> Self {
         Self {
             embedder,
-            statement_index,
-            hype_index: None,
-            statement_question_index: None,
             stores,
             active_model_fp: None,
             space_graphs: Arc::new(RwLock::new(SpaceGraphCache::new())),
@@ -393,29 +366,6 @@ impl BrainSemanticRetriever {
         self
     }
 
-    /// Wire the per-statement question-bridge pool. Without this a statement
-    /// search uses only direct statement cosine; with it, question-bridge
-    /// hits are unioned in (recall-additive). Set by production shards when
-    /// the bridge capability is enabled.
-    #[must_use]
-    pub fn with_statement_question_index(
-        mut self,
-        index: Arc<RwLock<StatementQuestionHnswIndex>>,
-    ) -> Self {
-        self.statement_question_index = Some(index);
-        self
-    }
-
-    /// Wire the HyPE question-vector pool. Without this call a memory
-    /// search uses only direct passage cosine; with it, HyPE hits are
-    /// unioned in (recall-additive). Production shards set it when HyPE is
-    /// enabled; tests and substrate-only deployments leave it unset.
-    #[must_use]
-    pub fn with_hype_index(mut self, hype_index: Arc<RwLock<HypeHnswIndex>>) -> Self {
-        self.hype_index = Some(hype_index);
-        self
-    }
-
     fn embed(&self, query: &SemanticQuery) -> Result<Box<[f32; VECTOR_DIM]>, SemanticError> {
         match query {
             SemanticQuery::Vector(v) => Ok(v.clone()),
@@ -456,7 +406,7 @@ impl BrainSemanticRetriever {
             filters.space_ids.iter().map(|a| (*a).into()).collect()
         };
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
-        for space in spaces {
+        for &space in &spaces {
             let Some(rows) = self.space_row_count(namespace_id, space)? else {
                 continue;
             };
@@ -481,7 +431,7 @@ impl BrainSemanticRetriever {
         hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
         let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
-        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
+        self.apply_hype_union(&mut direct, vector, config, filters, &spaces, &hype_rows);
         Ok(direct)
     }
 
@@ -969,7 +919,14 @@ impl BrainSemanticRetriever {
             }
         }
         drop(cache);
+        // The same pass builds the graphs of each open space's vector pools
+        // that have grown past their exact tier.
         folded
+            + pools::warm_pools(
+                &self.stores,
+                budget.saturating_sub(folded),
+                self.graph_params,
+            )
     }
 
     /// Exact-cosine scan of one space's own vectors.
@@ -1056,7 +1013,7 @@ impl BrainSemanticRetriever {
     }
 
     /// Union HyPE question-vector hits into a memory lane's direct hits.
-    /// Probes the hypothetical-question pool with the same query vector,
+    /// Probes each covered space's HyPE pool with the same query vector,
     /// keeps only hits clearing the threshold and passing the same metadata
     /// filters the direct lane applied, and merges best-per-memory.
     /// Recall-additive: a direct hit is never dropped and never demoted.
@@ -1066,20 +1023,23 @@ impl BrainSemanticRetriever {
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
+        spaces: &[[u8; 16]],
         memories: &brain_planner::executor::context::MemoryTables<[u8; 16], MemoryMetadata>,
     ) {
-        let Some(hype) = self.hype_index.as_ref() else {
-            return;
-        };
-        // Thread the planner-escalated ef into the companion probe too —
-        // otherwise it silently falls back to the index default (64) and
-        // cannot widen its beam on large/low-selectivity shards the way the
-        // sibling memory probe does.
-        let raw = hype
-            .read()
-            .search_with_ef(vector, config.top_k, Some(config.ef_search))
-            .unwrap_or_default();
         let namespace_id = filters.namespace_id;
+        let mut raw: Vec<(MemoryId, f32)> = Vec::new();
+        for &space in spaces {
+            let Ok(store) = self.space_store(namespace_id, space) else {
+                continue;
+            };
+            pools::with_pool(&store, Lane::Hype, |pool| {
+                raw.extend(
+                    pool.search(vector, config.top_k, config.ef_search, |_| true)
+                        .into_iter()
+                        .map(|(owner, _, score)| (pools::owner_memory(&owner), score)),
+                );
+            });
+        }
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
         let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
@@ -1110,33 +1070,26 @@ impl BrainSemanticRetriever {
         merge_memory_hits(direct, filtered, config.top_k);
     }
 
+    /// The statement lane: each covered space's statement pool, with its
+    /// question-bridge pool unioned in, every hit validated against its row.
     fn search_statement(
         &self,
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
     ) -> Result<Vec<RankedItem>, SemanticError> {
-        let Some(handle) = self.statement_index.as_ref() else {
-            // Statement HNSW corpus may be empty in
-            // v1 until the embedding worker is wired. Silent
-            // empty result, not an error.
-            return Ok(Vec::new());
-        };
-        // Tenant wall, as the memory lane applies it: the statement HNSW is
-        // shared by every tenant on the shard and has no filtered search, so
-        // over-fetch and keep only live rows in the caller's namespace (and
-        // space, when one is set). Without this a foreign tenant's statements
-        // fill top-k; they were dropped later, but only after crowding out
-        // the caller's own candidates.
+        // Over-fetch so the row filter (tombstone, session) can drop hits
+        // without under-filling top-k.
         let fetch = config
             .top_k
             .saturating_mul(4)
             .clamp(config.top_k, SEMANTIC_EF_SEARCH_MAX);
         let ef = config.ef_search.max(fetch).min(SEMANTIC_EF_SEARCH_MAX);
+        let stores = self.scope_stores(filters)?;
         // A statement's id names no space, so its row is looked for in each
         // store the read covers: the filtered spaces, or the whole namespace.
         let mut tables = Vec::new();
-        for store in self.scope_stores(filters)? {
+        for store in &stores {
             let rtxn = store
                 .read_txn()
                 .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
@@ -1166,44 +1119,39 @@ impl BrainSemanticRetriever {
                 // filter names it.
                 && (session_filter.is_empty() || session_filter.contains(&row.session_id))
         };
+        let probe = |lane: Lane| -> Vec<(brain_core::StatementId, f32)> {
+            let mut hits: Vec<(brain_core::StatementId, f32)> = Vec::new();
+            for store in &stores {
+                pools::with_pool(store, lane, |pool| {
+                    hits.extend(
+                        pool.search(vector, fetch, ef, |_| true)
+                            .into_iter()
+                            .map(|(owner, _, score)| (pools::owner_statement(&owner), score)),
+                    );
+                });
+            }
+            hits.retain(|(id, _)| passes(*id));
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            // A statement may answer through several bridge questions (one
+            // group per slot); keep its best.
+            let mut seen = HashSet::new();
+            hits.retain(|(id, _)| seen.insert(*id));
+            hits
+        };
 
-        let guard = handle.read();
-        let hits: Vec<(brain_core::StatementId, f32)> = guard
-            .search_with_ef(vector, fetch, Some(ef))
-            .map_err(|e| SemanticError::Internal(format!("statement search: {e}")))?
-            .into_iter()
-            .filter(|(id, _)| passes(*id))
-            .take(config.top_k)
-            .collect();
+        let mut hits = probe(Lane::Statement);
+        hits.truncate(config.top_k);
         let mut direct = project_statement_hits(hits, config.similarity_threshold);
-
-        // Question-bridge union: probe the templated-question pool with the
-        // same query vector, keep hits clearing the threshold, and union
-        // best-per-statement. A bridge-only statement (no direct cosine hit)
-        // joins the lane — that is the phrasing-gap recall the bridge exists
-        // for. Each hit's `StatementId` is mapped back to its evidence memory
-        // by the RECALL projector.
-        if let Some(bridge) = self.statement_question_index.as_ref() {
-            // Thread the planner-escalated ef into the question-bridge probe
-            // too, matching the primary statement probe above (which already
-            // passes config.ef_search); the default-64 fallback would leave
-            // the bridge unable to widen its beam. Clamped to ef_search_max
-            // (500) = the planner cap, so it never errors.
-            let raw = bridge
-                .read()
-                .search_with_ef(vector, fetch, Some(ef))
-                .unwrap_or_default();
-            // Retrieval boosting only needs "which statement is relevant", not
-            // which slot — the slot is consumed by the separate slot-projection
-            // grounded path (`statement_slot_hits_for_query`), not this
-            // recall-additive statement union. Drop the slot here.
-            let raw: Vec<(brain_core::StatementId, f32)> = raw
-                .into_iter()
-                .filter(|(id, _slot, _)| passes(*id))
-                .map(|(id, _slot, score)| (id, score))
-                .collect();
-            merge_statement_hits(&mut direct, raw, config.similarity_threshold, config.top_k);
-        }
+        // Question-bridge union: a bridge-only statement (no direct cosine
+        // hit) joins the lane — the phrasing-gap recall the bridge exists
+        // for. The RECALL projector maps each `StatementId` back to its
+        // evidence memory.
+        merge_statement_hits(
+            &mut direct,
+            probe(Lane::StatementQuestion),
+            config.similarity_threshold,
+            config.top_k,
+        );
         Ok(direct)
     }
 
@@ -1364,32 +1312,6 @@ impl SemanticRetriever for BrainSemanticRetriever {
             }
         };
         Ok(block_on(self.embedder.embed(&text)).ok())
-    }
-
-    fn hype_scores_for_query(&self, query: &[f32; VECTOR_DIM], k: usize) -> Vec<(MemoryId, f32)> {
-        // One HNSW probe of the hypothetical-question pool, collapsed to the
-        // best cosine per memory. `None` (no HyPE index wired: disabled, or no
-        // LLM tier) yields no answer-lead signal — the read path then keeps its
-        // existing order untouched.
-        let Some(hype) = self.hype_index.as_ref() else {
-            return Vec::new();
-        };
-        hype.read().search(query, k).unwrap_or_default()
-    }
-
-    fn statement_slot_hits_for_query(
-        &self,
-        query: &[f32; VECTOR_DIM],
-        k: usize,
-    ) -> Vec<(brain_core::StatementId, brain_core::Slot, f32)> {
-        // One probe of the per-statement question-bridge pool, collapsed to the
-        // best cosine per (statement, slot). `None` (no bridge index wired)
-        // yields no slot-projection signal, so the grounded read keeps its
-        // existing predicate-embedding path.
-        let Some(bridge) = self.statement_question_index.as_ref() else {
-            return Vec::new();
-        };
-        bridge.read().search(query, k).unwrap_or_default()
     }
 }
 

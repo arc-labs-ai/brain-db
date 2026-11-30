@@ -44,7 +44,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, EntityTypeId, MergeId};
-use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor};
 use brain_metadata::entity::review::{
     list_proposals_by_status, update_proposal_recheck, update_proposal_status,
@@ -54,8 +53,8 @@ use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewPro
 use brain_metadata::RowScope;
 use brain_ops::AmbiguityResolverMetrics;
 use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::pools::{self, Lane};
 use brain_planner::SharedMetadataDb;
-use parking_lot::RwLock;
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -92,10 +91,12 @@ pub const DEFAULT_REJECT_FLOOR: f32 = 0.7;
 /// settle.
 pub const DEFAULT_EXPIRE_AFTER_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// Top-K asked of the entity HNSW during one proposal re-check. Mirrors
+/// Top-K asked of the space's entity pool during one proposal re-check. Mirrors
 /// `brain_extractors::resolver::EMBED_RESOLVE_TOP_K` (small constant —
 /// the HNSW already returns scored candidates).
 const RECHECK_TOP_K: usize = 8;
+/// Beam width for a recheck once the space's entity pool has a graph.
+const RECHECK_EF: usize = 64;
 
 /// Per-cycle tuning. `WorkerConfig` covers cadence / batch / runtime;
 /// this struct holds the proposal-specific knobs.
@@ -154,27 +155,24 @@ pub struct AmbiguityResolverWorker {
     /// handed the shard store by its wiring and listed proposals from a
     /// table no proposal is ever written to.
     stores: NamespaceStores,
-    entity_hnsw: Arc<RwLock<EntityHnswIndex>>,
     metrics: Option<Arc<AmbiguityResolverMetrics>>,
 }
 
 impl AmbiguityResolverWorker {
     /// Build a worker with default knobs and the default sweep cadence.
-    /// The metadata + HNSW handles are the same per-shard ones threaded
-    /// through the extractor and statement-embed workers; the embedder a
-    /// recheck runs on is resolved per entity from the owning namespace's
-    /// registered credential.
+    /// A recheck probes the entity pool of the space the proposal lives in;
+    /// the embedder it runs on is resolved per entity from the owning
+    /// namespace's registered credential.
     /// Override the cadence with [`Self::with_interval_secs`], which the
     /// shard wires from `[workers.ambiguity_resolver] interval_secs`.
     #[must_use]
-    pub fn new(stores: NamespaceStores, entity_hnsw: Arc<RwLock<EntityHnswIndex>>) -> Self {
+    pub fn new(stores: NamespaceStores) -> Self {
         let mut config = WorkerConfig::defaults_for(WorkerKind::AmbiguityResolver);
         config.interval = Duration::from_secs(DEFAULT_INTERVAL_SECS);
         Self {
             config,
             knobs: AmbiguityResolverConfig::default(),
             stores,
-            entity_hnsw,
             metrics: None,
         }
     }
@@ -416,7 +414,7 @@ impl AmbiguityResolverWorker {
     /// embedding anything. A source that exists but has no readable,
     /// non-empty name reports [`Recheck::NoSurface`]. A candidate that is still an entity but no longer
     /// among the source's nearest neighbours scores `0.0`, which rejects the
-    /// proposal. `Err(reason)` is a transient embedder or HNSW failure, which
+    /// proposal. `Err(reason)` is a transient embedder failure, which
     /// leaves the proposal pending for a later tick.
     async fn recheck_score(
         &self,
@@ -482,23 +480,19 @@ impl AmbiguityResolverWorker {
         let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &source_name)
             .await
             .map_err(|e| format!("embedder failed: {e}"))?;
-        let hits = {
-            let hnsw = self.entity_hnsw.read();
-            if hnsw.is_empty() {
-                return Ok(Recheck::Score(0.0));
-            }
-            hnsw.search(&vector, RECHECK_TOP_K)
-                .map_err(|e| format!("hnsw search: {e}"))?
-        };
-        // Find the candidate's cosine. If it isn't in the top-K, the
-        // candidate is no longer competitive — treat as 0.0 so the
-        // worker rejects the proposal.
-        for (eid, score) in hits {
-            if eid == candidate {
-                return Ok(Recheck::Score(score));
-            }
-        }
-        Ok(Recheck::Score(0.0))
+        // Probe the proposal's own space's entity pool and find the
+        // candidate's cosine. If it isn't in the top-K, the candidate is no
+        // longer competitive — treat as 0.0 so the worker rejects the
+        // proposal.
+        let candidate_owner = candidate.to_bytes();
+        let score = pools::with_pool(metadata, Lane::Entity, |entities| {
+            entities
+                .search(&vector, RECHECK_TOP_K, RECHECK_EF, |_| true)
+                .into_iter()
+                .find(|(owner, _, _)| *owner == candidate_owner)
+                .map_or(0.0, |(_, _, score)| score)
+        });
+        Ok(Recheck::Score(score))
     }
 
     /// Execute `merge_entity` for the proposal and stamp the row
@@ -629,7 +623,7 @@ impl Worker for AmbiguityResolverWorker {
 }
 
 // `EntityTypeId` is only used for compile-time documentation that the
-// recheck path operates over a single shard's entity HNSW (mixed-type
+// recheck path operates over a single space's entity pool (mixed-type
 // indexing is acceptable because the HNSW is per-shard). Suppress the
 // unused import in release builds via this dummy reference.
 fn _ensure_entity_type_referenced() -> EntityTypeId {
@@ -659,7 +653,6 @@ mod tests {
     use brain_core::{Entity, EntityType};
     use brain_embed::Dispatcher;
     use brain_embed::VECTOR_DIM;
-    use brain_index::entity_hnsw::EntityHnswParams;
 
     use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::entity::review::{enqueue_merge_proposal, proposal_get};
@@ -776,7 +769,6 @@ mod tests {
         /// The resolver the worker is constructed over — the same one the
         /// context carries, so the worker's sweep reaches `metadata`.
         stores: NamespaceStores,
-        hnsw: Arc<RwLock<EntityHnswIndex>>,
         embedder: Arc<ScriptedEmbedder>,
         worker_ctx: WorkerContext,
     }
@@ -817,9 +809,6 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let hnsw = Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-        ));
         let embedder = Arc::new(ScriptedEmbedder::new());
         // The store is keyed with the same fixture material every seed
         // here passes explicitly, so a tag computed by a seed and a tag
@@ -832,20 +821,14 @@ mod tests {
             _dir: dir,
             metadata,
             stores,
-            hnsw,
             embedder,
             worker_ctx,
         }
     }
 
-    /// Seed one entity row in redb + insert into the entity HNSW with
-    /// the chosen vector.
-    fn seed_entity(
-        d: &Arc<MetadataDb>,
-        hnsw: &Arc<RwLock<EntityHnswIndex>>,
-        canonical: &str,
-        vector: [f32; VECTOR_DIM],
-    ) -> EntityId {
+    /// Seed one entity row and its stored vector in the space, and publish
+    /// the vector to the space's entity pool if it is loaded.
+    fn seed_entity(d: &Arc<MetadataDb>, canonical: &str, vector: [f32; VECTOR_DIM]) -> EntityId {
         let id = EntityId::new();
         let ent = Entity::new_active(
             id,
@@ -866,8 +849,13 @@ mod tests {
             1,
         )
         .unwrap();
+        brain_metadata::entity::ops::entity_vector_put(&wtxn, id, &vector).unwrap();
         wtxn.commit().unwrap();
-        hnsw.write().insert(id, &vector).unwrap();
+        brain_planner::executor::pools::update_if_loaded(
+            d,
+            brain_planner::executor::pools::Lane::Entity,
+            |p| p.insert(id.to_bytes(), 0, &vector),
+        );
         id
     }
 
@@ -903,10 +891,9 @@ mod tests {
             // vector very close to Acme's so the recompute clears 0.95.
             let fx = fixture();
             let acme_v = shared_axis(10, 11, 1.0, 0.0);
-            let acme = seed_entity(&fx.metadata, &fx.hnsw, "Acme", acme_v);
+            let acme = seed_entity(&fx.metadata, "Acme", acme_v);
             let original_holdings_v = shared_axis(10, 11, 0.75, 0.661);
-            let holdings =
-                seed_entity(&fx.metadata, &fx.hnsw, "Acme Holdings", original_holdings_v);
+            let holdings = seed_entity(&fx.metadata, "Acme Holdings", original_holdings_v);
 
             // Proposal: holdings → acme, original cosine 0.75. Use real
             // wall-clock now so the worker's age check doesn't trip
@@ -947,8 +934,8 @@ mod tests {
             // close_v ⋅ acme_v = 0.98 ≥ 0.95.
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-                .with_metrics(metrics.clone());
+            let worker =
+                AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
 
             let processed = worker.tick(&fx.worker_ctx).await.unwrap();
             assert_eq!(processed, 1, "exactly one proposal processed");
@@ -990,9 +977,9 @@ mod tests {
         glommio_run(|| async {
             let fx = fixture();
             let acme_v = shared_axis(20, 21, 1.0, 0.0);
-            let acme = seed_entity(&fx.metadata, &fx.hnsw, "Acme", acme_v);
+            let acme = seed_entity(&fx.metadata, "Acme", acme_v);
             let bitcoin_v = shared_axis(80, 81, 1.0, 0.0);
-            let bitcoin = seed_entity(&fx.metadata, &fx.hnsw, "Bitcoin", bitcoin_v);
+            let bitcoin = seed_entity(&fx.metadata, "Bitcoin", bitcoin_v);
 
             let pid = enqueue(&fx.metadata, bitcoin, acme, 0.75, real_now_unix_nanos());
 
@@ -1002,8 +989,8 @@ mod tests {
             fx.embedder.set("Bitcoin", orthogonal);
 
             let metrics = Arc::new(AmbiguityResolverMetrics::new());
-            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-                .with_metrics(metrics.clone());
+            let worker =
+                AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
 
             worker.tick(&fx.worker_ctx).await.unwrap();
             let rtxn = fx.metadata.as_ref().read_txn().unwrap();
@@ -1060,18 +1047,8 @@ mod tests {
             }
 
             let fx = fixture();
-            let source = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Source",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
-            let candidate = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Candidate",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
+            let source = seed_entity(&fx.metadata, "Source", shared_axis(0, 1, 1.0, 0.0));
+            let candidate = seed_entity(&fx.metadata, "Candidate", shared_axis(0, 1, 1.0, 0.0));
             let started = Arc::new(AtomicBool::new(false));
             let finished = Arc::new(AtomicBool::new(false));
             let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher {
@@ -1081,7 +1058,7 @@ mod tests {
             // The recheck resolves its embedder from the operation context, so
             // the slow pass has to be the one that context carries.
             let ctx = ctx_carrying_embedder(embedder);
-            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone());
             let recheck = worker.recheck_score(&fx.metadata, &ctx, source, candidate);
             // Bounded: a recheck that refuses before it embeds never sets
             // `started`, and an unbounded probe then waits for an event
@@ -1188,18 +1165,8 @@ mod tests {
     fn a_recheck_embeds_on_the_credential_the_entitys_namespace_registered() {
         let (tenant, operator, asked) = glommio_run(|| async {
             let fx = fixture();
-            let source = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Source",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
-            let candidate = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Candidate",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
+            let source = seed_entity(&fx.metadata, "Source", shared_axis(0, 1, 1.0, 0.0));
+            let candidate = seed_entity(&fx.metadata, "Candidate", shared_axis(0, 1, 1.0, 0.0));
             let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let resolver = Arc::new(TenantEmbedderDouble {
@@ -1215,7 +1182,7 @@ mod tests {
                 }),
                 resolver.clone(),
             );
-            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone());
 
             worker
                 .recheck_score(&fx.metadata, &ctx, source, candidate)
@@ -1249,18 +1216,8 @@ mod tests {
     fn a_recheck_for_a_namespace_with_no_credential_embeds_on_the_operators_key() {
         let (tenant, operator) = glommio_run(|| async {
             let fx = fixture();
-            let source = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Source",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
-            let candidate = seed_entity(
-                &fx.metadata,
-                &fx.hnsw,
-                "Candidate",
-                shared_axis(0, 1, 1.0, 0.0),
-            );
+            let source = seed_entity(&fx.metadata, "Source", shared_axis(0, 1, 1.0, 0.0));
+            let candidate = seed_entity(&fx.metadata, "Candidate", shared_axis(0, 1, 1.0, 0.0));
             let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let resolver = Arc::new(TenantEmbedderDouble {
@@ -1276,7 +1233,7 @@ mod tests {
                 }),
                 resolver,
             );
-            let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+            let worker = AmbiguityResolverWorker::new(fx.stores.clone());
 
             worker
                 .recheck_score(&fx.metadata, &ctx, source, candidate)
@@ -1299,26 +1256,15 @@ mod tests {
     #[test]
     fn tick_expires_old_proposals() {
         let fx = fixture();
-        let acme = seed_entity(
-            &fx.metadata,
-            &fx.hnsw,
-            "Acme",
-            shared_axis(30, 31, 1.0, 0.0),
-        );
-        let holdings = seed_entity(
-            &fx.metadata,
-            &fx.hnsw,
-            "Holdings",
-            shared_axis(30, 31, 0.75, 0.661),
-        );
+        let acme = seed_entity(&fx.metadata, "Acme", shared_axis(30, 31, 1.0, 0.0));
+        let holdings = seed_entity(&fx.metadata, "Holdings", shared_axis(30, 31, 0.75, 0.661));
         // Proposed_at_unix_nanos = real_now - 31 days so the worker's
         // wall-clock age check trips the 30-day expiry threshold.
         let thirty_one_days_ago =
             real_now_unix_nanos().saturating_sub(31 * 24 * 60 * 60 * 1_000_000_000);
         let pid = enqueue(&fx.metadata, holdings, acme, 0.75, thirty_one_days_ago);
         let metrics = Arc::new(AmbiguityResolverMetrics::new());
-        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-            .with_metrics(metrics.clone());
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
 
         futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         let rtxn = fx.metadata.as_ref().read_txn().unwrap();
@@ -1331,7 +1277,7 @@ mod tests {
     #[test]
     fn empty_queue_is_a_no_op() {
         let fx = fixture();
-        let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+        let worker = AmbiguityResolverWorker::new(fx.stores.clone());
         let processed = futures_lite::future::block_on(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 0);
     }

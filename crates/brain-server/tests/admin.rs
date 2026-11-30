@@ -667,16 +667,14 @@ async fn config_set_level_unavailable_without_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rebuild_index_each_target_returns_201() {
+async fn rebuild_index_refuses_the_retired_vector_targets() {
+    // Every vector structure is per space and loaded from its rows, so
+    // none is a rebuild target any more.
     let server = start_admin_with_shards(1).await;
     for target in ["entity_hnsw", "hype_hnsw", "statement_question_hnsw", "all"] {
         let path = format!("/v1/rebuild?index={target}");
         let (code, body) = http_post_authed(server.admin_addr, &path).await;
-        assert_eq!(code, 201, "rebuild {target} should 201; body:\n{body}");
-        assert!(
-            body.contains("\"entries\""),
-            "target {target} body:\n{body}"
-        );
+        assert_eq!(code, 400, "rebuild {target} should 400; body:\n{body}");
     }
     server.stop().await;
 }

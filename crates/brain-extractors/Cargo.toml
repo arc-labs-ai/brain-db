@@ -14,10 +14,11 @@ brain-protocol = { path = "../brain-protocol" }
 # Materialize loads `ExtractorDefinition` rows persisted by
 # brain-metadata::schema_apply.
 brain-metadata = { path = "../brain-metadata" }
-# Resolver Tier 3 (embedding HNSW tie-break) calls into the per-shard
-# `EntityHnswIndex` and uses the embedder `Dispatcher` trait directly
-# from inside the redb write txn that owns the resolve.
+# Resolver Tier 3 (embedding tie-break) probes the space's entity pool
+# (`brain_planner::executor::pools`) and uses the embedder `Dispatcher`
+# trait directly from inside the redb write txn that owns the resolve.
 brain-index = { path = "../brain-index" }
+brain-planner = { path = "../brain-planner" }
 brain-embed = { path = "../brain-embed" }
 # Resolver writes entity rows + indexes inside the caller's redb txn.
 redb = { workspace = true }

@@ -2,7 +2,7 @@
 //!
 //! A memory's hypothetical-question vectors outlive the memory unless
 //! something removes them: the rows in §2's `aids.cache` are what the in-RAM
-//! HyPE HNSW is rebuilt from at boot, so a memory whose rows survive keeps
+//! HyPE pool is loaded from, so a memory whose rows survive keeps
 //! coming back as a probe target after it is gone. Two paths retire a
 //! memory and both run this teardown: the non-transactional FORGET and
 //! the TXN_COMMIT replay of a buffered forget. The slot-reclaim worker

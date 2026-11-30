@@ -8,14 +8,12 @@ ultimately `brain-server`. Apache-2.0.
 
 ## What it does
 
-The per-shard retrieval index layer. It wraps `hnsw_rs` for approximate-nearest-
-neighbour search over `VECTOR_DIM` (1024) embeddings, with five index
-variants (memory, entity, statement, hypothetical-question, statement-question)
-plus their lifecycle (build, search, snapshot, rebuild, persistence) and a
-lock-free `arc-swap` two-tier main/pending publication model so reads never
-block on writes: a flush publishes a whole new generation through `ArcSwap`, and
-the generation it displaced is freed by its own `Arc` refcount once the last
-reader holding it is done. It also provides the lexical (BM25) index via
+The retrieval index layer. Every structure here holds one space's points:
+`HnswIndex` builds a space's memory graph in RAM, `space_graph` persists its
+structure as `graph.hnsw` (ids and adjacency, never vectors), and `point_pool`
+holds a space's derived vectors (HyPE questions, statement embeddings,
+statement question-bridge questions, entity embeddings) behind an exact scan
+or, above the brute-force tier, a graph. It also provides the lexical (BM25) index via
 `tantivy` with a Brain-specific analyzer (URL/code-ID preservation, Porter
 stemming, NFC normalization), tombstone tracking, and the
 semantic/lexical/graph retrievers. It is a closed leaf:
@@ -28,12 +26,9 @@ vectors in, candidates out — no dependency on `brain-storage` or
 |---|---|
 | `hnsw` | Full-precision HNSW (`HnswIndex`), exact-cosine scoring; builds a space's memory graph in RAM. |
 | `space_graph` | A space's `graph.hnsw`: ids and adjacency only, never vectors, searched against the space's resident vectors. |
-| `entity_hnsw` / `statement_hnsw` | Entity and statement HNSW variants. |
-| `hype_hnsw` | HNSW over hypothetical questions generated for a memory; many question points map back to one memory. |
-| `statement_question_hnsw` | The per-statement analogue: templated questions whose answer is one statement, resolving to `(StatementId, Slot)`. |
+| `point_pool` | `PointPool` — one space's derived vectors for one lane, keyed by owner and tag; exact scan at or below 20k points, an HNSW above. |
 | `params` | HNSW knobs (`M=16, ef_construction=200, ef_search=64`) and `VECTOR_DIM`. |
 | `idmap` | Maps internal HNSW ids ↔ Brain ids. |
-| `persistence` | Snapshot and load of the RAM indexes. |
 | `tantivy_shard` | BM25 lexical index, Brain analyzer/tokenizer, lexical retriever. |
 | `semantic_retriever` | Semantic (ANN) retriever with scope/filter validation. |
 | `graph_retriever` | Entity-graph proximity retriever. |

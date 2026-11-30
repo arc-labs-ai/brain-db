@@ -310,7 +310,7 @@ pub struct AidRead(ReadTransaction);
 
 impl AidRead {
     /// The underlying transaction, for a caller that opens an aid table
-    /// directly — the boot rebuild and the tests that count rows.
+    /// directly — the pool load and the tests that count rows.
     ///
     /// Exposing it re-opens nothing: the hole the wrapper closes is passing
     /// the ROW STORE's transaction to an aid op, and no `&ReadTransaction` can

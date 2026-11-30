@@ -1,9 +1,9 @@
-//! Entity-HNSW population on the extractor apply path.
+//! Entity-pool population on the extractor apply path.
 //!
-//! The resolver's embedding tier (3b) is only reachable when the entity
-//! HNSW actually holds the entities earlier writes minted, and the index
-//! is in-RAM: nothing but the apply path fills it between boots. These
-//! tests pin that contract end to end, with a disambiguator wired — the
+//! The resolver's embedding tier (3b) is only reachable when the space's
+//! entity pool holds the entities earlier writes minted: their stored
+//! vectors, and the points the apply path publishes once its transaction
+//! commits. These tests pin that contract end to end, with a disambiguator wired — the
 //! production configuration, since an LLM key is a hard boot requirement
 //! — so the two-phase `Collect`/`Replay` flow is the one under test:
 //!
@@ -11,8 +11,7 @@
 //! * a paraphrase above the cosine threshold folds onto the existing
 //!   entity instead of minting a second node;
 //! * a surface below the partial-match floor stays its own entity;
-//! * a plan pass that gets rolled back contributes NO points (the index
-//!   has no removal, so a leaked point would be permanent).
+//! * a plan pass that gets rolled back contributes NO points.
 
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -27,16 +26,15 @@ use brain_extractors::{
     EntityMention, ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     ExtractorRegistry, StatementMention,
 };
-use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmRequest, LlmResponse};
 use brain_metadata::tables::audit::{
     resolution_outcome, ResolutionAudit, ENTITY_RESOLUTION_AUDIT_TABLE,
 };
 use brain_ops::OpsContext;
+use brain_planner::executor::pools::{with_pool, Lane};
 use brain_planner::SharedMetadataDb;
 use brain_workers::{ExtractorWorker, Worker, WorkerContext};
-use parking_lot::RwLock as PLRwLock;
 use redb::ReadableTable;
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
@@ -308,7 +306,6 @@ impl Extractor for CrossTypeReuseStub {
 
 struct Fixture {
     metadata: SharedMetadataDb,
-    entity_hnsw: Arc<PLRwLock<EntityHnswIndex>>,
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
     ctx: WorkerContext,
@@ -376,8 +373,16 @@ impl Fixture {
             .collect()
     }
 
+    /// Points in the space's entity pool.
     fn hnsw_len(&self) -> usize {
-        self.entity_hnsw.read().len()
+        with_pool(&self.metadata, Lane::Entity, |pool| pool.len())
+    }
+
+    /// Whether the space's entity pool holds `id`.
+    fn pooled(&self, id: EntityId) -> bool {
+        with_pool(&self.metadata, Lane::Entity, |pool| {
+            pool.contains_owner(&id.to_bytes())
+        })
     }
 
     /// Every per-mention resolution audit row, in no particular order, with
@@ -449,13 +454,10 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
             .with_extractor_registry(registry),
     );
 
-    let entity_hnsw = Arc::new(PLRwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-    ));
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(64);
     let worker = ExtractorWorker::new(rx)
         .with_embed_deps(EmbeddingDeps {
-            hnsw: entity_hnsw.clone(),
+            pools: Arc::new(()),
             embedder,
             embed_threshold: EMBED_RESOLVE_THRESHOLD,
         })
@@ -470,7 +472,6 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
 
     Fixture {
         metadata,
-        entity_hnsw,
         extractor_tx: tx,
         worker,
         ctx,
@@ -503,7 +504,7 @@ async fn encode(fixture: &Fixture, slot: u64, text: &str) {
 // ---------------------------------------------------------------------------
 
 /// The regression: an extraction that mints entities must leave the
-/// entity HNSW non-empty. It was empty for the whole session, because the
+/// entity pool non-empty. It was empty for the whole session, because the
 /// pass that commits (plan pass, nothing ambiguous) deliberately skipped
 /// index population — which starved tier-3b permanently, since a
 /// partial-match can only come FROM the index.
@@ -523,7 +524,7 @@ async fn extraction_populates_the_entity_hnsw() {
     );
     let (id, _, has_vector) = &entities[0];
     assert!(
-        fixture.entity_hnsw.read().contains(*id),
+        fixture.pooled(*id),
         "the minted entity is the point that landed",
     );
     assert!(
@@ -607,7 +608,7 @@ async fn rolled_back_plan_pass_leaves_no_ghost_points() {
     );
     for (id, name, _) in &entities {
         assert!(
-            fixture.entity_hnsw.read().contains(*id),
+            fixture.pooled(*id),
             "live entity {name} missing from the index",
         );
     }

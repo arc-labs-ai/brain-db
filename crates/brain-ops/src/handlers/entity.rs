@@ -17,10 +17,8 @@
 //! `From<EntityOpError>` impl.
 
 use crate::clock::now_unix_nanos;
-use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
-use brain_index::EntityVectorIndex;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
     entity_get, entity_get_resolved_with_chain, entity_list_by_type_page, entity_lookup_by_alias,
@@ -30,6 +28,7 @@ use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
 use brain_metadata::tables::entity_mention::SubjectId;
+use brain_planner::executor::pools::{self, Lane};
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
@@ -54,9 +53,11 @@ use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
 // Default grace window for ENTITY_MERGE — 7 days.
 const DEFAULT_MERGE_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Resolver tier-3 (embedding) tunables: search the entity HNSW for the top-5
+/// Resolver tier-3 (embedding) tunables: search the space's entity pool for the top-5
 /// nearest and resolve to a unique candidate whose cosine clears 0.78.
 const EMBEDDING_TOP_K: usize = 5;
+/// Beam width for the tier-3 probe once a space's entity pool has a graph.
+const EMBEDDING_EF: usize = 64;
 const EMBEDDING_THRESHOLD: f32 = 0.78;
 
 /// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
@@ -1128,14 +1129,11 @@ pub async fn handle_entity_resolve(
         });
     }
 
-    // No match at tiers 1+2. Tier 3 (embedding HNSW tie-break) resolves when
-    // the candidate embedding lands a unique entity above threshold; multiple
-    // in-band hits are Ambiguous. Skipped when no entity vector index is wired
-    // (tests) — then we fall straight through to the create fallback.
-    if let Some(index) = ctx.entity_vector_index.as_ref() {
-        if let Some(resp) = resolve_via_embedding(ctx, &req, index).await? {
-            return Ok(resp);
-        }
+    // No match at tiers 1+2. Tier 3 (embedding tie-break) resolves when the
+    // candidate embedding lands a unique entity above threshold; multiple
+    // in-band hits are Ambiguous.
+    if let Some(resp) = resolve_via_embedding(ctx, &req).await? {
+        return Ok(resp);
     }
 
     // Tier 5 — create fallback. Per spec the resolver auto-creates a new entity
@@ -1201,30 +1199,41 @@ async fn create_fallback_entity(
     }
 }
 
-/// Best-effort: embed the entity's canonical name and insert it into the
-/// per-shard entity vector index, so tier-3 (embedding) resolution can reach an
-/// explicitly-created entity without waiting for a rebuild. Mirrors the
-/// extraction path, which stages entity vectors into the same index; the stored
-/// vector is the name embedding, matching the rebuild path. A missing index
-/// (tests) or an embed error is a no-op — the entity is already durable, just
-/// tier-3-unreachable until a rebuild.
+/// Best-effort: embed the entity's canonical name, store the vector beside the
+/// entity row and add it to the caller's space's entity pool, so tier-3
+/// (embedding) resolution reaches an explicitly-created entity at once and
+/// after a restart. Mirrors the extraction path. An embed or store error is
+/// logged: the entity is already durable, just tier-3-unreachable.
 async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical_name: &str) {
-    let Some(index) = ctx.entity_vector_index.as_ref() else {
-        return;
-    };
     let embedder = crate::handlers::embed_credential::embedder_for(
         ctx,
         &crate::handlers::embed_credential::caller_namespace_name(ctx),
         ctx.executor.caller_space.into(),
     );
-    match crate::embedding::embed_reactor_safe(&embedder, canonical_name).await {
-        Ok(vector) => index.insert(entity_id, &vector),
-        Err(e) => tracing::warn!(
+    let stored = match crate::embedding::embed_reactor_safe(&embedder, canonical_name).await {
+        Ok(vector) => ctx
+            .executor
+            .tenant_store()
+            .map_err(|e| e.to_string())
+            .and_then(|store| {
+                let wtxn = store.write_txn().map_err(|e| e.to_string())?;
+                brain_metadata::entity::ops::entity_vector_put(&wtxn, entity_id, &vector)
+                    .map_err(|e| e.to_string())?;
+                wtxn.commit().map_err(|e| e.to_string())?;
+                pools::update_if_loaded(&store, Lane::Entity, |pool| {
+                    pool.insert(entity_id.to_bytes(), 0, &vector);
+                });
+                Ok(())
+            }),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = stored {
+        tracing::warn!(
             target: "brain_ops::write_trace",
             ?entity_id,
             error = %e,
-            "entity embed for tier-3 index failed; entity durable but tier-3-unreachable until rebuild",
-        ),
+            "entity vector not stored; entity durable but tier-3-unreachable",
+        );
     }
 }
 
@@ -1235,7 +1244,6 @@ async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical
 async fn resolve_via_embedding(
     ctx: &OpsContext,
     req: &EntityResolveRequest,
-    index: &Arc<dyn EntityVectorIndex>,
 ) -> Result<Option<EntityResolveResponse>, OpError> {
     // Spec: embed "candidate + first ~100 chars of context".
     let ctx_snippet: String = req.resolution_context.chars().take(100).collect();
@@ -1253,20 +1261,23 @@ async fn resolve_via_embedding(
         .await
         .map_err(|e| OpError::Internal(format!("resolver embed: {e}")))?;
 
-    // The per-shard entity HNSW mixes every tenant's entities and types, so a
-    // raw hit may belong to another `(namespace, space)` or a different entity
-    // type. Over-fetch, then filter every hit through the caller's scope wall
-    // AND the entity-type hint under a SINGLE read txn — the tenant wall is
-    // unconditional (resolution is per-(namespace, agent)), and the type hint
-    // stops a Person lookup aliasing onto a same-scope Organization neighbour.
+    // The caller's space's own entity pool holds every entity type, so
+    // over-fetch, then filter every hit through the caller's scope wall AND
+    // the entity-type hint under a SINGLE read txn — the type hint stops a
+    // Person lookup aliasing onto a same-scope Organization neighbour.
     // Mirrors the extraction resolver's embedding-tier filter.
-    let hits = index.search(&vector, EMBEDDING_TOP_K * 4);
+    let store = ctx.executor.tenant_store()?;
+    let hits: Vec<(EntityId, f32)> = pools::with_pool(&store, Lane::Entity, |pool| {
+        pool.search(&vector, EMBEDDING_TOP_K * 4, EMBEDDING_EF, |_| true)
+            .into_iter()
+            .map(|(owner, _, score)| (EntityId::from_bytes(owner), score))
+            .collect()
+    });
     let caller_ns = ctx.executor.caller_namespace.raw();
     let caller_space = <[u8; 16]>::from(ctx.executor.caller_space);
     let type_hint = req.entity_type_hint; // 0 == no hint (accept any type)
     let candidate_norm = normalize_name(&req.candidate_name);
     let candidate_trigrams = extract_trigrams(&candidate_norm);
-    let store = ctx.executor.tenant_store()?;
     let keys = store.entity_keys()?;
     let rtxn = store
         .read_txn()

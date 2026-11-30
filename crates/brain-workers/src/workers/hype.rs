@@ -9,9 +9,10 @@
 //!
 //! For each freshly-encoded memory the generator asks an LLM for several
 //! diverse questions whose answer is the memory, embeds each locally, and
-//! both persists the vectors (`hype_question_vectors` table) and inserts
-//! them into the live per-shard [`HypeHnswIndex`]. At read time the user's
-//! query vector probes that pool — a hit on a stored question maps back to
+//! both persists the vectors (`hype_question_vectors` in the space's
+//! `aids.cache`) and adds them to the space's loaded HyPE pool. At read time
+//! the user's query vector probes the pools of the spaces it covers — a hit
+//! on a stored question maps back to
 //! the owning memory, bridging the query↔memory phrasing gap that the
 //! direct passage embedding misses.
 //!
@@ -26,7 +27,6 @@ use std::time::Duration;
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_embed::Dispatcher;
-use brain_index::HypeHnswIndex;
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
 use brain_metadata::{
@@ -34,8 +34,8 @@ use brain_metadata::{
     llm_spend_add, tables::llm_spend::llm_spend_stage, HypeGeneration, HYPE_EXTRACTOR_VERSION,
 };
 use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::pools::{self, Lane};
 use brain_planner::SharedMetadataDb;
-use parking_lot::RwLock;
 
 /// Cache namespace for HyPE generations — ASCII "HYPE". Distinct from
 /// any extraction tier's id so the two never collide in the shared
@@ -63,7 +63,6 @@ pub struct HypeGenerator {
     /// write path and the one most visibly mis-billed if it is wrong.
     resolver: Arc<dyn LlmCredentialResolver>,
     embedder: Arc<dyn Dispatcher>,
-    index: Arc<RwLock<HypeHnswIndex>>,
     /// The namespace-store resolver. Every row HyPE writes — the question
     /// vectors, the neighborhood hash, the write-artifact bundle, the
     /// lexical reindex and the spend ledger — is a tenant row in the owning
@@ -130,7 +129,6 @@ impl HypeGenerator {
     pub fn new(
         resolver: Arc<dyn LlmCredentialResolver>,
         embedder: Arc<dyn Dispatcher>,
-        index: Arc<RwLock<HypeHnswIndex>>,
         stores: NamespaceStores,
         text_dispatcher: Arc<brain_ops::index::text_indexer::MemoryTextDispatcher>,
         num_questions: usize,
@@ -138,7 +136,6 @@ impl HypeGenerator {
         Self {
             resolver,
             embedder,
-            index,
             stores,
             text_dispatcher,
             num_questions: num_questions.clamp(1, MAX_QUESTIONS_PER_MEMORY),
@@ -268,10 +265,9 @@ impl HypeGenerator {
         }
 
         // Persist first (durable source of truth), then publish to the
-        // live index. A crash between the two is harmless: boot rebuilds
-        // the index from the persisted rows. `replace=false`: this is the
-        // first generation for the memory, so there are no prior rows to
-        // clear and the points are appended to the live index.
+        // space's loaded pool. A crash between the two is harmless: the pool
+        // loads from the persisted rows. `replace=false`: this is the first
+        // generation for the memory, so there are no prior rows to clear.
         match self.persist(&store, memory_id, &vectors, nbhd_hash, false) {
             Ok(()) => {}
             Err(e) => {
@@ -290,12 +286,7 @@ impl HypeGenerator {
                 };
             }
         }
-        {
-            let mut idx = self.index.write();
-            for v in &vectors {
-                idx.insert(memory_id, v);
-            }
-        }
+        publish(&store, memory_id, &vectors);
 
         // Capture the generated question TEXT into this memory's durable
         // write-artifact bundle (MEMORY_INSPECT). The vectors are the
@@ -372,7 +363,7 @@ impl HypeGenerator {
     /// one, regenerates: the LLM is called (cache-keyed on the new pair, so a
     /// genuinely-changed neighborhood misses), the new vectors **replace** the
     /// old rows (delete-then-put) and the live index points are swapped via
-    /// [`HypeHnswIndex::refresh_memory`]. A matching hash is a cheap no-op (one
+    /// the HyPE pool's `replace_owner`. A matching hash is a cheap no-op (one
     /// redb point read, no LLM). Best-effort, like [`Self::generate_for`].
     pub async fn refresh_for(
         &self,
@@ -480,7 +471,7 @@ impl HypeGenerator {
         }
 
         // Replace prior rows (delete-then-put) and advance the stored hash in
-        // one txn, then swap the live index points.
+        // one txn, then swap the loaded pool's points.
         match self.persist(&store, memory_id, &vectors, nbhd_hash, true) {
             Ok(()) => {}
             Err(e) => {
@@ -497,7 +488,7 @@ impl HypeGenerator {
                 };
             }
         }
-        self.index.write().refresh_memory(memory_id, &vectors);
+        publish(&store, memory_id, &vectors);
 
         if let Err(error) =
             brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
@@ -571,9 +562,9 @@ impl HypeGenerator {
         neighborhood_hash: [u8; 32],
         replace: bool,
     ) -> Result<(), String> {
-        // No cache, nothing persisted: the questions stay in the live HNSW for
-        // this run and are regenerated after a restart. §4a's aids are never
-        // authoritative, so this is a cost in ranking and never in answers.
+        // No cache, nothing persisted: the questions are regenerated once the
+        // cache is back. §4a's aids are never authoritative, so this is a
+        // cost in ranking and never in answers.
         let Some(aids) = store.aids() else {
             return Ok(());
         };
@@ -859,6 +850,14 @@ fn now_unix_nanos() -> u64 {
         .unwrap_or(0)
 }
 
+/// Replace `memory_id`'s points in its space's HyPE pool, when loaded.
+fn publish(store: &SharedMetadataDb, memory_id: MemoryId, vectors: &[[f32; VECTOR_DIM]]) {
+    let points: Vec<(u8, [f32; VECTOR_DIM])> = vectors.iter().map(|v| (0, *v)).collect();
+    pools::update_if_loaded(store, Lane::Hype, |pool| {
+        pool.replace_owner(pools::memory_owner(memory_id), &points);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cache_request, input_hash, parse_questions, HypeGenerator};
@@ -866,7 +865,6 @@ mod tests {
 
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, VECTOR_DIM};
     use brain_embed::Dispatcher;
-    use brain_index::{EntityHnswParams, HypeHnswIndex};
     use brain_llm::client::LlmFuture;
     use brain_llm::types::{LlmRequest, LlmResponse};
     use brain_llm::{FixedResolver, LlmClient};
@@ -877,7 +875,6 @@ mod tests {
         HYPE_EXTRACTOR_VERSION,
     };
     use brain_planner::executor::context::NamespaceStores;
-    use parking_lot::RwLock;
     use tempfile::tempdir;
 
     struct UnparseableClient;
@@ -994,16 +991,12 @@ mod tests {
         let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
             Arc::new(brain_planner::executor::context::FixtureKeySources),
         );
-        let index = Arc::new(RwLock::new(
-            HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-        ));
         let (text_dispatcher, text_receiver) =
             brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
         let _ = &text_receiver;
         let generator = HypeGenerator::new(
             Arc::new(FixedResolver::new(Arc::new(UnparseableClient))),
             Arc::new(UnreachableEmbedder),
-            index,
             stores.clone(),
             Arc::new(text_dispatcher),
             4,
@@ -1022,16 +1015,12 @@ mod tests {
         let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_key_sources(
             Arc::new(brain_planner::executor::context::FixtureKeySources),
         );
-        let index = Arc::new(RwLock::new(
-            HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-        ));
         let (text_dispatcher, text_receiver) =
             brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
         let _ = &text_receiver;
         let generator = HypeGenerator::new(
             Arc::new(FixedResolver::new(Arc::new(QuestionClient))),
             Arc::new(QuestionEmbedder),
-            index,
             stores.clone(),
             Arc::new(text_dispatcher),
             1,

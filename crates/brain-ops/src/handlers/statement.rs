@@ -15,7 +15,7 @@
 //! statement text-indexer dispatch remain on the handler path; a
 //! later slice unifies them with the writer's post-commit fan-out.
 //!
-//! These handlers do **not** touch the statement HNSW; the embedding
+//! These handlers do **not** touch the space's statement pool; the embedding
 //! worker that populates it lives elsewhere.
 
 use crate::clock::now_unix_nanos;
@@ -285,7 +285,11 @@ pub async fn handle_statement_create(
     // the replacement generates its own question points through the statement
     // embed queue and must stay probeable.
     if let Some(old_id) = auto_superseded {
-        real_writer.retire_statement_question_points(old_id);
+        real_writer.retire_statement_question_points(
+            ctx.executor.caller_namespace,
+            ctx.executor.caller_space,
+            old_id,
+        );
     }
 
     // Statement text indexer dispatch.
@@ -2540,13 +2544,12 @@ mod auto_supersede_question_bridge_tests {
         Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
     };
     use brain_embed::VECTOR_DIM;
-    use brain_index::statement_question_hnsw::{
-        statement_question_default_params, StatementQuestionHnswIndex,
-    };
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::{DeclScope, MetadataDb, RowScope};
+    use brain_planner::executor::pools::{
+        owner_statement, tag_slot, update_if_loaded, with_pool, Lane,
+    };
     use brain_planner::SharedMetadataDb;
-    use parking_lot::RwLock;
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -2555,7 +2558,7 @@ mod auto_supersede_question_bridge_tests {
     struct Fixture {
         _dir: TempDir,
         writer: RealWriterHandle,
-        bridge: Arc<RwLock<StatementQuestionHnswIndex>>,
+        bridge: Bridge,
         metadata: SharedMetadataDb,
         space: SpaceId,
     }
@@ -2564,18 +2567,42 @@ mod auto_supersede_question_bridge_tests {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), space.into())
     }
 
-    /// Writer wired to a live question-bridge pool, with the pool and the
-    /// metadata handle returned so a test can insert points, read committed
-    /// rows back, and run real searches.
+    /// The caller space's question-bridge pool, as a test inserts into and
+    /// searches it.
+    struct Bridge {
+        store: SharedMetadataDb,
+    }
+
+    impl Bridge {
+        fn insert(&self, id: StatementId, slot: Slot, vector: &[f32; VECTOR_DIM]) {
+            with_pool(&self.store, Lane::StatementQuestion, |_| ());
+            update_if_loaded(&self.store, Lane::StatementQuestion, |pool| {
+                pool.insert(id.to_bytes(), slot.as_u8(), vector);
+            });
+        }
+
+        fn search(
+            &self,
+            vector: &[f32; VECTOR_DIM],
+            k: usize,
+        ) -> Result<Vec<(StatementId, Slot, f32)>, std::convert::Infallible> {
+            Ok(with_pool(&self.store, Lane::StatementQuestion, |pool| {
+                pool.search(vector, k, 64, |_| true)
+                    .into_iter()
+                    .map(|(owner, tag, score)| (owner_statement(&owner), tag_slot(tag), score))
+                    .collect()
+            }))
+        }
+    }
+
+    /// Writer over the caller space's store, with the space's question-bridge
+    /// pool and the metadata handle returned so a test can insert points,
+    /// read committed rows back, and run real searches.
     fn fixture() -> Fixture {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata));
-        let bridge = Arc::new(RwLock::new(
-            StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
-        ));
-        writer.set_statement_question_index(Arc::clone(&bridge));
+        let writer = RealWriterHandle::for_tests(Arc::clone(&metadata));
         // The store the writer's submits land in: the store of the very space
         // every write names, not the shard store this fixture opened nor any
         // other space's store. Seeding elsewhere leaves every entity in a file
@@ -2588,7 +2615,9 @@ mod auto_supersede_question_bridge_tests {
         Fixture {
             _dir: dir,
             writer,
-            bridge,
+            bridge: Bridge {
+                store: Arc::clone(&metadata),
+            },
             metadata,
             space,
         }
@@ -2747,7 +2776,7 @@ mod auto_supersede_question_bridge_tests {
         let second_object = one_hot(2);
         let second_subject = one_hot(3);
         {
-            let mut index = fx.bridge.write();
+            let index = &fx.bridge;
             index.insert(first, Slot::Object, &first_object);
             index.insert(first, Slot::Subject, &first_subject);
             index.insert(second, Slot::Object, &second_object);
@@ -2772,7 +2801,6 @@ mod auto_supersede_question_bridge_tests {
         let (first, _second, first_object, first_subject, _, _) = auto_superseded_pair(&fx).await;
         assert!(
             fx.bridge
-                .read()
                 .search(&first_object, 8)
                 .unwrap()
                 .iter()
@@ -2781,7 +2809,6 @@ mod auto_supersede_question_bridge_tests {
         );
         assert!(
             fx.bridge
-                .read()
                 .search(&first_subject, 8)
                 .unwrap()
                 .iter()
@@ -2789,11 +2816,14 @@ mod auto_supersede_question_bridge_tests {
             "the superseded statement's subject point must be probeable before it is retired"
         );
 
-        fx.writer.retire_statement_question_points(first);
+        fx.writer.retire_statement_question_points(
+            brain_core::NamespaceId::SYSTEM,
+            fx.space,
+            first,
+        );
 
         assert!(
             !fx.bridge
-                .read()
                 .search(&first_object, 8)
                 .unwrap()
                 .iter()
@@ -2802,7 +2832,6 @@ mod auto_supersede_question_bridge_tests {
         );
         assert!(
             !fx.bridge
-                .read()
                 .search(&first_subject, 8)
                 .unwrap()
                 .iter()
@@ -2816,11 +2845,14 @@ mod auto_supersede_question_bridge_tests {
         let fx = fixture();
         let (first, second, _, _, second_object, second_subject) = auto_superseded_pair(&fx).await;
 
-        fx.writer.retire_statement_question_points(first);
+        fx.writer.retire_statement_question_points(
+            brain_core::NamespaceId::SYSTEM,
+            fx.space,
+            first,
+        );
 
         assert!(
             fx.bridge
-                .read()
                 .search(&second_object, 8)
                 .unwrap()
                 .iter()
@@ -2829,7 +2861,6 @@ mod auto_supersede_question_bridge_tests {
         );
         assert!(
             fx.bridge
-                .read()
                 .search(&second_subject, 8)
                 .unwrap()
                 .iter()
@@ -2853,13 +2884,12 @@ mod auto_supersede_question_bridge_tests {
         let object = one_hot(0);
         let subject_vector = one_hot(1);
         {
-            let mut index = fx.bridge.write();
+            let index = &fx.bridge;
             index.insert(only, Slot::Object, &object);
             index.insert(only, Slot::Subject, &subject_vector);
         }
         assert!(
             fx.bridge
-                .read()
                 .search(&object, 8)
                 .unwrap()
                 .iter()
@@ -2868,7 +2898,6 @@ mod auto_supersede_question_bridge_tests {
         );
         assert!(
             fx.bridge
-                .read()
                 .search(&subject_vector, 8)
                 .unwrap()
                 .iter()
@@ -2888,16 +2917,19 @@ mod auto_supersede_question_bridge_tests {
         let object = one_hot(0);
         let subject_vector = one_hot(1);
         {
-            let mut index = fx.bridge.write();
+            let index = &fx.bridge;
             index.insert(second, Slot::Object, &object);
             index.insert(second, Slot::Subject, &subject_vector);
         }
 
-        fx.writer.retire_statement_question_points(first);
+        fx.writer.retire_statement_question_points(
+            brain_core::NamespaceId::SYSTEM,
+            fx.space,
+            first,
+        );
 
         assert!(
             fx.bridge
-                .read()
                 .search(&object, 8)
                 .unwrap()
                 .iter()
@@ -2906,7 +2938,6 @@ mod auto_supersede_question_bridge_tests {
         );
         assert!(
             fx.bridge
-                .read()
                 .search(&subject_vector, 8)
                 .unwrap()
                 .iter()

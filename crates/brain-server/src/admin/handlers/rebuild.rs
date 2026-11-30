@@ -3,13 +3,12 @@
 //! Routes:
 //! - `POST /v1/rebuild?index=<target>[&shard=N]` → 201 +
 //!   `{"index":"<target>","entries":N,"elapsed_ms":N,"shard":N}` —
-//!   rebuild any derived index from authoritative redb state. Unknown
-//!   `index` → 400. All targets rebuild live: the HNSW targets
-//!   `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`,
-//!   `all`, and the tantivy (lexical) targets `tantivy_memory` /
-//!   `tantivy_statement`, which rebuild via the shard's quiesce → rebuild
-//!   → swap dance (both lexical indexes are reconstructed to keep the
-//!   reopen + retriever swap atomic).
+//!   rebuild a lexical index from authoritative redb state. Unknown
+//!   `index` → 400. The targets are `tantivy_memory` / `tantivy_statement`,
+//!   which rebuild live via the shard's quiesce → rebuild → swap dance (both
+//!   lexical indexes are reconstructed to keep the reopen + retriever swap
+//!   atomic). Vector structures are per space and loaded from rows, so none
+//!   is a target.
 
 use std::sync::Arc;
 
@@ -53,9 +52,7 @@ pub async fn handle_index(
     let Some(target) = RebuildTarget::from_query(index_raw) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
-            "unknown index: expected one of entity_hnsw, hype_hnsw, \
-             statement_question_hnsw, all, tantivy_memory, \
-             tantivy_statement\n",
+            "unknown index: expected one of tantivy_memory, tantivy_statement\n",
         ));
     };
     let shard_id = match query::shard_required(&query_str) {

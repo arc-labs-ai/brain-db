@@ -34,7 +34,6 @@ use brain_planner::SharedMetadataDb;
 use brain_protocol::schema::ExtractorTarget;
 use brain_workers::derivation_probe::{self, Stage};
 use brain_workers::{ExtractorKnobs, ExtractorWorker, HypeGenerator, Worker, WorkerContext};
-use parking_lot::RwLock as PLRwLock;
 
 // ---------------------------------------------------------------------------
 // Knobs this harness sweeps.
@@ -414,9 +413,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             hype_client as Arc<dyn LlmClient>,
         )),
         embedder.clone(),
-        Arc::new(PLRwLock::new(
-            brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
-        )),
         ops.executor.stores.clone(),
         Arc::new(text_dispatcher),
         4,
@@ -426,12 +422,7 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
     let worker = ExtractorWorker::new(rx)
         .with_hype(hype)
         .with_embed_deps(EmbeddingDeps {
-            hnsw: Arc::new(PLRwLock::new(
-                brain_index::entity_hnsw::EntityHnswIndex::new(
-                    brain_index::entity_hnsw::EntityHnswParams::default_v1(),
-                )
-                .unwrap(),
-            )),
+            pools: Arc::new(()),
             embedder,
             embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
         })
@@ -787,7 +778,7 @@ async fn admission_at_a_budget_one_batch_overruns() {
 ///
 /// Apply is strictly serial per memory inside a batch, and everything it does
 /// — resolving each surface against the entity table, minting what is new,
-/// inserting into the entity HNSW, writing statements and relations — is work
+/// inserting into the space's entity pool, writing statements and relations — is work
 /// against a store that this very loop keeps enlarging. A per-memory cost that
 /// grows with what is already there is the one shape that turns a cycle which
 /// is fast on an empty store into one that is slow on a real one, and a

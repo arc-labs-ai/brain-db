@@ -225,7 +225,7 @@ pub struct StatementSimilarityCandidate {
     pub score: f32,
 }
 
-/// Abstracts the per-shard statement HNSW so the decider stays free
+/// Abstracts the space's statement pool so the decider stays free
 /// of `brain-index` (which would invert the dep graph). Implementations
 /// live in the worker / extractor crates that own the index handle.
 pub trait StatementSimilaritySource {

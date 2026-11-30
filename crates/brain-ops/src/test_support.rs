@@ -95,7 +95,7 @@ pub fn semantic_for_tests(
     embedder: Arc<dyn Dispatcher>,
     stores: brain_planner::executor::context::NamespaceStores,
 ) -> Arc<dyn SemanticRetriever> {
-    Arc::new(crate::index::semantic_retriever::BrainSemanticRetriever::new(embedder, None, stores))
+    Arc::new(crate::index::semantic_retriever::BrainSemanticRetriever::new(embedder, stores))
 }
 
 /// Build a real `GraphRetriever` over the namespace store set.

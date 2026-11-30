@@ -1,33 +1,29 @@
-//! Question-bridge retirement, shared by the workers that retire statements.
+//! Statement retirement, shared by the workers that retire statements.
 //!
-//! A statement that stops being current stops being a recall probe target. Its
-//! question points must be tombstoned in the per-shard pool or they keep
-//! consuming probe slots: the retrieval path fetches a fixed width, filters
-//! retired statements out and truncates, so a point left behind is a slot
-//! nothing refills until the shard restarts.
+//! A statement that stops being current stops being a recall probe target:
+//! its embedding and its question-bridge points leave its space's aid cache
+//! and its loaded pools, so they stop consuming probe slots.
 
 use brain_core::StatementId;
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::MetadataDb;
-use parking_lot::RwLock;
 
-/// Tombstone every question point owned by each statement in `retired`, and
+/// Retire each statement in `retired` from the space `store` holds, and
 /// report how many statements were retired.
 ///
-/// Retiring a statement that owns no question points has no effect and does not
-/// stop the rest of the batch: a statement the embed queue has not reached yet
-/// and a statement that was already retired are both ordinary members of a
-/// batch.
-pub(crate) fn retire_question_points(
-    bridge: &RwLock<StatementQuestionHnswIndex>,
-    retired: &[StatementId],
-) -> usize {
-    if retired.is_empty() {
-        return 0;
-    }
-    let mut index = bridge.write();
+/// Retiring a statement that owns no vectors has no effect and does not stop
+/// the rest of the batch: a statement the embed queue has not reached yet and
+/// a statement that was already retired are both ordinary members of a batch.
+pub(crate) fn retire_question_points(store: &MetadataDb, retired: &[StatementId]) -> usize {
     for id in retired {
-        index.mark_statement_tombstoned(*id);
+        if let Err(error) = brain_planner::executor::pools::retire_statement(store, *id) {
+            tracing::warn!(
+                target: "brain_workers::question_bridge",
+                statement_id = ?id,
+                error,
+                "a retired statement's aid rows were not dropped; the read path \
+                 validates every hit against the statement row",
+            );
+        }
     }
     retired.len()
 }
@@ -90,10 +86,7 @@ mod tests {
     use super::retire_question_points;
     use brain_core::{Slot, StatementId};
     use brain_embed::VECTOR_DIM;
-    use brain_index::statement_question_hnsw::{
-        statement_question_default_params, StatementQuestionHnswIndex,
-    };
-    use parking_lot::RwLock;
+    use brain_planner::executor::pools::{owner_statement, with_pool, Lane};
 
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = [0.0; VECTOR_DIM];
@@ -101,220 +94,100 @@ mod tests {
         v
     }
 
-    fn pool() -> RwLock<StatementQuestionHnswIndex> {
-        RwLock::new(StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap())
+    /// A space store with its aid cache attached.
+    fn space_store() -> (TempDir, MetadataDb) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rows.redb");
+        let mut db = MetadataDb::open(&path).unwrap();
+        db.set_aids(std::sync::Arc::new(
+            brain_metadata::AidsCache::open_beside(&path).unwrap(),
+        ));
+        (dir, db)
     }
 
-    /// Both slots of `id`, each with its own vector, so every point the statement owns is independently probeable.
+    /// Both slots of `id`, each with its own vector, stored in the aid cache.
     fn seed(
-        pool: &RwLock<StatementQuestionHnswIndex>,
+        store: &MetadataDb,
         id: StatementId,
         object_vector: &[f32; VECTOR_DIM],
         subject_vector: &[f32; VECTOR_DIM],
     ) {
-        let mut idx = pool.write();
-        idx.insert(id, Slot::Object, object_vector);
-        idx.insert(id, Slot::Subject, subject_vector);
+        let aids = store.aids().unwrap();
+        let wtxn = aids.write_txn().unwrap();
+        brain_metadata::statement_question_put(&wtxn, id, 0, Slot::Object, object_vector).unwrap();
+        brain_metadata::statement_question_put(&wtxn, id, 1, Slot::Subject, subject_vector)
+            .unwrap();
+        wtxn.commit().unwrap();
     }
 
-    fn probeable(
-        pool: &RwLock<StatementQuestionHnswIndex>,
-        v: &[f32; VECTOR_DIM],
-    ) -> Vec<StatementId> {
-        pool.read()
-            .search(v, 32)
-            .expect("question-bridge search")
-            .into_iter()
-            .map(|(id, _slot, _sim)| id)
-            .collect()
+    fn probeable(store: &MetadataDb, v: &[f32; VECTOR_DIM]) -> Vec<StatementId> {
+        with_pool(store, Lane::StatementQuestion, |pool| {
+            pool.search(v, 32, 64, |_| true)
+                .into_iter()
+                .filter(|(_, _, score)| *score > 0.5)
+                .map(|(owner, _, _)| owner_statement(&owner))
+                .collect()
+        })
     }
 
     #[test]
     fn a_retired_statement_stops_coming_back_from_a_real_search() {
-        let pool = pool();
+        let (_dir, store) = space_store();
         let retired_id = StatementId::new();
         let kept = StatementId::new();
-        let retired_object = one_hot(0);
-        let retired_subject = one_hot(1);
-        let kept_object = one_hot(2);
-        let kept_subject = one_hot(3);
-        seed(&pool, retired_id, &retired_object, &retired_subject);
-        seed(&pool, kept, &kept_object, &kept_subject);
-        for (vector, id) in [
-            (&retired_object, retired_id),
-            (&retired_subject, retired_id),
-            (&kept_object, kept),
-            (&kept_subject, kept),
-        ] {
+        seed(&store, retired_id, &one_hot(0), &one_hot(1));
+        seed(&store, kept, &one_hot(2), &one_hot(3));
+        for (seed_at, id) in [(0, retired_id), (1, retired_id), (2, kept), (3, kept)] {
             assert!(
-                probeable(&pool, vector).contains(&id),
+                probeable(&store, &one_hot(seed_at)).contains(&id),
                 "each statement point must be probeable before retirement"
             );
         }
 
-        assert_eq!(
-            retire_question_points(&pool, &[retired_id]),
-            1,
-            "retiring one named statement must report one retired statement"
-        );
+        assert_eq!(retire_question_points(&store, &[retired_id]), 1);
 
-        assert!(
-            !probeable(&pool, &retired_object).contains(&retired_id),
-            "a retired statement's object point must not come back from a real search"
-        );
-        assert!(
-            !probeable(&pool, &retired_subject).contains(&retired_id),
-            "a retired statement's subject point must not come back from a real search"
-        );
-        assert!(
-            probeable(&pool, &kept_object).contains(&kept),
-            "a statement that was not retired keeps its object point"
-        );
-        assert!(
-            probeable(&pool, &kept_subject).contains(&kept),
-            "a statement that was not retired keeps its subject point"
-        );
+        for seed_at in [0, 1] {
+            assert!(
+                !probeable(&store, &one_hot(seed_at)).contains(&retired_id),
+                "a retired statement's points must not come back from a real search"
+            );
+        }
+        for seed_at in [2, 3] {
+            assert!(probeable(&store, &one_hot(seed_at)).contains(&kept));
+        }
+        // And not from the durable rows either: a fresh load finds none.
+        let reloaded = {
+            let aids = store.aids().unwrap();
+            brain_metadata::statement_question_iter_all(&aids.read_txn().unwrap()).unwrap()
+        };
+        assert!(reloaded.iter().all(|(id, _, _)| *id != retired_id));
     }
 
     #[test]
-    fn a_batch_retires_every_statement_it_names() {
-        let pool = pool();
+    fn a_batch_retires_every_statement_it_names_and_tolerates_strangers() {
+        let (_dir, store) = space_store();
         let a = StatementId::new();
         let b = StatementId::new();
         let kept = StatementId::new();
-        let a_object = one_hot(0);
-        let a_subject = one_hot(1);
-        let b_object = one_hot(2);
-        let b_subject = one_hot(3);
-        let kept_object = one_hot(4);
-        let kept_subject = one_hot(5);
-        seed(&pool, a, &a_object, &a_subject);
-        seed(&pool, b, &b_object, &b_subject);
-        seed(&pool, kept, &kept_object, &kept_subject);
-
-        assert_eq!(
-            retire_question_points(&pool, &[a, b]),
-            2,
-            "retiring two named statements must report both retired statements"
-        );
-
-        for (vector, id, message) in [
-            (
-                &a_object,
-                a,
-                "the first statement's object point in the batch is retired",
-            ),
-            (
-                &a_subject,
-                a,
-                "the first statement's subject point in the batch is retired",
-            ),
-            (
-                &b_object,
-                b,
-                "the second statement's object point in the batch is retired",
-            ),
-            (
-                &b_subject,
-                b,
-                "the second statement's subject point in the batch is retired",
-            ),
-        ] {
-            assert!(!probeable(&pool, vector).contains(&id), "{message}");
-        }
-        assert!(
-            probeable(&pool, &kept_object).contains(&kept),
-            "only the untouched statement's object point stays probeable"
-        );
-        assert!(
-            probeable(&pool, &kept_subject).contains(&kept),
-            "only the untouched statement's subject point stays probeable"
-        );
-    }
-
-    #[test]
-    fn a_statement_with_no_question_points_does_not_stop_the_batch() {
-        // The embed queue has not reached every retired statement, so a batch
-        // routinely names statements that own no points. The rest of the batch
-        // must still be retired.
-        let pool = pool();
         let no_points = StatementId::new();
-        let has_points = StatementId::new();
-        let object = one_hot(0);
-        let subject = one_hot(1);
-        seed(&pool, has_points, &object, &subject);
+        seed(&store, a, &one_hot(0), &one_hot(1));
+        seed(&store, b, &one_hot(2), &one_hot(3));
+        seed(&store, kept, &one_hot(4), &one_hot(5));
 
+        assert_eq!(retire_question_points(&store, &[a, no_points, b]), 3);
         assert_eq!(
-            retire_question_points(&pool, &[no_points, has_points]),
-            2,
-            "a no-point statement must not stop the batch reporting both named retirements"
+            retire_question_points(&store, &[a]),
+            1,
+            "a repeat is stable"
         );
+        assert_eq!(retire_question_points(&store, &[]), 0);
 
-        assert!(
-            !probeable(&pool, &object).contains(&has_points),
-            "a statement with no points must not stop the batch retiring the object's statement point"
-        );
-        assert!(
-            !probeable(&pool, &subject).contains(&has_points),
-            "a statement with no points must not stop the batch retiring the subject's statement point"
-        );
-    }
-
-    #[test]
-    fn retiring_the_same_statement_twice_is_stable() {
-        let pool = pool();
-        let id = StatementId::new();
-        let kept = StatementId::new();
-        let id_object = one_hot(0);
-        let id_subject = one_hot(1);
-        let kept_object = one_hot(2);
-        let kept_subject = one_hot(3);
-        seed(&pool, id, &id_object, &id_subject);
-        seed(&pool, kept, &kept_object, &kept_subject);
-
-        retire_question_points(&pool, &[id]);
-        retire_question_points(&pool, &[id]);
-
-        assert!(
-            !probeable(&pool, &id_object).contains(&id),
-            "repeated retirement leaves the statement's object point retired"
-        );
-        assert!(
-            !probeable(&pool, &id_subject).contains(&id),
-            "repeated retirement leaves the statement's subject point retired"
-        );
-        assert!(
-            probeable(&pool, &kept_object).contains(&kept),
-            "a repeated retirement leaves the other statement's object point probeable"
-        );
-        assert!(
-            probeable(&pool, &kept_subject).contains(&kept),
-            "a repeated retirement leaves the other statement's subject point probeable"
-        );
-    }
-
-    #[test]
-    fn an_empty_batch_retires_nothing() {
-        let pool = pool();
-        let id = StatementId::new();
-        let object = one_hot(0);
-        let subject = one_hot(1);
-        seed(&pool, id, &object, &subject);
-
-        assert_eq!(
-            retire_question_points(&pool, &[]),
-            0,
-            "an empty retirement batch must report no retired statements"
-        );
-
-        assert!(
-            probeable(&pool, &object).contains(&id),
-            "an empty batch leaves the statement's object point probeable"
-        );
-        assert!(
-            probeable(&pool, &subject).contains(&id),
-            "an empty batch leaves the statement's subject point probeable"
-        );
+        for (seed_at, id) in [(0, a), (1, a), (2, b), (3, b)] {
+            assert!(!probeable(&store, &one_hot(seed_at)).contains(&id));
+        }
+        for seed_at in [4, 5] {
+            assert!(probeable(&store, &one_hot(seed_at)).contains(&kept));
+        }
     }
 
     use brain_core::{

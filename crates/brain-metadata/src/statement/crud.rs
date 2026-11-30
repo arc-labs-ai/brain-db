@@ -492,7 +492,7 @@ pub(super) fn insert_new_statement(
 
     // 8. embed queue. The per-shard StatementEmbedWorker drains this
     // table, embeds (subject + predicate + object) text, and writes
-    // the vector into StatementHnswIndex. Enqueuing here (rather than
+    // the vector into the space's statement pool. Enqueuing here (rather than
     // in an in-memory channel) means the worker survives crashes:
     // an extractor commit followed by an immediate restart still has
     // the queue row waiting. Tombstone removes the row so a doomed

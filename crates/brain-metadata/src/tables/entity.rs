@@ -127,7 +127,7 @@ pub const ENTITY_VECTOR_BYTES: usize = brain_core::VECTOR_DIM * core::mem::size_
 
 /// `EntityId.to_bytes()` → bytemuck-cast `[f32; VECTOR_DIM]` as a fixed-size
 /// byte array. Written when a mention gives the entity a name, so restart
-/// can rebuild the entity HNSW from durable vectors without re-embedding;
+/// can rebuild the space's entity pool from durable vectors without re-embedding;
 /// removed when the entity loses its last readable mention, because a
 /// vector reconstructs its source text. A missing row falls back to
 /// re-embed at startup.

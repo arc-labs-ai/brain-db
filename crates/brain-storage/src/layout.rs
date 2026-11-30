@@ -12,17 +12,15 @@
 //!   arena.bin                  (substrate)
 //!   metadata.redb              (substrate + typed-graph tables)
 //!   wal/                       (substrate — directory)
-//!   entity.hnsw                (typed-graph — file)
-//!   statement.hnsw             (typed-graph — file)
-//!   llm_cache.redb             (typed-graph — file)
 //!   ns/<id>/metadata.redb      (typed-graph — file, per namespace)
 //!   ns/<id>/aids.cache         (typed-graph — file, per namespace)
 //!   ns/<id>/statements.tantivy/   (typed-graph — directory, per namespace)
 //!   ns/<id>/memory_text.tantivy/  (typed-graph — directory, per namespace)
 //! ```
 //!
-//! Files are created by their owning module on first use (HNSW on
-//! first insert, tantivy on first index write, redb on `open`). This
+//! Files are created by their owning module on first use (`graph.hnsw`
+//! when a space's graph is first built, tantivy on first index write, redb
+//! on `open`). This
 //! module is responsible for *directories only* — see [`ensure_dirs`].
 //!
 //! The constants below are the single source of truth for every
@@ -63,12 +61,6 @@ pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
 /// vectors (§2). Built only above the brute-force tier; derived, so outside
 /// the snapshot set and rebuilt from rows when absent or damaged.
 pub const GRAPH_HNSW_FILE: &str = "graph.hnsw";
-
-/// `entity.hnsw` — HNSW index over entity embeddings.
-pub const ENTITY_HNSW_FILE: &str = "entity.hnsw";
-
-/// `statement.hnsw` — HNSW index over statement embeddings.
-pub const STATEMENT_HNSW_FILE: &str = "statement.hnsw";
 
 /// `lexical/` — a space's two BM25 indexes (architecture §2).
 pub const LEXICAL_DIR: &str = "lexical";
@@ -184,18 +176,6 @@ impl ShardPaths {
     pub fn namespace(&self, namespace: brain_core::NamespaceId) -> NamespacePaths {
         NamespacePaths::at(&self.root, namespace)
     }
-
-    // ---- typed-graph phases ----
-
-    #[must_use]
-    pub fn entity_hnsw(&self) -> PathBuf {
-        self.root.join(ENTITY_HNSW_FILE)
-    }
-
-    #[must_use]
-    pub fn statement_hnsw(&self) -> PathBuf {
-        self.root.join(STATEMENT_HNSW_FILE)
-    }
 }
 
 /// The retrieval-aid cache belonging beside the row store at `metadata_db`.
@@ -254,18 +234,6 @@ impl NamespacePaths {
     /// The namespace's derived arena file.
     pub fn arena(&self) -> PathBuf {
         self.root.join(ARENA_FILE)
-    }
-
-    #[must_use]
-    /// The namespace's derived entity HNSW file.
-    pub fn entity_hnsw(&self) -> PathBuf {
-        self.root.join(ENTITY_HNSW_FILE)
-    }
-
-    #[must_use]
-    /// The namespace's derived statement HNSW file.
-    pub fn statement_hnsw(&self) -> PathBuf {
-        self.root.join(STATEMENT_HNSW_FILE)
     }
 
     #[must_use]
@@ -463,14 +431,6 @@ mod tests {
             PathBuf::from("/data/shard-007/metadata.redb")
         );
         assert_eq!(p.wal_dir(), PathBuf::from("/data/shard-007/wal"));
-        assert_eq!(
-            p.entity_hnsw(),
-            PathBuf::from("/data/shard-007/entity.hnsw")
-        );
-        assert_eq!(
-            p.statement_hnsw(),
-            PathBuf::from("/data/shard-007/statement.hnsw")
-        );
     }
 
     #[test]
@@ -496,11 +456,6 @@ mod tests {
         assert!(!p.shard_uuid().exists(), "shard.uuid not created here");
         assert!(!p.arena().exists(), "arena.bin not created here");
         assert!(!p.metadata_db().exists(), "metadata.redb not created here");
-        assert!(!p.entity_hnsw().exists(), "entity.hnsw not created here");
-        assert!(
-            !p.statement_hnsw().exists(),
-            "statement.hnsw not created here"
-        );
     }
 
     #[test]
@@ -582,14 +537,6 @@ mod tests {
             PathBuf::from("/data/shard-007/ns/42/metadata.redb")
         );
         assert_eq!(p.arena(), PathBuf::from("/data/shard-007/ns/42/arena.bin"));
-        assert_eq!(
-            p.entity_hnsw(),
-            PathBuf::from("/data/shard-007/ns/42/entity.hnsw")
-        );
-        assert_eq!(
-            p.statement_hnsw(),
-            PathBuf::from("/data/shard-007/ns/42/statement.hnsw")
-        );
         assert_ne!(
             p.metadata_db(),
             PathBuf::from("/data/shard-007/metadata.redb")
@@ -608,18 +555,8 @@ mod tests {
     fn two_namespaces_resolve_to_disjoint_store_directories() {
         let one = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(1));
         let two = NamespacePaths::at("/data/shard-007", brain_core::NamespaceId::from(2));
-        let one_paths = [
-            one.metadata_db(),
-            one.arena(),
-            one.entity_hnsw(),
-            one.statement_hnsw(),
-        ];
-        let two_paths = [
-            two.metadata_db(),
-            two.arena(),
-            two.entity_hnsw(),
-            two.statement_hnsw(),
-        ];
+        let one_paths = [one.metadata_db(), one.arena(), one.space(1).graph_hnsw()];
+        let two_paths = [two.metadata_db(), two.arena(), two.space(1).graph_hnsw()];
         assert!(one_paths.iter().all(|path| !two_paths.contains(path)));
     }
 
@@ -632,8 +569,6 @@ mod tests {
         assert!(!p.space(1).memory_text_tantivy().exists());
         assert!(!p.metadata_db().exists());
         assert!(!p.arena().exists());
-        assert!(!p.entity_hnsw().exists());
-        assert!(!p.statement_hnsw().exists());
     }
 
     /// The aid-cache path has ONE definition, and both production routes to

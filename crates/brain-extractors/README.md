@@ -31,7 +31,6 @@ bridge that builds an `ExtractorRegistry` from persisted schema definitions.
 - `idempotency` — the input hash for the LLM extractor response cache.
 - `enricher_hook` — `EnricherPlugin` dispatch seam (here to avoid a circular dep
   with `brain-plugins`).
-- `supersede_source` — exposes the statement HNSW to the supersession judge.
 
 ## Where it fits
 

@@ -321,7 +321,7 @@ channel_capacity = 1024
 
 # Low-cost metadata maintenance sweeps, on unless an operator opts out. Each
 # re-reads rows the write path already wrote: merge proposals re-scored as the
-# entity HNSW grows, Statement confidence recomputed so aged evidence stops
+# entity pool grows, Statement confidence recomputed so aged evidence stops
 # over-ranking, and expired LLM-cache rows deleted so that file stays bounded.
 # [workers.ambiguity_resolver]
 # enabled = true

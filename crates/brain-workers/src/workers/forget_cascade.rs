@@ -53,14 +53,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::cascade::{
     cascade_forget_to_edges, cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx,
     DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
 use brain_metadata::{entity_forget_memory, entity_forget_revert};
 use brain_ops::{ForgetCascadeJob, ForgetCascadeKind, ForgetCascadeMetrics, ForgetCascadeMode};
-use parking_lot::RwLock;
 
 use crate::workers::slot_reclaim::DEFAULT_FORGET_GRACE;
 
@@ -111,11 +109,6 @@ pub struct ForgetCascadeWorker {
     /// undo validity and slot reclamation coincide.
     grace_period: Duration,
     metrics: Arc<ForgetCascadeMetrics>,
-    /// Per-shard question-bridge pool. When wired, every statement a cascade
-    /// tombstones has its question points tombstoned so the pool stops spending
-    /// probe slots on it. `None` on a shard with no bridge, where there are no
-    /// probe slots to reclaim.
-    question_bridge: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
 }
 
 impl ForgetCascadeWorker {
@@ -132,7 +125,6 @@ impl ForgetCascadeWorker {
             confidence_threshold: DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
             grace_period: DEFAULT_FORGET_GRACE,
             metrics: Arc::new(ForgetCascadeMetrics::new()),
-            question_bridge: None,
         }
     }
 
@@ -162,15 +154,6 @@ impl ForgetCascadeWorker {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<ForgetCascadeMetrics>) -> Self {
         self.metrics = metrics;
-        self
-    }
-
-    /// Wire the per-shard question-bridge pool. Without this call a cascade
-    /// tombstones statements in redb but leaves their question points spending
-    /// probe slots until the shard restarts.
-    #[must_use]
-    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
-        self.question_bridge = Some(bridge);
         self
     }
 
@@ -320,13 +303,10 @@ impl ForgetCascadeWorker {
         // target. A statement whose evidence only shrank stays current and
         // keeps its points. Post-commit only: a cascade that failed to commit
         // must leave a live statement probeable.
-        let question_points_retired = match self.question_bridge.as_ref() {
-            Some(bridge) => crate::workers::question_bridge::retire_question_points(
-                bridge,
-                &stmt_summary.tombstoned_statement_ids,
-            ),
-            None => 0,
-        };
+        let question_points_retired = crate::workers::question_bridge::retire_question_points(
+            &metadata,
+            &stmt_summary.tombstoned_statement_ids,
+        );
 
         // Counts only. An entity's rendered name is tenant payload and
         // never reaches a log.
@@ -1067,13 +1047,28 @@ mod tests {
         assert_eq!(second.kept_stale, 0);
     }
 
-    fn question_pool() -> RwLock<StatementQuestionHnswIndex> {
-        RwLock::new(
-            StatementQuestionHnswIndex::new(
-                brain_index::statement_question_hnsw::statement_question_default_params(),
-            )
-            .unwrap(),
-        )
+    /// A space store with its aid cache attached: what a cascade retires
+    /// question points from.
+    struct PoolStore {
+        _dir: TempDir,
+        db: MetadataDb,
+    }
+
+    impl std::ops::Deref for PoolStore {
+        type Target = MetadataDb;
+        fn deref(&self) -> &MetadataDb {
+            &self.db
+        }
+    }
+
+    fn question_pool() -> PoolStore {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rows.redb");
+        let mut db = MetadataDb::open(&path).unwrap();
+        db.set_aids(Arc::new(
+            brain_metadata::AidsCache::open_beside(&path).unwrap(),
+        ));
+        PoolStore { _dir: dir, db }
     }
 
     fn one_hot(seed: usize) -> [f32; brain_embed::VECTOR_DIM] {
@@ -1082,31 +1077,44 @@ mod tests {
         v
     }
 
-    /// Both slots of `id`, each with its own vector, so every point the
-    /// statement owns is independently probeable. Two points never share a
-    /// vector: identical vectors make a degenerate graph whose recall is not
-    /// reliable enough to assert on.
+    /// Both slots of `id`, each with its own vector, stored in the space's
+    /// aid cache.
     fn seed_question_points(
-        pool: &RwLock<StatementQuestionHnswIndex>,
+        pool: &MetadataDb,
         id: StatementId,
         object_vector: &[f32; brain_embed::VECTOR_DIM],
         subject_vector: &[f32; brain_embed::VECTOR_DIM],
     ) {
-        let mut idx = pool.write();
-        idx.insert(id, brain_core::Slot::Object, object_vector);
-        idx.insert(id, brain_core::Slot::Subject, subject_vector);
+        let aids = pool.aids().unwrap();
+        let wtxn = aids.write_txn().unwrap();
+        brain_metadata::statement_question_put(
+            &wtxn,
+            id,
+            0,
+            brain_core::Slot::Object,
+            object_vector,
+        )
+        .unwrap();
+        brain_metadata::statement_question_put(
+            &wtxn,
+            id,
+            1,
+            brain_core::Slot::Subject,
+            subject_vector,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
     }
 
-    fn probeable(
-        pool: &RwLock<StatementQuestionHnswIndex>,
-        v: &[f32; brain_embed::VECTOR_DIM],
-    ) -> Vec<StatementId> {
-        pool.read()
-            .search(v, 32)
-            .expect("question-bridge search")
-            .into_iter()
-            .map(|(id, _slot, _sim)| id)
-            .collect()
+    fn probeable(pool: &MetadataDb, v: &[f32; brain_embed::VECTOR_DIM]) -> Vec<StatementId> {
+        use brain_planner::executor::pools::{owner_statement, with_pool, Lane};
+        with_pool(pool, Lane::StatementQuestion, |p| {
+            p.search(v, 32, 64, |_| true)
+                .into_iter()
+                .filter(|(_, _, score)| *score > 0.5)
+                .map(|(owner, _, _)| owner_statement(&owner))
+                .collect()
+        })
     }
 
     #[test]

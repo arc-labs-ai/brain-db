@@ -30,9 +30,6 @@
 //! - [`enricher_hook`] — `EnricherPlugin` dispatch seam (lives here to
 //!   avoid a circular dep with `brain-plugins`). No production call site:
 //!   nothing in the worker or server tier invokes it.
-//! - [`supersede_source`] — adapter that exposes the statement HNSW as
-//!   a nearest-neighbour source for the supersession judge. No production
-//!   call site.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -49,7 +46,6 @@ pub mod llm;
 pub mod materialize;
 pub mod pattern;
 pub mod resolver;
-pub mod supersede_source;
 
 pub use classifier::{
     default_xdg_model_dir, ClassifiedBatch, ClassifiedBatchFuture, ClassifiedSpan,
@@ -74,4 +70,3 @@ pub use resolver::{
     DisambiguationOutcome, EntityDisambiguator, LlmCandidateView, MatchVerdict, Resolution,
     ResolutionTier, ResolverError, StagedEntityVectors, DEFAULT_DISAMBIGUATOR_MIN_CONFIDENCE,
 };
-pub use supersede_source::StatementHnswSource;

@@ -101,8 +101,8 @@ pub async fn handle_forget(
         // probing hypothetical-question hits that resolve to a
         // tombstoned/gone memory — wasted probe budget and worse
         // tombstone-suppression during the grace window. The durable redb
-        // rows are the source of truth the in-RAM HyPE HNSW is rebuilt
-        // from at boot, so removing them here retires the memory from HyPE
+        // rows are the source of truth the space's HyPE pool is loaded
+        // from, so removing them here retires the memory from HyPE
         // on the next rebuild; the slot-reclaim worker re-runs the same
         // (idempotent) delete at grace as a backstop. Best-effort — a
         // redb hiccup here never fails the lenient FORGET, and the reclaim

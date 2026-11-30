@@ -37,9 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use brain_core::{MemoryId, NamespaceId, SpaceId};
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::subscribe::EventBus;
@@ -175,13 +174,6 @@ pub struct RealWriterHandle {
     /// Lives on the writer (not the outer handler) so the batch
     /// path doesn't have to know about lexical indexing.
     memory_text_dispatcher: Option<Arc<crate::index::text_indexer::MemoryTextDispatcher>>,
-    /// Per-shard question-bridge pool, shared with the retriever, the
-    /// StatementEmbedWorker and the rebuild path. A committed
-    /// `Phase::Tombstone(Statement)` tombstones every question point the
-    /// statement owns, so the pool stops spending probe slots on a
-    /// retired statement before the next rebuild. `None` on a writer
-    /// with no shard behind it, where the phase has no index effect.
-    statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
     /// Per-writer idempotency cache for the universal `submit(Write)`
     /// path. Distinct from the redb-backed substrate cache (which keys
     /// by `RequestId` and lives in `IDEMPOTENCY_TABLE`). The two will
@@ -644,7 +636,6 @@ impl RealWriterHandle {
             schema_flag_sweep_tx: None,
             schema_flag_sweep_metrics: None,
             memory_text_dispatcher: None,
-            statement_question_index: None,
             write_idempotency: Arc::new(submit::WriteIdempotencyCache::new()),
             writer_metrics: Arc::new(crate::metrics::WriterMetrics::new()),
             redb_committed_watermark: RedbCommittedWatermark::new(),
@@ -1091,23 +1082,16 @@ impl RealWriterHandle {
         self.memory_text_dispatcher = Some(dispatcher);
     }
 
-    /// Share the per-shard question-bridge pool. After this call a
-    /// committed `Phase::Tombstone(Statement)` tombstones the
-    /// statement's question points in this pool. Without it the phase
-    /// leaves the pool untouched and a retired statement keeps its
-    /// probe slots until the next rebuild.
-    pub fn set_statement_question_index(&mut self, index: Arc<RwLock<StatementQuestionHnswIndex>>) {
-        self.statement_question_index = Some(index);
-    }
-
-    /// Retire every question-bridge point owned by `statement_id`. A statement
-    /// that stops being current stops being a probe target. A statement that
-    /// owns no question points, and a writer with no question-bridge pool
-    /// behind it, are both no-ops.
-    pub(crate) fn retire_statement_question_points(&self, statement_id: brain_core::StatementId) {
-        if let Some(index) = &self.statement_question_index {
-            index.write().mark_statement_tombstoned(statement_id);
-        }
+    /// Retire `statement_id` from its space's derived vectors — embedding and
+    /// question-bridge points, durable and resident. A statement that stops
+    /// being current stops being a probe target; one owning none is a no-op.
+    pub(crate) fn retire_statement_question_points(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+        statement_id: brain_core::StatementId,
+    ) {
+        submit::retire_question_aids(self, namespace, space, statement_id);
     }
 }
 

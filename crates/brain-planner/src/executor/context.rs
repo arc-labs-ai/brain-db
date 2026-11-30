@@ -398,6 +398,22 @@ impl NamespaceStores {
             .space_ordinal_assign(namespace.raw(), space.into())?)
     }
 
+    /// The space stores open right now: the resident set and any still held
+    /// elsewhere. A background pass over resident RAM state walks these, and
+    /// never opens a closed space to do it.
+    #[must_use]
+    pub fn open_space_stores(&self) -> Vec<SharedMetadataDb> {
+        let cache = self
+            .per_space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .open
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
     /// Where one space's files live under this shard.
     pub fn space_paths(
         &self,

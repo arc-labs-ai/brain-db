@@ -1,5 +1,5 @@
 //! AmbiguityResolverWorker integration test — drives the worker
-//! end-to-end against a real MetadataDb + EntityHnswIndex. Verifies
+//! end-to-end against a real MetadataDb and its space entity pool. Verifies
 //! the three terminal paths (promote / reject / expire) flip the
 //! `merge_review_queue` row to the expected status and that the
 //! promotion path lands the underlying `merge_entity` audit.
@@ -13,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brain_core::EntityId;
 use brain_core::{Entity, EntityType, MergeId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::entity::review::{enqueue_merge_proposal, proposal_get};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
@@ -22,7 +21,6 @@ use brain_metadata::MetadataDb;
 use brain_ops::AmbiguityResolverMetrics;
 use brain_workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
 use brain_workers::WorkerContext;
-use parking_lot::RwLock;
 
 fn real_now() -> u64 {
     SystemTime::now()
@@ -103,7 +101,6 @@ struct Fixture {
     /// The resolver the worker is constructed over — the same one the
     /// context carries, so the sweep reaches `metadata`.
     stores: brain_planner::executor::context::NamespaceStores,
-    hnsw: Arc<RwLock<EntityHnswIndex>>,
     embedder: Arc<ScriptedEmbedder>,
     worker_ctx: WorkerContext,
     _dir: tempfile::TempDir,
@@ -112,9 +109,6 @@ struct Fixture {
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
 
-    let hnsw = Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-    ));
     let embedder = Arc::new(ScriptedEmbedder::new());
 
     let fx = brain_workers::test_support::shard_fixture(
@@ -134,11 +128,22 @@ fn fixture() -> Fixture {
     Fixture {
         metadata,
         stores,
-        hnsw,
         embedder,
         worker_ctx,
         _dir: dir,
     }
+}
+
+/// Put `id`'s vector in the space's entity pool (loading it if needed), as
+/// a stored vector row would on the next load.
+fn publish(fx: &Fixture, id: EntityId, vector: &[f32; VECTOR_DIM]) {
+    use brain_planner::executor::pools::{update_if_loaded, with_pool, Lane};
+    with_pool(&fx.metadata, Lane::Entity, |_| ());
+    update_if_loaded(&fx.metadata, Lane::Entity, |pool| {
+        if !pool.contains_owner(&id.to_bytes()) {
+            pool.insert(id.to_bytes(), 0, vector);
+        }
+    });
 }
 
 fn seed_entity(fx: &Fixture, canonical: &str, vec_: [f32; VECTOR_DIM]) -> EntityId {
@@ -163,9 +168,10 @@ fn seed_entity(fx: &Fixture, canonical: &str, vec_: [f32; VECTOR_DIM]) -> Entity
             1,
         )
         .unwrap();
+        brain_metadata::entity::ops::entity_vector_put(&wtxn, id, &vec_).unwrap();
         wtxn.commit().unwrap();
     }
-    fx.hnsw.write().insert(id, &vec_).unwrap();
+    publish(fx, id, &vec_);
     id
 }
 
@@ -207,8 +213,7 @@ fn end_to_end_promote_path() {
     let pid = enqueue(&fx, holdings, acme, 0.75, real_now());
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-        .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
 
     let processed = glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
@@ -250,7 +255,7 @@ fn end_to_end_reject_path() {
     fx.embedder.set("Bitcoin", unit_vec(80, 81, 1.0, 0.0));
     let pid = enqueue(&fx, bitcoin, acme, 0.75, real_now());
 
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone());
     glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .unwrap();
@@ -278,7 +283,7 @@ fn end_to_end_expire_path() {
     let pid = enqueue(&fx, stale, acme, 0.75, thirty_one_days_ago);
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone())
         .with_knobs(AmbiguityResolverConfig::default())
         .with_metrics(metrics.clone());
 
@@ -314,8 +319,7 @@ fn a_proposal_whose_source_entity_is_gone_is_rejected() {
     }
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-        .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
     let processed = glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .expect("tick must not fail on a proposal with a missing endpoint");
@@ -360,8 +364,7 @@ fn a_proposal_whose_candidate_entity_is_gone_is_rejected() {
     }
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-        .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
     let processed = glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .expect("tick must not fail on a proposal with a missing endpoint");
@@ -422,10 +425,7 @@ fn a_proposal_whose_source_has_no_readable_name_stays_pending() {
         .unwrap();
         wtxn.commit().unwrap();
     }
-    fx.hnsw
-        .write()
-        .insert(unnamed, &unit_vec(3, 4, 1.0, 0.0))
-        .unwrap();
+    publish(&fx, unnamed, &unit_vec(3, 4, 1.0, 0.0));
 
     // Named with the empty string: a real name, and no surface to embed.
     let empty_named = seed_entity(&fx, "", unit_vec(5, 6, 1.0, 0.0));
@@ -434,8 +434,7 @@ fn a_proposal_whose_source_has_no_readable_name_stays_pending() {
     let empty_pid = enqueue(&fx, empty_named, candidate, 0.75, real_now());
 
     let metrics = Arc::new(AmbiguityResolverMetrics::new());
-    let worker = AmbiguityResolverWorker::new(fx.stores.clone(), fx.hnsw.clone())
-        .with_metrics(metrics.clone());
+    let worker = AmbiguityResolverWorker::new(fx.stores.clone()).with_metrics(metrics.clone());
     glommio::LocalExecutor::default()
         .run(worker.tick(&fx.worker_ctx))
         .expect("tick must not fail on a source with no readable name");

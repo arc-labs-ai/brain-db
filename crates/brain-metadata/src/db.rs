@@ -121,6 +121,10 @@ pub struct MetadataDb {
     /// The namespace's `ns.meta`, for a space store: where the schema a
     /// replayed row interns lives. `None` for a store that holds every table.
     namespace_meta: Option<Arc<MetadataDb>>,
+    /// RAM state derived from this store and living exactly as long as it —
+    /// a space's resident vector pools. Set by the layer that knows the type;
+    /// dropped when the store closes, so closing a space frees what it held.
+    resident: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// The key source a store with no keystore attached uses: every mint is
@@ -248,6 +252,7 @@ impl MetadataDb {
             aids: None,
             llm_cache: None,
             namespace_meta: None,
+            resident: std::sync::OnceLock::new(),
         })
     }
 
@@ -310,6 +315,24 @@ impl MetadataDb {
     /// Attach the retrieval-aid cache in place.
     pub fn set_aids(&mut self, aids: Arc<crate::AidsCache>) {
         self.aids = Some(aids);
+    }
+
+    /// This store's resident RAM state of type `T`, made by `init` on first
+    /// use. `None` when the slot already holds a different type.
+    pub fn resident<T: std::any::Any + Send + Sync>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> Option<Arc<T>> {
+        let slot = self
+            .resident
+            .get_or_init(|| Arc::new(init()) as Arc<dyn std::any::Any + Send + Sync>);
+        Arc::clone(slot).downcast::<T>().ok()
+    }
+
+    /// This store's resident RAM state, if it was ever made.
+    #[must_use]
+    pub fn resident_if_made<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(self.resident.get()?).downcast::<T>().ok()
     }
 
     /// Attach this space's LLM response cache in place.

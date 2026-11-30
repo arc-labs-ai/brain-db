@@ -11,7 +11,7 @@ use crate::schema::predicate::predicate_get;
 use crate::tables::entity_mention::EntityKeys;
 
 /// Render `(subject, predicate, object)` to the canonical embed text
-/// per `crates/brain-index/src/statement_hnsw.rs` module docs.
+/// per this module.
 ///
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,

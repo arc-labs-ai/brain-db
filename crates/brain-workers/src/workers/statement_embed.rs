@@ -1,15 +1,5 @@
-//! StatementEmbedWorker — populates the per-shard Statement HNSW.
-//!
-//! ## Why this exists
-//!
-//! `StatementHnswIndex` ships with insert/search APIs and the
-//! `SemanticRetriever` reads through it in `SemanticScope::Statement` /
-//! `Both` modes, but until this worker landed there was no producer:
-//! statements were committed to redb by the extractor pipeline and
-//! nothing ever added their embeddings to the HNSW. As a result the
-//! retrieval query path's statement-corpus semantic retriever returned
-//! zero hits and retrieval recall over statements degenerated to BM25 +
-//! graph only — the single biggest gap on the Recall@10 path.
+//! StatementEmbedWorker — embeds each space's statements into its
+//! statement pool and its question-bridge pool.
 //!
 //! ## Flow
 //!
@@ -20,26 +10,26 @@
 //!    queue is durable so a shard restart between the extractor commit
 //!    and the worker drain doesn't lose embeddings.
 //! 2. Every `interval` (default 1 s) the worker reads up to
-//!    `max_per_tick` queue rows, loads each statement, builds a
-//!    `subject + predicate + object` text, embeds the batch through
-//!    the shared BGE dispatcher, inserts the vectors into
-//!    [`StatementHnswIndex`], then opens a write txn and removes the
-//!    drained queue rows. The cycle is bounded by the worker's
-//!    `max_runtime`: a forward pass cannot be interrupted, so the
-//!    budget is checked between batches and a row the cycle did not
-//!    reach keeps its queue entry for the next tick.
+//!    `max_per_tick` queue rows from each space store, loads each
+//!    statement, renders its `subject + predicate + object` text, embeds
+//!    the batch through the shared BGE dispatcher, stores each vector in
+//!    the space's `aids.cache` (`statement_vectors`) and its loaded
+//!    statement pool, then removes the drained queue rows. The cycle is
+//!    bounded by the worker's `max_runtime`: a forward pass cannot be
+//!    interrupted, so the budget is checked between batches and a row the
+//!    cycle did not reach keeps its queue entry for the next tick.
 //! 3. Tombstoned / superseded rows surfaced by the peek are skipped
-//!    and removed from the queue; the worker never embeds a row that
-//!    `SemanticRetriever` would post-filter away.
+//!    and removed from the queue; the worker never embeds a row the
+//!    statement lane would post-filter away.
 //!
 //! ## Idempotency
 //!
-//! Re-running the worker on the same statement is safe by design:
-//! [`StatementHnswIndex::insert`] errors on duplicate ids, so we
-//! check `contains` before inserting; any row that's already in the
-//! HNSW is dropped from the queue with no re-embed. A crash between
-//! HNSW insert and queue delete just costs an idempotent re-embed on
-//! restart.
+//! A statement whose vector is already stored is dropped from the queue
+//! with no re-embed, so a crash between the store and the queue delete
+//! costs at most one idempotent re-embed. A dropped `aids.cache` (format
+//! bump, damage) loses the vectors, so the first time this process drains a
+//! space it requeues the space's live statements; the ones still stored are
+//! dropped from the queue unembedded.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -48,8 +38,6 @@ use std::time::Instant;
 use brain_core::StatementId;
 use brain_core::{Slot, Statement, StatementKind, StatementObject, SubjectRef};
 use brain_embed::Dispatcher;
-use brain_index::statement_hnsw::StatementHnswIndex;
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::aids::question::{statement_question_has_vectors, statement_question_put};
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -59,8 +47,8 @@ use brain_metadata::statement::{
 };
 use brain_ops::StatementEmbedMetrics;
 use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::pools::{self, Lane};
 use brain_planner::SharedMetadataDb;
-use parking_lot::RwLock;
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -112,46 +100,25 @@ pub struct StatementEmbedWorker {
     /// wiring and drained a queue that is always empty, so statement
     /// semantic search stayed dead wherever rows were seeded.
     stores: NamespaceStores,
-    statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
     embedder: Arc<dyn Dispatcher>,
     metrics: Option<Arc<StatementEmbedMetrics>>,
-    /// Optional per-statement question-bridge index. When wired (the shard
-    /// constructs it only when the bridge capability is enabled), each
-    /// eligible statement also gets a few templated questions embedded into
-    /// this pool — the per-statement analogue of HyPE. `None` leaves the
-    /// worker doing exactly its original statement-embed work (zero extra
-    /// cost on the default path).
-    question_bridge: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
+    /// Space stores whose live statements this process has requeued.
+    seeded: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>>,
 }
 
 impl StatementEmbedWorker {
-    /// Construct a worker. `metadata` + `statement_hnsw` + `embedder`
-    /// are the per-shard handles already plumbed elsewhere for the
-    /// `SemanticRetriever` and the extractor worker.
+    /// Construct a worker over the shard's space stores, embedding with
+    /// the shared dispatcher.
     #[must_use]
-    pub fn new(
-        stores: NamespaceStores,
-        statement_hnsw: Arc<RwLock<StatementHnswIndex>>,
-        embedder: Arc<dyn Dispatcher>,
-    ) -> Self {
+    pub fn new(stores: NamespaceStores, embedder: Arc<dyn Dispatcher>) -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::StatementEmbed),
             knobs: StatementEmbedKnobs::default(),
             stores,
-            statement_hnsw,
             embedder,
             metrics: None,
-            question_bridge: None,
+            seeded: std::cell::RefCell::default(),
         }
-    }
-
-    /// Wire the per-statement question-bridge index. When set, each tick also
-    /// generates + embeds templated questions for the eligible statements it
-    /// processes, idempotent on the statement's own stored question vectors.
-    #[must_use]
-    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
-        self.question_bridge = Some(bridge);
-        self
     }
 
     #[must_use]
@@ -199,6 +166,31 @@ impl StatementEmbedWorker {
         ctx: &WorkerContext,
         started: Instant,
     ) -> Result<usize, WorkerError> {
+        // 0. Once per store per process, requeue every live statement, so a
+        //    space whose `aids.cache` was dropped refills. A statement whose
+        //    vector is still stored leaves the queue without an embed.
+        if self
+            .seeded
+            .borrow_mut()
+            .insert(metadata.path().to_path_buf())
+        {
+            let seeded = (|| -> Result<u64, String> {
+                let wtxn = metadata.write_txn().map_err(|e| e.to_string())?;
+                let n = brain_metadata::statement::statement_embed_queue_seed_all_live(&wtxn)
+                    .map_err(|e| e.to_string())?;
+                wtxn.commit().map_err(|e| e.to_string())?;
+                Ok(n)
+            })();
+            if let Err(e) = seeded {
+                tracing::warn!(
+                    target: "brain_workers::statement_embed",
+                    error = %e,
+                    "statement embed queue not seeded for this space; a dropped aid cache \
+                     refills only as statements are written",
+                );
+            }
+        }
+
         // 1. Snapshot the queue head.
         let pending: Vec<StatementId> = {
             let rtxn = metadata
@@ -220,19 +212,31 @@ impl StatementEmbedWorker {
         //    cleanup (so a doomed row doesn't linger in the queue
         //    forever).
         let mut to_embed: Vec<(StatementId, String)> = Vec::with_capacity(pending.len());
-        let mut already_in_hnsw: Vec<StatementId> = Vec::new();
+        let mut already_stored: Vec<StatementId> = Vec::new();
         let mut to_drop: Vec<StatementId> = Vec::new();
         {
             let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
-            let hnsw = self.statement_hnsw.read();
+            let aid_rtxn = match metadata.aids() {
+                Some(cache) => Some(
+                    cache
+                        .read_txn()
+                        .map_err(|e| WorkerError::Internal(format!("aid read_txn: {e}")))?,
+                ),
+                None => None,
+            };
             for id in &pending {
                 if ctx.is_shutdown() {
                     break;
                 }
-                if hnsw.contains(*id) {
-                    already_in_hnsw.push(*id);
+                let stored = aid_rtxn
+                    .as_ref()
+                    .and_then(|aids| brain_metadata::statement_vector_get(aids, *id).ok())
+                    .flatten()
+                    .is_some();
+                if stored {
+                    already_stored.push(*id);
                     continue;
                 }
                 let statement = match statement_get(&rtxn, *id) {
@@ -280,7 +284,8 @@ impl StatementEmbedWorker {
             }
         }
 
-        // 3. Embed in chunks of `batch_size` and insert into HNSW.
+        // 3. Embed in chunks of `batch_size`; store each vector, then add it
+        //    to the space's loaded statement pool.
         let mut embedded: Vec<StatementId> = Vec::with_capacity(to_embed.len());
         let chunk = self.knobs.batch_size.max(1);
         for slice in to_embed.chunks(chunk) {
@@ -316,27 +321,34 @@ impl StatementEmbedWorker {
                 );
                 continue;
             }
-            let mut hnsw = self.statement_hnsw.write();
-            for ((id, _), vec) in slice.iter().zip(vectors) {
-                if hnsw.contains(*id) {
-                    embedded.push(*id);
+            if let Some(cache) = metadata.aids() {
+                let stored = (|| -> Result<(), String> {
+                    let wtxn = cache.write_txn().map_err(|e| e.to_string())?;
+                    for ((id, _), vec) in slice.iter().zip(&vectors) {
+                        brain_metadata::statement_vector_put(&wtxn, *id, vec)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    wtxn.commit().map_err(|e| e.to_string())
+                })();
+                if let Err(e) = stored {
+                    tracing::warn!(
+                        target: "brain_workers::statement_embed",
+                        batch = slice.len(),
+                        error = %e,
+                        "statement vectors not stored; leaving rows in queue for next tick",
+                    );
                     continue;
                 }
-                match hnsw.insert(*id, &vec) {
-                    Ok(()) => embedded.push(*id),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "brain_workers::statement_embed",
-                            statement_id = ?id,
-                            error = %e,
-                            "StatementHnswIndex::insert failed; leaving queue row for next tick",
-                        );
-                    }
-                }
             }
+            pools::update_if_loaded(metadata, Lane::Statement, |pool| {
+                for ((id, _), vec) in slice.iter().zip(&vectors) {
+                    pool.replace_owner(id.to_bytes(), &[(0, *vec)]);
+                }
+            });
+            embedded.extend(slice.iter().map(|(id, _)| *id));
         }
 
-        // 4. Per-statement question bridge (best-effort, only when wired).
+        // 4. Per-statement question bridge (best-effort).
         //    Generates a few templated questions per eligible statement and
         //    embeds them into the question-bridge pool, idempotent on the
         //    statement's own stored question vectors. A failure here never
@@ -345,30 +357,28 @@ impl StatementEmbedWorker {
         //    queue. Runs before the drain because the queue row is the only
         //    trigger for bridge generation: a statement the budget stopped
         //    short of keeps its row and is bridged on a later tick.
-        let mut bridge_deferred: Vec<StatementId> = Vec::new();
-        if self.question_bridge.is_some() {
-            match self
-                .embed_question_bridge(metadata, &pending, ctx, started)
-                .await
-            {
-                Ok(deferred) => bridge_deferred = deferred,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "brain_workers::statement_embed",
-                        error = %e,
-                        "question-bridge generation failed this tick; will retry on next ingest",
-                    );
-                }
+        let bridge_deferred = match self
+            .embed_question_bridge(metadata, &pending, ctx, started)
+            .await
+        {
+            Ok(deferred) => deferred,
+            Err(e) => {
+                tracing::warn!(
+                    target: "brain_workers::statement_embed",
+                    error = %e,
+                    "question-bridge generation failed this tick; will retry on next ingest",
+                );
+                Vec::new()
             }
-        }
+        };
 
         // 5. Drop the queue entries: rows we just embedded + rows we
-        //    found already in the HNSW + ineligible rows, less any row the
+        //    found already stored + ineligible rows, less any row the
         //    question bridge deferred.
         let mut removable: Vec<StatementId> =
-            Vec::with_capacity(embedded.len() + already_in_hnsw.len() + to_drop.len());
+            Vec::with_capacity(embedded.len() + already_stored.len() + to_drop.len());
         removable.extend_from_slice(&embedded);
-        removable.extend_from_slice(&already_in_hnsw);
+        removable.extend_from_slice(&already_stored);
         removable.extend_from_slice(&to_drop);
         removable.retain(|id| !bridge_deferred.contains(id));
         if !removable.is_empty() {
@@ -383,21 +393,21 @@ impl StatementEmbedWorker {
 
         if let Some(m) = &self.metrics {
             m.add_rows_embedded(embedded.len() as u64);
-            m.add_rows_skipped((already_in_hnsw.len() + to_drop.len()) as u64);
+            m.add_rows_skipped((already_stored.len() + to_drop.len()) as u64);
         }
 
-        Ok(embedded.len() + already_in_hnsw.len() + to_drop.len())
+        Ok(embedded.len() + already_stored.len() + to_drop.len())
     }
 
     /// Generate + embed + persist templated questions for the eligible
     /// statements in `pending`, skipping any that already own question
-    /// vectors. Inserts the vectors into the bridge HNSW and persists them to
-    /// the `statement_question_vectors` table in the store's AID CACHE (§2's
-    /// `aids.cache`) so a restart rebuilds without re-embedding.
+    /// vectors. Persists the vectors to the `statement_question_vectors` table
+    /// in the space's AID CACHE (§2's `aids.cache`), then adds them to the
+    /// space's loaded question-bridge pool.
     ///
     /// With no cache attached nothing is persisted and nothing is skipped: the
-    /// bridge is filled in RAM for this run and rebuilt from the templates
-    /// after a restart. That is a cold cache, not a failure — the questions are
+    /// loaded pool gets the points for this run and they are re-derived once
+    /// the cache is back. That is a cold cache, not a failure — the questions are
     /// templated from the statement's own row, so re-deriving them needs the
     /// embedder and neither an LLM nor a network.
     ///
@@ -411,9 +421,6 @@ impl StatementEmbedWorker {
         ctx: &WorkerContext,
         started: Instant,
     ) -> Result<Vec<StatementId>, WorkerError> {
-        let Some(bridge) = self.question_bridge.as_ref() else {
-            return Ok(Vec::new());
-        };
         let aids = metadata.aids();
         let mut deferred: Vec<StatementId> = Vec::new();
 
@@ -494,14 +501,6 @@ impl StatementEmbedWorker {
                         continue;
                     }
                 };
-            {
-                let mut idx = bridge.write();
-                // Insert each question under the slot it leaves unbound, so a
-                // read-time hit knows exactly which slot to project.
-                for ((slot, _q), v) in questions.iter().zip(&vectors) {
-                    idx.insert(*id, *slot, v);
-                }
-            }
             if let Some(cache) = aids {
                 let wtxn = cache
                     .write_txn()
@@ -517,6 +516,16 @@ impl StatementEmbedWorker {
                 wtxn.commit()
                     .map_err(|e| WorkerError::Internal(format!("question commit: {e}")))?;
             }
+            // Each question under the slot it leaves unbound, so a read-time
+            // hit knows exactly which slot to project.
+            let points: Vec<(u8, [f32; brain_core::VECTOR_DIM])> = questions
+                .iter()
+                .zip(&vectors)
+                .map(|((slot, _q), v)| (slot.as_u8(), *v))
+                .collect();
+            pools::update_if_loaded(metadata, Lane::StatementQuestion, |pool| {
+                pool.replace_owner(id.to_bytes(), &points);
+            });
         }
         Ok(deferred)
     }
@@ -547,7 +556,7 @@ impl Worker for StatementEmbedWorker {
 // Statement → embed text.
 // ---------------------------------------------------------------------------
 
-/// A statement is eligible for the Statement HNSW iff it is current
+/// A statement is eligible for embedding iff it is current
 /// (`is_current` is derived from `tombstoned + superseded_by` —
 /// matches the `SemanticRetriever` post-filter chain) and the subject
 /// is a resolved entity (the embed text needs a real name). Anything
@@ -566,7 +575,7 @@ fn is_eligible_for_embedding(s: &Statement) -> bool {
 }
 
 /// Render `(subject, predicate, object)` to the canonical embed text
-/// per `crates/brain-index/src/statement_hnsw.rs` module docs.
+/// per `brain_metadata::statement::render_embed_text`.
 ///
 /// `Err(reason)` indicates the statement is structurally fine but
 /// cannot produce a useful embedding (subject entity missing,
@@ -702,7 +711,6 @@ mod tests {
         EntityId, ExtractorId, MemoryId, PredicateId, SessionId, StatementKind, StatementValue,
     };
     use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM};
-    use brain_index::statement_hnsw::StatementHnswParams;
 
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{statement_create, statement_tombstone};
@@ -923,7 +931,6 @@ mod tests {
         /// `ns/<id>` directory and **never** this one, so a row seeded here
         /// is a row no worker in this crate ever reaches.
         shard: Arc<MetadataDb>,
-        hnsw: Arc<RwLock<StatementHnswIndex>>,
         dispatcher: Arc<HashDispatcher>,
         worker_ctx: WorkerContext,
     }
@@ -954,9 +961,6 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let hnsw = Arc::new(RwLock::new(
-            StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
-        ));
         let dispatcher = Arc::new(HashDispatcher::new());
         let (worker_ctx, metadata, shard) = build_worker_ctx(dir.path(), dispatcher.clone());
         let stores = worker_ctx.ops.executor.stores.clone();
@@ -965,7 +969,6 @@ mod tests {
             metadata,
             stores,
             shard,
-            hnsw,
             dispatcher,
             worker_ctx,
         }
@@ -973,6 +976,26 @@ mod tests {
 
     fn now() -> u64 {
         1_700_000_000_000_000_000
+    }
+
+    /// Whether `id`'s embedding is stored in the space's aid cache.
+    fn stored(metadata: &Arc<MetadataDb>, id: StatementId) -> bool {
+        let aids = metadata
+            .aids()
+            .expect("a space store carries its aid cache");
+        brain_metadata::statement_vector_get(&aids.read_txn().unwrap(), id)
+            .unwrap()
+            .is_some()
+    }
+
+    /// How many statement embeddings the space's aid cache holds.
+    fn stored_count(metadata: &Arc<MetadataDb>) -> usize {
+        let aids = metadata
+            .aids()
+            .expect("a space store carries its aid cache");
+        brain_metadata::statement_vectors_iter(&aids.read_txn().unwrap())
+            .unwrap()
+            .len()
     }
 
     /// Seed a single Fact statement with a Person subject + object and
@@ -1392,17 +1415,16 @@ mod tests {
         assert_eq!(queue_len(&fx.metadata), 1);
         assert_eq!(queue_len(&fx.shard), 2);
 
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.dispatcher.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
 
         assert_eq!(processed, 1, "one row, and it is the tenant store's");
         assert!(
-            fx.hnsw.read().contains(tenant),
+            stored(&fx.metadata, tenant),
             "the row the tenant store holds must be embedded",
         );
         assert!(
-            !fx.hnsw.read().contains(decoy),
+            !stored(&fx.metadata, decoy),
             "a row only the shard store holds must never be embedded",
         );
         assert_eq!(queue_len(&fx.metadata), 0, "the tenant queue drained");
@@ -1419,14 +1441,13 @@ mod tests {
         let ids: Vec<StatementId> = (0..5).map(|i| seed_statement(&fx.metadata, i)).collect();
         assert_eq!(queue_len(&fx.metadata), 5);
 
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.dispatcher.clone());
 
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 5);
         for id in &ids {
             assert!(
-                fx.hnsw.read().contains(*id),
+                stored(&fx.metadata, *id),
                 "statement {id:?} missing from HNSW"
             );
         }
@@ -1440,8 +1461,7 @@ mod tests {
         for i in 0..3 {
             seed_statement(&fx.metadata, i);
         }
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), embedder.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), embedder.clone());
         let reactor = on_shard(async {
             worker.tick(&fx.worker_ctx).await.expect("tick");
             std::thread::current().id()
@@ -1464,8 +1484,7 @@ mod tests {
         for i in 0..3 {
             seed_statement(&fx.metadata, i);
         }
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), embedder.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), embedder.clone());
         let reactor = on_shard(async {
             worker.tick(&fx.worker_ctx).await.expect("tick");
             std::thread::current().id()
@@ -1502,12 +1521,11 @@ mod tests {
         // active statement remains pending.
         assert_eq!(queue_len(&fx.metadata), 1);
 
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.dispatcher.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 1);
-        assert!(fx.hnsw.read().contains(active));
-        assert!(!fx.hnsw.read().contains(dead));
+        assert!(stored(&fx.metadata, active));
+        assert!(!stored(&fx.metadata, dead));
     }
 
     #[test]
@@ -1518,34 +1536,32 @@ mod tests {
         }
         assert_eq!(queue_len(&fx.metadata), 20);
 
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone())
-                .with_knobs(StatementEmbedKnobs {
-                    batch_size: 5,
-                    max_per_tick: 7,
-                });
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.dispatcher.clone())
+            .with_knobs(StatementEmbedKnobs {
+                batch_size: 5,
+                max_per_tick: 7,
+            });
 
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 7, "max_per_tick honoured");
         assert_eq!(queue_len(&fx.metadata), 13);
-        assert_eq!(fx.hnsw.read().len(), 7);
+        assert_eq!(stored_count(&fx.metadata), 7);
     }
 
     #[test]
     fn tick_idempotent_on_re_run() {
         let fx = fixture();
         seed_statement(&fx.metadata, 0);
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), fx.dispatcher.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.dispatcher.clone());
 
         let first = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(first, 1);
-        assert_eq!(fx.hnsw.read().len(), 1);
+        assert_eq!(stored_count(&fx.metadata), 1);
 
         // Re-run: queue drained, nothing to embed. Idempotent.
         let second = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(second, 0);
-        assert_eq!(fx.hnsw.read().len(), 1, "no duplicate inserts");
+        assert_eq!(stored_count(&fx.metadata), 1, "no duplicate inserts");
     }
 
     #[test]
@@ -1556,12 +1572,8 @@ mod tests {
         assert_eq!(queue_len(&fx.metadata), 2);
 
         let metrics = Arc::new(StatementEmbedMetrics::new());
-        let worker = StatementEmbedWorker::new(
-            fx.stores.clone(),
-            fx.hnsw.clone(),
-            Arc::new(FailingDispatcher),
-        )
-        .with_metrics(metrics.clone());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), Arc::new(FailingDispatcher))
+            .with_metrics(metrics.clone());
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         assert_eq!(processed, 0, "no rows embedded");
         assert_eq!(queue_len(&fx.metadata), 2, "queue preserved");
@@ -1590,13 +1602,12 @@ mod tests {
         let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
         cfg.max_runtime = budget;
-        let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), dispatcher.clone())
-                .with_config(cfg)
-                .with_knobs(StatementEmbedKnobs {
-                    batch_size: 2,
-                    max_per_tick: 40,
-                });
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), dispatcher.clone())
+            .with_config(cfg)
+            .with_knobs(StatementEmbedKnobs {
+                batch_size: 2,
+                max_per_tick: 40,
+            });
 
         let started = Instant::now();
         let processed = on_shard(worker.tick(&fx.worker_ctx)).unwrap();
@@ -1606,13 +1617,15 @@ mod tests {
             processed < 40,
             "cycle drained the whole queue past its budget: processed {processed}",
         );
-        assert_eq!(
-            queue_len(&fx.metadata),
-            40 - processed as u64,
+        // A row embedded this cycle may still keep its entry: the question
+        // bridge runs on the same budget, and a row it did not reach stays
+        // queued (its next pass skips the stored embedding).
+        assert!(
+            queue_len(&fx.metadata) >= 40 - processed as u64,
             "rows the cycle did not reach must keep their queue entries",
         );
         assert_eq!(
-            fx.hnsw.read().len(),
+            stored_count(&fx.metadata),
             processed,
             "every processed row landed"
         );
@@ -1638,26 +1651,22 @@ mod tests {
         }
         assert_eq!(queue_len(&fx.metadata), 20);
 
-        let bridge = Arc::new(RwLock::new(
-            StatementQuestionHnswIndex::new(
-                brain_index::statement_question_hnsw::statement_question_default_params(),
-            )
-            .unwrap(),
-        ));
         let budget = std::time::Duration::from_millis(200);
         let dispatcher = Arc::new(SlowDispatcher::new(std::time::Duration::from_millis(50)));
         let mut cfg = WorkerConfig::defaults_for(WorkerKind::StatementEmbed);
         cfg.max_runtime = budget;
         let worker =
-            StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone(), dispatcher.clone())
-                .with_config(cfg)
-                .with_question_bridge(bridge.clone());
+            StatementEmbedWorker::new(fx.stores.clone(), dispatcher.clone()).with_config(cfg);
 
         let started = Instant::now();
         on_shard(worker.tick(&fx.worker_ctx)).unwrap();
         let elapsed = started.elapsed();
 
-        assert_eq!(fx.hnsw.read().len(), 20, "the durable embed completed");
+        assert_eq!(
+            stored_count(&fx.metadata),
+            20,
+            "the durable embed completed"
+        );
         let remaining = queue_len(&fx.metadata);
         assert!(
             remaining > 0,

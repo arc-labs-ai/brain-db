@@ -12,7 +12,7 @@
 //! or merging on it.
 //!
 //! The `AmbiguityResolverWorker` re-checks each pending proposal as the
-//! entity HNSW grows: a recomputed cosine at or above its auto-apply
+//! entity pool grows: a recomputed cosine at or above its auto-apply
 //! threshold (0.95 by default) promotes the proposal to a real merge,
 //! one below the partial-match floor rejects it, and a proposal still
 //! pending past the worker's expiry window is stamped `Expired`.

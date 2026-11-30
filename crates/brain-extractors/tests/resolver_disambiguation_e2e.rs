@@ -28,7 +28,6 @@ use brain_extractors::resolver::{
     LlmCandidateView, MatchVerdict, PrecomputedVerdicts, Resolution, ResolutionTier,
     StagedEntityVectors,
 };
-use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
 use brain_index::VECTOR_DIM;
 use brain_llm::client::LlmFuture;
 use brain_llm::types::{LlmRequest, LlmResponse};
@@ -36,12 +35,12 @@ use brain_llm::LlmClient;
 use brain_metadata::entity::ops::{entity_get, normalize_name};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
+use brain_planner::executor::pools::{self as entity_pools, Lane};
 
 /// Fixed (namespace, space) scope for these resolver e2e tests.
 fn test_scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
 }
-use parking_lot::RwLock;
 use tempfile::TempDir;
 
 /// The key source these tests name entities under: a fixed name-tag key, so a
@@ -213,18 +212,18 @@ fn fresh_db() -> (TempDir, MetadataDb) {
     (dir, db)
 }
 
-fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
-    Arc::new(RwLock::new(
-        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-    ))
+/// A space store whose entity pool the embedding tier probes, loaded
+/// (empty) up front so every later publish lands in it.
+fn fresh_hnsw() -> Arc<MetadataDb> {
+    let dir = TempDir::new().unwrap().keep();
+    let store = Arc::new(MetadataDb::open(dir.join("pool.redb")).unwrap());
+    entity_pools::with_pool(&store, Lane::Entity, |_| ());
+    store
 }
 
-fn embed_deps_for(
-    embedder: Arc<ScriptedEmbedder>,
-    hnsw: Arc<RwLock<EntityHnswIndex>>,
-) -> EmbeddingDeps {
+fn embed_deps_for(embedder: Arc<ScriptedEmbedder>, hnsw: Arc<MetadataDb>) -> EmbeddingDeps {
     EmbeddingDeps {
-        hnsw,
+        pools: Arc::new(hnsw),
         embedder: embedder as Arc<dyn Dispatcher>,
         embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
     }
@@ -232,7 +231,7 @@ fn embed_deps_for(
 
 fn seed_entity(
     db: &mut MetadataDb,
-    hnsw: &Arc<RwLock<EntityHnswIndex>>,
+    hnsw: &Arc<MetadataDb>,
     type_id: EntityTypeId,
     canonical: &str,
     vector: [f32; VECTOR_DIM],
@@ -258,7 +257,7 @@ fn seed_entity(
     )
     .unwrap();
     wtxn.commit().unwrap();
-    hnsw.write().insert(id, &vector).unwrap();
+    entity_pools::update_if_loaded(hnsw, Lane::Entity, |p| p.insert(id.to_bytes(), 0, &vector));
     id
 }
 
@@ -268,7 +267,7 @@ fn seed_entity(
 /// the disambiguator gets asked about.
 fn ambiguous_band_scenario(
     db: &mut MetadataDb,
-    hnsw: &Arc<RwLock<EntityHnswIndex>>,
+    hnsw: &Arc<MetadataDb>,
     embedder: &Arc<ScriptedEmbedder>,
 ) -> EntityId {
     // Closer seed at cosine ~1.0 with its canonical embedding.
@@ -296,7 +295,7 @@ fn ambiguous_band_scenario(
 /// that can. Returns the seed id the auto-alias path would merge into.
 fn auto_alias_band_scenario(
     db: &mut MetadataDb,
-    hnsw: &Arc<RwLock<EntityHnswIndex>>,
+    hnsw: &Arc<MetadataDb>,
     embedder: &Arc<ScriptedEmbedder>,
 ) -> EntityId {
     let seed_v = axis_pair(70, 71, 1.0, 0.0);
@@ -375,8 +374,10 @@ fn two_phase_resolve(
     )
     .unwrap();
     wtxn.commit().unwrap();
-    // Committed → safe to publish into the in-RAM index.
-    staged.flush_into_hnsw(embed_deps);
+    // Committed → safe to publish into the space's pool.
+    if let Some(store) = embed_deps.pools.entity_store(test_scope()) {
+        staged.flush_into_pool(&store);
+    }
     res
 }
 

@@ -965,7 +965,7 @@ async fn retrieve_memories(
         space_vectors: ctx.executor.space_vectors.clone(),
         semantic_query: query_vec.map(|v| SemanticQuery::Vector(Box::new(v))),
     };
-    // The statement corpus (statement HNSW + statements.tantivy) is ALWAYS
+    // The statement corpus (statement pool + statements.tantivy) is ALWAYS
     // searched — it is a cue-driven lane like memory semantic/lexical (it
     // matches statement text against the query), so there is no reason to
     // ever gate it off. RECALL stays memory-centric: a statement hit surfaces

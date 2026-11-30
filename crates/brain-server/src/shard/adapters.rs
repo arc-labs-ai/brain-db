@@ -56,58 +56,6 @@ use brain_workers::wal_retention::{
 use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
 
 // ---------------------------------------------------------------------------
-// EntityVectorIndex — expose the per-shard entity HNSW to the resolver's
-// tier-3 embedding tie-break (brain-ops queries through the trait object).
-// ---------------------------------------------------------------------------
-
-/// Adapts the shard's `Arc<RwLock<EntityHnswIndex>>` to the object-safe
-/// [`brain_index::EntityVectorIndex`] the resolve handler holds. Reads under a
-/// short lock and returns an empty result on a wrong-width query or an empty
-/// index, matching the resolver's "no in-band hit ⇒ create fallback" contract.
-pub(crate) struct ShardEntityVectorIndex {
-    index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
-}
-
-impl ShardEntityVectorIndex {
-    pub(crate) fn new(
-        index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
-    ) -> Self {
-        Self { index }
-    }
-}
-
-impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
-    fn search(&self, query: &[f32], k: usize) -> Vec<(brain_core::EntityId, f32)> {
-        let Ok(vector) = <&[f32; VECTOR_DIM]>::try_from(query) else {
-            return Vec::new();
-        };
-        let guard = self.index.read();
-        if guard.is_empty() {
-            return Vec::new();
-        }
-        guard.search(vector, k).unwrap_or_default()
-    }
-
-    fn insert(&self, entity_id: brain_core::EntityId, vector: &[f32]) {
-        let Ok(vector) = <&[f32; VECTOR_DIM]>::try_from(vector) else {
-            return;
-        };
-        let mut guard = self.index.write();
-        if guard.contains(entity_id) {
-            return;
-        }
-        if let Err(e) = guard.insert(entity_id, vector) {
-            tracing::warn!(
-                target: "brain_server::shard",
-                ?entity_id,
-                error = %e,
-                "entity-HNSW insert failed; entity is durable but tier-3-unreachable until a rebuild",
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ArenaSpaceVectorSource — the shard read path's presence marker.
 // ---------------------------------------------------------------------------
 
@@ -272,14 +220,13 @@ impl WalRetentionSource for WalDirRetentionSource {
 ///   <data_dir>/<shard_id>/snapshots/<snapshot_id>/
 ///     arena.bin       (copy of the arena at checkpoint time)
 ///     metadata.redb   (copy of the redb file under read txn)
-///     entity_hnsw.{graph,data,brain}, hype_hnsw.{graph,data,brain},
-///     statement_hnsw.{graph,data,brain}, statement_question_hnsw.{graph,data,brain}
 ///     manifest.toml   ({ shard_uuid, durable_lsn, taken_at, ... })
 /// ```
 ///
 /// `take_snapshot` runs the procedure (CHECKPOINT_BEGIN →
 /// msync arena → CHECKPOINT_END), copies the on-disk arena + metadata
-/// files, then writes the derived index snapshots into the same directory.
+/// files. No vector structure rides in the bundle: every one is per space and
+/// derived from the rows the bundle carries.
 /// Taking the snapshot advances the shard's durable
 /// point so retention can retire the bytes covered by that bound.
 ///
@@ -307,16 +254,12 @@ pub(crate) struct ShardSnapshotSource {
     arena: Rc<RefCell<ArenaFile>>,
     wal: Rc<RefCell<Option<Wal>>>,
     metadata: SharedMetadataDb,
-    /// Namespace→store resolution. The derived snapshots' currency proofs read
-    /// the per-namespace stores, never `metadata` above: that one holds the
-    /// namespace registry and no tenant row, so a proof taken over it would
-    /// certify an empty index as current and a restore would serve it.
-    /// Resolved at checkpoint time rather than held as a list, because a
-    /// namespace can be provisioned after the shard started.
+    /// Namespace→store resolution: the bundle carries each namespace's
+    /// `ns.meta` and each space's rows, never only `metadata` above, which
+    /// holds the namespace registry and no tenant row. Resolved at checkpoint
+    /// time rather than held as a list, because a namespace can be
+    /// provisioned after the shard started.
     tenant_stores: brain_planner::executor::context::NamespaceStores,
-    shard_root: PathBuf,
-    /// The derived HNSW indexes whose snapshots ride in the bundle.
-    derived: crate::shard::rebuild::DerivedIndexes,
     next_checkpoint_id: RefCell<u64>,
     /// The per-shard writer's redb-committed-LSN watermark. The
     /// checkpoint's `durable_lsn` must be this value (clamped to the
@@ -339,7 +282,6 @@ impl ShardSnapshotSource {
         metadata: SharedMetadataDb,
         tenant_stores: brain_planner::executor::context::NamespaceStores,
         redb_committed_watermark: RedbCommittedWatermark,
-        derived: crate::shard::rebuild::DerivedIndexes,
     ) -> Self {
         // metadata.redb lives at the shard root; the WAL directory is a
         // sibling. Derive it through ShardPaths so the snapshot bundle's
@@ -348,9 +290,6 @@ impl ShardSnapshotSource {
             .parent()
             .map(|root| brain_storage::ShardPaths::at(root).wal_dir())
             .unwrap_or_else(|| metadata_path.clone());
-        let shard_root = metadata_path
-            .parent()
-            .map_or_else(|| metadata_path.clone(), std::path::Path::to_path_buf);
         // Resume the checkpoint counter past the highest snapshot id that
         // already exists on disk. Snapshot directory names *are* the id
         // (`snapshots/{id:020}`), and `reflink_or_copy` truncates an
@@ -368,8 +307,6 @@ impl ShardSnapshotSource {
             wal,
             metadata,
             tenant_stores,
-            shard_root,
-            derived,
             next_checkpoint_id: RefCell::new(next_id),
             redb_committed_watermark,
         }
@@ -671,39 +608,11 @@ impl SnapshotSource for ShardSnapshotSource {
                 }
             }
 
-            // 7. Derived index snapshots. No memory graph rides in the
-            //    bundle: a space's memory graph is folded from its own rows
-            //    and is never persisted with vectors.
-            let durable_lsn_for_derived =
-                brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
-            // The derived snapshots are caches over rows this bundle already
-            // captured, so a sweep that cannot be completed costs the bundle
-            // nothing but the snapshots: the restore rebuilds them from rows.
-            match crate::shard::rebuild::NamespaceSweep::complete(
-                &self.tenant_stores,
-                &self.shard_root,
-            ) {
-                Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
-                    &dir,
-                    self.shard_uuid,
-                    durable_lsn_for_derived,
-                    &stores,
-                    &self.derived,
-                ),
-                Err(reason) => tracing::debug!(
-                    %reason,
-                    "derived HNSW snapshots skipped: the per-namespace stores could not be \
-                     swept completely",
-                ),
-            }
-
-            // 8. Manifest. The snapshot's LSN is the checkpoint's
+            // 7. Manifest. The snapshot's LSN is the checkpoint's
             //    durable_lsn — the point recovery replays the bundled WAL
             //    up to. Hash every bundle file (arena, metadata, each WAL
             //    segment) with BLAKE3 so restore can verify integrity
-            //    before swapping files into the live data dir. The derived
-            //    snapshots are intentionally excluded: they are rebuilt
-            //    on restore, never trusted from the bundle.
+            //    before swapping files into the live data dir.
             let mut files = std::collections::BTreeMap::new();
             for rel in std::iter::once("arena.bin".to_string())
                 .chain(std::iter::once("metadata.redb".to_string()))
@@ -1057,7 +966,6 @@ mod tests {
                     metadata.clone(),
                     test_resolver(&metadata),
                     RedbCommittedWatermark::sealed_through(u64::MAX),
-                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 src.take_snapshot().await.expect("take_snapshot");
                 let durable_lsn =
@@ -1172,7 +1080,6 @@ mod tests {
                     // bundle-completeness test exercises the normal
                     // (all-committed) checkpoint path.
                     RedbCommittedWatermark::sealed_through(u64::MAX),
-                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
 
                 let id = src.take_snapshot().await.expect("take_snapshot");
@@ -1208,10 +1115,24 @@ mod tests {
             !wal_segs.is_empty(),
             "bundle must carry ≥1 WAL segment (the checkpoint tail)"
         );
-        assert!(
-            !snap_dir.join("hnsw.brain").exists() && !snap_dir.join("hnsw.hnsw.data").exists(),
-            "no memory graph rides in the bundle: it would carry plaintext vectors"
-        );
+        // No graph or vector pool rides in the bundle, at any depth: an
+        // HNSW dump carries plaintext vectors.
+        let mut stack = vec![snap_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let name = entry.file_name();
+                    assert!(
+                        !name.to_string_lossy().contains("hnsw"),
+                        "no graph file belongs in the bundle; found {}",
+                        path.display()
+                    );
+                }
+            }
+        }
 
         let manifest =
             SnapshotManifest::read_from(&snap_dir.join(MANIFEST_FILE)).expect("manifest.json");
@@ -1242,7 +1163,7 @@ mod tests {
         // The exclusion is structural rather than a list to maintain: the
         // bundle is built by NAMING the files it takes — `arena.bin`,
         // `metadata.redb`, the WAL segments whose starting LSN is at or below
-        // the snapshot's, the HNSW triple and the derived snapshots — so a
+        // the snapshot's, each `ns.meta` and each space's rows — so a
         // file nothing names is excluded by default and joining the set takes
         // an edit to the code above. That is what **I2**'s declared set
         // (`rows.redb` + `vectors.arena` + `archive/`) asks for, and it is why
@@ -1298,7 +1219,6 @@ mod tests {
                     metadata.clone(),
                     test_resolver(&metadata),
                     RedbCommittedWatermark::new(),
-                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 src.delete_snapshot(SnapshotId(1))
                     .await
@@ -1412,7 +1332,6 @@ mod tests {
                     shard_store.clone(),
                     resolver,
                     RedbCommittedWatermark::sealed_through(u64::MAX),
-                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 let id = src.take_snapshot().await.expect("take_snapshot");
                 let durable_lsn =
@@ -1516,7 +1435,6 @@ mod tests {
                 metadata.clone(),
                 test_resolver(&metadata),
                 RedbCommittedWatermark::new(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
             );
             // The next allocated checkpoint id is 4 → bundle #3 is safe.
             src.next_ckpt_id()
@@ -1618,7 +1536,6 @@ mod tests {
                     metadata.clone(),
                     test_resolver(&metadata),
                     wm,
-                    crate::shard::rebuild::DerivedIndexes::empty(),
                 );
                 src.take_snapshot().await.expect("take_snapshot");
                 let mut g = wal_cell.borrow_mut();
@@ -1673,7 +1590,6 @@ mod tests {
                 metadata.clone(),
                 test_resolver(&metadata),
                 watermark.clone(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
             ));
             install_wal_checkpoint_barrier(
                 wal_cell.borrow().as_ref().unwrap(),
@@ -1738,7 +1654,6 @@ mod tests {
                 metadata.clone(),
                 test_resolver(&metadata),
                 watermark.clone(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
             ));
             let barrier = ShardCheckpointBarrier {
                 snapshot,

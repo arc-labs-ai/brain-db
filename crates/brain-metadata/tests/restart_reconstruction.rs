@@ -1451,7 +1451,7 @@ fn a_replayed_memorys_lexical_terms_are_deliberately_not_reconstructed_but_their
 /// - the memory HNSW reseeds from the by-id embedding — openable, above;
 /// - the HyPE pool and the question bridge reseed from `aids.cache` — a cache,
 ///   cold after a drop, asserted above;
-/// - the entity HNSW reseeds from entity vectors in the row store.
+/// - the space's entity pool reseeds from entity vectors in the row store.
 ///
 /// Stated as a durable-source assertion because an in-RAM index has no
 /// after-restart state of its own to read: membership is a function of the

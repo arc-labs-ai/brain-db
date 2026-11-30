@@ -25,25 +25,17 @@
 )]
 #![forbid(unsafe_code)]
 
-pub mod entity_hnsw;
 pub mod graph_retriever;
 pub mod hnsw;
-pub mod hype_hnsw;
 pub mod idmap;
 pub mod params;
-pub mod persistence;
+pub mod point_pool;
 pub mod semantic_retriever;
 pub mod space_graph;
 pub mod space_vector_source;
-pub mod statement_hnsw;
-pub mod statement_question_hnsw;
 pub mod tantivy_shard;
 pub mod tombstones;
 
-pub use entity_hnsw::{
-    EntityHnswError, EntityHnswIndex, EntityHnswParams, EntityVectorIndex,
-    RebuildReport as EntityRebuildReport,
-};
 pub use graph_retriever::{
     proximity_score, validate_depth as validate_graph_depth, Direction, GraphAnchor, GraphError,
     GraphQuery, GraphRetriever, GraphRetrieverConfig, GraphScope,
@@ -52,15 +44,8 @@ pub use graph_retriever::{
     MAX_DEPTH_HARD_CAP as GRAPH_MAX_DEPTH_HARD_CAP,
 };
 pub use hnsw::{HnswError, HnswIndex};
-pub use hype_hnsw::{
-    hype_default_params, HypeHnswError, HypeHnswIndex, RebuildReport as HypeRebuildReport,
-};
 pub use idmap::{IdMap, IdMapError};
 pub use params::{IndexParams, IndexParamsError, MAX_LAYER, VECTOR_DIM};
-pub use persistence::{
-    load_derived_snapshot, save_derived_snapshot, DerivedBody, LoadedDerived, ParamsFingerprint,
-    ParsedDerivedBody, SnapshotError, SourceDigest,
-};
 pub use semantic_retriever::{
     ensure_embedder_match, project_memory_hits, project_statement_hits,
     validate_filters_for_scope as validate_semantic_filters, SemanticError, SemanticFilters,
@@ -70,14 +55,6 @@ pub use semantic_retriever::{
     EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };
 pub use space_vector_source::SpaceVectorSource;
-pub use statement_hnsw::{
-    RebuildReport as StatementRebuildReport, StatementHnswError, StatementHnswIndex,
-    StatementHnswParams,
-};
-pub use statement_question_hnsw::{
-    statement_question_default_params, RebuildReport as StatementQuestionRebuildReport,
-    StatementQuestionHnswError, StatementQuestionHnswIndex,
-};
 pub use tantivy_shard::{
     active_lexical_language, build_analyzer, expanded_memory_body, is_unsegmented_script,
     lexical_terms, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,

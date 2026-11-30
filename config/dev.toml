@@ -331,7 +331,7 @@ max_related_statements_per_entity = 5
 # dry_run = false           # log the candidates without deleting them
 
 # Entity merge-review-queue sweeper. Re-checks ambiguous-band entity
-# resolutions as the entity HNSW grows. Slow cadence on purpose.
+# resolutions as the space's entity pool grows. Slow cadence on purpose.
 # [workers.ambiguity_resolver]
 # enabled = true            # low-cost metadata maintenance; false stops merge
 #                           # proposals being re-scored at all

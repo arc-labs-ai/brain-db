@@ -698,7 +698,6 @@ mod tests {
     };
     use brain_core::{Polarity, TrustTier, WriterChannel};
     use brain_embed::{Dispatcher, VECTOR_DIM};
-    use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
 
     use brain_metadata::entity::ops::entity_put_named;
     use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -706,7 +705,6 @@ mod tests {
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
     use brain_metadata::MetadataDb;
 
-    use parking_lot::RwLock;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -857,9 +855,6 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
-        let _statement_hnsw = Arc::new(RwLock::new(
-            StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap(),
-        ));
         let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
         // The store the sweep reaches, not the shard store.
         let metadata = fx.tenant.clone();

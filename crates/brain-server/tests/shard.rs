@@ -121,13 +121,11 @@ async fn rebuild_index_dispatches_each_target() {
     )
     .expect("spawn");
 
-    // A fresh shard has empty derived indexes; every target rebuilds
-    // cleanly from authoritative (empty) redb, returning 0 entries.
+    // A fresh shard has no space; every target rebuilds cleanly from
+    // authoritative (empty) redb, returning 0 entries.
     for target in [
-        RebuildTarget::EntityHnsw,
-        RebuildTarget::HypeHnsw,
-        RebuildTarget::StatementQuestionHnsw,
-        RebuildTarget::All,
+        RebuildTarget::TantivyMemory,
+        RebuildTarget::TantivyStatement,
     ] {
         let report = handle
             .rebuild_index(target)

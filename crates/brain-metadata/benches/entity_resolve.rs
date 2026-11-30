@@ -11,7 +11,7 @@
 //! Run with: `cargo bench -p brain-metadata --bench entity_resolve`.
 //!
 //! Benches are operator-run; the tier-3 (embedding) bench lands
-//! alongside the entity HNSW wiring.
+//! alongside the space's entity pool wiring.
 
 use brain_core::{Entity, EntityId, EntityType, EntityTypeId};
 use brain_metadata::entity::ops::{

@@ -461,7 +461,7 @@ fn build_retriever_for_query(
         vector: query,
         fingerprint: [0u8; 16],
     });
-    BrainSemanticRetriever::new(embedder, None, stores)
+    BrainSemanticRetriever::new(embedder, stores)
 }
 
 /// Retriever whose embedder reports `embedder_fp` and whose indexes are
@@ -475,7 +475,7 @@ fn build_retriever_with_models(
         vector: one_hot(0),
         fingerprint: embedder_fp,
     });
-    BrainSemanticRetriever::new(embedder, None, stores).with_active_model_fp(index_fp)
+    BrainSemanticRetriever::new(embedder, stores).with_active_model_fp(index_fp)
 }
 
 fn ids(result: &[RankedItem]) -> Vec<MemoryId> {
@@ -1189,6 +1189,39 @@ fn a_built_graph_is_persisted_without_vectors_and_served_after_reactivation() {
     assert_eq!(ids(&reloaded), ids(&built));
 }
 
+/// Each space's HyPE points live in that space's own pool: two spaces whose
+/// memories carry the very same question vector never answer for each
+/// other, whether the space is scanned exactly or served by its graph.
+#[test]
+fn a_hype_hit_never_crosses_into_another_space() {
+    for rows in [2u64, super::SPACE_BRUTEFORCE_MAX + 1] {
+        let (_dir, stores, metadata) = fresh_metadata();
+        let (mine, theirs) = (SpaceId::new(), SpaceId::new());
+        // Direct vectors orthogonal to the cue: only a HyPE hit can reach
+        // either memory.
+        let my_memory = plant_space_memory(&metadata, 1, mine, 1, one_hot(7), false);
+        let their_memory = plant_space_memory(&metadata, 2, theirs, 1, one_hot(8), false);
+        register_space(&metadata, mine, rows);
+        register_space(&metadata, theirs, rows);
+        for (space, memory) in [(mine, my_memory), (theirs, their_memory)] {
+            let (store, _) = space_store_and_id(ns(), space, 0, 1);
+            put_hype(&store.expect("space store"), memory, &graded(0));
+        }
+        let retriever = build_retriever_for_query(stores, graded(0));
+        let mut config = space_config(mine);
+        config.similarity_threshold = 0.3;
+        retrieve_space(&retriever, &config, graded(0));
+        warm(&retriever);
+
+        let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+        assert!(found.contains(&my_memory), "{rows} rows: {found:?}");
+        assert!(
+            !found.contains(&their_memory),
+            "another space's question vector must never answer here ({rows} rows): {found:?}"
+        );
+    }
+}
+
 /// The recall the lane actually delivers, against an exhaustive scan of
 /// the same space. `graded` makes the exhaustive top-10 the ten lowest
 /// `n`, so the truth set needs no second scan to compute. The walk is
@@ -1444,9 +1477,6 @@ fn a_write_after_the_graph_completed_is_folded_in() {
 /// generated question still joins the lane.
 #[test]
 fn a_space_graph_unions_hype_hits() {
-    use brain_index::entity_hnsw::EntityHnswParams;
-    use brain_index::hype_hnsw::HypeHnswIndex;
-
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     // Its own vector is orthogonal to the cue, so at a 0.3 threshold the
@@ -1463,10 +1493,9 @@ fn a_space_graph_unions_hype_hits() {
         "the direct lane must not reach an orthogonal memory on its own"
     );
 
-    let mut hype = HypeHnswIndex::new(EntityHnswParams::default()).unwrap();
-    hype.insert(bridged, &graded(0));
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_hype_index(Arc::new(parking_lot::RwLock::new(hype)));
+    let (space_store, _) = space_store_and_id(ns(), space, 0, 1);
+    put_hype(&space_store.expect("space store"), bridged, &graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0));
 
     let found = ids(&retrieve_space(&retriever, &config, graded(0)));
 
@@ -1791,9 +1820,6 @@ fn statement_wall_fixture() -> (
         Entity, EntityId, EntityType, EvidenceRef, Statement, StatementKind, StatementObject,
         StatementValue, SubjectRef,
     };
-    use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
-    use parking_lot::RwLock;
-
     let (dir, stores, _system) = fresh_metadata();
     let my_ns = brain_core::NamespaceId::from(7u32);
     let foreign_ns = brain_core::NamespaceId::from(9u32);
@@ -1851,20 +1877,47 @@ fn statement_wall_fixture() -> (
         brain_metadata::statement::crud::statement_create(&wtxn, scope, SessionId::DEFAULT, &st, 1)
             .unwrap();
         wtxn.commit().unwrap();
+        put_statement_vector(&store, st.id, &one_hot(0));
         ids.push(st.id);
-    }
-
-    let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
-    for id in &ids {
-        index.insert(*id, &one_hot(0)).unwrap();
     }
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever =
-        BrainSemanticRetriever::new(embedder, Some(Arc::new(RwLock::new(index))), stores);
+    let retriever = BrainSemanticRetriever::new(embedder, stores);
     (dir, retriever, my_ns, my_space, [ids[0], ids[1], ids[2]])
+}
+
+/// Store a statement's embedding in its space's aid cache, and in the
+/// space's statement pool if it is loaded.
+fn put_statement_vector(
+    store: &MetadataDb,
+    id: brain_core::StatementId,
+    vector: &[f32; VECTOR_DIM],
+) {
+    let aids = store.aids().expect("a space store carries its aid cache");
+    let wtxn = aids.write_txn().unwrap();
+    brain_metadata::statement_vector_put(&wtxn, id, vector).unwrap();
+    wtxn.commit().unwrap();
+    brain_planner::executor::pools::update_if_loaded(
+        store,
+        brain_planner::executor::pools::Lane::Statement,
+        |pool| pool.replace_owner(id.to_bytes(), &[(0, *vector)]),
+    );
+}
+
+/// Store a HyPE question vector for `memory` in its space's aid cache, and
+/// in the space's HyPE pool if it is loaded.
+fn put_hype(store: &MetadataDb, memory: MemoryId, vector: &[f32; VECTOR_DIM]) {
+    let aids = store.aids().expect("a space store carries its aid cache");
+    let wtxn = aids.write_txn().unwrap();
+    brain_metadata::hype_vector_put(&wtxn, memory, 0, vector).unwrap();
+    wtxn.commit().unwrap();
+    brain_planner::executor::pools::update_if_loaded(
+        store,
+        brain_planner::executor::pools::Lane::Hype,
+        |pool| pool.replace_owner(memory.to_be_bytes(), &[(0, *vector)]),
+    );
 }
 
 /// Intern the fixtures' predicate in `namespace`'s own `ns.meta`, where its
@@ -1942,7 +1995,7 @@ fn statement_lane_namespace_wide_never_crosses_namespaces() {
 
 /// Three statements that embed identically, in ONE `(namespace, space)` scope,
 /// in sessions 7, 9 and the default (0). The lane sees one indistinguishable
-/// vector per statement — the statement HNSW is shard-global and carries no
+/// vector per statement — the statement pool carries no
 /// session — so only the metadata rows' session column can narrow the result.
 /// Each carries a distinct object: `statement_create` collapses a
 /// byte-identical repeat of an active `(subject, predicate, object)` into the
@@ -1958,9 +2011,6 @@ fn statement_session_fixture() -> (
         Entity, EntityId, EntityType, EvidenceRef, Statement, StatementKind, StatementObject,
         StatementValue, SubjectRef,
     };
-    use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
-    use parking_lot::RwLock;
-
     let (dir, stores, _system) = fresh_metadata();
     let my_ns = brain_core::NamespaceId::from(7u32);
     let my_space = SpaceId::from([0xA1; 16]);
@@ -2017,17 +2067,14 @@ fn statement_session_fixture() -> (
         ids.push(st.id);
     }
     wtxn.commit().unwrap();
-
-    let mut index = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
     for id in &ids {
-        index.insert(*id, &one_hot(0)).unwrap();
+        put_statement_vector(&metadata, *id, &one_hot(0));
     }
     let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
         vector: one_hot(0),
         fingerprint: [0u8; 16],
     });
-    let retriever =
-        BrainSemanticRetriever::new(embedder, Some(Arc::new(RwLock::new(index))), stores);
+    let retriever = BrainSemanticRetriever::new(embedder, stores);
     (dir, retriever, my_ns, my_space, [ids[0], ids[1], ids[2]])
 }
 

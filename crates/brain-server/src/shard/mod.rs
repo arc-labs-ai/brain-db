@@ -79,10 +79,6 @@ use std::sync::Arc;
 
 use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::hype_hnsw::HypeHnswIndex;
-use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::IndexParams;
 use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
 use brain_metadata::MetadataDb;
@@ -1686,9 +1682,7 @@ impl ShardHandle {
     }
 
     /// Rebuild a chosen derived index from authoritative redb state.
-    /// Backs the admin `POST /v1/rebuild?index=<target>` route. For
-    /// `RebuildTarget::All` the returned report aggregates the per-target
-    /// entry counts (sum) and total elapsed time.
+    /// Backs the admin `POST /v1/rebuild?index=<target>` route.
     pub async fn rebuild_index(
         &self,
         target: rebuild::RebuildTarget,
@@ -1952,15 +1946,6 @@ struct Shard {
     /// Snapshot source for the admin HTTP routes.
     /// Cloned from the same `Arc` the `SnapshotWorker` holds.
     snapshot_source: Rc<dyn SnapshotSource>,
-    /// Entity resolver HNSW. Same `Arc` the resolver + boot rebuild
-    /// hold, so an on-demand `RebuildIndex { EntityHnsw }` reinserts in
-    /// place and is immediately visible on the resolve path.
-    entity_hnsw: Arc<parking_lot::RwLock<EntityHnswIndex>>,
-    /// HyPE question pool. Same `Arc` the semantic retriever probes.
-    hype_hnsw: Arc<parking_lot::RwLock<HypeHnswIndex>>,
-    /// Per-statement question-bridge pool. Same `Arc` the retriever
-    /// probes on slot / temporal reads.
-    statement_question_hnsw: Arc<parking_lot::RwLock<StatementQuestionHnswIndex>>,
     /// The per-shard event-fanout task. Held (not detached) so the
     /// drain path can cancel it: it captures its own broadcast
     /// `EventBus` sender clone, so its `recv()` never observes
@@ -2485,86 +2470,14 @@ impl Shard {
         rebuild::NamespaceSweep::complete(&self.ops.executor.stores, &self.shard_root)
     }
 
-    /// Rebuild one derived index from authoritative redb state. The HNSW
-    /// helpers reinsert in place under the index's write lock, so the
-    /// rebuild is immediately visible on the serve path and a failure
-    /// leaves the prior index intact. `All` runs each HNSW target in turn
-    /// and returns an aggregate report (summed entries, total elapsed).
-    ///
-    /// Each index is shard-wide and every tenant row is in a per-namespace
-    /// store, so a rebuild **gathers the whole store set and publishes once**.
-    /// Publishing per namespace would leave only the namespace published last,
-    /// since each publish replaces the index rather than adding to it.
+    /// Rebuild one derived index from authoritative redb state. Both
+    /// targets are the lexical indexes, rebuilt live by the quiesce →
+    /// rebuild → swap dance.
     async fn do_rebuild_index(
         &self,
         target: rebuild::RebuildTarget,
     ) -> Result<RebuildReport, String> {
-        use rebuild::RebuildTarget as T;
-        let embedder = self.ops.executor.embedder.as_ref();
-        match target {
-            T::EntityHnsw => {
-                let start = std::time::Instant::now();
-                let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_entity_hnsw(
-                    &self.entity_hnsw,
-                    &stores,
-                    embedder,
-                    self.shard_id,
-                )?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
-            T::HypeHnsw => {
-                let start = std::time::Instant::now();
-                let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
-            T::StatementQuestionHnsw => {
-                let start = std::time::Instant::now();
-                let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_statement_question_hnsw(
-                    &self.statement_question_hnsw,
-                    &stores,
-                    self.shard_id,
-                )?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
-            T::All => {
-                let start = std::time::Instant::now();
-                let mut entries = 0usize;
-                // The in-place HNSW rebuilds, in turn. Any failure
-                // short-circuits with the prior indexes intact (each
-                // target swaps atomically).
-                let stores = self.tenant_stores()?;
-                entries += rebuild::rebuild_entity_hnsw(
-                    &self.entity_hnsw,
-                    &stores,
-                    embedder,
-                    self.shard_id,
-                )?;
-                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores, self.shard_id)?;
-                entries += rebuild::rebuild_statement_question_hnsw(
-                    &self.statement_question_hnsw,
-                    &stores,
-                    self.shard_id,
-                )?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
-            // Tantivy rebuilds live via the quiesce → rebuild → swap dance.
-            T::TantivyMemory | T::TantivyStatement => self.do_rebuild_tantivy(target).await,
-        }
+        self.do_rebuild_tantivy(target).await
     }
 
     /// Hot-rebuild each space's two tantivy (lexical) indexes from
@@ -3753,75 +3666,18 @@ pub fn spawn_shard(
         .name(&format!("brain-shard-{shard_id}"))
         .spawn(move || async move {
             let dispatcher: Arc<dyn Dispatcher> = dispatcher_for_closure;
-            // Per-shard StatementHnswIndex. Populated by the
-            // StatementEmbedWorker draining `STATEMENT_EMBED_QUEUE_TABLE`
-            // (registered below) and read by the SemanticRetriever in
-            // its statement-corpus mode. In-memory only — on restart
-            // the queue replays the still-pending rows; rows already
-            // embedded fall through the worker's idempotent
-            // `contains`-check no-op.
-            let statement_hnsw_for_shard: Arc<parking_lot::RwLock<StatementHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
-                    StatementHnswIndex::new(StatementHnswParams::default_v1())
-                        .expect("StatementHnswIndex::new"),
-                ),
-            );
-            // Per-shard EntityHnswIndex. Read by the extractor's
-            // resolver Tier 3b (embedding tie-break) and written by
-            // the resolver itself on every new entity create. In-
-            // memory only — on restart the index reseeds via the
-            // resolver's tier-4 path the first time each surface
-            // form is re-extracted.
-            let entity_hnsw_for_shard: Arc<parking_lot::RwLock<EntityHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
-                    EntityHnswIndex::new(EntityHnswParams::default_v1())
-                        .expect("EntityHnswIndex::new"),
-                ),
-            );
-            // Per-shard HyPE pool (hypothetical-question embeddings).
-            // Written by the extractor worker's HyPE generator when
-            // generation is enabled; probed by the semantic retriever on
-            // every memory search. In-memory only — rebuilt below from the
-            // durable `hype_question_vectors` rows. Always constructed: a
-            // read probe of an empty pool is a cheap no-op, so reads can
-            // probe unconditionally even on a shard that isn't generating.
-            let hype_hnsw_for_shard: Arc<parking_lot::RwLock<HypeHnswIndex>> = Arc::new(
-                parking_lot::RwLock::new(
-                    HypeHnswIndex::new(brain_index::hype_default_params())
-                        .expect("HypeHnswIndex::new"),
-                ),
-            );
-            // Per-shard per-statement question-bridge pool. Always
-            // constructed: the bridge is load-bearing for slot / temporal
-            // reads exactly like HyPE — a write step that populates it and a
-            // read step that probes it must always agree, so there is no
-            // provisioning gate. Rebuilt below from the durable
-            // `statement_question_vectors` rows; probing an empty pool is a
-            // cheap no-op on a shard that hasn't generated any yet.
-            let statement_question_hnsw_for_shard: Arc<
-                parking_lot::RwLock<StatementQuestionHnswIndex>,
-            > = Arc::new(parking_lot::RwLock::new(
-                StatementQuestionHnswIndex::new(
-                    brain_index::statement_question_hnsw::statement_question_default_params(),
-                )
-                .expect("StatementQuestionHnswIndex::new"),
-            ));
-            // Per-shard semantic retriever. Reuses the executor's
-            // embedder; every memory read probes a space of its own. The statement
-            // HNSW handle lets the retriever fan out to the statement
-            // corpus when `SemanticScope::Statement` or
-            // `SemanticScope::Both` is requested. It is handed the namespace
-            // store set rather than one store: every read resolves its store
-            // from the request's namespace, so no read answers out of a
-            // tenant it was not scoped to.
+            // Per-shard semantic retriever. Reuses the executor's embedder;
+            // every read probes the spaces it covers — each space's memory
+            // rows or graph, and its HyPE, statement and question-bridge
+            // pools. It is handed the namespace store set rather than one
+            // store: every read resolves its store from the request's
+            // namespace, so no read answers out of a tenant it was not
+            // scoped to.
             let semantic_retriever_concrete =
                 brain_ops::index::semantic_retriever::BrainSemanticRetriever::new(
                     dispatcher.clone(),
-                    Some(statement_hnsw_for_shard.clone()),
                     stores_for_closure.clone(),
                 )
-                .with_hype_index(hype_hnsw_for_shard.clone())
-                .with_statement_question_index(statement_question_hnsw_for_shard.clone())
                 .with_index_params(index_params_for_closure);
             // A cue embedded by any model other than the one the indexes
             // hold is refused before any index is read.
@@ -4266,11 +4122,6 @@ pub fn spawn_shard(
             if let Some(d) = memory_text_dispatcher_for_ops.clone() {
                 real_writer.set_memory_text_dispatcher(d);
             }
-            // The question-bridge pool is shared, not owned: the retriever,
-            // the StatementEmbedWorker and the rebuild path hold the same
-            // handle, so a committed statement tombstone retires the
-            // statement's probe slots everywhere at once.
-            real_writer.set_statement_question_index(statement_question_hnsw_for_shard.clone());
             // Always wired: the FORGET cascade is correctness, not an
             // optional feature. Both ends share one metrics Arc so the
             // writer's drop counter and the worker's per-cascade counts
@@ -4362,9 +4213,6 @@ pub fn spawn_shard(
                 .with_llm_credential_resolver(llm_resolver_for_ops)
                 .with_llm_credentials(llm_credentials_for_ops)
                 .with_tenant_embedder_resolver(tenant_embedder_for_ops)
-                .with_entity_vector_index(std::sync::Arc::new(
-                    self::adapters::ShardEntityVectorIndex::new(entity_hnsw_for_shard.clone()),
-                ))
                 .with_memory_text_dispatcher(memory_text_dispatcher_for_ops)
                 .with_statement_text_dispatcher(statement_text_dispatcher_for_ops)
                 .with_cross_encoder(cross_encoder_for_closure)
@@ -4525,81 +4373,6 @@ pub fn spawn_shard(
                 }
             });
 
-            let derived_snap_dir = find_latest_snapshot_dir(&snapshots_root_for_executor);
-
-            // Restore each derived index from a checkpoint snapshot when its
-            // authoritative rows prove it current, and rebuild from those
-            // rows otherwise. Boot continues after a failed recovery because
-            // a degraded index is safer than refusing to start the shard.
-            //
-            // The rows are read from the PER-NAMESPACE stores under `ns/<id>/`.
-            // The shard store holds the namespace registry and no tenant row,
-            // so recovering from it publishes every derived index empty and
-            // leaves the entity resolver's embedding tier dark until an admin
-            // rebuild. The sweep is complete or it refuses: an index missing
-            // one namespace is published as though that tenant had no rows.
-            match self::rebuild::NamespaceSweep::complete(&stores, &shard_root_for_closure) {
-                Ok(tenant_stores) => {
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "entity HNSW",
-                        self::rebuild::load_or_rebuild_entity_hnsw(
-                            &entity_hnsw_for_shard,
-                            &tenant_stores,
-                            dispatcher.as_ref(),
-                            shard_id,
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "HyPE HNSW",
-                        self::rebuild::load_or_rebuild_hype_hnsw(
-                            &hype_hnsw_for_shard,
-                            &tenant_stores,
-                            shard_id,
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-                    self::rebuild::log_boot_result(
-                        shard_id,
-                        "statement question-bridge",
-                        self::rebuild::load_or_rebuild_statement_question_hnsw(
-                            &statement_question_hnsw_for_shard,
-                            &tenant_stores,
-                            shard_id,
-                            shard_uuid,
-                            derived_snap_dir.as_deref(),
-                        ),
-                    );
-
-                    // Seed the embed queue when no current statement snapshot
-                    // restored the index; the worker then rebuilds statement
-                    // vectors from the live authoritative statements. The queue
-                    // is per store, so each namespace seeds its own.
-                    if !self::rebuild::load_statement_hnsw(
-                        &statement_hnsw_for_shard,
-                        &tenant_stores,
-                        shard_id,
-                        shard_uuid,
-                        dispatcher.fingerprint(),
-                        derived_snap_dir.as_deref(),
-                    ) {
-                        self::rebuild::seed_statement_embed_queues(shard_id, &tenant_stores);
-                    }
-                }
-                Err(e) => error!(
-                    shard_id,
-                    error = %e,
-                    "derived-index recovery refused: the per-namespace stores could not be \
-                     swept completely. The entity, HyPE and statement-question indexes stay \
-                     empty and the entity resolver's embedding tier is dark until \
-                     POST /v1/rebuild succeeds",
-                ),
-            }
-
             let wal_retention_source: Arc<dyn WalRetentionSource> =
                 Arc::new(WalDirRetentionSource::new(
                     wal_dir_for_executor.clone(),
@@ -4616,13 +4389,6 @@ pub fn spawn_shard(
                 metadata.clone(),
                 stores.clone(),
                 redb_committed_watermark.clone(),
-                self::rebuild::DerivedIndexes {
-                    entity: entity_hnsw_for_shard.clone(),
-                    hype: hype_hnsw_for_shard.clone(),
-                    statement: statement_hnsw_for_shard.clone(),
-                    statement_question: statement_question_hnsw_for_shard.clone(),
-                    embedding_model_fp: dispatcher.fingerprint(),
-                },
             ));
             // The log forces this checkpoint once its retained bytes outgrow the
             // WAL's total bound: the bundle it writes is what makes those bytes
@@ -4675,25 +4441,21 @@ pub fn spawn_shard(
                     .expect("register LlmCacheSweeper");
             }
 
-            // StatementEmbedWorker — drains the redb embed queue, runs
-            // each pending statement through the BGE dispatcher, and
-            // populates the per-shard StatementHnswIndex. Without this
-            // worker the retrieval path's statement-corpus semantic
-            // retriever returns zero hits and recall degenerates to
-            // BM25 + graph only.
+            // StatementEmbedWorker — drains each space's embed queue, runs
+            // each pending statement through the BGE dispatcher, and stores
+            // the vectors (and the question-bridge vectors) in the space's
+            // aid cache and loaded pools. Without this worker the statement
+            // lane returns zero hits and recall degenerates to BM25 + graph
+            // only.
             //
             // Registered unconditionally: on a substrate-only shard
             // the queue stays empty (nothing produces statement
             // create / supersede events) and the worker is a 1 s
             // ticking no-op.
             {
-                let worker = brain_workers::StatementEmbedWorker::new(
-                    stores.clone(),
-                    statement_hnsw_for_shard.clone(),
-                    dispatcher.clone(),
-                )
-                .with_metrics(statement_embed_metrics_for_closure.clone())
-                .with_question_bridge(statement_question_hnsw_for_shard.clone());
+                let worker =
+                    brain_workers::StatementEmbedWorker::new(stores.clone(), dispatcher.clone())
+                        .with_metrics(statement_embed_metrics_for_closure.clone());
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register StatementEmbedWorker");
@@ -4849,8 +4611,7 @@ pub fn spawn_shard(
                 let worker = brain_workers::workers::forget_cascade::ForgetCascadeWorker::new(
                     forget_cascade_receiver,
                 )
-                .with_metrics(forget_cascade_metrics.clone())
-                .with_question_bridge(statement_question_hnsw_for_shard.clone());
+                .with_metrics(forget_cascade_metrics.clone());
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register ForgetCascadeWorker");
@@ -4935,7 +4696,7 @@ pub fn spawn_shard(
             }
 
             // AmbiguityResolverWorker — promotes / expires entries in the
-            // entity-merge review queue using the per-shard entity HNSW. Each
+            // entity-merge review queue using the space's entity pool. Each
             // recheck's embed runs on the credential the entity's owning
             // namespace registered, so the handle is resolved per entity
             // rather than wired here. Without the worker ambiguous
@@ -4944,11 +4705,8 @@ pub fn spawn_shard(
             // (low-cost maintenance); operator can opt out via
             // `[workers.ambiguity_resolver] enabled = false`.
             if ambiguity_resolver_spawn_cfg.enabled {
-                let worker = brain_workers::AmbiguityResolverWorker::new(
-                    stores.clone(),
-                    entity_hnsw_for_shard.clone(),
-                )
-                .with_interval_secs(ambiguity_resolver_spawn_cfg.interval_secs);
+                let worker = brain_workers::AmbiguityResolverWorker::new(stores.clone())
+                    .with_interval_secs(ambiguity_resolver_spawn_cfg.interval_secs);
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register AmbiguityResolverWorker");
@@ -4983,11 +4741,10 @@ pub fn spawn_shard(
                     .with_knobs(knobs)
                     .with_retry_policy(extractor_spawn_cfg.retry_policy)
                     .with_embed_deps(brain_extractors::resolver::EmbeddingDeps {
-                        hnsw: entity_hnsw_for_shard.clone(),
+                        pools: Arc::new(()),
                         embedder: dispatcher.clone(),
                         embed_threshold: extractor_tuning_spawn_cfg.resolver_embed_threshold,
-                    })
-                    .with_question_bridge(statement_question_hnsw_for_shard.clone());
+                    });
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
                 extractor_worker = extractor_worker
@@ -5041,7 +4798,6 @@ pub fn spawn_shard(
                         let generator = brain_workers::HypeGenerator::new(
                             resolver,
                             dispatcher.clone(),
-                            hype_hnsw_for_shard.clone(),
                             stores.clone(),
                             text_dispatcher,
                             num_questions,
@@ -5113,9 +4869,6 @@ pub fn spawn_shard(
                 ops,
                 scheduler: Some(scheduler),
                 snapshot_source,
-                entity_hnsw: entity_hnsw_for_shard.clone(),
-                hype_hnsw: hype_hnsw_for_shard.clone(),
-                statement_question_hnsw: statement_question_hnsw_for_shard.clone(),
                 fanout_task: __fanout_task,
                 wal_drain_task: Some(__wal_drain_task),
                 memory_text_task: __memory_text_task,
@@ -6034,36 +5787,6 @@ fn snapshot_entity_type_qnames(
 // UUID helper
 // ---------------------------------------------------------------------------
 
-/// Scan a snapshots root for the most-recent checkpoint subdirectory.
-/// Snapshot worker writes each checkpoint into `<root>/<NN20>/` where
-/// `NN20` is a zero-padded 20-digit checkpoint id; the highest id is
-/// the freshest. Returns `None` when the root doesn't exist or contains
-/// no numeric subdirectories — the caller falls back to a full arena
-/// rebuild.
-fn find_latest_snapshot_dir(root: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let id: u64 = match path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|s| s.parse().ok())
-        {
-            Some(v) => v,
-            None => continue,
-        };
-        match &best {
-            Some((cur, _)) if *cur >= id => {}
-            _ => best = Some((id, path)),
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
 fn read_or_generate_uuid(path: &Path) -> Result<[u8; 16], ShardError> {
     match std::fs::read(path) {
         Ok(bytes) if bytes.len() == 16 => {
@@ -6833,16 +6556,23 @@ mod tests {
         assert!(paths.metadata_db().exists(), "metadata.redb should exist");
         assert!(paths.shard_uuid().exists(), "shard.uuid should exist");
 
-        // entity.hnsw / statement.hnsw — NOT created by spawn; the owning
-        // modules open them on demand.
-        assert!(
-            !paths.entity_hnsw().exists(),
-            "entity.hnsw is created on demand by its owning module, not by spawn"
-        );
-        assert!(
-            !paths.statement_hnsw().exists(),
-            "statement.hnsw is created on demand by its owning module, not by spawn"
-        );
+        // No graph file belongs at the shard root or a namespace root: the
+        // only one is a space's own `graph.hnsw`, under its space directory.
+        let mut roots = vec![paths.root().to_path_buf()];
+        if let Ok(namespaces) = std::fs::read_dir(paths.ns_root()) {
+            roots.extend(namespaces.flatten().map(|entry| entry.path()));
+        }
+        for root in roots {
+            for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    !name.contains("hnsw"),
+                    "no graph file belongs at {}; found {name}",
+                    root.display()
+                );
+            }
+        }
 
         // The LLM cache belongs to a space, not the shard.
         assert!(

@@ -36,7 +36,7 @@
 //!    extends, unless that nickname is already bound to a different
 //!    fuller form.
 //! 8. **Embedding HNSW** (`Embedding`) — only when the caller wires an
-//!    entity HNSW and an embedder. The surface form is embedded and the
+//!    entity pool and an embedder. The surface form is embedded and the
 //!    HNSW asked for the top-K nearest entities, `type_id`-filtered. A
 //!    top score at or above [`EmbeddingDeps::embed_threshold`] aliases
 //!    the surface form onto that entity, which catches paraphrases
@@ -91,7 +91,6 @@ use brain_core::resolution::trigrams;
 use brain_core::MergeId;
 use brain_core::{EntityId, EntityTypeId, MemoryId, SessionId};
 use brain_embed::Dispatcher;
-use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{
     entity_get_inside_wtxn, entity_mention_record, entity_put,
@@ -108,8 +107,8 @@ use brain_metadata::tables::entity::{
 use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
 use brain_metadata::tables::merge_review_queue::proposal_tier;
 use brain_metadata::RowScope;
+use brain_planner::executor::pools::{self as entity_pools, Lane};
 use futures_lite::future::block_on;
-use parking_lot::RwLock;
 use redb::{ReadableTable, WriteTransaction};
 
 /// Read-side projection of one candidate entity, snapshotted from
@@ -148,16 +147,18 @@ pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
 /// confident": it is never auto-aliased. A wired disambiguator decides
 /// it; without one, or on an uncertain verdict, the resolver mints a
 /// fresh entity and enqueues a `Pending` `MergeReviewProposal` so the
-/// ambiguity-resolver worker can re-check the pair as the entity HNSW
+/// ambiguity-resolver worker can re-check the pair as the space's entity pool
 /// grows.
 ///
 /// A top score below this floor is not a candidate at all — no alias,
 /// no proposal. With the default threshold the band is `[0.7, 0.78)`.
 pub const PARTIAL_MATCH_FLOOR: f32 = 0.7;
 
-/// Top-K asked of the entity HNSW during an embedding probe. Each hit
+/// Top-K asked of the entity pool during an embedding probe. Each hit
 /// costs an `entity_get` for the type-filter pass.
 const EMBED_RESOLVE_TOP_K: usize = 8;
+/// Beam width for the embedding tier once a space's entity pool has a graph.
+const ENTITY_POOL_EF: usize = 64;
 
 /// Minimum length (in characters) of a single-token Person surface for
 /// the diminutive / prefix coref tier to treat it as a nickname. Below
@@ -710,14 +711,35 @@ fn trigram_candidates_wtxn(
     Ok(out)
 }
 
-/// Embedding-tier handles bundled together. Callers wire both or
-/// neither: an HNSW without an embedder can't be queried, and an
-/// embedder without an HNSW has nowhere to send the vector. `None` makes
-/// the resolver skip the embedding and disambiguation steps cleanly; the
-/// string-matching tiers and create still run.
+/// Where the embedding tier finds the store of the space a resolve runs in,
+/// whose entity pool it probes. Never opens or provisions a store: the
+/// resolve already runs inside a write txn on that store, so the caller
+/// hands it in (a single-space store answers for itself).
+pub trait EntityPoolSource: Send + Sync {
+    fn entity_store(&self, scope: RowScope) -> Option<Arc<brain_metadata::MetadataDb>>;
+}
+
+/// No store yet: the extractor worker binds its deps to the space store of
+/// each apply, so the deps it is wired with carry none.
+impl EntityPoolSource for () {
+    fn entity_store(&self, _scope: RowScope) -> Option<Arc<brain_metadata::MetadataDb>> {
+        None
+    }
+}
+
+impl EntityPoolSource for Arc<brain_metadata::MetadataDb> {
+    fn entity_store(&self, _scope: RowScope) -> Option<Arc<brain_metadata::MetadataDb>> {
+        Some(Arc::clone(self))
+    }
+}
+
+/// Embedding-tier handles bundled together. `None` makes the resolver skip
+/// the embedding and disambiguation steps cleanly; the string-matching tiers
+/// and create still run.
 #[derive(Clone)]
 pub struct EmbeddingDeps {
-    pub hnsw: Arc<RwLock<EntityHnswIndex>>,
+    /// Resolves the space store whose entity pool the tier probes.
+    pub pools: Arc<dyn EntityPoolSource>,
     pub embedder: Arc<dyn Dispatcher>,
     /// Cosine floor for embedding-tier auto-aliasing. Surface forms whose
     /// top neighbour scores at or above this are aliased onto that
@@ -734,17 +756,16 @@ impl std::fmt::Debug for EmbeddingDeps {
     }
 }
 
-/// Entity-HNSW insertions produced by one resolver pass, held back until
+/// Entity-pool insertions produced by one resolver pass, held back until
 /// that pass's write transaction commits.
 ///
-/// The entity HNSW is in-RAM and NOT transactional, and `hnsw_rs` has no
-/// point removal — an insert made while a write txn is open can never be
-/// taken back if that txn rolls back, leaving a vector that points at an
-/// entity id redb never kept. Rollback is a live path, not a theoretical
+/// The space's entity pool is in-RAM and NOT transactional — an insert made
+/// while a write txn is open would survive that txn rolling back, leaving a
+/// vector that points at an entity id redb never kept. Rollback is a live path, not a theoretical
 /// one: the extractor's two-phase disambiguation discards its plan pass
 /// whenever an ambiguous candidate needs an LLM verdict, and any error
 /// out of an apply body drops the txn too. So create stages here and the
-/// caller flushes with [`flush_into_hnsw`](Self::flush_into_hnsw) after
+/// caller flushes with [`flush_into_pool`](Self::flush_into_pool) after
 /// `commit()` returns; a rolled-back pass just drops the staging area.
 ///
 /// Staging is per-pass and must never be shared between passes — that is
@@ -781,8 +802,9 @@ impl std::fmt::Debug for EmbeddingDeps {
 ///     &mut Disambiguation::Off,
 /// );
 /// if wtxn.commit().is_ok() {
-///     // Durable now — safe to publish the vectors to the in-RAM index.
-///     staged.flush_into_hnsw(deps);
+///     // Durable now — safe to publish the vectors to the space's pool.
+///     # let store: std::sync::Arc<brain_metadata::MetadataDb> = unimplemented!();
+///     staged.flush_into_pool(&store);
 /// }
 /// # let _ = res;
 /// # }
@@ -806,34 +828,24 @@ impl StagedEntityVectors {
         self.0.len()
     }
 
-    /// Publish every staged vector into the entity HNSW. Call ONLY once
-    /// the transaction that wrote the corresponding entity rows has
-    /// committed. Returns the number of points actually inserted.
+    /// Publish every staged vector into the space's loaded entity pool.
+    /// Call ONLY once the transaction that wrote the corresponding entity
+    /// rows has committed. Returns the number of points published.
     ///
-    /// Consumes `self` so a staging area cannot be flushed twice, and
-    /// skips ids the index already carries, so an entity can never end up
-    /// with two points (the `(id, vector)` pair is also idempotent — the
-    /// same entity staged twice inserts once).
-    pub fn flush_into_hnsw(self, deps: &EmbeddingDeps) -> usize {
-        if self.0.is_empty() {
-            return 0;
-        }
-        let mut hnsw = deps.hnsw.write();
+    /// Consumes `self` so a staging area cannot be flushed twice, and skips
+    /// ids the pool already carries, so an entity never ends up with two
+    /// points. A pool nobody has loaded reads the committed vector rows when
+    /// it loads, so there is nothing to publish to.
+    pub fn flush_into_pool(self, store: &brain_metadata::MetadataDb) -> usize {
         let mut inserted = 0usize;
-        for (entity_id, vector) in self.0 {
-            if hnsw.contains(entity_id) {
-                continue;
+        entity_pools::update_if_loaded(store, Lane::Entity, |pool| {
+            for (entity_id, vector) in self.0 {
+                if !pool.contains_owner(&entity_id.to_bytes()) {
+                    pool.insert(entity_id.to_bytes(), 0, &vector);
+                    inserted += 1;
+                }
             }
-            match hnsw.insert(entity_id, &vector) {
-                Ok(()) => inserted += 1,
-                Err(e) => tracing::warn!(
-                    target: "brain_extractors::resolver",
-                    ?entity_id,
-                    error = %e,
-                    "entity-HNSW insert failed; entity is durable but unreachable via tier-3b until a rebuild",
-                ),
-            }
-        }
+        });
         inserted
     }
 
@@ -1746,10 +1758,10 @@ pub fn resolve_or_create_with_deps(
 
     // Feed the entity to tier-3b so the next paraphrase can match it:
     // the durable vector row goes into `wtxn` (committing or rolling back
-    // with the entity row it describes), the in-RAM HNSW insert is staged
+    // with the entity row it describes), the in-RAM pool insert is staged
     // for the caller to flush after commit. Failures here are non-fatal:
     // the entity row is durable; the worst case is a near-miss future
-    // resolve until the next boot rebuild.
+    // resolve until the space's pool next loads from its rows.
     //
     // Staged in EVERY disambiguation mode. The HNSW cannot un-insert, so
     // an inline insert would outlive any rollback — the two-phase
@@ -1829,23 +1841,26 @@ fn tier_embedding(
     let threshold = deps.embed_threshold;
     let vector =
         block_on(deps.embedder.embed(surface_form)).map_err(|e| format!("embedder failed: {e}"))?;
-    // Over-fetch: the per-shard entity HNSW mixes tenants + types, and the
-    // scope+type filter below runs AFTER the search. Fetching only
-    // EMBED_RESOLVE_TOP_K would let a same-tenant alias ranked just past the
-    // top-k be starved out by foreign/wrong-type neighbours (→ a missed alias
-    // → entity fragmentation). Pull a wider pool so the filter has same-scope
-    // candidates to keep. Bounded by the entity HNSW's ef_search (64).
+    // Over-fetch: the space's entity pool holds every entity type, and the
+    // type filter below runs AFTER the search. Fetching only
+    // EMBED_RESOLVE_TOP_K would let an alias ranked just past the top-k be
+    // starved out by wrong-type neighbours (→ a missed alias → entity
+    // fragmentation). Pull a wider pool so the filter has candidates to keep.
     let pool = EMBED_RESOLVE_TOP_K * 4;
-    let mut hits = {
-        let hnsw = deps.hnsw.read();
-        if hnsw.is_empty() {
-            Vec::new()
-        } else {
-            hnsw.search(&vector, pool)
-                .map_err(|e| format!("hnsw search failed: {e}"))?
-        }
-    };
-    // Entities minted earlier in THIS pass aren't in the index yet — their
+    let mut hits: Vec<(EntityId, f32)> = deps
+        .pools
+        .entity_store(scope)
+        .map(|store| {
+            entity_pools::with_pool(&store, Lane::Entity, |entities| {
+                entities
+                    .search(&vector, pool, ENTITY_POOL_EF, |_| true)
+                    .into_iter()
+                    .map(|(owner, _, score)| (EntityId::from_bytes(owner), score))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    // Entities minted earlier in THIS pass aren't in the pool yet — their
     // insert is held back until the txn commits — but their rows are in
     // `wtxn`, so they're legitimate candidates for a later surface in the
     // same memory. Scan them alongside the index hits and re-sort.
@@ -1859,15 +1874,10 @@ fn tier_embedding(
     if hits.is_empty() {
         return Ok(EmbeddingProbe::None);
     }
-    // Filter by (scope, entity_type). The entity HNSW is a single
-    // per-shard index shared across every tenant + space + type, so a
-    // probe can surface a neighbour belonging to a foreign
-    // `(namespace, space)` or a different type. The tenant wall is
-    // unconditional: a candidate from another scope is dropped before
-    // the threshold check so `acme/chatbot`'s "John" can never resolve
-    // onto `globex`'s or `acme/research`'s "John". The type filter is
-    // the same honesty guard as before (a Person lookup must not alias
-    // onto an Organization neighbour).
+    // Filter by (scope, entity_type). The pool is the space's own, so the
+    // scope check is a backstop that also covers the staged vectors; the
+    // type filter stops a Person lookup aliasing onto an Organization
+    // neighbour.
     let typed_hits: Vec<(EntityId, f32)> = hits
         .into_iter()
         .filter_map(|(eid, score)| match read_entity_type_and_scope(wtxn, eid) {
@@ -2010,12 +2020,12 @@ fn stage_entity_vector(
 ) -> Result<(), String> {
     let vector: [f32; VECTOR_DIM] = block_on(deps.embedder.embed(canonical_name))
         .map_err(|e| format!("embedder failed: {e}"))?;
-    // The stored vector is the durability hook for restart: on next boot
-    // the entity HNSW rebuilds from these rows without re-embedding. It
-    // is written INSIDE `wtxn`, so it lands exactly when the entity row
-    // does. A failure here is non-fatal — log + still stage, so the
-    // entity is resolvable for the rest of this process; on restart the
-    // absent row drops back to the re-embed fallback.
+    // The stored vector is the durability hook: the space's entity pool
+    // loads from these rows without re-embedding. It is written INSIDE
+    // `wtxn`, so it lands exactly when the entity row does. A failure here
+    // is non-fatal — log + still stage, so the entity is resolvable while
+    // the pool stays loaded; once it reloads, the entity is reachable only
+    // through the string tiers.
     if let Err(e) = entity_vector_put(wtxn, entity_id, &vector) {
         tracing::warn!(
             target: "brain_extractors::resolver",
@@ -3445,7 +3455,6 @@ mod tests {
 
     // ----- Tier 3 embedding -----------------------------------------------
 
-    use brain_index::entity_hnsw::EntityHnswParams;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
 
@@ -3528,15 +3537,23 @@ mod tests {
         v
     }
 
-    fn fresh_hnsw() -> Arc<RwLock<EntityHnswIndex>> {
-        Arc::new(RwLock::new(
-            EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
-        ))
+    /// A space store whose entity pool the embedding tier probes, loaded
+    /// (empty) up front so every later publish lands in it.
+    fn fresh_hnsw() -> Arc<MetadataDb> {
+        let dir = tempfile::TempDir::new().unwrap().keep();
+        let store = Arc::new(MetadataDb::open(dir.join("pool.redb")).unwrap());
+        entity_pools::with_pool(&store, Lane::Entity, |_| ());
+        store
     }
 
-    fn deps(embedder: Arc<ScriptedEmbedder>, hnsw: Arc<RwLock<EntityHnswIndex>>) -> EmbeddingDeps {
+    /// Whether the space's entity pool holds `id`.
+    fn pool_contains(pool: &Arc<MetadataDb>, id: EntityId) -> bool {
+        entity_pools::with_pool(pool, Lane::Entity, |p| p.contains_owner(&id.to_bytes()))
+    }
+
+    fn deps(embedder: Arc<ScriptedEmbedder>, hnsw: Arc<MetadataDb>) -> EmbeddingDeps {
         EmbeddingDeps {
-            hnsw,
+            pools: Arc::new(hnsw),
             embedder: embedder as Arc<dyn Dispatcher>,
             embed_threshold: EMBED_RESOLVE_THRESHOLD,
         }
@@ -3568,8 +3585,8 @@ mod tests {
             &mut staged,
             &mut Disambiguation::Off,
         );
-        if let Some(deps) = embed_deps {
-            staged.flush_into_hnsw(deps);
+        if let Some(store) = embed_deps.and_then(|deps| deps.pools.entity_store(scope)) {
+            staged.flush_into_pool(&store);
         }
         res
     }
@@ -3577,7 +3594,7 @@ mod tests {
     /// Stage an entity in redb + the HNSW with a chosen embedding.
     fn seed_entity(
         d: &mut MetadataDb,
-        hnsw: &Arc<RwLock<EntityHnswIndex>>,
+        hnsw: &Arc<MetadataDb>,
         type_id: EntityTypeId,
         canonical: &str,
         vector: [f32; VECTOR_DIM],
@@ -3603,7 +3620,9 @@ mod tests {
         )
         .unwrap();
         wtxn.commit().unwrap();
-        hnsw.write().insert(id, &vector).unwrap();
+        entity_pools::update_if_loaded(hnsw, Lane::Entity, |p| {
+            p.insert(id.to_bytes(), 0, &vector);
+        });
         id
     }
 
@@ -3697,7 +3716,7 @@ mod tests {
 
         // Tier-4 also populates the HNSW so the next paraphrase of
         // "Bitcoin" can resolve via tier-3b.
-        assert!(hnsw.read().contains(res.entity_id));
+        assert!(pool_contains(&hnsw, res.entity_id));
     }
 
     #[test]
@@ -3799,7 +3818,7 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         assert_eq!(r1.tier, ResolutionTier::Created);
-        assert!(hnsw.read().contains(r1.entity_id));
+        assert!(pool_contains(&hnsw, r1.entity_id));
 
         // Second resolve with a paraphrase hits tier-3b.
         let wtxn = d.write_txn().unwrap();

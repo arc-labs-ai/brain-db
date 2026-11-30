@@ -3,9 +3,6 @@
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::statement_question_hnsw::{
-    statement_question_default_params, StatementQuestionHnswIndex,
-};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
@@ -16,7 +13,6 @@ use brain_protocol::{
     EntityCreateRequest, EntityCreateResponse, EvidenceRefWire, StatementCreateRequest,
     StatementCreateResponse, StatementKindWire, StatementObjectWire, StatementValueWire,
 };
-use parking_lot::RwLock;
 
 struct MockDispatcher;
 
@@ -53,21 +49,15 @@ impl Dispatcher for MockDispatcher {
 struct Fixture {
     ctx: OpsContext,
     metadata: SharedMetadataDb,
-    bridge: Arc<RwLock<StatementQuestionHnswIndex>>,
 }
 
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open metadata"));
-    let bridge = Arc::new(RwLock::new(
-        StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
-    ));
     // One resolver for the writer and the executor both.
     let stores = brain_ops::test_support::keyed_stores_for_tests(metadata.clone(), tempdir.path());
-    let mut writer = RealWriterHandle::new(stores.clone());
-    writer.set_statement_question_index(Arc::clone(&bridge));
-    let writer = Arc::new(writer);
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()));
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
     let executor = brain_ops::test_support::executor_sharing_stores(
         embedder,
@@ -76,11 +66,7 @@ fn build_fixture() -> Fixture {
     );
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
     std::mem::forget(tempdir);
-    Fixture {
-        ctx,
-        metadata,
-        bridge,
-    }
+    Fixture { ctx, metadata }
 }
 
 const SPACE: [u8; 16] = [0xA1; 16];
@@ -116,8 +102,26 @@ impl Fixture {
         wtxn.commit().expect("commit");
     }
 
-    /// Both slots of `statement_id`, each with its own vector, so every point
-    /// the statement owns is independently probeable.
+    /// The space store the caller's statements live in: the one store whose
+    /// rows hold `statement_id`.
+    fn space_store(&self, statement_id: brain_core::StatementId) -> SharedMetadataDb {
+        self.ctx
+            .executor
+            .stores
+            .sweep_targets()
+            .into_iter()
+            .find(|store| {
+                let rtxn = store.read_txn().unwrap();
+                brain_metadata::statement::statement_get(&rtxn, statement_id)
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("the statement lives in one space store")
+    }
+
+    /// Both slots of `statement_id`, each with its own vector, stored in the
+    /// space's aid cache, so every point the statement owns is independently
+    /// probeable.
     fn seed_question_points(
         &self,
         statement_id: [u8; 16],
@@ -125,19 +129,62 @@ impl Fixture {
         subject_vector: &[f32; brain_embed::VECTOR_DIM],
     ) {
         let id = brain_core::StatementId::from(statement_id);
-        let mut index = self.bridge.write();
-        index.insert(id, brain_core::Slot::Object, object_vector);
-        index.insert(id, brain_core::Slot::Subject, subject_vector);
+        let store = self.space_store(id);
+        let aids = store.aids().expect("a space store carries its aid cache");
+        let wtxn = aids.write_txn().unwrap();
+        brain_metadata::statement_question_put(
+            &wtxn,
+            id,
+            0,
+            brain_core::Slot::Object,
+            object_vector,
+        )
+        .unwrap();
+        brain_metadata::statement_question_put(
+            &wtxn,
+            id,
+            1,
+            brain_core::Slot::Subject,
+            subject_vector,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        brain_planner::executor::pools::update_if_loaded(
+            &store,
+            brain_planner::executor::pools::Lane::StatementQuestion,
+            |pool| {
+                pool.insert(
+                    statement_id,
+                    brain_core::Slot::Object.as_u8(),
+                    object_vector,
+                );
+                pool.insert(
+                    statement_id,
+                    brain_core::Slot::Subject.as_u8(),
+                    subject_vector,
+                );
+            },
+        );
     }
 
-    /// Statement ids a real `search` still returns for `vector`.
+    /// Statement ids a real search of every space's question-bridge pool
+    /// still returns for `vector`.
     fn probeable(&self, vector: &[f32; brain_embed::VECTOR_DIM]) -> Vec<brain_core::StatementId> {
-        self.bridge
-            .read()
-            .search(vector, 16)
-            .expect("question-bridge search")
-            .into_iter()
-            .map(|(id, _slot, _sim)| id)
+        use brain_planner::executor::pools::{owner_statement, with_pool, Lane};
+        self.ctx
+            .executor
+            .stores
+            .sweep_targets()
+            .iter()
+            .flat_map(|store| {
+                with_pool(store, Lane::StatementQuestion, |pool| {
+                    pool.search(vector, 16, 64, |_| true)
+                        .into_iter()
+                        .filter(|(_, _, score)| *score > 0.5)
+                        .map(|(owner, _, _)| owner_statement(&owner))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect()
     }
 }

@@ -1,17 +1,11 @@
-//! `HnswIndex` — full-precision HNSW over memory embeddings.
+//! `HnswIndex` — full-precision in-RAM HNSW over one space's vectors.
 //!
-//! Stores the 1024-dim vectors directly in the graph under
-//! cosine distance. Mirrors [`crate::entity_hnsw::EntityHnswIndex`] and
-//! [`crate::statement_hnsw::StatementHnswIndex`].
-//!
-//! Pure HNSW is exact and fast up to ~10M vectors per shard, which is
-//! the operating range; search returns cosine similarity directly, so
-//! nothing has to re-rank its results. This is the only index path a
-//! search takes.
+//! Stores the vectors in the graph under cosine distance, so it is never
+//! written to disk: a space's persisted graph is structure only
+//! ([`crate::space_graph`]). Search returns cosine similarity directly, so
+//! nothing has to re-rank its results.
 //!
 //! **Single-writer:** `insert` takes `&mut self`.
-
-use std::path::Path;
 
 use brain_core::MemoryId;
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
@@ -49,12 +43,6 @@ pub enum HnswError {
 
     #[error("memory_id not found in id_map: {memory_id_bytes:?}")]
     MemoryIdNotFound { memory_id_bytes: [u8; 16] },
-
-    #[error("snapshot I/O: {0}")]
-    SnapshotIo(#[from] std::io::Error),
-
-    #[error("snapshot corrupt or incompatible: {0}")]
-    SnapshotCorrupt(String),
 }
 
 impl From<IdMapError> for HnswError {
@@ -300,33 +288,6 @@ impl HnswIndex {
         let requested = ef.unwrap_or_else(|| self.params.ef_search.max(derived));
         requested.max(k).min(self.params.ef_search_max)
     }
-
-    /// Dump the inner `hnsw_rs` graph to `<dir>/<basename>.hnsw.{graph,data}`.
-    /// Wraps [`hnsw_rs::api::AnnT::file_dump`]. Caller ensures `dir` exists.
-    pub fn file_dump(&self, dir: &Path, basename: &str) -> Result<String, HnswError> {
-        use hnsw_rs::api::AnnT;
-        self.inner
-            .file_dump(dir, basename)
-            .map_err(|e| HnswError::SnapshotIo(std::io::Error::other(format!("file_dump: {e}"))))
-    }
-
-    /// Rehydrate from persisted parts. Used by snapshot-load: the
-    /// `inner` Hnsw graph is reloaded via `hnsw_rs::HnswIo`, and the
-    /// id_map/tombstones are reconstructed from the wrapper body.
-    #[must_use]
-    pub fn from_persisted_parts(
-        params: IndexParams,
-        inner: Hnsw<'static, f32, DistCosine>,
-        id_map: IdMap,
-        tombstones: TombstoneBitmap,
-    ) -> Self {
-        Self {
-            inner,
-            params,
-            id_map,
-            tombstones,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +299,7 @@ mod tests {
     use super::*;
 
     /// Build a normalized 1024-dim vector with a single "1.0" peak at
-    /// index `seed % VECTOR_DIM`, matching the entity/statement HNSW
+    /// index `seed % VECTOR_DIM`, matching the entity/statement pool
     /// fixtures (BGE outputs are L2-normalised; one-hot approximates it).
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = [0.0; VECTOR_DIM];
@@ -379,7 +340,7 @@ mod tests {
 
     /// End-to-end scenario over the live `HnswIndex`: insert →
     /// contains → search returns it → tombstone excludes → tombstone
-    /// of an unknown id errors. Mirrors the entity/statement HNSW
+    /// of an unknown id errors. Mirrors the entity/statement pool
     /// matrix against `MemoryId`. (`HnswIndex` has no in-place
     /// `rebuild`; tombstone compaction happens via snapshot reload.)
     #[test]

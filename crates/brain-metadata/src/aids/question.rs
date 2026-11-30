@@ -107,10 +107,8 @@ pub fn statement_question_has_vectors(
 ///
 /// So this table CAN hold a point for a statement that is no longer current,
 /// in the window between a retirement and the cache write that follows it,
-/// and after a crash inside that window. Two things make that harmless, and
-/// both are load-bearing: the read path validates every bridge hit against
-/// the statement row, and the boot rebuild drops a row whose statement is
-/// gone or retired instead of inserting it.
+/// and after a crash inside that window. That is harmless because the read
+/// path validates every bridge hit against the statement row.
 pub fn statement_question_delete(
     wtxn: &AidWrite,
     statement_id: StatementId,
@@ -140,8 +138,8 @@ pub fn statement_question_delete(
 pub type StatementQuestionRebuildRow = (StatementId, Slot, [f32; VECTOR_DIM]);
 
 /// Iterate every stored question vector in key order, decoding each row's
-/// slot tag. The boot rebuild feeds these straight into a fresh
-/// `StatementQuestionHnswIndex` — no embedder, no templating.
+/// slot tag. A pool load feeds these straight into a fresh
+/// space's question-bridge pool — no embedder, no templating.
 pub fn statement_question_iter_all(
     rtxn: &AidRead,
 ) -> Result<Vec<StatementQuestionRebuildRow>, StatementQuestionOpError> {

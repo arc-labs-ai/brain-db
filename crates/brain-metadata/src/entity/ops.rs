@@ -1357,7 +1357,7 @@ pub type EntityRebuildRow = (EntityId, String, Option<[f32; VECTOR_DIM]>);
 
 /// Iterate every live entity, returning `(EntityId, rendered canonical
 /// name, Option<vector>)`. The startup rebuild uses this to drive the
-/// entity HNSW from durable vectors.
+/// entity pool from durable vectors.
 pub fn entity_iter_all_live_with_vectors(
     rtxn: &ReadTransaction,
     keys: &dyn EntityKeys,

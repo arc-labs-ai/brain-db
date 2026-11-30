@@ -937,9 +937,9 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
 /// redb wtxn opens.
 ///
 /// Phases this handles:
-/// - `Tombstone(Statement)`→ question-bridge mark_statement_tombstoned
-/// - `Supersede(Statement)`→ question-bridge mark_statement_tombstoned on the
-///   superseded id
+/// - `Tombstone(Statement)`→ the statement leaves its space's statement and
+///   question-bridge vectors
+/// - `Supersede(Statement)`→ the same, for the superseded id
 ///
 /// A memory write has no effect here. Its vector's durable home is the by-id
 /// `MEMORY_VECTORS_TABLE` row, and every memory probe reads a space's own
@@ -952,12 +952,8 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 target: TombstoneTarget::Statement(id),
                 ..
             } => {
-                // Tombstoning points a statement does not own is a no-op,
-                // so a repeated tombstone and a statement with no question
-                // vectors both succeed.
-                if let Some(index) = &writer.statement_question_index {
-                    index.write().mark_statement_tombstoned(*id);
-                }
+                // Retiring a statement that owns no vectors is a no-op, so a
+                // repeated tombstone succeeds.
                 retire_question_aids(writer, write.namespace, write.space_id, *id);
             }
             Phase::Supersede {
@@ -968,9 +964,6 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 // being a probe target. Only the superseded row is retired:
                 // the replacement generates its own question points through
                 // the embed queue and must stay probeable.
-                if let Some(index) = &writer.statement_question_index {
-                    index.write().mark_statement_tombstoned(*old);
-                }
                 retire_question_aids(writer, write.namespace, write.space_id, *old);
             }
             _ => {}
@@ -979,7 +972,8 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
     Ok(())
 }
 
-/// Drop a retired statement's question-bridge aid rows from `aids.cache`.
+/// Drop a retired statement's embedding and question-bridge rows from its
+/// space's `aids.cache` and loaded pools.
 ///
 /// Here, and not in `brain_metadata`'s tombstone and supersede functions,
 /// because the aid vectors are rows in a SEPARATE FILE (§2) and those
@@ -996,7 +990,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
 /// it as a probe target. The reverse order — dropping the aid before the row
 /// store commits — would lose aids for statements that survive, which costs
 /// ranking for no gain.
-fn retire_question_aids(
+pub(super) fn retire_question_aids(
     writer: &RealWriterHandle,
     namespace: brain_core::NamespaceId,
     space: brain_core::SpaceId,
@@ -1005,17 +999,7 @@ fn retire_question_aids(
     let Ok(store) = writer.store_for(namespace, space) else {
         return;
     };
-    let Some(aids) = store.aids() else {
-        return;
-    };
-    let outcome = (|| -> Result<usize, String> {
-        let wtxn = aids.write_txn().map_err(|e| e.to_string())?;
-        let removed = brain_metadata::statement_question_delete(&wtxn, statement)
-            .map_err(|e| e.to_string())?;
-        wtxn.commit().map_err(|e| e.to_string())?;
-        Ok(removed)
-    })();
-    match outcome {
+    match brain_planner::executor::pools::retire_statement(&store, statement) {
         Ok(removed) if removed > 0 => tracing::debug!(
             target: "brain_ops::writer",
             statement = ?statement,
@@ -1028,7 +1012,7 @@ fn retire_question_aids(
             statement = ?statement,
             error,
             "a retired statement's aid rows could not be dropped; the read path \
-             filters them and the next boot rebuild drops them",
+             validates every hit against the statement row, so none is served",
         ),
     }
 }
@@ -1390,13 +1374,12 @@ mod tests {
         StatementValue, SubjectRef,
     };
     use brain_embed::VECTOR_DIM;
-    use brain_index::statement_question_hnsw::{
-        statement_question_default_params, StatementQuestionHnswIndex,
-    };
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
+    use brain_planner::executor::pools::{
+        owner_statement, tag_slot, update_if_loaded, with_pool, Lane,
+    };
     use brain_planner::SharedMetadataDb;
-    use parking_lot::RwLock;
 
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -1423,23 +1406,56 @@ mod tests {
         Some(row.value().is_active())
     }
 
-    /// Writer wired to a live question-bridge pool, with the pool handle
-    /// returned so a test can insert points and run real searches
-    /// against it.
-    fn build_writer_with_question_bridge() -> (
-        TempDir,
-        RealWriterHandle,
-        Arc<RwLock<StatementQuestionHnswIndex>>,
-    ) {
+    /// One space's question-bridge pool, as a test inserts into and searches
+    /// it. The writes a test submits name `space`.
+    struct Bridge {
+        space: SpaceId,
+        store: SharedMetadataDb,
+    }
+
+    impl Bridge {
+        fn insert(&self, id: StatementId, slot: Slot, vector: &[f32; VECTOR_DIM]) {
+            with_pool(&self.store, Lane::StatementQuestion, |_| ());
+            update_if_loaded(&self.store, Lane::StatementQuestion, |pool| {
+                pool.insert(id.to_bytes(), slot.as_u8(), vector);
+            });
+        }
+
+        fn search(
+            &self,
+            vector: &[f32; VECTOR_DIM],
+            k: usize,
+        ) -> Result<Vec<(StatementId, Slot, f32)>, std::convert::Infallible> {
+            Ok(with_pool(&self.store, Lane::StatementQuestion, |pool| {
+                pool.search(vector, k, 64, |_| true)
+                    .into_iter()
+                    .map(|(owner, tag, score)| (owner_statement(&owner), tag_slot(tag), score))
+                    .collect()
+            }))
+        }
+
+        /// Live points the pool holds.
+        fn len(&self) -> usize {
+            with_pool(&self.store, Lane::StatementQuestion, |pool| pool.len())
+        }
+
+        fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+    }
+
+    /// Writer over one space, with that space's question-bridge pool returned
+    /// so a test can insert points and run real searches against it.
+    fn build_writer_with_question_bridge() -> (TempDir, RealWriterHandle, Bridge) {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let mut writer = RealWriterHandle::for_tests(metadata);
-        let bridge = Arc::new(RwLock::new(
-            StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
-        ));
-        writer.set_statement_question_index(Arc::clone(&bridge));
-        (dir, writer, bridge)
+        let writer = RealWriterHandle::for_tests(metadata);
+        let space = SpaceId::new();
+        let store = writer
+            .store_for(brain_core::NamespaceId::SYSTEM, space)
+            .expect("caller space store must open");
+        (dir, writer, Bridge { space, store })
     }
 
     /// Create a statement row through the unified write path, in `space`,
@@ -1496,18 +1512,18 @@ mod tests {
     #[tokio::test]
     async fn submit_tombstone_statement_evicts_its_question_points() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let dead = upsert_statement(&writer, space, "dead").await;
         let live = upsert_statement(&writer, space, "live").await;
         let vector = one_hot(0);
         {
-            let mut index = bridge.write();
+            let index = &bridge;
             for slot in [Slot::Object, Slot::Subject] {
                 index.insert(dead, slot, &vector);
                 index.insert(live, slot, &vector);
             }
         }
-        let before = bridge.read().search(&vector, 8).unwrap();
+        let before = bridge.search(&vector, 8).unwrap();
         assert!(
             before.iter().any(|(id, _, _)| *id == dead),
             "both statements must be returned before tombstoning"
@@ -1528,7 +1544,7 @@ mod tests {
             ))
             .await
             .expect("statement tombstone must succeed");
-        let after = bridge.read().search(&vector, 8).unwrap();
+        let after = bridge.search(&vector, 8).unwrap();
         assert!(
             after.iter().all(|(id, _, _)| *id != dead),
             "no returned triple may name the tombstoned statement with no rebuild in between"
@@ -1538,25 +1554,20 @@ mod tests {
             "the surviving statement must still be returned"
         );
         assert_eq!(
-            bridge.read().tombstone_count(),
+            bridge.len(),
             2,
-            "both question points owned by the dead statement must be tombstoned"
-        );
-        assert_eq!(
-            bridge.read().len(),
-            4,
-            "tombstoned question points must remain in the graph"
+            "both question points owned by the dead statement leave the pool; the survivor's stay"
         );
     }
 
     #[tokio::test]
     async fn submit_tombstone_statement_eviction_is_idempotent() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let dead = upsert_statement(&writer, space, "dead").await;
         let vector = one_hot(0);
         {
-            let mut index = bridge.write();
+            let index = &bridge;
             index.insert(dead, Slot::Object, &vector);
             index.insert(dead, Slot::Subject, &vector);
         }
@@ -1574,13 +1585,12 @@ mod tests {
                 .await
                 .expect("repeated statement tombstone must succeed");
         }
-        assert_eq!(
-            bridge.read().tombstone_count(),
-            2,
-            "a repeated statement tombstone must not increase the tombstone count"
+        assert!(
+            bridge.is_empty(),
+            "a repeated statement tombstone leaves the retired points retired"
         );
         assert!(
-            bridge.read().search(&vector, 8).unwrap().is_empty(),
+            bridge.search(&vector, 8).unwrap().is_empty(),
             "a tombstoned statement must not be returned after repeated eviction"
         );
     }
@@ -1588,7 +1598,7 @@ mod tests {
     #[tokio::test]
     async fn submit_tombstone_statement_without_question_points_succeeds() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let statement = upsert_statement(&writer, space, "no points").await;
         let ack = writer
             .submit(Write::single(
@@ -1606,13 +1616,8 @@ mod tests {
             matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }),
             "a statement tombstone must return a Tombstoned phase ack"
         );
-        assert_eq!(
-            bridge.read().tombstone_count(),
-            0,
-            "a statement with no question points must not create tombstones"
-        );
         assert!(
-            bridge.read().is_empty(),
+            bridge.is_empty(),
             "a statement with no question points must leave the bridge empty"
         );
     }
@@ -1655,18 +1660,18 @@ mod tests {
     #[tokio::test]
     async fn submit_supersede_statement_evicts_the_superseded_question_points() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let old = upsert_statement(&writer, space, "old").await;
         let live = upsert_statement(&writer, space, "live").await;
         let vector = one_hot(0);
         {
-            let mut index = bridge.write();
+            let index = &bridge;
             for slot in [Slot::Object, Slot::Subject] {
                 index.insert(old, slot, &vector);
                 index.insert(live, slot, &vector);
             }
         }
-        let before = bridge.read().search(&vector, 8).unwrap();
+        let before = bridge.search(&vector, 8).unwrap();
         assert!(
             before.iter().any(|(id, _, _)| *id == old),
             "the statement about to be superseded must be returned before the supersede"
@@ -1676,7 +1681,7 @@ mod tests {
             .submit(Write::single(WriteId::new(), space, phase))
             .await
             .expect("statement supersede must succeed");
-        let after = bridge.read().search(&vector, 8).unwrap();
+        let after = bridge.search(&vector, 8).unwrap();
         assert!(
             after.iter().all(|(id, _, _)| *id != old),
             "no returned triple may name the superseded statement with no rebuild in between"
@@ -1686,21 +1691,16 @@ mod tests {
             "a statement sharing the superseded row's question vector must still be returned"
         );
         assert_eq!(
-            bridge.read().tombstone_count(),
+            bridge.len(),
             2,
-            "both question points owned by the superseded statement must be tombstoned"
-        );
-        assert_eq!(
-            bridge.read().len(),
-            4,
-            "tombstoned question points must remain in the graph"
+            "both question points owned by the superseded statement leave the pool; the survivor's stay"
         );
     }
 
     #[tokio::test]
     async fn submit_supersede_statement_leaves_the_replacement_probeable() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let old = upsert_statement(&writer, space, "old").await;
         let vector = one_hot(0);
         // Both ids own a point before the supersede, so which one the write
@@ -1708,7 +1708,7 @@ mod tests {
         // both — would drop it from the search below.
         let (phase, new_id) = supersede_phase_for(&writer, space, old, "new");
         {
-            let mut index = bridge.write();
+            let index = &bridge;
             index.insert(old, Slot::Object, &vector);
             index.insert(new_id, Slot::Object, &vector);
         }
@@ -1716,7 +1716,7 @@ mod tests {
             .submit(Write::single(WriteId::new(), space, phase))
             .await
             .expect("statement supersede must succeed");
-        let found = bridge.read().search(&vector, 8).unwrap();
+        let found = bridge.search(&vector, 8).unwrap();
         assert!(
             found.iter().any(|(id, _, _)| *id == new_id),
             "the replacement statement must stay probeable after the supersede"
@@ -1726,21 +1726,16 @@ mod tests {
             "the superseded statement must not be returned after the supersede"
         );
         assert_eq!(
-            bridge.read().tombstone_count(),
+            bridge.len(),
             1,
-            "exactly one question point — the superseded row's — may be tombstoned"
-        );
-        assert_eq!(
-            bridge.read().len(),
-            2,
-            "tombstoned question points must remain in the graph"
+            "exactly one question point — the superseded row's — leaves the pool"
         );
     }
 
     #[tokio::test]
     async fn submit_supersede_statement_without_question_points_succeeds() {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
-        let space = SpaceId::new();
+        let space = bridge.space;
         let old = upsert_statement(&writer, space, "old").await;
         let (phase, _new_id) = supersede_phase_for(&writer, space, old, "new");
         let ack = writer
@@ -1754,13 +1749,8 @@ mod tests {
             ),
             "a statement supersede must return a Superseded phase ack naming the old statement"
         );
-        assert_eq!(
-            bridge.read().tombstone_count(),
-            0,
-            "a superseded statement with no question points must not create tombstones"
-        );
         assert!(
-            bridge.read().is_empty(),
+            bridge.is_empty(),
             "a superseded statement with no question points must leave the bridge empty"
         );
     }
