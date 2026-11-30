@@ -198,6 +198,9 @@ uuid = { version = "1.7", features = ["v5", "v7", "serde"] }
 
 # Errors
 thiserror = "1"
+# Columnar export for the operator plane (§11a): the archive of Offloaded
+# spaces. Low-level column API only: no arrow, no compression codecs.
+parquet = { version = "60.2", default-features = false }
 anyhow = "1"
 
 # Syscalls (mmap/mremap/munmap/fallocate/msync/madvise — used by brain-storage).

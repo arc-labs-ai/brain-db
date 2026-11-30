@@ -586,36 +586,44 @@ impl SnapshotSource for ShardSnapshotSource {
                         store,
                     ));
                 }
-                // Offloaded spaces: `namespace_spaces` skips them because
-                // they do not open, so their archive is found by path.
-                for (_, ord) in ordinals {
-                    let shard_root = self
-                        .metadata_path
+                // Offloaded spaces: their rows are in the archive store, not
+                // in a store `namespace_spaces` opens. Each object of their
+                // partition is bundled at `archive/<key>`, where restore puts
+                // it back into the archive store.
+                let archive = crate::archive::shard_archive(
+                    self.metadata_path
                         .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    let archived = brain_storage::SpacePaths::at(shard_root, namespace, ord)
-                        .archived_rows_db();
-                    if !archived.exists() {
-                        continue;
-                    }
-                    let rel = space_rel(
-                        namespace,
-                        ord,
-                        &format!(
-                            "{}/{}",
-                            brain_storage::layout::ARCHIVE_DIR,
-                            brain_storage::ROWS_DB_FILE
-                        ),
-                    );
-                    let dst = dir.join(&rel);
-                    if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            SnapshotSourceError::Failed(format!("mkdir {}: {e}", parent.display()))
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                );
+                for (_, ord) in ordinals {
+                    let prefix = crate::archive::partition(namespace.raw(), ord);
+                    let keys = crate::archive::ArchiveStore::list(archive.as_ref(), &prefix)
+                        .map_err(|e| {
+                            SnapshotSourceError::Failed(format!("list archive {prefix}: {e}"))
                         })?;
+                    for key in keys {
+                        let bytes = crate::archive::ArchiveStore::get(archive.as_ref(), &key)
+                            .map_err(|e| {
+                                SnapshotSourceError::Failed(format!("read archive {key}: {e}"))
+                            })?
+                            .ok_or_else(|| {
+                                SnapshotSourceError::Failed(format!("archive {key} vanished"))
+                            })?;
+                        let rel = format!("{}/{key}", crate::archive::ARCHIVE_DIR);
+                        let dst = dir.join(&rel);
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                SnapshotSourceError::Failed(format!(
+                                    "mkdir {}: {e}",
+                                    parent.display()
+                                ))
+                            })?;
+                        }
+                        std::fs::write(&dst, bytes).map_err(|e| {
+                            SnapshotSourceError::Failed(format!("write {rel}: {e}"))
+                        })?;
+                        store_rel_paths.push(rel);
                     }
-                    brain_storage::reflink_or_copy(&archived, &dst)
-                        .map_err(|e| SnapshotSourceError::Failed(format!("reflink {rel}: {e}")))?;
-                    store_rel_paths.push(rel);
                 }
                 for (rel, store) in copies {
                     let dst = dir.join(&rel);

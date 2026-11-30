@@ -69,10 +69,10 @@ pub const KB_SPACE_ORD: SpaceOrd = 0;
 /// as a space, under the reserved ordinal.
 pub const KB_DIR: &str = "kb";
 
-/// `archive/` — a space's archived rows (§2): its authoritative row store
-/// while the space is Offloaded. Ciphertext under the same data keys, not
-/// indexed, and restored by moving it back.
-pub const ARCHIVE_DIR: &str = "archive";
+/// `offloaded` — the marker an Offloaded space leaves in its directory once
+/// its rows are in the archive store (§8c, §11a) and before its `rows.redb`
+/// is removed. A space with the marker and no row store never opens in place.
+pub const OFFLOADED_MARKER: &str = "offloaded";
 
 /// `lexical/` — a space's two BM25 indexes (architecture §2).
 pub const LEXICAL_DIR: &str = "lexical";
@@ -319,16 +319,10 @@ impl SpacePaths {
         self.root.join(AIDS_CACHE_FILE)
     }
 
-    /// The space's `archive/` directory.
+    /// The marker an Offloaded space leaves once its rows are archived.
     #[must_use]
-    pub fn archive(&self) -> PathBuf {
-        self.root.join(ARCHIVE_DIR)
-    }
-
-    /// Where an Offloaded space's row store lies: `archive/rows.redb`.
-    #[must_use]
-    pub fn archived_rows_db(&self) -> PathBuf {
-        self.archive().join(ROWS_DB_FILE)
+    pub fn offloaded_marker(&self) -> PathBuf {
+        self.root.join(OFFLOADED_MARKER)
     }
 
     /// The space's memory graph, `graph.hnsw` (ids and adjacency only).

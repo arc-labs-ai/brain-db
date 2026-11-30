@@ -208,12 +208,18 @@ pub fn restore_snapshot(
     // tree: a space created after the snapshot must not survive a restore to
     // a point before it existed. Derived files under it (lexical indexes,
     // aids) are rebuilt or refilled from the restored rows.
-    let ns_root = paths.ns_root();
-    if ns_root.exists() {
-        std::fs::remove_dir_all(&ns_root).map_err(|source| RestoreError::Place {
-            file: "ns/".to_string(),
-            source,
-        })?;
+    // The tenant stores and the archive of Offloaded spaces are both part of
+    // the point-in-time state (I2), so both are replaced, never merged.
+    for (dir, file) in [
+        (paths.ns_root(), "ns/"),
+        (target_root.join(crate::archive::ARCHIVE_DIR), "archive/"),
+    ] {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|source| RestoreError::Place {
+                file: file.to_string(),
+                source,
+            })?;
+        }
     }
     let mut quarantined: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (rel, digest) in &manifest.files {
@@ -238,6 +244,15 @@ pub fn restore_snapshot(
             if space_of(rel).is_some_and(|space| quarantined.contains(&space)) {
                 continue;
             }
+            let dst = target_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| RestoreError::Place {
+                    file: rel.clone(),
+                    source,
+                })?;
+            }
+            dst
+        } else if rel.starts_with("archive/") {
             let dst = target_root.join(rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|source| RestoreError::Place {
@@ -306,9 +321,16 @@ mod tests {
         std::fs::write(dir.join("arena.bin"), b"arena-bytes").unwrap();
         std::fs::write(dir.join("metadata.redb"), b"redb-bytes").unwrap();
         std::fs::write(dir.join("wal/0000000000.wal"), b"wal-seg-0").unwrap();
+        std::fs::create_dir_all(dir.join("archive/ns=1/space=2")).unwrap();
+        std::fs::write(dir.join("archive/ns=1/space=2/_SUCCESS"), b"archived").unwrap();
 
         let mut files = BTreeMap::new();
-        for rel in ["arena.bin", "metadata.redb", "wal/0000000000.wal"] {
+        for rel in [
+            "arena.bin",
+            "metadata.redb",
+            "wal/0000000000.wal",
+            "archive/ns=1/space=2/_SUCCESS",
+        ] {
             let p = dir.join(rel);
             files.insert(
                 rel.to_string(),
@@ -378,6 +400,9 @@ mod tests {
         brain_storage::ensure_dirs(&target).unwrap();
         // Pre-existing stale WAL segment that must be cleared.
         std::fs::write(target.join("wal/0000000009.wal"), b"stale").unwrap();
+        // And an archive partition the snapshot does not hold.
+        std::fs::create_dir_all(target.join("archive/ns=1/space=9")).unwrap();
+        std::fs::write(target.join("archive/ns=1/space=9/_SUCCESS"), b"stale").unwrap();
 
         let report = restore_snapshot(&snap, &target, uuid).expect("restore");
         assert_eq!(report.snapshot_lsn, 123);
@@ -394,6 +419,15 @@ mod tests {
         assert!(
             !target.join("wal/0000000009.wal").exists(),
             "stale WAL segment must be removed"
+        );
+        assert_eq!(
+            std::fs::read(target.join("archive/ns=1/space=2/_SUCCESS")).unwrap(),
+            b"archived",
+            "the snapshot's archive is placed back"
+        );
+        assert!(
+            !target.join("archive/ns=1/space=9").exists(),
+            "an archive partition the snapshot does not hold is not kept"
         );
     }
 

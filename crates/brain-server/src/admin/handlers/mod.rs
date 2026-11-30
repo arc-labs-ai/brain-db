@@ -25,5 +25,6 @@ pub mod schema;
 pub mod shard;
 pub mod snapshot;
 pub mod space;
+pub mod space_archive;
 pub mod space_residency;
 pub mod worker;

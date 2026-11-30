@@ -370,7 +370,7 @@ mod tests {
         fn clustered(i: u64) -> [f32; VECTOR_DIM] {
             let mut c = 1 + (i % 64);
             let mut n = 10_000 + i;
-            let mut step = |s: &mut u64| {
+            let step = |s: &mut u64| {
                 *s = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
                 *s ^= *s << 13;
                 *s ^= *s >> 7;
@@ -388,7 +388,8 @@ mod tests {
         const Q: u64 = 60;
         for n in [500u64, 1_000, 2_000, 5_000, 10_000, 20_000, 40_000, 80_000] {
             let rows: Vec<[f32; VECTOR_DIM]> = (1..=n).map(clustered).collect();
-            let queries: Vec<[f32; VECTOR_DIM]> = (0..Q).map(|i| clustered(9_000_000 + i)).collect();
+            let queries: Vec<[f32; VECTOR_DIM]> =
+                (0..Q).map(|i| clustered(9_000_000 + i)).collect();
             let truth: Vec<Vec<u64>> = queries
                 .iter()
                 .map(|q| {
@@ -401,7 +402,7 @@ mod tests {
                     s.into_iter().take(10).map(|(_, i)| i).collect()
                 })
                 .collect();
-            let mut report = |label: &str, f: &mut dyn FnMut(&[f32; VECTOR_DIM]) -> Vec<u64>| {
+            let report = |label: &str, f: &mut dyn FnMut(&[f32; VECTOR_DIM]) -> Vec<u64>| {
                 let mut lat = Vec::new();
                 let mut hit = 0;
                 for (q, t) in queries.iter().zip(&truth) {
@@ -435,7 +436,10 @@ mod tests {
                     .zip(&norms)
                     .enumerate()
                     .map(|(i, (v, vn))| {
-                        (q.iter().zip(v).map(|(a, b)| a * b).sum::<f32>() / (qn * vn), i as u64 + 1)
+                        (
+                            q.iter().zip(v).map(|(a, b)| a * b).sum::<f32>() / (qn * vn),
+                            i as u64 + 1,
+                        )
                     })
                     .collect();
                 s.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -461,10 +465,18 @@ mod tests {
             while graphed.warm(1 << 20, IndexParams::default_v1()) > 0 {}
             let owner_id = |o: [u8; 16]| u128::from_be_bytes(o) as u64;
             report("pool exact", &mut |q| {
-                exact.search(q, 10, 64, |_| true).into_iter().map(|h| owner_id(h.0)).collect()
+                exact
+                    .search(q, 10, 64, |_| true)
+                    .into_iter()
+                    .map(|h| owner_id(h.0))
+                    .collect()
             });
             report("pool graph", &mut |q| {
-                graphed.search(q, 10, 64, |_| true).into_iter().map(|h| owner_id(h.0)).collect()
+                graphed
+                    .search(q, 10, 64, |_| true)
+                    .into_iter()
+                    .map(|h| owner_id(h.0))
+                    .collect()
             });
         }
     }

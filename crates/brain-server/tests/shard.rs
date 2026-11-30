@@ -629,6 +629,11 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
     )
     .expect("spawn");
     let space_dir = shard_dir.join(format!("ns/{}/1", namespace.raw()));
+    let partition = shard_dir.join(format!("archive/ns={}/space=1", namespace.raw()));
+    let before = brain_metadata::tables::raw_rows::dump(
+        &redb::Database::open(space_dir.join("rows.redb")).unwrap(),
+    )
+    .unwrap();
 
     assert!(
         handle
@@ -649,8 +654,29 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
             .expect("offload"),
         SpaceActivity::Offloaded
     );
-    assert!(space_dir.join("archive/rows.redb").exists());
+    assert!(partition.join("part-00000.parquet").exists());
+    assert!(
+        partition.join("_SUCCESS").exists(),
+        "a complete archive is marked"
+    );
     assert!(!space_dir.join("rows.redb").exists());
+    assert!(space_dir
+        .join(brain_storage::layout::OFFLOADED_MARKER)
+        .exists());
+
+    // Queryable in place, without restoring the space.
+    let rows = handle
+        .read_archive(namespace, inactive, None, usize::MAX)
+        .await
+        .expect("read in place");
+    assert_eq!(rows.len(), before.len());
+    assert!(
+        handle
+            .read_archive(namespace, active, None, 1)
+            .await
+            .is_err(),
+        "only an Offloaded space is read from the archive"
+    );
     assert!(
         handle
             .space_residency(namespace, inactive, true)
@@ -666,9 +692,9 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
     let bundle = shard_dir.join("snapshots").join(format!("{snap_id:020}"));
     assert!(
         bundle
-            .join(format!("ns/{}/1/archive/rows.redb", namespace.raw()))
+            .join(format!("archive/ns={}/space=1/_SUCCESS", namespace.raw()))
             .exists(),
-        "an Offloaded space's archived rows are in the snapshot"
+        "an Offloaded space's archive is in the snapshot"
     );
     assert!(
         bundle
@@ -684,6 +710,63 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
         SpaceActivity::Inactive
     );
     assert!(space_dir.join("rows.redb").exists());
+    assert!(
+        !partition.exists(),
+        "the archive goes once the rows are back"
+    );
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .expect("blocking join")
+        .expect("join");
+
+    // Every table, byte for byte.
+    let after = brain_metadata::tables::raw_rows::dump(
+        &redb::Database::open(space_dir.join("rows.redb")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after, before);
+}
+
+/// An offload that stopped after its archive was written but before the rows
+/// were deleted: the space is recorded Offloaded and both copies exist.
+/// Restore keeps the rows in place, which are authoritative, and drops the
+/// archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_finishes_an_offload_that_stopped_before_deleting_the_rows() {
+    use brain_metadata::tables::space::SpaceActivity;
+    let dir = TempDir::new().unwrap();
+    let namespace = register_tenant(dir.path());
+    let shard_dir = dir.path().join("0");
+    let space = [9u8; 16];
+    seed_space_states(&shard_dir, namespace, &[(space, SpaceActivity::Offloaded)]);
+    let space_dir = shard_dir.join(format!("ns/{}/1", namespace.raw()));
+    let archive = brain_server::archive::shard_archive(&shard_dir);
+    brain_server::archive::export_space(
+        archive.as_ref(),
+        namespace.raw(),
+        1,
+        &space_dir.join("rows.redb"),
+    )
+    .expect("export");
+    let (handle, joiner) = spawn_shard(
+        0,
+        ShardSpawnConfig::new(dir.path(), stub()).with_fixture_key_sources(),
+    )
+    .expect("spawn");
+
+    assert_eq!(
+        handle
+            .space_residency(namespace, space, false)
+            .await
+            .expect("restore"),
+        SpaceActivity::Inactive
+    );
+    assert!(space_dir.join("rows.redb").exists());
+    assert!(!shard_dir
+        .join(format!("archive/ns={}/space=1", namespace.raw()))
+        .exists());
 
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())

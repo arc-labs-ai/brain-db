@@ -46,6 +46,7 @@ opentelemetry-otlp.workspace = true
 opentelemetry-semantic-conventions.workspace = true
 tracing-opentelemetry.workspace = true
 uuid.workspace = true
+parquet.workspace = true
 
 # Glommio + the brain-* crates that pull Linux-only deps (io_uring, mmap,
 # candle, redb) live behind the target gate. The shard module is cfg-gated

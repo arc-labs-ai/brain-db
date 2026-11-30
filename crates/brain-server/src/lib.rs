@@ -9,6 +9,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod admin;
+#[cfg(target_os = "linux")]
+pub mod archive;
 pub mod bootstrap;
 pub mod config;
 #[cfg(target_os = "linux")]

@@ -38,14 +38,6 @@ struct NamespaceStore {
     receipt_path: PathBuf,
 }
 
-impl NamespaceStore {
-    fn space(&self, space: [u8; 16]) -> Result<Arc<MetadataDb>, EraseError> {
-        self.stores
-            .space(self.id, space)
-            .map_err(|e| failed("space store", e))
-    }
-}
-
 /// Keep the per-space phase 2 marker eviction reads (§8c) in step with a
 /// receipt: a phase 1 receipt pins every space it reached, and its phase 2
 /// completion releases them.
@@ -286,7 +278,35 @@ impl SubjectEraser for StoreSubjectEraser {
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
         // the subject's key for every space in the namespace.
-        let space_db = store.space(space)?;
+        let space_db = match store.stores.space(store.id, space) {
+            Ok(db) => db,
+            // An Offloaded space's rows are in the archive store (§8c), and
+            // its payloads there are ciphertext under the data key destroyed
+            // here — destroying it reaches the archive without a rewrite
+            // (§11a). There is no live store to sweep; the archive's
+            // plaintext scope columns are the receipt's registered
+            // not-reached class for the Offloaded archive.
+            Err(brain_metadata::MetadataDbError::Offloaded(_)) => {
+                let scope = RowScope::from_bytes(store.id.raw(), space);
+                let rtxn = store.db.read_txn().map_err(|e| failed("hold read", e))?;
+                if let Some(hold) =
+                    brain_metadata::legal_hold::legal_holds_covering(&rtxn, scope, subject)
+                        .map_err(|e| failed("hold read", e))?
+                        .into_iter()
+                        .next()
+                {
+                    return Err(EraseError::Held(hold));
+                }
+                let destruction = keys
+                    .destroy_subject(&signer, subject, at_unix_ms)
+                    .map_err(|e| failed("phase 1 key destruction", e))?;
+                return Ok(Phase1Report {
+                    destruction,
+                    live_store: LiveStoreReport::default(),
+                });
+            }
+            Err(e) => return Err(failed("space store", e)),
+        };
         subject_erase_phase1_in(
             &store.db,
             &space_db,
@@ -313,7 +333,14 @@ impl SubjectEraser for StoreSubjectEraser {
             .keys()?
             .erasure_keys(store.shard, store.id)
             .map_err(|e| failed("keystore", e))?;
-        let space_db = store.space(space)?;
+        let space_db = match store.stores.space(store.id, space) {
+            Ok(db) => db,
+            // Nothing live to sweep: the rows are archived (see `phase1`).
+            Err(brain_metadata::MetadataDbError::Offloaded(_)) => {
+                return Ok(LiveStoreReport::default())
+            }
+            Err(e) => return Err(failed("space store", e)),
+        };
         let wtxn = space_db
             .write_txn()
             .map_err(|e| failed("live-store transaction", e))?;

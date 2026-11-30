@@ -36,6 +36,7 @@ pub mod merge_review_queue;
 pub mod namespace;
 pub mod next_lsn;
 pub mod predicate;
+pub mod raw_rows;
 pub mod relation;
 pub mod relation_type;
 pub mod residency;

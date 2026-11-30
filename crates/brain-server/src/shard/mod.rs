@@ -237,6 +237,15 @@ pub(crate) enum ShardRequest {
         offload: bool,
         reply_tx: Sender<Result<brain_metadata::tables::space::SpaceActivity, String>>,
     },
+    /// Read an Offloaded space's archive in place (admin
+    /// `GET /v1/space-archive`), without restoring it.
+    ReadArchive {
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        table: Option<String>,
+        limit: usize,
+        reply_tx: Sender<Result<Vec<crate::archive::ArchivedRow>, String>>,
+    },
     /// Sample the shard's on-disk storage footprint. Used by the
     /// admin `/metrics` path to emit `brain_wal_*`,
     /// `brain_metadata_size_bytes`, and `brain_arena_*` families. The
@@ -1786,6 +1795,37 @@ impl ShardHandle {
             .map_err(ShardError::Snapshot)
     }
 
+    /// Read up to `limit` rows of an Offloaded space's archive, of `table`
+    /// when one is named, without restoring the space.
+    ///
+    /// # Errors
+    /// The shard is gone, the space is not Offloaded, or the archive is
+    /// incomplete or fails its check.
+    pub async fn read_archive(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        table: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<crate::archive::ArchivedRow>, ShardError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ShardRequest::ReadArchive {
+                namespace,
+                space,
+                table,
+                limit,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?
+            .map_err(ShardError::Snapshot)
+    }
+
     /// Dispatch a fully-decoded wire request through the shard's
     /// `OpsContext`. Returns the wire `ResponseBody` (variant chosen by
     /// `brain_ops::dispatch`). The frame-dispatcher's
@@ -2605,13 +2645,52 @@ impl Shard {
     /// evicted first, so `Active → Offloaded` is refused like the doc's
     /// diagonal. It records the space Offloaded, then drops the space's
     /// keyword indexes (plaintext terms, derived) inside the indexers'
-    /// quiesce, then archives the row store and drops the droppable caches.
-    /// Recording first is what makes a crash safe: an Offloaded space never
-    /// opens in place, and restore finishes whichever half was done.
+    /// quiesce, then exports every row of the row store to the shard's
+    /// archive store as Parquet (`crate::archive`), reads it back and marks
+    /// it complete, and only then deletes the row store and the droppable
+    /// caches. Recording first is what makes a crash safe: an Offloaded space
+    /// never opens in place, and restore finishes whichever half was done.
     ///
-    /// Restore refuses anything but an Offloaded space. It moves the rows
-    /// back, rebuilds the keyword indexes from them, and records the space
-    /// Inactive; the next read activates it.
+    /// Restore refuses anything but an Offloaded space. It writes the rows
+    /// back from the archive (or keeps them, if an offload stopped before
+    /// deleting them), rebuilds the keyword indexes, records the space
+    /// Inactive, and deletes the archive partition; the next read activates
+    /// it.
+    /// An Offloaded space's archived rows, read in place.
+    fn read_archive(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: [u8; 16],
+        table: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::archive::ArchivedRow>, String> {
+        let stores = &self.ops.executor.stores;
+        let ns_db = stores.namespace(namespace).map_err(|e| e.to_string())?;
+        let rtxn = ns_db.read_txn().map_err(|e| e.to_string())?;
+        let activity = brain_metadata::space_get(&rtxn, namespace.raw(), space)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "unknown space".to_owned())?
+            .activity;
+        if activity != brain_metadata::tables::space::SpaceActivity::Offloaded {
+            return Err(format!(
+                "the space is {activity:?}, not Offloaded: refused (read it through the space)"
+            ));
+        }
+        let ord = ns_db
+            .space_ordinals(namespace.raw())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|(id, ord)| (id == space).then_some(ord))
+            .ok_or_else(|| "unknown space".to_owned())?;
+        crate::archive::read_space(
+            crate::archive::shard_archive(&self.shard_root).as_ref(),
+            namespace.raw(),
+            ord,
+            table,
+            limit,
+        )
+    }
+
     async fn do_space_residency(
         &self,
         namespace: brain_core::NamespaceId,
@@ -2684,12 +2763,19 @@ impl Shard {
                 },
             )
             .await?;
+            let archive = crate::archive::shard_archive(&self.shard_root);
             stores
-                .archive_space(namespace, space)
+                .archive_space(namespace, space, |rows| {
+                    crate::archive::export_space(archive.as_ref(), namespace.raw(), ord, rows)
+                        .map(|_| ())
+                })
                 .map_err(|e| e.to_string())?;
         } else {
+            let archive = crate::archive::shard_archive(&self.shard_root);
             stores
-                .unarchive_space(namespace, space)
+                .unarchive_space(namespace, space, |dest| {
+                    crate::archive::import_space(archive.as_ref(), namespace.raw(), ord, dest)
+                })
                 .map_err(|e| e.to_string())?;
             let store = stores.space(namespace, space).map_err(|e| e.to_string())?;
             let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&self.tantivy_dir);
@@ -2720,6 +2806,18 @@ impl Shard {
             )
             .await?;
             set_activity(to)?;
+            // The rows are back and authoritative; the archive is no longer
+            // the space's copy. A failure here leaves a stale partition the
+            // next offload replaces, never one a read trusts.
+            if let Err(error) = crate::archive::drop_space(archive.as_ref(), namespace.raw(), ord) {
+                tracing::warn!(
+                    shard_id = self.shard_id,
+                    namespace = namespace.raw(),
+                    ord,
+                    %error,
+                    "a restored space's archive partition was not deleted",
+                );
+            }
         }
         Ok(to)
     }
@@ -5694,6 +5792,21 @@ async fn shard_main_loop(mut shard: Shard, rx: Receiver<ShardRequest>, max_in_fl
                     warn!(
                         shard_id = shard.shard_id,
                         "DropSpaceDerived reply dropped (caller gone)"
+                    );
+                }
+            }
+            ShardRequest::ReadArchive {
+                namespace,
+                space,
+                table,
+                limit,
+                reply_tx,
+            } => {
+                let result = shard.read_archive(namespace, space, table.as_deref(), limit);
+                if reply_tx.send_async(result).await.is_err() {
+                    warn!(
+                        shard_id = shard.shard_id,
+                        "ReadArchive reply dropped (caller gone)"
                     );
                 }
             }
