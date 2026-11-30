@@ -38,6 +38,14 @@ pub trait ClassifierModel: Send + Sync {
         Ok(out)
     }
 
+    /// The largest label set one `predict` / `predict_batch` call accepts.
+    /// A call carrying more labels is refused outright and classifies
+    /// nothing in that call, so a caller holding a larger set must narrow it
+    /// before dispatch.
+    fn max_labels(&self) -> usize {
+        GlinerConfig::default().max_labels
+    }
+
     /// Pinned model identifier — BLAKE3 fingerprint hex truncated to
     /// 16 bytes. Bumps when weights change.
     fn version(&self) -> &str;
@@ -180,6 +188,10 @@ impl ClassifierModel for GlinerClassifier {
                     .collect()
             })
             .collect())
+    }
+
+    fn max_labels(&self) -> usize {
+        self.model.config().max_labels
     }
 
     fn version(&self) -> &str {

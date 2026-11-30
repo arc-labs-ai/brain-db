@@ -262,6 +262,72 @@ fn per_cycle_ctx_labels_override_construction_labels() {
 }
 
 #[test]
+fn ctx_labels_past_max_labels_are_truncated_not_rejected() {
+    // The LLM tier mints a new entity type for nearly anything it names, so a
+    // workspace's per-cycle snapshot outgrows the model's per-call label cap.
+    // A call carrying more labels than the cap is refused outright, which
+    // loses the classifier tier for every memory in the batch; the extractor
+    // narrows the set to the cap instead and classifies against its leading
+    // labels. Truncation is a prefix of the set in its own order, so repeated
+    // dispatches over one schema see the same labels.
+    let model = Arc::new(LabelCaptureModel::new(Vec::new()));
+    let ext = ClassifierExtractor::new(
+        ExtractorId::from(1),
+        "brain:gliner".into(),
+        entity_target(),
+        1,
+        0.5,
+        model.clone(),
+        default_labels(),
+    );
+    let reg = ExtractorRegistry::new();
+    // 30 labels against a cap of 25.
+    let cycle_labels: Vec<String> = (0..30).map(|i| format!("brain:T{i:02}")).collect();
+    let cap = model.max_labels();
+    assert_eq!(cap, 25);
+    assert!(cycle_labels.len() > cap);
+    let cycle_ctx = ExtractionContext {
+        memory_namespaces: None,
+        declared_entity_types: None,
+        candidate_predicates: None,
+        declared_kinds: None,
+        entity_type_labels: Some(&cycle_labels),
+        schema_version: 1,
+        now_unix_nanos: 0,
+        registry: &reg,
+        prior_tier_items: None,
+        extractor_context: None,
+    };
+    let first = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("text")));
+    let second = futures_lite::future::block_on(ext.run(&cycle_ctx, &memory("text")));
+    // The over-long set degrades the tier, it does not fail it.
+    assert_eq!(
+        first.status,
+        crate::framework::extractor::ExtractionStatus::Success,
+        "reason={}",
+        first.status_reason
+    );
+    assert_eq!(
+        second.status,
+        crate::framework::extractor::ExtractionStatus::Success,
+        "reason={}",
+        second.status_reason
+    );
+    let seen = model.seen.lock();
+    assert_eq!(seen.len(), 2);
+    let want: Vec<String> = cycle_labels
+        .iter()
+        .take(cap)
+        .map(|q| simple_label(q).to_string())
+        .collect();
+    assert_eq!(seen[0].len(), cap);
+    assert_eq!(seen[0], want);
+    // Deterministic: the second dispatch over the same set truncated to the
+    // same labels.
+    assert_eq!(seen[1], seen[0]);
+}
+
+#[test]
 fn predict_remaps_label_back_to_qname_before_projection() {
     let spans = vec![ClassifiedSpan {
         label: "Person".into(),

@@ -161,8 +161,38 @@ impl ClassifierExtractor {
     /// The effective label set for a dispatch: the worker's per-cycle schema
     /// snapshot (so a runtime `SCHEMA_UPLOAD`'s new entity types take effect on
     /// the next batch) when present, else the labels baked in at construction.
+    ///
+    /// Narrowed to the model's [`ClassifierModel::max_labels`] when the set
+    /// carries more. The model refuses an over-long label set outright, which
+    /// loses the classifier tier for every memory in the batch, so this tier
+    /// asks for no more than the model accepts and degrades instead of
+    /// failing. The labels kept are the leading `max_labels` of the set in its
+    /// own order — entity-type id order, so the earliest-declared types — and
+    /// two dispatches over one schema therefore classify against the same
+    /// labels.
+    ///
+    /// Stopgap. The principled fix is to chunk the set into groups of at most
+    /// `max_labels` and union the spans each group returns: GLiNER's training
+    /// default `max_types` is 25, so one call carrying past ~25-30 labels is
+    /// outside the model's training distribution, and raising the cap trades a
+    /// loud failure for silent quality loss.
     fn effective_labels<'a>(&'a self, ctx: &'a ExtractionContext<'a>) -> &'a [String] {
-        ctx.entity_type_labels.unwrap_or(&self.target_labels)
+        let labels = ctx.entity_type_labels.unwrap_or(&self.target_labels);
+        let Some(model) = self.model.as_ref() else {
+            return labels;
+        };
+        let max_labels = model.max_labels();
+        if labels.len() <= max_labels {
+            return labels;
+        }
+        tracing::warn!(
+            target: "brain_extractors::classifier",
+            labels = labels.len(),
+            max_labels,
+            dropped = labels.len() - max_labels,
+            "entity-type label set exceeds the classifier's per-call label cap; classifying against the leading max_labels labels only"
+        );
+        &labels[..max_labels]
     }
 
     /// Project a vector of GLiNER spans for one memory into the
