@@ -67,8 +67,8 @@ impl RealWriterHandle {
             Err(error) => return Err(error),
         };
         let metadata = self
-            .store_for(id.namespace())
-            .map_err(|e| WriterError::Internal(format!("reclaim namespace: {e}")))?;
+            .store_for_memory(id)
+            .map_err(|e| WriterError::Internal(format!("reclaim space store: {e}")))?;
         let decision = {
             let txn = metadata.read_txn().map_err(internal)?;
             let memories = txn.open_table(MEMORIES_TABLE).map_err(internal)?;
@@ -154,7 +154,7 @@ mod tests {
     }
 
     fn seed(writer: &RealWriterHandle, id: MemoryId) -> brain_planner::SharedMetadataDb {
-        let db = writer.store_for(id.namespace()).unwrap();
+        let db = writer.store_for_memory(id).unwrap();
         let mut row = MemoryMetadata::new_active(
             id,
             id.namespace(),

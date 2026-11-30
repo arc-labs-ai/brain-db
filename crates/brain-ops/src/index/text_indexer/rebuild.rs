@@ -74,11 +74,30 @@ pub fn rebuild_memory_text(
     namespace: brain_core::NamespaceId,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
+    rebuild_memory_text_from(dirs, namespace, &[metadata])
+}
+
+/// [`rebuild_memory_text`] over every store a namespace's rows live in: one
+/// per space. The index is rebuilt once, from all of them.
+///
+/// # Errors
+/// As [`rebuild_memory_text`].
+pub fn rebuild_memory_text_from(
+    dirs: &dyn brain_index::LexicalDirs,
+    namespace: brain_core::NamespaceId,
+    stores: &[&MetadataDb],
+) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
         &dirs.dir(namespace, LexicalScope::MemoryText),
         memory_text_schema(),
         LexicalScope::MemoryText,
-        |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
+        |writer, rebuild_index| {
+            let mut rows = 0;
+            for metadata in stores {
+                rows += iterate_memories(writer, rebuild_index, metadata)?;
+            }
+            Ok(rows)
+        },
     )
 }
 
@@ -227,11 +246,31 @@ pub fn rebuild_statements(
     namespace: brain_core::NamespaceId,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
+    rebuild_statements_from(dirs, namespace, metadata, &[metadata])
+}
+
+/// [`rebuild_statements`] over every store a namespace's rows live in, with
+/// predicate names read from `schema_store`, the namespace's `ns.meta`.
+///
+/// # Errors
+/// As [`rebuild_statements`].
+pub fn rebuild_statements_from(
+    dirs: &dyn brain_index::LexicalDirs,
+    namespace: brain_core::NamespaceId,
+    schema_store: &MetadataDb,
+    stores: &[&MetadataDb],
+) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
         &dirs.dir(namespace, LexicalScope::StatementText),
         statements_schema(),
         LexicalScope::StatementText,
-        |writer, rebuild_index| iterate_statements(writer, rebuild_index, metadata),
+        |writer, rebuild_index| {
+            let mut rows = 0;
+            for metadata in stores {
+                rows += iterate_statements(writer, rebuild_index, schema_store, metadata)?;
+            }
+            Ok(rows)
+        },
     )
 }
 
@@ -301,6 +340,7 @@ fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
 fn iterate_statements(
     writer: &mut IndexWriter,
     index: &Index,
+    schema_store: &MetadataDb,
     metadata: &MetadataDb,
 ) -> Result<u64, RebuildError> {
     // A statement's indexed subject and object strings are entity names, and
@@ -351,7 +391,11 @@ fn iterate_statements(
     let _entities = rtxn
         .open_table(ENTITIES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open ENTITIES_TABLE: {e}")))?;
-    let predicates = rtxn
+    // Predicate names are schema, read from the namespace's own store.
+    let schema_rtxn = schema_store
+        .read_txn()
+        .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
+    let predicates = schema_rtxn
         .open_table(PREDICATES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open PREDICATES_TABLE: {e}")))?;
 

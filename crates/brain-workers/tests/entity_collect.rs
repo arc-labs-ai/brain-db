@@ -501,7 +501,7 @@ fn phase_2_completes_the_scope_phase_1_opened() {
     let (db, id) = seeded_store(&dir, keyring_erasing(&[], &[alice()]));
 
     assert_eq!(erasure_phase1_resume_pass(&db, 16).unwrap().orphaned, 1);
-    let phase2 = erasure_phase2_pass(&db, NOW, DEADLINE, 16).unwrap();
+    let phase2 = erasure_phase2_pass(&db, &db, NOW, DEADLINE, 16).unwrap();
 
     assert_eq!(phase2.scopes_visited, 1);
     assert_eq!(phase2.collected, 1);
@@ -570,7 +570,7 @@ fn the_phase_two_pass_collects_an_orphaned_row_and_reports_the_count() {
         "the ORPHANED flag is what phase 2 scans for",
     );
 
-    let report = erasure_phase2_pass(&db, NOW, DEADLINE, 16).unwrap();
+    let report = erasure_phase2_pass(&db, &db, NOW, DEADLINE, 16).unwrap();
     assert_eq!(report.scopes_visited, 1);
     assert_eq!(report.collected, 1, "the pass reports what it collected");
     assert_eq!(report.kept_cited, 0);
@@ -608,7 +608,7 @@ fn a_phase_two_pass_that_cannot_meet_its_deadline_reports_it_rather_than_retryin
     let db = MetadataDb::open(&path).unwrap();
 
     // First sight of the scope starts the clock; nothing is overdue yet.
-    let first = erasure_phase2_pass(&db, NOW, DEADLINE, 16).unwrap();
+    let first = erasure_phase2_pass(&db, &db, NOW, DEADLINE, 16).unwrap();
     assert_eq!(first.scopes_visited, 1);
     assert_eq!(first.collected, 0);
     assert!(
@@ -617,7 +617,7 @@ fn a_phase_two_pass_that_cannot_meet_its_deadline_reports_it_rather_than_retryin
     );
 
     // Past the deadline the receipt named.
-    let late = erasure_phase2_pass(&db, NOW + DEADLINE + SEC, DEADLINE, 16).unwrap();
+    let late = erasure_phase2_pass(&db, &db, NOW + DEADLINE + SEC, DEADLINE, 16).unwrap();
     assert_eq!(late.overdue.len(), 1, "the miss is reported, not retried");
     let miss = &late.overdue[0];
     assert_eq!(miss.scope, scope());
@@ -695,7 +695,7 @@ fn phase_two_keeps_an_orphaned_row_that_something_readable_still_cites() {
     brain_metadata::entity_erase_subject_phase1(&wtxn, erased.as_ref(), scope(), alice()).unwrap();
     wtxn.commit().unwrap();
 
-    let report = erasure_phase2_pass(&db, NOW, DEADLINE, 16).unwrap();
+    let report = erasure_phase2_pass(&db, &db, NOW, DEADLINE, 16).unwrap();
     assert_eq!(report.collected, 0);
     assert_eq!(report.kept_cited, 1, "kept, and reported as kept");
     assert!(
@@ -941,12 +941,14 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         brain_storage::ensure_namespace_dirs(&root, NamespaceId::SYSTEM).unwrap();
-        let ns_path = brain_storage::NamespacePaths::at(&root, NamespaceId::SYSTEM).metadata_db();
-        // Seeded and erased through explicit key sources, then closed: the
-        // store the sweep reopens has none of its own.
+        // Seeded and erased through explicit key sources into the nil space's
+        // row store (its schema interned in `ns.meta`), then closed: the store
+        // the sweep reopens has none of its own.
         let id = {
-            let db = MetadataDb::open(&ns_path).unwrap();
-            orphan_one(&db)
+            let shard = Arc::new(MetadataDb::open(root.join("metadata.redb")).unwrap());
+            let stores =
+                brain_planner::executor::context::NamespaceStores::new(shard, root.clone());
+            orphan_one(&stores.space(NamespaceId::SYSTEM, [0u8; 16]).unwrap())
         };
 
         let shard =
@@ -966,7 +968,10 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         );
         // The handle the sweep will use. Held here so the row can be read
         // back through it — redb refuses a second open of one file.
-        let ns = executor.stores.get(NamespaceId::SYSTEM).unwrap();
+        let ns = executor
+            .stores
+            .space(NamespaceId::SYSTEM, [0u8; 16])
+            .unwrap();
         assert!(ns.entity_keys().is_err(), "the store is keyless");
         let ctx = worker_ctx(executor);
 

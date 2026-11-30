@@ -52,11 +52,11 @@ impl PredicateQnames {
         if let Some(hit) = self.by_id.get(&id.raw()) {
             return hit.clone();
         }
-        let row: Option<PredicateDefinition> = rtxn
-            .open_table(PREDICATES_TABLE)
-            .ok()
-            .and_then(|t| t.get(&id.raw()).ok().flatten())
-            .map(|g| g.value());
+        let row: Option<PredicateDefinition> =
+            crate::schema::source::open_read(&rtxn, PREDICATES_TABLE)
+                .ok()
+                .and_then(|t| t.get(&id.raw()).ok().flatten())
+                .map(|g| g.value());
         let qname = match row {
             Some(row) => row.to_predicate().canonical(),
             None => {

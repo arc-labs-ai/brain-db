@@ -91,10 +91,39 @@ pub fn touch_on_write(
     session_id: u64,
     at_unix_nanos: u64,
 ) -> Result<(), RegistryError> {
-    let session_created =
-        touch_session_row(wtxn, namespace_id, space_id, session_id, at_unix_nanos)?;
-    touch_space_row(
+    touch_on_write_in(
         wtxn,
+        wtxn,
+        space_keys,
+        namespace_id,
+        space_id,
+        space_string,
+        session_id,
+        at_unix_nanos,
+    )
+}
+
+/// [`touch_on_write`] for the space layout: the session row is written in
+/// `rows`, the space's own store, and the space's registry row in `registry`,
+/// its namespace's `ns.meta`.
+///
+/// # Errors
+/// As [`touch_on_write`].
+#[allow(clippy::too_many_arguments)]
+pub fn touch_on_write_in(
+    rows: &WriteTransaction,
+    registry: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    space_string: &str,
+    session_id: u64,
+    at_unix_nanos: u64,
+) -> Result<(), RegistryError> {
+    let session_created =
+        touch_session_row(rows, namespace_id, space_id, session_id, at_unix_nanos)?;
+    touch_space_row(
+        registry,
         space_keys,
         namespace_id,
         space_id,
@@ -249,7 +278,7 @@ pub fn space_get(
     namespace_id: u32,
     space_id: [u8; 16],
 ) -> Result<Option<SpaceMetadata>, RegistryError> {
-    let t = rtxn.open_table(SPACES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, SPACES_TABLE)?;
     Ok(t.get(&space_key(namespace_id, space_id))?
         .map(|g| g.value()))
 }
@@ -261,7 +290,7 @@ pub fn space_list(
     namespace_id: u32,
     limit: usize,
 ) -> Result<Vec<SpaceListEntry>, RegistryError> {
-    let t = rtxn.open_table(SPACES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, SPACES_TABLE)?;
     let (start, end) = space_range_bounds(namespace_id);
     let mut out = Vec::new();
     for entry in t.range(start..=end)? {
@@ -318,6 +347,35 @@ pub fn session_create(
     at_unix_nanos: u64,
     title: Option<String>,
 ) -> Result<(SessionMetadata, bool), RegistryError> {
+    session_create_in(
+        wtxn,
+        wtxn,
+        space_keys,
+        namespace_id,
+        space_id,
+        session_id,
+        at_unix_nanos,
+        title,
+    )
+}
+
+/// [`session_create`] for the space layout: the session row in `wtxn`, the
+/// space's own store, and the owning space's registry row in `registry`, its
+/// namespace's `ns.meta`.
+///
+/// # Errors
+/// As [`session_create`].
+#[allow(clippy::too_many_arguments)]
+pub fn session_create_in(
+    wtxn: &WriteTransaction,
+    registry: &WriteTransaction,
+    space_keys: &dyn SpaceKeys,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_id: u64,
+    at_unix_nanos: u64,
+    title: Option<String>,
+) -> Result<(SessionMetadata, bool), RegistryError> {
     let key = session_key(namespace_id, space_id, session_id);
     {
         let sessions = wtxn.open_table(SESSIONS_TABLE)?;
@@ -344,7 +402,7 @@ pub fn session_create(
     // create carries no space string of its own; the owning space's string is
     // set by its own create / first string-bearing write.
     touch_space_row(
-        wtxn,
+        registry,
         space_keys,
         namespace_id,
         space_id,
@@ -408,6 +466,22 @@ pub fn session_delete_registry(
     space_id: [u8; 16],
     session_id: u64,
 ) -> Result<bool, RegistryError> {
+    session_delete_registry_in(wtxn, wtxn, namespace_id, space_id, session_id)
+}
+
+/// [`session_delete_registry`] for the space layout: the session row in
+/// `wtxn`, the space's own store, and the owning space's session count in
+/// `registry`, its namespace's `ns.meta`.
+///
+/// # Errors
+/// As [`session_delete_registry`].
+pub fn session_delete_registry_in(
+    wtxn: &WriteTransaction,
+    registry: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    session_id: u64,
+) -> Result<bool, RegistryError> {
     let key = session_key(namespace_id, space_id, session_id);
     let existing: Option<SessionMetadata> = {
         let sessions = wtxn.open_table(SESSIONS_TABLE)?;
@@ -428,7 +502,7 @@ pub fn session_delete_registry(
             session_id,
         ))?;
     }
-    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
+    let mut spaces = registry.open_table(SPACES_TABLE)?;
     let skey = space_key(namespace_id, space_id);
     let cur = {
         let g = spaces.get(&skey)?;

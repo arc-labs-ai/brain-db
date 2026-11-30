@@ -465,7 +465,7 @@ pub fn residency_view(
     space_id: [u8; 16],
 ) -> Result<ResidencyView, ResidencyError> {
     let key = residency_key(namespace_id, space_id);
-    let activity = match rtxn.open_table(SPACES_TABLE) {
+    let activity = match crate::schema::source::open_read(&rtxn, SPACES_TABLE) {
         Ok(table) => table.get(&key)?.map(|value| value.value().activity),
         Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(error) => return Err(error.into()),

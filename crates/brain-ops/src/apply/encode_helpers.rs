@@ -286,6 +286,7 @@ mod tests {
         fn reserve_memory_id<'a>(
             &'a self,
             _namespace: brain_core::NamespaceId,
+            _space: brain_core::SpaceId,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<MemoryId, PlannerWriterError>> + 'a>,
         > {

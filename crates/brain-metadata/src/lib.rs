@@ -61,8 +61,8 @@ pub use audit::ops::{
 };
 pub use db::{MetadataDb, MetadataDbError};
 pub use entity::erasure::{
-    subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,
-    Phase1Report,
+    subject_erase_phase1, subject_erase_phase1_in, subject_erase_phase1_live_store,
+    LiveStoreReport, Phase1Error, Phase1Report,
 };
 pub use entity::keys::SubjectDestruction;
 pub use entity::lifecycle::{
@@ -121,9 +121,9 @@ pub use registry::keys::{
     keystore_names, InMemorySpaceKeys, KeystoreSpaceKeys, RefuseSpaceKeys, SpaceKeyError, SpaceKeys,
 };
 pub use registry::{
-    session_create, session_delete_registry, session_get, session_list, space_create,
-    space_delete_registry, space_get, space_list, touch_on_write, RegistryError, SessionListEntry,
-    SpaceListEntry,
+    session_create, session_create_in, session_delete_registry, session_delete_registry_in,
+    session_get, session_list, space_create, space_delete_registry, space_get, space_list,
+    touch_on_write, touch_on_write_in, RegistryError, SessionListEntry, SpaceListEntry,
 };
 pub use relation::ops::{
     relation_create, relation_get, relation_history, relation_list_from, relation_list_from_page,
@@ -181,7 +181,7 @@ pub use schema::store::{
     schema_active, schema_active_row, schema_get, schema_list, schema_namespaces, schema_upload,
     SchemaStoreError,
 };
-pub use space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
+pub use space::purge::{space_purge, space_purge_in, SpacePurgeError, SpacePurgeReport};
 pub use space::{space_set_activity, SpaceOpError};
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,
@@ -209,6 +209,7 @@ pub use tables::schema_version::{
 };
 pub use tables::scope::{DeclScope, RowScope, ScopeMode, TypeScope};
 pub use tables::space::SpaceActivity;
+pub use tables::StoreLevel;
 
 #[cfg(all(test, not(miri)))]
 mod transaction_ownership {

@@ -176,10 +176,6 @@ fn vector_direct_memory_is_stamped_with_caller_namespace() {
             "test namespace must not be the system namespace"
         );
 
-        // The rows land in acme's own store; the shard store holds the
-        // registry the intern above wrote and nothing a tenant owns.
-        let acme = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
-
         for (slot, kind) in [
             (1usize, MemoryKindWire::Episodic),
             (2usize, MemoryKindWire::Semantic),
@@ -198,6 +194,13 @@ fn vector_direct_memory_is_stamped_with_caller_namespace() {
             );
 
             // (1) The stored row carries the caller namespace, not SYSTEM.
+            // It lands in the store of the space its id names; the shard
+            // store holds the registry the intern above wrote and nothing a
+            // tenant owns.
+            let acme = brain_ops::test_support::store_of_memory(
+                &fix.ctx,
+                brain_core::MemoryId::from(resp.memory_id),
+            );
             let rtxn = acme.read_txn().unwrap();
             let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
             let row: MemoryMetadata = t

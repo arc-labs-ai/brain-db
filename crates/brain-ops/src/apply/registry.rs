@@ -59,6 +59,7 @@ pub fn apply_space_create(
 /// is nothing to reach.
 pub fn apply_space_delete(
     wtxn: &WriteTransaction,
+    ns_txn: &super::NamespaceTxn<'_>,
     aids: Option<&brain_metadata::AidsCache>,
     space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
@@ -68,9 +69,21 @@ pub fn apply_space_delete(
         return Err(ApplyError::PhaseMisShape("expected SpaceDelete"));
     };
     let (ns, space) = scope_bytes(write);
-    let report =
-        brain_metadata::space_purge(wtxn, aids, space_keys, ns, space, at_unix_nanos / 1_000_000)
-            .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
+    // ponytail: the registry half commits in `ns.meta` before the rows half
+    // commits here, so a crash between them leaves rows no registry row
+    // names; Step 5's delete-by-directory (`.trash`) removes that window.
+    let report = ns_txn.write(|registry| {
+        brain_metadata::space_purge_in(
+            wtxn,
+            registry,
+            aids,
+            space_keys,
+            ns,
+            space,
+            at_unix_nanos / 1_000_000,
+        )
+        .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))
+    })?;
     Ok(PhaseAck::SpaceDeleted {
         existed: report.existed,
         memories_purged: report.memories,
@@ -80,6 +93,7 @@ pub fn apply_space_delete(
 /// Apply [`Phase::SessionCreate`].
 pub fn apply_session_create(
     wtxn: &WriteTransaction,
+    ns_txn: &super::NamespaceTxn<'_>,
     space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     phase: &Phase,
     write: &Write,
@@ -93,16 +107,19 @@ pub fn apply_session_create(
         return Err(ApplyError::PhaseMisShape("expected SessionCreate"));
     };
     let (ns, space) = scope_bytes(write);
-    let (_, created) = brain_metadata::session_create(
-        wtxn,
-        space_keys,
-        ns,
-        space,
-        session_id.raw(),
-        *created_at_unix_nanos,
-        title.clone(),
-    )
-    .map_err(|e| ApplyError::Metadata(format!("session_create: {e}")))?;
+    let (_, created) = ns_txn.write(|registry| {
+        brain_metadata::session_create_in(
+            wtxn,
+            registry,
+            space_keys,
+            ns,
+            space,
+            session_id.raw(),
+            *created_at_unix_nanos,
+            title.clone(),
+        )
+        .map_err(|e| ApplyError::Metadata(format!("session_create: {e}")))
+    })?;
     Ok(PhaseAck::SessionCreated { created })
 }
 
@@ -110,6 +127,7 @@ pub fn apply_session_create(
 /// cascade is the handler's job.
 pub fn apply_session_delete(
     wtxn: &WriteTransaction,
+    ns_txn: &super::NamespaceTxn<'_>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -117,8 +135,10 @@ pub fn apply_session_delete(
         return Err(ApplyError::PhaseMisShape("expected SessionDelete"));
     };
     let (ns, space) = scope_bytes(write);
-    let existed = brain_metadata::session_delete_registry(wtxn, ns, space, session_id.raw())
-        .map_err(|e| ApplyError::Metadata(format!("session_delete: {e}")))?;
+    let existed = ns_txn.write(|registry| {
+        brain_metadata::session_delete_registry_in(wtxn, registry, ns, space, session_id.raw())
+            .map_err(|e| ApplyError::Metadata(format!("session_delete: {e}")))
+    })?;
     Ok(PhaseAck::SessionDeleted { existed })
 }
 
@@ -137,7 +157,14 @@ mod tests {
     fn apply(db: &MetadataDb, phase: Phase, space: SpaceId, ns: NamespaceId) -> PhaseAck {
         let w = write_for(phase.clone(), space, ns);
         let wtxn = db.write_txn().unwrap();
-        let ack = dispatch(&wtxn, db, &phase, &w).unwrap();
+        let ack = dispatch(
+            &wtxn,
+            db,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            &phase,
+            &w,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         ack
     }

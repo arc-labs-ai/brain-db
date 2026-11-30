@@ -84,7 +84,13 @@ pub async fn handle_admin_restore(
         // of a tenant, so `caller_namespace` is the operator's. Reading the
         // caller's store would find no row and answer `not_found` for every
         // memory there is.
-        let owner_store = ctx.executor.stores.get(resolved_ns)?;
+        // The row lives in the store of the space its id names, inside the
+        // named namespace; an id from another namespace reads that
+        // namespace's space and is refused by the wall below.
+        let owner_store = ctx
+            .executor
+            .stores
+            .space_at(resolved_ns, memory_id.space_ord())?;
         let rtxn = owner_store.read_txn().map_err(|e| {
             OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
         })?;

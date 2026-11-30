@@ -94,6 +94,17 @@ pub const LLM_CACHE_DB_FILE: &str = "llm_cache.redb";
 /// path, and a path defined beside its own reader is a second source.
 pub const AIDS_CACHE_FILE: &str = "aids.cache";
 
+/// `ns.meta` — a namespace's own store: its spaces and their ordinals, its
+/// holds and budgets, and its schema (architecture §2).
+pub const NS_META_FILE: &str = "ns.meta";
+
+/// `rows.redb` — one space's store: every row the space owns.
+pub const ROWS_DB_FILE: &str = "rows.redb";
+
+/// A space's ordinal within its namespace: dense, assigned once, recorded in
+/// `ns.meta`, and the name of the space's directory.
+pub type SpaceOrd = u16;
+
 // ---------------------------------------------------------------------------
 // Typed view.
 // ---------------------------------------------------------------------------
@@ -269,6 +280,60 @@ impl NamespacePaths {
 
     #[must_use]
     /// The namespace's retrieval-aid cache, beside its row store.
+    pub fn aids_cache(&self) -> PathBuf {
+        self.root.join(AIDS_CACHE_FILE)
+    }
+}
+
+impl NamespacePaths {
+    /// The namespace's own store, `ns.meta`.
+    #[must_use]
+    pub fn ns_meta(&self) -> PathBuf {
+        self.root.join(NS_META_FILE)
+    }
+
+    /// The typed paths owned by one of this namespace's spaces.
+    #[must_use]
+    pub fn space(&self, ord: SpaceOrd) -> SpacePaths {
+        SpacePaths {
+            root: self.root.join(ord.to_string()),
+        }
+    }
+}
+
+/// Typed view of one space's directory, `ns/<namespace>/<space ord>/`: the
+/// physical unit of the space layout. Everything the space owns resolves here.
+#[derive(Debug, Clone)]
+pub struct SpacePaths {
+    /// The space's directory.
+    pub root: PathBuf,
+}
+
+impl SpacePaths {
+    /// The directory of space `ord` in `namespace` under `shard_root`.
+    #[must_use]
+    pub fn at(
+        shard_root: impl AsRef<Path>,
+        namespace: brain_core::NamespaceId,
+        ord: SpaceOrd,
+    ) -> Self {
+        NamespacePaths::at(shard_root, namespace).space(ord)
+    }
+
+    /// The space's directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The space's row store, `rows.redb`.
+    #[must_use]
+    pub fn rows_db(&self) -> PathBuf {
+        self.root.join(ROWS_DB_FILE)
+    }
+
+    /// The space's retrieval-aid cache, beside its row store.
+    #[must_use]
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
     }

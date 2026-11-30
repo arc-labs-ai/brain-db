@@ -176,7 +176,7 @@ impl HypeGenerator {
         if text.trim().is_empty() {
             return HypeGenOutcome::default();
         }
-        let store = match self.stores.get(memory_id.namespace()) {
+        let store = match self.stores.memory_store(memory_id) {
             Ok(store) => store,
             Err(error) => {
                 tracing::warn!(
@@ -388,7 +388,7 @@ impl HypeGenerator {
         if text.trim().is_empty() || neighborhood.trim().is_empty() {
             return HypeGenOutcome::default();
         }
-        let store = match self.stores.get(memory_id.namespace()) {
+        let store = match self.stores.memory_store(memory_id) {
             Ok(store) => store,
             Err(error) => {
                 tracing::warn!(
@@ -1009,7 +1009,7 @@ mod tests {
     }
 
     /// The generator plus the resolver it writes through. A test resolves
-    /// its own store with `stores.get(memory_id.namespace())` — the store
+    /// its own store with `stores.memory_store(memory_id)` — the store
     /// the generator must have chosen for that memory, which is the whole
     /// property here: the shard-level store is not among them.
     fn generator_with_unparseable_llm() -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     /// The generator plus the resolver it writes through. A test resolves
-    /// its own store with `stores.get(memory_id.namespace())` — the store
+    /// its own store with `stores.memory_store(memory_id)` — the store
     /// the generator must have chosen for that memory, which is the whole
     /// property here: the shard-level store is not among them.
     fn generator_with_question_llm() -> (HypeGenerator, NamespaceStores, tempfile::TempDir) {
@@ -1201,7 +1201,7 @@ mod tests {
     async fn generate_marks_a_billed_but_unparseable_reply_as_answered() {
         let (generator, stores, _dir) = generator_with_unparseable_llm();
         let memory_id = MemoryId::from_be_bytes([11; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         let text = "Caroline moved to Lisbon in 2019.";
         let neighborhood = "Caroline works_at Northwind";
 
@@ -1233,7 +1233,7 @@ mod tests {
     async fn refresh_marks_a_billed_but_unparseable_reply_as_answered() {
         let (generator, stores, _dir) = generator_with_unparseable_llm();
         let memory_id = MemoryId::from_be_bytes([12; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         let text = "Caroline moved to Lisbon in 2019.";
         let neighborhood = "Caroline works_at Northwind";
 
@@ -1265,7 +1265,7 @@ mod tests {
     async fn generate_reports_lexical_reindex_failure_after_vectors_are_written() {
         let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([21; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let outcome = generator
@@ -1284,7 +1284,7 @@ mod tests {
     async fn refresh_reports_lexical_reindex_failure_after_vectors_are_written() {
         let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([22; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         seed_invalid_memory_kind(&metadata, memory_id);
 
         let outcome = generator
@@ -1308,7 +1308,7 @@ mod tests {
     async fn refresh_reports_vector_persist_failure() {
         let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([23; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         replace_hype_vector_table_with_incompatible_schema(&metadata);
 
         let outcome = generator
@@ -1331,7 +1331,7 @@ mod tests {
     async fn a_current_generation_record_skips_the_refresh_generator() {
         let (generator, stores, _dir) = generator_with_question_llm();
         let memory_id = MemoryId::from_be_bytes([31; 16]);
-        let metadata = stores.get(memory_id.namespace()).unwrap();
+        let metadata = stores.memory_store(memory_id).unwrap();
         let text = "A memory with a question.";
         let neighborhood = "facts";
         {
@@ -1375,7 +1375,7 @@ mod tests {
         ] {
             let (generator, stores, _dir) = generator_with_question_llm();
             let memory_id = MemoryId::from_be_bytes([slot; 16]);
-            let metadata = stores.get(memory_id.namespace()).unwrap();
+            let metadata = stores.memory_store(memory_id).unwrap();
             {
                 let wtxn = aids(&metadata).write_txn().unwrap();
                 hype_generation_put(

@@ -224,9 +224,11 @@ fn txn_begun_with_act_as_commits_under_delegated_identity() {
         // (1) The stored row is stamped with the DELEGATED namespace + space.
         let id_bytes = memory_id.to_be_bytes();
         {
-            // The delegated namespace owns the row, so its own store is where
-            // the row is; the shard store holds only the registry.
-            let acme_store = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
+            // The delegated namespace and space own the row, so that space's
+            // store is where the row is; the shard store holds only the
+            // registry.
+            let acme_store =
+                brain_ops::test_support::space_store_named(&fix.ctx, "acme", ACME_SPACE);
             let rtxn = acme_store.read_txn().unwrap();
             let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
             let row: MemoryMetadata = t

@@ -39,7 +39,7 @@ pub async fn handle_extractor_list(
     let rows = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         extractor_list_resolved(&rtxn, ctx.executor.caller_space.0.into_bytes(), &namespaces)

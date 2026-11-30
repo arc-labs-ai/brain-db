@@ -1056,7 +1056,8 @@ fn predicate_get_via(
     id: PredicateId,
 ) -> Result<Option<Predicate>, StatementOpError> {
     use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
-    let t = wtxn.open_table(PREDICATES_TABLE)?;
+    // The predicate is schema: in the namespace's `ns.meta` for a space store.
+    let t = crate::schema::source::open(wtxn, PREDICATES_TABLE)?;
     let row: Option<PredicateDefinition> = t.get(&id.raw())?.map(|g| g.value());
     Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }

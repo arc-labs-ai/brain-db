@@ -878,7 +878,9 @@ fn lookup_type(
     use crate::tables::relation_type::{
         decode_entity_type_id, RelationTypeDefinition, RELATION_TYPES_TABLE,
     };
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
+    // The relation type is schema: in the namespace's `ns.meta` for a space
+    // store.
+    let t = crate::schema::source::open(wtxn, RELATION_TYPES_TABLE)?;
     let row: Option<RelationTypeDefinition> = t.get(&id.raw())?.map(|g| g.value());
     let row = row.ok_or(RelationOpError::UnknownRelationType(id))?;
     let cardinality = Cardinality::from_u8(row.cardinality).ok_or(

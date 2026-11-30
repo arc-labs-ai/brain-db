@@ -1164,9 +1164,10 @@ fn encode_reports_the_tenants_declared_vocabulary() {
         {
             let parsed = brain_protocol::schema::parse_schema(ACME_SCHEMA).expect("parse");
             let validated = brain_protocol::schema::validate(&parsed).expect("validate");
-            // A declaration is a tenant's row, so it lands in acme's own
-            // store — not in the shard store that holds the registry.
-            let acme = brain_ops::test_support::tenant_store_named(&fix.ctx, "acme");
+            // A declaration is namespace state, so it lands in acme's
+            // `ns.meta` — not in the shard store that holds the registry, nor
+            // in a space store, which holds rows and no schema.
+            let acme = brain_ops::test_support::namespace_store_named(&fix.ctx, "acme");
             let wtxn = acme.write_txn().expect("write txn");
             brain_metadata::schema::store::schema_upload(
                 &wtxn,

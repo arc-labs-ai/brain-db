@@ -791,6 +791,9 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
     let mut mbytes = [0xAA; 16];
     mbytes[0] = 0;
     mbytes[1] = 0;
+    // The low two bytes are the space ordinal: the nil space, ordinal 0.
+    mbytes[14] = 0;
+    mbytes[15] = 0;
     let memory = brain_core::MemoryId::from_be_bytes(mbytes);
     let extractor_id = 7u32;
     // Timestamps must be recent — the audit retention sweeper runs at
@@ -801,8 +804,7 @@ async fn start_admin_with_seeded_audit(count: usize) -> (Bringup, AuditSeed) {
         .as_nanos() as u64;
 
     {
-        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard0, mbytes))
-            .expect("open md");
+        let db = open_space_store(namespace_store_path(&shard0, mbytes));
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();
@@ -1139,17 +1141,39 @@ struct MultiSeed {
 ///
 /// A memory id carries its namespace in the leading four bytes, and every row
 /// about that memory — audit rows included — lives in that namespace's store.
+/// The store of the space `memory` lives in, under `shard_dir`: the space's
+/// own `rows.redb`, with its ordinal registered in the namespace's `ns.meta`
+/// so the shard finds it.
 fn namespace_store_path(shard_dir: &std::path::Path, memory: [u8; 16]) -> std::path::PathBuf {
-    let raw = u32::from_be_bytes([memory[0], memory[1], memory[2], memory[3]]);
-    let namespace = brain_core::NamespaceId::from(raw);
+    let id = brain_core::MemoryId::from_be_bytes(memory);
+    let namespace = id.namespace();
+    assert_eq!(id.space_ord(), 0, "fixture memories live in the nil space");
     brain_storage::ensure_namespace_dirs(shard_dir, namespace).expect("mkdir namespace store");
-    brain_storage::NamespacePaths::at(shard_dir, namespace).metadata_db()
+    let meta = brain_metadata::MetadataDb::open_at(
+        brain_storage::NamespacePaths::at(shard_dir, namespace).ns_meta(),
+        brain_metadata::StoreLevel::Namespace,
+    )
+    .expect("open ns.meta");
+    meta.space_ordinal_assign(namespace.raw(), [0; 16])
+        .expect("register the nil space");
+    let space = brain_storage::SpacePaths::at(shard_dir, namespace, 0);
+    std::fs::create_dir_all(space.root()).expect("mkdir space store");
+    space.rows_db()
+}
+
+/// Open a fixture's space store at the level the shard will reopen it at.
+fn open_space_store(path: std::path::PathBuf) -> brain_metadata::MetadataDb {
+    brain_metadata::MetadataDb::open_at(path, brain_metadata::StoreLevel::Space)
+        .expect("open space store")
 }
 
 fn shard_memory_bytes(s: usize) -> [u8; 16] {
     let mut b = [0xCD; 16];
     b[0] = (s >> 8) as u8;
     b[1] = s as u8;
+    // The low two bytes are the space ordinal: the nil space, ordinal 0.
+    b[14] = 0;
+    b[15] = 0;
     b
 }
 
@@ -1178,8 +1202,7 @@ async fn start_admin_with_multishard_audit(n_shards: usize, total: usize) -> (Br
         let mem_bytes = shard_memory_bytes(s);
         let memory = brain_core::MemoryId::from_be_bytes(mem_bytes);
 
-        let db = brain_metadata::MetadataDb::open(namespace_store_path(&shard_dir, mem_bytes))
-            .expect("open md");
+        let db = open_space_store(namespace_store_path(&shard_dir, mem_bytes));
         let wtxn = db.write_txn().expect("wtxn");
         {
             let mut primary = wtxn.open_table(EXTRACTOR_AUDIT_TABLE).unwrap();

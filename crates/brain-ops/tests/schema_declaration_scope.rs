@@ -134,15 +134,11 @@ async fn upload(
 /// Does `name` resolve for a reader in `space`? Walks the real overlay chain,
 /// so this is the question a reader asks, not a scope-exact probe.
 /// Two stores: the name→id registry is shard-level, the declared types are
-/// the tenant's own. A single handle answers one of the two questions.
+/// the namespace's own (`ns.meta`). A single handle answers one of the two
+/// questions.
 fn resolves_in(ctx: &OpsContext, space: [u8; 16], name: &str) -> bool {
-    let ns = {
-        let rtxn = ctx.executor.stores.shared().read_txn().unwrap();
-        brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
-            .unwrap()
-            .expect("the upload interns its namespace")
-    };
-    let store = brain_ops::test_support::tenant_store_for(ctx, ns);
+    let ns = brain_ops::test_support::namespace_id_named(ctx, NS);
+    let store = brain_ops::test_support::namespace_store_named(ctx, NS);
     let rtxn = store.read_txn().unwrap();
     entity_type_lookup_rtxn(
         &rtxn,

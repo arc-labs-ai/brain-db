@@ -391,6 +391,23 @@ impl TxnStore {
     /// ever created *or* it belongs to another connection (see
     /// [`txn_owned_by`]), `TxnExpired` otherwise. Bumps `expires_at` on
     /// success — every buffer mutation counts as activity.
+    /// The delegated identity a txn was begun under (`act_as`), if any, for a
+    /// buffered write that must carry it from the moment it is buffered: a
+    /// memory's id names the space it will commit into.
+    #[must_use]
+    pub fn delegated(
+        &self,
+        txn_id: TxnId,
+        caller_connection_id: [u8; 16],
+    ) -> Option<DelegatedIdentity> {
+        let entries = self.entries.lock();
+        let entry = entries.get(&txn_id)?;
+        if !txn_owned_by(entry.connection_id, caller_connection_id) {
+            return None;
+        }
+        entry.delegated.clone()
+    }
+
     pub fn with_buffer<R>(
         &self,
         txn_id: TxnId,

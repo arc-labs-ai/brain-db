@@ -105,6 +105,7 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
 
 pub fn apply_upsert_relation(
     wtxn: &WriteTransaction,
+    ns: &super::NamespaceTxn<'_>,
     keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     phase: &Phase,
     write: &Write,
@@ -145,14 +146,16 @@ pub fn apply_upsert_relation(
     let resolved_ty = match relation_type_intern_hint {
         None => *ty,
         Some((namespace, name)) => {
-            relation_type_intern_or_get(
-                wtxn,
-                DeclScope::base(namespace),
-                name,
-                /* first_seen_lsn */ 0,
-                *extracted_at_unix_nanos,
-            )
-            .map_err(|e| relation_type_op_err("relation_type_intern_or_get", e))?
+            ns.write(|schema| {
+                relation_type_intern_or_get(
+                    schema,
+                    DeclScope::base(namespace),
+                    name,
+                    /* first_seen_lsn */ 0,
+                    *extracted_at_unix_nanos,
+                )
+                .map_err(|e| relation_type_op_err("relation_type_intern_or_get", e))
+            })?
         }
     };
     // For the schemaless hint path, the canonical `is_symmetric` lives
@@ -160,7 +163,7 @@ pub fn apply_upsert_relation(
     // a concurrent SCHEMA_UPLOAD that already adopted the qname with a
     // declared symmetry wins over the handler's open-vocab default.
     let effective_is_symmetric = if relation_type_intern_hint.is_some() {
-        lookup_is_symmetric_in_wtxn(wtxn, resolved_ty)?
+        ns.write(|schema| lookup_is_symmetric_in_wtxn(schema, resolved_ty))?
     } else {
         *is_symmetric
     };
@@ -617,8 +620,14 @@ mod content_dedup_tests {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
             let wtxn = db.write_txn().unwrap();
-            let ack =
-                apply_upsert_relation(&wtxn, None, phase, &write).expect("apply must succeed");
+            let ack = apply_upsert_relation(
+                &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
+                None,
+                phase,
+                &write,
+            )
+            .expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
                 PhaseAck::UpsertedRelation(id, _) => id,
@@ -741,8 +750,14 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
-            .expect_err("a missing from entity must be rejected as not found");
+        let err = apply_upsert_relation(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            None,
+            &phase,
+            &write,
+        )
+        .expect_err("a missing from entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),
             "a missing from entity must surface as a not-found so the client does not retry"
@@ -765,8 +780,14 @@ mod missing_endpoint_tests {
         let write = Write::single(WriteId::new(), scope.space(), phase.clone())
             .with_namespace(scope.namespace());
         let wtxn = db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, None, &phase, &write)
-            .expect_err("a missing to entity must be rejected as not found");
+        let err = apply_upsert_relation(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            None,
+            &phase,
+            &write,
+        )
+        .expect_err("a missing to entity must be rejected as not found");
         assert!(
             matches!(err, ApplyError::NotFound { what: "entity", .. }),
             "a missing to entity must surface as a not-found so the client does not retry"
@@ -935,6 +956,7 @@ mod subject_tests {
         let wtxn = f.db.write_txn().unwrap();
         let ack = apply_upsert_relation(
             &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
             Some(&fixture_entity_keys()),
             &phase,
             &write_for(phase.clone()),
@@ -954,7 +976,14 @@ mod subject_tests {
         let f = fixture();
         let phase = upsert(&f, Some(FIXTURE_SUBJECT), &[]);
         let wtxn = f.db.write_txn().unwrap();
-        let ack = apply_upsert_relation(&wtxn, None, &phase, &write_for(phase.clone())).unwrap();
+        let ack = apply_upsert_relation(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            None,
+            &phase,
+            &write_for(phase.clone()),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let PhaseAck::UpsertedRelation(id, _) = ack else {
             panic!("expected UpsertedRelation")
@@ -972,8 +1001,14 @@ mod subject_tests {
         // so the write is unattributed and carries a property blob.
         let phase = upsert(&f, Some(FIXTURE_SUBJECT), PROPERTIES);
         let wtxn = f.db.write_txn().unwrap();
-        let err = apply_upsert_relation(&wtxn, None, &phase, &write_for(phase.clone()))
-            .expect_err("properties with no subject key must be refused");
+        let err = apply_upsert_relation(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            None,
+            &phase,
+            &write_for(phase.clone()),
+        )
+        .expect_err("properties with no subject key must be refused");
         drop(wtxn);
 
         // The typed variant, `RelationOpError::Properties(Unattributed)`, is
@@ -1004,6 +1039,7 @@ mod subject_tests {
         let wtxn = f.db.write_txn().unwrap();
         let PhaseAck::UpsertedRelation(old_id, _) = apply_upsert_relation(
             &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
             Some(&fixture_entity_keys()),
             &first,
             &write_for(first.clone()),

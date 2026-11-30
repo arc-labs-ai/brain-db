@@ -719,20 +719,25 @@ impl MetadataDb {
             // Registry — the same implicit space/session upsert the live
             // apply path runs, so the derived registry rows survive a crash
             // and replay cleanly (idempotent bump on re-replay).
-            crate::registry::touch_on_write(
-                &wtxn,
-                self.space_keys(),
-                p.namespace_id.raw(),
-                p.space_id.into(),
-                // The ENCODE WAL payload does not carry the human space
-                // string; an implicit space's string is restored from its
-                // own SpaceCreate record (if any). The registry is derived,
-                // recomputable view state, so an empty string here is a
-                // display-only gap the counter-reconcile worker can heal.
-                "",
-                p.session_id.raw(),
-                timestamp_ns,
-            )
+            // The space's registry row lives in the namespace's `ns.meta`, the
+            // session row here with the memory.
+            self.in_schema_txn(&wtxn, |registry| {
+                crate::registry::touch_on_write_in(
+                    &wtxn,
+                    registry,
+                    self.space_keys(),
+                    p.namespace_id.raw(),
+                    p.space_id.into(),
+                    // The ENCODE WAL payload does not carry the human space
+                    // string; an implicit space's string is restored from its
+                    // own SpaceCreate record (if any). The registry is derived,
+                    // recomputable view state, so an empty string here is a
+                    // display-only gap the counter-reconcile worker can heal.
+                    "",
+                    p.session_id.raw(),
+                    timestamp_ns,
+                )
+            })
             .map_err(|e| MetadataSinkError::Corruption(format!("registry touch: {e}")))?;
 
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;

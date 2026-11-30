@@ -26,15 +26,24 @@ pub enum RecoveryError {
     Stores(String),
 }
 
-/// `namespaces` is every namespace on the shard with the store its rows live
+/// One namespace, its `ns.meta`, and the stores its rows live in (one per
+/// space).
+pub type NamespaceRows<'a> = (
+    brain_core::NamespaceId,
+    &'a brain_metadata::MetadataDb,
+    Vec<&'a brain_metadata::MetadataDb>,
+);
+
+/// `namespaces` is every namespace on the shard with the stores its rows live
 /// in. Complete or refused: a namespace left out of the list is a namespace
 /// whose index is never published, so its reads answer from nothing.
 pub fn recover_tantivy_on_open(
     indexes: &brain_index::LexicalIndexes,
     dirs: &dyn brain_index::LexicalDirs,
-    namespaces: &[(brain_core::NamespaceId, &brain_metadata::MetadataDb)],
+    namespaces: &[NamespaceRows<'_>],
 ) -> Result<(), RecoveryError> {
-    for &(namespace, store) in namespaces {
+    for (namespace, meta, stores) in namespaces {
+        let (namespace, meta) = (*namespace, *meta);
         let startup = brain_index::NamespaceLexical::open(dirs, namespace)?;
         let memory_needs_rebuild =
             matches!(&startup.memory_status, IndexStatus::NeedsRebuild { .. });
@@ -61,13 +70,15 @@ pub fn recover_tantivy_on_open(
 
         if memory_needs_rebuild {
             let report =
-                brain_ops::index::text_indexer::rebuild_memory_text(dirs, namespace, store)
+                brain_ops::index::text_indexer::rebuild_memory_text_from(dirs, namespace, stores)
                     .map_err(RecoveryError::MemoryRebuild)?;
             log_report(namespace, &report);
         }
         if statements_needs_rebuild {
-            let report = brain_ops::index::text_indexer::rebuild_statements(dirs, namespace, store)
-                .map_err(RecoveryError::StatementsRebuild)?;
+            let report = brain_ops::index::text_indexer::rebuild_statements_from(
+                dirs, namespace, meta, stores,
+            )
+            .map_err(RecoveryError::StatementsRebuild)?;
             log_report(namespace, &report);
         }
 

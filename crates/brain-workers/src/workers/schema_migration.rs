@@ -302,11 +302,14 @@ impl SchemaMigrationWorker {
                 let rtxn = metadata
                     .read_txn()
                     .map_err(|e| WorkerError::Internal(format!("flag_sweep rtxn: {e}")))?;
-                predicates_active_for_schema(
-                    &rtxn,
-                    DeclScope::base(&job.namespace),
-                    job.new_version,
-                )
+                // The vocabulary is schema, in the space's namespace `ns.meta`.
+                brain_metadata::schema::source::with(metadata.namespace_meta(), || {
+                    predicates_active_for_schema(
+                        &rtxn,
+                        DeclScope::base(&job.namespace),
+                        job.new_version,
+                    )
+                })
                 .map_err(|e| WorkerError::Internal(format!("flag_sweep active vocab: {e}")))?
             };
 
@@ -401,8 +404,8 @@ fn sweep_and_count(
     // Which predicate ids belong to this namespace — so we skip rows
     // owned by other namespaces entirely.
     let in_namespace: HashSet<PredicateId> = {
-        let t = wtxn
-            .open_table(PREDICATES_TABLE)
+        // Predicates are schema: read from the namespace's `ns.meta`.
+        let t = brain_metadata::schema::source::open(wtxn, PREDICATES_TABLE)
             .map_err(|e| WorkerError::Internal(format!("flag_sweep predicates open: {e}")))?;
         let mut set = HashSet::new();
         for entry in t

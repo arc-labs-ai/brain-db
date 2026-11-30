@@ -101,19 +101,62 @@ impl BrainGraphRetriever {
         Self { stores }
     }
 
-    /// The database holding `scope`'s rows.
+    /// The store of the space holding a namespace-wide walk's anchor, among
+    /// the caller's namespace's spaces; the caller's own space when no space
+    /// holds it, so an absent anchor reads as absent there.
+    fn anchor_store(
+        &self,
+        scope: GraphScope,
+        query: &GraphQuery,
+    ) -> Result<SharedMetadataDb, GraphError> {
+        let anchor = match query {
+            GraphQuery::Star { anchor, .. } | GraphQuery::Subgraph { anchor, .. } => *anchor,
+            GraphQuery::Path { from, .. } => brain_index::GraphAnchor::Entity(*from),
+        };
+        if let brain_index::GraphAnchor::Memory(id) = anchor {
+            return self.stores.memory_store(id).map_err(|e| {
+                GraphError::IndexUnavailable(format!("anchor's space store unopenable: {e}"))
+            });
+        }
+        let brain_index::GraphAnchor::Entity(entity) = anchor else {
+            return self.store(scope);
+        };
+        let namespace = brain_core::NamespaceId::from(scope.namespace());
+        let spaces = self.stores.namespace_spaces(namespace).map_err(|e| {
+            GraphError::IndexUnavailable(format!("namespace spaces unopenable: {e}"))
+        })?;
+        for (_, store) in spaces {
+            let holds = store
+                .read_txn()
+                .ok()
+                .and_then(|rtxn| {
+                    rtxn.open_table(brain_metadata::tables::entity::ENTITIES_TABLE)
+                        .ok()
+                })
+                .and_then(|t| t.get(&entity.to_bytes()).ok().flatten().map(|_| ()))
+                .is_some();
+            if holds {
+                return Ok(store);
+            }
+        }
+        self.store(scope)
+    }
+
+    /// The database holding `scope`'s rows: its space's own store.
     ///
     /// Resolution is fallible and never falls back: a namespace whose store
     /// will not open is reported, never replaced by another namespace's
     /// store.
     fn store(&self, scope: GraphScope) -> Result<SharedMetadataDb, GraphError> {
         let namespace = brain_core::NamespaceId::from(scope.namespace());
-        self.stores.get(namespace).map_err(|e| {
-            GraphError::IndexUnavailable(format!(
-                "namespace store {} unopenable: {e}",
-                scope.namespace()
-            ))
-        })
+        self.stores
+            .space(namespace, scope.space_bytes())
+            .map_err(|e| {
+                GraphError::IndexUnavailable(format!(
+                    "namespace store {} unopenable: {e}",
+                    scope.namespace()
+                ))
+            })
     }
 }
 
@@ -130,7 +173,14 @@ impl GraphRetriever for BrainGraphRetriever {
         let scope = config.scope()?;
         validate_graph_depth(query, config)?;
 
-        let store = self.store(scope)?;
+        // A walk reads the store of the space its anchor lives in: an edge or
+        // a relation never leaves its space's store. Space-scoped, that is the
+        // caller's space; namespace-wide, the anchor may sit in a sibling.
+        let store = if config.namespace_wide {
+            self.anchor_store(scope, query)?
+        } else {
+            self.store(scope)?
+        };
         let row_scope =
             brain_metadata::RowScope::from_bytes(scope.namespace(), scope.space_bytes());
         let rtxn = store

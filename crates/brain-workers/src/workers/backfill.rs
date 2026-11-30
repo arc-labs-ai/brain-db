@@ -569,7 +569,7 @@ mod tests {
 
     impl Fixture {
         fn store(&self, namespace: NamespaceId) -> SharedMetadataDb {
-            self.stores.get(namespace).unwrap()
+            self.stores.space(namespace, [0u8; 16]).unwrap()
         }
     }
 

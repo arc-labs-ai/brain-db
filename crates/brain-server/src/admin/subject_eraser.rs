@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use brain_core::NamespaceId;
 use brain_metadata::entity::erasure::{
-    subject_erase_phase1, subject_erase_phase1_live_store, Phase1Error,
+    subject_erase_phase1_in, subject_erase_phase1_live_store, Phase1Error,
 };
 use brain_metadata::erasure_receipt::{
     ReceiptDraft, ReceiptLog, SignedReceipt, ERASURE_RECEIPTS_FILE,
@@ -31,8 +31,19 @@ pub(crate) struct StoreSubjectEraser {
 struct NamespaceStore {
     shard: brain_core::ShardId,
     id: NamespaceId,
+    /// The namespace's `ns.meta`: its space registry and legal holds.
     db: Arc<MetadataDb>,
+    /// Resolves the store of each space the erasure sweeps.
+    stores: brain_planner::executor::context::NamespaceStores,
     receipt_path: PathBuf,
+}
+
+impl NamespaceStore {
+    fn space(&self, space: [u8; 16]) -> Result<Arc<MetadataDb>, EraseError> {
+        self.stores
+            .space(self.id, space)
+            .map_err(|e| failed("space store", e))
+    }
 }
 
 fn failed(stage: &'static str, error: impl std::fmt::Display) -> EraseError {
@@ -71,7 +82,9 @@ impl StoreSubjectEraser {
             namespace_row(&rtxn, id)
                 .map_err(|e| failed("namespace registry", e))?
                 .ok_or(EraseError::UnknownNamespace)?;
-            let db = stores.get(id).map_err(|e| failed("namespace store", e))?;
+            let db = stores
+                .namespace(id)
+                .map_err(|e| failed("namespace store", e))?;
             let root = db
                 .path()
                 .parent()
@@ -81,6 +94,7 @@ impl StoreSubjectEraser {
                 shard: shard.shard_id(),
                 id,
                 db,
+                stores: stores.clone(),
                 receipt_path,
             });
         }
@@ -142,8 +156,10 @@ impl SubjectEraser for StoreSubjectEraser {
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
         // the subject's key for every space in the namespace.
-        subject_erase_phase1(
+        let space_db = store.space(space)?;
+        subject_erase_phase1_in(
             &store.db,
+            &space_db,
             keys.as_ref(),
             &signer,
             RowScope::from_bytes(store.id.raw(), space),
@@ -167,13 +183,13 @@ impl SubjectEraser for StoreSubjectEraser {
             .keys()?
             .erasure_keys(store.shard, store.id)
             .map_err(|e| failed("keystore", e))?;
-        let wtxn = store
-            .db
+        let space_db = store.space(space)?;
+        let wtxn = space_db
             .write_txn()
             .map_err(|e| failed("live-store transaction", e))?;
         let report = subject_erase_phase1_live_store(
             &wtxn,
-            store.db.aids(),
+            space_db.aids(),
             &*keys,
             RowScope::from_bytes(store.id.raw(), space),
             subject,

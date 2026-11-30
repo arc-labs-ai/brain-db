@@ -303,7 +303,7 @@ pub async fn handle_schema_get(
     }
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -397,7 +397,7 @@ pub async fn handle_schema_list(
     let rows = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let caller_space: [u8; 16] = ctx.executor.caller_space.into();
@@ -554,7 +554,7 @@ fn check_merged_schema_source_cap(
 ) -> Result<(), OpError> {
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     let current = schema_active(&rtxn, DeclScope::space(namespace, space))
@@ -590,7 +590,7 @@ fn active_source_covers_for(
 ) -> Result<bool, OpError> {
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     active_source_covers(&rtxn, DeclScope::space(namespace, space), schema)
@@ -662,7 +662,7 @@ fn classify_schema_merge(
 
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
@@ -985,7 +985,7 @@ mod tests {
             // not the shard store that holds the registry.
             let metadata = ctx
                 .executor
-                .tenant_store()
+                .namespace_store()
                 .expect("caller namespace store must open");
             (dir, ctx, metadata)
         }

@@ -102,7 +102,7 @@ pub async fn handle_schema_drop(
     let (current_version, mut schema, prior_text): (u32, Schema, Option<String>) = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let Some(active_row) = schema_active_row(&rtxn, DeclScope::space(&namespace, space))
@@ -142,7 +142,7 @@ pub async fn handle_schema_drop(
     let referencing_rows = {
         let wtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let n = match target_kind {
@@ -545,7 +545,7 @@ mod tests {
         // owns.
         let metadata = ctx
             .executor
-            .tenant_store()
+            .namespace_store()
             .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }

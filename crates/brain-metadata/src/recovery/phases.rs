@@ -677,16 +677,19 @@ impl MetadataDb {
                     // under, so replay re-interns there. Re-interning at the
                     // namespace base would plant a space's own vocabulary
                     // where every sibling space resolves it.
-                    let pid = predicate_intern_or_get(
-                        &wtxn,
-                        DeclScope::space(namespace, scope.space_id_bytes),
-                        name,
-                        /* first_seen_lsn */ 0,
-                        s.extracted_at_unix_nanos,
-                    )
-                    .map_err(|e| {
-                        MetadataSinkError::Corruption(format!("predicate_intern_or_get: {e}"))
-                    })?;
+                    let pid = self
+                        .in_schema_txn(&wtxn, |schema| {
+                            predicate_intern_or_get(
+                                schema,
+                                DeclScope::space(namespace, scope.space_id_bytes),
+                                name,
+                                /* first_seen_lsn */ 0,
+                                s.extracted_at_unix_nanos,
+                            )
+                        })
+                        .map_err(|e| {
+                            MetadataSinkError::Corruption(format!("predicate_intern_or_get: {e}"))
+                        })?;
                     s.predicate = pid;
                 }
                 // The WAL body row carries the per-utterance session; replay
@@ -1304,23 +1307,26 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("space_delete decode: {e}")))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            crate::registry::space_delete_registry(
-                &wtxn,
-                // A replayed SpaceDelete drops the purged space's retrieval
-                // aids too, when this store has a cache attached. The shard
-                // store replay runs with none — the cache is a per-namespace
-                // sibling file — so a replay there reaches no aid, which is
-                // the same limit the name-tag half of replay has and is noted
-                // in the restart-reconstruction table rather than hidden.
-                self.aids(),
-                self.space_keys(),
-                b.namespace_id,
-                b.space_id,
-                // The destruction record is stamped in milliseconds; the
-                // WAL record's own instant is the one the purge happened
-                // at, so a replay records the same moment.
-                timestamp_ns / 1_000_000,
-            )
+            // The space's rows are erased here, in its own store; its
+            // registry row, residency and declarations in its namespace's
+            // `ns.meta`.
+            self.in_schema_txn(&wtxn, |registry| {
+                crate::space::purge::space_purge_in(
+                    &wtxn,
+                    registry,
+                    // A replayed SpaceDelete drops the purged space's
+                    // retrieval aids too, when this store has a cache
+                    // attached.
+                    self.aids(),
+                    self.space_keys(),
+                    b.namespace_id,
+                    b.space_id,
+                    // The destruction record is stamped in milliseconds; the
+                    // WAL record's own instant is the one the purge happened
+                    // at, so a replay records the same moment.
+                    timestamp_ns / 1_000_000,
+                )
+            })
             .map_err(|e| MetadataSinkError::Corruption(format!("space_delete: {e}")))?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
@@ -1339,15 +1345,18 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("session_create decode: {e}")))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            crate::registry::session_create(
-                &wtxn,
-                self.space_keys(),
-                b.namespace_id,
-                b.space_id,
-                b.session_id,
-                b.created_at_unix_nanos,
-                b.title.clone(),
-            )
+            self.in_schema_txn(&wtxn, |registry| {
+                crate::registry::session_create_in(
+                    &wtxn,
+                    registry,
+                    self.space_keys(),
+                    b.namespace_id,
+                    b.space_id,
+                    b.session_id,
+                    b.created_at_unix_nanos,
+                    b.title.clone(),
+                )
+            })
             .map_err(|e| MetadataSinkError::Corruption(format!("session_create: {e}")))?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
@@ -1365,12 +1374,15 @@ impl MetadataDb {
             .map_err(|e| MetadataSinkError::Corruption(format!("session_delete decode: {e}")))?;
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            crate::registry::session_delete_registry(
-                &wtxn,
-                b.namespace_id,
-                b.space_id,
-                b.session_id,
-            )
+            self.in_schema_txn(&wtxn, |registry| {
+                crate::registry::session_delete_registry_in(
+                    &wtxn,
+                    registry,
+                    b.namespace_id,
+                    b.space_id,
+                    b.session_id,
+                )
+            })
             .map_err(|e| MetadataSinkError::Corruption(format!("session_delete: {e}")))?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }

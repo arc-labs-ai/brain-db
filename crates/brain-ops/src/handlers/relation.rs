@@ -132,7 +132,7 @@ pub async fn handle_relation_create(
     let (resolved_ty, resolved_is_symmetric, intern_hint) = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -304,7 +304,11 @@ pub async fn handle_relation_get(
         (current, false)
     };
 
-    let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &current);
+    // The relation type's name is schema, in the namespace's `ns.meta`.
+    let view =
+        brain_metadata::schema::source::with(ctx.executor.tenant_store()?.namespace_meta(), || {
+            project_view(&rtxn, &mut RelationTypeQnames::new(), &current)
+        });
     Ok(RelationGetResponse {
         relation: view,
         returned_via_supersession,
@@ -337,7 +341,7 @@ pub async fn handle_relation_supersede(
     let rt = {
         let wtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let active_version = schema_active_wtxn(&wtxn, DeclScope::space(namespace, caller_space))
@@ -631,6 +635,10 @@ fn run_list(
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    // Schema reads resolve against the namespace's `ns.meta`; nothing below
+    // awaits, so the source cannot outlive this handler's synchronous read.
+    let _schema =
+        brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
 
     let relation_type = if type_filter.is_empty() {
         None
@@ -823,6 +831,10 @@ pub async fn handle_relation_traverse(
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    // Schema reads resolve against the namespace's `ns.meta`; nothing below
+    // awaits, so the source cannot outlive this handler's synchronous read.
+    let _schema =
+        brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
 
     // Resolve type qnames → ids. Same dispatch as LIST: schemaless
     // unknown qnames just contribute zero matches; schema-strict

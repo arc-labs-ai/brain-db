@@ -442,7 +442,12 @@ async fn seeded_pattern_extractor_persists_entities_end_to_end() {
     // path minus the live GLiNER model.
     let mut fixture = build_fixture_with_registry(ExtractorRegistry::new());
     let pattern_def = {
-        let rtxn = fixture.metadata.read_txn().unwrap();
+        // The seeded system schema lives in the namespace's `ns.meta`.
+        let schema = fixture
+            .metadata
+            .namespace_meta()
+            .expect("a space store has ns.meta");
+        let rtxn = schema.read_txn().unwrap();
         let defs = brain_metadata::extractor_list(&rtxn).expect("extractor_list");
         defs.into_iter()
             .find(|d| d.kind() == Some(ExtractorKind::Pattern))
@@ -505,7 +510,12 @@ async fn shard_registry_with_real_gliner_persists_entities() {
     // registry the way the shard does.
     let fixture = build_fixture_with_registry(ExtractorRegistry::new());
     let (defs, entity_type_qnames) = {
-        let rtxn = fixture.metadata.read_txn().unwrap();
+        // The seeded system schema lives in the namespace's `ns.meta`.
+        let schema = fixture
+            .metadata
+            .namespace_meta()
+            .expect("a space store has ns.meta");
+        let rtxn = schema.read_txn().unwrap();
         let defs = brain_metadata::extractor_list(&rtxn).expect("extractor_list");
         let t = rtxn
             .open_table(brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE)

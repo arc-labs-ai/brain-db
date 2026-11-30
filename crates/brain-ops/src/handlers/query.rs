@@ -194,6 +194,10 @@ fn resolve_predicate_filter(
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    // Schema reads resolve against the namespace's `ns.meta`; nothing below
+    // awaits, so the source cannot outlive this handler's synchronous read.
+    let _schema =
+        brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
     let mut out = Vec::with_capacity(qnames.len());
     for q in qnames {
         if q.is_empty() || !q.contains(':') {
@@ -353,6 +357,7 @@ fn build_executor_context(
         lexical: ctx.lexical_retriever.clone(),
         graph: ctx.graph_retriever.clone(),
         metadata: ctx.executor.tenant_store()?.clone(),
+        stores: Vec::new(),
         caller_namespace: ctx.executor.caller_namespace.raw(),
         caller_space: ctx.executor.caller_space,
         // QUERY is always single-space scoped — namespace-wide is a

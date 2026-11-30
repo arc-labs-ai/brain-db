@@ -1200,10 +1200,13 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
     // predicate match — `statement_supersede` refuses a mismatch on any of
     // the three, which would refuse this record for the wrong reason.
     let mut replacement = {
-        // The owner namespace's own store, which is where the create landed:
+        // The owner's own space store, which is where the create landed:
         // `db` is the shard store and holds the registry, not the rows.
         let owner_store = writer
-            .store_for_tests(brain_core::NamespaceId::from(OWNER_NAMESPACE))
+            .space_store_for_tests(
+                brain_core::NamespaceId::from(OWNER_NAMESPACE),
+                SpaceId::from(SPACE),
+            )
             .unwrap();
         let rtxn = owner_store.read_txn().unwrap();
         brain_metadata::statement::statement_get(&rtxn, defended)
@@ -1349,11 +1352,14 @@ fn a_memory_forget_from_another_space_leaves_the_owners_row_active_after_replay(
         "the caller is told the memory is not there, got: {refusal}",
     );
     assert!(
-        // The LIVE check reads the owner namespace's own store; `db` is the
+        // The LIVE check reads the owner's own space store; `db` is the
         // shard store and holds no memory row.
         memory_is_active(
             &writer
-                .store_for_tests(brain_core::NamespaceId::from(OWNER_NAMESPACE))
+                .space_store_for_tests(
+                    brain_core::NamespaceId::from(OWNER_NAMESPACE),
+                    SpaceId::from(SPACE),
+                )
                 .unwrap(),
             defended,
         ),

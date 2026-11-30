@@ -66,6 +66,41 @@ pub enum SystemSchemaError {
 /// opens. Both branches are idempotent for inputs that match the
 /// stored state.
 pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
+    seed_system_schema_at(db, None)
+}
+
+/// [`seed_system_schema`] for a store at one level of the space layout. The
+/// system namespace's registry row is seeded where the registry lives (the
+/// shard store) and the system schema where schema lives (a namespace's
+/// `ns.meta`); a store holding every table gets both. A space store holds
+/// neither and is not seeded.
+///
+/// # Errors
+/// As [`seed_system_schema`].
+pub fn seed_system_schema_at(
+    db: &Database,
+    level: Option<crate::tables::StoreLevel>,
+) -> Result<(), SystemSchemaError> {
+    use crate::tables::StoreLevel;
+    if level == Some(StoreLevel::Space) {
+        return Ok(());
+    }
+    // A namespace's `ns.meta` mirrors the system namespace's row too.
+    let seeds_registry = level != Some(StoreLevel::Space);
+    let seeds_schema = matches!(level, None | Some(StoreLevel::Namespace));
+    if level.is_some() {
+        // `MetadataDb::open_at` materialized this level's tables; running the
+        // full set here would put every other level's tables in this file.
+        let wtxn = db.begin_write()?;
+        if seeds_registry {
+            crate::namespace::seed_system_namespace(&wtxn, now_unix_nanos())?;
+        }
+        wtxn.commit()?;
+        if !seeds_schema {
+            return Ok(());
+        }
+        return seed_schema_rows(db);
+    }
     // Ensure every metadata table is materialized before any read.
     // In production this is a no-op (MetadataDb::open already runs
     // open_or_init_schema which calls materialize_all_tables), but
@@ -78,6 +113,26 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         wtxn.commit()?;
     }
 
+    {
+        let wtxn = db.begin_write()?;
+        // Seed the reserved `brain` system namespace at id 0 so every shard
+        // has the tenant boundary's system slot present from byte zero.
+        // Idempotent on reopen.
+        crate::namespace::seed_system_namespace(&wtxn, now_unix_nanos())?;
+        wtxn.commit()?;
+    }
+    seed_schema_rows(db)
+}
+
+fn now_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Seed the system schema on first open, reconcile it on later ones.
+fn seed_schema_rows(db: &Database) -> Result<(), SystemSchemaError> {
     let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)
         .expect("system schema must parse — include_str!() content is compile-time");
     let validated = validate_system_schema(&schema).unwrap_or_else(|errs| {
@@ -91,16 +146,9 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         schema_active(&rtxn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))?
     };
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    let now = now_unix_nanos();
 
     let wtxn = db.begin_write()?;
-    // Seed the reserved `brain` system namespace at id 0 so every shard
-    // has the tenant boundary's system slot present from byte zero.
-    // Idempotent on reopen.
-    crate::namespace::seed_system_namespace(&wtxn, now)?;
     match active {
         None => {
             // SPACE_BASE: the built-ins are the whole deployment's, not any

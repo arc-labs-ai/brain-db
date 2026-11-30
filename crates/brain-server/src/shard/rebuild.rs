@@ -112,7 +112,13 @@ pub(crate) trait TenantStores {
 /// for which partial coverage is worse than no rebuild at all.
 #[derive(Debug)]
 pub(crate) struct NamespaceSweep {
-    namespaces: Vec<brain_core::NamespaceId>,
+    /// Each namespace with its `ns.meta` and the stores of all its spaces.
+    namespaces: Vec<(
+        brain_core::NamespaceId,
+        SharedMetadataDb,
+        Vec<SharedMetadataDb>,
+    )>,
+    /// Every space store, flat, in namespace order.
     stores: Vec<SharedMetadataDb>,
 }
 
@@ -150,14 +156,21 @@ impl NamespaceSweep {
         let mut stores_opened = Vec::with_capacity(ids.len());
         for id in ids {
             let namespace = brain_core::NamespaceId::from(id);
-            let store = stores.get(namespace).map_err(|error| {
+            let refused = |error: brain_metadata::MetadataDbError| {
                 format!(
-                    "namespace {id}'s store will not open: {error}; refusing to publish a \
+                    "namespace {id}'s stores will not open: {error}; refusing to publish a \
                      derived index that would report its rows as absent"
                 )
-            })?;
-            namespaces.push(namespace);
-            stores_opened.push(store);
+            };
+            let meta = stores.namespace(namespace).map_err(refused)?;
+            let spaces: Vec<SharedMetadataDb> = stores
+                .namespace_spaces(namespace)
+                .map_err(refused)?
+                .into_iter()
+                .map(|(_, store)| store)
+                .collect();
+            stores_opened.extend(spaces.iter().cloned());
+            namespaces.push((namespace, meta, spaces));
         }
         Ok(Self {
             namespaces,
@@ -165,8 +178,8 @@ impl NamespaceSweep {
         })
     }
 
-    /// Each namespace with the store its rows live in, in ascending namespace
-    /// order.
+    /// Each namespace with its `ns.meta` and the stores its rows live in, one
+    /// per space, in ascending namespace order.
     ///
     /// A per-namespace derived index — either lexical index — is addressed by
     /// namespace, so a caller rebuilding one needs the id as well as the
@@ -174,8 +187,16 @@ impl NamespaceSweep {
     /// [`TenantStores::tenant_stores`] still answers.
     pub(crate) fn pairs(
         &self,
-    ) -> impl Iterator<Item = (brain_core::NamespaceId, &SharedMetadataDb)> {
-        self.namespaces.iter().copied().zip(self.stores.iter())
+    ) -> impl Iterator<
+        Item = (
+            brain_core::NamespaceId,
+            &SharedMetadataDb,
+            &[SharedMetadataDb],
+        ),
+    > {
+        self.namespaces
+            .iter()
+            .map(|(namespace, meta, spaces)| (*namespace, meta, spaces.as_slice()))
     }
 }
 
@@ -2313,10 +2334,10 @@ mod tests {
         let resolver = NamespaceStores::new(shard_store.clone(), root.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));
         let ns_a = resolver
-            .get(NamespaceId::from(1))
+            .space(NamespaceId::from(1), [0u8; 16])
             .expect("namespace 1 opens");
         let ns_b = resolver
-            .get(NamespaceId::from(2))
+            .space(NamespaceId::from(2), [0u8; 16])
             .expect("namespace 2 opens");
         let a = seed_one_entity(&ns_a, "Tenant A", 1);
         let b = seed_one_entity(&ns_b, "Tenant B", 2);
@@ -2443,11 +2464,12 @@ mod tests {
         let resolver = NamespaceStores::new(shard_store, root.path().to_path_buf())
             .with_key_sources(Arc::new(FixtureKeySources));
         resolver
-            .get(NamespaceId::from(1))
+            .space(NamespaceId::from(1), [0u8; 16])
             .expect("namespace 1 opens");
-        // Namespace 7's store path is a DIRECTORY, so redb cannot open it.
+        // Namespace 7's own store (`ns.meta`) path is a DIRECTORY, so redb
+        // cannot open it.
         let unopenable =
-            brain_storage::NamespacePaths::at(root.path(), NamespaceId::from(7)).metadata_db();
+            brain_storage::NamespacePaths::at(root.path(), NamespaceId::from(7)).ns_meta();
         std::fs::create_dir_all(&unopenable).unwrap();
 
         let err = NamespaceSweep::complete(&resolver, root.path())

@@ -785,23 +785,25 @@ impl RealWriterHandle {
     /// early-out replay path before they build the full `Write`.
     #[must_use]
     ///
-    /// Reads `namespace`'s own store, which is where `submit` stamps the row.
+    /// Reads the write's own space store, which is where `submit` stamps the
+    /// row.
     /// A store that will not open answers `Miss`: `submit` opens the same store
     /// and reports the fault itself.
     pub fn idempotency_lookup(
         &self,
         namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
         write_id: crate::write::WriteId,
         request_hash: Option<[u8; 32]>,
     ) -> submit::CacheLookup {
-        let Ok(store) = self.store_for(namespace) else {
+        let Ok(store) = self.store_for(namespace, space) else {
             return submit::CacheLookup::Miss;
         };
         self.write_idempotency
             .lookup_with_hash(&store, write_id, request_hash)
     }
 
-    /// The store a write belongs in, chosen by the write's own namespace.
+    /// The store a write belongs in, chosen by the write's own space.
     ///
     /// Every apply phase opens its transaction here, which is what makes a
     /// cross-tenant write unrepresentable rather than merely unlikely. Kept
@@ -810,8 +812,46 @@ impl RealWriterHandle {
     pub(crate) fn store_for(
         &self,
         namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        self.stores.get(namespace)
+        self.stores.space(namespace, space)
+    }
+
+    /// The store of the space a memory lives in, read off its id.
+    pub(crate) fn store_for_memory(
+        &self,
+        id: MemoryId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.memory_store(id)
+    }
+
+    /// The store a whole write commits in.
+    ///
+    /// A write commits in exactly one store (architecture §4b: a transaction
+    /// is scoped to one space). A write of namespace-level phases — a schema
+    /// upload, a space's registration — commits in `ns.meta`; every other
+    /// write commits in its own space's store.
+    pub(crate) fn store_for_write(
+        &self,
+        write: &crate::write::Write,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        if write
+            .phases
+            .iter()
+            .any(crate::write::Phase::is_namespace_level)
+        {
+            self.namespace_store(write.namespace)
+        } else {
+            self.store_for(write.namespace, write.space_id)
+        }
+    }
+
+    /// A namespace's own store, `ns.meta`.
+    pub(crate) fn namespace_store(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.namespace(namespace)
     }
 
     /// [`Self::store_for`] for a fixture that holds only this writer.
@@ -827,7 +867,21 @@ impl RealWriterHandle {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        self.store_for(namespace)
+        self.store_for(namespace, SpaceId::default())
+    }
+
+    /// [`Self::store_for_tests`] for a write submitted in `space` rather than
+    /// the nil space: the store of that space, where its rows landed.
+    ///
+    /// # Errors
+    /// Propagates a store that will not open.
+    #[doc(hidden)]
+    pub fn space_store_for_tests(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: SpaceId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.store_for(namespace, space)
     }
 
     /// The shard-level store: the namespace registry and anything a boot must
@@ -1075,8 +1129,13 @@ impl WriterHandle for RealWriterHandle {
     fn reserve_memory_id<'a>(
         &'a self,
         namespace: NamespaceId,
+        space: SpaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>> {
         Box::pin(async move {
+            let ord = self
+                .stores
+                .space_ord(namespace, space)
+                .map_err(|e| WriterError::Internal(format!("reserve space ordinal: {e}")))?;
             let slot = self.take_arena_slot()?;
             // The version a slot's next occupant carries is read from the store
             // that holds `namespace`'s rows, because that is the one store a
@@ -1091,7 +1150,7 @@ impl WriterHandle for RealWriterHandle {
             // than minted, so the cursor handing out a live slot surfaces here
             // instead of overwriting that memory's identity.
             let version: u32 = {
-                let store = self.store_for(namespace).map_err(|e| {
+                let store = self.store_for(namespace, space).map_err(|e| {
                     WriterError::Internal(format!("reserve slot version store: {e}"))
                 })?;
                 let rtxn = store
@@ -1102,7 +1161,7 @@ impl WriterHandle for RealWriterHandle {
                 )
                 .map_err(|e| WriterError::Internal(format!("reserve slot version: {e}")))?
             };
-            Ok(MemoryId::pack(namespace.raw(), slot, version))
+            Ok(MemoryId::pack_in(namespace.raw(), ord, slot, version))
         })
     }
 
@@ -1462,7 +1521,9 @@ mod cursor_tests {
         let a = writer(metadata.clone());
         a.open_slot_run().unwrap();
         let ids: Vec<_> = (0..3)
-            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .map(|_| {
+                block_on(a.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap()
+            })
             .collect();
         for id in ids.iter().copied() {
             put_memory(&metadata, id);
@@ -1481,7 +1542,7 @@ mod cursor_tests {
         drop(a);
         let b = writer(metadata.clone());
         b.open_slot_run().unwrap();
-        let next = block_on(b.reserve_memory_id(NamespaceId::from(1))).unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap();
         assert!(next.slot() > ids.iter().map(|id| id.slot()).max().unwrap());
         assert!(ids.iter().all(|id| *id != next));
     }
@@ -1501,10 +1562,13 @@ mod cursor_tests {
         a.open_slot_run().unwrap();
         // The tenant that sorts last takes the lowest slot, so the last row in
         // the table is the one that has assigned the least.
-        let trailing = block_on(a.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        let trailing =
+            block_on(a.reserve_memory_id(NamespaceId::from(9), SpaceId::default())).unwrap();
         put_memory(&metadata, trailing);
         let leading: Vec<_> = (0..40)
-            .map(|_| block_on(a.reserve_memory_id(NamespaceId::from(1))).unwrap())
+            .map(|_| {
+                block_on(a.reserve_memory_id(NamespaceId::from(1), SpaceId::default())).unwrap()
+            })
             .collect();
         for id in leading.iter().copied() {
             put_memory(&metadata, id);
@@ -1518,7 +1582,7 @@ mod cursor_tests {
 
         let b = writer(metadata.clone());
         b.open_slot_run().unwrap();
-        let next = block_on(b.reserve_memory_id(NamespaceId::from(9))).unwrap();
+        let next = block_on(b.reserve_memory_id(NamespaceId::from(9), SpaceId::default())).unwrap();
         assert!(
             next.slot() > highest,
             "resumed at slot {} which another tenant already holds (highest assigned {highest})",
@@ -1535,7 +1599,7 @@ mod cursor_tests {
         let w = writer(metadata);
         let slots: Vec<_> = (0..brain_metadata::tables::id_cursor::ARENA_SLOT_RUN_LEN + 5)
             .map(|_| {
-                block_on(w.reserve_memory_id(NamespaceId::from(1)))
+                block_on(w.reserve_memory_id(NamespaceId::from(1), SpaceId::default()))
                     .unwrap()
                     .slot()
             })
@@ -1595,7 +1659,7 @@ mod cursor_tests {
         }
 
         w.open_slot_run().unwrap();
-        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace, SpaceId::default())).unwrap();
         assert_eq!(minted.slot(), slot);
         assert_eq!(
             minted.version(),
@@ -1629,7 +1693,7 @@ mod cursor_tests {
         }
 
         w.open_slot_run().unwrap();
-        let minted = block_on(w.reserve_memory_id(namespace)).unwrap();
+        let minted = block_on(w.reserve_memory_id(namespace, SpaceId::default())).unwrap();
         assert_eq!(minted.slot(), slot);
         assert_eq!(
             minted.version(),
@@ -1664,7 +1728,7 @@ mod cursor_tests {
 
         w.open_slot_run().unwrap();
         assert!(
-            block_on(w.reserve_memory_id(namespace)).is_err(),
+            block_on(w.reserve_memory_id(namespace, SpaceId::default())).is_err(),
             "minting onto a slot the namespace still holds would hand out an \
              identifier that already names a live memory",
         );

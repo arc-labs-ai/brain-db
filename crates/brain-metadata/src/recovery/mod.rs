@@ -68,6 +68,8 @@ impl MetadataSink for MetadataDb {
         timestamp_ns: u64,
         payload: &WalPayload,
     ) -> Result<(), MetadataSinkError> {
+        // A space store's rows are checked against its namespace's schema.
+        let _schema = crate::schema::source::enter(self.namespace_meta());
         match payload {
             WalPayload::Encode(p) => self.apply_encode(lsn, timestamp_ns, p),
             WalPayload::Forget(p) => self.apply_forget(lsn, timestamp_ns, p),

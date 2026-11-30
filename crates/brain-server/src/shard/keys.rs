@@ -929,7 +929,7 @@ mod tests {
             );
             NamespaceStores::new(metadata, shard_root)
                 .with_key_sources(sources.for_shard(0))
-                .get(NS)
+                .space(NS, [0u8; 16])
                 .expect("namespace store")
         }
     }

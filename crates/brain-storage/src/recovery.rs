@@ -181,6 +181,50 @@ pub trait RecoverySinks {
     /// Refuses a body whose namespace cannot be read, rather than guessing one.
     fn phase_body_namespace(&self, record: &PhaseBodyRecord)
         -> Result<NamespaceId, SinkRouteError>;
+
+    /// The store a record scoped to `scope` replays into.
+    ///
+    /// Defaults to the namespace's one store, which is every sink set that
+    /// keeps a namespace in a single file. A sink set laid out per space
+    /// (architecture §2) overrides it to answer with the space's own store.
+    ///
+    /// # Errors
+    /// As [`Self::namespace_sink`].
+    fn scope_sink(&self, scope: RecordScope) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        self.namespace_sink(scope.namespace())
+    }
+
+    /// The scope a phase body was written under. Defaults to its namespace.
+    ///
+    /// # Errors
+    /// As [`Self::phase_body_namespace`].
+    fn phase_body_scope(&self, record: &PhaseBodyRecord) -> Result<RecordScope, SinkRouteError> {
+        self.phase_body_namespace(record)
+            .map(RecordScope::Namespace)
+    }
+}
+
+/// Where a record's rows live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordScope {
+    /// A namespace's own state: its registry, schema and holds (`ns.meta`).
+    Namespace(NamespaceId),
+    /// One space's rows, named by the scope the write ran under.
+    Space(NamespaceId, brain_core::SpaceId),
+    /// The rows of the space a memory lives in, named by the ordinal its id
+    /// carries: the routing for records that carry an id and no scope.
+    Memory(brain_core::MemoryId),
+}
+
+impl RecordScope {
+    /// The namespace this scope is inside.
+    #[must_use]
+    pub fn namespace(self) -> NamespaceId {
+        match self {
+            Self::Namespace(namespace) | Self::Space(namespace, _) => namespace,
+            Self::Memory(id) => id.namespace(),
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -918,7 +962,7 @@ fn apply(
 /// encoding of a row type this crate does not depend on, so the namespace is
 /// read by the caller's [`RecoverySinks::phase_body_namespace`].
 enum Home<'a> {
-    Namespace(NamespaceId),
+    Scope(RecordScope),
     Shard,
     Body(&'a PhaseBodyRecord),
 }
@@ -933,28 +977,32 @@ enum Home<'a> {
 /// field of its own.
 fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryError> {
     let _ = lsn;
+    let space = |namespace, space| Home::Scope(RecordScope::Space(namespace, space));
+    let memory = |id| Home::Scope(RecordScope::Memory(id));
     match payload {
         // The field: the issuing tenant, even when the id names another
         // tenant's row. That record routes here and is refused by the apply
         // path against the row's own stored scope, which is where the
         // cross-tenant check belongs and already lives.
-        WalPayload::Encode(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::Forget(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::RestoreMemory(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::Encode(p) => Ok(space(p.namespace_id, p.space_id)),
+        WalPayload::Forget(p) => Ok(space(p.namespace_id, p.space_id)),
+        WalPayload::RestoreMemory(p) => Ok(space(p.namespace_id, p.space_id)),
         // The field alone: an edge and a relation name node references, not one
         // owning id, so the scope the write ran under is the only statement.
-        WalPayload::Link(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::Unlink(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::RelationLink(p) => Ok(Home::Namespace(p.namespace_id)),
-        WalPayload::RelationSupersede(p) => Ok(Home::Namespace(p.new.namespace_id)),
-        WalPayload::RelationTombstone(p) => Ok(Home::Namespace(p.namespace_id)),
+        WalPayload::Link(p) => Ok(space(p.namespace_id, p.space_id)),
+        WalPayload::Unlink(p) => Ok(space(p.namespace_id, p.space_id)),
+        WalPayload::RelationLink(p) => Ok(space(p.namespace_id, p.space_id)),
+        WalPayload::RelationSupersede(p) => Ok(space(p.new.namespace_id, p.new.space_id)),
+        WalPayload::RelationTombstone(p) => Ok(space(p.namespace_id, p.space_id)),
+        // A consolidation carries its own scope: every source shares one
+        // space, and the summary is written into it.
+        WalPayload::Consolidate(p) => Ok(space(p.namespace_id, p.space_id)),
         // The id alone: these records carry no scope field, and the namespace
         // in the id is what makes the row they touch nameable at all.
-        WalPayload::Reclaim(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::Consolidate(p) => Ok(Home::Namespace(p.new_memory_id.namespace())),
-        WalPayload::UpdateKind(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::UpdateSession(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::MigrateEmbedding(p) => Ok(Home::Namespace(p.memory_id.namespace())),
+        WalPayload::Reclaim(p) => Ok(memory(p.memory_id)),
+        WalPayload::UpdateKind(p) => Ok(memory(p.memory_id)),
+        WalPayload::UpdateSession(p) => Ok(memory(p.memory_id)),
+        WalPayload::MigrateEmbedding(p) => Ok(memory(p.memory_id)),
         // Shard-level state. A checkpoint's durable point covers every store on
         // the shard and a transaction bracket only moves the LSN watermark, so
         // neither belongs to a tenant.
@@ -991,15 +1039,15 @@ fn resolve_sink(
     lsn: u64,
     payload: &WalPayload,
 ) -> Result<Arc<dyn MetadataSink>, RecoveryError> {
-    let namespace = match home_of(lsn, payload)? {
+    let scope = match home_of(lsn, payload)? {
         Home::Shard => return Ok(sinks.shard_sink()),
-        Home::Namespace(namespace) => namespace,
+        Home::Scope(scope) => scope,
         Home::Body(record) => sinks
-            .phase_body_namespace(record)
+            .phase_body_scope(record)
             .map_err(|source| RecoveryError::Routing { lsn, source })?,
     };
     sinks
-        .namespace_sink(namespace)
+        .scope_sink(scope)
         .map_err(|source| RecoveryError::Routing { lsn, source })
 }
 

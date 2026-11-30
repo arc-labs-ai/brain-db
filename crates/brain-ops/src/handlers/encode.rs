@@ -184,6 +184,7 @@ pub async fn handle_encode(
     let request_hash = encode_request_hash(&req, embedding_model_fp, ctx.executor.caller_space);
     match real_writer.idempotency_lookup(
         ctx.executor.caller_namespace,
+        ctx.executor.caller_space,
         write_id,
         Some(request_hash),
     ) {
@@ -272,7 +273,7 @@ pub async fn handle_encode(
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id(ctx.executor.caller_namespace)
+        .reserve_memory_id(ctx.executor.caller_namespace, ctx.executor.caller_space)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     if let Some(start) = t_reserve {
@@ -1140,11 +1141,18 @@ async fn handle_encode_in_txn(
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;
 
-    // 6. Reserve a MemoryId from the writer.
+    // 6. Reserve a MemoryId from the writer, under the identity the txn
+    //    commits as: a txn begun with `act_as` commits into the delegated
+    //    `(namespace, space)`, and the id names the space its row lands in.
+    let (owner_namespace, owner_space) =
+        match ctx.txn_store.delegated(txn_id, ctx.caller_connection_id) {
+            Some(d) => (d.namespace, d.space_id),
+            None => (ctx.executor.caller_namespace, ctx.executor.caller_space),
+        };
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id(ctx.executor.caller_namespace)
+        .reserve_memory_id(owner_namespace, owner_space)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     let created_at = now_unix_nanos();
@@ -1165,7 +1173,7 @@ async fn handle_encode_in_txn(
     let tier = ctx.caller_trust_tier;
     let metadata = MemoryMetadata::new_active(
         memory_id,
-        ctx.executor.caller_namespace,
+        owner_namespace,
         brain_core::SpaceId(uuid::Uuid::nil()),
         SessionId::from(req.session_id),
         memory_id.slot(),

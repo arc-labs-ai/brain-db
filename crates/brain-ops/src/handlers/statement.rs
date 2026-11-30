@@ -125,7 +125,7 @@ pub async fn handle_statement_create(
     let (predicate_id_opt, schemaless) = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -352,6 +352,9 @@ pub async fn handle_statement_get(
         (current, false)
     };
 
+    // Predicate names are schema, in the namespace's `ns.meta`.
+    let _schema =
+        brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
     let view = project_view(&rtxn, &mut PredicateQnames::new(), &current)?;
     Ok(StatementGetResponse {
         statement: view,
@@ -389,7 +392,7 @@ pub async fn handle_statement_supersede(
     let (predicate_id_opt, schemaless) = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
@@ -441,7 +444,7 @@ pub async fn handle_statement_supersede(
             }
             let wtxn = ctx
                 .executor
-                .tenant_store()?
+                .namespace_store()?
                 .write_txn()
                 .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
             let pid = predicate_intern_or_get(&wtxn, DeclScope::base(namespace), name, 0, now)
@@ -1003,6 +1006,11 @@ pub async fn handle_statement_history(
             });
         }
 
+        // Predicate names are schema, in the namespace's `ns.meta`.
+
+        let _schema =
+            brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
+
         let mut qnames = PredicateQnames::new();
         let mut items = Vec::with_capacity(page.rows.len());
         for s in &page.rows {
@@ -1131,9 +1139,15 @@ pub async fn handle_statement_list(
         } else {
             validate_predicate_qname(&req.predicate)?;
             let (ns, name) = split_qname(&req.predicate)?;
-            let active_version = schema_active(&rtxn, DeclScope::space(ns, caller_space))
+            // Schema is read from the namespace's own store, not the space's.
+            let schema_rtxn = ctx
+                .executor
+                .namespace_store()?
+                .read_txn()
+                .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+            let active_version = schema_active(&schema_rtxn, DeclScope::space(ns, caller_space))
                 .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-            match predicate_lookup_by_qname(&rtxn, DeclScope::space(ns, caller_space), name)
+            match predicate_lookup_by_qname(&schema_rtxn, DeclScope::space(ns, caller_space), name)
                 .map_err(OpError::from)?
             {
                 Some(p) => Some(p.id),
@@ -1269,6 +1283,11 @@ pub async fn handle_statement_list(
                 (page.rows, page.has_more, page.last)
             }
         };
+
+        // Predicate names are schema, in the namespace's `ns.meta`.
+
+        let _schema =
+            brain_metadata::schema::source::enter(ctx.executor.tenant_store()?.namespace_meta());
 
         let mut qnames = PredicateQnames::new();
         let mut out = Vec::with_capacity(page_rows.len());
@@ -2562,21 +2581,21 @@ mod auto_supersede_question_bridge_tests {
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
         writer.set_statement_question_index(Arc::clone(&bridge));
-        // The store the writer's submits land in, which is the namespace's own
-        // database and not the shard store this fixture opened. Seeding the
-        // shard store leaves every entity and predicate in a file the write
-        // path never reads, and `statement_create` then refuses for want of a
-        // registered subject.
+        // The store the writer's submits land in: the store of the very space
+        // every write names, not the shard store this fixture opened nor any
+        // other space's store. Seeding elsewhere leaves every entity in a file
+        // the write path never reads, and `statement_create` then refuses for
+        // want of a registered subject.
+        let space = SpaceId::new();
         let metadata = writer
-            .store_for(brain_core::NamespaceId::SYSTEM)
-            .expect("caller namespace store must open");
-        let _ = &metadata;
+            .store_for(brain_core::NamespaceId::SYSTEM, space)
+            .expect("caller space store must open");
         Fixture {
             _dir: dir,
             writer,
             bridge,
             metadata,
-            space: SpaceId::new(),
+            space,
         }
     }
 
@@ -2602,7 +2621,7 @@ mod auto_supersede_question_bridge_tests {
         id
     }
 
-    fn self_write_txn(fx: &Fixture) -> redb::WriteTransaction {
+    fn self_write_txn(fx: &Fixture) -> brain_metadata::schema::source::StoreWriteTxn {
         fx.metadata.write_txn().unwrap()
     }
 

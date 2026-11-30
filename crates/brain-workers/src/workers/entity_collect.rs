@@ -645,9 +645,10 @@ fn scope_from_key(key: &[u8]) -> RowScope {
 ///
 /// The deadline is measured from the instant this pass first observed
 /// the scope to hold orphaned rows, recorded in the `worker_checkpoints`
-/// row for `(WORKER_ID, scope)`. That row is the deadline's durable
-/// anchor across restarts, and it is written into the same store as the
-/// rows it is about so it survives a per-namespace store split.
+/// row for `(WORKER_ID, scope)` in `checkpoints`. That row is the deadline's
+/// durable anchor across restarts. Checkpoints are shard-level state (§2): a
+/// space store holds no `worker_checkpoints` table, so the row goes to the
+/// shard store, keyed by the scope it is about.
 ///
 /// A scope that finishes is marked `Completed`. A scope whose window has
 /// closed with collectable rows still outstanding is marked `Failed`
@@ -659,6 +660,7 @@ fn scope_from_key(key: &[u8]) -> RowScope {
 /// Storage errors.
 pub fn erasure_phase2_pass(
     metadata: &MetadataDb,
+    checkpoints: &MetadataDb,
     now_unix_nanos: u64,
     deadline_nanos: u64,
     limit: usize,
@@ -676,7 +678,7 @@ pub fn erasure_phase2_pass(
         // re-stamping it on every cycle would make the deadline
         // unreachable by construction.
         let existing = {
-            let rtxn = metadata
+            let rtxn = checkpoints
                 .read_txn()
                 .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint rtxn: {e}")))?;
             worker_checkpoints::get(&rtxn, WORKER_ID, &key)
@@ -685,7 +687,7 @@ pub fn erasure_phase2_pass(
         let (observed_at, misses) = match &existing {
             Some(row) if !row.is_completed() => (row.started_at_unix_nanos, row.attempts),
             _ => {
-                let wtxn = metadata
+                let wtxn = checkpoints
                     .write_txn()
                     .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint wtxn: {e}")))?;
                 worker_checkpoints::mark_started(&wtxn, WORKER_ID, &key, now_unix_nanos)
@@ -730,7 +732,7 @@ pub fn erasure_phase2_pass(
                     .saturating_sub(collected.collected.len())
                     .saturating_sub(collected.kept_unnamed.len());
                 if outstanding == 0 {
-                    let wtxn = metadata
+                    let wtxn = checkpoints
                         .write_txn()
                         .map_err(|e| WorkerError::Ops(format!("phase2 done wtxn: {e}")))?;
                     worker_checkpoints::mark_completed(&wtxn, WORKER_ID, &key, now_unix_nanos)
@@ -739,7 +741,7 @@ pub fn erasure_phase2_pass(
                         .map_err(|e| WorkerError::Ops(format!("phase2 done commit: {e}")))?;
                 } else if overdue_by > 0 {
                     report.overdue.push(record_miss(
-                        metadata,
+                        checkpoints,
                         &key,
                         scope,
                         now_unix_nanos,
@@ -753,7 +755,7 @@ pub fn erasure_phase2_pass(
             Err(reason) => {
                 if overdue_by > 0 {
                     report.overdue.push(record_miss(
-                        metadata,
+                        checkpoints,
                         &key,
                         scope,
                         now_unix_nanos,
@@ -771,7 +773,7 @@ pub fn erasure_phase2_pass(
 
 #[allow(clippy::too_many_arguments)]
 fn record_miss(
-    metadata: &MetadataDb,
+    checkpoints: &MetadataDb,
     key: &[u8],
     scope: RowScope,
     now_unix_nanos: u64,
@@ -780,7 +782,7 @@ fn record_miss(
     misses: u32,
     reason: String,
 ) -> Result<OverdueScope, WorkerError> {
-    let wtxn = metadata
+    let wtxn = checkpoints
         .write_txn()
         .map_err(|e| WorkerError::Ops(format!("phase2 miss wtxn: {e}")))?;
     worker_checkpoints::mark_failed(&wtxn, WORKER_ID, key, reason.clone(), now_unix_nanos)
@@ -920,7 +922,13 @@ impl EntityCollectWorker {
             grace.kept_named_live += pass.kept_named_live;
             glommio::executor().yield_if_needed().await;
 
-            let pass = erasure_phase2_pass(metadata.as_ref(), now, deadline_nanos, cfg.batch_size)?;
+            let pass = erasure_phase2_pass(
+                metadata.as_ref(),
+                ctx.ops.executor.stores.shared(),
+                now,
+                deadline_nanos,
+                cfg.batch_size,
+            )?;
             phase2.scopes_visited += pass.scopes_visited;
             phase2.collected += pass.collected;
             phase2.kept_cited += pass.kept_cited;
@@ -1089,7 +1097,7 @@ mod tests {
             GracePassReport::default(),
         );
         assert_eq!(
-            erasure_phase2_pass(&db, 0, 0, 0).unwrap(),
+            erasure_phase2_pass(&db, &db, 0, 0, 0).unwrap(),
             Phase2Report::default(),
         );
     }

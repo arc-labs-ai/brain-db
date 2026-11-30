@@ -41,6 +41,7 @@ pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkRespo
     // Idempotency replay short-circuit + conflict detection.
     match real_writer.idempotency_lookup(
         ctx.executor.caller_namespace,
+        ctx.executor.caller_space,
         write_id,
         Some(request_hash),
     ) {
@@ -192,6 +193,7 @@ pub async fn handle_unlink(
 
     match real_writer.idempotency_lookup(
         ctx.executor.caller_namespace,
+        ctx.executor.caller_space,
         write_id,
         Some(request_hash),
     ) {

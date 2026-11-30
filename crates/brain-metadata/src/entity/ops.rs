@@ -898,7 +898,7 @@ pub fn entity_resolve_canonical_all_types_wtxn(
         return Ok(Vec::new());
     }
     let type_ids: Vec<u32> = {
-        let types_t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+        let types_t = crate::schema::source::open(wtxn, ENTITY_TYPES_TABLE)?;
         let mut v = Vec::new();
         for entry in types_t.iter()? {
             let (k, _) = entry?;
@@ -906,7 +906,7 @@ pub fn entity_resolve_canonical_all_types_wtxn(
         }
         v
     };
-    let tag_t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
+    let tag_t = crate::schema::source::open(wtxn, ENTITY_BY_NAME_TAG_TABLE)?;
     let mut out: Vec<EntityId> = Vec::new();
     for tid in type_ids {
         let tag = keys.name_tag(EntityTypeId::from(tid), &normalized)?;
@@ -921,7 +921,7 @@ pub fn entity_resolve_canonical_all_types_wtxn(
 }
 
 fn registered_type_ids(rtxn: &ReadTransaction) -> Result<Vec<u32>, EntityOpError> {
-    let types_t = rtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let types_t = crate::schema::source::open_read(&rtxn, ENTITY_TYPES_TABLE)?;
     let mut v = Vec::new();
     for entry in types_t.iter()? {
         let (k, _) = entry?;
@@ -1874,11 +1874,13 @@ pub fn entity_get_inside_wtxn(
 
 /// Verify `type_id` is present in the `entity_types` registry.
 /// Returns `UnknownEntityType` if not.
+/// Refuse an entity of a type the schema does not declare. The type is
+/// schema: read from the namespace's `ns.meta` for a space store.
 fn require_entity_type_exists(
     wtxn: &WriteTransaction,
     type_id: EntityTypeId,
 ) -> Result<(), EntityOpError> {
-    let t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let t = crate::schema::source::open(wtxn, ENTITY_TYPES_TABLE)?;
     if t.get(&type_id.raw())?.is_none() {
         return Err(EntityOpError::UnknownEntityType(type_id));
     }

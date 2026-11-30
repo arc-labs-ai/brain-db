@@ -109,6 +109,37 @@ pub fn apply_recency_boost(
     Ok(())
 }
 
+/// [`apply_recency_boost`] over candidates whose rows live in several stores
+/// (a namespace-wide read): each memory is boosted from the store holding it,
+/// then the whole list is re-ordered.
+///
+/// # Errors
+/// As [`apply_recency_boost`].
+pub fn apply_recency_boost_across(
+    items: &mut Vec<FusedItem>,
+    stores: &[&MetadataDb],
+    reference_time_unix_nanos: u64,
+    temporal_weight: f32,
+    k: u32,
+) -> Result<(), RecencyError> {
+    if stores.len() <= 1 {
+        let Some(store) = stores.first() else {
+            return Ok(());
+        };
+        return apply_recency_boost(items, store, reference_time_unix_nanos, temporal_weight, k);
+    }
+    let mut groups: Vec<Vec<FusedItem>> = vec![Vec::new(); stores.len()];
+    for item in items.drain(..) {
+        groups[crate::retrieval::filters::store_holding(&item.id, stores)].push(item);
+    }
+    for (store, group) in stores.iter().zip(groups.iter_mut()) {
+        apply_recency_boost(group, store, reference_time_unix_nanos, temporal_weight, k)?;
+    }
+    items.extend(groups.into_iter().flatten());
+    sort_by_fused_score(items);
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "recency_tests.rs"]
 mod tests;

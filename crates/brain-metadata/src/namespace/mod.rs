@@ -182,6 +182,28 @@ pub fn seed_system_namespace(
     )
 }
 
+/// Mirror a namespace's registry row into its own `ns.meta`, under the id the
+/// shard registry assigned. Idempotent.
+///
+/// A namespace's schema is keyed by its id, and a schema write resolves the
+/// schema's namespace name to that id where the schema lives. The mirror is
+/// what makes that resolution answer with the shard's id instead of minting a
+/// second one in `ns.meta`.
+///
+/// # Errors
+/// [`NamespaceOpError`] on a storage failure.
+pub fn namespace_mirror(
+    wtxn: &WriteTransaction,
+    id: NamespaceId,
+    name: &str,
+    now_unix_nanos: u64,
+) -> Result<(), NamespaceOpError> {
+    if namespace_lookup_by_name_wtxn(wtxn, name)?.is_some() {
+        return Ok(());
+    }
+    write_namespace_row(wtxn, id, name, now_unix_nanos)
+}
+
 fn write_namespace_row(
     wtxn: &WriteTransaction,
     id: NamespaceId,

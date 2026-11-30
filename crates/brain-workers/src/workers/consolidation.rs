@@ -499,7 +499,7 @@ async fn do_consolidation_cycle(
                 .ops
                 .executor
                 .writer
-                .reserve_memory_id(source_namespace)
+                .reserve_memory_id(source_namespace, source_space)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("reserve_memory_id: {e:?}")))?;
             let created_at = now_nanos;
@@ -515,7 +515,7 @@ async fn do_consolidation_cycle(
                     .ops
                     .executor
                     .stores
-                    .get(source_namespace)
+                    .space(source_namespace, source_space)
                     .map_err(|e| WorkerError::Ops(format!("consolidation store: {e:?}")))?;
                 let rtxn = store
                     .read_txn()

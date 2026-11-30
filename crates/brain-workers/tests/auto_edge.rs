@@ -121,7 +121,15 @@ async fn seed_memory_with_vec_space(
     use brain_core::Salience;
     use brain_ops::{Phase, Write, WriteId};
 
-    let id = make_id(slot);
+    // The id's low 16 bits are the space ordinal the resolver routes it by;
+    // `make_id`'s ordinal 0 is the nil space's.
+    let ord = fixture
+        .ctx
+        .executor
+        .stores
+        .space_ord(brain_core::NamespaceId::SYSTEM, space_id)
+        .expect("space ordinal");
+    let id = MemoryId::pack_in(0, ord, slot, 1);
     let phase = Phase::UpsertMemory {
         id,
         text: format!("seed-{slot}"),
@@ -569,14 +577,18 @@ fn cross_scope_similar_memories_get_no_edge() {
 
 /// Count rows in `EDGES_TABLE` whose `origin == AUTO_DERIVED`. Used
 /// by the wake-on-enqueue test as a side-effect probe.
+/// Auto-derived edge rows across every space store: an edge commits in its
+/// memories' own space, which is not always the nil space `fix.metadata` is.
 fn count_auto_derived(fix: &Fixture) -> usize {
-    let rtxn = fix.metadata.read_txn().unwrap();
-    let t = rtxn.open_table(EDGES_TABLE).unwrap();
     let mut found = 0;
-    for entry in t.iter().unwrap() {
-        let (_, v) = entry.unwrap();
-        if v.value().origin == edge_origin::AUTO_DERIVED {
-            found += 1;
+    for store in fix.ctx.executor.stores.sweep_targets() {
+        let rtxn = store.read_txn().unwrap();
+        let t = rtxn.open_table(EDGES_TABLE).unwrap();
+        for entry in t.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            if v.value().origin == edge_origin::AUTO_DERIVED {
+                found += 1;
+            }
         }
     }
     found

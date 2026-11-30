@@ -842,6 +842,10 @@ fn resolve_cue_anchors(req: &RecallRequest, ctx: &OpsContext) -> CueAnchors {
     let Ok(store) = ctx.executor.tenant_store() else {
         return inactive;
     };
+    // The resolve walks the registered entity types, which live in the
+    // namespace's `ns.meta`, not in this space store. Synchronous to the end
+    // of this function, so the entered source never spans an `.await`.
+    let _schema = brain_metadata::schema::source::enter(store.namespace_meta());
     let Ok(keys) = store.entity_keys() else {
         return inactive;
     };
@@ -942,6 +946,18 @@ async fn retrieve_memories(
         lexical: ctx.lexical_retriever.clone(),
         graph: ctx.graph_retriever.clone(),
         metadata: ctx.executor.tenant_store()?.clone(),
+        // A namespace-wide read covers every space of the caller's namespace
+        // held on this shard, each in its own store.
+        stores: match recall_scope_mode(req) {
+            brain_metadata::ScopeMode::Namespace => ctx
+                .executor
+                .stores
+                .namespace_spaces(ctx.executor.caller_namespace)?
+                .into_iter()
+                .map(|(_, store)| store)
+                .collect(),
+            brain_metadata::ScopeMode::Space => Vec::new(),
+        },
         caller_namespace: ctx.executor.caller_namespace.raw(),
         caller_space: ctx.executor.caller_space,
         scope_mode: recall_scope_mode(req),
@@ -1917,13 +1933,22 @@ fn project_memory_results(
         .as_ref()
         .map(|v| v.iter().copied().collect());
 
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store
-        .read_txn()
+    // The stores this read covers: the caller's own space, and for a
+    // namespace-wide read every space of the namespace on this shard. Each
+    // space's rows are in its own store (architecture §2), and a memory's id
+    // names its space's ordinal, so each candidate is read from its own.
+    let spaces = recall_spaces(req, ctx)?;
+    let rtxns: Vec<redb::ReadTransaction> = spaces
+        .iter()
+        .map(|(_, _, store)| store.read_txn())
+        .collect::<Result<_, _>>()
         .map_err(|e| OpError::Internal(format!("retrieval recall read_txn: {e}")))?;
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
+    let tables = rtxns
+        .iter()
+        .map(|rtxn| rtxn.open_table(MEMORIES_TABLE))
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| OpError::Internal(format!("retrieval recall open MEMORIES_TABLE: {e}")))?;
+    let store_of = |id: MemoryId| spaces.iter().position(|(ord, _, _)| *ord == id.space_ord());
     // Opening the texts table costs a redb seek; only do it when the
     // caller asked for text, so the common ids-only path stays cheap. Each
     // text is sealed under its memory's own subject's data key, so this is
@@ -1931,23 +1956,28 @@ fn project_memory_results(
     // text rather than returning it in the clear.
     let texts = if req.include_text {
         Some(
-            brain_metadata::TextReader::open(
-                &rtxn,
-                store.subject_keys(),
-                brain_metadata::RowScope::new(
-                    ctx.executor.caller_namespace,
-                    ctx.executor.caller_space,
-                ),
-            )
-            .map_err(|e| OpError::Internal(format!("retrieval recall open texts: {e}")))?,
+            rtxns
+                .iter()
+                .zip(&spaces)
+                .map(|(rtxn, (_, space, store))| {
+                    brain_metadata::TextReader::open(
+                        rtxn,
+                        store.subject_keys(),
+                        brain_metadata::RowScope::from_bytes(
+                            ctx.executor.caller_namespace.raw(),
+                            *space,
+                        ),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| OpError::Internal(format!("retrieval recall open texts: {e}")))?,
         )
     } else {
         None
     };
 
-    // Pre-fetch opaque-body enrichment in one pass if requested.
-    // The retrieval path already holds a read txn open for the row hydration
-    // below; the helper reuses it so we don't open a second redb snapshot.
+    // Pre-fetch opaque-body enrichment in one pass per store if requested,
+    // reusing the read transactions the row hydration below holds.
     let graph_per_memory: Option<
         std::collections::HashMap<MemoryId, brain_protocol::envelope::response::GraphEnrichment>,
     > = if req.include_graph {
@@ -1959,13 +1989,28 @@ fn project_memory_results(
                 _ => None,
             })
             .collect();
-        let scope =
-            brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        let enrich_store = ctx.executor.tenant_store()?;
-        let enrich_keys = enrich_store.entity_keys()?;
-        let enriched =
-            fetch_enrichment_for(&ids, scope, session_filter.as_ref(), &rtxn, enrich_keys)?;
-        Some(ids.into_iter().zip(enriched).collect())
+        let mut by_memory = std::collections::HashMap::new();
+        for (index, (_, space, store)) in spaces.iter().enumerate() {
+            let group: Vec<MemoryId> = ids
+                .iter()
+                .copied()
+                .filter(|id| store_of(*id) == Some(index))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let scope =
+                brain_metadata::RowScope::from_bytes(ctx.executor.caller_namespace.raw(), *space);
+            let enriched = fetch_enrichment_for(
+                &group,
+                scope,
+                session_filter.as_ref(),
+                &rtxns[index],
+                store.entity_keys()?,
+            )?;
+            by_memory.extend(group.into_iter().zip(enriched));
+        }
+        Some(by_memory)
     } else {
         None
     };
@@ -1989,17 +2034,31 @@ fn project_memory_results(
             // first evidence memory (RECALL is memory-centric — the statement is
             // provenance, the memory is the answer). Entity / relation hits
             // carry no memory and are dropped.
-            RankedItemId::Statement(sid) => match statement_evidence_memory(&rtxn, sid)? {
-                Some(mid) => mid,
-                None => continue,
-            },
+            RankedItemId::Statement(sid) => {
+                let mut evidence = None;
+                for rtxn in &rtxns {
+                    if let Some(mid) = statement_evidence_memory(rtxn, sid)? {
+                        evidence = Some(mid);
+                        break;
+                    }
+                }
+                match evidence {
+                    Some(mid) => mid,
+                    None => continue,
+                }
+            }
             _ => continue,
         };
         if !seen.insert(memory_id) {
             continue;
         }
 
-        let row = match table.get(&memory_id.to_be_bytes()) {
+        // A memory in a space this read does not cover is not a candidate.
+        let Some(at) = store_of(memory_id) else {
+            continue;
+        };
+        let rtxn = &rtxns[at];
+        let row = match tables[at].get(&memory_id.to_be_bytes()) {
             Ok(Some(guard)) => guard.value(),
             // A deleted row no longer exists as evidence and leaves no gap.
             Ok(None) => continue,
@@ -2098,7 +2157,7 @@ fn project_memory_results(
             // of the same namespace, and reading its statements under the
             // caller's space would find none and admit it unjudged.
             let binding = memory_binding(
-                &rtxn,
+                rtxn,
                 brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
                 memory_id,
             );
@@ -2118,7 +2177,7 @@ fn project_memory_results(
         // not open refuses the recall: returning the row with a blank body
         // would report an erased subject's memory as present and contentless.
         let text = match texts.as_ref() {
-            Some(texts) => texts
+            Some(texts) => texts[at]
                 .get_string_of_row(&row)
                 .map_err(|e| {
                     OpError::Internal(format!(
@@ -2150,12 +2209,11 @@ fn project_memory_results(
         // serves every hit; one prefix scan per memory.
         let edges = if req.include_edges {
             use brain_core::NodeRef;
-            let rows = brain_metadata::tables::edge::walk_outgoing(
-                &rtxn,
-                NodeRef::Memory(memory_id),
-                None,
-            )
-            .map_err(|e| OpError::Internal(format!("retrieval recall walk_outgoing: {e}")))?;
+            let rows =
+                brain_metadata::tables::edge::walk_outgoing(rtxn, NodeRef::Memory(memory_id), None)
+                    .map_err(|e| {
+                        OpError::Internal(format!("retrieval recall walk_outgoing: {e}"))
+                    })?;
             Some(
                 rows.into_iter()
                     .filter_map(|(kind, to, _disamb, data)| {
@@ -2229,6 +2287,32 @@ fn project_memory_results(
     }
 
     Ok((out, post_fusion_drops))
+}
+
+/// The space stores a recall reads, each with its ordinal and space id: the
+/// caller's own first, then — for a namespace-wide recall — every other space
+/// of the caller's namespace held on this shard.
+fn recall_spaces(
+    req: &RecallRequest,
+    ctx: &OpsContext,
+) -> Result<Vec<(u16, [u8; 16], brain_planner::SharedMetadataDb)>, OpError> {
+    let namespace = ctx.executor.caller_namespace;
+    let caller: [u8; 16] = ctx.executor.caller_space.into();
+    let caller_ord = ctx.executor.stores.space_ord(namespace, caller)?;
+    let mut spaces = vec![(caller_ord, caller, ctx.executor.tenant_store()?)];
+    if matches!(recall_scope_mode(req), brain_metadata::ScopeMode::Namespace) {
+        let ordinals = ctx
+            .executor
+            .namespace_store()?
+            .space_ordinals(namespace.raw())
+            .map_err(brain_metadata::MetadataDbError::from)?;
+        for (space, ord) in ordinals {
+            if ord != caller_ord {
+                spaces.push((ord, space, ctx.executor.stores.space_at(namespace, ord)?));
+            }
+        }
+    }
+    Ok(spaces)
 }
 
 /// Resolve a statement hit to the memory that is its answer: the first

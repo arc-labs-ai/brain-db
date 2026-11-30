@@ -22,6 +22,7 @@ use crate::write::{
 
 pub fn apply_upsert_statement(
     wtxn: &WriteTransaction,
+    ns: &super::NamespaceTxn<'_>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -41,20 +42,22 @@ pub fn apply_upsert_statement(
         return Err(ApplyError::PhaseMisShape("expected UpsertStatement"));
     };
 
-    // Schemaless path: intern the predicate inside this wtxn so the
-    // schemaless STATEMENT_CREATE costs one fsync instead of three.
+    // Schemaless path: intern the predicate in the namespace's `ns.meta`,
+    // where schema lives, committed just before this space's rows.
     // `predicate_intern_or_get` is idempotent — a concurrent writer that
     // interned the same qname just before us returns the existing id.
     let resolved_predicate = match predicate_intern_hint {
         None => *predicate,
-        Some((namespace, name)) => predicate_intern_or_get(
-            wtxn,
-            DeclScope::base(namespace),
-            name,
-            /* first_seen_lsn */ 0,
-            *extracted_at_unix_nanos,
-        )
-        .map_err(|e| ApplyError::Metadata(format!("predicate_intern_or_get: {e}")))?,
+        Some((namespace, name)) => ns.write(|schema| {
+            predicate_intern_or_get(
+                schema,
+                DeclScope::base(namespace),
+                name,
+                /* first_seen_lsn */ 0,
+                *extracted_at_unix_nanos,
+            )
+            .map_err(|e| ApplyError::Metadata(format!("predicate_intern_or_get: {e}")))
+        })?,
     };
 
     let s = statement_from_upsert_phase(phase, resolved_predicate)
@@ -800,7 +803,13 @@ mod content_dedup_tests {
             let write = Write::single(WriteId::new(), scope.space(), phase.clone())
                 .with_namespace(scope.namespace());
             let wtxn = db.write_txn().unwrap();
-            let ack = apply_upsert_statement(&wtxn, phase, &write).expect("apply must succeed");
+            let ack = apply_upsert_statement(
+                &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
+                phase,
+                &write,
+            )
+            .expect("apply must succeed");
             wtxn.commit().unwrap();
             match ack {
                 PhaseAck::UpsertedStatement(id, _) => id,
@@ -1146,7 +1155,13 @@ mod asserted_by_tests {
 
     fn apply_create(db: &MetadataDb, phase: &Phase) -> StatementId {
         let wtxn = db.write_txn().unwrap();
-        let ack = apply_upsert_statement(&wtxn, phase, &write_for(phase)).unwrap();
+        let ack = apply_upsert_statement(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            phase,
+            &write_for(phase),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let PhaseAck::UpsertedStatement(id, _) = ack else {
             panic!("expected UpsertedStatement")

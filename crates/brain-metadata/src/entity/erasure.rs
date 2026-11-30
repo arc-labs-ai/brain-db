@@ -347,12 +347,30 @@ pub fn subject_erase_phase1<R: WriteOnceReplica>(
     subject: SubjectId,
     now_unix_ms: u64,
 ) -> Result<Phase1Report, Phase1Error> {
+    subject_erase_phase1_in(db, db, keys, signer, scope, subject, now_unix_ms)
+}
+
+/// [`subject_erase_phase1`] for the space layout: the legal holds are read
+/// from `holds_db`, the namespace's `ns.meta`, and the live-store sweep runs
+/// in `db`, the space's own store.
+///
+/// # Errors
+/// As [`subject_erase_phase1`].
+pub fn subject_erase_phase1_in<R: WriteOnceReplica>(
+    holds_db: &MetadataDb,
+    db: &MetadataDb,
+    keys: &KeystoreEntityKeys<R>,
+    signer: &LogSigner,
+    scope: RowScope,
+    subject: SubjectId,
+    now_unix_ms: u64,
+) -> Result<Phase1Report, Phase1Error> {
     // The hold is consulted before the destruction is recorded, because
     // the record is the point of no return: after it the payload is
     // unrecoverable and there is nothing left for a hold to preserve.
     // The broadest obligation is reported first.
     {
-        let rtxn = db
+        let rtxn = holds_db
             .read_txn()
             .map_err(|e| Phase1Error::Transaction(format!("phase 1 hold txn: {e}")))?;
         if let Some(hold) = crate::legal_hold::legal_holds_covering(&rtxn, scope, subject)?

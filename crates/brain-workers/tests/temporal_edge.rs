@@ -90,10 +90,18 @@ fn now_unix_nanos() -> u64 {
         .as_nanos() as u64
 }
 
-fn make_id(slot: u64) -> MemoryId {
-    let mut b = [0u8; 16];
-    b[8..16].copy_from_slice(&slot.to_be_bytes());
-    MemoryId::from_be_bytes(b)
+/// A memory id in `space`'s store: the id's low 16 bits are the space
+/// ordinal the resolver routes it by, so a slot packed raw into those bits
+/// names some other space.
+fn make_id(fixture: &Fixture, slot: u64, space: SpaceId) -> MemoryId {
+    let ns = brain_core::NamespaceId::SYSTEM;
+    let ord = fixture
+        .ctx
+        .executor
+        .stores
+        .space_ord(ns, space)
+        .expect("space ordinal");
+    MemoryId::pack_in(ns.raw(), ord, slot, 0)
 }
 
 async fn seed_memory(
@@ -124,7 +132,7 @@ async fn seed_memory_with_vec(
 ) -> MemoryId {
     use brain_core::Salience;
     use brain_ops::{Phase, Write, WriteId};
-    let id = make_id(slot);
+    let id = make_id(fixture, slot, space);
     let phase = Phase::UpsertMemory {
         id,
         text: format!("seed-{slot}"),
@@ -277,7 +285,15 @@ fn cycle_persists_followed_by_edge_for_a_real_tenant_space() {
         };
         worker.run_cycle(&wctx).await.unwrap();
 
-        let rtxn = fix.metadata.read_txn().unwrap();
+        // The edge commits in its memories' own space store, not the nil
+        // space's that `fix.metadata` is.
+        let space_store = fix
+            .ctx
+            .executor
+            .stores
+            .space(brain_core::NamespaceId::SYSTEM, space)
+            .unwrap();
+        let rtxn = space_store.read_txn().unwrap();
         let t = rtxn.open_table(EDGES_TABLE).unwrap();
         let persisted = t
             .iter()

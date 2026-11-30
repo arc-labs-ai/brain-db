@@ -112,6 +112,31 @@ pub struct FilterChainStats {
     pub dropped_by_limit: Vec<RankedItemId>,
 }
 
+impl FilterChainStats {
+    /// Fold one store's share of a chain run into the total.
+    fn absorb(&mut self, part: &Self) {
+        self.before += part.before;
+        self.after_type += part.after_type;
+        self.after_temporal += part.after_temporal;
+        self.after_confidence += part.after_confidence;
+        self.after_tombstone += part.after_tombstone;
+        self.after_supersession += part.after_supersession;
+        self.after_as_of += part.after_as_of;
+        self.dropped_by_type
+            .extend_from_slice(&part.dropped_by_type);
+        self.dropped_by_temporal
+            .extend_from_slice(&part.dropped_by_temporal);
+        self.dropped_by_confidence
+            .extend_from_slice(&part.dropped_by_confidence);
+        self.dropped_by_tombstone
+            .extend_from_slice(&part.dropped_by_tombstone);
+        self.dropped_by_supersession
+            .extend_from_slice(&part.dropped_by_supersession);
+        self.dropped_by_as_of
+            .extend_from_slice(&part.dropped_by_as_of);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FilterError {
     #[error("metadata: {0}")]
@@ -175,6 +200,106 @@ pub fn apply_filter_chain(
     }
     stats.after_limit = items.len() as u32;
 
+    Ok((items, stats))
+}
+
+/// The primary-table key a candidate's row is stored under.
+fn row_key(id: &RankedItemId) -> [u8; 16] {
+    match id {
+        RankedItemId::Memory(m) => m.to_be_bytes(),
+        RankedItemId::Statement(s) => s.to_bytes(),
+        RankedItemId::Entity(e) => e.to_bytes(),
+        RankedItemId::Relation(r) => r.to_bytes(),
+    }
+}
+
+/// Which of `stores` holds `id`'s row: its own space's store. `0` — the
+/// caller's store — when none does, which is where the single-store chain
+/// would have looked and so drops it the same way.
+#[must_use]
+pub fn store_holding(id: &RankedItemId, stores: &[&MetadataDb]) -> usize {
+    use brain_metadata::tables::entity::ENTITIES_TABLE;
+    use brain_metadata::tables::statement::STATEMENTS_TABLE;
+    let key = row_key(id);
+    for (i, store) in stores.iter().enumerate() {
+        let Ok(rtxn) = store.read_txn() else {
+            continue;
+        };
+        let found = match id {
+            RankedItemId::Memory(_) => rtxn
+                .open_table(MEMORIES_TABLE)
+                .ok()
+                .and_then(|t| t.get(&key).ok().flatten().map(|_| ())),
+            RankedItemId::Statement(_) => rtxn
+                .open_table(STATEMENTS_TABLE)
+                .ok()
+                .and_then(|t| t.get(&key).ok().flatten().map(|_| ())),
+            RankedItemId::Entity(_) => rtxn
+                .open_table(ENTITIES_TABLE)
+                .ok()
+                .and_then(|t| t.get(&key).ok().flatten().map(|_| ())),
+            RankedItemId::Relation(_) => rtxn
+                .open_table(RELATION_METADATA_TABLE)
+                .ok()
+                .and_then(|t| t.get(&key).ok().flatten().map(|_| ())),
+        };
+        if found.is_some() {
+            return i;
+        }
+    }
+    0
+}
+
+/// [`apply_filter_chain`] over candidates whose rows live in several stores:
+/// the spaces a namespace-wide read covers (architecture §2 puts each space's
+/// rows in its own file). Each candidate is filtered against the store that
+/// holds it, by the same chain, and the survivors keep their relative order.
+///
+/// # Errors
+/// As [`apply_filter_chain`].
+pub fn apply_filter_chain_across(
+    items: Vec<FusedItem>,
+    chain: &FilterChain,
+    stores: &[&MetadataDb],
+    limit: u32,
+    trace_detail: bool,
+) -> Result<(Vec<FusedItem>, FilterChainStats), FilterError> {
+    if stores.len() <= 1 {
+        let Some(store) = stores.first() else {
+            return Ok((Vec::new(), FilterChainStats::default()));
+        };
+        return apply_filter_chain(items, chain, store, limit, trace_detail);
+    }
+    let mut groups: Vec<Vec<(usize, FusedItem)>> = vec![Vec::new(); stores.len()];
+    for (position, item) in items.into_iter().enumerate() {
+        groups[store_holding(&item.id, stores)].push((position, item));
+    }
+    let mut stats = FilterChainStats::default();
+    let mut survivors: Vec<(usize, FusedItem)> = Vec::new();
+    for (store, group) in stores.iter().zip(groups) {
+        if group.is_empty() {
+            continue;
+        }
+        // Fused candidates are unique by id and the chain only removes, so a
+        // survivor's place in the merged list is recovered by its id.
+        let position_of: std::collections::HashMap<RankedItemId, usize> = group
+            .iter()
+            .map(|(position, item)| (item.id, *position))
+            .collect();
+        let members: Vec<FusedItem> = group.into_iter().map(|(_, item)| item).collect();
+        let (kept, part) = apply_filter_chain(members, chain, store, 0, trace_detail)?;
+        stats.absorb(&part);
+        survivors.extend(kept.into_iter().map(|item| (position_of[&item.id], item)));
+    }
+    survivors.sort_by_key(|(position, _)| *position);
+    let mut items: Vec<FusedItem> = survivors.into_iter().map(|(_, item)| item).collect();
+    if limit > 0 && items.len() > limit as usize {
+        if trace_detail {
+            stats.dropped_by_limit = items[limit as usize..].iter().map(|i| i.id).collect();
+        }
+        items.truncate(limit as usize);
+    }
+    stats.after_limit = items.len() as u32;
     Ok((items, stats))
 }
 

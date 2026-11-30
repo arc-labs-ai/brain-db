@@ -63,7 +63,11 @@ impl StaleExtractionDetector {
             // `SCHEMA_ACTIVE_VERSIONS_TABLE`; for v1 we read the
             // single-namespace value (matches the typical
             // single-deployment-namespace case).
-            let current_version = current_schema_version(&rtxn).unwrap_or(0);
+            let current_version =
+                brain_metadata::schema::source::with(metadata.namespace_meta(), || {
+                    current_schema_version(&rtxn)
+                })
+                .unwrap_or(0);
             if current_version == 0 {
                 continue;
             }
@@ -83,7 +87,8 @@ impl StaleExtractionDetector {
 
 fn current_schema_version(rtxn: &redb::ReadTransaction) -> Option<u32> {
     use brain_metadata::tables::schema_version::SCHEMA_ACTIVE_VERSIONS_TABLE;
-    let table = match rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE) {
+    let table = match brain_metadata::schema::source::open_read(rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)
+    {
         Ok(t) => t,
         Err(_) => return None,
     };

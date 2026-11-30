@@ -54,11 +54,11 @@ impl RelationTypeQnames {
         if let Some(hit) = self.by_id.get(&id.raw()) {
             return hit.clone();
         }
-        let row: Option<RelationTypeDefinition> = rtxn
-            .open_table(RELATION_TYPES_TABLE)
-            .ok()
-            .and_then(|t| t.get(&id.raw()).ok().flatten())
-            .map(|g| g.value());
+        let row: Option<RelationTypeDefinition> =
+            crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)
+                .ok()
+                .and_then(|t| t.get(&id.raw()).ok().flatten())
+                .map(|g| g.value());
         let qname = match row {
             Some(row) => row.to_relation_type().canonical(),
             None => {

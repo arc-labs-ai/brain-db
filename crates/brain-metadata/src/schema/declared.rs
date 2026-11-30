@@ -290,8 +290,8 @@ pub fn declared_vocabulary(
     if namespace == SYSTEM_SCHEMA_NAMESPACE {
         return Ok(None);
     }
-    let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let versions = rtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
     let mut found: Option<SchemaVersionRow> = None;
     for sp in crate::tables::scope::space_chain(space) {
         let Some(version) = active.get(&(namespace, sp))?.map(|g| g.value()) else {
@@ -321,8 +321,9 @@ pub fn declared_vocabulary_wtxn(
         return Ok(None);
     }
     let row = {
-        let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-        let versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+        // Schema: the namespace's `ns.meta` when `wtxn` is a space store's.
+        let active = crate::schema::source::open(wtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+        let versions = crate::schema::source::open(wtxn, SCHEMA_VERSIONS_TABLE)?;
         let mut found: Option<SchemaVersionRow> = None;
         for sp in crate::tables::scope::space_chain(space) {
             let Some(version) = active.get(&(namespace, sp))?.map(|g| g.value()) else {
@@ -362,8 +363,8 @@ fn declared_entity_types_by_namespace(
 ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, SchemaStoreError>
 {
     let mut out = std::collections::HashMap::new();
-    let active = rtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
-    let versions = rtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+    let active = crate::schema::source::open_read(&rtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open_read(&rtxn, SCHEMA_VERSIONS_TABLE)?;
     for entry in active.iter()? {
         let (k, v) = entry?;
         // The key carries the scope. A namespace's declared set is the UNION
@@ -406,7 +407,7 @@ pub fn declared_entity_type_names_wtxn(
 ) -> Result<std::collections::HashSet<String>, SchemaStoreError> {
     let mut out = std::collections::HashSet::new();
     let rows: Vec<(String, [u8; 16], u32)> = {
-        let active = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+        let active = crate::schema::source::open(wtxn, SCHEMA_ACTIVE_VERSIONS_TABLE)?;
         let mut v = Vec::new();
         for entry in active.iter()? {
             let (k, val) = entry?;
@@ -420,7 +421,7 @@ pub fn declared_entity_type_names_wtxn(
         }
         v
     };
-    let versions = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+    let versions = crate::schema::source::open(wtxn, SCHEMA_VERSIONS_TABLE)?;
     for (ns, space, version) in rows {
         let Some(row) = versions
             .get(&(ns.as_str(), space, version))?

@@ -7,4 +7,5 @@ pub mod hierarchy;
 pub mod kind;
 pub mod predicate;
 pub mod qnames;
+pub mod source;
 pub mod store;

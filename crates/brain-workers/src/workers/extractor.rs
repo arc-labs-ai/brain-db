@@ -832,7 +832,25 @@ fn maybe_rebuild_registry(worker: &ExtractorWorker, ctx: &WorkerContext) {
     // read txn so a classifier declared alongside new entity types
     // materialises active rather than degraded.
     let (defs, entity_types) = {
-        let rtxn = match ctx.ops.executor.stores.shared().read_txn() {
+        // The registry is built from the system schema, in the system
+        // namespace's `ns.meta`.
+        let system_schema = match ctx
+            .ops
+            .executor
+            .stores
+            .namespace(brain_core::NamespaceId::SYSTEM)
+        {
+            Ok(store) => store,
+            Err(e) => {
+                warn!(
+                    target: "brain_workers::extractor",
+                    error = %e,
+                    "registry rebuild: system ns.meta unopenable; keeping prior registry, will retry",
+                );
+                return;
+            }
+        };
+        let rtxn = match system_schema.read_txn() {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -1607,10 +1625,13 @@ async fn drain_batch_in_store(
         HashMap<String, String>,
     ) = crate::derivation_probe::timed_sync(crate::derivation_probe::Stage::Vocabulary, || {
         match store.read_txn() {
-            Ok(rtxn) => (
-                entity_vocab_by_namespace(&rtxn, &mem_namespaces),
-                declared_kinds_blocks(&rtxn, &mem_namespaces),
-            ),
+            // The vocabulary is schema, in the namespace's `ns.meta`.
+            Ok(rtxn) => brain_metadata::schema::source::with(store.namespace_meta(), || {
+                (
+                    entity_vocab_by_namespace(&rtxn, &mem_namespaces),
+                    declared_kinds_blocks(&rtxn, &mem_namespaces),
+                )
+            }),
             Err(_) => (HashMap::new(), HashMap::new()),
         }
     });
@@ -2221,6 +2242,18 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
 }
 
 fn build_neighborhood(
+    store: &MetadataStore,
+    scope: brain_metadata::RowScope,
+    text: &str,
+) -> String {
+    // Predicate and relation-type names are schema, read from the space's
+    // namespace `ns.meta`.
+    brain_metadata::schema::source::with(store.namespace_meta(), || {
+        build_neighborhood_in(store, scope, text)
+    })
+}
+
+fn build_neighborhood_in(
     store: &MetadataStore,
     scope: brain_metadata::RowScope,
     text: &str,
@@ -3469,11 +3502,14 @@ fn extractor_tier_rank(
     if let Some(&r) = cache.get(&extractor_id) {
         return r;
     }
-    let rank = wtxn
-        .open_table(brain_metadata::tables::extractor::EXTRACTORS_TABLE)
-        .ok()
-        .and_then(|t| t.get(&extractor_id).ok().flatten().map(|g| g.value().kind))
-        .map_or(0, |kind| kind.min(2));
+    // Extractors are schema: in the namespace's `ns.meta` for a space store.
+    let rank = brain_metadata::schema::source::open(
+        wtxn,
+        brain_metadata::tables::extractor::EXTRACTORS_TABLE,
+    )
+    .ok()
+    .and_then(|t| t.get(&extractor_id).ok().flatten().map(|g| g.value().kind))
+    .map_or(0, |kind| kind.min(2));
     cache.insert(extractor_id, rank);
     rank
 }
@@ -4021,9 +4057,9 @@ struct MemoryApply<'a> {
 
 fn run_apply_body(
     apply: MemoryApply<'_>,
-    wtxn: redb::WriteTransaction,
+    wtxn: brain_metadata::schema::source::StoreWriteTxn,
     disambiguation: &mut Disambiguation<'_>,
-) -> Result<(redb::WriteTransaction, ApplyBody), ApplyError> {
+) -> Result<(brain_metadata::schema::source::StoreWriteTxn, ApplyBody), ApplyError> {
     let MemoryApply {
         worker,
         ctx,
@@ -9382,6 +9418,8 @@ mod tests {
             .expect("apply over the ASSERTED memory");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let tier_of = |name: &str| {
             let e = entity_lookup_by_name_tag(
                 &rtxn,
@@ -9489,6 +9527,8 @@ mod tests {
             k
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let subjects_of = |name: &str| -> Vec<SubjectId> {
             let e = entity_lookup_by_name_tag(&rtxn, &keys, __ts(), EntityType::PERSON_ID, name)
                 .unwrap()
@@ -9607,6 +9647,8 @@ mod tests {
         );
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         assert!(
             entity_lookup_by_name_tag(
                 &rtxn,
@@ -9834,6 +9876,8 @@ mod tests {
         };
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let priya = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -10166,6 +10210,8 @@ mod tests {
         };
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let liming = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -10442,6 +10488,8 @@ mod tests {
             (a, b, c, d)
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -10733,6 +10781,8 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let diego = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -10944,6 +10994,8 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
 
         // Property 1 — the date is nowhere in the entity table, under any
         // type. Scanned rather than looked up by (type, name): the point is
@@ -11121,6 +11173,8 @@ mod tests {
             pid
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let priya = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -11202,6 +11256,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -11300,6 +11356,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -11414,6 +11472,8 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -11656,6 +11716,8 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -11722,6 +11784,8 @@ mod tests {
 
         {
             let rtxn = metadata.read_txn().unwrap();
+            // Schema reads resolve against the space's namespace `ns.meta`.
+            let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
             // Two tiers ran → two rows, reachable by-memory.
             let by_mem = audit_by_memory(&rtxn, memory_id, 100).unwrap();
             assert_eq!(by_mem.len(), 2, "one audit row per tier that ran");
@@ -11741,6 +11805,8 @@ mod tests {
             .expect("apply_outcome re-run");
         {
             let rtxn = metadata.read_txn().unwrap();
+            // Schema reads resolve against the space's namespace `ns.meta`.
+            let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
             assert_eq!(
                 audit_by_memory(&rtxn, memory_id, 100).unwrap().len(),
                 4,
@@ -11778,6 +11844,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let failed = audit_by_extractor(&rtxn, 44, 10).unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].status, extraction_status::FAILURE);
@@ -12014,6 +12082,8 @@ mod tests {
             (a, b)
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -12192,6 +12262,8 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -12618,6 +12690,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         assert!(
             brain_metadata::predicate_lookup_by_qname(
                 &rtxn,
@@ -12672,6 +12746,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
         let rows = __statements_for(&rtxn, scope, alice, "mirror", "clone_status");
         assert_eq!(rows.len(), 1, "only the declared variant may persist");
@@ -12707,6 +12783,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
         let rows = __statements_for(&rtxn, scope, alice, "mirror", "clone_status");
         assert_eq!(rows.len(), 1);
@@ -12743,6 +12821,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
         let rows = __statements_for(&rtxn, scope, alice, "mirror", "blocked_by");
         assert_eq!(rows.len(), 1, "the statement must persist");
@@ -12776,6 +12856,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         // The edge landed.
         let rt = brain_metadata::relation_type_lookup_by_qname(
             &rtxn,
@@ -12843,6 +12925,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         // Whichever axis it landed on, the triple was not dropped on the floor.
         let alice = __alice_in(&rtxn, scope);
         let as_statement = __statements_for(&rtxn, scope, alice, "mirror", "clones");
@@ -12906,6 +12990,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
         let rows = __statements_for(&rtxn, scope, alice, "mirror", "success_rate");
         assert_eq!(rows.len(), 1, "only the numeric value may persist");
@@ -12959,6 +13045,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
 
         let rate = __statements_for(&rtxn, scope, alice, "mirror", "success_rate");
@@ -13112,6 +13200,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, scope);
         assert_eq!(
             __statements_for(&rtxn, scope, alice, "mirror", "success_rate").len(),
@@ -13293,6 +13383,8 @@ mod tests {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let alice = __alice_in(&rtxn, globex);
         assert_eq!(
             __statements_for(&rtxn, globex, alice, "brain", "blocked_by").len(),
@@ -13329,6 +13421,8 @@ mod tests {
             "mirror".to_string(),
         ];
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let blocks = declared_vocab_blocks(&rtxn, &mem_namespaces);
         assert_eq!(
             blocks.len(),
@@ -13390,6 +13484,8 @@ define kind audit_entry {
         let _ = __upload_schema_scope(&metadata, MIRROR_KINDS, "mirror");
         let _ = __upload_schema_scope(&metadata, GLOBEX_KINDS, "globex");
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         let blocks = declared_kinds_blocks(&rtxn, &["mirror".into(), "globex".into()]);
         let mirror = &blocks["mirror"];
         assert!(mirror.contains("mirror:clone_run"));
@@ -13429,17 +13525,25 @@ define kind audit_entry {
     #[test]
     fn entity_vocab_is_scoped_to_memory_namespace() {
         let (_worker, _ctx, metadata) = __join_env();
-        let _ = __upload_schema_scope(&metadata, __MIRROR_SCHEMA, "mirror");
-        let _ = __plain_namespace_scope(&metadata, "globex");
+        // Schema lives in the namespace's `ns.meta`, where a live upload puts it.
+        let schema_store = metadata
+            .namespace_meta()
+            .expect("a space store has ns.meta");
+        let _ = __upload_schema_scope(&schema_store, __MIRROR_SCHEMA, "mirror");
+        let _ = __plain_namespace_scope(&schema_store, "globex");
         let rtxn = metadata.read_txn().unwrap();
-        let vocab = entity_vocab_by_namespace(
-            &rtxn,
-            &[
-                "mirror".to_string(),
-                "globex".to_string(),
-                "brain".to_string(),
-            ],
-        );
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
+        let vocab = brain_metadata::schema::source::with(metadata.namespace_meta(), || {
+            entity_vocab_by_namespace(
+                &rtxn,
+                &[
+                    "mirror".to_string(),
+                    "globex".to_string(),
+                    "brain".to_string(),
+                ],
+            )
+        });
         let has = |ns: &str, l: &str| vocab[ns].labels.iter().any(|x| x == l);
         for ns in ["mirror", "globex", "brain"] {
             assert!(has(ns, "brain:Person"), "{ns} sees built-in Person");
@@ -14104,6 +14208,8 @@ define kind audit_entry {
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
+        // Schema reads resolve against the space's namespace `ns.meta`.
+        let _schema = brain_metadata::schema::source::enter(metadata.namespace_meta());
         for name in ["Mirror},{", "space:da6ce18abcb75e7bacc022e44956b287"] {
             let hits = brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,

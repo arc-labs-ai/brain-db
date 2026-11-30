@@ -20,6 +20,7 @@ use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
 /// per-space timeline index entry inside the same wtxn.
 pub fn apply_upsert_memory(
     wtxn: &WriteTransaction,
+    ns: &super::NamespaceTxn<'_>,
     space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
     subject_keys: &dyn brain_metadata::SubjectDataKeys,
     phase: &Phase,
@@ -223,16 +224,28 @@ pub fn apply_upsert_memory(
     // first sight and bump last_active + memory_count, in the SAME wtxn as the
     // memory. Recovery's apply_encode runs the identical touch, so a crash
     // never desyncs the registry from the memory it summarizes.
-    brain_metadata::touch_on_write(
-        wtxn,
-        space_keys,
-        namespace_id,
-        space_id_bytes(write.space_id),
-        &write.space_string,
-        session_id.raw(),
-        *created_at_unix_nanos,
-    )
-    .map_err(|e| match e {
+    // ponytail: the space's registry row (first sight, last_active,
+    // memory_count) is in `ns.meta`, so every memory write also commits there;
+    // keep the counters in the space's own store if that second commit shows
+    // in write latency.
+    ns.write(|registry| {
+        brain_metadata::touch_on_write_in(
+            wtxn,
+            registry,
+            space_keys,
+            namespace_id,
+            space_id_bytes(write.space_id),
+            &write.space_string,
+            session_id.raw(),
+            *created_at_unix_nanos,
+        )
+        .map_err(registry_err)
+    })?;
+    Ok(PhaseAck::UpsertedMemory(*id))
+}
+
+fn registry_err(e: RegistryError) -> ApplyError {
+    match e {
         RegistryError::Storage(e) => ApplyError::storage("registry touch", &e),
         RegistryError::Table(e) => ApplyError::storage("registry touch", &e),
         // The space has no key, so nothing in it can be sealed. A write into
@@ -241,9 +254,7 @@ pub fn apply_upsert_memory(
         RegistryError::SpaceKey(e) => {
             ApplyError::Metadata(format!("registry touch: space key: {e}"))
         }
-    })?;
-
-    Ok(PhaseAck::UpsertedMemory(*id))
+    }
 }
 
 /// Apply [`Phase::Tombstone`] when the target is a Memory.
@@ -734,6 +745,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         apply_upsert_memory(
             &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
             &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             &fixture_phase(id),
@@ -968,6 +980,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &phase,
@@ -1016,6 +1029,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             let ack = apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &phase,
@@ -1058,6 +1072,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         apply_upsert_memory(
             &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
             &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             &fixture_phase(id),
@@ -1091,6 +1106,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1162,6 +1178,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1209,6 +1226,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1365,6 +1383,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(soft_id),
@@ -1377,6 +1396,7 @@ mod tests {
             }
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &hard_phase,
@@ -1449,6 +1469,7 @@ mod tests {
                 }
                 apply_upsert_memory(
                     &wtxn,
+                    &crate::apply::NamespaceTxn::same(&wtxn),
                     &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                     &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                     &p,
@@ -1533,6 +1554,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1589,6 +1611,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1671,6 +1694,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1739,6 +1763,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1778,6 +1803,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),
@@ -1814,6 +1840,7 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             apply_upsert_memory(
                 &wtxn,
+                &crate::apply::NamespaceTxn::same(&wtxn),
                 &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 &fixture_phase(id),

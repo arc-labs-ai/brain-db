@@ -192,10 +192,13 @@ fn txn_committed_memory_is_stamped_with_caller_namespace() {
         );
 
         // (1) The stored row carries the caller namespace, not SYSTEM. Read
-        // acme's own store: the shard store holds the registry the intern
-        // above wrote and no tenant's rows.
+        // the store of the space the id names: the shard store holds the
+        // registry the intern above wrote and no tenant's rows.
         let id_bytes = memory_id.to_be_bytes();
-        let acme_store = brain_ops::test_support::tenant_store_for(&fix.ctx, acme_ns);
+        let acme_store = brain_ops::test_support::store_of_memory(
+            &fix.ctx,
+            brain_core::MemoryId::from(memory_id),
+        );
         let rtxn = acme_store.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
         let row: MemoryMetadata = t
@@ -374,10 +377,11 @@ async fn unlink_in_txn(
     }
 }
 
-/// An edge belongs to the namespace whose memories it joins, so the read
-/// follows `source`'s own store rather than the shard store.
+/// An edge belongs to the space whose memories it joins, so the read follows
+/// `namespace`'s store for the callers' shared space rather than the shard
+/// store.
 fn edge_present(fix: &Fixture, namespace: &str, source: u128, target: u128) -> bool {
-    let store = brain_ops::test_support::tenant_store_named(&fix.ctx, namespace);
+    let store = brain_ops::test_support::space_store_named(&fix.ctx, namespace, ACME_SPACE);
     let rtxn = store.read_txn().unwrap();
     brain_metadata::tables::edge::edge_get(
         &rtxn,

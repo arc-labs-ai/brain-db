@@ -130,6 +130,7 @@ pub async fn handle_encode_vector_direct(
         encode_vector_direct_request_hash(&req, server_fp, ctx.executor.caller_space);
     match real_writer.idempotency_lookup(
         ctx.executor.caller_namespace,
+        ctx.executor.caller_space,
         write_id,
         Some(request_hash),
     ) {
@@ -173,7 +174,7 @@ pub async fn handle_encode_vector_direct(
     let memory_id = ctx
         .executor
         .writer
-        .reserve_memory_id(ctx.executor.caller_namespace)
+        .reserve_memory_id(ctx.executor.caller_namespace, ctx.executor.caller_space)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
     let created_at = now_unix_nanos();

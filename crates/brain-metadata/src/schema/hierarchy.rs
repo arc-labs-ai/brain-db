@@ -196,7 +196,7 @@ pub fn relation_type_set_hierarchy(
 pub fn hierarchy_relation_type_ids_wtxn(
     wtxn: &WriteTransaction,
 ) -> Result<Vec<RelationTypeId>, HierarchyError> {
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open(wtxn, RELATION_TYPES_TABLE)?;
     let mut out = Vec::new();
     for entry in t.iter()? {
         let (k, v) = entry?;
@@ -214,7 +214,7 @@ pub fn hierarchy_relation_type_ids_wtxn(
 pub fn hierarchy_relation_type_ids(
     rtxn: &ReadTransaction,
 ) -> Result<Vec<RelationTypeId>, HierarchyError> {
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)?;
     let mut out = Vec::new();
     for entry in t.iter()? {
         let (k, v) = entry?;

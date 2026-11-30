@@ -238,7 +238,12 @@ fn a_contest_is_listed_to_its_own_space_and_to_no_other_tenant() {
             brain_core::StatementId::from_bytes(first),
             brain_core::StatementId::from_bytes(second),
         ];
-        let store = fix.ctx.executor.stores.get(acme).expect("acme store");
+        let store = fix
+            .ctx
+            .executor
+            .stores
+            .space(acme, ACME_CHATBOT)
+            .expect("acme store");
         let wtxn = store.write_txn().unwrap();
         brain_metadata::statement::resolve::contest_record(
             &wtxn,

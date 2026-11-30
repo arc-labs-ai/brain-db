@@ -166,13 +166,11 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
         let stores =
             crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
                 .map_err(RebuildSourceError::Failed);
-        let shard_store = self.stores.shared().clone();
         Box::pin(async move {
             let stores = stores?;
             let mut out = Vec::new();
-            // Every memory id a namespace store holds a row for, whatever its
-            // state. The shard store's replayed copy of such a row is skipped,
-            // so a FORGET that landed after the restart stands.
+            // Every memory id a space store holds a row for, whatever its
+            // state, claimed once so no id is published twice.
             let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
             let scan = |metadata: &SharedMetadataDb,
                         claimed: &mut std::collections::HashSet<[u8; 16]>,
@@ -258,10 +256,11 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 }
                 Ok(())
             };
+            // Every memory row is in its space's own store; the shard store
+            // holds none (architecture §2).
             for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
                 scan(metadata, &mut claimed, &mut out, true)?;
             }
-            scan(&shard_store, &mut claimed, &mut out, false)?;
             Ok(out)
         })
     }
@@ -1071,7 +1070,7 @@ mod tests {
                 brain_planner::executor::context::FixtureKeySources,
             ));
         let metadata = resolver
-            .get(NamespaceId::SYSTEM)
+            .space(NamespaceId::SYSTEM, [0u8; 16])
             .expect("the namespace store opens");
 
         let space: SpaceId = [0u8; 16].into();
@@ -1133,37 +1132,60 @@ mod tests {
             wtxn.commit().expect("commit");
         }
 
-        // The shard store is where WAL replay applies, so it holds two kinds
-        // of row and the rebuild must treat them differently.
+        // WAL replay applies each record in its own space's store, so a
+        // memory only replay wrote back sits in a space store like any other:
         //
-        // slot 9: replay-only — no namespace store has it, so it is the sole
-        //         home of a live memory and must be returned.
-        // slot 3: a replayed copy of a row the namespace store has TOMBSTONED,
-        //         which is what a FORGET after a restart leaves behind. The
-        //         namespace store's row wins, so this one must not resurrect it.
+        // slot 9: live, in a SECOND space's store — the rebuild covers every
+        //         space store, not only the nil space's.
+        // slot 3: a stale live copy of the row the nil space's store has
+        //         TOMBSTONED, left in the shard store, which holds no memory
+        //         row the rebuild reads (§2); it must not resurrect.
+        let other_space: SpaceId = [7u8; 16].into();
+        let other_ord = resolver
+            .space_ord(NamespaceId::SYSTEM, other_space)
+            .expect("space ordinal");
+        let other = resolver
+            .space(NamespaceId::SYSTEM, other_space)
+            .expect("the second space store opens");
+        {
+            let id = MemoryId::pack_in(0, other_ord, 9, 1);
+            let mut replayed = row(9);
+            replayed.memory_id_bytes = id.to_be_bytes();
+            replayed.space_id_bytes = other_space.into();
+            let wtxn = other.write_txn().expect("write_txn");
+            wtxn.open_table(MEMORIES_TABLE)
+                .expect("open memories")
+                .insert(&replayed.memory_id_bytes, &replayed)
+                .unwrap();
+            put_memory_vector(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+                    .expect("keying"),
+                id.to_be_bytes(),
+                &live_vec(0.9),
+            )
+            .expect("seed vector");
+            wtxn.commit().expect("commit");
+        }
         {
             let wtxn = shard_store.write_txn().expect("write_txn");
             {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-                let replay_only = row(9);
                 let forgotten_live = row(3);
-                t.insert(&replay_only.memory_id_bytes, &replay_only)
-                    .unwrap();
                 t.insert(&forgotten_live.memory_id_bytes, &forgotten_live)
                     .unwrap();
             }
-            for (slot, first) in [(9u64, 0.9_f32), (3, 0.75)] {
-                let id = MemoryId::pack(0, slot, 1);
-                put_memory_vector(
-                    &wtxn,
-                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                        .expect("keying"),
-                    id.to_be_bytes(),
-                    &live_vec(first),
-                )
-                .expect("seed vector");
-            }
+            let id = MemoryId::pack(0, 3, 1);
+            put_memory_vector(
+                &wtxn,
+                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
+                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
+                    .expect("keying"),
+                id.to_be_bytes(),
+                &live_vec(0.75),
+            )
+            .expect("seed vector");
             wtxn.commit().expect("commit");
         }
 
@@ -1181,7 +1203,7 @@ mod tests {
         assert_eq!(
             pairs.len(),
             3,
-            "the two live namespace rows plus the replay-only row"
+            "the two live nil-space rows plus the second space's row"
         );
         let (_m1, v1) = pairs
             .iter()
@@ -1195,8 +1217,8 @@ mod tests {
         assert!((v2[0] - 0.5).abs() < f32::EPSILON);
         assert!(
             pairs.iter().all(|(m, _)| m.slot() != 3),
-            "a memory tombstoned in its namespace store stays excluded, whatever the \
-             shard store's replayed copy says"
+            "a memory tombstoned in its space store stays excluded, whatever a stale \
+             shard-store copy says"
         );
         assert!(
             pairs.iter().all(|(m, _)| m.slot() != 4),
@@ -1204,7 +1226,7 @@ mod tests {
         );
         assert!(
             pairs.iter().any(|(m, _)| m.slot() == 9),
-            "a replay-only row is the sole home of a live memory and is rebuild input"
+            "a live row in another space's store is rebuild input"
         );
     }
 
@@ -1673,7 +1695,7 @@ mod tests {
                 brain_planner::executor::context::FixtureKeySources,
             ));
         let metadata = resolver
-            .get(NamespaceId::SYSTEM)
+            .space(NamespaceId::SYSTEM, [0u8; 16])
             .expect("the namespace store opens");
         let memory_id = MemoryId::pack(0, 3, 1);
         {

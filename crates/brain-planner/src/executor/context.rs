@@ -187,10 +187,12 @@ pub type SharedMetadataDb = Arc<MetadataDb>;
 #[derive(Clone)]
 pub struct NamespaceStores {
     shared: SharedMetadataDb,
-    /// Per-namespace databases, opened on first use and cached.
+    /// Each namespace's `ns.meta`, opened on first use and cached.
     per_namespace: Arc<
         std::sync::RwLock<std::collections::HashMap<brain_core::NamespaceId, SharedMetadataDb>>,
     >,
+    /// Each space's `rows.redb`, opened on first use and cached.
+    per_space: Arc<std::sync::RwLock<std::collections::HashMap<SpaceKey, SharedMetadataDb>>>,
     /// The shard root. Every per-namespace path derives from it through
     /// `brain_storage`'s layout, which owns the on-disk shape.
     shard_root: std::path::PathBuf,
@@ -205,6 +207,10 @@ pub struct NamespaceStores {
     keys: Option<Arc<dyn NamespaceKeySources>>,
 }
 
+/// A space, as the store cache keys it: its namespace and ordinal, which is
+/// what a `MemoryId` carries.
+type SpaceKey = (brain_core::NamespaceId, brain_storage::SpaceOrd);
+
 /// Prints shape only, including **whether** key sources are attached — the one
 /// thing worth seeing in a log line, since a keyless store refuses every write.
 /// Printing the sources themselves would put key material in that line.
@@ -216,6 +222,7 @@ impl std::fmt::Debug for NamespaceStores {
                 "open_namespaces",
                 &self.per_namespace.read().map(|m| m.len()).ok(),
             )
+            .field("open_spaces", &self.per_space.read().map(|m| m.len()).ok())
             .field("has_key_sources", &self.keys.is_some())
             .finish()
     }
@@ -230,6 +237,7 @@ impl NamespaceStores {
         Self {
             shared,
             per_namespace: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            per_space: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             shard_root,
             keys: None,
         }
@@ -253,7 +261,12 @@ impl NamespaceStores {
             .per_namespace
             .read()
             .map(|map| map.len())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            + self
+                .per_space
+                .read()
+                .map(|map| map.len())
+                .unwrap_or_default();
         if already_open > 0 {
             tracing::warn!(
                 already_open,
@@ -272,13 +285,18 @@ impl NamespaceStores {
         self.keys.is_some()
     }
 
-    /// The store holding `namespace`'s rows, opened on first use and cached.
+    /// A namespace's own store, `ns.meta`: its spaces and their ordinals, its
+    /// holds and budgets, and its schema. Opened on first use and cached.
+    ///
+    /// Holds no space's rows. A caller that needs a memory, an entity, a
+    /// statement or anything else a space owns asks [`Self::space`], and one
+    /// that asks here for a row table gets `TableDoesNotExist`.
     ///
     /// Returns an owned handle, which is what lets a call site write
-    /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
-    /// handle it came from, pinned by
+    /// `namespace(ns)?.read_txn()` in one expression: a redb transaction
+    /// outlives the handle it came from, pinned by
     /// `brain_metadata::transaction_ownership::a_read_txn_outliving_its_arc_handle`.
-    pub fn get(
+    pub fn namespace(
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
@@ -293,10 +311,71 @@ impl NamespaceStores {
         // a fallback: a freshly created store holds no rows, so it can never
         // answer with another tenant's data.
         let _ = brain_storage::ensure_namespace_dirs(&self.shard_root, namespace);
-        let path = brain_storage::NamespacePaths::at(&self.shard_root, namespace).metadata_db();
-        let mut db = brain_metadata::MetadataDb::open(&path)?;
+        let path = brain_storage::NamespacePaths::at(&self.shard_root, namespace).ns_meta();
+        let mut db =
+            brain_metadata::MetadataDb::open_at(&path, brain_metadata::StoreLevel::Namespace)?;
+        self.mirror_registry_row(&db, namespace);
+        self.attach_keys(&mut db, namespace);
+        let handle: SharedMetadataDb = Arc::new(db);
+        let mut map = self
+            .per_namespace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Arc::clone(map.entry(namespace).or_insert(handle)))
+    }
+
+    /// One space's store, `ns/<namespace>/<ordinal>/rows.redb`: every row the
+    /// space owns. Opened on first use and cached; the space is given its
+    /// ordinal in `ns.meta` the first time it is seen.
+    ///
+    /// This is the physical unit of the space layout (architecture §2): no
+    /// other space's row is in this file, so a read here cannot return one.
+    pub fn space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        let ord = self.space_ord(namespace, space)?;
+        self.space_at(namespace, ord)
+    }
+
+    /// The ordinal `space` holds in `namespace`, assigned on first sight.
+    pub fn space_ord(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<brain_storage::SpaceOrd, brain_metadata::MetadataDbError> {
+        Ok(self
+            .namespace(namespace)?
+            .space_ordinal_assign(namespace.raw(), space.into())?)
+    }
+
+    /// The store of the space a memory lives in, read off its id.
+    pub fn memory_store(
+        &self,
+        id: brain_core::MemoryId,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.space_at(id.namespace(), id.space_ord())
+    }
+
+    /// The store of space `ord` in `namespace`.
+    pub fn space_at(
+        &self,
+        namespace: brain_core::NamespaceId,
+        ord: brain_storage::SpaceOrd,
+    ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        if let Ok(map) = self.per_space.read() {
+            if let Some(found) = map.get(&(namespace, ord)) {
+                return Ok(Arc::clone(found));
+            }
+        }
+        let paths = brain_storage::SpacePaths::at(&self.shard_root, namespace, ord);
+        let _ = std::fs::create_dir_all(paths.root());
+        let path = paths.rows_db();
+        let mut db = brain_metadata::MetadataDb::open_at(&path, brain_metadata::StoreLevel::Space)?;
+        db.set_namespace_meta(self.namespace(namespace)?);
         // §2's `aids.cache`, beside the row store it was taken out of. Opened
-        // here because this is the one place a namespace's store comes into
+        // here because this is the one place a space's store comes into
         // existence, so no derivation worker has to remember to do it.
         //
         // A cache that will not open is NOT a reason to refuse the store: the
@@ -310,15 +389,52 @@ impl NamespaceStores {
             Err(error) => tracing::warn!(
                 namespace = namespace.raw(),
                 %error,
-                "aids.cache would not open; this namespace runs with a cold retrieval-aid \
+                "aids.cache would not open; this space runs with a cold retrieval-aid \
                  cache, which costs ranking and no answer",
             ),
         }
-        // The store is keyed here, at the one place a namespace's database comes
-        // into existence, so no write path has to remember to do it. A store
-        // that cannot be keyed is left keyless and refuses every write; it is
-        // never given another namespace's sources and never given invented
-        // ones.
+        self.attach_keys(&mut db, namespace);
+        let handle: SharedMetadataDb = Arc::new(db);
+        let mut map = self
+            .per_space
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Arc::clone(map.entry((namespace, ord)).or_insert(handle)))
+    }
+
+    /// Mirror the shard registry's row for `namespace` into its `ns.meta`, so a
+    /// schema write there resolves the namespace's name to the shard's id. A
+    /// namespace the registry does not hold yet has no row to mirror; the
+    /// intern that registers it opens `ns.meta` afterwards and mirrors then.
+    fn mirror_registry_row(
+        &self,
+        meta: &brain_metadata::MetadataDb,
+        namespace: brain_core::NamespaceId,
+    ) {
+        let Ok(rtxn) = self.shared.read_txn() else {
+            return;
+        };
+        let Ok(Some(name)) = brain_metadata::namespace::namespace_name(&rtxn, namespace) else {
+            return;
+        };
+        let mirrored = meta.write_txn().ok().and_then(|wtxn| {
+            brain_metadata::namespace::namespace_mirror(&wtxn, namespace, &name, 0).ok()?;
+            wtxn.commit().ok()
+        });
+        if mirrored.is_none() {
+            tracing::warn!(
+                namespace = namespace.raw(),
+                "namespace registry row not mirrored into ns.meta; a schema write there \
+                 will refuse rather than mint a second id",
+            );
+        }
+    }
+
+    /// Key a store as it comes into existence, so no write path has to
+    /// remember to do it. A store that cannot be keyed is left keyless and
+    /// refuses every write; it is never given another namespace's sources and
+    /// never given invented ones.
+    fn attach_keys(&self, db: &mut brain_metadata::MetadataDb, namespace: brain_core::NamespaceId) {
         if let Some(factory) = self.keys.as_deref() {
             match factory.key_sources(namespace) {
                 Ok(keys) => {
@@ -329,7 +445,7 @@ impl NamespaceStores {
                     tracing::error!(
                         namespace = namespace.raw(),
                         %error,
-                        "namespace store opened with no key sources; every entity write and \
+                        "store opened with no key sources; every entity write and \
                          every space provisioning in it will refuse",
                     );
                 }
@@ -337,16 +453,58 @@ impl NamespaceStores {
         } else {
             tracing::warn!(
                 namespace = namespace.raw(),
-                "no key-source factory is attached to this resolver; the namespace store \
+                "no key-source factory is attached to this resolver; the store \
                  refuses every entity write and every space provisioning",
             );
         }
-        let handle: SharedMetadataDb = Arc::new(db);
-        let mut map = self
-            .per_namespace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Arc::clone(map.entry(namespace).or_insert(handle)))
+    }
+
+    /// Every space store of `namespace`, each with its ordinal.
+    pub fn namespace_spaces(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Vec<(brain_storage::SpaceOrd, SharedMetadataDb)>, brain_metadata::MetadataDbError>
+    {
+        let ordinals = self.namespace(namespace)?.space_ordinals(namespace.raw())?;
+        ordinals
+            .into_iter()
+            .map(|(_, ord)| Ok((ord, self.space_at(namespace, ord)?)))
+            .collect()
+    }
+
+    /// The stores a read scoped to `spaces` of `namespace` covers: those
+    /// spaces' stores, or every space of the namespace when `spaces` is empty
+    /// (a namespace-wide read).
+    pub fn scope_stores(
+        &self,
+        namespace: brain_core::NamespaceId,
+        spaces: &[[u8; 16]],
+    ) -> Result<Vec<SharedMetadataDb>, brain_metadata::MetadataDbError> {
+        if spaces.is_empty() {
+            return Ok(self
+                .namespace_spaces(namespace)?
+                .into_iter()
+                .map(|(_, store)| store)
+                .collect());
+        }
+        spaces
+            .iter()
+            .map(|space| self.space(namespace, *space))
+            .collect()
+    }
+
+    /// A read-only view of one table across the spaces memories live in,
+    /// opened lazily per space. See [`MemoryTables`].
+    #[must_use]
+    pub fn memory_tables<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        definition: redb::TableDefinition<'static, K, V>,
+    ) -> MemoryTables<K, V> {
+        MemoryTables {
+            stores: self.clone(),
+            definition,
+            open: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
     }
 
     /// The shard-level store: the namespace registry and anything else that
@@ -356,28 +514,55 @@ impl NamespaceStores {
         &self.shared
     }
 
-    /// Every store a background sweep must visit — one per namespace directory
-    /// under the shard's `ns/`, which the namespace catalog keeps in step with the
-    /// registry.
+    /// Every space store a background sweep must visit: one per space of every
+    /// namespace under the shard's `ns/`, which the namespace catalog keeps in
+    /// step with the registry.
     ///
-    /// Unlike [`Self::get`] this is best-effort: a store that will not open is
+    /// Unlike [`Self::space`] this is best-effort: a store that will not open is
     /// logged and skipped, because a background sweep that aborts entirely on
     /// one tenant's storage fault is worse than one that misses a pass. Skipping
     /// is safe in a way falling back never is — it reads no one else's rows.
     pub fn sweep_targets(&self) -> Vec<SharedMetadataDb> {
-        self.sweep_namespaces()
+        self.sweep_spaces()
             .into_iter()
-            .map(|(_, store)| store)
+            .map(|(_, _, store)| store)
             .collect()
     }
 
-    /// Every store a background sweep must visit, each with the namespace that
-    /// owns it.
-    ///
-    /// A caller that must address a namespace's own derived structures — its
-    /// lexical indexes — needs the id as well as the store, and the directory
-    /// scan that finds them is defined here once:
-    /// [`Self::sweep_targets`] is this list with the ids dropped.
+    /// Every space store a sweep must visit, each with the namespace and space
+    /// that own it. Best-effort, as [`Self::sweep_targets`].
+    pub fn sweep_spaces(&self) -> Vec<(brain_core::NamespaceId, [u8; 16], SharedMetadataDb)> {
+        let mut targets = Vec::new();
+        for (namespace, meta) in self.sweep_namespaces() {
+            let ordinals = match meta.space_ordinals(namespace.raw()) {
+                Ok(ordinals) => ordinals,
+                Err(error) => {
+                    tracing::warn!(
+                        namespace = namespace.raw(),
+                        %error,
+                        "space ordinals unreadable; sweep skips this namespace's spaces this pass",
+                    );
+                    continue;
+                }
+            };
+            for (space, ord) in ordinals {
+                match self.space_at(namespace, ord) {
+                    Ok(store) => targets.push((namespace, space, store)),
+                    Err(error) => {
+                        tracing::warn!(
+                            namespace = namespace.raw(),
+                            ord,
+                            %error,
+                            "space store unopenable; sweep skips it this pass",
+                        );
+                    }
+                }
+            }
+        }
+        targets
+    }
+
+    /// Every namespace's `ns.meta` a sweep must visit, each with its namespace.
     ///
     /// Best-effort, for the reason stated on [`Self::sweep_targets`]: a store
     /// that will not open is logged and skipped, which reads no one else's
@@ -405,7 +590,7 @@ impl NamespaceStores {
                 continue;
             };
             let namespace = brain_core::NamespaceId::from(id);
-            match self.get(namespace) {
+            match self.namespace(namespace) {
                 Ok(store) => targets.push((namespace, store)),
                 Err(error) => {
                     tracing::warn!(
@@ -417,6 +602,51 @@ impl NamespaceStores {
             }
         }
         targets
+    }
+}
+
+/// One table, read across the spaces of a shard: the table of the space a
+/// memory lives in, chosen by the ordinal its `MemoryId` carries.
+///
+/// A row keyed by a memory lives only in its own space's store, so a lookup
+/// that starts from an id — an index hit, a graph neighbour — reads that one
+/// store. Each space's table is opened on first use and kept for the view's
+/// life, which pins one read snapshot per space.
+pub struct MemoryTables<K: redb::Key + 'static, V: redb::Value + 'static> {
+    stores: NamespaceStores,
+    definition: redb::TableDefinition<'static, K, V>,
+    open: std::cell::RefCell<
+        std::collections::HashMap<SpaceKey, Option<Rc<redb::ReadOnlyTable<K, V>>>>,
+    >,
+}
+
+impl<K: redb::Key + 'static, V: redb::Value + 'static> MemoryTables<K, V> {
+    /// The table of the space `id` lives in, or `None` when that space's store
+    /// or table will not open.
+    pub fn for_memory(&self, id: MemoryId) -> Option<Rc<redb::ReadOnlyTable<K, V>>> {
+        self.for_space(id.namespace(), id.space_ord())
+    }
+
+    /// The table of space `ord` in `namespace`.
+    pub fn for_space(
+        &self,
+        namespace: brain_core::NamespaceId,
+        ord: brain_storage::SpaceOrd,
+    ) -> Option<Rc<redb::ReadOnlyTable<K, V>>> {
+        if let Some(found) = self.open.borrow().get(&(namespace, ord)) {
+            return found.clone();
+        }
+        let opened = self
+            .stores
+            .space_at(namespace, ord)
+            .ok()
+            .and_then(|store| store.read_txn().ok())
+            .and_then(|rtxn| rtxn.open_table(self.definition).ok())
+            .map(Rc::new);
+        self.open
+            .borrow_mut()
+            .insert((namespace, ord), opened.clone());
+        opened
     }
 }
 
@@ -536,14 +766,22 @@ pub struct ExecutorContext {
 }
 
 impl ExecutorContext {
-    /// The store holding the authenticated caller's rows.
+    /// The store holding the authenticated caller's rows: the caller's space's
+    /// own `rows.redb`.
     ///
-    /// Use this for any access made on behalf of one tenant: it follows the
-    /// caller's namespace to that namespace's own database. A shard-level read
-    /// — the namespace registry, worker checkpoints — uses `stores.shared()`
-    /// deliberately, and the two are not interchangeable.
+    /// Use this for any row access made on behalf of one tenant. The caller's
+    /// namespace-level state — its spaces, holds, budgets and schema — is in
+    /// [`Self::namespace_store`], and shard-level state — the namespace
+    /// registry, worker checkpoints — in `stores.shared()`. The three are not
+    /// interchangeable: each holds only its own tables.
     pub fn tenant_store(&self) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        self.stores.get(self.caller_namespace)
+        self.stores.space(self.caller_namespace, self.caller_space)
+    }
+
+    /// The caller's namespace's own store, `ns.meta`: its spaces, holds,
+    /// budgets and schema. Holds no row a space owns.
+    pub fn namespace_store(&self) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.stores.namespace(self.caller_namespace)
     }
 
     /// The `(namespace, space)` scope every row this request may read or write
@@ -708,7 +946,9 @@ mod namespace_stores_tests {
     fn a_namespace_store_is_opened_with_both_halves_of_its_key_tree_attached() {
         let (_dir, stores, _shared) = shard(&[1]);
         let stores = stores.with_key_sources(Arc::new(FixtureKeySources));
-        let store = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let store = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open ns 1");
 
         assert!(
             store.entity_keys().is_ok(),
@@ -732,7 +972,9 @@ mod namespace_stores_tests {
     fn a_store_opened_without_key_sources_refuses_every_write() {
         let (_dir, stores, _shared) = shard(&[1]);
         assert!(!stores.has_key_sources());
-        let store = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let store = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open ns 1");
 
         assert!(
             store.entity_keys().is_err(),
@@ -770,20 +1012,32 @@ mod namespace_stores_tests {
         let recorder = Arc::new(Recording::default());
         let stores = stores.with_key_sources(Arc::clone(&recorder) as Arc<dyn NamespaceKeySources>);
 
-        let _ = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
-        let _ = stores.get(NamespaceId::from(2u32)).expect("open ns 2");
+        let _ = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open ns 1");
+        let _ = stores
+            .space(NamespaceId::from(2u32), [0u8; 16])
+            .expect("open ns 2");
         // Cached, so no second ask.
-        let _ = stores.get(NamespaceId::from(1u32)).expect("reopen ns 1");
+        let _ = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("reopen ns 1");
 
         let asked = recorder
             .asked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        assert!(
+            asked.iter().all(|id| [1, 2].contains(id)),
+            "every ask is under the namespace's own id: {asked:?}"
+        );
+        let mut distinct = asked.clone();
+        distinct.dedup();
         assert_eq!(
-            asked,
+            distinct,
             vec![1, 2],
-            "one ask per namespace, each under its own id"
+            "no namespace is asked for another's keys"
         );
     }
 
@@ -809,7 +1063,7 @@ mod namespace_stores_tests {
         let (_dir, stores, _shared) = shard(&[1]);
         let stores = stores.with_key_sources(Arc::new(Unavailable));
         let store = stores
-            .get(NamespaceId::from(1u32))
+            .space(NamespaceId::from(1u32), [0u8; 16])
             .expect("the store still opens");
 
         assert!(store.entity_keys().is_err());
@@ -822,8 +1076,12 @@ mod namespace_stores_tests {
     #[test]
     fn two_namespaces_resolve_to_two_different_databases() {
         let (_dir, stores, _shared) = shard(&[1, 2]);
-        let one = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
-        let two = stores.get(NamespaceId::from(2u32)).expect("open ns 2");
+        let one = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open ns 1");
+        let two = stores
+            .space(NamespaceId::from(2u32), [0u8; 16])
+            .expect("open ns 2");
         assert!(
             !Arc::ptr_eq(&one, &two),
             "two namespaces must not share one database"
@@ -831,13 +1089,56 @@ mod namespace_stores_tests {
         assert_ne!(one.path(), two.path(), "each namespace owns its own file");
     }
 
+    /// Two spaces of one namespace are two files, each under its own ordinal
+    /// directory: the space is the physical unit (architecture §2).
+    #[test]
+    fn two_spaces_of_one_namespace_are_two_files() {
+        let (dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let a = stores.space(ns, [1u8; 16]).expect("open a");
+        let b = stores.space(ns, [2u8; 16]).expect("open b");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(a.path(), dir.path().join("ns/1/1/rows.redb"));
+        assert_eq!(b.path(), dir.path().join("ns/1/2/rows.redb"));
+        assert_eq!(
+            stores.namespace(ns).expect("ns.meta").path(),
+            dir.path().join("ns/1/ns.meta")
+        );
+        let id = brain_core::MemoryId::pack_in(1, 2, 9, 0);
+        assert!(Arc::ptr_eq(&stores.memory_store(id).expect("by id"), &b));
+    }
+
+    /// Each store holds only its own level's tables, so a read that reaches
+    /// the wrong one fails loudly instead of finding an empty table.
+    #[test]
+    fn a_space_store_holds_no_namespace_table_and_ns_meta_holds_no_row_table() {
+        let (_dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let space = stores.space(ns, [1u8; 16]).expect("space");
+        let meta = stores.namespace(ns).expect("ns.meta");
+        let rtxn = space.read_txn().expect("rtxn");
+        assert!(matches!(
+            rtxn.open_table(brain_metadata::tables::space::SPACES_TABLE),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        let rtxn = meta.read_txn().expect("rtxn");
+        assert!(matches!(
+            rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+    }
+
     /// Resolving the same namespace twice reuses the open database rather than
     /// opening the file again — redb would refuse the second open.
     #[test]
     fn resolving_a_namespace_twice_reuses_the_open_database() {
         let (_dir, stores, _shared) = shard(&[1]);
-        let first = stores.get(NamespaceId::from(1u32)).expect("open");
-        let second = stores.get(NamespaceId::from(1u32)).expect("reopen");
+        let first = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open");
+        let second = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("reopen");
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -846,7 +1147,9 @@ mod namespace_stores_tests {
     #[test]
     fn the_shared_store_is_not_any_namespaces_store() {
         let (_dir, stores, shared) = shard(&[1]);
-        let tenant = stores.get(NamespaceId::from(1u32)).expect("open");
+        let tenant = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open");
         assert!(Arc::ptr_eq(stores.shared(), &shared));
         assert!(!Arc::ptr_eq(&tenant, &shared));
     }
@@ -855,8 +1158,13 @@ mod namespace_stores_tests {
     #[test]
     fn a_sweep_visits_every_namespace() {
         let (_dir, stores, shared) = shard(&[1, 2, 7]);
+        for id in [1u32, 2, 7] {
+            stores
+                .space(NamespaceId::from(id), [1u8; 16])
+                .expect("open a space");
+        }
         let targets = stores.sweep_targets();
-        assert_eq!(targets.len(), 3, "one target per namespace directory");
+        assert_eq!(targets.len(), 3, "one target per space");
         for target in &targets {
             assert!(
                 !Arc::ptr_eq(target, &shared),
@@ -872,9 +1180,11 @@ mod namespace_stores_tests {
     #[test]
     fn an_unseen_namespace_gets_its_own_store_not_someone_elses() {
         let (_dir, stores, shared) = shard(&[1]);
-        let known = stores.get(NamespaceId::from(1u32)).expect("open ns 1");
+        let known = stores
+            .space(NamespaceId::from(1u32), [0u8; 16])
+            .expect("open ns 1");
         let unseen = stores
-            .get(NamespaceId::from(u32::MAX))
+            .space(NamespaceId::from(u32::MAX), [0u8; 16])
             .expect("an authenticated namespace always has a store");
         assert!(
             !Arc::ptr_eq(&unseen, &shared),

@@ -69,7 +69,8 @@ fn recover_makes_a_fresh_namespace_ready() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
+        .expect("recovery");
 
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after recovery");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
@@ -118,7 +119,8 @@ fn recover_with_corrupt_memory_index_rebuilds() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
+        .expect("recovery");
 
     // Re-open again — both scopes Ready.
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
@@ -160,7 +162,8 @@ fn recover_with_version_mismatch_rebuilds() {
     );
     drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
+        .expect("recovery");
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
 }
@@ -251,7 +254,8 @@ fn recover_rebuilds_statements_with_join() {
 
     drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata, vec![&metadata])])
+        .expect("recovery");
 
     // Verify the rebuilt statements index has the row via the
     // public LexicalRetriever surface.

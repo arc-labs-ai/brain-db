@@ -60,7 +60,9 @@ fn make_retriever(stores: NamespaceStores) -> BrainGraphRetriever {
 /// resolves it — so a fixture seeds the file the walk will open rather than
 /// one no walk reads.
 fn store_for(stores: &NamespaceStores, namespace: brain_core::NamespaceId) -> Arc<MetadataDb> {
-    stores.get(namespace).expect("namespace store opens")
+    stores
+        .space(namespace, [0u8; 16])
+        .expect("namespace store opens")
 }
 
 /// A fresh shard: the resolver every walk resolves through, plus the caller
@@ -1986,23 +1988,25 @@ fn namespace_wide_admits_own_spaces_never_foreign_namespace() {
     // DIFFERENT namespace B.
     let ns_a = brain_core::NamespaceId::from(100);
     let ns_b = brain_core::NamespaceId::from(200);
-    // Every row below is seeded into the CALLER's own store, foreign-namespace
-    // decoy included. That is deliberate: the walk resolves its store from the
-    // caller's namespace, so a decoy in some other file would prove nothing —
-    // only a foreign row sitting in the caller's own store keeps the row-level
-    // scope check under test.
-    let metadata = store_for(&stores, ns_a);
-    let type_id = current_person_type(&metadata);
+    // Each of the caller's rows lives in its own space's store. The
+    // foreign-namespace decoy is seeded into the CALLER's own space store.
+    // That is deliberate: the walk resolves its store from the caller's
+    // namespace, so a decoy in some other file would prove nothing — only a
+    // foreign row sitting in the caller's own store keeps the row-level scope
+    // check under test.
+    let type_id = current_person_type(&store_for(&stores, ns_a));
     let space1 = brain_core::SpaceId::new();
     let space2 = brain_core::SpaceId::new();
     let space3 = brain_core::SpaceId::new();
     let a_scope1 = brain_metadata::RowScope::new(ns_a, space1);
     let a_scope2 = brain_metadata::RowScope::new(ns_a, space2);
     let b_scope3 = brain_metadata::RowScope::new(ns_b, space3);
+    let space1_store = stores.space(ns_a, space1).expect("space1 store");
+    let space2_store = stores.space(ns_a, space2).expect("space2 store");
 
-    let a1 = put_entity_scoped(&metadata, a_scope1, "A-own", type_id);
-    let a2 = put_entity_scoped(&metadata, a_scope2, "A-sibling", type_id);
-    let b3 = put_entity_scoped(&metadata, b_scope3, "B-foreign", type_id);
+    let a1 = put_entity_scoped(&space1_store, a_scope1, "A-own", type_id);
+    let a2 = put_entity_scoped(&space2_store, a_scope2, "A-sibling", type_id);
+    let b3 = put_entity_scoped(&space1_store, b_scope3, "B-foreign", type_id);
 
     let retriever = make_retriever(stores);
     // Caller authenticates as namespace A, space1.
@@ -2949,12 +2953,13 @@ mod session_scope {
         let (_dir, stores, _system) = fresh_with_metadata();
         let ns_a = NamespaceId::from(100);
         let ns_b = NamespaceId::from(200);
-        // Both tenants' rows are seeded into the CALLER's store, so the
-        // session narrowing and the tenant wall are tested over one file.
-        let metadata = store_for(&stores, ns_a);
-        let type_id = current_person_type(&metadata);
+        // Both tenants' rows are seeded into the CALLER's own space store,
+        // so the session narrowing and the tenant wall are tested over one
+        // file.
+        let type_id = current_person_type(&store_for(&stores, ns_a));
         let scope_a = brain_metadata::RowScope::new(ns_a, SpaceId::new());
         let scope_b = brain_metadata::RowScope::new(ns_b, SpaceId::new());
+        let metadata = stores.space(ns_a, scope_a.space()).expect("caller store");
         let a1 = put_entity_scoped(&metadata, scope_a, "A1", type_id);
         let b3 = put_entity_scoped(&metadata, scope_b, "B3", type_id);
         let rt = intern_relation_type(&metadata, "brain", "knows");

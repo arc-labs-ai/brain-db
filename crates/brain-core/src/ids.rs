@@ -155,7 +155,14 @@ impl Default for TxnId {
 /// - bytes `0..4`   — `namespace` (`u32`)
 /// - bytes `4..10`  — `slot`      (`u48`)
 /// - bytes `10..14` — `version`   (`u32`)
-/// - bytes `14..16` — reserved    (must be zero in v1)
+/// - bytes `14..16` — `space_ord` (`u16`): the space's ordinal in its
+///   namespace, which names the directory the memory's row lives in
+///   (architecture §3). Ordinal 0 is the namespace's KB.
+///
+/// The field set is §3's `namespace | space_ord | slot | version`; the ordinal
+/// sits in the low bits only because those were the free ones. The slot is
+/// still drawn from the shard-wide cursor, so uniqueness never rests on the
+/// ordinal.
 ///
 /// Internal storage is `u128` in big-endian-equivalent bit ordering so
 /// `to_be_bytes` / `from_be_bytes` round-trip the spec's wire layout
@@ -175,15 +182,34 @@ impl MemoryId {
     /// `slot <= MAX_SLOT_INDEX`.
     #[must_use]
     pub const fn pack(namespace: u32, slot: SlotIndex, version: SlotVersion) -> Self {
+        Self::pack_in(namespace, 0, slot, version)
+    }
+
+    /// Pack a memory living in space `space_ord` of `namespace`.
+    #[must_use]
+    pub const fn pack_in(
+        namespace: u32,
+        space_ord: u16,
+        slot: SlotIndex,
+        version: SlotVersion,
+    ) -> Self {
         let slot_48 = slot & MAX_SLOT_INDEX;
         // Layout (high → low):
         //   namespace: bits  96..128
         //   slot     : bits  48..96
         //   version  : bits  16..48
-        //   reserved : bits   0..16   (zero)
-        let raw =
-            ((namespace as u128) << 96) | ((slot_48 as u128) << 48) | ((version as u128) << 16);
+        //   space_ord: bits   0..16
+        let raw = ((namespace as u128) << 96)
+            | ((slot_48 as u128) << 48)
+            | ((version as u128) << 16)
+            | (space_ord as u128);
         Self(raw)
+    }
+
+    /// The ordinal of the space this memory lives in.
+    #[must_use]
+    pub const fn space_ord(self) -> u16 {
+        self.0 as u16
     }
 
     #[must_use]
@@ -201,11 +227,10 @@ impl MemoryId {
         (self.0 >> 16) as SlotVersion
     }
 
-    /// The 16-bit reserved field. Must be zero in v1; future versions
-    /// may use it.
+    /// The low 16 bits, which now carry [`Self::space_ord`].
     #[must_use]
     pub const fn reserved(self) -> u16 {
-        self.0 as u16
+        self.space_ord()
     }
 
     #[must_use]

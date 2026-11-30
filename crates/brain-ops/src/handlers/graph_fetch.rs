@@ -176,6 +176,9 @@ pub fn handle_graph_fetch(
     let entities_only = matches!(resume, Some(Phase::Entities(_)));
 
     let store = ctx.executor.tenant_store()?;
+    // Predicate and relation-type names are schema, in the namespace's
+    // `ns.meta`. This handler is synchronous, so the source cannot outlive it.
+    let _schema = brain_metadata::schema::source::enter(store.namespace_meta());
     let keys = store.entity_keys()?;
     let rtxn = store
         .read_txn()

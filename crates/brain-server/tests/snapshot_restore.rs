@@ -215,26 +215,41 @@ fn snapshot_dir(dir: &Path, id: u64) -> PathBuf {
 /// directly (read-only).
 fn count_memory_rows_at(metadata_db: &Path) -> u64 {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use redb::ReadableTableMetadata;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
 
-    let md = brain_metadata::MetadataDb::open(metadata_db).expect("open metadata");
-    let rtxn = md.read_txn().expect("read_txn");
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .expect("open MEMORIES_TABLE");
-    let n = table.len().expect("table len");
-    drop(table);
-    drop(rtxn);
-    n
+    // Read the file as it is, at whatever level it was written: opening it as
+    // a full metadata store would seed tables into a store that holds one
+    // level's only.
+    let db = redb::Database::open(metadata_db).expect("open store file");
+    let rtxn = db.begin_read().expect("read_txn");
+    match rtxn.open_table(MEMORIES_TABLE) {
+        Ok(table) => table.len().expect("table len"),
+        Err(redb::TableError::TableDoesNotExist(_)) => 0,
+        Err(e) => panic!("open MEMORIES_TABLE: {e}"),
+    }
 }
 
-/// A tenant's memory rows live in that namespace's own store under `ns/<id>/`.
+/// A tenant's memory rows live in its spaces' own stores, `ns/<id>/<ord>/`.
 /// The shard-root `metadata.redb` holds the namespace registry, the checkpoint
 /// log and the worker state, and no tenant row at all.
 fn count_namespace_memory_rows(dir: &Path, namespace: brain_core::NamespaceId) -> u64 {
-    count_memory_rows_at(
-        &brain_storage::NamespacePaths::at(shard_root(dir), namespace).metadata_db(),
-    )
+    let ns_root = brain_storage::NamespacePaths::at(shard_root(dir), namespace)
+        .root()
+        .to_path_buf();
+    let Ok(entries) = std::fs::read_dir(&ns_root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<u16>().is_ok())
+        })
+        .map(|e| e.path().join(brain_storage::ROWS_DB_FILE))
+        .filter(|p| p.is_file())
+        .map(|p| count_memory_rows_at(&p))
+        .sum()
 }
 
 /// Run the same WAL recovery the next shard spawn would run against the

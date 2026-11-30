@@ -30,7 +30,10 @@ pub mod writer_heap;
 pub use memory::{
     reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
 };
-pub use rebuild::{rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport};
+pub use rebuild::{
+    rebuild_memory_text, rebuild_memory_text_from, rebuild_statements, rebuild_statements_from,
+    RebuildError, RebuildReport,
+};
 pub use statement::{StatementTextDispatcher, StatementTextOp};
 
 /// Resolves a namespace's lexical index directories through the shard's

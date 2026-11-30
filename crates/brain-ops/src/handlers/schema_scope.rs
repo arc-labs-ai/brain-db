@@ -102,7 +102,7 @@ pub fn current_active(
 ) -> Result<Option<u32>, OpError> {
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     schema_active(&rtxn, DeclScope::space(namespace, space)).map_err(map_schema_store_error)
@@ -131,7 +131,7 @@ pub fn has_active_schema(ctx: &OpsContext) -> bool {
         .map_err(brain_metadata::MetadataDbError::from)
         .and_then(|registry| {
             ctx.executor
-                .tenant_store()?
+                .namespace_store()?
                 .read_txn()
                 .map(|tenant| (registry, tenant))
                 .map_err(Into::into)
@@ -221,7 +221,7 @@ pub fn merge_declared_context(
 ) -> Result<DeclaredContext, OpError> {
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     declared_context(&rtxn, DeclScope::space(namespace, space)).map_err(map_schema_store_error)
@@ -249,7 +249,7 @@ pub fn merge_declared_context(
 pub fn system_declared_context(ctx: &OpsContext) -> Result<DeclaredContext, OpError> {
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
     // Built-ins belong to the deployment, so they are always read at the base.

@@ -45,12 +45,11 @@ use brain_rerank::RerankService;
 use futures_lite::future::poll_fn;
 
 use crate::retrieval::diversity::{mmr_reorder, tokenize, MMR_LAMBDA_LIST, MMR_WINDOW};
-use crate::retrieval::filters::{apply_filter_chain, FilterChainStats, FilterError};
+use crate::retrieval::filters::{FilterChainStats, FilterError};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem};
 use crate::retrieval::planner::{
     PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N,
 };
-use crate::retrieval::recency::apply_recency_boost;
 use crate::retrieval::rerank::{rerank_top_n, RerankCandidate, RERANK_TOP_N};
 use crate::retrieval::router::{GraphAnchorMode, QueryRequest, Retriever};
 
@@ -68,6 +67,11 @@ pub struct RetrievalExecutorContext {
     pub lexical: Arc<dyn LexicalRetriever>,
     pub graph: Arc<dyn GraphRetriever>,
     pub metadata: Arc<MetadataDb>,
+    /// Every store the read covers, when it covers more than the caller's
+    /// own space: the stores of all the caller's spaces for a namespace-wide
+    /// read (architecture §2 keeps each space's rows in its own file). Empty
+    /// means `metadata` alone.
+    pub stores: Vec<Arc<MetadataDb>>,
     /// The authenticated caller's namespace (tenant) for this request. The
     /// semantic vector lane stamps it onto `SemanticFilters` so the HNSW
     /// visit closure admits only rows belonging to this namespace — the
@@ -112,6 +116,22 @@ pub struct RetrievalExecutorContext {
 }
 
 impl RetrievalExecutorContext {
+    /// The stores this read covers, the caller's own first.
+    #[must_use]
+    pub fn read_stores(&self) -> Vec<&MetadataDb> {
+        if self.stores.is_empty() {
+            return vec![self.metadata.as_ref()];
+        }
+        let mut stores: Vec<&MetadataDb> = vec![self.metadata.as_ref()];
+        stores.extend(
+            self.stores
+                .iter()
+                .filter(|s| !Arc::ptr_eq(s, &self.metadata))
+                .map(AsRef::as_ref),
+        );
+        stores
+    }
+
     /// The caller's `(namespace, space)` scope — the unconditional
     /// wall threaded into every typed-graph read on the retrieval path.
     #[must_use]
@@ -713,10 +733,11 @@ async fn execute_once(
     // rerank the survivors, then truncate to `limit` — applying the limit
     // before rerank would collapse the rerank window whenever `limit` is
     // smaller than it.
-    let (mut filtered, mut filter_stats) = apply_filter_chain(
+    let read_stores = ctx.read_stores();
+    let (mut filtered, mut filter_stats) = crate::retrieval::filters::apply_filter_chain_across(
         fused,
         &plan.post_filters,
-        ctx.metadata.as_ref(),
+        &read_stores,
         0,
         trace_detail,
     )?;
@@ -733,9 +754,9 @@ async fn execute_once(
         let reference_time = as_of.unwrap_or_else(now_unix_nanos);
         // The recency term uses the configured fusion k so its top-rank
         // vote, `1 / (k + 1)`, matches the per-retriever contribution scale.
-        apply_recency_boost(
+        crate::retrieval::recency::apply_recency_boost_across(
             &mut filtered,
-            ctx.metadata.as_ref(),
+            &read_stores,
             reference_time,
             plan.fusion.weights.temporal,
             fusion_k,
@@ -964,13 +985,47 @@ fn fetch_texts(
     ids: &[brain_core::MemoryId],
     ctx: &RetrievalExecutorContext,
 ) -> Result<Vec<RerankCandidate>, String> {
-    let rtxn = ctx
-        .metadata
+    let stores = ctx.read_stores();
+    let mut out: Vec<RerankCandidate> = Vec::with_capacity(ids.len());
+    // Each candidate's text is read from the store holding its row: one per
+    // space for a namespace-wide read. Order follows `ids`.
+    let mut by_store: Vec<Vec<(usize, brain_core::MemoryId)>> = vec![Vec::new(); stores.len()];
+    for (position, id) in ids.iter().enumerate() {
+        let store = crate::retrieval::filters::store_holding(&RankedItemId::Memory(*id), &stores);
+        by_store[store].push((position, *id));
+    }
+    let mut found: Vec<(usize, RerankCandidate)> = Vec::new();
+    for (store, members) in stores.iter().zip(by_store) {
+        if members.is_empty() {
+            continue;
+        }
+        let member_ids: Vec<brain_core::MemoryId> = members.iter().map(|(_, id)| *id).collect();
+        let texts = fetch_texts_in(&member_ids, store, ctx)?;
+        for candidate in texts {
+            let RankedItemId::Memory(id) = candidate.id else {
+                continue;
+            };
+            if let Some((position, _)) = members.iter().find(|(_, m)| *m == id) {
+                found.push((*position, candidate));
+            }
+        }
+    }
+    found.sort_by_key(|(position, _)| *position);
+    out.extend(found.into_iter().map(|(_, candidate)| candidate));
+    Ok(out)
+}
+
+/// The rerank texts of `ids`, all held by `store`.
+fn fetch_texts_in(
+    ids: &[brain_core::MemoryId],
+    store: &MetadataDb,
+    ctx: &RetrievalExecutorContext,
+) -> Result<Vec<RerankCandidate>, String> {
+    let rtxn = store
         .read_txn()
         .map_err(|e| format!("rerank read_txn: {e}"))?;
-    let texts =
-        brain_metadata::TextReader::open(&rtxn, ctx.metadata.subject_keys(), ctx.caller_scope())
-            .map_err(|e| format!("rerank open texts: {e}"))?;
+    let texts = brain_metadata::TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
+        .map_err(|e| format!("rerank open texts: {e}"))?;
     // The tenant wall is applied here rather than inherited from the payload
     // reader's own scope, because namespace-wide RECALL admits rows from
     // several of the caller's spaces (`scope_mode`). It is also a wall this

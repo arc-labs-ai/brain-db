@@ -69,14 +69,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// The store `namespace`'s memories live in.
+    /// The store `space` of `namespace` keeps its memories in.
     ///
-    /// A row carrying a namespace column is only reachable from that
-    /// namespace's own database, and the worker writes each summary back
-    /// through the source row's namespace — so a multi-namespace test has to
-    /// seed and read here rather than through [`Self::metadata`].
-    fn store(&self, namespace: brain_core::NamespaceId) -> SharedMetadataDb {
-        self.stores.get(namespace).unwrap()
+    /// A row is only reachable from its own space's database, and the worker
+    /// writes each summary back through the source row's scope — so a
+    /// multi-space test has to seed and read here rather than through
+    /// [`Self::metadata`].
+    fn store(&self, namespace: brain_core::NamespaceId, space: SpaceId) -> SharedMetadataDb {
+        self.stores.space(namespace, space).unwrap()
     }
 }
 
@@ -755,7 +755,10 @@ async fn seed_packed(
         .ctx
         .executor
         .writer
-        .reserve_memory_id(brain_core::NamespaceId::SYSTEM)
+        .reserve_memory_id(
+            brain_core::NamespaceId::SYSTEM,
+            brain_core::SpaceId::default(),
+        )
         .await
         .unwrap();
     let wtxn = metadata.write_txn().unwrap();
@@ -805,12 +808,12 @@ async fn seed_scoped(
     created_at_unix_nanos: u64,
     vector: [f32; VECTOR_DIM],
 ) -> MemoryId {
-    let metadata = &fix.store(namespace);
+    let metadata = &fix.store(namespace, space);
     let id = fix
         .ctx
         .executor
         .writer
-        .reserve_memory_id(namespace)
+        .reserve_memory_id(namespace, space)
         .await
         .unwrap();
     let wtxn = metadata.write_txn().unwrap();
@@ -964,10 +967,6 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
         let space_a = SpaceId::derive_from_string("tenant7", "space-a");
         let space_b = SpaceId::derive_from_string("tenant7", "space-b");
         assert_ne!(space_a, space_b);
-        // Namespace 7's own store: a row claiming namespace 7 is only
-        // reachable from there, and the summary the worker writes back lands
-        // there too.
-        let store = fix.store(ns);
         for _ in 1..=5 {
             seed_scoped(&fix, ns, space_a, 1, now, unit_vec(0)).await;
         }
@@ -984,25 +983,36 @@ fn two_spaces_sharing_session_are_not_clustered_and_summary_lands_in_source_spac
             "two spaces sharing a session must NOT be clustered together"
         );
 
-        // Collect the consolidated rows and check where they landed.
-        let rtxn = store.read_txn().unwrap();
-        let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        // Collect the consolidated rows and check where they landed: each
+        // space's own store, and the nil space's (where none may land).
         let mut consolidated_spaces = std::collections::HashSet::new();
-        for entry in table.iter().unwrap() {
-            let (_, v) = entry.unwrap();
-            let m = v.value();
-            if m.kind().ok() == Some(MemoryKind::Consolidated) {
-                assert_ne!(
-                    m.space_id(),
-                    SpaceId::NIL,
-                    "consolidated memory must not land in the NIL space"
-                );
-                assert_eq!(
-                    m.namespace(),
-                    ns,
-                    "consolidated memory must inherit the source namespace"
-                );
-                consolidated_spaces.insert(m.space_id());
+        for (space, store) in [space_a, space_b, SpaceId::NIL]
+            .into_iter()
+            .map(|space| (space, fix.store(ns, space)))
+        {
+            let rtxn = store.read_txn().unwrap();
+            let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+            for entry in table.iter().unwrap() {
+                let (_, v) = entry.unwrap();
+                let m = v.value();
+                if m.kind().ok() == Some(MemoryKind::Consolidated) {
+                    assert_eq!(
+                        m.space_id(),
+                        space,
+                        "a summary's row must sit in its own space's store"
+                    );
+                    assert_ne!(
+                        m.space_id(),
+                        SpaceId::NIL,
+                        "consolidated memory must not land in the NIL space"
+                    );
+                    assert_eq!(
+                        m.namespace(),
+                        ns,
+                        "consolidated memory must inherit the source namespace"
+                    );
+                    consolidated_spaces.insert(m.space_id());
+                }
             }
         }
         assert_eq!(

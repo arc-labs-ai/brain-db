@@ -2206,7 +2206,12 @@ impl Shard {
                     .ok()
                     .flatten()?
             };
-            let store = self.ops.executor.stores.get(namespace_id).ok()?;
+            let store = self
+                .ops
+                .executor
+                .stores
+                .space_at(namespace_id, memory_id.space_ord())
+                .ok()?;
             let rtxn = store.read_txn().ok()?;
             let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
             let row = table.get(memory_id.to_be_bytes()).ok().flatten()?.value();
@@ -2505,10 +2510,13 @@ impl Shard {
         // reachable-but-empty queue still reports a real zero — the
         // distinction this function's contract rests on.
         let now = brain_ops::clock::now_unix_nanos();
-        let mut measured = false;
+        // A shard with no space yet has an empty queue — a real zero — so
+        // only a shard whose every store failed to read is unmeasured.
+        let stores = self.ops.executor.stores.sweep_targets();
+        let mut measured = stores.is_empty();
         let mut depth = 0u64;
         let mut oldest_age_secs = 0u64;
-        for store in self.ops.executor.stores.sweep_targets() {
+        for store in stores {
             let Ok(rtxn) = store.read_txn().inspect_err(|e| {
                 warn!(shard_id = self.shard_id, error = %e, "extraction backlog read_txn failed");
             }) else {
@@ -2699,7 +2707,9 @@ impl Shard {
 
         let mut entries: u64 = 0;
         let mut first_error: Option<String> = None;
-        for (namespace, store) in sweep.pairs() {
+        for (namespace, meta, spaces) in sweep.pairs() {
+            let space_rows: Vec<&brain_metadata::MetadataDb> =
+                spaces.iter().map(AsRef::as_ref).collect();
             let outcome = drive_tantivy_rebuild(
                 namespace,
                 self.memory_text_control.as_ref(),
@@ -2707,10 +2717,10 @@ impl Shard {
                 |mem_quiesced, stmt_quiesced| {
                     let rebuild_result: Result<u64, String> = (|| {
                         let mem = if mem_quiesced {
-                            brain_ops::index::text_indexer::rebuild_memory_text(
+                            brain_ops::index::text_indexer::rebuild_memory_text_from(
                                 &dirs,
                                 namespace,
-                                store.as_ref(),
+                                &space_rows,
                             )
                             .map_err(|e| format!("memory text rebuild: {e}"))?
                             .rows_processed
@@ -2718,10 +2728,11 @@ impl Shard {
                             0
                         };
                         let stmt = if stmt_quiesced {
-                            brain_ops::index::text_indexer::rebuild_statements(
+                            brain_ops::index::text_indexer::rebuild_statements_from(
                                 &dirs,
                                 namespace,
-                                store.as_ref(),
+                                meta.as_ref(),
+                                &space_rows,
                             )
                             .map_err(|e| format!("statement text rebuild: {e}"))?
                             .rows_processed
@@ -3247,6 +3258,20 @@ impl ShardRecoverySinks {
     }
 }
 
+/// A row's scope, as replay routes it: the space's own store.
+trait IntoRecordScope {
+    fn into_record_scope(self) -> brain_storage::recovery::RecordScope;
+}
+
+impl IntoRecordScope for brain_metadata::RowScope {
+    fn into_record_scope(self) -> brain_storage::recovery::RecordScope {
+        brain_storage::recovery::RecordScope::Space(
+            brain_core::NamespaceId::from(self.namespace_id),
+            brain_core::SpaceId::from(self.space_id_bytes),
+        )
+    }
+}
+
 impl RecoverySinks for ShardRecoverySinks {
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self.stores.shared().as_ref())
@@ -3260,7 +3285,32 @@ impl RecoverySinks for ShardRecoverySinks {
             return Err(SinkRouteError::UnknownNamespace(namespace.raw()));
         }
         self.stores
-            .get(namespace)
+            .namespace(namespace)
+            .map(|store| store as Arc<dyn MetadataSink>)
+            .map_err(|error| SinkRouteError::StoreUnavailable {
+                namespace: namespace.raw(),
+                reason: error.to_string(),
+            })
+    }
+
+    /// The store a record replays into: the space's own store for a record
+    /// scoped to a space or naming a memory, `ns.meta` for a namespace's own
+    /// state. Never another space's store.
+    fn scope_sink(
+        &self,
+        scope: brain_storage::recovery::RecordScope,
+    ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+        use brain_storage::recovery::RecordScope;
+        let namespace = scope.namespace();
+        if !self.registered(namespace)? {
+            return Err(SinkRouteError::UnknownNamespace(namespace.raw()));
+        }
+        let store = match scope {
+            RecordScope::Namespace(namespace) => self.stores.namespace(namespace),
+            RecordScope::Space(namespace, space) => self.stores.space(namespace, space),
+            RecordScope::Memory(id) => self.stores.memory_store(id),
+        };
+        store
             .map(|store| store as Arc<dyn MetadataSink>)
             .map_err(|error| SinkRouteError::StoreUnavailable {
                 namespace: namespace.raw(),
@@ -3287,11 +3337,12 @@ impl RecoverySinks for ShardRecoverySinks {
     /// the reason that applies here too: a record that moves durable state,
     /// written where nothing reads it, restores a claim to a state an operator
     /// deliberately left.
-    fn phase_body_namespace(
+    fn phase_body_scope(
         &self,
         record: &brain_storage::wal::payload::PhaseBodyRecord,
-    ) -> Result<brain_core::NamespaceId, SinkRouteError> {
+    ) -> Result<brain_storage::recovery::RecordScope, SinkRouteError> {
         use brain_metadata::recovery::phase_bodies as bodies;
+        use brain_storage::recovery::RecordScope;
         use brain_storage::wal::kinds::WalRecordKind as Kind;
 
         let kind = record.kind.as_u8();
@@ -3299,100 +3350,83 @@ impl RecoverySinks for ShardRecoverySinks {
         let unreadable = |reason: String| SinkRouteError::UnreadableBody { kind, reason };
         let decoded = |reason: bodies::PhaseBodyError| unreadable(reason.to_string());
 
-        let raw = match record.kind {
-            Kind::EntityCreate => {
-                bodies::decode_entity_create(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::EntityUpdate => {
-                bodies::decode_entity_update(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::EntityRename => {
-                bodies::decode_entity_rename(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::EntityMerge => {
-                bodies::decode_entity_merge(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::EntityUnmerge => {
-                bodies::decode_entity_unmerge(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::EntityTombstone => {
-                bodies::decode_entity_tombstone(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementCreate => {
-                bodies::decode_statement_create(body)
-                    .map_err(decoded)?
-                    .meta
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementSupersede => {
-                bodies::decode_statement_supersede(body)
-                    .map_err(decoded)?
-                    .new
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementTombstone => {
-                bodies::decode_statement_tombstone(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementResolveConflict => {
-                bodies::decode_statement_resolve_conflict(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementVoid => {
-                bodies::decode_statement_void(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::StatementRetier => {
-                bodies::decode_statement_retier(body)
-                    .map_err(decoded)?
-                    .scope()
-                    .namespace_id
-            }
-            Kind::SpaceCreate => {
+        let scope = match record.kind {
+            Kind::EntityCreate => bodies::decode_entity_create(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::EntityUpdate => bodies::decode_entity_update(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::EntityRename => bodies::decode_entity_rename(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::EntityMerge => bodies::decode_entity_merge(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::EntityUnmerge => bodies::decode_entity_unmerge(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::EntityTombstone => bodies::decode_entity_tombstone(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::StatementCreate => bodies::decode_statement_create(body)
+                .map_err(decoded)?
+                .meta
+                .scope()
+                .into_record_scope(),
+            Kind::StatementSupersede => bodies::decode_statement_supersede(body)
+                .map_err(decoded)?
+                .new
+                .scope()
+                .into_record_scope(),
+            Kind::StatementTombstone => bodies::decode_statement_tombstone(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::StatementResolveConflict => bodies::decode_statement_resolve_conflict(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::StatementVoid => bodies::decode_statement_void(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            Kind::StatementRetier => bodies::decode_statement_retier(body)
+                .map_err(decoded)?
+                .scope()
+                .into_record_scope(),
+            // A space's registration is the namespace's own state.
+            Kind::SpaceCreate => RecordScope::Namespace(brain_core::NamespaceId::from(
                 bodies::decode_space_create(body)
                     .map_err(decoded)?
-                    .namespace_id
-            }
+                    .namespace_id,
+            )),
             Kind::SpaceDelete => {
-                bodies::decode_space_delete(body)
-                    .map_err(decoded)?
-                    .namespace_id
+                let b = bodies::decode_space_delete(body).map_err(decoded)?;
+                RecordScope::Space(
+                    brain_core::NamespaceId::from(b.namespace_id),
+                    brain_core::SpaceId::from(b.space_id),
+                )
             }
             Kind::SessionCreate => {
-                bodies::decode_session_create(body)
-                    .map_err(decoded)?
-                    .namespace_id
+                let b = bodies::decode_session_create(body).map_err(decoded)?;
+                RecordScope::Space(
+                    brain_core::NamespaceId::from(b.namespace_id),
+                    brain_core::SpaceId::from(b.space_id),
+                )
             }
             Kind::SessionDelete => {
-                bodies::decode_session_delete(body)
-                    .map_err(decoded)?
-                    .namespace_id
+                let b = bodies::decode_session_delete(body).map_err(decoded)?;
+                RecordScope::Space(
+                    brain_core::NamespaceId::from(b.namespace_id),
+                    brain_core::SpaceId::from(b.space_id),
+                )
             }
             // The one body that names its namespace by name. The registry is
             // the same one the live upload interned it in, and it is on the
@@ -3409,8 +3443,8 @@ impl RecoverySinks for ShardRecoverySinks {
                             "the schema namespace {:?} is not interned on this shard",
                             schema.namespace
                         ))
-                    })?
-                    .raw()
+                    })
+                    .map(RecordScope::Namespace)?
             }
             other => {
                 return Err(unreadable(format!(
@@ -3420,7 +3454,14 @@ impl RecoverySinks for ShardRecoverySinks {
                 )));
             }
         };
-        Ok(brain_core::NamespaceId::from(raw))
+        Ok(scope)
+    }
+
+    fn phase_body_namespace(
+        &self,
+        record: &brain_storage::wal::payload::PhaseBodyRecord,
+    ) -> Result<brain_core::NamespaceId, SinkRouteError> {
+        self.phase_body_scope(record).map(|scope| scope.namespace())
     }
 }
 
@@ -3506,7 +3547,13 @@ pub fn spawn_shard(
     // also gives a replayed entity phase the `EntityKeys` handle neither shim
     // could carry.
     let metadata_path = paths.metadata_db();
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&metadata_path)?);
+    // The shard store holds shard-level state only (architecture §2): the
+    // namespace registry, the LSN and checkpoints. A tenant row read or
+    // written here fails rather than landing where no tenant read looks.
+    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open_at(
+        &metadata_path,
+        brain_metadata::StoreLevel::Shard,
+    )?);
 
     // Namespace→store resolution, keyed once here and shared by WAL recovery,
     // the writer, the executor, the lexical rebuild and every derived-index
@@ -3607,9 +3654,15 @@ pub fn spawn_shard(
                     source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
                 }
             })?;
-        let namespaces: Vec<(brain_core::NamespaceId, &brain_metadata::MetadataDb)> = sweep
+        let namespaces: Vec<crate::shard::tantivy_recovery::NamespaceRows<'_>> = sweep
             .pairs()
-            .map(|(namespace, store)| (namespace, store.as_ref()))
+            .map(|(namespace, meta, spaces)| {
+                (
+                    namespace,
+                    meta.as_ref(),
+                    spaces.iter().map(AsRef::as_ref).collect(),
+                )
+            })
             .collect();
         crate::shard::tantivy_recovery::recover_tantivy_on_open(
             &lexical_indexes,
@@ -3832,6 +3885,9 @@ pub fn spawn_shard(
     // before signalling — e.g. an earlier in-closure panic — which is also
     // treated as a spawn failure.
     let (wal_ready_tx, wal_ready_rx) = flume::bounded::<Result<(), WalError>>(1);
+    // The system schema the extractor registry is built from is read through
+    // this resolver inside the executor.
+    let schema_stores = stores.clone();
     let join_handle = LocalExecutorBuilder::new(placement)
         // Everything this shard moves off its reactor shares this pool, and
         // how wide it is belongs to the machine's layout rather than to this
@@ -4185,7 +4241,13 @@ pub fn spawn_shard(
             // unconditionally inside the block before it returns.
             let extractor_rebuild_deps: brain_extractors::MaterializeDeps;
             let extractor_registry = {
-                let rtxn = metadata
+                // The extractors and entity types the registry is built from
+                // are the system schema, which lives in the system
+                // namespace's `ns.meta` (architecture §2), not the shard store.
+                let system_schema = schema_stores
+                    .namespace(brain_core::NamespaceId::SYSTEM)
+                    .expect("the system namespace's ns.meta opens at shard startup");
+                let rtxn = system_schema
                     .read_txn()
                     .expect("read_txn after MetadataDb::open");
                 let defs =
@@ -7616,7 +7678,10 @@ mod tests {
 
         assert_eq!(fixture.replay().expect("replay"), 1);
 
-        let tenant = fixture.stores.get(namespace).expect("namespace store");
+        let tenant = fixture
+            .stores
+            .space(namespace, [0u8; 16])
+            .expect("namespace store");
         assert!(
             holds_memory(&tenant, memory_id),
             "the replayed memory is in the store a tenant read of its namespace resolves \
@@ -7681,14 +7746,21 @@ mod tests {
 
         assert_eq!(fixture.replay().expect("replay"), 1);
 
+        // The shard store holds no space registry at all, so a read of one
+        // there is `TableDoesNotExist` — which is also "not registered".
         let registered = |db: &MetadataDb| -> bool {
             let rtxn = db.read_txn().expect("read txn");
-            brain_metadata::space_get(&rtxn, namespace.raw(), space.into())
-                .expect("space get")
-                .is_some()
+            matches!(
+                brain_metadata::space_get(&rtxn, namespace.raw(), space.into()),
+                Ok(Some(_))
+            )
         };
 
-        let tenant = fixture.stores.get(namespace).expect("namespace store");
+        // The space registry is the namespace's own, in `ns.meta`.
+        let tenant = fixture
+            .stores
+            .namespace(namespace)
+            .expect("namespace store");
         assert!(
             registered(&tenant),
             "the replayed space is in its own namespace's registry, which is where a live \

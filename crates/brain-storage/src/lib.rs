@@ -56,8 +56,8 @@ pub mod reflink;
 pub mod wal;
 
 pub use layout::{
-    ensure_dirs, ensure_namespace_dirs, wal_segment_stats, NamespacePaths, ShardPaths,
-    NAMESPACE_CATALOG_FILE, NS_DIR,
+    ensure_dirs, ensure_namespace_dirs, wal_segment_stats, NamespacePaths, ShardPaths, SpaceOrd,
+    SpacePaths, NAMESPACE_CATALOG_FILE, NS_DIR, NS_META_FILE, ROWS_DB_FILE,
 };
 pub use namespace_catalog::{
     load_catalog, write_catalog, NamespaceCatalogEntry, NamespaceCatalogError,

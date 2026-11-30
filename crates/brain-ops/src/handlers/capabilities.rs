@@ -86,8 +86,9 @@ pub async fn handle_get_capabilities(
         (pattern, classifier, llm)
     };
 
-    // The CALLER'S OWN schema namespaces, read from the caller's own store.
-    // A store holds one tenant's declarations, so this list cannot span
+    // The CALLER'S OWN schema namespaces, read from the caller's own
+    // namespace store (`ns.meta`, where schema lives — a space store holds
+    // none). A store holds one tenant's declarations, so this list cannot span
     // namespaces however the caller is scoped — and a capability list that
     // did would be a cross-tenant disclosure from a discovery call
     // (I5: scope comes from the key, never from the request).
@@ -98,7 +99,7 @@ pub async fn handle_get_capabilities(
     let schema_namespaces: Vec<String> = {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("metadata read_txn: {e}")))?;
         match schema_namespaces(&rtxn) {

@@ -308,11 +308,11 @@ impl RealWriterHandle {
         //    WriteId is a conflict — the caller re-used a request_id
         //    with different params. Same hash → cached ack.
         let cache = self.write_idempotency_cache();
-        let store = match self.store_for(write.namespace) {
+        let store = match self.store_for_write(&write) {
             Ok(store) => store,
             Err(e) => {
                 record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                return Err(WriterError::Internal(format!("namespace store: {e:?}")));
+                return Err(WriterError::Internal(format!("write store: {e:?}")));
             }
         };
         match cache.lookup_with_hash(&store, write.write_id, write.request_hash) {
@@ -434,9 +434,30 @@ impl RealWriterHandle {
             // Dropped explicitly below so apply and commit partition the
             // redb work rather than overlap.
             let apply_timer = metrics.stages().start(WriteStage::RedbApply);
+            // Namespace-level state a phase writes alongside this space's rows
+            // (an interned predicate or relation type) goes to `ns.meta`, in a
+            // transaction opened only if a phase asks for it.
+            let ns_txn = if write.phases.iter().any(Phase::is_namespace_level) {
+                crate::apply::NamespaceTxn::same(&wtxn)
+            } else {
+                match self.namespace_store(write.namespace) {
+                    Ok(meta) => crate::apply::NamespaceTxn::separate(meta),
+                    Err(e) => {
+                        record_phase_outcomes(
+                            &metrics,
+                            &write,
+                            SubmitOutcome::Err,
+                            start.elapsed(),
+                        );
+                        return Err(WriterError::Internal(format!("namespace store: {e:?}")));
+                    }
+                }
+            };
+            // Row operations check their rows against the namespace's schema.
+            let _schema = brain_metadata::schema::source::enter(store.namespace_meta());
             let mut acks = Vec::with_capacity(write.phases.len());
             for phase in &write.phases {
-                match dispatch(&wtxn, &store, phase, &write) {
+                match dispatch(&wtxn, &store, &ns_txn, phase, &write) {
                     Ok(ack) => acks.push(ack),
                     Err(apply_err) => {
                         metrics.record_apply_error(phase.tag(), apply_err.tag());
@@ -972,7 +993,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 if let Some(index) = &writer.statement_question_index {
                     index.write().mark_statement_tombstoned(*id);
                 }
-                retire_question_aids(writer, write.namespace, *id);
+                retire_question_aids(writer, write.namespace, write.space_id, *id);
             }
             Phase::Supersede {
                 target: SupersedeTarget::Statement(old),
@@ -985,7 +1006,7 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
                 if let Some(index) = &writer.statement_question_index {
                     index.write().mark_statement_tombstoned(*old);
                 }
-                retire_question_aids(writer, write.namespace, *old);
+                retire_question_aids(writer, write.namespace, write.space_id, *old);
             }
             _ => {}
         }
@@ -1013,9 +1034,10 @@ fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result
 fn retire_question_aids(
     writer: &RealWriterHandle,
     namespace: brain_core::NamespaceId,
+    space: brain_core::SpaceId,
     statement: brain_core::StatementId,
 ) {
-    let Ok(store) = writer.store_for(namespace) else {
+    let Ok(store) = writer.store_for(namespace, space) else {
         return;
     };
     let Some(aids) = store.aids() else {
@@ -1073,7 +1095,7 @@ fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_uni
             ..
         } = phase
         {
-            if let Some((ctx, kind)) = read_memory_session_and_kind(writer, write.namespace, *id) {
+            if let Some((ctx, kind)) = read_memory_session_and_kind(writer, *id) {
                 env.session_id = ctx;
                 env.kind = kind;
             }
@@ -1089,10 +1111,9 @@ fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_uni
 /// happen — single-writer-per-shard — but defensive).
 fn read_memory_session_and_kind(
     writer: &RealWriterHandle,
-    namespace: brain_core::NamespaceId,
     id: brain_core::MemoryId,
 ) -> Option<(SessionId, MemoryKind)> {
-    let rtxn = writer.store_for(namespace).ok()?.read_txn().ok()?;
+    let rtxn = writer.store_for_memory(id).ok()?.read_txn().ok()?;
     let t = rtxn
         .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
         .ok()?;
@@ -1634,16 +1655,17 @@ mod tests {
     /// of the three — with only the id and the object text changed.
     fn supersede_phase_for(
         writer: &RealWriterHandle,
+        space: SpaceId,
         old: StatementId,
         new_object_text: &str,
     ) -> (Phase, StatementId) {
         let old_row = {
-            // The row the submit wrote lives in the namespace's own store.
-            // `shared_store()` is the shard store — the namespace registry
-            // and nothing a tenant owns — so it holds no statement at all.
+            // The row the submit wrote lives in the store of the space it
+            // named. `shared_store()` is the shard store and every other
+            // space has a store of its own, so neither holds this statement.
             let store = writer
-                .store_for(brain_core::NamespaceId::SYSTEM)
-                .expect("caller namespace store must open");
+                .store_for(brain_core::NamespaceId::SYSTEM, space)
+                .expect("caller space store must open");
             let rtxn = store.read_txn().expect("read_txn");
             brain_metadata::statement::statement_get(&rtxn, old)
                 .expect("statement_get")
@@ -1681,7 +1703,7 @@ mod tests {
             before.iter().any(|(id, _, _)| *id == old),
             "the statement about to be superseded must be returned before the supersede"
         );
-        let (phase, _new_id) = supersede_phase_for(&writer, old, "new");
+        let (phase, _new_id) = supersede_phase_for(&writer, space, old, "new");
         writer
             .submit(Write::single(WriteId::new(), space, phase))
             .await
@@ -1716,7 +1738,7 @@ mod tests {
         // Both ids own a point before the supersede, so which one the write
         // retires is observable: a write that retired the replacement — or
         // both — would drop it from the search below.
-        let (phase, new_id) = supersede_phase_for(&writer, old, "new");
+        let (phase, new_id) = supersede_phase_for(&writer, space, old, "new");
         {
             let mut index = bridge.write();
             index.insert(old, Slot::Object, &vector);
@@ -1752,7 +1774,7 @@ mod tests {
         let (_dir, writer, bridge) = build_writer_with_question_bridge();
         let space = SpaceId::new();
         let old = upsert_statement(&writer, space, "old").await;
-        let (phase, _new_id) = supersede_phase_for(&writer, old, "new");
+        let (phase, _new_id) = supersede_phase_for(&writer, space, old, "new");
         let ack = writer
             .submit(Write::single(WriteId::new(), space, phase))
             .await
@@ -1856,7 +1878,7 @@ mod tests {
         first.submit(write).await.expect("submit");
 
         assert!(matches!(
-            restarted.idempotency_lookup(namespace, id, None),
+            restarted.idempotency_lookup(namespace, SpaceId::default(), id, None),
             CacheLookup::Hit(_)
         ));
     }

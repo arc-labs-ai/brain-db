@@ -46,6 +46,7 @@ pub async fn handle_forget(
     // outcome; a mismatched hash on the same WriteId is a conflict.
     match real_writer.idempotency_lookup(
         ctx.executor.caller_namespace,
+        ctx.executor.caller_space,
         write_id,
         Some(request_hash),
     ) {

@@ -135,9 +135,9 @@ mod tests {
         space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
-    use brain_metadata::MetadataDb;
     use brain_ops::index::semantic_retriever::{SPACE_BRUTEFORCE_MAX, SPACE_GRAPH_WARM_BUDGET};
     use brain_ops::OpsContext;
+    use brain_planner::executor::context::NamespaceStores;
 
     use super::{do_warm_cycle, SpaceGraphWarmWorker};
     use crate::context::WorkerContext;
@@ -185,9 +185,13 @@ mod tests {
         v
     }
 
-    fn plant(metadata: &MetadataDb, slot: u64, space: SpaceId, vector: [f32; VECTOR_DIM]) {
+    /// Plant a memory in `space`'s own row store, under an id carrying that
+    /// space's ordinal — the store a read over the space resolves.
+    fn plant(fx: &Fixture, slot: u64, space: SpaceId, vector: [f32; VECTOR_DIM]) {
         let namespace = brain_core::NamespaceId::SYSTEM;
-        let id = MemoryId::pack(0, slot, 1);
+        let metadata = fx.stores.space(namespace, space).unwrap();
+        let ord = fx.stores.space_ord(namespace, space).unwrap();
+        let id = MemoryId::pack_in(namespace.raw(), ord, slot, 1);
         let row = MemoryMetadata::new_active(
             id,
             namespace,
@@ -239,8 +243,13 @@ mod tests {
     }
 
     /// Declare a row count past the exact-scan cap, which is what routes the
-    /// space to its own graph.
-    fn register_space(metadata: &MetadataDb, space: SpaceId) {
+    /// space to its own graph. The space registry is the namespace's own
+    /// (`ns.meta`).
+    fn register_space(fx: &Fixture, space: SpaceId) {
+        let metadata = fx
+            .stores
+            .namespace(brain_core::NamespaceId::SYSTEM)
+            .unwrap();
         let space_bytes: [u8; 16] = space.into();
         let mut meta = SpaceMetadata::new(0, String::new(), None);
         meta.memory_count = SPACE_BRUTEFORCE_MAX + 1;
@@ -282,7 +291,7 @@ mod tests {
     }
 
     struct Fixture {
-        metadata: Arc<MetadataDb>,
+        stores: NamespaceStores,
         ops: Rc<OpsContext>,
         _tempdir: tempfile::TempDir,
     }
@@ -294,8 +303,7 @@ mod tests {
             tempdir.path(),
             Arc::new(FixedDispatcher) as Arc<dyn Dispatcher>,
         );
-        // The store the sweep reaches, not the shard store.
-        let metadata = fx.tenant.clone();
+        let stores = fx.executor.stores.clone();
         let executor = fx.executor;
 
         let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
@@ -303,7 +311,7 @@ mod tests {
             tempdir.path(),
         ));
         Fixture {
-            metadata,
+            stores,
             ops,
             _tempdir: tempdir,
         }
@@ -333,9 +341,9 @@ mod tests {
             let space = SpaceId::new();
             let rows = SPACE_GRAPH_WARM_BUDGET + 8;
             for n in 1..=rows {
-                plant(&fx.metadata, n as u64, space, vector_for(n));
+                plant(&fx, n as u64, space, vector_for(n));
             }
-            register_space(&fx.metadata, space);
+            register_space(&fx, space);
 
             // The query marks the space and is served by the shared graph,
             // which holds nothing.
@@ -385,9 +393,9 @@ mod tests {
             let fx = build_fixture();
             let space = SpaceId::new();
             for n in 1..=(SPACE_GRAPH_WARM_BUDGET + 8) {
-                plant(&fx.metadata, n as u64, space, vector_for(n));
+                plant(&fx, n as u64, space, vector_for(n));
             }
-            register_space(&fx.metadata, space);
+            register_space(&fx, space);
             read(&fx.ops, space);
 
             let worker = SpaceGraphWarmWorker::new();
@@ -413,9 +421,9 @@ mod tests {
             // More rows than a query absorbs, so the space genuinely has a
             // build outstanding when the cycle is asked to stop.
             for n in 1..=(SPACE_GRAPH_WARM_BUDGET + 8) {
-                plant(&fx.metadata, n as u64, space, vector_for(n));
+                plant(&fx, n as u64, space, vector_for(n));
             }
-            register_space(&fx.metadata, space);
+            register_space(&fx, space);
             read(&fx.ops, space);
 
             let worker = SpaceGraphWarmWorker::new();

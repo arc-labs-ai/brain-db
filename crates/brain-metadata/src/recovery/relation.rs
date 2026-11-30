@@ -91,7 +91,7 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            replay_relation_create(&wtxn, lsn, p, timestamp_ns)?;
+            replay_relation_create(self, &wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
@@ -106,7 +106,7 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         {
-            replay_relation_supersede(&wtxn, lsn, p, timestamp_ns)?;
+            replay_relation_supersede(self, &wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;
@@ -242,6 +242,7 @@ fn relation_rejection_is_replayable(e: &RelationOpError) -> bool {
 /// refusal — the relation id being the only handle an operator has on the
 /// write that produced the record.
 fn replay_relation_create(
+    db: &crate::MetadataDb,
     wtxn: &WriteTransaction,
     lsn: u64,
     p: &RelationLinkPayload,
@@ -260,7 +261,7 @@ fn replay_relation_create(
         }
     }
     // A relation created as the root of its own chain carries version 1.
-    let relation = relation_from_payload(wtxn, p, now_unix_nanos, 1)?;
+    let relation = relation_from_payload(db, wtxn, p, now_unix_nanos, 1)?;
     let properties = decode_properties(p)?;
     // Copy ciphertext rather than re-sealing: a destroyed key and an absent
     // key are different answers; the first read enforces key availability.
@@ -326,6 +327,7 @@ fn tombstone_scope(p: &RelationTombstonePayload) -> RowScope {
 /// being the only handle an operator has on the write that produced the
 /// record.
 fn replay_relation_supersede(
+    db: &crate::MetadataDb,
     wtxn: &WriteTransaction,
     lsn: u64,
     p: &RelationSupersedePayload,
@@ -345,7 +347,7 @@ fn replay_relation_supersede(
     }
     // The chain position is `relation_supersede`'s to stamp, so the version
     // handed in is the placeholder a root would carry.
-    let replacement = relation_from_payload(wtxn, &p.new, now_unix_nanos, 1)?;
+    let replacement = relation_from_payload(db, wtxn, &p.new, now_unix_nanos, 1)?;
     let properties = decode_properties(&p.new)?;
     match relation_supersede(
         wtxn,
@@ -383,6 +385,7 @@ fn replay_relation_supersede(
 /// Rebuild the [`Relation`] a payload describes, resolving its relation type
 /// and chain position. `version` is the chain position the relation occupies.
 fn relation_from_payload(
+    db: &crate::MetadataDb,
     wtxn: &WriteTransaction,
     p: &RelationLinkPayload,
     now_unix_nanos: u64,
@@ -396,14 +399,19 @@ fn relation_from_payload(
         // re-interns in that scope. Re-interning at the namespace base would
         // plant a space's own vocabulary where every sibling space resolves
         // it.
-        Some((namespace, name)) => crate::relation::types::relation_type_intern_or_get(
-            wtxn,
-            DeclScope::space(namespace, p.space_id.into()),
-            name,
-            /* first_seen_lsn */ 0,
-            now_unix_nanos,
-        )
-        .map_err(|e| MetadataSinkError::Corruption(format!("relation_type_intern_or_get: {e}")))?,
+        Some((namespace, name)) => db
+            .in_schema_txn(wtxn, |schema| {
+                crate::relation::types::relation_type_intern_or_get(
+                    schema,
+                    DeclScope::space(namespace, p.space_id.into()),
+                    name,
+                    /* first_seen_lsn */ 0,
+                    now_unix_nanos,
+                )
+            })
+            .map_err(|e| {
+                MetadataSinkError::Corruption(format!("relation_type_intern_or_get: {e}"))
+            })?,
     };
 
     // A root relation's chain_root is its own id; a replacement inherits the

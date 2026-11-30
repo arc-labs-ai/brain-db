@@ -649,15 +649,19 @@ async fn create_entity(
     }
 }
 
-/// The store `scope`'s rows live in.
+/// The store `scope`'s rows live in: its own space's.
 fn tenant_store_of(
     fix: &Fixture,
     scope: brain_metadata::RowScope,
 ) -> brain_planner::SharedMetadataDb {
-    brain_ops::test_support::tenant_store_for(
-        &fix.ctx,
-        brain_core::NamespaceId::from(scope.namespace_id),
-    )
+    fix.ctx
+        .executor
+        .stores
+        .space(
+            brain_core::NamespaceId::from(scope.namespace_id),
+            scope.space_id_bytes,
+        )
+        .expect("the scope's space store must open")
 }
 
 /// Park a `Pending` proposal under `scope` through the same

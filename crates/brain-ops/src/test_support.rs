@@ -66,8 +66,15 @@ pub fn reindex_memory_lexical_for_tests(
     // swap touches that namespace's directory alone, so every namespace the
     // fixture seeded needs its own pass.
     let dirs = crate::index::text_indexer::ShardLexicalDirs::new(dir);
-    for (namespace, store) in ctx.executor.stores.sweep_namespaces() {
-        crate::index::text_indexer::rebuild_memory_text(&dirs, namespace, store.as_ref())
+    for (namespace, _) in ctx.executor.stores.sweep_namespaces() {
+        let spaces = ctx
+            .executor
+            .stores
+            .namespace_spaces(namespace)
+            .expect("the namespace's space stores open");
+        let rows: Vec<&brain_metadata::MetadataDb> =
+            spaces.iter().map(|(_, store)| store.as_ref()).collect();
+        crate::index::text_indexer::rebuild_memory_text_from(&dirs, namespace, &rows)
             .expect("rebuild_memory_text on a tempdir must succeed");
     }
     tantivy_for_tests(dir)
@@ -233,7 +240,8 @@ pub fn executor_sharing_stores(
     executor
 }
 
-/// The store a write made on behalf of `namespace` lands in.
+/// The store a write made on behalf of `namespace`, in the fixture's caller
+/// space, lands in.
 ///
 /// A fixture's own assertions read here. The shard store — `MetadataDb::open`'s
 /// return value, the one a fixture builds first — holds the namespace registry
@@ -246,8 +254,8 @@ pub fn tenant_store_for(
 ) -> SharedMetadataDb {
     ctx.executor
         .stores
-        .get(namespace)
-        .expect("tenant_store_for: namespace store must open")
+        .space(namespace, ctx.executor.caller_space)
+        .expect("tenant_store_for: space store must open")
 }
 
 /// The store `name`'s writes land in, for a fixture that knows the namespace it
@@ -257,17 +265,46 @@ pub fn tenant_store_for(
 /// returned handle is the tenant's.
 #[must_use]
 pub fn tenant_store_named(ctx: &crate::OpsContext, name: &str) -> SharedMetadataDb {
+    tenant_store_for(ctx, namespace_id_named(ctx, name))
+}
+
+/// The id the registry gave `name`. Panics when it was never interned.
+#[must_use]
+pub fn namespace_id_named(ctx: &crate::OpsContext, name: &str) -> brain_core::NamespaceId {
     let rtxn = ctx
         .executor
         .stores
         .shared()
         .read_txn()
-        .expect("tenant_store_named: shard read txn");
-    let id = brain_metadata::namespace::namespace_lookup_by_name(&rtxn, name)
-        .expect("tenant_store_named: registry read")
-        .unwrap_or_else(|| panic!("tenant_store_named: namespace {name} was never interned"));
-    drop(rtxn);
-    tenant_store_for(ctx, id)
+        .expect("namespace_id_named: shard read txn");
+    brain_metadata::namespace::namespace_lookup_by_name(&rtxn, name)
+        .expect("namespace_id_named: registry read")
+        .unwrap_or_else(|| panic!("namespace_id_named: namespace {name} was never interned"))
+}
+
+/// `name`'s `ns.meta`: its schema, space registry, legal holds and residency.
+/// A space store holds none of these, so a fixture seeding or asserting a
+/// declaration reads here.
+#[must_use]
+pub fn namespace_store_named(ctx: &crate::OpsContext, name: &str) -> SharedMetadataDb {
+    ctx.executor
+        .stores
+        .namespace(namespace_id_named(ctx, name))
+        .expect("namespace_store_named: ns.meta must open")
+}
+
+/// The store of space `space` in namespace `name`, for a fixture whose caller
+/// acts in a space other than the shared context's own.
+#[must_use]
+pub fn space_store_named(
+    ctx: &crate::OpsContext,
+    name: &str,
+    space: impl Into<[u8; 16]>,
+) -> SharedMetadataDb {
+    ctx.executor
+        .stores
+        .space(namespace_id_named(ctx, name), space)
+        .expect("space_store_named: space store must open")
 }
 
 /// The store a [`crate::RequestCaller::for_tests`] write lands in.
@@ -302,7 +339,10 @@ pub fn default_tenant(ctx: &crate::OpsContext) -> (brain_core::NamespaceId, Shar
 /// tenant wrote it.
 #[must_use]
 pub fn store_of_memory(ctx: &crate::OpsContext, id: brain_core::MemoryId) -> SharedMetadataDb {
-    tenant_store_for(ctx, id.namespace())
+    ctx.executor
+        .stores
+        .memory_store(id)
+        .expect("store_of_memory: the memory's space store must open")
 }
 
 /// The writer and the executor over one keyed resolver, for a fixture that

@@ -187,6 +187,17 @@ pub const SEALED_FORMAT_KEY: &str = "sealed_format";
 /// Errors returned by [`open_or_init_schema`].
 #[derive(thiserror::Error, Debug)]
 pub enum SchemaError {
+    /// A store at one level of the space layout holds another level's
+    /// table: something wrote it into the wrong file.
+    #[error(
+        "the {level:?} store holds `{table}`, a table of another level; a write was routed \
+         to the wrong store"
+    )]
+    ForeignTable {
+        level: crate::tables::StoreLevel,
+        table: String,
+    },
+
     #[error("redb error: {0}")]
     Redb(#[from] redb::Error),
 
@@ -248,6 +259,20 @@ pub enum SchemaError {
 /// See the module docs for behavior across the four cases (fresh, same,
 /// older, newer).
 pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
+    open_or_init_schema_at(db, None)
+}
+
+/// [`open_or_init_schema`] for a store at one level of the space layout:
+/// `Some(level)` materializes only that level's tables, so a read that reaches
+/// the wrong store fails with `TableDoesNotExist` instead of finding an empty
+/// table. `None` materializes every table, for a store that holds them all.
+///
+/// # Errors
+/// As [`open_or_init_schema`].
+pub fn open_or_init_schema_at(
+    db: &Database,
+    level: Option<crate::tables::StoreLevel>,
+) -> Result<u32, SchemaError> {
     // Peek with a read transaction first to decide fresh vs existing.
     let mut fresh = false;
     let stored_version = {
@@ -298,8 +323,16 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
             table.insert(SCHEMA_VERSION_KEY, &CURRENT_SCHEMA_VERSION)?;
         }
     }
-    crate::tables::materialize_all_tables(&wtxn)?;
+    match level {
+        Some(level) => crate::tables::materialize_tables(&wtxn, level)?,
+        None => crate::tables::materialize_all_tables(&wtxn)?,
+    }
     wtxn.commit()?;
+    if let Some(level) = level {
+        if let Some(table) = crate::tables::foreign_table(db, level)? {
+            return Err(SchemaError::ForeignTable { level, table });
+        }
+    }
 
     // The sealed-payload gate. Runs after the tables exist so the question
     // "does this store already hold a sealed payload" can be asked of the

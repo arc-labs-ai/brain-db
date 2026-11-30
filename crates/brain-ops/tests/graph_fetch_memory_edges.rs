@@ -111,10 +111,10 @@ impl Fixture {
     }
 
     /// The store the caller's rows live in — edges, texts and memory rows all
-    /// belong to one tenant, and GRAPH_FETCH resolves this store to read
+    /// belong to the caller's space, and GRAPH_FETCH resolves this store to read
     /// them. Seeding the shard store instead leaves every fetch empty.
     fn tenant(&self) -> brain_planner::SharedMetadataDb {
-        brain_ops::test_support::tenant_store_named(&self.ctx, "acme")
+        brain_ops::test_support::space_store_named(&self.ctx, "acme", SPACE)
     }
 
     /// Write one edge row straight into the unified edge tables. Symmetric

@@ -166,7 +166,7 @@ pub async fn handle_schema_replace(
     let blockers = {
         let wtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .write_txn()
             .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
         let redeclared =
@@ -367,7 +367,7 @@ mod tests {
         // owns.
         let metadata = ctx
             .executor
-            .tenant_store()
+            .namespace_store()
             .expect("caller namespace store must open");
         (dir, ctx, metadata)
     }
@@ -420,7 +420,7 @@ mod tests {
         // owns.
         let metadata = ctx
             .executor
-            .tenant_store()
+            .namespace_store()
             .expect("caller namespace store must open");
         (dir, ctx, metadata, rx)
     }

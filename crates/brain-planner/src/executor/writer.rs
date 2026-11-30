@@ -25,12 +25,14 @@ use thiserror::Error;
 /// on one Glommio executor — no cross-thread sharing — so `Send + Sync` on
 /// the trait would be misleading + over-constraining for concrete impls.
 pub trait WriterHandle {
-    /// Reserve a fresh `MemoryId` for its owning tenant and arena slot.
-    /// The caller must pass the namespace that owns the memory because the
-    /// tenant is part of the identifier and cannot be corrected later.
+    /// Reserve a fresh `MemoryId` for its owning tenant, space and arena slot.
+    /// The caller must pass the namespace and space that own the memory
+    /// because both are part of the identifier and cannot be corrected later:
+    /// the space's ordinal names the directory the row lives in.
     fn reserve_memory_id<'a>(
         &'a self,
         namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
     ) -> Pin<Box<dyn Future<Output = Result<MemoryId, WriterError>> + 'a>>;
 
     /// Space the writer stamps on every memory it creates. Surfaced

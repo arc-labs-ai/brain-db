@@ -83,6 +83,47 @@ fn graded(n: usize) -> [f32; VECTOR_DIM] {
     v
 }
 
+thread_local! {
+    /// The resolver the current test's fixture built, so a planted row lands in
+    /// its own space's store (architecture §2) whichever store a helper was
+    /// handed.
+    static FIXTURE_STORES: std::cell::RefCell<Option<NamespaceStores>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The store `space` of `namespace` owns, and the id a memory in it at `slot`
+/// carries: its space's ordinal is part of the id.
+fn space_store_and_id(
+    namespace: u32,
+    space: SpaceId,
+    slot: u64,
+    version: u32,
+) -> (Option<Arc<MetadataDb>>, MemoryId) {
+    FIXTURE_STORES.with(|cell| {
+        let Some(stores) = cell.borrow().clone() else {
+            return (None, MemoryId::pack(namespace, slot, version));
+        };
+        let ns_id = brain_core::NamespaceId::from(namespace);
+        let ord = stores.space_ord(ns_id, space).expect("space ordinal");
+        let store = stores.space_at(ns_id, ord).expect("space store");
+        (
+            Some(store),
+            MemoryId::pack_in(namespace, ord, slot, version),
+        )
+    })
+}
+
+/// The namespace's own store, for registry rows.
+fn registry_store(namespace: u32) -> Option<Arc<MetadataDb>> {
+    FIXTURE_STORES.with(|cell| {
+        cell.borrow().as_ref().map(|stores| {
+            stores
+                .namespace(brain_core::NamespaceId::from(namespace))
+                .expect("ns.meta")
+        })
+    })
+}
+
 /// A shard root with its shard store and its namespace resolver, plus the
 /// SYSTEM namespace's own store — the file every fixture row is planted in,
 /// and the one the retriever must resolve to for a query in that namespace.
@@ -99,8 +140,9 @@ fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
         Arc::new(brain_planner::executor::context::FixtureKeySources),
     );
     let tenant = stores
-        .get(brain_core::NamespaceId::SYSTEM)
+        .space(brain_core::NamespaceId::SYSTEM, [0u8; 16])
         .expect("open the system namespace store");
+    FIXTURE_STORES.with(|cell| *cell.borrow_mut() = Some(stores.clone()));
     (dir, stores, tenant)
 }
 
@@ -109,7 +151,7 @@ fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
 /// only by resolving that namespace.
 fn store_for(stores: &NamespaceStores, namespace: u32) -> Arc<MetadataDb> {
     stores
-        .get(brain_core::NamespaceId::from(namespace))
+        .space(brain_core::NamespaceId::from(namespace), [0u8; 16])
         .expect("open namespace store")
 }
 
@@ -275,7 +317,8 @@ fn plant(
     tombstoned: bool,
 ) -> MemoryId {
     use brain_metadata::tables::memory::flags;
-    let id = MemoryId::pack(0, slot, version);
+    let (store, id) = space_store_and_id(0, space, slot, version);
+    let metadata = store.as_deref().unwrap_or(metadata);
     let namespace = brain_core::NamespaceId::SYSTEM;
     let mut mem = MemoryMetadata::new_active(
         id,
@@ -333,7 +376,8 @@ fn plant_ns(
     created_ms: u64,
     vector: [f32; VECTOR_DIM],
 ) -> MemoryId {
-    let id = MemoryId::pack(namespace, slot, 1);
+    let (store, id) = space_store_and_id(namespace, space, slot, 1);
+    let metadata = store.as_deref().unwrap_or(metadata);
     let ns_id = brain_core::NamespaceId::from(namespace);
     let mem = MemoryMetadata::new_active(
         id,
@@ -428,6 +472,9 @@ fn register_space(metadata: &MetadataDb, space: SpaceId, memory_count: u64) {
     let space_bytes: [u8; 16] = space.into();
     let mut meta = SpaceMetadata::new(0, String::new(), None);
     meta.memory_count = memory_count;
+    // The registry is the namespace's own state, in its `ns.meta`.
+    let registry = registry_store(ns());
+    let metadata = registry.as_deref().unwrap_or(metadata);
     let wtxn = metadata.write_txn().expect("wtxn");
     {
         let mut t = wtxn.open_table(SPACES_TABLE).expect("open spaces");
@@ -1262,16 +1309,18 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
 fn a_space_over_the_threshold_is_served_by_its_own_graph() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    for slot in 1..=5usize {
-        plant_space_memory(
-            &metadata,
-            slot as u64,
-            space,
-            slot as u64,
-            one_hot(slot),
-            false,
-        );
-    }
+    let planted: Vec<MemoryId> = (1..=5usize)
+        .map(|slot| {
+            plant_space_memory(
+                &metadata,
+                slot as u64,
+                space,
+                slot as u64,
+                one_hot(slot),
+                false,
+            )
+        })
+        .collect();
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
     let retriever = build_retriever_for_query(stores, one_hot(1));
     let config = space_config(space);
@@ -1282,7 +1331,7 @@ fn a_space_over_the_threshold_is_served_by_its_own_graph() {
 
     assert_eq!(
         result[0].id,
-        RankedItemId::Memory(MemoryId::pack(0, 1, 1)),
+        RankedItemId::Memory(planted[0]),
         "the space's own graph must rank the exact match first"
     );
     assert_eq!(
@@ -1302,9 +1351,9 @@ fn a_space_over_the_threshold_is_served_by_its_own_graph() {
 fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    for n in 1..=200usize {
-        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
-    }
+    let planted: Vec<MemoryId> = (1..=200usize)
+        .map(|n| plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false))
+        .collect();
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
     let retriever = build_retriever_for_query(stores, graded(0));
     let config = space_config(space);
@@ -1322,8 +1371,7 @@ fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
     let result = retrieve_space(&retriever, &config, graded(0));
 
     assert_eq!(result.len(), 10, "the lane must fill top_k");
-    let truth: std::collections::HashSet<MemoryId> =
-        (1..=10).map(|n| MemoryId::pack(0, n, 1)).collect();
+    let truth: std::collections::HashSet<MemoryId> = planted[..10].iter().copied().collect();
     let found = ids(&result);
     let hit = found.iter().filter(|id| truth.contains(id)).count();
     let recall = hit as f32 / truth.len() as f32;
@@ -1332,11 +1380,7 @@ fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
         recall >= 0.9,
         "recall@10 against an exhaustive scan was {recall:.3}, found {found:?}"
     );
-    assert_eq!(
-        found[0],
-        MemoryId::pack(0, 1, 1),
-        "the nearest row must rank first"
-    );
+    assert_eq!(found[0], planted[0], "the nearest row must rank first");
     assert!(
         result.windows(2).all(|pair| pair[0].score >= pair[1].score),
         "similarity must be non-increasing: {result:?}"
@@ -1371,9 +1415,9 @@ fn a_cold_space_is_built_by_the_warm_pass_not_by_its_queries() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let rows = super::SPACE_GRAPH_WARM_BUDGET + super::SPACE_GRAPH_CATCHUP_MAX + 1;
-    for n in 1..=rows {
-        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
-    }
+    let planted: Vec<MemoryId> = (1..=rows)
+        .map(|n| plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false))
+        .collect();
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
     let retriever = build_retriever_for_query(stores, graded(0));
     let config = space_config(space);
@@ -1409,7 +1453,7 @@ fn a_cold_space_is_built_by_the_warm_pass_not_by_its_queries() {
     );
     assert_eq!(
         found.first(),
-        Some(&MemoryId::pack(0, 1, 1)),
+        planted.first(),
         "the covered graph ranks the nearest row first: {found:?}"
     );
 }
@@ -1475,9 +1519,9 @@ fn a_write_behind_the_warm_cursor_is_folded_in() {
 fn a_space_graph_never_surfaces_a_forgotten_memory() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    for n in 1..=4u64 {
-        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
-    }
+    let live: Vec<MemoryId> = (1..=4u64)
+        .map(|n| plant_space_memory(&metadata, n, space, n, graded(n as usize), false))
+        .collect();
     // Its vector is the query itself, so only the tombstone can keep it
     // out of the result.
     let dead = plant_space_memory(&metadata, 5, space, 5, graded(0), true);
@@ -1493,10 +1537,11 @@ fn a_space_graph_never_surfaces_a_forgotten_memory() {
         !found.contains(&dead),
         "a forgotten memory must not surface: {found:?}"
     );
-    for n in 1..=4 {
+    for (n, id) in live.iter().enumerate() {
         assert!(
-            found.contains(&MemoryId::pack(0, n, 1)),
-            "live row {n} missing from {found:?}"
+            found.contains(id),
+            "live row {} missing from {found:?}",
+            n + 1
         );
     }
 }
@@ -1539,7 +1584,7 @@ fn a_space_graph_unions_hype_hits() {
     // Its own vector is orthogonal to the cue, so at a 0.3 threshold the
     // direct lane cannot reach it; only a question-vector hit can.
     let bridged = plant_space_memory(&metadata, 1, space, 1, one_hot(7), false);
-    plant_space_memory(&metadata, 2, space, 2, graded(40), false);
+    let direct = plant_space_memory(&metadata, 2, space, 2, graded(40), false);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
     let mut config = space_config(space);
     config.similarity_threshold = 0.3;
@@ -1562,7 +1607,7 @@ fn a_space_graph_unions_hype_hits() {
         "a question-bridge hit must join the space lane: {found:?}"
     );
     assert!(
-        found.contains(&MemoryId::pack(0, 2, 1)),
+        found.contains(&direct),
         "the direct hit must survive the union: {found:?}"
     );
 }
@@ -1681,7 +1726,11 @@ fn a_row_without_a_stored_vector_declines_the_lane() {
         "the warm pass cannot fold a row with no stored vector either"
     );
 
-    let wtxn = metadata.write_txn().unwrap();
+    // The vector lands in the store of the space the row lives in.
+    let space_store = stores
+        .space(brain_core::NamespaceId::SYSTEM, space)
+        .expect("space store");
+    let wtxn = space_store.write_txn().unwrap();
     plant_vector(&wtxn, late, &graded(0));
     wtxn.commit().unwrap();
 
@@ -1879,16 +1928,12 @@ fn statement_wall_fixture() -> (
 
     let mut ids = Vec::new();
     for scope in scopes {
-        let store = store_for(&stores, scope.namespace().raw());
+        let pid = intern_joined(&stores, scope.namespace());
+        // The rows live in the store of the space they are scoped to.
+        let store = stores
+            .space(scope.namespace(), scope.space())
+            .expect("space store");
         let wtxn = store.write_txn().unwrap();
-        let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
-            &wtxn,
-            DeclScope::base("test"),
-            "joined",
-            0,
-            1,
-        )
-        .unwrap();
         let subject = EntityId::new();
         brain_metadata::entity::ops::entity_put_named(
             &wtxn,
@@ -1940,6 +1985,26 @@ fn statement_wall_fixture() -> (
     let retriever =
         BrainSemanticRetriever::new(embedder, reader, Some(Arc::new(RwLock::new(index))), stores);
     (dir, retriever, my_ns, my_space, [ids[0], ids[1], ids[2]])
+}
+
+/// Intern the fixtures' predicate in `namespace`'s own `ns.meta`, where its
+/// schema lives; a space store holds rows only.
+fn intern_joined(
+    stores: &NamespaceStores,
+    namespace: brain_core::NamespaceId,
+) -> brain_core::PredicateId {
+    let meta = stores.namespace(namespace).expect("ns.meta");
+    let wtxn = meta.write_txn().unwrap();
+    let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
+        &wtxn,
+        DeclScope::base("test"),
+        "joined",
+        0,
+        1,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    pid
 }
 
 fn statement_hits(
@@ -2021,18 +2086,11 @@ fn statement_session_fixture() -> (
     let my_space = SpaceId::from([0xA1; 16]);
     let scope = brain_metadata::RowScope::from_bytes(my_ns.raw(), my_space.into());
 
-    // The rows belong to namespace 7, so they are written to namespace 7's
-    // own store — the file the lane resolves for a query in that namespace.
-    let metadata = store_for(&stores, my_ns.raw());
+    // The rows belong to namespace 7's space, so they are written to that
+    // space's own store — the file the lane resolves for a query in it.
+    let pid = intern_joined(&stores, my_ns);
+    let metadata = stores.space(my_ns, my_space).expect("space store");
     let wtxn = metadata.write_txn().unwrap();
-    let pid = brain_metadata::schema::predicate::predicate_intern_or_get(
-        &wtxn,
-        DeclScope::base("test"),
-        "joined",
-        0,
-        1,
-    )
-    .unwrap();
     let subject = EntityId::new();
     brain_metadata::entity::ops::entity_put_named(
         &wtxn,
@@ -2280,6 +2338,18 @@ fn ef_factor_cannot_exceed_the_hard_cap() {
 /// Register a space in a chosen store under a chosen namespace, so a test can
 /// put the SAME space's registry row in two files with different counts.
 fn register_space_in(metadata: &MetadataDb, namespace: u32, space: SpaceId, memory_count: u64) {
+    let registry = registry_store(namespace);
+    register_space_at(
+        registry.as_deref().unwrap_or(metadata),
+        namespace,
+        space,
+        memory_count,
+    );
+}
+
+/// `register_space_in` into exactly `metadata`, with no redirect to the
+/// namespace's `ns.meta` — for a decoy row planted in the shard store.
+fn register_space_at(metadata: &MetadataDb, namespace: u32, space: SpaceId, memory_count: u64) {
     let space_bytes: [u8; 16] = space.into();
     let mut meta = SpaceMetadata::new(0, String::new(), None);
     meta.memory_count = memory_count;
@@ -2348,7 +2418,7 @@ fn the_space_registry_row_is_read_from_the_namespaces_own_store() {
     // The same space, registered in both files with different counts. Only
     // the namespace's own count is the routing input.
     register_space_in(&tenant, ns(), space, 9);
-    register_space_in(stores.shared(), ns(), space, 1);
+    register_space_at(stores.shared(), ns(), space, 1);
 
     let retriever = build_retriever(stores);
     assert_eq!(
@@ -2384,7 +2454,7 @@ fn the_brute_force_fallthrough_fires_when_the_namespace_has_no_registry_row() {
     // Registered ONLY in the shard store: from the namespace's point of view
     // the space has no row at all, which is the one case the fallthrough is
     // for.
-    register_space_in(stores.shared(), ns(), space, 7);
+    register_space_at(stores.shared(), ns(), space, 7);
 
     let retriever = build_retriever(stores);
     assert_eq!(

@@ -253,7 +253,7 @@ mod tests {
         /// The store `namespace`'s rows live in. A row carrying a namespace
         /// column is only reachable from that namespace's own database.
         fn store(&self, namespace: NamespaceId) -> Arc<MetadataDb> {
-            self.stores.get(namespace).unwrap()
+            self.stores.space(namespace, [0u8; 16]).unwrap()
         }
     }
 

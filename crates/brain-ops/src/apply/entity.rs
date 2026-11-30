@@ -135,6 +135,7 @@ pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, Ment
 
 pub fn apply_upsert_entity(
     wtxn: &WriteTransaction,
+    ns: &super::NamespaceTxn<'_>,
     keys: &dyn EntityKeys,
     phase: &Phase,
     write: &Write,
@@ -143,6 +144,9 @@ pub fn apply_upsert_entity(
     let Phase::UpsertEntity { ty, .. } = phase else {
         return Err(ApplyError::PhaseMisShape("expected UpsertEntity"));
     };
+    // The type is schema, checked by `entity_put` against the namespace's
+    // `ns.meta` the writer entered.
+    let _ = ns;
     let (id, mention) = mention_from_upsert_phase(phase)
         .ok_or(ApplyError::PhaseMisShape("expected UpsertEntity"))?;
     entity_put(wtxn, keys, scope, id, *ty, &mention).map_err(|e| entity_op_err("entity_put", e))?;
@@ -553,7 +557,14 @@ mod tests {
         let id = EntityId::new();
         let phase = create_phase(id, name);
         let wtxn = db.write_txn().unwrap();
-        apply_upsert_entity(&wtxn, &keys(), &phase, &write_for(scope, phase.clone())).unwrap();
+        apply_upsert_entity(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            &keys(),
+            &phase,
+            &write_for(scope, phase.clone()),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -567,8 +578,14 @@ mod tests {
         let id = EntityId::new();
         let phase = create_phase(id, "Alice");
         let wtxn = db.write_txn().unwrap();
-        let ack = apply_upsert_entity(&wtxn, &keys(), &phase, &write_for(scope_a(), phase.clone()))
-            .unwrap();
+        let ack = apply_upsert_entity(
+            &wtxn,
+            &crate::apply::NamespaceTxn::same(&wtxn),
+            &keys(),
+            &phase,
+            &write_for(scope_a(), phase.clone()),
+        )
+        .unwrap();
         assert!(matches!(ack, PhaseAck::UpsertedEntity(eid) if eid == id));
         wtxn.commit().unwrap();
 

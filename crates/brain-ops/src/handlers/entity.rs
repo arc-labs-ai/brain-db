@@ -217,7 +217,7 @@ pub async fn handle_entity_create(
     {
         let rtxn = ctx
             .executor
-            .tenant_store()?
+            .namespace_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
         if !brain_metadata::entity_type_exists_rtxn(&rtxn, entity_type)
@@ -1005,22 +1005,21 @@ pub async fn handle_entity_resolve(
         let rtxn = store
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let mut ids = brain_metadata::entity_resolve_canonical_all_types(
-            &rtxn,
-            keys,
-            scope,
-            &req.candidate_name,
-        )
-        .map_err(OpError::from)?;
-        if ids.is_empty() {
-            ids = brain_metadata::entity_resolve_alias_all_types(
+        // The declared entity types are schema, read from the namespace's
+        // `ns.meta`.
+        let ids = brain_metadata::schema::source::with(store.namespace_meta(), || {
+            let ids = brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 keys,
                 scope,
                 &req.candidate_name,
-            )
-            .map_err(OpError::from)?;
-        }
+            )?;
+            if !ids.is_empty() {
+                return Ok(ids);
+            }
+            brain_metadata::entity_resolve_alias_all_types(&rtxn, keys, scope, &req.candidate_name)
+        })
+        .map_err(OpError::from)?;
         drop(rtxn);
         return Ok(match ids.as_slice() {
             [id] => EntityResolveResponse {

@@ -328,6 +328,65 @@ impl From<redb::CommitError> for ApplyError {
 // dispatch
 // ---------------------------------------------------------------------------
 
+/// Where a phase writes namespace-level state alongside a space's rows: an
+/// interned predicate or relation type, the space's registry row.
+///
+/// When the write itself commits in `ns.meta`, that is its own transaction.
+/// Otherwise each such write commits in `ns.meta` at once, before the space's
+/// rows: a crash between the two leaves a declared name or a registry bump no
+/// row uses yet, which an idempotent intern reuses, and never a row naming an
+/// undeclared one. Committing at once is also what lets the row operation that
+/// follows read the declaration back from `ns.meta`.
+pub struct NamespaceTxn<'a> {
+    inner: NamespaceTxnInner<'a>,
+}
+
+enum NamespaceTxnInner<'a> {
+    Same(&'a WriteTransaction),
+    Separate(brain_planner::SharedMetadataDb),
+}
+
+impl<'a> NamespaceTxn<'a> {
+    /// The write already commits in `ns.meta`.
+    #[must_use]
+    pub fn same(wtxn: &'a WriteTransaction) -> Self {
+        Self {
+            inner: NamespaceTxnInner::Same(wtxn),
+        }
+    }
+
+    /// The write commits in a space's store; `store` is its namespace's
+    /// `ns.meta`.
+    #[must_use]
+    pub fn separate(store: brain_planner::SharedMetadataDb) -> Self {
+        Self {
+            inner: NamespaceTxnInner::Separate(store),
+        }
+    }
+
+    /// Run `f` against the namespace's state and make it durable.
+    ///
+    /// # Errors
+    /// `f`'s error, or [`ApplyError::Metadata`] when `ns.meta` refuses.
+    pub fn write<R>(
+        &self,
+        f: impl FnOnce(&WriteTransaction) -> Result<R, ApplyError>,
+    ) -> Result<R, ApplyError> {
+        match &self.inner {
+            NamespaceTxnInner::Same(wtxn) => f(wtxn),
+            NamespaceTxnInner::Separate(store) => {
+                let wtxn = store
+                    .write_txn()
+                    .map_err(|e| ApplyError::Metadata(format!("ns.meta write_txn: {e}")))?;
+                let out = f(&wtxn)?;
+                wtxn.commit()
+                    .map_err(|e| ApplyError::Metadata(format!("ns.meta commit: {e}")))?;
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Apply one [`Phase`] against the writer's [`WriteTransaction`].
 ///
 /// `write` is the parent [`Write`] — handed in so apply functions
@@ -343,6 +402,7 @@ impl From<redb::CommitError> for ApplyError {
 pub fn dispatch(
     wtxn: &WriteTransaction,
     store: &brain_metadata::MetadataDb,
+    ns: &NamespaceTxn<'_>,
     phase: &Phase,
     write: &Write,
 ) -> Result<PhaseAck, ApplyError> {
@@ -362,6 +422,7 @@ pub fn dispatch(
     match phase {
         Phase::UpsertMemory { .. } => memory::apply_upsert_memory(
             wtxn,
+            ns,
             store.space_keys(),
             // A memory's text seals under the subject the row names, so the
             // write needs the subject key source exactly as a name-touching
@@ -372,9 +433,9 @@ pub fn dispatch(
             write,
         ),
         Phase::UpsertEntity { .. } => {
-            entity::apply_upsert_entity(wtxn, required(store, phase)?, phase, write)
+            entity::apply_upsert_entity(wtxn, ns, required(store, phase)?, phase, write)
         }
-        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(wtxn, phase, write),
+        Phase::UpsertStatement { .. } => statement::apply_upsert_statement(wtxn, ns, phase, write),
         Phase::UpsertRelation { .. } => {
             // A relation's properties seal under the asserting subject's data
             // key. A space with no key source attributes nothing, which the
@@ -382,6 +443,7 @@ pub fn dispatch(
             // and its properties are refused.
             relation::apply_upsert_relation(
                 wtxn,
+                ns,
                 store.entity_keys().ok().map(|k| k as _),
                 phase,
                 write,
@@ -436,12 +498,12 @@ pub fn dispatch(
             registry::apply_space_create(wtxn, store.space_keys(), phase, write)
         }
         Phase::SpaceDelete { .. } => {
-            registry::apply_space_delete(wtxn, store.aids(), store.space_keys(), phase, write)
+            registry::apply_space_delete(wtxn, ns, store.aids(), store.space_keys(), phase, write)
         }
         Phase::SessionCreate { .. } => {
-            registry::apply_session_create(wtxn, store.space_keys(), phase, write)
+            registry::apply_session_create(wtxn, ns, store.space_keys(), phase, write)
         }
-        Phase::SessionDelete { .. } => registry::apply_session_delete(wtxn, phase, write),
+        Phase::SessionDelete { .. } => registry::apply_session_delete(wtxn, ns, phase, write),
     }
 }
 

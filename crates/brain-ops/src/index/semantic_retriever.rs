@@ -268,11 +268,42 @@ impl BrainSemanticRetriever {
     /// Resolution is fallible and never falls back: a namespace whose store
     /// cannot be opened yields an error rather than another namespace's
     /// store, so no read can answer out of a tenant it was not scoped to.
-    fn store(&self, namespace: u32) -> Result<SharedMetadataDb, SemanticError> {
+    fn namespace_store(&self, namespace: u32) -> Result<SharedMetadataDb, SemanticError> {
         self.stores
-            .get(brain_core::NamespaceId::from(namespace))
+            .namespace(brain_core::NamespaceId::from(namespace))
             .map_err(|e| {
                 SemanticError::Internal(format!("namespace store {namespace} unopenable: {e}"))
+            })
+    }
+
+    /// The store holding one space's rows. Never another space's: a store
+    /// that will not open is an error, not a fallback.
+    fn space_store(
+        &self,
+        namespace: u32,
+        space: [u8; 16],
+    ) -> Result<SharedMetadataDb, SemanticError> {
+        self.stores
+            .space(brain_core::NamespaceId::from(namespace), space)
+            .map_err(|e| {
+                SemanticError::Internal(format!("space store in namespace {namespace}: {e}"))
+            })
+    }
+
+    /// The stores a read under `filters` covers: the filtered spaces, or every
+    /// space of the namespace when none is set.
+    fn scope_stores(
+        &self,
+        filters: &SemanticFilters,
+    ) -> Result<Vec<SharedMetadataDb>, SemanticError> {
+        let spaces: Vec<[u8; 16]> = filters.space_ids.iter().map(|a| (*a).into()).collect();
+        self.stores
+            .scope_stores(brain_core::NamespaceId::from(filters.namespace_id), &spaces)
+            .map_err(|e| {
+                SemanticError::Internal(format!(
+                    "space stores in namespace {}: {e}",
+                    filters.namespace_id
+                ))
             })
     }
 
@@ -368,13 +399,9 @@ impl BrainSemanticRetriever {
         }
 
         let namespace_id = filters.namespace_id;
-        let store = self.store(namespace_id)?;
-        let rtxn = store
-            .read_txn()
-            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
-        let table = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
+        // A memory's row lives in its own space's store, named by the ordinal
+        // its id carries; each candidate is checked against that store.
+        let table = self.stores.memory_tables(MEMORIES_TABLE);
 
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
@@ -384,8 +411,14 @@ impl BrainSemanticRetriever {
         let include_tombstoned = filters.include_tombstoned;
 
         let id_passes = |id: MemoryId| -> bool {
+            if id.namespace().raw() != namespace_id {
+                return false;
+            }
             let key = id.raw().to_be_bytes();
-            let Some(row_guard) = table.get(&key).ok().flatten() else {
+            let Some(memories) = table.for_memory(id) else {
+                return false;
+            };
+            let Some(row_guard) = memories.get(&key).ok().flatten() else {
                 return false;
             };
             memory_row_passes(
@@ -416,7 +449,6 @@ impl BrainSemanticRetriever {
         // direct hit is never dropped; a memory found only via HyPE joins
         // the lane. Done while the read txn + table are still open so the
         self.apply_hype_union(&mut direct, vector, config, filters, &table);
-        drop(rtxn);
 
         Ok(direct)
     }
@@ -434,7 +466,7 @@ impl BrainSemanticRetriever {
         namespace_id: u32,
         space_bytes: [u8; 16],
     ) -> Result<Option<u64>, SemanticError> {
-        let store = self.store(namespace_id)?;
+        let store = self.namespace_store(namespace_id)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
@@ -488,7 +520,7 @@ impl BrainSemanticRetriever {
     ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
-        let store = self.store(namespace_id)?;
+        let store = self.space_store(namespace_id, space_bytes)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
@@ -645,7 +677,8 @@ impl BrainSemanticRetriever {
             .index
             .search(vector, config.top_k, Some(ef), id_passes);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
-        self.apply_hype_union(&mut direct, vector, config, filters, &memories);
+        let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
+        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
         drop(rtxn);
         drop(cache);
         Ok(Some(direct))
@@ -677,7 +710,10 @@ impl BrainSemanticRetriever {
             // the rows it folds are read from that namespace's own store. A
             // store that will not open skips this space for the pass rather
             // than folding another tenant's rows into it.
-            let Ok(store) = self.stores.get(brain_core::NamespaceId::from(namespace_id)) else {
+            let Ok(store) = self
+                .stores
+                .space(brain_core::NamespaceId::from(namespace_id), space_bytes)
+            else {
                 continue;
             };
             let Ok(rtxn) = store.read_txn() else {
@@ -813,7 +849,7 @@ impl BrainSemanticRetriever {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
 
-        let store = self.store(namespace_id)?;
+        let store = self.space_store(namespace_id, space_bytes)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
@@ -952,7 +988,8 @@ impl BrainSemanticRetriever {
         hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
 
-        self.apply_hype_union(&mut direct, vector, config, filters, &memories_t);
+        let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
+        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
         drop(rtxn);
 
         Ok(Some(direct))
@@ -969,7 +1006,7 @@ impl BrainSemanticRetriever {
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
-        memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        memories: &brain_planner::executor::context::MemoryTables<[u8; 16], MemoryMetadata>,
     ) {
         let Some(hype) = self.hype_index.as_ref() else {
             return;
@@ -992,10 +1029,10 @@ impl BrainSemanticRetriever {
             .into_iter()
             .filter(|(id, score)| {
                 *score >= config.similarity_threshold
+                    && id.namespace().raw() == namespace_id
                     && memories
-                        .get(&id.raw().to_be_bytes())
-                        .ok()
-                        .flatten()
+                        .for_memory(*id)
+                        .and_then(|table| table.get(&id.raw().to_be_bytes()).ok().flatten())
                         .map(|g| {
                             memory_row_passes(
                                 &g.value(),
@@ -1036,18 +1073,26 @@ impl BrainSemanticRetriever {
             .saturating_mul(4)
             .clamp(config.top_k, SEMANTIC_EF_SEARCH_MAX);
         let ef = config.ef_search.max(fetch).min(SEMANTIC_EF_SEARCH_MAX);
-        let store = self.store(filters.namespace_id)?;
-        let rtxn = store
-            .read_txn()
-            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
-        let table = rtxn
-            .open_table(STATEMENTS_TABLE)
-            .map_err(|e| SemanticError::Internal(format!("open STATEMENTS_TABLE: {e}")))?;
+        // A statement's id names no space, so its row is looked for in each
+        // store the read covers: the filtered spaces, or the whole namespace.
+        let mut tables = Vec::new();
+        for store in self.scope_stores(filters)? {
+            let rtxn = store
+                .read_txn()
+                .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
+            tables.push(
+                rtxn.open_table(STATEMENTS_TABLE)
+                    .map_err(|e| SemanticError::Internal(format!("open STATEMENTS_TABLE: {e}")))?,
+            );
+        }
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
         let session_filter = filters.session_ids.clone();
         let passes = |id: brain_core::StatementId| -> bool {
-            let Some(row) = table.get(&id.to_bytes()).ok().flatten() else {
+            let Some(row) = tables
+                .iter()
+                .find_map(|table| table.get(&id.to_bytes()).ok().flatten())
+            else {
                 return false;
             };
             let row = row.value();
@@ -1194,7 +1239,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
         // A `MemoryId` carries its namespace in its top 32 bits (**I1**), so
         // the row is read from the store that owns it without the caller
         // having to pass a scope.
-        let Ok(store) = self.stores.get(id.namespace()) else {
+        let Ok(store) = self.stores.memory_store(id) else {
             return Ok(None);
         };
         let Ok(rtxn) = store.read_txn() else {

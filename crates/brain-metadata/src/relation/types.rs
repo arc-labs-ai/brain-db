@@ -155,7 +155,7 @@ pub fn relation_type_get(
     rtxn: &ReadTransaction,
     id: RelationTypeId,
 ) -> Result<Option<RelationType>, RelationTypeOpError> {
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)?;
     let row: Option<RelationTypeDefinition> = t.get(&id.raw())?.map(|g| g.value());
     Ok(row.as_ref().map(RelationTypeDefinition::to_relation_type))
 }
@@ -166,7 +166,7 @@ fn scope_get_rtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, RelationTypeOpError> {
-    let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(&rtxn, RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
         if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
@@ -181,7 +181,7 @@ fn scope_get_wtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, RelationTypeOpError> {
-    let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open(wtxn, RELATION_TYPES_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
         if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
@@ -200,7 +200,7 @@ fn scope_get_exact_wtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, RelationTypeOpError> {
-    let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open(wtxn, RELATION_TYPES_BY_SCOPE_TABLE)?;
     let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
@@ -268,7 +268,7 @@ pub fn relation_type_lookup_by_qname(
         return Ok(None);
     };
 
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)?;
     let row: Option<RelationTypeDefinition> = t.get(&id_raw)?.map(|g| g.value());
     Ok(row.as_ref().map(RelationTypeDefinition::to_relation_type))
 }
@@ -295,7 +295,7 @@ pub fn relation_type_lookup_by_qname_wtxn(
         return Ok(None);
     };
 
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open(wtxn, RELATION_TYPES_TABLE)?;
     let row: Option<RelationTypeDefinition> = t.get(&id_raw)?.map(|g| g.value());
     Ok(row.as_ref().map(RelationTypeDefinition::to_relation_type))
 }
@@ -313,7 +313,7 @@ pub fn relation_types_active_for_schema_wtxn(
     let (namespace, space) = (scope.namespace(), scope.space_id());
     validate_namespace(namespace)?;
     let resolved = {
-        let idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+        let idx = crate::schema::source::open(wtxn, RELATION_TYPES_BY_SCOPE_TABLE)?;
         let mut out: HashMap<String, u32> = HashMap::new();
         for sp in [SPACE_BASE, space] {
             for entry in idx.range((sp, "")..)? {
@@ -327,7 +327,7 @@ pub fn relation_types_active_for_schema_wtxn(
         }
         out
     };
-    let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open(wtxn, RELATION_TYPES_TABLE)?;
     let mut out = HashSet::new();
     for id in resolved.into_values() {
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -360,7 +360,7 @@ pub fn relation_types_active_for_schema(
     let (namespace, space) = (scope.namespace(), scope.space_id());
     validate_namespace(namespace)?;
     let resolved = resolved_relation_type_ids(rtxn, space)?;
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)?;
     let mut out = HashSet::new();
     for id in resolved.into_values() {
         let Some(row) = t.get(&id)?.map(|g| g.value()) else {
@@ -384,7 +384,7 @@ fn resolved_relation_type_ids(
     rtxn: &ReadTransaction,
     space: [u8; 16],
 ) -> Result<HashMap<String, u32>, RelationTypeOpError> {
-    let idx = rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(&rtxn, RELATION_TYPES_BY_SCOPE_TABLE)?;
     let mut out: HashMap<String, u32> = HashMap::new();
     for sp in [SPACE_BASE, space] {
         for entry in idx.range((sp, "")..)? {
@@ -407,7 +407,7 @@ pub fn relation_type_list(
     if let Some(ns) = namespace_filter {
         validate_namespace(ns)?;
     }
-    let t = rtxn.open_table(RELATION_TYPES_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPES_TABLE)?;
     let mut out = Vec::new();
     for entry in t.iter()? {
         let (_, v) = entry?;
@@ -892,7 +892,7 @@ pub fn relation_type_embedding_get(
     rtxn: &ReadTransaction,
     id: RelationTypeId,
 ) -> Result<Option<Vec<f32>>, RelationTypeOpError> {
-    let t = rtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, RELATION_TYPE_EMBEDDINGS_TABLE)?;
     let Some(g) = t.get(id.raw())? else {
         return Ok(None);
     };

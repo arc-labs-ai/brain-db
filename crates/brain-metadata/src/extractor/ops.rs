@@ -48,7 +48,7 @@ fn scope_get_rtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, ExtractorOpError> {
-    let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open_read(&rtxn, EXTRACTORS_BY_SCOPE_TABLE)?;
     for sp in space_chain(space) {
         if let Some(id) = idx.get(&(sp, qname))?.map(|g| g.value()) {
             return Ok(Some(id));
@@ -68,7 +68,7 @@ fn scope_get_exact_wtxn(
     qname: &str,
     space: [u8; 16],
 ) -> Result<Option<u32>, ExtractorOpError> {
-    let idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
+    let idx = crate::schema::source::open(wtxn, EXTRACTORS_BY_SCOPE_TABLE)?;
     let got = idx.get(&(space, qname))?.map(|g| g.value());
     Ok(got)
 }
@@ -279,7 +279,7 @@ pub fn extractor_get(
     rtxn: &ReadTransaction,
     id: ExtractorId,
 ) -> Result<Option<ExtractorDefinition>, ExtractorOpError> {
-    let t = rtxn.open_table(EXTRACTORS_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, EXTRACTORS_TABLE)?;
     let guard = t.get(&id.raw())?;
     Ok(guard.map(|g| g.value()))
 }
@@ -299,7 +299,7 @@ pub fn extractor_lookup_by_qname(
     let Some(id_raw) = scope_get_rtxn(rtxn, q.as_str(), space)? else {
         return Ok(None);
     };
-    let t = rtxn.open_table(EXTRACTORS_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, EXTRACTORS_TABLE)?;
     let guard = t.get(&id_raw)?;
     Ok(guard.map(|g| g.value()))
 }
@@ -317,7 +317,7 @@ pub fn extractor_lookup_by_qname(
 pub fn extractor_list(
     rtxn: &ReadTransaction,
 ) -> Result<Vec<ExtractorDefinition>, ExtractorOpError> {
-    let t = rtxn.open_table(EXTRACTORS_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, EXTRACTORS_TABLE)?;
     let mut out = Vec::new();
     for entry in t.iter()? {
         let (_, v) = entry?;
@@ -353,7 +353,7 @@ pub fn extractor_list_resolved(
     // the space chain rather than a single lookup.
     let mut candidates: Vec<String> = Vec::new();
     {
-        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
+        let idx = crate::schema::source::open_read(&rtxn, EXTRACTORS_BY_SCOPE_TABLE)?;
         for entry in idx.iter()? {
             let (k, _) = entry?;
             let (_, qname) = k.value();
@@ -379,7 +379,7 @@ pub fn extractor_list_resolved(
     ids.sort_unstable();
     ids.dedup();
 
-    let t = rtxn.open_table(EXTRACTORS_TABLE)?;
+    let t = crate::schema::source::open_read(&rtxn, EXTRACTORS_TABLE)?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(row) = t.get(&id)? {

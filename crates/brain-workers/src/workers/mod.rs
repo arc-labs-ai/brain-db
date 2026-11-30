@@ -76,7 +76,7 @@ pub fn load_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Sco
     ctx.ops
         .executor
         .stores
-        .get(memory_id.namespace())
+        .memory_store(memory_id)
         .ok()
         .and_then(|store| {
             let rtxn = store.read_txn().ok()?;

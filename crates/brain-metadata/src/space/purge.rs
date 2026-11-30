@@ -195,8 +195,37 @@ pub fn space_purge(
     space_id: [u8; 16],
     now_unix_ms: u64,
 ) -> Result<SpacePurgeReport, SpacePurgeError> {
+    space_purge_in(
+        wtxn,
+        wtxn,
+        aids,
+        space_keys,
+        namespace_id,
+        space_id,
+        now_unix_ms,
+    )
+}
+
+/// [`space_purge`] for the space layout: the space's rows are erased in
+/// `rows`, its own store, and its registry row, residency and declarations in
+/// `registry`, the namespace's `ns.meta`. The registry row is checked first
+/// and removed last, so a purge interrupted between the two transactions is
+/// re-run whole by its replay.
+///
+/// # Errors
+/// As [`space_purge`].
+pub fn space_purge_in(
+    rows: &WriteTransaction,
+    registry: &WriteTransaction,
+    aids: Option<&AidsCache>,
+    space_keys: &dyn crate::registry::keys::SpaceKeys,
+    namespace_id: u32,
+    space_id: [u8; 16],
+    now_unix_ms: u64,
+) -> Result<SpacePurgeReport, SpacePurgeError> {
+    let wtxn = rows;
     {
-        let spaces = wtxn.open_table(SPACES_TABLE)?;
+        let spaces = registry.open_table(SPACES_TABLE)?;
         if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
             return Ok(SpacePurgeReport::default());
         }
@@ -239,9 +268,9 @@ pub fn space_purge(
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
     purge_audit_trail(wtxn, namespace_id, space_id)?;
     purge_fingerprints(wtxn, space_id)?;
-    purge_declarations(wtxn, namespace_id, space_id)?;
-    release_residency(wtxn, namespace_id, space_id)?;
-    report.sessions = purge_registry(wtxn, namespace_id, space_id)?;
+    purge_declarations(registry, namespace_id, space_id)?;
+    release_residency(registry, namespace_id, space_id)?;
+    report.sessions = purge_registry(wtxn, registry, namespace_id, space_id)?;
 
     Ok(report)
 }
@@ -1205,6 +1234,7 @@ fn release_residency(
 /// and once it is gone the space is erased.
 fn purge_registry(
     wtxn: &WriteTransaction,
+    registry: &WriteTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
 ) -> Result<u64, SpacePurgeError> {
@@ -1225,7 +1255,8 @@ fn purge_registry(
     }
     let (scope_low, scope_high) = session_scope_range_bounds(namespace_id, space_id);
     purge_range!(wtxn, SESSION_BY_SCOPE_TABLE, scope_low, scope_high);
-    wtxn.open_table(SPACES_TABLE)?
+    registry
+        .open_table(SPACES_TABLE)?
         .remove(&space_key(namespace_id, space_id))?;
     Ok(sessions)
 }

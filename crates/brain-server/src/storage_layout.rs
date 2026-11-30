@@ -21,7 +21,11 @@ use serde::{Deserialize, Serialize};
 pub const LAYOUT_FILE: &str = "layout.json";
 
 /// Bumped only when the record's own meaning changes, never for the values.
-const LAYOUT_VERSION: u32 = 1;
+///
+/// Version 2 is the space layout (architecture §2): each space's rows in its
+/// own `ns/<namespace>/<ordinal>/` directory, and a space ordinal in every
+/// `MemoryId`. Nothing reads a version-1 directory, so one is refused.
+const LAYOUT_VERSION: u32 = 2;
 
 /// What the data directory was initialised with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +45,11 @@ pub enum LayoutError {
     },
     /// The record exists but was written by a newer server.
     UnsupportedVersion {
+        found: u32,
+    },
+    /// The directory was laid out by an older server, in a format this one
+    /// does not read. `found` is 0 for a directory older than the record.
+    OlderLayout {
         found: u32,
     },
     Io(std::io::Error),
@@ -63,6 +72,12 @@ impl std::fmt::Display for LayoutError {
             Self::UnsupportedVersion { found } => write!(
                 f,
                 "storage layout version {found} was written by a newer brain-server than this one"
+            ),
+            Self::OlderLayout { found } => write!(
+                f,
+                "this data directory uses storage layout version {found}; this brain-server \
+                 reads only version {LAYOUT_VERSION} (one store per space) and does not migrate. \
+                 Point storage.data_dir at an empty directory."
             ),
             Self::Io(e) => write!(f, "storage layout: {e}"),
             Self::Parse(e) => write!(f, "storage layout is not readable: {e}"),
@@ -120,6 +135,11 @@ pub fn resolve(
                 found: recorded.version,
             });
         }
+        if recorded.version < LAYOUT_VERSION {
+            return Err(LayoutError::OlderLayout {
+                found: recorded.version,
+            });
+        }
         return match configured {
             Some(c) if c != recorded.shard_count => Err(LayoutError::ShardCountMismatch {
                 configured: c,
@@ -129,23 +149,12 @@ pub fn resolve(
         };
     }
 
-    // No record. A directory that already holds shards predates it, so adopt
-    // what it was written with rather than imposing a fresh decision on data
-    // that is already laid out.
-    let existing = shard_dirs_present(data_dir);
-    let count = if existing > 0 {
-        if let Some(c) = configured {
-            if c != existing {
-                return Err(LayoutError::ShardCountMismatch {
-                    configured: c,
-                    recorded: existing,
-                });
-            }
-        }
-        existing
-    } else {
-        configured.unwrap_or_else(derive).max(1)
-    };
+    // No record. A directory that already holds shards predates the record,
+    // and so predates the space layout too; nothing here reads it.
+    if shard_dirs_present(data_dir) > 0 {
+        return Err(LayoutError::OlderLayout { found: 0 });
+    }
+    let count = configured.unwrap_or_else(derive).max(1);
 
     write_record(&path, count)?;
     Ok(count)
@@ -219,37 +228,34 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_written_before_the_record_keeps_its_own_layout() {
-        // Upgrade path: existing deployments have shard dirs and no record.
-        // The highest index + 1 is what they were written with.
+    fn a_directory_written_before_the_record_is_refused() {
+        // It predates the space layout, which nothing here migrates to.
         let d = dir();
         for i in 0..3 {
             fs::create_dir_all(d.path().join(i.to_string())).expect("shard dir");
         }
-        let n = resolve(d.path(), None, || 32).expect("resolve");
-        assert_eq!(n, 3, "adopted from the directory, not from the machine");
-        assert_eq!(
-            record_of(d.path()).shard_count,
-            3,
-            "and recorded from now on"
-        );
+        assert!(matches!(
+            resolve(d.path(), None, || 32),
+            Err(LayoutError::OlderLayout { found: 0 })
+        ));
     }
 
     #[test]
-    fn a_sparse_pre_record_directory_counts_by_highest_index() {
-        // Only shard 2 has been written to; the layout is still 3 wide.
+    fn a_version_one_record_is_refused_with_what_to_do() {
         let d = dir();
-        fs::create_dir_all(d.path().join("2")).expect("shard dir");
-        assert_eq!(resolve(d.path(), None, || 99).expect("resolve"), 3);
-    }
-
-    #[test]
-    fn a_pre_record_directory_refuses_a_disagreeing_pinned_count() {
-        let d = dir();
-        for i in 0..2 {
-            fs::create_dir_all(d.path().join(i.to_string())).expect("shard dir");
-        }
-        assert!(resolve(d.path(), Some(8), || 1).is_err());
+        fs::create_dir_all(d.path()).expect("dir");
+        fs::write(
+            layout_path(d.path()),
+            serde_json::to_string(&StorageLayout {
+                version: 1,
+                shard_count: 4,
+            })
+            .expect("encode"),
+        )
+        .expect("write");
+        let err = resolve(d.path(), None, || 1).expect_err("v1 is refused");
+        assert!(matches!(err, LayoutError::OlderLayout { found: 1 }));
+        assert!(err.to_string().contains("empty directory"), "{err}");
     }
 
     #[test]

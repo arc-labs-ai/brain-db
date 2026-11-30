@@ -442,8 +442,13 @@ use brain_storage::wal::record::{Lsn, WalRecord};
 fn register_tenant(data_dir: &std::path::Path) -> brain_core::NamespaceId {
     let shard_dir = data_dir.join("0");
     std::fs::create_dir_all(&shard_dir).expect("shard dir");
-    let store =
-        brain_metadata::MetadataDb::open(shard_dir.join("metadata.redb")).expect("shard store");
+    // Opened at the shard store's own level, as the shard will reopen it:
+    // the shard store holds the registry and no schema.
+    let store = brain_metadata::MetadataDb::open_at(
+        shard_dir.join("metadata.redb"),
+        brain_metadata::StoreLevel::Shard,
+    )
+    .expect("shard store");
     let wtxn = store.write_txn().expect("write txn");
     let namespace =
         brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", 1).expect("intern");

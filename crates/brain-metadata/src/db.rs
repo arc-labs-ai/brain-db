@@ -41,8 +41,8 @@ use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteT
 
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
-use crate::storage_version::{open_or_init_schema, SchemaError};
-use crate::system_schema::{seed_system_schema, SystemSchemaError};
+use crate::storage_version::SchemaError;
+use crate::system_schema::SystemSchemaError;
 use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
 use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
 
@@ -114,6 +114,9 @@ pub struct MetadataDb {
     /// whoever opened the store, because the cache is a sibling file and the
     /// opener is the one that knows the directory.
     aids: Option<Arc<crate::AidsCache>>,
+    /// The namespace's `ns.meta`, for a space store: where the schema a
+    /// replayed row interns lives. `None` for a store that holds every table.
+    namespace_meta: Option<Arc<MetadataDb>>,
 }
 
 /// The key source a store with no keystore attached uses: every mint is
@@ -154,6 +157,10 @@ pub enum MetadataDbError {
     /// System-schema seed failed at `MetadataDb::open`.
     #[error("system schema seed: {0}")]
     SystemSchemaSeed(#[from] SystemSchemaError),
+
+    /// A space could not be given its ordinal, so its directory is unknown.
+    #[error("space ordinal: {0}")]
+    SpaceOrdinal(#[from] crate::tables::space::SpaceOrdinalError),
 }
 
 impl MetadataDb {
@@ -164,7 +171,29 @@ impl MetadataDb {
     /// [`crate::storage_version::CURRENT_SCHEMA_VERSION`]) and reads it back.
     /// Refuses to open files written by a newer binary.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetadataDbError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), None)
+    }
+
+    /// Open or create a store at one level of the space layout (§2): the shard
+    /// store, a namespace's `ns.meta`, or one space's `rows.redb`. Only that
+    /// level's tables exist in it, so a caller that reaches the wrong store
+    /// gets `TableDoesNotExist` rather than an empty answer.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_at(
+        path: impl AsRef<Path>,
+        level: crate::tables::StoreLevel,
+    ) -> Result<Self, MetadataDbError> {
+        Self::open_inner(path.as_ref(), Some(level))
+    }
+
+    fn open_inner(
+        path: &Path,
+        level: Option<crate::tables::StoreLevel>,
+    ) -> Result<Self, MetadataDbError> {
+        use crate::tables::StoreLevel;
+        let path = path.to_path_buf();
         // Opened through the builder so the page cache is the size this
         // process decided on rather than redb's machine-blind 1 GiB default.
         // Every shard opens one of these, so the default is not a gibibyte of
@@ -173,12 +202,15 @@ impl MetadataDb {
         let db = Database::builder()
             .set_cache_size(crate::page_cache::metadata_bytes())
             .create(&path)?;
-        let schema_version = open_or_init_schema(&db)?;
+        let schema_version = crate::storage_version::open_or_init_schema_at(&db, level)?;
 
         // Seed the durable point so a reopen never reports below one a
         // previous run already reported: that point authorizes retiring WAL
-        // segments.
-        let durable_lsn = {
+        // segments. Only the shard store records checkpoints; replay reads its
+        // durable point from there and nowhere else.
+        let durable_lsn = if matches!(level, Some(StoreLevel::Namespace | StoreLevel::Space)) {
+            0
+        } else {
             let rtxn = db.begin_read()?;
             let t = rtxn
                 .open_table(CHECKPOINTS_TABLE)
@@ -190,7 +222,9 @@ impl MetadataDb {
         // `system_schema/schema.brain` source. Idempotent — re-opens
         // are no-ops because `schema_active("brain")` returns `Some(1)`
         // on a previously-seeded DB.
-        seed_system_schema(&db)?;
+        // A space store holds rows, not schema: the schema it is read against
+        // lives in its namespace's `ns.meta`.
+        crate::system_schema::seed_system_schema_at(&db, level)?;
 
         Ok(Self {
             db,
@@ -201,6 +235,7 @@ impl MetadataDb {
             entity_keys: None,
             space_keys: None,
             aids: None,
+            namespace_meta: None,
         })
     }
 
@@ -214,6 +249,50 @@ impl MetadataDb {
     pub fn with_aids(mut self, aids: Arc<crate::AidsCache>) -> Self {
         self.aids = Some(aids);
         self
+    }
+
+    /// The raw database, for this crate's own readers.
+    pub(crate) fn db_ref(&self) -> &Database {
+        &self.db
+    }
+
+    /// The namespace's `ns.meta` a space store reads its schema from, if this
+    /// is a space store.
+    #[must_use]
+    pub fn namespace_meta(&self) -> Option<Arc<MetadataDb>> {
+        self.namespace_meta.clone()
+    }
+
+    /// Attach the namespace's `ns.meta` to a space store, so namespace-level
+    /// state a replayed row writes — an interned predicate or relation type —
+    /// lands where the schema lives.
+    pub fn set_namespace_meta(&mut self, meta: Arc<MetadataDb>) {
+        self.namespace_meta = Some(meta);
+    }
+
+    /// Run `f` against the transaction schema writes belong in: its own
+    /// committed transaction on the namespace's `ns.meta` for a space store,
+    /// or `wtxn` itself for a store that holds every table.
+    ///
+    /// # Errors
+    /// `f`'s error, or a redb failure opening or committing `ns.meta`'s
+    /// transaction, rendered.
+    pub fn in_schema_txn<R, E: std::fmt::Display>(
+        &self,
+        wtxn: &WriteTransaction,
+        f: impl FnOnce(&WriteTransaction) -> Result<R, E>,
+    ) -> Result<R, String> {
+        let Some(meta) = self.namespace_meta.as_ref() else {
+            return f(wtxn).map_err(|e| e.to_string());
+        };
+        let schema = meta
+            .write_txn()
+            .map_err(|e| format!("ns.meta write_txn: {e}"))?;
+        let out = f(&schema).map_err(|e| e.to_string())?;
+        schema
+            .commit()
+            .map_err(|e| format!("ns.meta commit: {e}"))?;
+        Ok(out)
     }
 
     /// Attach the retrieval-aid cache in place.
@@ -301,6 +380,31 @@ impl MetadataDb {
             .unwrap_or(&REFUSE_SPACE_KEYS as &(dyn SpaceKeys + Send + Sync))
     }
 
+    /// The ordinal `space_id` holds in `namespace_id`, assigning one on first
+    /// sight. Called on a namespace's `ns.meta`.
+    ///
+    /// # Errors
+    /// See [`crate::tables::space::space_ordinal_assign`].
+    pub fn space_ordinal_assign(
+        &self,
+        namespace_id: u32,
+        space_id: [u8; 16],
+    ) -> Result<u16, crate::tables::space::SpaceOrdinalError> {
+        crate::tables::space::space_ordinal_assign(&self.db, namespace_id, space_id)
+    }
+
+    /// Every `(space_id, ordinal)` assigned in `namespace_id`. Called on a
+    /// namespace's `ns.meta`.
+    ///
+    /// # Errors
+    /// See [`crate::tables::space::space_ordinals`].
+    pub fn space_ordinals(
+        &self,
+        namespace_id: u32,
+    ) -> Result<Vec<([u8; 16], u16)>, crate::tables::space::SpaceOrdinalError> {
+        crate::tables::space::space_ordinals(&self.db, namespace_id)
+    }
+
     /// Begin a read transaction. `&self` — many can coexist (redb
     /// uses MVCC). Reads never block writes; writes never block reads.
     pub fn read_txn(&self) -> Result<ReadTransaction, TransactionError> {
@@ -317,8 +421,11 @@ impl MetadataDb {
     /// `&mut self` belt-and-suspenders constraint stops earning its
     /// keep once `MetadataDb` is reached through `Arc<...>`. Callers
     /// outside the writer task must not invoke this.
-    pub fn write_txn(&self) -> Result<WriteTransaction, TransactionError> {
-        self.db.begin_write()
+    pub fn write_txn(&self) -> Result<crate::schema::source::StoreWriteTxn, TransactionError> {
+        Ok(crate::schema::source::StoreWriteTxn::new(
+            self.db.begin_write()?,
+            self.namespace_meta.clone(),
+        ))
     }
 
     /// The schema version this file was opened at. Cached; reading
@@ -352,6 +459,39 @@ impl MetadataDb {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+
+    /// A store at one level that holds another level's table is refused on
+    /// open: a write transaction creates any table it opens, so a write sent
+    /// to the wrong store leaves exactly that behind.
+    #[test]
+    fn a_space_store_holding_a_namespace_table_is_refused() {
+        use crate::tables::StoreLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.redb");
+        drop(MetadataDb::open_at(&path, StoreLevel::Space).expect("fresh space store"));
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            wtxn.open_table(crate::tables::space::SPACES_TABLE)
+                .unwrap()
+                .insert(
+                    crate::tables::space::space_key(1, [1; 16]),
+                    crate::tables::space::SpaceMetadata::new(1, String::new(), None),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        match MetadataDb::open_at(&path, StoreLevel::Space) {
+            Err(MetadataDbError::Schema(SchemaError::ForeignTable { table, .. })) => {
+                assert_eq!(table, "spaces");
+            }
+            other => panic!("expected ForeignTable, got {:?}", other.map(|_| ())),
+        }
+        assert!(
+            MetadataDb::open_at(dir.path().join("ns.meta"), StoreLevel::Namespace).is_ok(),
+            "a namespace store with its own tables opens"
+        );
+    }
     use super::*;
     use crate::storage_version::{CURRENT_SCHEMA_VERSION, SCHEMA_META_TABLE, SCHEMA_VERSION_KEY};
     use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};

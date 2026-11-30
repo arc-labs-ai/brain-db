@@ -715,6 +715,13 @@ pub enum PhaseAck {
 }
 
 impl Phase {
+    /// Whether this phase writes a namespace's own state (`ns.meta`) rather
+    /// than one space's rows: a schema upload or a space's registration.
+    #[must_use]
+    pub fn is_namespace_level(&self) -> bool {
+        matches!(self, Self::UpsertSchema { .. } | Self::SpaceCreate { .. })
+    }
+
     /// Lightweight tag, used for metric labels and tracing.
     /// Whether applying this phase needs the space's entity key source.
     ///

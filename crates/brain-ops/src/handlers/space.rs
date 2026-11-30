@@ -39,7 +39,7 @@ pub async fn handle_space_create(
     // A create answers with the registry's own row, so callers read persisted timestamps and counts.
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_create read: {e}")))?;
     let meta = brain_metadata::space_get(&rtxn, ns.raw(), space.into())
@@ -65,7 +65,7 @@ pub async fn handle_space_list(
     let ns = ctx.executor.caller_namespace;
     let rtxn = ctx
         .executor
-        .tenant_store()?
+        .namespace_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_list read: {e}")))?;
     let rows = brain_metadata::space_list(&rtxn, ns.raw(), req.limit as usize)
@@ -249,12 +249,12 @@ mod tests {
         }
     }
 
-    /// Read `namespace`'s own store, which is where a space registry row
-    /// lands. The shard store holds the namespace registry and nothing a
-    /// tenant owns, so asserting against it finds no row however the write
+    /// Read `namespace`'s `ns.meta`, which is where a space registry row
+    /// lands. Neither the shard store nor a space's own store holds the
+    /// registry, so asserting against either finds no row however the write
     /// went.
     fn space_row_present(ctx: &OpsContext, namespace: u32, space: [u8; 16]) -> bool {
-        let store = tenant_store_of(ctx, namespace);
+        let store = namespace_meta_of(ctx, namespace);
         let rtxn = store.read_txn().expect("read txn");
         let table = match rtxn.open_table(SPACES_TABLE) {
             Ok(table) => table,
@@ -294,6 +294,13 @@ mod tests {
             .count()
     }
 
+    fn namespace_meta_of(ctx: &OpsContext, namespace: u32) -> SharedMetadataDb {
+        ctx.executor
+            .stores
+            .namespace(brain_core::NamespaceId::from(namespace))
+            .expect("namespace store must open")
+    }
+
     fn tenant_store_of(ctx: &OpsContext, namespace: u32) -> SharedMetadataDb {
         crate::test_support::tenant_store_for(ctx, brain_core::NamespaceId::from(namespace))
     }
@@ -327,7 +334,7 @@ mod tests {
         let response = handle_space_create(create_req(), &ctx)
             .await
             .expect("create");
-        let store = tenant_store_of(&ctx, 1);
+        let store = namespace_meta_of(&ctx, 1);
         let rtxn = store.read_txn().expect("read txn");
         let row = brain_metadata::space_get(&rtxn, 1, space_id(1, "alpha"))
             .expect("space get")
