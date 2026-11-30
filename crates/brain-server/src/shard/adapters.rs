@@ -549,14 +549,24 @@ impl SnapshotSource for ShardSnapshotSource {
                 }
             }
 
-            // 6c. Each namespace's `ns.meta` and each space's `rows.redb`, at
-            //     their own relative paths (architecture I2: a snapshot is
-            //     every space's rows). Each is copied while a read txn pins a
-            //     consistent point in it. The payloads are ciphertext and the
-            //     keys are not in the bundle, so a key destroyed after this
-            //     snapshot leaves its rows unreadable in it too.
+            // 6c. Each namespace's `ns.meta`, each space's `rows.redb` and
+            //     each Offloaded space's `archive/`, at their own relative
+            //     paths (architecture I2: the snapshot set is rows + arena +
+            //     archive, and the archive is authoritative — an Offloaded
+            //     space's rows exist nowhere else). A live store is copied
+            //     while a read txn pins a consistent point in it; an archived
+            //     store is closed by construction. The payloads are
+            //     ciphertext and the keys are not in the bundle, so a key
+            //     destroyed after this snapshot leaves its rows unreadable in
+            //     it too.
             let mut store_rel_paths: Vec<String> = Vec::new();
             for (namespace, meta) in self.tenant_stores.sweep_namespaces() {
+                let ordinals = meta.space_ordinals(namespace.raw()).map_err(|e| {
+                    SnapshotSourceError::Failed(format!(
+                        "namespace {} ordinals: {e}",
+                        namespace.raw()
+                    ))
+                })?;
                 let mut copies = vec![(
                     format!("ns/{}/{}", namespace.raw(), brain_storage::NS_META_FILE),
                     meta,
@@ -571,14 +581,38 @@ impl SnapshotSource for ShardSnapshotSource {
                         ))
                     })?;
                 for (ord, store) in spaces {
-                    copies.push((
-                        format!(
-                            "ns/{}/{ord}/{}",
-                            namespace.raw(),
+                    copies.push((space_rel(namespace, ord, brain_storage::ROWS_DB_FILE), store));
+                }
+                // Offloaded spaces: `namespace_spaces` skips them because
+                // they do not open, so their archive is found by path.
+                for (_, ord) in ordinals {
+                    let shard_root = self
+                        .metadata_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let archived = brain_storage::SpacePaths::at(shard_root, namespace, ord)
+                        .archived_rows_db();
+                    if !archived.exists() {
+                        continue;
+                    }
+                    let rel = space_rel(
+                        namespace,
+                        ord,
+                        &format!(
+                            "{}/{}",
+                            brain_storage::layout::ARCHIVE_DIR,
                             brain_storage::ROWS_DB_FILE
                         ),
-                        store,
-                    ));
+                    );
+                    let dst = dir.join(&rel);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            SnapshotSourceError::Failed(format!("mkdir {}: {e}", parent.display()))
+                        })?;
+                    }
+                    brain_storage::reflink_or_copy(&archived, &dst)
+                        .map_err(|e| SnapshotSourceError::Failed(format!("reflink {rel}: {e}")))?;
+                    store_rel_paths.push(rel);
                 }
                 for (rel, store) in copies {
                     let dst = dir.join(&rel);
@@ -808,6 +842,14 @@ fn dir_size_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// A space file's path relative to the shard root, as the bundle stores it
+/// and restore places it: the layout's own directory for the space —
+/// `ns/<id>/<ord>/…`, or `ns/<id>/kb/…` for the knowledge base.
+fn space_rel(namespace: brain_core::NamespaceId, ord: u16, file: &str) -> String {
+    let dir = brain_storage::SpacePaths::at("", namespace, ord);
+    format!("{}/{file}", dir.root().display())
+}
 
 #[cfg(test)]
 mod tests {

@@ -609,6 +609,7 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
         for (space, activity) in [
             (inactive, SpaceActivity::Inactive),
             (active, SpaceActivity::Active),
+            (brain_core::SpaceId::KB.into(), SpaceActivity::Active),
         ] {
             drop(stores.space(namespace, space).expect("space store"));
             let ns = stores.namespace(namespace).unwrap();
@@ -656,6 +657,24 @@ async fn a_space_is_offloaded_to_its_archive_and_restored() {
             .await
             .is_err(),
         "an Offloaded space is not offloaded twice"
+    );
+
+    // The archive is authoritative, so the snapshot carries it (I2); and the
+    // knowledge base is bundled at its own `kb/` directory, where restore
+    // places it back.
+    let snap_id = handle.take_snapshot().await.expect("snapshot");
+    let bundle = shard_dir.join("snapshots").join(format!("{snap_id:020}"));
+    assert!(
+        bundle
+            .join(format!("ns/{}/1/archive/rows.redb", namespace.raw()))
+            .exists(),
+        "an Offloaded space's archived rows are in the snapshot"
+    );
+    assert!(
+        bundle
+            .join(format!("ns/{}/kb/rows.redb", namespace.raw()))
+            .exists(),
+        "the knowledge base is bundled under kb/"
     );
     assert_eq!(
         handle

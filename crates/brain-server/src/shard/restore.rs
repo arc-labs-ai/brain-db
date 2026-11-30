@@ -50,7 +50,10 @@ fn space_of(rel: &str) -> Option<String> {
     else {
         return None;
     };
-    ord.parse::<u16>().ok()?;
+    // A numbered space, or the knowledge base under its reserved directory.
+    if ord != brain_storage::layout::KB_DIR {
+        ord.parse::<u16>().ok()?;
+    }
     Some(format!("ns/{ns}/{ord}"))
 }
 
