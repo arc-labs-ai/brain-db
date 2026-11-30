@@ -294,6 +294,14 @@ pub struct RecallRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_kb: bool,
+    /// How much the knowledge base's lanes count in the fusion, relative to
+    /// the space's (§5: lane weights resolve in both directions, so a caller
+    /// can de-emphasise the KB). Multiplies each KB lane's rank contribution;
+    /// `0` probes nothing from the KB. Finite and `>= 0`; omitted means `1`.
+    /// Read only when `include_kb` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub kb_weight: Option<f32>,
     /// The shape the caller asks the answer to take (§5a's `want`).
     ///
     /// Honoured, refused, or displaced by the truth state with the state

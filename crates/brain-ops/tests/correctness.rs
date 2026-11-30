@@ -152,6 +152,7 @@ async fn recall(fix: &Fixture, cue: &str, max_results: u32) -> RecallResponseFra
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     match single_body(
         dispatch(

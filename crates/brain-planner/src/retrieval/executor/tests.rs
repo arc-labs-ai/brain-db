@@ -424,6 +424,7 @@ fn make_ctx_scoped(
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
+        kb: None,
     };
     (dir, ctx)
 }
@@ -1027,6 +1028,7 @@ fn dynamic_k_deepens_when_filters_thin_the_pool() {
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
+        kb: None,
     };
 
     let req = QueryRequest {
@@ -1180,6 +1182,7 @@ fn cue_ctx(metadata: MetadataDb) -> RetrievalExecutorContext {
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
+        kb: None,
     }
 }
 
@@ -1455,6 +1458,7 @@ fn prf_reprobes_lexical_with_expansion_on_low_specificity_query() {
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
+        kb: None,
     };
 
     let req = prf_request("Where did Caroline move from?");
@@ -1507,6 +1511,7 @@ fn prf_skips_high_specificity_query() {
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
+        kb: None,
     };
 
     // Six content words → above the low-specificity gate → no PRF pass.
@@ -2654,4 +2659,58 @@ fn graph_lane_space_agrees_with_the_semantic_lane() {
         walked, expected,
         "the graph walk and the vector lane must search the same space"
     );
+}
+
+/// The knowledge base joins the ONE fusion (§5): fusing the space's lanes
+/// and the KB's lanes and merging the two is the same ranking as fusing all
+/// of the lane lists together, so a KB hit competes lane by lane rather than
+/// after a separate top-K cut. The KB weight scales only the KB's share.
+#[test]
+fn kb_lanes_join_the_one_rank_fusion() {
+    use super::merge_fused;
+    use crate::retrieval::fusion::{fuse_rrf, FusedItem};
+    use crate::retrieval::router::PerRetrieverWeights;
+    use brain_index::{RankedItem, RankedItemId};
+    let mem = |n: u8| RankedItemId::Memory(brain_core::MemoryId::from_raw(u128::from(n)));
+    let list = |ids: &[u8]| -> Vec<RankedItem> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, n)| RankedItem {
+                id: mem(*n),
+                rank: i as u32 + 1,
+                score: 1.0,
+                snippet: None,
+            })
+            .collect()
+    };
+    let space = vec![
+        (Retriever::Semantic, list(&[1, 2, 3])),
+        (Retriever::Lexical, list(&[1, 2, 3])),
+    ];
+    let kb = vec![
+        (Retriever::Semantic, list(&[11, 12])),
+        (Retriever::Lexical, list(&[12, 11])),
+    ];
+    let w = PerRetrieverWeights::default();
+
+    let merged = merge_fused(fuse_rrf(&space, 60, &w), fuse_rrf(&kb, 60, &w));
+    let all: Vec<_> = space.iter().chain(&kb).cloned().collect();
+    let one = fuse_rrf(&all, 60, &w);
+    let order = |items: &[FusedItem]| items.iter().map(|f| f.id).collect::<Vec<_>>();
+    assert_eq!(order(&merged), order(&one));
+    // Rank 1 and rank 2 in both of the KB's lanes ties the space's rank 1 and
+    // 2 lane for lane, so the KB hits sit beside the space's, not after.
+    assert!(order(&merged)[..4].contains(&mem(11)) && order(&merged)[..4].contains(&mem(12)));
+
+    let half = PerRetrieverWeights {
+        semantic: 0.5,
+        lexical: 0.5,
+        graph: 0.5,
+        temporal: w.temporal,
+    };
+    let weighted = merge_fused(fuse_rrf(&space, 60, &w), fuse_rrf(&kb, 60, &half));
+    let score = |items: &[FusedItem], id| items.iter().find(|f| f.id == id).unwrap().fused_score;
+    assert!((score(&weighted, mem(11)) * 2.0 - score(&merged, mem(11))).abs() < 1e-12);
+    assert_eq!(score(&weighted, mem(1)), score(&merged, mem(1)));
+    assert_eq!(order(&weighted)[..3], [mem(1), mem(2), mem(3)]);
 }

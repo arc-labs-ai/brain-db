@@ -372,6 +372,7 @@ fn build_executor_context(
         // QUERY_TRACE prepares the asymmetric query vector before execution;
         // a missing vector leaves the semantic lane explicitly skipped.
         semantic_query,
+        kb: None,
     })
 }
 

@@ -223,6 +223,7 @@ async fn recall_ids_as(
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(req)).await;
     assert_eq!(

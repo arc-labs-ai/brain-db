@@ -123,6 +123,17 @@ async fn encode(fix: &Fixture, who: RequestCaller, id: u8, text: &str) -> Result
 }
 
 async fn recall(fix: &Fixture, cue: &str, include_kb: bool) -> Vec<u128> {
+    recall_weighted(fix, cue, include_kb, None)
+        .await
+        .expect("recall")
+}
+
+async fn recall_weighted(
+    fix: &Fixture,
+    cue: &str,
+    include_kb: bool,
+    kb_weight: Option<f32>,
+) -> Result<Vec<u128>, OpError> {
     let req = RecallRequest {
         scope: Default::default(),
         trace: false,
@@ -145,15 +156,69 @@ async fn recall(fix: &Fixture, cue: &str, include_kb: bool) -> Vec<u128> {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb,
+        kb_weight,
     };
-    let outcome = dispatch(RequestBody::Recall(req), member(), &fix.ctx)
-        .await
-        .expect("recall");
+    let outcome = dispatch(RequestBody::Recall(req), member(), &fix.ctx).await?;
     let frame: RecallResponseFrame = match single_body(outcome) {
         ResponseBody::Recall(r) => r,
         other => panic!("expected Recall, got {other:?}"),
     };
-    frame.memories.iter().map(|m| m.memory_id).collect()
+    Ok(frame.memories.iter().map(|m| m.memory_id).collect())
+}
+
+/// The KB's weight in the one fusion moves its hits in both directions
+/// (§5): zero probes nothing from the KB, a heavy weight puts a KB hit ahead
+/// of the space's own, and a weight that is not a finite non-negative number
+/// is refused.
+#[test]
+fn the_kb_weight_moves_kb_hits_in_both_directions() {
+    run_in_glommio(|| async {
+        let mut fix = build_fixture();
+        let kb = encode(&fix, curator(), 5, "garden watering schedule for summer")
+            .await
+            .unwrap();
+        let own = encode(
+            &fix,
+            member(),
+            6,
+            "garden watering schedule for summer garden watering",
+        )
+        .await
+        .unwrap();
+        fix.reindex_lexical();
+        let cue = "garden watering schedule";
+
+        let off = recall_weighted(&fix, cue, true, Some(0.0)).await.unwrap();
+        assert!(off.contains(&own) && !off.contains(&kb), "{off:?}");
+
+        let heavy = recall_weighted(&fix, cue, true, Some(50.0)).await.unwrap();
+        assert_eq!(
+            heavy.first(),
+            Some(&kb),
+            "a heavy KB weight leads: {heavy:?}"
+        );
+
+        let light = recall_weighted(&fix, cue, true, Some(0.01)).await.unwrap();
+        assert_eq!(
+            light.first(),
+            Some(&own),
+            "a light KB weight trails: {light:?}"
+        );
+        assert!(
+            light.contains(&kb),
+            "a light weight still admits the KB: {light:?}"
+        );
+
+        for bad in [-1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                matches!(
+                    recall_weighted(&fix, cue, true, Some(bad)).await,
+                    Err(OpError::InvalidRequest(_))
+                ),
+                "kb_weight {bad} refused"
+            );
+        }
+    })
 }
 
 /// A space's read sees the KB only when it asks, and then sees both.

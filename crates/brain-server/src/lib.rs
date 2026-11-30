@@ -850,6 +850,14 @@ mod linux_main {
                 }),
             );
 
+            // §9a phase 2 completes without waiting for an operator.
+            let _phase2_driver = crate::admin::handlers::erasure::spawn_phase2_driver(
+                admin_state.clone(),
+                signal.clone(),
+                // A pass a minute: phase 2 is held to a deadline in hours.
+                std::time::Duration::from_secs(60),
+            );
+
             let public = crate::admin::AdminServer::public(
                 cfg.server.metrics_addr,
                 admin_state.clone(),

@@ -795,6 +795,7 @@ mod tests {
             }),
             claims_cursor: Vec::new(),
             include_kb: false,
+            kb_weight: None,
         }));
     }
 
@@ -1260,6 +1261,7 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             include_kb: false,
+            kb_weight: None,
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 

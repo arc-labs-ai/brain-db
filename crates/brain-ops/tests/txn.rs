@@ -179,6 +179,7 @@ fn recall_req(cue: &str, max_results: u32, txn: Option<[u8; 16]>) -> RecallReque
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     }
 }
 

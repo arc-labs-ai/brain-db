@@ -181,6 +181,7 @@ fn recall_request(cue: &str, scope: RecallScopeWire) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     }
 }
 

@@ -131,6 +131,7 @@ fn main() {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     send(
         &mut stream,

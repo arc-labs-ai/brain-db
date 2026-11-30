@@ -1222,6 +1222,7 @@ fn corpus() -> Vec<Case> {
         }),
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     cases.push(req_case(
         "req_recall",
@@ -1254,6 +1255,7 @@ fn corpus() -> Vec<Case> {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     cases.push(req_case(
         "req_recall_act_as",

@@ -183,6 +183,62 @@ impl SubjectEraser for StoreSubjectEraser {
         })
     }
 
+    fn phase2_outstanding(&self, limit: usize) -> Result<Vec<(String, u64)>, EraseError> {
+        use brain_metadata::erasure_receipt::ReceiptKind;
+        // (issued_at, namespace, seq) of every phase 1 with no completion.
+        let mut found: Vec<(u64, String, u64)> = Vec::new();
+        let mut receipts = self.receipts.lock();
+        for shard in self.shards.iter() {
+            let Some(stores) = &shard.namespace_stores else {
+                continue;
+            };
+            for (id, meta) in stores.sweep_namespaces() {
+                let Some(dir) = meta.path().parent() else {
+                    continue;
+                };
+                let path = dir.join(ERASURE_RECEIPTS_FILE);
+                // A namespace that never erased has no chain; opening one
+                // would create it.
+                if !path.exists() {
+                    continue;
+                }
+                let name = {
+                    let rtxn = stores
+                        .shared()
+                        .read_txn()
+                        .map_err(|e| failed("namespace registry", e))?;
+                    match namespace_row(&rtxn, id).map_err(|e| failed("namespace registry", e))? {
+                        Some(row) => row.name,
+                        None => continue,
+                    }
+                };
+                let log = cached_log(&mut receipts, &path)?;
+                let (head, _) = log.head().map_err(|e| failed("receipt read", e))?;
+                for seq in 0..=head {
+                    let Some(signed) = log.get(seq).map_err(|e| failed("receipt read", e))? else {
+                        continue;
+                    };
+                    if !matches!(signed.receipt.kind, ReceiptKind::Phase1) {
+                        continue;
+                    }
+                    if log
+                        .completion_of(seq)
+                        .map_err(|e| failed("receipt read", e))?
+                        .is_none()
+                    {
+                        found.push((signed.receipt.issued_at_unix_ms, name.clone(), seq));
+                    }
+                }
+            }
+        }
+        found.sort();
+        Ok(found
+            .into_iter()
+            .take(limit)
+            .map(|(_, name, seq)| (name, seq))
+            .collect())
+    }
+
     fn spaces_holding(
         &self,
         namespace: &str,

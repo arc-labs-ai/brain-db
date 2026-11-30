@@ -158,27 +158,20 @@ pub async fn handle_recall(
     // the same resolution as single-space RECALL: `gather_recall` produces a
     // candidate pool, `resolve_gathered` resolves one.
     let gathered = gather_recall(&req, ctx).await?;
-    let mut frame = resolve_gathered(gathered, &req, ctx, recall_started)?;
-    // §5: the KB is a second scope probed beside the space, and the two are
-    // fused by RANK — scores from two scopes are not comparable. The KB's own
-    // read runs as the KB (every key in the namespace may read it), and a
-    // caller already bound to the KB has nothing to add.
-    if req.include_kb && ctx.executor.caller_space != brain_core::SpaceId::KB {
-        let mut kb_ctx = ctx.clone();
-        kb_ctx.executor = kb_ctx
-            .executor
-            .clone()
-            .with_caller_space(brain_core::SpaceId::KB)
-            .with_caller_space_string(String::new());
-        let kb_gathered = gather_recall(&req, &kb_ctx).await?;
-        let kb_frame = resolve_gathered(kb_gathered, &req, &kb_ctx, recall_started)?;
-        frame.memories =
-            merge_recall_pools(vec![std::mem::take(&mut frame.memories), kb_frame.memories]);
-        frame.memories.truncate((req.max_results as usize).max(1));
-        frame.evidence_complete &= kb_frame.evidence_complete;
-        frame.cumulative_count = u32::try_from(frame.memories.len()).unwrap_or(u32::MAX);
-    }
-    Ok(frame)
+    resolve_gathered(gathered, &req, ctx, recall_started)
+}
+
+/// Whether this read probes the namespace knowledge base beside the caller's
+/// space (§5), and at what weight: asked for with `include_kb`, weighed above
+/// zero, and not already the KB's own read. A namespace-wide read already
+/// covers the KB as one of the namespace's spaces.
+fn kb_weight(req: &RecallRequest, ctx: &OpsContext) -> Option<f32> {
+    let weight = req.kb_weight.unwrap_or(1.0);
+    (req.include_kb
+        && weight > 0.0
+        && ctx.executor.caller_space != brain_core::SpaceId::KB
+        && matches!(recall_scope_mode(req), brain_metadata::ScopeMode::Space))
+    .then_some(weight)
 }
 
 /// The raw candidate pool a single shard produced for a recall.
@@ -338,6 +331,13 @@ fn normalize_recall_request(req: &mut RecallRequest) -> Result<(), OpError> {
     // caller's mistake instead of answering a question they did not ask.
     validate_probability("confidence_threshold", req.confidence_threshold)?;
     validate_probability("salience_floor", req.salience_floor)?;
+    if let Some(weight) = req.kb_weight {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(OpError::InvalidRequest(format!(
+                "recall: kb_weight {weight} must be a finite weight >= 0"
+            )));
+        }
+    }
 
     // A declared shape is honoured, refused, or displaced with the state
     // named — never approximated (I10). This handler resolves no declared
@@ -1006,6 +1006,16 @@ async fn retrieve_memories(
         cross_encoder: ctx.cross_encoder.as_arc().cloned(),
         space_vectors: ctx.executor.space_vectors.clone(),
         semantic_query: query_vec.map(|v| SemanticQuery::Vector(Box::new(v))),
+        kb: match kb_weight(req, ctx) {
+            Some(weight) => Some(brain_planner::retrieval::executor::KbScope {
+                store: ctx
+                    .executor
+                    .stores
+                    .space(ctx.executor.caller_namespace, brain_core::SpaceId::KB)?,
+                weight,
+            }),
+            None => None,
+        },
     };
     // The statement corpus (statement pool + statements.tantivy) is ALWAYS
     // searched — it is a cue-driven lane like memory semantic/lexical (it
@@ -2130,11 +2140,18 @@ fn project_memory_results(
         // dropped. This projector is what makes that widening safe.
         let caller_scope =
             brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-        if !caller_scope.admits(
-            row.namespace_id,
-            &row.space_id_bytes,
-            recall_scope_mode(req),
-        ) {
+        // The knowledge base of the caller's own namespace is inside a read
+        // that asked for it (§1: every key in the namespace may read it).
+        let kb_row = kb_weight(req, ctx).is_some()
+            && row.namespace_id == ctx.executor.caller_namespace.raw()
+            && row.space_id_bytes == <[u8; 16]>::from(brain_core::SpaceId::KB);
+        if !kb_row
+            && !caller_scope.admits(
+                row.namespace_id,
+                &row.space_id_bytes,
+                recall_scope_mode(req),
+            )
+        {
             // Rows outside the caller's scope are not their missing evidence;
             // the gap list must not disclose their ids.
             continue;
@@ -2342,6 +2359,14 @@ fn recall_spaces(
     let caller: [u8; 16] = ctx.executor.caller_space.into();
     let caller_ord = ctx.executor.stores.space_ord(namespace, caller)?;
     let mut spaces = vec![(caller_ord, caller, ctx.executor.tenant_store()?)];
+    if kb_weight(req, ctx).is_some() {
+        let kb: [u8; 16] = brain_core::SpaceId::KB.into();
+        spaces.push((
+            brain_storage::layout::KB_SPACE_ORD,
+            kb,
+            ctx.executor.stores.space(namespace, kb)?,
+        ));
+    }
     if matches!(recall_scope_mode(req), brain_metadata::ScopeMode::Namespace) {
         let ordinals = ctx
             .executor
@@ -2944,6 +2969,7 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             include_kb: false,
+            kb_weight: None,
         }
     }
 

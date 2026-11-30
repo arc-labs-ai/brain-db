@@ -161,6 +161,14 @@ pub trait SubjectEraser: Send + Sync {
         namespace: &str,
         completes_seq: u64,
     ) -> Result<Phase2Target, EraseError>;
+
+    /// Phase 1 receipts with no completion yet, as `(namespace, seq)`,
+    /// oldest first and at most `limit` of them: what the phase 2 driver
+    /// completes without an operator.
+    ///
+    /// # Errors
+    /// [`EraseError::Failed`] when a registry or receipt chain cannot be read.
+    fn phase2_outstanding(&self, limit: usize) -> Result<Vec<(String, u64)>, EraseError>;
 }
 
 /// See [`SubjectEraser::phase2_target`].
@@ -511,56 +519,33 @@ pub async fn phase2(
             "invalid JSON body: expected namespace and completes_seq\n",
         ));
     };
-    let target = match eraser.phase2_target(&parsed.namespace, parsed.completes_seq) {
-        Ok(target) => target,
-        Err(EraseError::UnknownNamespace) => {
+    let shards = state.shards.clone();
+    let drop = move |shard: usize, namespace: brain_core::NamespaceId, space: [u8; 16]| {
+        let shards = shards.clone();
+        Box::pin(async move {
+            match shards.get(shard) {
+                Some(handle) => handle
+                    .drop_space_derived(namespace, space)
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("the namespace's shard is not running".to_owned()),
+            }
+        }) as DropFuture
+    };
+    let signed = match complete_phase2(eraser, &drop, &parsed.namespace, parsed.completes_seq).await
+    {
+        Ok(signed) => signed,
+        Err(Phase2Failure::UnknownNamespace) => {
             return Ok(text_response(StatusCode::NOT_FOUND, "unknown namespace\n"))
         }
-        Err(e) => return Ok(text_response(StatusCode::CONFLICT, &format!("{e}\n"))),
-    };
-    let signed = if let Some(done) = target.completed {
-        done
-    } else {
-        let Some(shard) = state.shards.get(target.shard_index) else {
+        Err(Phase2Failure::Refused(e)) => {
+            return Ok(text_response(StatusCode::CONFLICT, &format!("{e}\n")))
+        }
+        Err(Phase2Failure::Failed(message)) => {
             return Ok(text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the namespace's shard is not running\n",
-            ));
-        };
-        for space in &target.phase1.spaces {
-            if let Err(e) = shard.drop_space_derived(target.namespace_id, *space).await {
-                return Ok(text_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!(
-                        "space {}: derived structures not dropped: {e}\n",
-                        hex32(space)
-                    ),
-                ));
-            }
-        }
-        let draft = ReceiptDraft {
-            kind: ReceiptKind::Phase2Completion {
-                completes_seq: parsed.completes_seq,
-            },
-            namespace: parsed.namespace.clone(),
-            subject_bytes: target.phase1.subject_bytes,
-            spaces: target.phase1.spaces.clone(),
-            destroyed_key_ids: Vec::new(),
-            destruction_seqs: Vec::new(),
-            counts: ErasureCounts::default(),
-            issued_at_unix_ms: now_unix_ms(),
-            phase2_deadline_unix_ms: target.phase1.phase2_deadline_unix_ms,
-            endpoints: Vec::new(),
-            endpoints_stated: false,
-        };
-        match eraser.emit_receipt(&parsed.namespace, draft) {
-            Ok(signed) => signed,
-            Err(e) => {
-                return Ok(text_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("derived structures dropped; the completion was not recorded: {e}\n"),
-                ))
-            }
+                &format!("{message}\n"),
+            ))
         }
     };
     let body = serde_json::json!({
@@ -571,6 +556,133 @@ pub async fn phase2(
         "receipt": signed.receipt.render(),
     });
     Ok(json_response(StatusCode::OK, format!("{body}\n")))
+}
+
+/// What dropping one space's derived structures returns.
+pub type DropFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// Why phase 2 of one receipt did not complete.
+#[derive(Debug)]
+pub enum Phase2Failure {
+    UnknownNamespace,
+    /// The receipt is not one phase 2 can complete.
+    Refused(EraseError),
+    Failed(String),
+}
+
+/// §9a phase 2 for one phase 1 receipt, shared by the admin route and the
+/// background driver: every space the receipt reached has its derived
+/// structures dropped through `drop` (shard index, namespace, space), and
+/// only then is the completion appended, so it claims nothing that has not
+/// happened. A receipt already completed answers with its completion.
+///
+/// # Errors
+/// See [`Phase2Failure`].
+pub async fn complete_phase2(
+    eraser: &dyn SubjectEraser,
+    drop: &(dyn Fn(usize, brain_core::NamespaceId, [u8; 16]) -> DropFuture + Sync),
+    namespace: &str,
+    completes_seq: u64,
+) -> Result<SignedReceipt, Phase2Failure> {
+    let target = match eraser.phase2_target(namespace, completes_seq) {
+        Ok(target) => target,
+        Err(EraseError::UnknownNamespace) => return Err(Phase2Failure::UnknownNamespace),
+        Err(e) => return Err(Phase2Failure::Refused(e)),
+    };
+    if let Some(done) = target.completed {
+        return Ok(done);
+    }
+    for space in &target.phase1.spaces {
+        drop(target.shard_index, target.namespace_id, *space)
+            .await
+            .map_err(|e| {
+                Phase2Failure::Failed(format!(
+                    "space {}: derived structures not dropped: {e}",
+                    hex32(space)
+                ))
+            })?;
+    }
+    let draft = ReceiptDraft {
+        kind: ReceiptKind::Phase2Completion { completes_seq },
+        namespace: namespace.to_owned(),
+        subject_bytes: target.phase1.subject_bytes,
+        spaces: target.phase1.spaces.clone(),
+        destroyed_key_ids: Vec::new(),
+        destruction_seqs: Vec::new(),
+        counts: ErasureCounts::default(),
+        issued_at_unix_ms: now_unix_ms(),
+        phase2_deadline_unix_ms: target.phase1.phase2_deadline_unix_ms,
+        endpoints: Vec::new(),
+        endpoints_stated: false,
+    };
+    eraser.emit_receipt(namespace, draft).map_err(|e| {
+        Phase2Failure::Failed(format!(
+            "derived structures dropped; the completion was not recorded: {e}"
+        ))
+    })
+}
+
+/// Receipts one driver pass completes at most: a pass rebuilds the graphs of
+/// every space it reaches, so it stays bounded.
+const PHASE2_PER_PASS: usize = 8;
+
+/// One pass of the phase 2 driver: complete the oldest outstanding phase 1
+/// receipts, up to [`PHASE2_PER_PASS`]. Returns how many completed. A receipt
+/// that fails is logged and left for the next pass.
+pub async fn drive_phase2_once(
+    eraser: &dyn SubjectEraser,
+    drop: &(dyn Fn(usize, brain_core::NamespaceId, [u8; 16]) -> DropFuture + Sync),
+) -> usize {
+    let outstanding = match eraser.phase2_outstanding(PHASE2_PER_PASS) {
+        Ok(outstanding) => outstanding,
+        Err(e) => {
+            warn!(error = %e, "erasure phase 2 driver: outstanding receipts unreadable");
+            return 0;
+        }
+    };
+    let mut completed = 0;
+    for (namespace, seq) in outstanding {
+        match complete_phase2(eraser, drop, &namespace, seq).await {
+            Ok(_) => completed += 1,
+            Err(e) => warn!(%namespace, seq, error = ?e, "erasure phase 2 driver: not completed"),
+        }
+    }
+    completed
+}
+
+/// Run the phase 2 driver every `every` until shutdown, so a phase 1
+/// receipt's completion does not wait for an operator.
+pub fn spawn_phase2_driver(
+    state: Arc<AdminState>,
+    mut signal: crate::connection::ShutdownSignal,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(eraser) = state.subject_eraser.clone() else {
+            return;
+        };
+        let shards = state.shards.clone();
+        let drop = move |shard: usize, namespace: brain_core::NamespaceId, space: [u8; 16]| {
+            let shards = shards.clone();
+            Box::pin(async move {
+                match shards.get(shard) {
+                    Some(handle) => handle
+                        .drop_space_derived(namespace, space)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("the namespace's shard is not running".to_owned()),
+                }
+            }) as DropFuture
+        };
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(every) => {}
+                () = signal.recv() => return,
+            }
+            drive_phase2_once(eraser.as_ref(), &drop).await;
+        }
+    })
 }
 
 /// `GET /v1/legal-holds?namespace=&space=` — every hold in one space,
@@ -837,6 +949,142 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A receipt chain in memory: one phase 1 receipt, completed when its
+    /// completion is emitted.
+    struct OneReceipt {
+        phase1: brain_metadata::erasure_receipt::ErasureReceipt,
+        completion: parking_lot::Mutex<Option<SignedReceipt>>,
+    }
+
+    impl SubjectEraser for OneReceipt {
+        fn spaces_holding(&self, _: &str, _: SubjectId) -> Result<Vec<[u8; 16]>, EraseError> {
+            unreachable!()
+        }
+        fn holds_covering(
+            &self,
+            _: &str,
+            _: [u8; 16],
+            _: SubjectId,
+        ) -> Result<Vec<LegalHold>, EraseError> {
+            unreachable!()
+        }
+        fn phase1(
+            &self,
+            _: &str,
+            _: [u8; 16],
+            _: SubjectId,
+            _: u64,
+        ) -> Result<Phase1Report, EraseError> {
+            unreachable!()
+        }
+        fn phase1_live_store(
+            &self,
+            _: &str,
+            _: [u8; 16],
+            _: SubjectId,
+        ) -> Result<LiveStoreReport, EraseError> {
+            unreachable!()
+        }
+        fn emit_receipt(&self, _: &str, draft: ReceiptDraft) -> Result<SignedReceipt, EraseError> {
+            let mut receipt = self.phase1.clone();
+            receipt.seq = self.phase1.seq + 1;
+            receipt.kind = draft.kind;
+            let signed = SignedReceipt {
+                receipt,
+                signature: [0; brain_crypto::SIGNATURE_LEN],
+            };
+            *self.completion.lock() = Some(signed.clone());
+            Ok(signed)
+        }
+        fn hold_set(
+            &self,
+            _: &str,
+            _: [u8; 16],
+            _: HoldScope,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<bool, EraseError> {
+            unreachable!()
+        }
+        fn hold_release(&self, _: &str, _: [u8; 16], _: HoldScope) -> Result<bool, EraseError> {
+            unreachable!()
+        }
+        fn holds_in_space(&self, _: &str, _: [u8; 16]) -> Result<Vec<LegalHold>, EraseError> {
+            unreachable!()
+        }
+        fn phase2_target(&self, _: &str, completes_seq: u64) -> Result<Phase2Target, EraseError> {
+            assert_eq!(completes_seq, self.phase1.seq);
+            Ok(Phase2Target {
+                shard_index: 0,
+                namespace_id: brain_core::NamespaceId::from(1),
+                phase1: self.phase1.clone(),
+                completed: self.completion.lock().clone(),
+            })
+        }
+        fn phase2_outstanding(&self, _: usize) -> Result<Vec<(String, u64)>, EraseError> {
+            Ok(if self.completion.lock().is_some() {
+                Vec::new()
+            } else {
+                vec![("acme".into(), self.phase1.seq)]
+            })
+        }
+    }
+
+    /// The driver completes an outstanding phase 1 receipt with no operator:
+    /// every space it reached is dropped first, then the completion is
+    /// recorded, and a completed receipt is not driven again.
+    #[test]
+    fn the_phase2_driver_completes_an_outstanding_receipt_without_an_operator() {
+        let eraser = OneReceipt {
+            phase1: brain_metadata::erasure_receipt::ErasureReceipt {
+                seq: 7,
+                prev: [0; 32],
+                kind: ReceiptKind::Phase1,
+                namespace: "acme".into(),
+                subject_bytes: [9; 16],
+                spaces: vec![[1; 16], [2; 16]],
+                destroyed_key_ids: Vec::new(),
+                destruction_seqs: Vec::new(),
+                counts: ErasureCounts::default(),
+                issued_at_unix_ms: 0,
+                phase2_deadline_unix_ms: 0,
+                not_reached_count: 0,
+                not_reached_digest: [0; 32],
+                endpoints: Vec::new(),
+                endpoints_stated: false,
+                verifier: [0; 32],
+            },
+            completion: parking_lot::Mutex::new(None),
+        };
+        let dropped: Arc<parking_lot::Mutex<Vec<[u8; 16]>>> = Arc::default();
+        let seen = dropped.clone();
+        let drop = move |_: usize, _: brain_core::NamespaceId, space: [u8; 16]| {
+            seen.lock().push(space);
+            Box::pin(async { Ok(()) }) as DropFuture
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(drive_phase2_once(&eraser, &drop)), 1);
+        assert_eq!(*dropped.lock(), vec![[1; 16], [2; 16]]);
+        let completion = eraser
+            .completion
+            .lock()
+            .clone()
+            .expect("completion recorded");
+        assert_eq!(
+            completion.receipt.kind,
+            ReceiptKind::Phase2Completion { completes_seq: 7 }
+        );
+        assert_eq!(rt.block_on(drive_phase2_once(&eraser, &drop)), 0);
+        assert_eq!(
+            dropped.lock().len(),
+            2,
+            "a completed receipt is not driven again"
+        );
+    }
     #[test]
     fn a_hold_view_names_the_scope_the_setter_and_the_instant() {
         let h = LegalHold {

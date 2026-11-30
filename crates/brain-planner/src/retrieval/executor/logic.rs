@@ -51,7 +51,7 @@ use crate::retrieval::planner::{
     PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N,
 };
 use crate::retrieval::rerank::{rerank_top_n, RerankCandidate, RERANK_TOP_N};
-use crate::retrieval::router::{GraphAnchorMode, QueryRequest, Retriever};
+use crate::retrieval::router::{GraphAnchorMode, PerRetrieverWeights, QueryRequest, Retriever};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -112,23 +112,47 @@ pub struct RetrievalExecutorContext {
     /// A query vector prepared by an async caller. Supplying it keeps the
     /// synchronous retriever trait free of model work on the shard reactor.
     pub semantic_query: Option<SemanticQuery>,
+    /// The namespace knowledge base, probed beside the caller's space (§5):
+    /// every lane runs once more against it and its lists join the same
+    /// rank fusion. `None` reads the caller's scope alone.
+    pub kb: Option<KbScope>,
+}
+
+/// The knowledge-base scope of a read: the KB's store and how much its lanes
+/// count in the fusion relative to the space's.
+#[derive(Clone)]
+pub struct KbScope {
+    pub store: Arc<MetadataDb>,
+    /// Multiplies every KB lane's rank contribution. Positive; a read that
+    /// weighs the KB at zero carries no `KbScope` at all.
+    pub weight: f32,
 }
 
 impl RetrievalExecutorContext {
     /// The stores this read covers, the caller's own first.
     #[must_use]
     pub fn read_stores(&self) -> Vec<&MetadataDb> {
-        if self.stores.is_empty() {
-            return vec![self.metadata.as_ref()];
-        }
         let mut stores: Vec<&MetadataDb> = vec![self.metadata.as_ref()];
         stores.extend(
             self.stores
                 .iter()
+                .chain(self.kb.iter().map(|kb| &kb.store))
                 .filter(|s| !Arc::ptr_eq(s, &self.metadata))
                 .map(AsRef::as_ref),
         );
         stores
+    }
+
+    /// Whether a row owned by `(namespace_id, space)` is inside this read:
+    /// the caller's scope, or — when the read includes it — the namespace
+    /// knowledge base of the caller's own namespace.
+    #[must_use]
+    pub fn admits_row(&self, namespace_id: u32, space: &[u8; 16]) -> bool {
+        self.caller_scope()
+            .admits(namespace_id, space, self.scope_mode)
+            || (self.kb.is_some()
+                && namespace_id == self.caller_namespace
+                && *space == <[u8; 16]>::from(brain_core::SpaceId::KB))
     }
 
     /// The caller's `(namespace, space)` scope — the unconditional
@@ -675,6 +699,20 @@ async fn execute_once(
     };
 
     let mut fused = fuse_rrf(&outputs, fusion_k, &plan.fusion.weights);
+    // The knowledge base's lanes join the same fusion (§5): each lane's KB
+    // list is ranked on its own and contributes by rank, scaled by the KB
+    // weight, so a KB hit competes lane by lane before any top-K cut.
+    if let Some(kb) = &ctx.kb {
+        let kb_outputs = kb_lane_outputs(plan, request, ctx, kb, include_statements);
+        let w = &plan.fusion.weights;
+        let scaled = PerRetrieverWeights {
+            semantic: w.semantic * kb.weight,
+            lexical: w.lexical * kb.weight,
+            graph: w.graph * kb.weight,
+            temporal: w.temporal,
+        };
+        fused = merge_fused(fused, fuse_rrf(&kb_outputs, fusion_k, &scaled));
+    }
     // Correct derived-lexical provenance before anything downstream (trace,
     // filter, rerank, and the caller's corroboration/abstention) consumes it.
     // Edits only `contributing` (the lane tags); `fused_score` is untouched, so
@@ -1033,7 +1071,6 @@ fn fetch_texts_in(
     let memories = rtxn
         .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
         .map_err(|e| format!("rerank open MEMORIES_TABLE: {e}"))?;
-    let caller_scope = ctx.caller_scope();
 
     let mut out: Vec<RerankCandidate> = Vec::with_capacity(ids.len());
     for id in ids {
@@ -1041,9 +1078,7 @@ fn fetch_texts_in(
             .get(&id.to_be_bytes())
             .map_err(|e| format!("rerank MEMORIES_TABLE get: {e}"))?
             .map(|g| g.value())
-            .filter(|row| {
-                caller_scope.admits(row.namespace_id, &row.space_id_bytes, ctx.scope_mode)
-            })
+            .filter(|row| ctx.admits_row(row.namespace_id, &row.space_id_bytes))
         else {
             continue;
         };
@@ -1125,6 +1160,76 @@ fn apply_diversity(items: &mut Vec<FusedItem>, ctx: &RetrievalExecutorContext) {
 enum RetrieverInvocationError {
     Skipped(&'static str),
     Failure(String),
+}
+
+/// Each planned lane run once more against the namespace knowledge base:
+/// the same plan with its space wall moved to the KB, under a context whose
+/// caller space is the KB. A lane that fails or skips contributes nothing,
+/// exactly as on the space side.
+fn kb_lane_outputs(
+    plan: &QueryPlan,
+    request: &QueryRequest,
+    ctx: &RetrievalExecutorContext,
+    kb: &KbScope,
+    include_statements: bool,
+) -> Vec<(Retriever, Vec<RankedItem>)> {
+    let mut kb_ctx = ctx.clone();
+    kb_ctx.metadata = Arc::clone(&kb.store);
+    kb_ctx.stores = Vec::new();
+    kb_ctx.caller_space = brain_core::SpaceId::KB;
+    kb_ctx.scope_mode = brain_metadata::ScopeMode::Space;
+    kb_ctx.kb = None;
+    let mut kb_plan = plan.clone();
+    for planned in &mut kb_plan.retrievers {
+        planned.pre_filter.space_ids = vec![brain_core::SpaceId::KB];
+    }
+    // A graph lane seeded from semantic hits walks from the KB's own.
+    let kb_semantic = kb_plan
+        .retrievers
+        .iter()
+        .find(|r| r.retriever == Retriever::Semantic)
+        .and_then(|r| invoke_retriever(r, request, &kb_ctx, None, include_statements).ok());
+    kb_plan
+        .retrievers
+        .iter()
+        .filter_map(|planned| {
+            let items = if planned.retriever == Retriever::Semantic {
+                kb_semantic.clone()?
+            } else {
+                invoke_retriever(
+                    planned,
+                    request,
+                    &kb_ctx,
+                    kb_semantic.as_deref(),
+                    include_statements,
+                )
+                .ok()?
+            };
+            Some((planned.retriever, items))
+        })
+        .collect()
+}
+
+/// One fused list from two: the scores of an item both lists hold add, as
+/// RRF adds a lane's contributions, and the result is re-sorted.
+fn merge_fused(a: Vec<FusedItem>, b: Vec<FusedItem>) -> Vec<FusedItem> {
+    let mut by_id: std::collections::HashMap<RankedItemId, FusedItem> =
+        a.into_iter().map(|f| (f.id, f)).collect();
+    for item in b {
+        match by_id.entry(item.id) {
+            std::collections::hash_map::Entry::Occupied(mut found) => {
+                let found = found.get_mut();
+                found.fused_score += item.fused_score;
+                found.contributing.extend(item.contributing);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(item);
+            }
+        }
+    }
+    let mut out: Vec<FusedItem> = by_id.into_values().collect();
+    crate::retrieval::fusion::sort_by_fused_score(&mut out);
+    out
 }
 
 fn invoke_retriever(

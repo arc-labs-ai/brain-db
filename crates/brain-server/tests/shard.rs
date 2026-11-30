@@ -950,6 +950,7 @@ async fn a_namespace_wide_read_catches_a_deferred_space_up_without_activating_it
             resolved_cell: None,
             claims_cursor: Vec::new(),
             include_kb: false,
+            kb_weight: None,
         };
         h.recall_gather(req, caller, tracing::Span::none())
             .await

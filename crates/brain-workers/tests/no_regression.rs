@@ -127,6 +127,7 @@ async fn recall_one(ctx: &OpsContext, cue: &str) -> usize {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         include_kb: false,
+        kb_weight: None,
     };
     let outcome = dispatch(
         RequestBody::Recall(req),
