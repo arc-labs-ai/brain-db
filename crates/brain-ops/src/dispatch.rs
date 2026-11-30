@@ -331,11 +331,15 @@ pub async fn dispatch(
 
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    // Third gate: a read of the space's data finds the space resident, or is
+    // Third gate: an op on the space's data finds the space resident, or is
     // answered with the activation it started or the refusal (§8c).
-    if reads_space_data(&req) {
+    if let Some(read) = touches_space_data(&req) {
         if let Some(gate) = ctx.residency.as_ref() {
-            gate.admit_read(ctx.executor.caller_namespace, ctx.executor.caller_space)?;
+            gate.admit(
+                ctx.executor.caller_namespace,
+                ctx.executor.caller_space,
+                read,
+            )?;
         }
     }
     // Shorthand: one frame, wrap into DispatchOutcome::Single.
@@ -1071,15 +1075,25 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
     }
 }
 
-/// Whether `req` reads the caller's space's data, and so must find the space
-/// resident (§8c). The RECALL-capability ops, less the three that read no
-/// space's rows: a subscription, a schema read and a registry listing.
-fn reads_space_data(req: &RequestBody) -> bool {
-    matches!(
-        required_permission(req),
-        Some((bit, what)) if bit == perm_bits::RECALL
-            && !matches!(what, "SUBSCRIBE" | "SCHEMA_READ" | "REGISTRY_LIST")
-    )
+/// How `req` touches the caller's space's data: `Some(true)` for a read,
+/// `Some(false)` for a write, `None` when it touches no space's rows. Every
+/// op that touches them must find the space resident (§8c) — a write as much
+/// as a read, because an Inactive space has not been opened, recovered or
+/// (with lazy replay) replayed since boot. Only a read counts toward the
+/// space's recency: eviction follows recall, never writes.
+fn touches_space_data(req: &RequestBody) -> Option<bool> {
+    let (bit, what) = required_permission(req)?;
+    if matches!(
+        what,
+        "SUBSCRIBE" | "SCHEMA_READ" | "REGISTRY_LIST" | "REGISTRY_CREATE" | "REGISTRY_DELETE"
+    ) {
+        return None;
+    }
+    match bit {
+        perm_bits::RECALL => Some(true),
+        perm_bits::ENCODE | perm_bits::FORGET | perm_bits::LINK | perm_bits::RESOLVE => Some(false),
+        _ => None,
+    }
 }
 
 /// The capability bit `req` requires and its name; `None` for the

@@ -707,17 +707,58 @@ impl NamespaceStores {
         }
     }
 
-    /// Every space store of `namespace`, each with its ordinal.
+    /// Every space store of `namespace`, each with its ordinal — less the
+    /// Offloaded spaces, whose rows lie in their `archive/` and open only once
+    /// restored.
     pub fn namespace_spaces(
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<Vec<(brain_storage::SpaceOrd, SharedMetadataDb)>, brain_metadata::MetadataDbError>
     {
-        let ordinals = self.namespace(namespace)?.space_ordinals(namespace.raw())?;
-        ordinals
-            .into_iter()
-            .map(|(_, ord)| Ok((ord, self.space_at(namespace, ord)?)))
-            .collect()
+        self.spaces_where(namespace, |activity| {
+            activity != brain_metadata::tables::space::SpaceActivity::Offloaded
+        })
+    }
+
+    /// Every Active space store of `namespace`, each with its ordinal: what
+    /// boot recovers and what a background sweep visits. An Inactive space is
+    /// opened, recovered and swept when it is activated (§4b: boot and
+    /// background work are proportional to the active set, not the corpus).
+    pub fn active_namespace_spaces(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<Vec<(brain_storage::SpaceOrd, SharedMetadataDb)>, brain_metadata::MetadataDbError>
+    {
+        self.spaces_where(namespace, |activity| {
+            activity == brain_metadata::tables::space::SpaceActivity::Active
+        })
+    }
+
+    /// The space stores of `namespace` whose lifecycle state `keep` admits.
+    /// A space with no registry row is taken as Active: it was written before
+    /// any lifecycle was recorded for it, and has never been evicted.
+    fn spaces_where(
+        &self,
+        namespace: brain_core::NamespaceId,
+        keep: impl Fn(brain_metadata::tables::space::SpaceActivity) -> bool,
+    ) -> Result<Vec<(brain_storage::SpaceOrd, SharedMetadataDb)>, brain_metadata::MetadataDbError>
+    {
+        let meta = self.namespace(namespace)?;
+        let ordinals = meta.space_ordinals(namespace.raw())?;
+        let rtxn = meta.read_txn()?;
+        let mut out = Vec::with_capacity(ordinals.len());
+        for (space, ord) in ordinals {
+            let activity = brain_metadata::space_get(&rtxn, namespace.raw(), space)
+                .ok()
+                .flatten()
+                .map_or(brain_metadata::tables::space::SpaceActivity::Active, |m| {
+                    m.activity
+                });
+            if keep(activity) {
+                out.push((ord, self.space_at(namespace, ord)?));
+            }
+        }
+        Ok(out)
     }
 
     /// The stores a read scoped to `spaces` of `namespace` covers: those
@@ -793,7 +834,20 @@ impl NamespaceStores {
                     continue;
                 }
             };
+            let rtxn = meta.read_txn().ok();
             for (space, ord) in ordinals {
+                // Background work is proportional to the active set: an
+                // Inactive or Offloaded space is swept once it is activated.
+                let active = rtxn
+                    .as_ref()
+                    .and_then(|rtxn| brain_metadata::space_get(rtxn, namespace.raw(), space).ok())
+                    .flatten()
+                    .is_none_or(|m| {
+                        m.activity == brain_metadata::tables::space::SpaceActivity::Active
+                    });
+                if !active {
+                    continue;
+                }
                 match self.space_at(namespace, ord) {
                     Ok(store) => targets.push((namespace, space, store)),
                     Err(error) => {
@@ -1413,6 +1467,53 @@ mod namespace_stores_tests {
         );
         let id = brain_core::MemoryId::pack_in(1, 2, 9, 0);
         assert!(Arc::ptr_eq(&stores.memory_store(id).expect("by id"), &b));
+    }
+
+    /// Background sweeps visit Active spaces only, a namespace-wide read
+    /// covers every space but an Offloaded one, and boot's set is the Active
+    /// spaces: work is proportional to the active set (§4b).
+    #[test]
+    fn sweeps_visit_the_active_set_and_no_read_opens_an_offloaded_space() {
+        use brain_metadata::tables::space::{
+            space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE,
+        };
+        let (_dir, stores, _shared) = shard(&[1]);
+        let ns = NamespaceId::from(1u32);
+        let spaces = [
+            ([1u8; 16], SpaceActivity::Active),
+            ([2u8; 16], SpaceActivity::Inactive),
+            ([3u8; 16], SpaceActivity::Offloaded),
+        ];
+        for (space, activity) in spaces {
+            drop(stores.space(ns, space).expect("open"));
+            let meta = stores.namespace(ns).unwrap();
+            let wtxn = meta.write_txn().unwrap();
+            let mut row = SpaceMetadata::new(1, String::new(), None);
+            row.activity = activity;
+            wtxn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(&space_key(1, space), &row)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        stores
+            .archive_space(ns, [3u8; 16])
+            .expect("archive the offloaded space");
+
+        let swept: Vec<[u8; 16]> = stores
+            .sweep_spaces()
+            .into_iter()
+            .map(|(_, s, _)| s)
+            .collect();
+        assert_eq!(swept, vec![[1u8; 16]], "only the Active space is swept");
+        assert_eq!(stores.active_namespace_spaces(ns).unwrap().len(), 1);
+        assert_eq!(
+            stores
+                .namespace_spaces(ns)
+                .expect("an Offloaded space is skipped, not an error")
+                .len(),
+            2
+        );
     }
 
     /// An archived space does not open in place — that would create an

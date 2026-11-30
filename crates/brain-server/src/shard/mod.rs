@@ -3585,11 +3585,13 @@ pub fn spawn_shard(
     let lexical_dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(&dir);
     let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes_at(&dir);
     {
-        // Complete or refused: every namespace's rows must be reachable
-        // before any namespace's index is published, because a namespace
-        // whose store will not open would be published as holding nothing.
+        // Complete or refused over the Active spaces: every Active space's
+        // rows must be reachable before any index is published, because a
+        // store that will not open would be published as holding nothing.
+        // An Inactive space is recovered when it is activated, so boot costs
+        // the active set rather than the corpus (§4b).
         let sweep =
-            crate::shard::rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
+            crate::shard::rebuild::NamespaceSweep::active(&stores, &dir).map_err(|reason| {
                 ShardError::TantivyRecoveryFailed {
                     source: crate::shard::tantivy_recovery::RecoveryError::Stores(reason),
                 }
@@ -3801,6 +3803,8 @@ pub fn spawn_shard(
     // rebuild (`do_rebuild_tantivy`).
     let lexical_indexes_for_shard = lexical_indexes.clone();
     let tantivy_dir_for_closure = dir.clone();
+    let lexical_indexes_for_residency = lexical_indexes.clone();
+    let tantivy_dir_for_residency = dir.clone();
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     // WAL open/create runs *inside* the Glommio executor closure below —
@@ -4370,7 +4374,8 @@ pub fn spawn_shard(
                 executor_ctx.stores.clone(),
                 semantic_retriever_for_ops.clone(),
                 residency_limits,
-            ));
+            )
+            .with_lexical(lexical_indexes_for_residency, tantivy_dir_for_residency));
             let residency_for_worker: Arc<dyn brain_workers::ResidencySource> = residency.clone();
             let ops = Rc::new(
                 OpsContext::new(

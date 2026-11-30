@@ -59,6 +59,11 @@ pub struct ShardResidency {
     /// Counted in RAM so a read never pays a commit; the pass folds them
     /// into each space's recency pair.
     recalls: Mutex<HashMap<(u32, [u8; 16]), RecallCount>>,
+    /// The shard's keyword-index registry and the directory its spaces'
+    /// indexes live under. An activation recovers the space's indexes here:
+    /// boot recovers Active spaces only, so an Inactive space's are first
+    /// checked when it is activated.
+    lexical: Option<(Arc<brain_index::LexicalIndexes>, std::path::PathBuf)>,
 }
 
 impl ShardResidency {
@@ -73,7 +78,44 @@ impl ShardResidency {
             semantic,
             limits,
             recalls: Mutex::new(HashMap::new()),
+            lexical: None,
         }
+    }
+
+    /// Recover each activated space's keyword indexes in `indexes`, whose
+    /// directories live under `tantivy_dir`.
+    #[must_use]
+    pub fn with_lexical(
+        mut self,
+        indexes: Arc<brain_index::LexicalIndexes>,
+        tantivy_dir: std::path::PathBuf,
+    ) -> Self {
+        self.lexical = Some((indexes, tantivy_dir));
+        self
+    }
+
+    /// Open the space being activated and recover its keyword indexes: the
+    /// work boot skipped because the space was not Active then.
+    fn open_for_activation(&self, namespace: u32, space: [u8; 16]) -> Result<(), OpError> {
+        let namespace = NamespaceId::from(namespace);
+        let store = self
+            .stores
+            .space(namespace, space)
+            .map_err(|e| OpError::Internal(format!("activation: space store: {e}")))?;
+        let Some((indexes, dir)) = &self.lexical else {
+            return Ok(());
+        };
+        let ord = self
+            .stores
+            .space_ord(namespace, space)
+            .map_err(|e| OpError::Internal(format!("activation: space ordinal: {e}")))?;
+        let key = brain_index::LexicalKey {
+            namespace,
+            space_ord: ord,
+        };
+        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::new(dir);
+        crate::shard::tantivy_recovery::recover_tantivy_on_open(indexes, &dirs, &[(key, &store)])
+            .map_err(|e| OpError::Internal(format!("activation: keyword index recovery: {e}")))
     }
 
     /// Provision `namespace`'s budget from the configured limits when it has
@@ -130,6 +172,7 @@ impl ShardResidency {
                 }));
             }
         }
+        self.open_for_activation(namespace, space)?;
         match super::commit_activation(db, namespace, space, vectors, now) {
             Ok(estimate) => Ok(estimate),
             Err(ResidencyManagerError::BudgetExceeded {
@@ -216,7 +259,7 @@ impl ShardResidency {
 }
 
 impl ResidencyGate for ShardResidency {
-    fn admit_read(&self, namespace: NamespaceId, space: SpaceId) -> Result<(), OpError> {
+    fn admit(&self, namespace: NamespaceId, space: SpaceId, read: bool) -> Result<(), OpError> {
         let namespace = namespace.raw();
         let space: [u8; 16] = space.into();
         let db = self
@@ -235,6 +278,7 @@ impl ResidencyGate for ShardResidency {
             return Ok(());
         };
         match meta.activity {
+            SpaceActivity::Active if !read => Ok(()),
             SpaceActivity::Active => {
                 let mut recalls = self.recalls.lock();
                 let entry = recalls.entry((namespace, space)).or_insert((0, 0));
@@ -371,7 +415,7 @@ mod tests {
 
     fn read(f: &Fixture, space: [u8; 16]) -> Result<(), OpError> {
         f.gate
-            .admit_read(NamespaceId::from(NS), SpaceId::from(space))
+            .admit(NamespaceId::from(NS), SpaceId::from(space), true)
     }
 
     fn no_minimum() -> ResidencyLimits {
@@ -416,6 +460,30 @@ mod tests {
         }
         assert_eq!(activity(&f, [2; 16]), SpaceActivity::Active);
         read(&f, [2; 16]).unwrap();
+    }
+
+    /// A write passes the gate like a read: an Inactive space is activated
+    /// before anything is written to it. A write to an Active space does not
+    /// count as a recall — eviction follows recall, never writes.
+    #[test]
+    fn a_write_is_gated_but_never_counted_as_a_recall() {
+        let f = fixture(no_minimum());
+        seed(&f, [10; 16], SpaceActivity::Inactive, 1);
+        assert!(matches!(
+            f.gate
+                .admit(NamespaceId::from(NS), SpaceId::from([10; 16]), false),
+            Err(OpError::SpaceActivating { .. })
+        ));
+        assert_eq!(activity(&f, [10; 16]), SpaceActivity::Active);
+        f.gate
+            .admit(NamespaceId::from(NS), SpaceId::from([10; 16]), false)
+            .unwrap();
+        f.gate.pass(16).unwrap();
+        let db = ns_db(&f);
+        let row = residency_get(&db.read_txn().unwrap(), NS, [10; 16])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.recall_count, 0);
     }
 
     /// An Offloaded space is never activated by a read.

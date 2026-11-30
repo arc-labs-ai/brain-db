@@ -49,6 +49,26 @@ impl NamespaceSweep {
         stores: &NamespaceStores,
         shard_root: &std::path::Path,
     ) -> Result<Self, String> {
+        Self::collect(stores, shard_root, false)
+    }
+
+    /// As [`Self::complete`], over Active spaces only: what boot recovers.
+    /// An Inactive space's derived indexes are recovered when it is activated.
+    ///
+    /// # Errors
+    /// As [`Self::complete`].
+    pub(crate) fn active(
+        stores: &NamespaceStores,
+        shard_root: &std::path::Path,
+    ) -> Result<Self, String> {
+        Self::collect(stores, shard_root, true)
+    }
+
+    fn collect(
+        stores: &NamespaceStores,
+        shard_root: &std::path::Path,
+        active_only: bool,
+    ) -> Result<Self, String> {
         let ns_root = brain_storage::ShardPaths::at(shard_root).ns_root();
         let mut ids: Vec<u32> = match std::fs::read_dir(&ns_root) {
             Ok(entries) => entries
@@ -82,7 +102,12 @@ impl NamespaceSweep {
                      derived index that would report its rows as absent"
                 )
             };
-            for (ord, store) in stores.namespace_spaces(namespace).map_err(refused)? {
+            let spaces = if active_only {
+                stores.active_namespace_spaces(namespace)
+            } else {
+                stores.namespace_spaces(namespace)
+            };
+            for (ord, store) in spaces.map_err(refused)? {
                 stores_opened.push(Arc::clone(&store));
                 spaces_opened.push((brain_index::LexicalKey::new(namespace, ord), store));
             }
