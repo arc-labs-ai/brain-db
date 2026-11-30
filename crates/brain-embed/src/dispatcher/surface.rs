@@ -72,6 +72,19 @@ pub trait Dispatcher: Send + Sync {
     /// `embed_query`.
     fn query_prefix(&self) -> &str;
 
+    /// Whether one surface text embeds to the SAME vector as a query and as
+    /// a passage.
+    ///
+    /// False unless a provider states otherwise, which is the answer that is
+    /// always safe to act on: a caller holding one side may use it as the
+    /// other only when this is true. A provider that marks its query side at
+    /// all answers false — including one that marks it by a request field
+    /// rather than by [`Self::query_prefix`], so an empty prefix does not
+    /// imply this and must not be read as implying it.
+    fn query_is_symmetric(&self) -> bool {
+        false
+    }
+
     /// Embed a *query* (lookup vector). Returns a 1024-dim L2-normalised
     /// vector carrying this provider's [`Self::query_prefix`]. Use this
     /// for RECALL / PLAN / REASON cues and the retrieval
