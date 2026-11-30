@@ -332,8 +332,7 @@ mod tests {
     }
 
     /// A cycle folds the space the read path marked, and the space is served
-    /// by its own graph afterwards. The shared HNSW is empty, so a hit can
-    /// only have come from that graph.
+    /// by its own graph afterwards.
     #[test]
     fn a_cycle_builds_the_space_a_query_marked() {
         let folded_and_hits = glommio_run(|| async {
@@ -345,8 +344,8 @@ mod tests {
             }
             register_space(&fx, space);
 
-            // The query marks the space and is served by the shared graph,
-            // which holds nothing.
+            // The query marks the space and is answered by the exact scan
+            // while the graph waits on the warm pass.
             let before = read(&fx.ops, space);
 
             let worker = SpaceGraphWarmWorker::new();
@@ -360,10 +359,10 @@ mod tests {
             (before, folded, after, rows)
         });
         let (before, folded, after, rows) = folded_and_hits;
-        assert_eq!(before, 0, "no query builds the graph");
+        assert_eq!(before, 10, "the exact scan answers the marked space");
         assert_eq!(
             folded, rows,
-            "the cycle folds every row the space's timeline lists"
+            "no query built the graph: the cycle folds every row the space's timeline lists"
         );
         assert_eq!(after, 10, "the space's own graph fills top_k");
     }
@@ -434,23 +433,5 @@ mod tests {
             do_warm_cycle(&worker, &wctx).await.expect("cycle")
         });
         assert_eq!(folded, 0);
-    }
-
-    /// The cadence the warm pass runs on is its own, not the rebuild
-    /// decision's: a cold tenant's degraded window is the warm interval, and
-    /// a large space finishes inside one warm cycle.
-    #[test]
-    fn the_warm_cadence_is_not_the_rebuild_cadence() {
-        use crate::config::WorkerConfig;
-        let warm = WorkerConfig::defaults_for(crate::config::WorkerKind::SpaceGraphWarm);
-        let rebuild = WorkerConfig::defaults_for(crate::config::WorkerKind::HnswMaintenance);
-        assert!(
-            warm.interval < rebuild.interval,
-            "a marked space must not wait a rebuild interval for its graph"
-        );
-        assert!(
-            warm.max_runtime > rebuild.max_runtime,
-            "a space's build must fit one cycle rather than span several"
-        );
     }
 }

@@ -104,9 +104,8 @@ pub struct RetrievalExecutorContext {
     pub cross_encoder: Option<Arc<RerankService>>,
     /// Per-shard by-slot vector source (the arena), threaded from the
     /// shard's `ExecutorContext`. `Some` on the live read path; `None` in
-    /// tests. Enables the single-space brute-force semantic lane: an exact
-    /// cosine scan of a small tenant's own vectors, which the filtered
-    /// shared-HNSW walk misses at high selectivity. Held as `Rc<dyn _>`
+    /// tests. Handed to the semantic retriever, whose lanes read every
+    /// vector from the by-id rows rather than through it. Held as `Rc<dyn _>`
     /// (the arena is `!Send`), which keeps this context `!Send` — already
     /// true of the dispatch path.
     pub space_vectors: Option<std::rc::Rc<dyn SpaceVectorSource>>,

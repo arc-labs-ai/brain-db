@@ -28,7 +28,6 @@ use std::sync::Arc;
 
 use brain_core::SpaceId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::entity::types::entity_type_lookup_rtxn;
 use brain_metadata::tables::scope::SPACE_BASE;
@@ -68,11 +67,8 @@ fn build_ctx() -> (tempfile::TempDir, OpsContext, SharedMetadataDb) {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         dir.path(),
     );

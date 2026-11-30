@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::entity_mention::{SubjectId, FIXTURE_SUBJECT};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
@@ -61,11 +60,8 @@ fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );

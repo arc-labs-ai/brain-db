@@ -74,7 +74,7 @@ use crate::worker::Worker;
 // The shared tenant scope: this worker links two memories only when their
 // scopes are byte-equal, and submits each scope's edge batch as that
 // scope's real space so the apply layer's Link tenant wall accepts it.
-use super::{load_memory_scope, Scope};
+use super::{load_live_memory_scope, load_memory_scope, space_neighbours, Scope};
 
 /// Knobs that don't fit `WorkerConfig`'s generic shape. Defaults match
 /// the master plan's latency budget: ~0.5 ms HNSW query × 5
@@ -232,7 +232,6 @@ async fn do_auto_edge_cycle(
     }
     let knobs = worker.knobs;
     let started = Instant::now();
-    let index = ctx.ops.executor.index.clone();
 
     // Remaining `SimilarTo` out-edge budget per source for this cycle.
     // Seeded lazily from the persisted out-degree on first sight of a
@@ -298,15 +297,16 @@ async fn do_auto_edge_cycle(
         processed += 1;
         drained_sources.push(source_id);
 
-        // Source was FORGOTTEN between enqueue and now — skip it
-        // entirely. We treat the source's tombstone state as
-        // authoritative because the writer already pushed a vector
-        // that's now dangling; HNSW search would still return
-        // neighbours, but linking a tombstoned memory to anything
-        // would only feed the edge_scrub queue.
-        if index.is_tombstoned(source_id) {
+        // Source was FORGOTTEN between enqueue and now, or never committed
+        // — skip it entirely. Linking a forgotten memory to anything would
+        // only feed the edge_scrub queue, and a source with no row cannot be
+        // tenant-placed.
+        let source_scope = *scope_cache
+            .entry(source_id)
+            .or_insert_with(|| load_live_memory_scope(ctx, source_id));
+        let Some(source_scope) = source_scope else {
             continue;
-        }
+        };
 
         // Zero-vector guard. A stub dispatcher hands
         // every encode a [0; VECTOR_DIM] vector. Two such memories in
@@ -350,21 +350,11 @@ async fn do_auto_edge_cycle(
             continue;
         }
 
-        // Resolve the source's owning scope. A source with no MEMORIES row
-        // can't be tenant-placed — skip it rather than risk an untenanted
-        // edge. (Shouldn't happen for a memory the writer just committed.)
-        let source_scope = *scope_cache
-            .entry(source_id)
-            .or_insert_with(|| load_memory_scope(ctx, source_id));
-        let Some(source_scope) = source_scope else {
-            continue;
-        };
-
-        // Over-fetch by one so the self-hit doesn't eat into the
-        // requested k. HNSW's search_active already filters tombstones,
-        // so per-neighbour is_tombstoned checks would be redundant.
+        // Over-fetch by one so the self-hit doesn't eat into the requested
+        // k. The probe is the source's own space (§5): a SimilarTo edge
+        // never crosses a scope, so no other space is worth searching.
         let fetch_k = knobs.top_k.saturating_add(1);
-        let hits = index.search_active(&vector, fetch_k, knobs.ef_search);
+        let hits = space_neighbours(ctx, source_scope, &vector, fetch_k, knobs.ef_search);
         for (neighbour, similarity) in hits {
             if neighbour == source_id {
                 continue;

@@ -728,7 +728,6 @@ fn default_cadence_table_is_pinned() {
         (WorkerKind::Decay, Duration::from_secs(3600), true),
         (WorkerKind::AccessBoost, Duration::from_secs(10), true),
         (WorkerKind::Consolidation, Duration::from_secs(300), true),
-        (WorkerKind::HnswMaintenance, Duration::from_secs(300), true),
         (
             WorkerKind::IdempotencyCleanup,
             Duration::from_secs(3600),

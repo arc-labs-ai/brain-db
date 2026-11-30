@@ -35,16 +35,13 @@ pub trait SemanticRetriever: Send + Sync {
     /// Run the semantic lane.
     ///
     /// `arena` is the borrowed arena handle (see
-    /// [`crate::SpaceVectorSource`]). It is `Some` only on the shard read
-    /// path, and its presence is what enables the single-space
-    /// brute-force lane, in which the memory lane exact-scans one small
-    /// tenant's vectors instead of walking the shared HNSW graph. The
-    /// handle is the signal, not the data: the lane sources its vectors
-    /// from the redb artifact store, not through this trait object. It
-    /// is borrowed and never stored, which is why the retriever stays
-    /// `Send + Sync` while the arena itself is `!Send`. Pass `None` from
-    /// tests, mocks, and non-shard callers — the retriever then always
-    /// uses the shared HNSW path.
+    /// [`crate::SpaceVectorSource`]), `Some` on the shard read path. Every
+    /// memory read is per space — an exact scan at or below the brute-force
+    /// tier, the space's own graph above it — and sources its vectors from
+    /// the by-id rows, so the handle changes no answer. It is borrowed and
+    /// never stored, which is why the retriever stays `Send + Sync` while
+    /// the arena itself is `!Send`. Pass `None` from tests, mocks, and
+    /// non-shard callers.
     fn retrieve(
         &self,
         query: &SemanticQuery,
@@ -161,7 +158,7 @@ pub enum SemanticQuery {
 /// Which corpus to search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticScope {
-    /// Substrate memory HNSW. Returns `RankedItemId::Memory`.
+    /// The memory lane, probed per space. Returns `RankedItemId::Memory`.
     Memory,
     /// Statement HNSW. Returns `RankedItemId::Statement`.
     Statement,

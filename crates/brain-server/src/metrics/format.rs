@@ -62,7 +62,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
     emit_process_resource(&mut s);
     emit_worker_counters(&mut s, snap.shards).await;
-    emit_hnsw_counts(&mut s, snap.shards).await;
     emit_storage_gauges(&mut s, snap.shards).await;
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
     emit_request_metrics(&mut s, snap.request_metrics);
@@ -532,56 +531,6 @@ async fn emit_worker_counters(out: &mut String, shards: &[ShardHandle]) {
             }
             Err(e) => {
                 warn!(shard_id, error = %e, "scheduler_snapshot failed");
-            }
-        }
-    }
-}
-
-/// HNSW basic counters (node_count, tombstone_count,
-/// tombstone_ratio). Sampled per-shard via
-/// `ShardHandle::hnsw_snapshot`. The richer families
-/// (search_visits, recall_estimate, rebuild_*) stay deferred.
-async fn emit_hnsw_counts(out: &mut String, shards: &[ShardHandle]) {
-    emit_header(
-        out,
-        "brain_hnsw_node_count",
-        "Active HNSW node count.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_hnsw_tombstone_count",
-        "Tombstoned HNSW node count.",
-        "gauge",
-    );
-    emit_header(
-        out,
-        "brain_hnsw_tombstone_ratio",
-        "Tombstoned / active+tombstoned ratio (0..1).",
-        "gauge",
-    );
-    for shard in shards.iter() {
-        let shard_id = shard.shard_id();
-        match shard.hnsw_snapshot().await {
-            Ok(c) => {
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_node_count{{shard=\"{shard_id}\"}} {}",
-                    c.node_count
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_tombstone_count{{shard=\"{shard_id}\"}} {}",
-                    c.tombstone_count
-                );
-                let _ = writeln!(
-                    out,
-                    "brain_hnsw_tombstone_ratio{{shard=\"{shard_id}\"}} {}",
-                    c.tombstone_ratio()
-                );
-            }
-            Err(e) => {
-                warn!(shard_id, error = %e, "hnsw_snapshot failed");
             }
         }
     }
@@ -1419,7 +1368,7 @@ fn emit_writer_metrics(out: &mut String, shards: &[ShardHandle]) {
 }
 
 /// Per-shard ack-path stage latency, labeled by
-/// `stage = wal_append | redb_commit | hnsw_insert | tantivy_index`.
+/// `stage = wal_append | redb_commit | tantivy_index | redb_apply`.
 /// This is the family that attributes synchronous write latency to a
 /// stage; the end-to-end `brain_request_duration_ms` only says a write
 /// was slow, not where. Every stage is emitted on every scrape even at
@@ -1814,8 +1763,6 @@ mod tests {
             .record(WriteStage::WalAppend, Duration::from_micros(400));
         m.stages()
             .record(WriteStage::RedbCommit, Duration::from_micros(1_500));
-        m.stages()
-            .record(WriteStage::HnswInsert, Duration::from_micros(120));
         m.stages()
             .record(WriteStage::TantivyIndex, Duration::from_micros(3));
         m.stages()

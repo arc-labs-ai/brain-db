@@ -6,7 +6,6 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::statement_question_hnsw::{
     statement_question_default_params, StatementQuestionHnswIndex,
 };
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, OpsContext, RealWriterHandle, RequestCaller};
@@ -61,19 +60,17 @@ fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).expect("open metadata"));
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
     let bridge = Arc::new(RwLock::new(
         StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
     ));
     // One resolver for the writer and the executor both.
     let stores = brain_ops::test_support::keyed_stores_for_tests(metadata.clone(), tempdir.path());
-    let mut writer = RealWriterHandle::new(stores.clone(), hnsw_writer);
+    let mut writer = RealWriterHandle::new(stores.clone());
     writer.set_statement_question_index(Arc::clone(&bridge));
     let writer = Arc::new(writer);
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
     let executor = brain_ops::test_support::executor_sharing_stores(
         embedder,
-        shared,
         stores,
         writer as Arc<dyn WriterHandle>,
     );

@@ -19,10 +19,9 @@ use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBod
 use brain_protocol::envelope::response::ResponseBody;
 use brain_workers::{
     AccessBoostWorker, CacheEvictionWorker, ConsolidationWorker, CounterReconcileWorker,
-    DecayWorker, DisabledCacheEvictionSource, DisabledRebuildSource, DisabledSnapshotSource,
-    DisabledSummarizer, DisabledWalRetentionSource, EdgeScrubWorker, HnswMaintenanceWorker,
-    IdempotencyCleanupWorker, SlotReclamationWorker, SnapshotWorker, StatisticsUpdateWorker,
-    WalRetentionWorker, WorkerConfig, WorkerScheduler,
+    DecayWorker, DisabledCacheEvictionSource, DisabledSnapshotSource, DisabledSummarizer,
+    DisabledWalRetentionSource, EdgeScrubWorker, IdempotencyCleanupWorker, SlotReclamationWorker,
+    SnapshotWorker, StatisticsUpdateWorker, WalRetentionWorker, WorkerConfig, WorkerScheduler,
 };
 
 // ---------------------------------------------------------------------------
@@ -192,15 +191,6 @@ fn register_all_workers(sched: &mut WorkerScheduler, ctx: Rc<OpsContext>) {
         .register(
             Rc::new(
                 ConsolidationWorker::new(Arc::new(DisabledSummarizer))
-                    .with_config(fast_worker_cfg()),
-            ),
-            ctx.clone(),
-        )
-        .unwrap();
-    sched
-        .register(
-            Rc::new(
-                HnswMaintenanceWorker::new(Arc::new(DisabledRebuildSource))
                     .with_config(fast_worker_cfg()),
             ),
             ctx.clone(),

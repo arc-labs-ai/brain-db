@@ -38,7 +38,6 @@ use super::result::{
 };
 
 const ENDPOINT_RECALL_K: usize = 5;
-const ENDPOINT_RECALL_EF: usize = 32;
 
 /// Score every candidate path produced by the bi-BFS, then emit them
 /// one frame at a time in score-descending order followed by a
@@ -242,12 +241,10 @@ fn resolve_endpoint(
     match state {
         PlanState::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
-            // Tombstoned memories aren't visible unless explicitly
-            // requested. A tombstoned start / goal returns an empty
-            // endpoint set; `execute_path` short-circuits to
-            // `NoPathFound`. Matches `search_active`'s silent-filter
-            // behavior for ByText endpoints.
-            if ctx.index.is_tombstoned(id) {
+            // Forgotten memories aren't visible. A forgotten start / goal
+            // returns an empty endpoint set; `execute_path` short-circuits
+            // to `NoPathFound`, as a ByText endpoint never reaches one.
+            if !ctx.memory_is_live(id) {
                 return Ok(Vec::new());
             }
             // Tenant wall: the caller must not seed a traversal with another
@@ -265,12 +262,9 @@ fn resolve_endpoint(
             // Caller-supplied query text (PLAN endpoint resolution) —
             // BGE asymmetric retrieval prefix applies.
             let vector = block_on(ctx.embedder.embed_query(text))?;
-            let hits =
-                ctx.index
-                    .search_active(&vector, ENDPOINT_RECALL_K, Some(ENDPOINT_RECALL_EF));
-            // The shard HNSW is tenant-blind; keep only the caller's own
-            // memories as endpoints so a text seed can't anchor on a
-            // foreign-tenant memory.
+            let hits = ctx.caller_space_neighbours(&vector, ENDPOINT_RECALL_K)?;
+            // The probe is the caller's own space; the scope check stays as
+            // the tenant wall every endpoint passes.
             Ok(hits
                 .into_iter()
                 .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
@@ -448,7 +442,7 @@ fn run_bidirectional_bfs(
             // Outside an active txn this is the only filter; inside
             // one, the `snap.tombstoned` retain below layers in-flight
             // tombstones on top.
-            neighbours.retain(|(_, other, _)| !ctx.index.is_tombstoned(*other));
+            neighbours.retain(|(_, other, _)| ctx.memory_is_live(*other));
 
             // Layer the txn snapshot on top: add pending links matching
             // this direction; remove pending unlinks.

@@ -9,17 +9,6 @@
   "annotations": { "list": [] },
   "panels": [
     {
-      "id": 1,
-      "title": "HNSW Nodes — 24h Projection",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "predict_linear(sum(brain_hnsw_node_count)[6h:], 86400)", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
-    },
-    {
       "id": 2,
       "title": "Resident Memory — 24h Projection",
       "type": "timeseries",

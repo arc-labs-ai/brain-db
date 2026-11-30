@@ -69,7 +69,7 @@ struct Fixture {
 fn build_fixture() -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let parts = brain_workers::test_support::shard_parts(tempdir.path());
-    let mut writer_raw = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
+    let mut writer_raw = RealWriterHandle::new(parts.stores.clone());
 
     let (tx, rx) = flume::unbounded::<ForgetCascadeJob>();
     writer_raw.set_forget_cascade_sender(tx);
@@ -82,7 +82,6 @@ fn build_fixture() -> Fixture {
     // The writer and the executor over the one resolver.
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
-        parts.index,
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
         writer.clone() as Arc<dyn WriterHandle>,
     );

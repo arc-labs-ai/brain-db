@@ -1,14 +1,11 @@
 //! Admin HTTP handlers for derived-index rebuild.
 //!
 //! Routes:
-//! - `POST /v1/rebuild-ann[?shard=N]` → 201 +
-//!   `{"entries":N,"elapsed_ms":N,"shard":N}` — rebuilds the memory
-//!   HNSW; the same work as `?index=memory_hnsw`.
 //! - `POST /v1/rebuild?index=<target>[&shard=N]` → 201 +
 //!   `{"index":"<target>","entries":N,"elapsed_ms":N,"shard":N}` —
 //!   rebuild any derived index from authoritative redb state. Unknown
 //!   `index` → 400. All targets rebuild live: the HNSW targets
-//!   `memory_hnsw`, `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`,
+//!   `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`,
 //!   `all`, and the tantivy (lexical) targets `tantivy_memory` /
 //!   `tantivy_statement`, which rebuild via the shard's quiesce → rebuild
 //!   → swap dance (both lexical indexes are reconstructed to keep the
@@ -25,40 +22,6 @@ use crate::admin::query;
 use crate::admin::util::{json_response, text_response};
 use crate::admin::AdminState;
 use crate::shard::rebuild::RebuildTarget;
-
-/// `POST /v1/rebuild-ann` — rebuild the memory HNSW. Same work as
-/// `POST /v1/rebuild?index=memory_hnsw`.
-pub async fn handle(
-    req: Request<Incoming>,
-    state: Arc<AdminState>,
-) -> brain_http::Result<Response<ResponseBody>> {
-    let query_str = req.uri().query().unwrap_or("").to_owned();
-    let shard_id = match query::shard_required(&query_str) {
-        Ok(id) => id,
-        Err(msg) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
-    };
-    let Some(shard) = state.shards.get(shard_id) else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "shard out of range\n"));
-    };
-    match shard.rebuild_hnsw().await {
-        Ok(report) => {
-            let body = format!(
-                "{{\"entries\":{e},\"elapsed_ms\":{ms},\"shard\":{shard_id}}}\n",
-                e = report.entries,
-                ms = report.elapsed_ms
-            );
-            Ok(json_response(StatusCode::CREATED, body))
-        }
-        Err(e) => {
-            // Log the internal detail; return a generic client-safe message.
-            warn!(error = %e, "rebuild-ann failed");
-            Ok(text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "index rebuild failed\n",
-            ))
-        }
-    }
-}
 
 /// Parse `?index=` from a URI query string. Returns `None` when absent
 /// or empty so the route can answer `400`.
@@ -90,8 +53,8 @@ pub async fn handle_index(
     let Some(target) = RebuildTarget::from_query(index_raw) else {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
-            "unknown index: expected one of memory_hnsw, entity_hnsw, \
-             hype_hnsw, statement_question_hnsw, all, tantivy_memory, \
+            "unknown index: expected one of entity_hnsw, hype_hnsw, \
+             statement_question_hnsw, all, tantivy_memory, \
              tantivy_statement\n",
         ));
     };

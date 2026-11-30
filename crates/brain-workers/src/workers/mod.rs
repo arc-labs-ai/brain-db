@@ -28,7 +28,6 @@ pub mod entity_collect;
 pub mod entity_gc;
 pub mod extractor;
 pub mod forget_cascade;
-pub mod hnsw_maint;
 pub mod hype;
 pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
@@ -72,6 +71,65 @@ pub type Scope = (u32, [u8; 16]);
 /// A tenant row lives in its namespace's store and never in the shard-level
 /// one, so reading the shard store here returned `None` for every real memory
 /// and every edge worker dropped every candidate.
+/// The `k` memories nearest `vector` inside one space, strongest first.
+///
+/// A probe of that space alone (§5): the space's exact scan at or below the
+/// brute-force tier, its own graph above it. A retriever failure is logged
+/// and reads as no neighbours, which a derivation worker treats as "nothing
+/// to link" rather than as a reason to stop.
+pub fn space_neighbours(
+    ctx: &WorkerContext,
+    scope: Scope,
+    vector: &[f32; brain_index::VECTOR_DIM],
+    k: usize,
+    ef_search: Option<usize>,
+) -> Vec<(MemoryId, f32)> {
+    let mut config = brain_index::SemanticRetrieverConfig {
+        top_k: k,
+        similarity_threshold: f32::NEG_INFINITY,
+        ..Default::default()
+    };
+    if let Some(ef) = ef_search {
+        config.ef_search = ef.min(brain_index::SEMANTIC_EF_SEARCH_MAX);
+    }
+    config.filters.0.namespace_id = scope.0;
+    config.filters.0.space_ids = vec![brain_core::SpaceId::from(scope.1)];
+    match ctx.ops.semantic_retriever.retrieve(
+        &brain_index::SemanticQuery::Vector(Box::new(*vector)),
+        brain_index::SemanticScope::Memory,
+        &config,
+        None,
+    ) {
+        Ok(items) => items
+            .into_iter()
+            .filter_map(|item| match item.id {
+                brain_index::RankedItemId::Memory(id) => Some((id, item.score)),
+                _ => None,
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(
+                target: "brain_workers",
+                namespace = scope.0,
+                error = %e,
+                "space neighbour probe failed; treated as no neighbours",
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// A memory's owning scope, or `None` when its row is absent or forgotten.
+/// The row is authoritative for liveness; no index is consulted.
+pub fn load_live_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Scope> {
+    let store = ctx.ops.executor.stores.memory_store(memory_id).ok()?;
+    let rtxn = store.read_txn().ok()?;
+    let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
+    let meta = table.get(&memory_id.to_be_bytes()).ok().flatten()?.value();
+    meta.is_active()
+        .then_some((meta.namespace_id, meta.space_id_bytes))
+}
+
 pub fn load_memory_scope(ctx: &WorkerContext, memory_id: MemoryId) -> Option<Scope> {
     ctx.ops
         .executor

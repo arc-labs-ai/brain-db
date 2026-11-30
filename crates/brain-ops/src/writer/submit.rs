@@ -933,56 +933,21 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
     Ok(())
 }
 
-/// HNSW writes per phase. Runs after WAL append and before the
-/// redb wtxn opens. A HNSW failure here aborts the write before any
-/// metadata commits; the WAL record stays and recovery's replay will
-/// retry on next start.
+/// In-RAM index effects per phase. Runs after WAL append and before the
+/// redb wtxn opens.
 ///
 /// Phases this handles:
-/// - `UpsertMemory`     → HNSW insert
-/// - `UpdateEmbedding`  → HNSW insert (HNSW's insert replaces by id)
-/// - `Tombstone(Memory)`→ HNSW mark_tombstoned
 /// - `Tombstone(Statement)`→ question-bridge mark_statement_tombstoned
 /// - `Supersede(Statement)`→ question-bridge mark_statement_tombstoned on the
 ///   superseded id
 ///
-/// Other phases (Link, UpdateKind, etc.) have no HNSW effect.
-///
-/// Note: no phase here writes a vector to the arena. The embedding's
-/// durable home is the by-id `MEMORY_VECTORS_TABLE` row; arena bytes
-/// are populated only by WAL recovery on shard restart, and HNSW serves
-/// vectors out of its own in-memory storage. The one live arena write
-/// is a hard FORGET zeroing its slot, which happens at the
-/// shard/storage boundary and not here.
+/// A memory write has no effect here. Its vector's durable home is the by-id
+/// `MEMORY_VECTORS_TABLE` row, and every memory probe reads a space's own
+/// rows (an exact scan) or a graph folded from them, so a new row is found
+/// by the next probe without anything being pushed to it.
 fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         match phase {
-            Phase::UpsertMemory { id, vector, .. }
-            | Phase::UpdateEmbedding {
-                id,
-                new_vector: vector,
-            } => {
-                // Stage timer: wraps the lock acquisition as well as
-                // the graph insert, because contention on the single
-                // HNSW writer is latency the ack pays either way.
-                let insert_started = Instant::now();
-                let inserted = writer.hnsw_writer_lock().insert(*id, vector.as_ref());
-                writer
-                    .writer_metrics()
-                    .stages()
-                    .record(WriteStage::HnswInsert, insert_started.elapsed());
-                inserted.map_err(|e| WriterError::Internal(format!("hnsw insert: {e:?}")))?;
-            }
-            Phase::Tombstone {
-                target: TombstoneTarget::Memory { id, .. },
-                ..
-            } => {
-                // mark_tombstoned returns NotFound if HNSW doesn't have
-                // the entry yet (e.g. recovery is mid-replay and HNSW
-                // maintenance hasn't run). That's a "tombstone something
-                // not surfacing" — treat as no-op.
-                let _ = writer.hnsw_writer_lock().mark_tombstoned(*id);
-            }
             Phase::Tombstone {
                 target: TombstoneTarget::Statement(id),
                 ..
@@ -1428,7 +1393,6 @@ mod tests {
     use brain_index::statement_question_hnsw::{
         statement_question_default_params, StatementQuestionHnswIndex,
     };
-    use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
@@ -1438,20 +1402,25 @@ mod tests {
     use tempfile::TempDir;
 
     fn build_writer() -> (TempDir, RealWriterHandle) {
-        let (dir, writer, _shared) = build_writer_with_shared();
-        (dir, writer)
-    }
-
-    /// Test helper that also returns the SharedHnsw reader so tests
-    /// can assert on HNSW post-submit (the RealWriterHandle holds
-    /// only the Writer half of the pair).
-    fn build_writer_with_shared() -> (TempDir, RealWriterHandle, SharedHnsw) {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
-        (dir, writer, shared)
+        let writer = RealWriterHandle::for_tests(metadata);
+        (dir, writer)
+    }
+
+    /// The memory row's ACTIVE flag in the store of `space`, where the
+    /// write landed; `None` when no row was committed.
+    fn memory_active(writer: &RealWriterHandle, space: SpaceId, id: MemoryId) -> Option<bool> {
+        let store = writer
+            .space_store_for_tests(brain_core::NamespaceId::SYSTEM, space)
+            .expect("space store");
+        let rtxn = store.read_txn().expect("read txn");
+        let table = rtxn
+            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .ok()?;
+        let row = table.get(&id.raw().to_be_bytes()).expect("get")?;
+        Some(row.value().is_active())
     }
 
     /// Writer wired to a live question-bridge pool, with the pool handle
@@ -1465,8 +1434,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let mut writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
+        let mut writer = RealWriterHandle::for_tests(metadata);
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));
@@ -1857,10 +1825,8 @@ mod tests {
         .with_key_sources(Arc::new(
             brain_planner::executor::context::FixtureKeySources,
         ));
-        let (_, first_hnsw) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let (_, second_hnsw) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let first = RealWriterHandle::new(stores.clone(), first_hnsw);
-        let restarted = RealWriterHandle::new(stores, second_hnsw);
+        let first = RealWriterHandle::new(stores.clone());
+        let restarted = RealWriterHandle::new(stores);
 
         let id = WriteId::new();
         let phase = Phase::Link {
@@ -2026,11 +1992,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_upsert_memory_inserts_into_hnsw() {
-        // UpsertMemory's HNSW side-effect lands the vector in
-        // the search index. We query via the SharedHnsw reader half
-        // — the writer holds only the Writer half.
-        let (_dir, writer, shared) = build_writer_with_shared();
+    async fn submit_upsert_memory_commits_an_active_row() {
+        // UpsertMemory commits the row every memory probe reads.
+        let (_dir, writer) = build_writer();
         let id = MemoryId::pack(0, 1, 0);
         let phase = Phase::UpsertMemory {
             id,
@@ -2048,11 +2012,13 @@ mod tests {
             subject: None,
             tier: brain_core::TrustTier::Observed,
         };
-        let write = Write::single(WriteId::new(), SpaceId::new(), phase);
+        let space = SpaceId::new();
+        let write = Write::single(WriteId::new(), space, phase);
         writer.submit(write).await.expect("submit");
-        assert!(
-            shared.contains(id),
-            "HNSW must contain the upserted memory_id"
+        assert_eq!(
+            memory_active(&writer, space, id),
+            Some(true),
+            "the upserted memory must have an active row"
         );
     }
 
@@ -2076,42 +2042,27 @@ mod tests {
         }
     }
 
-    fn memory_row_present(metadata: &SharedMetadataDb, id: MemoryId) -> bool {
-        let rtxn = metadata.read_txn().expect("read txn");
-        let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
-            return false;
-        };
-        table.get(&id.raw().to_be_bytes()).expect("get").is_some()
-    }
-
     #[tokio::test]
     async fn submit_accepts_a_vector_from_the_claimed_model() {
-        let (_dir, mut writer, shared) = build_writer_with_shared();
+        let (_dir, mut writer) = build_writer();
         writer.seed_embedding_model([0xAA; 16]);
         let id = MemoryId::pack(0, 1, 0);
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::new(),
-            upsert_stamped(id, [0xAA; 16]),
-        );
+        let space = SpaceId::new();
+        let write = Write::single(WriteId::new(), space, upsert_stamped(id, [0xAA; 16]));
         writer
             .submit(write)
             .await
             .expect("the claimed model's own vector is accepted");
-        assert!(shared.contains(id));
+        assert_eq!(memory_active(&writer, space, id), Some(true));
     }
 
     #[tokio::test]
     async fn submit_refuses_a_vector_from_another_model() {
-        let (_dir, mut writer, shared) = build_writer_with_shared();
-        let metadata = writer.shared_store().clone();
+        let (_dir, mut writer) = build_writer();
         writer.seed_embedding_model([0xAA; 16]);
         let id = MemoryId::pack(0, 1, 0);
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::new(),
-            upsert_stamped(id, [0xCD; 16]),
-        );
+        let space = SpaceId::new();
+        let write = Write::single(WriteId::new(), space, upsert_stamped(id, [0xCD; 16]));
 
         let err = writer
             .submit(write)
@@ -2121,12 +2072,9 @@ mod tests {
             matches!(err, WriterError::InvalidRequest(ref m) if m.contains("embedding model mismatch")),
             "got {err:?}"
         );
-        assert!(
-            !shared.contains(id),
-            "the refused vector must not reach the HNSW: its edges cannot be unbuilt"
-        );
-        assert!(
-            !memory_row_present(&metadata, id),
+        assert_eq!(
+            memory_active(&writer, space, id),
+            None,
             "the refused write must commit no metadata"
         );
     }
@@ -2135,20 +2083,17 @@ mod tests {
     async fn an_unseeded_writer_enforces_no_model() {
         // A writer with no arena behind it has no claimed model, so it
         // refuses nothing.
-        let (_dir, writer, shared) = build_writer_with_shared();
+        let (_dir, writer) = build_writer();
         let id = MemoryId::pack(0, 1, 0);
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::new(),
-            upsert_stamped(id, [0xCD; 16]),
-        );
+        let space = SpaceId::new();
+        let write = Write::single(WriteId::new(), space, upsert_stamped(id, [0xCD; 16]));
         writer.submit(write).await.expect("submit");
-        assert!(shared.contains(id));
+        assert_eq!(memory_active(&writer, space, id), Some(true));
     }
 
     #[tokio::test]
-    async fn submit_tombstone_memory_marks_hnsw() {
-        let (_dir, writer, shared) = build_writer_with_shared();
+    async fn submit_tombstone_memory_clears_the_active_flag() {
+        let (_dir, writer) = build_writer();
         let id = MemoryId::pack(0, 1, 0);
         // The upsert and the tombstone must run in the same space — the
         // tombstone apply guard treats a foreign space as NotFound.
@@ -2174,7 +2119,7 @@ mod tests {
             .submit(Write::single(WriteId::new(), space, upsert))
             .await
             .unwrap();
-        assert!(!shared.is_tombstoned(id));
+        assert_eq!(memory_active(&writer, space, id), Some(true));
 
         // Tombstone via unified path.
         let tomb = Phase::Tombstone {
@@ -2189,9 +2134,10 @@ mod tests {
             .submit(Write::single(WriteId::new(), space, tomb))
             .await
             .expect("tombstone submit");
-        assert!(
-            shared.is_tombstoned(id),
-            "HNSW must mark the memory_id tombstoned after Phase::Tombstone(Memory)"
+        assert_eq!(
+            memory_active(&writer, space, id),
+            Some(false),
+            "Phase::Tombstone(Memory) must clear the row's ACTIVE flag"
         );
     }
 
@@ -2200,7 +2146,7 @@ mod tests {
         // The acked trigger: a RestoreMemory write un-tombstones the memory
         // (WAL-durable) AND enqueues a ForgetCascadeJob{kind: Revert} so the
         // dependent graph is re-attached. This asserts both halves.
-        let (_dir, mut writer, shared) = build_writer_with_shared();
+        let (_dir, mut writer) = build_writer();
         let (tx, rx) = flume::unbounded::<crate::writer::ForgetCascadeJob>();
         writer.set_forget_cascade_sender(tx);
 
@@ -2240,7 +2186,7 @@ mod tests {
             .submit(Write::single(WriteId::new(), space, tomb))
             .await
             .unwrap();
-        assert!(shared.is_tombstoned(id));
+        assert_eq!(memory_active(&writer, space, id), Some(false));
         let apply_job = rx.try_recv().expect("forget cascade apply job");
         assert_eq!(apply_job.kind, crate::writer::ForgetCascadeKind::Apply);
 
@@ -2279,8 +2225,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let _writer = RealWriterHandle::for_tests(metadata.clone(), hnsw_writer);
+        let _writer = RealWriterHandle::for_tests(metadata.clone());
 
         // After construction, every table that op handlers read from
         // pre-submit must be openable in a fresh read txn — proving
@@ -2683,8 +2628,7 @@ mod tests {
     fn build_writer_for_path(path: std::path::PathBuf) -> RealWriterHandle {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        RealWriterHandle::for_tests(metadata, hnsw_writer)
+        RealWriterHandle::for_tests(metadata)
     }
 
     fn build_writer_with_clock(
@@ -2693,8 +2637,7 @@ mod tests {
     ) -> RealWriterHandle {
         let db = MetadataDb::open(path).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
+        let writer = RealWriterHandle::for_tests(metadata);
         // Swap the default clock for the test-driven one.
         let c = clock.clone();
         let cache =
@@ -2939,7 +2882,6 @@ mod tests {
         for stage in [
             WriteStage::WalAppend,
             WriteStage::RedbCommit,
-            WriteStage::HnswInsert,
             WriteStage::TantivyIndex,
             WriteStage::RedbApply,
         ] {
@@ -2997,7 +2939,6 @@ mod tests {
         let snap = writer.writer_metrics().snapshot();
         assert_eq!(snap.stages.count(WriteStage::WalAppend), 1);
         assert_eq!(snap.stages.count(WriteStage::RedbCommit), 1);
-        assert_eq!(snap.stages.count(WriteStage::HnswInsert), 0);
         assert_eq!(snap.stages.count(WriteStage::TantivyIndex), 0);
         assert_eq!(snap.stages.count(WriteStage::RedbApply), 1);
     }
@@ -3053,7 +2994,6 @@ mod tests {
             1,
             "the stage that failed must still be observed",
         );
-        assert_eq!(snap.stages.count(WriteStage::HnswInsert), 0);
         assert_eq!(snap.stages.count(WriteStage::RedbApply), 0);
         assert_eq!(snap.stages.count(WriteStage::RedbCommit), 0);
     }
@@ -3148,11 +3088,9 @@ mod tests {
         assert_eq!(after.idempotency_hit, 1, "the replay must be a cache hit");
     }
 
-    /// Apply is per-transaction; HNSW is per-vector. A multi-phase
-    /// write must observe apply once and HNSW once per memory, or the
-    /// two axes cannot be compared against each other.
+    /// Apply is per-transaction: a multi-phase write observes it once.
     #[tokio::test]
-    async fn a_multi_phase_write_observes_apply_once_and_hnsw_per_vector() {
+    async fn a_multi_phase_write_observes_apply_once() {
         use crate::metrics::WriteStage;
         use crate::writer::wal_sink::RecordingWalSink;
 
@@ -3175,11 +3113,6 @@ mod tests {
             "one transaction, one apply observation",
         );
         assert_eq!(snap.stages.count(WriteStage::RedbCommit), 1);
-        assert_eq!(
-            snap.stages.count(WriteStage::HnswInsert),
-            3,
-            "one HNSW insert per vector-bearing phase",
-        );
     }
 
     /// Attribute ack-path latency across its four stages.
@@ -3246,7 +3179,6 @@ mod tests {
         let stages = [
             WriteStage::WalAppend,
             WriteStage::RedbCommit,
-            WriteStage::HnswInsert,
             WriteStage::TantivyIndex,
             WriteStage::RedbApply,
         ];

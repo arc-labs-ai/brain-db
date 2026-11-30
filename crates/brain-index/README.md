@@ -26,14 +26,14 @@ vectors in, candidates out — no dependency on `brain-storage` or
 
 | Module | Purpose |
 |---|---|
-| `hnsw` | Full-precision memory HNSW (`HnswIndex`), exact-cosine scoring. |
+| `hnsw` | Full-precision HNSW (`HnswIndex`), exact-cosine scoring; builds a space's memory graph in RAM. |
+| `space_graph` | A space's `graph.hnsw`: ids and adjacency only, never vectors, searched against the space's resident vectors. |
 | `entity_hnsw` / `statement_hnsw` | Entity and statement HNSW variants. |
 | `hype_hnsw` | HNSW over hypothetical questions generated for a memory; many question points map back to one memory. |
 | `statement_question_hnsw` | The per-statement analogue: templated questions whose answer is one statement, resolving to `(StatementId, Slot)`. |
-| `shared` | `SharedHnsw` — lock-free main/pending two-tier publication, one `ArcSwap` generation per flush. |
 | `params` | HNSW knobs (`M=16, ef_construction=200, ef_search=64`) and `VECTOR_DIM`. |
 | `idmap` | Maps internal HNSW ids ↔ Brain ids. |
-| `persistence` / `rebuild` | Snapshot, load, and rebuild lifecycle with rebuild reports. |
+| `persistence` | Snapshot and load of the RAM indexes. |
 | `tantivy_shard` | BM25 lexical index, Brain analyzer/tokenizer, lexical retriever. |
 | `semantic_retriever` | Semantic (ANN) retriever with scope/filter validation. |
 | `graph_retriever` | Entity-graph proximity retriever. |
@@ -42,7 +42,7 @@ vectors in, candidates out — no dependency on `brain-storage` or
 
 ## Where it fits
 
-Depends only on `brain-core` plus index leaves (`hnsw_rs`, `tantivy`, `arc-swap`,
+Depends only on `brain-core` plus index leaves (`hnsw_rs`, `tantivy`,
 `parking_lot`, stemmer/normalization crates). Cross-crate composition
 (rebuilding from arena slots) lives in a higher layer; this crate is consumed by
 `brain-planner` / `brain-ops` and the shard runtime.

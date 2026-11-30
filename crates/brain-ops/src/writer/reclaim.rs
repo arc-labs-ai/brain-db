@@ -148,9 +148,7 @@ mod tests {
 
     fn writer(dir: &tempfile::TempDir) -> RealWriterHandle {
         let db = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-        let (_, hnsw) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-        RealWriterHandle::for_tests(db, hnsw)
+        RealWriterHandle::for_tests(db)
     }
 
     fn seed(writer: &RealWriterHandle, id: MemoryId) -> brain_planner::SharedMetadataDb {

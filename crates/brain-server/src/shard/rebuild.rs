@@ -3,10 +3,9 @@
 //!
 //! These routines restore each derived index from a checkpoint bundle's
 //! snapshot when the authoritative rows prove it current, and rebuild it
-//! from those rows otherwise. None of them reads the arena. (The memory HNSW
-//! is not rebuilt here: `spawn_shard` rebuilds it from the arena, which
-//! WAL recovery has just repopulated, and the HNSW maintenance worker
-//! and `POST /v1/rebuild?index=memory_hnsw` rebuild it from redb.)
+//! from those rows otherwise. None of them reads the arena. (There is no
+//! memory index here: every memory probe reads a space's own rows, or a
+//! graph folded from them, so nothing shard-wide needs restoring.)
 //!
 //! They are the single implementation shared by two callers:
 //!
@@ -555,9 +554,6 @@ pub(crate) fn statement_currency(
 /// when a directory is missing or stale (see `tantivy_recovery`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebuildTarget {
-    /// The memory HNSW (semantic recall). Rebuilt from the redb-backed
-    /// vector snapshot via `SharedHnsw::flush_with_rebuild`.
-    MemoryHnsw,
     /// The entity HNSW (resolver tier-3 embedding tie-break). Rebuilt
     /// from `ENTITIES_TABLE`, preferring the durable per-entity vector
     /// and re-embedding the canonical name only as a fallback.
@@ -589,7 +585,6 @@ impl RebuildTarget {
     /// unknown target so the route can answer `400`.
     pub(crate) fn from_query(s: &str) -> Option<Self> {
         match s {
-            "memory_hnsw" | "memory" | "ann" => Some(Self::MemoryHnsw),
             "entity_hnsw" | "entity" => Some(Self::EntityHnsw),
             "hype_hnsw" | "hype" => Some(Self::HypeHnsw),
             "statement_question_hnsw" | "statement_question" | "question_bridge" => {
@@ -2678,10 +2673,7 @@ mod tests {
 
     #[test]
     fn rebuild_target_from_query_parses_known_and_rejects_unknown() {
-        assert_eq!(
-            RebuildTarget::from_query("memory_hnsw"),
-            Some(RebuildTarget::MemoryHnsw)
-        );
+        assert_eq!(RebuildTarget::from_query("memory_hnsw"), None);
         assert_eq!(
             RebuildTarget::from_query("entity_hnsw"),
             Some(RebuildTarget::EntityHnsw)

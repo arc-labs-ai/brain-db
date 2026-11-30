@@ -59,6 +59,11 @@ pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
 // typed-graph names.
 // ---------------------------------------------------------------------------
 
+/// `graph.hnsw` — a space's memory graph as ids and adjacency only, never
+/// vectors (§2). Built only above the brute-force tier; derived, so outside
+/// the snapshot set and rebuilt from rows when absent or damaged.
+pub const GRAPH_HNSW_FILE: &str = "graph.hnsw";
+
 /// `entity.hnsw` — HNSW index over entity embeddings.
 pub const ENTITY_HNSW_FILE: &str = "entity.hnsw";
 
@@ -327,6 +332,12 @@ impl SpacePaths {
     #[must_use]
     pub fn aids_cache(&self) -> PathBuf {
         self.root.join(AIDS_CACHE_FILE)
+    }
+
+    /// The space's memory graph, `graph.hnsw` (ids and adjacency only).
+    #[must_use]
+    pub fn graph_hnsw(&self) -> PathBuf {
+        self.root.join(GRAPH_HNSW_FILE)
     }
 
     /// The space's LLM response cache, `llm_cache.redb`.

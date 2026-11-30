@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use brain_core::{EdgeKind as CoreEdgeKind, MemoryId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::edge::edge_get;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::MetadataDb;
@@ -71,11 +70,8 @@ fn build_fixture() -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );

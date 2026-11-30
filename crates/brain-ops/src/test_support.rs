@@ -14,9 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_embed::Dispatcher;
-use brain_index::{
-    GraphRetriever, LexicalRetriever, SemanticRetriever, SharedHnsw, TantivyLexicalRetriever,
-};
+use brain_index::{GraphRetriever, LexicalRetriever, SemanticRetriever, TantivyLexicalRetriever};
 use brain_metadata::MetadataDb;
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::response::ResponseBody;
@@ -84,7 +82,7 @@ pub fn reindex_memory_lexical_for_tests(
     tantivy_for_tests(dir)
 }
 
-/// Build a real `SemanticRetriever` over the in-memory HNSW. The
+/// Build a real `SemanticRetriever` over the namespace stores. The
 /// statement-side HNSW is left `None` — the integration tests that
 /// exercise statement-semantic paths build the index themselves.
 ///
@@ -95,17 +93,9 @@ pub fn reindex_memory_lexical_for_tests(
 #[must_use]
 pub fn semantic_for_tests(
     embedder: Arc<dyn Dispatcher>,
-    memory_index: SharedHnsw,
     stores: brain_planner::executor::context::NamespaceStores,
 ) -> Arc<dyn SemanticRetriever> {
-    Arc::new(
-        crate::index::semantic_retriever::BrainSemanticRetriever::new(
-            embedder,
-            memory_index,
-            None,
-            stores,
-        ),
-    )
+    Arc::new(crate::index::semantic_retriever::BrainSemanticRetriever::new(embedder, None, stores))
 }
 
 /// Build a real `GraphRetriever` over the namespace store set.
@@ -129,7 +119,6 @@ pub fn graph_for_tests(
 pub fn retrievers_for_tests(
     dir: &Path,
     embedder: Arc<dyn Dispatcher>,
-    memory_index: SharedHnsw,
     stores: brain_planner::executor::context::NamespaceStores,
 ) -> (
     Arc<dyn LexicalRetriever>,
@@ -138,14 +127,14 @@ pub fn retrievers_for_tests(
 ) {
     (
         tantivy_for_tests(dir),
-        semantic_for_tests(embedder, memory_index, stores.clone()),
+        semantic_for_tests(embedder, stores.clone()),
         graph_for_tests(stores),
     )
 }
 
 /// One-shot helper: build a default `OpsContext` whose three retriever
 /// slots are wired to real impls backed by `dir`. Pulls the embedder /
-/// memory HNSW / metadata out of the already-built `ExecutorContext`
+/// stores out of the already-built `ExecutorContext`
 /// so the test only has to pass one `ExecutorContext` value.
 #[must_use]
 pub fn ops_context_for_tests(
@@ -153,15 +142,13 @@ pub fn ops_context_for_tests(
     dir: &Path,
 ) -> crate::OpsContext {
     let embedder = executor.embedder.clone();
-    let memory_index = executor.index.clone();
     // The resolver, not one store. Every row a retriever reads — a memory,
     // an entity, a relation, a statement — is written on behalf of one tenant
     // and lands in that tenant's database, so a retriever over
     // `stores.shared()` searches a file the write path never touched and
     // every lane comes back empty. Both the semantic and the graph lane
     // resolve their store per call from this resolver.
-    let (lexical, semantic, graph) =
-        retrievers_for_tests(dir, embedder, memory_index, executor.stores.clone());
+    let (lexical, semantic, graph) = retrievers_for_tests(dir, embedder, executor.stores.clone());
     crate::OpsContext::new(executor, lexical, semantic, graph)
 }
 
@@ -234,12 +221,11 @@ pub fn keyed_stores_for_tests(
 #[must_use]
 pub fn executor_sharing_stores(
     embedder: Arc<dyn Dispatcher>,
-    index: brain_index::SharedHnsw,
     stores: brain_planner::executor::context::NamespaceStores,
     writer: Arc<dyn brain_planner::WriterHandle>,
 ) -> brain_planner::ExecutorContext {
     let shard = stores.shared().clone();
-    let mut executor = brain_planner::ExecutorContext::new(embedder, index, shard, writer);
+    let mut executor = brain_planner::ExecutorContext::new(embedder, shard, writer);
     executor.stores = stores;
     executor
 }
@@ -359,16 +345,13 @@ pub fn store_of_memory(ctx: &crate::OpsContext, id: brain_core::MemoryId) -> Sha
 #[must_use]
 pub fn keyed_executor_for_tests(
     embedder: Arc<dyn Dispatcher>,
-    index: brain_index::SharedHnsw,
-    hnsw_writer: brain_index::Writer,
     shard: SharedMetadataDb,
     shard_root: &Path,
 ) -> brain_planner::ExecutorContext {
     let stores = keyed_stores_for_tests(shard, shard_root);
-    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone()));
     executor_sharing_stores(
         embedder,
-        index,
         stores,
         writer as Arc<dyn brain_planner::WriterHandle>,
     )
@@ -389,13 +372,10 @@ pub fn keyed_ops_context_for_tests(
         MetadataDb::open(shard_root.join("metadata.redb"))
             .expect("keyed_ops_context_for_tests: shard store must open"),
     );
-    let (index, hnsw_writer) = brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
-        .expect("keyed_ops_context_for_tests: SharedHnsw::new");
     let stores = keyed_stores_for_tests(shard.clone(), shard_root);
-    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone()));
     let executor = executor_sharing_stores(
         embedder,
-        index,
         stores,
         writer as Arc<dyn brain_planner::WriterHandle>,
     );

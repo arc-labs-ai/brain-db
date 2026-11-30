@@ -69,8 +69,8 @@ pub use schema_migration::{SchemaMigrationMetrics, SchemaMigrationMetricsSnapsho
 pub use statement_embed::{StatementEmbedMetrics, StatementEmbedMetricsSnapshot};
 pub use temporal_edge::{TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason};
 pub use write_stage::{
-    WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, HNSW_INSERT_MS_BUCKETS,
-    REDB_COMMIT_MS_BUCKETS, TANTIVY_INDEX_MS_BUCKETS, WAL_APPEND_MS_BUCKETS, WRITE_STAGE_LABELS,
+    WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, REDB_COMMIT_MS_BUCKETS,
+    TANTIVY_INDEX_MS_BUCKETS, WAL_APPEND_MS_BUCKETS, WRITE_STAGE_LABELS,
 };
 pub use writer::{
     ApplyErrorSnapshot, IdempotencyOutcome, PerPhaseSnapshot, SubmitOutcome, WriterMetrics,

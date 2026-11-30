@@ -1,17 +1,16 @@
 //! Per-stage latency family for the synchronous write (ack) path.
 //!
-//! `submit(Write)` acks the client only after five distinct pieces of
+//! `submit(Write)` acks the client only after four distinct pieces of
 //! work have run in sequence: the WAL append, the phase apply into the
-//! open write transaction, the redb commit, the HNSW insert, and the
-//! hand-off to the lexical indexer. A single end-to-end timer cannot say
+//! open write transaction, the redb commit, and the hand-off to the
+//! lexical indexer. A single end-to-end timer cannot say
 //! which of those owns a latency regression, so each one gets its own
 //! histogram and they share one `stage` label — the same shape
 //! [`super::retriever::RetrieverKind`] uses for the read path, so a
 //! further stage is a label value rather than another struct field.
 //!
-//! The stages are observed only when they actually run. A write with
-//! no HNSW-bearing phase records nothing under `hnsw_insert`; a writer
-//! with no lexical dispatcher records nothing under `tantivy_index`.
+//! The stages are observed only when they actually run. A writer with no
+//! lexical dispatcher records nothing under `tantivy_index`.
 //! That keeps each histogram a measurement of the stage itself rather
 //! than a bimodal mix of real work and no-op early returns, and makes
 //! `_count` a usable "how often did this stage run per write" signal.
@@ -32,17 +31,13 @@
 //!   bounded bucket instead of `+Inf`.
 //! - **`redb_apply`** — the B-tree page mutations of every phase plus
 //!   the idempotency stamp, all in memory with no fsync. Healthy is
-//!   tens of microseconds, so the bounds start finest of the five
+//!   tens of microseconds, so the bounds start finest of the four
 //!   (0.01 ms); they still reach 250 ms because apply scales with the
 //!   number of phases in a write while commit does not.
 //! - **`redb_commit`** — redb's own durability fsync. Same fsync floor
 //!   as the WAL but a fatter body, so the bounds start coarser
 //!   (0.1 ms) and reach further (500 ms) for a large multi-phase
 //!   transaction on a loaded disk.
-//! - **`hnsw_insert`** — pure in-memory graph work under the writer's
-//!   HNSW mutex, no IO. Healthy is 50–500 µs; bounds start at 0.025 ms
-//!   to resolve the common case, ceiling 100 ms. The tail is lock
-//!   contention, not the insert.
 //! - **`tantivy_index`** — the ack path does NOT write tantivy; it
 //!   enqueues onto the lexical indexer's bounded queue, which the
 //!   indexer drains off the ack path. A send into a queue with room
@@ -77,11 +72,6 @@ pub const REDB_APPLY_MS_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 25.0, 100.0, 250.0,
 ];
 
-/// Bucket bounds (milliseconds) for the HNSW insert stage.
-pub const HNSW_INSERT_MS_BUCKETS: &[f64] = &[
-    0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0,
-];
-
 /// Bucket bounds (milliseconds) for the lexical-index hand-off stage.
 pub const TANTIVY_INDEX_MS_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0,
@@ -96,10 +86,8 @@ pub enum WriteStage {
     WalAppend = 0,
     /// `WriteTransaction::commit` on the per-shard metadata DB.
     RedbCommit = 1,
-    /// Vector insert into the shard's HNSW graph.
-    HnswInsert = 2,
     /// Hand-off of the memory text to the lexical indexer queue.
-    TantivyIndex = 3,
+    TantivyIndex = 2,
     /// Applying every phase into the open write transaction, plus the
     /// idempotency stamp — all the redb work that precedes the commit.
     ///
@@ -107,18 +95,13 @@ pub enum WriteStage {
     /// different questions: apply is how much work the write asks redb
     /// to do, commit is what durability costs. A single `redb` timer
     /// conflates a wide multi-phase write with a slow disk.
-    RedbApply = 4,
+    RedbApply = 3,
 }
 
 /// Label values published by the write-stage histogram family,
 /// indexed by [`WriteStage`].
-pub const WRITE_STAGE_LABELS: &[&str] = &[
-    "wal_append",
-    "redb_commit",
-    "hnsw_insert",
-    "tantivy_index",
-    "redb_apply",
-];
+pub const WRITE_STAGE_LABELS: &[&str] =
+    &["wal_append", "redb_commit", "tantivy_index", "redb_apply"];
 
 impl WriteStage {
     fn idx(self) -> usize {
@@ -132,7 +115,6 @@ impl WriteStage {
         match self {
             Self::WalAppend => WAL_APPEND_MS_BUCKETS,
             Self::RedbCommit => REDB_COMMIT_MS_BUCKETS,
-            Self::HnswInsert => HNSW_INSERT_MS_BUCKETS,
             Self::TantivyIndex => TANTIVY_INDEX_MS_BUCKETS,
             Self::RedbApply => REDB_APPLY_MS_BUCKETS,
         }
@@ -162,7 +144,6 @@ impl WriteStageMetrics {
         let latency_ms = [
             WriteStage::WalAppend,
             WriteStage::RedbCommit,
-            WriteStage::HnswInsert,
             WriteStage::TantivyIndex,
             WriteStage::RedbApply,
         ]
@@ -310,10 +291,9 @@ mod tests {
     fn stage_labels_match_discriminants() {
         assert_eq!(WriteStage::WalAppend.label(), "wal_append");
         assert_eq!(WriteStage::RedbCommit.label(), "redb_commit");
-        assert_eq!(WriteStage::HnswInsert.label(), "hnsw_insert");
         assert_eq!(WriteStage::TantivyIndex.label(), "tantivy_index");
         assert_eq!(WriteStage::RedbApply.label(), "redb_apply");
-        assert_eq!(WRITE_STAGE_LABELS.len(), 5);
+        assert_eq!(WRITE_STAGE_LABELS.len(), 4);
     }
 
     #[test]
@@ -321,12 +301,11 @@ mod tests {
         let m = WriteStageMetrics::new();
         m.record(WriteStage::WalAppend, Duration::from_micros(800));
         m.record(WriteStage::WalAppend, Duration::from_micros(200));
-        m.record(WriteStage::HnswInsert, Duration::from_micros(300));
+        m.record(WriteStage::TantivyIndex, Duration::from_micros(300));
         let s = m.snapshot();
         assert_eq!(s.count(WriteStage::WalAppend), 2);
-        assert_eq!(s.count(WriteStage::HnswInsert), 1);
+        assert_eq!(s.count(WriteStage::TantivyIndex), 1);
         assert_eq!(s.count(WriteStage::RedbCommit), 0);
-        assert_eq!(s.count(WriteStage::TantivyIndex), 0);
         assert_eq!(s.count(WriteStage::RedbApply), 0);
         // 800 µs + 200 µs == 1 ms, in the family's millisecond unit.
         let sum = s.latency_ms[WriteStage::WalAppend as usize].sum;
@@ -338,7 +317,6 @@ mod tests {
         for stage in [
             WriteStage::WalAppend,
             WriteStage::RedbCommit,
-            WriteStage::HnswInsert,
             WriteStage::TantivyIndex,
             WriteStage::RedbApply,
         ] {
@@ -346,7 +324,7 @@ mod tests {
             assert!(b.windows(2).all(|w| w[0] < w[1]), "{stage:?} not ascending");
         }
         assert_ne!(
-            WriteStage::HnswInsert.buckets()[0],
+            WriteStage::RedbApply.buckets()[0],
             WriteStage::TantivyIndex.buckets()[0],
             "stages must carry bounds tuned to their own range",
         );

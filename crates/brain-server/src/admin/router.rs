@@ -109,15 +109,6 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         snapshot::handle,
     );
 
-    // ──────── /v1/rebuild-ann ──────────────────────────────────────────
-    let r = with_state(
-        r,
-        Method::POST,
-        "/v1/rebuild-ann",
-        state.clone(),
-        rebuild::handle,
-    );
-
     // ──────── /v1/rebuild ──────────────────────────────────────────────
     let r = with_state(
         r,

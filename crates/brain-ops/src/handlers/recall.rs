@@ -3529,7 +3529,6 @@ mod tests {
     #[test]
     fn fetch_candidate_texts_walls_foreign_space_memory() {
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-        use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
         use brain_metadata::tables::text::TEXTS_TABLE;
         use brain_metadata::MetadataDb;
@@ -3562,11 +3561,8 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let metadata: Arc<MetadataDb> =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(ZeroDispatcher) as Arc<dyn brain_embed::Dispatcher>,
-            shared,
-            hnsw_writer,
             metadata.clone(),
             tempdir.path(),
         );

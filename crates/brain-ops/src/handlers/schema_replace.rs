@@ -304,7 +304,6 @@ fn hash_schema_replace_request(req: &SchemaReplaceRequest) -> [u8; 32] {
 mod tests {
     use super::*;
     use brain_embed::{Dispatcher, VECTOR_DIM};
-    use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::store::{schema_active, schema_upload};
     use brain_metadata::MetadataDb;
     use brain_planner::{SharedMetadataDb, WriterHandle};
@@ -351,11 +350,8 @@ mod tests {
             wtxn.commit().unwrap();
             id
         };
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            hnsw_writer,
             metadata.clone(),
             dir.path(),
         )
@@ -397,18 +393,16 @@ mod tests {
             wtxn.commit().unwrap();
             id
         };
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let (tx, rx) = flume::unbounded::<crate::writer::SchemaFlagSweepJob>();
         // One keyed resolver, shared by this writer and the executor below: a
         // second over the same shard root could not open the per-namespace
         // file redb already holds.
         let stores = crate::test_support::keyed_stores_for_tests(metadata.clone(), dir.path());
-        let mut real = crate::writer::RealWriterHandle::new(stores.clone(), hnsw_writer);
+        let mut real = crate::writer::RealWriterHandle::new(stores.clone());
         real.set_schema_flag_sweep_sender(tx);
         let writer = Arc::new(real);
         let executor = crate::test_support::executor_sharing_stores(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
             stores,
             writer as Arc<dyn WriterHandle>,
         )

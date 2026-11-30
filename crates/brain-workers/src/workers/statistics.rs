@@ -1,6 +1,6 @@
 //! Statistics update worker.
 //!
-//! Every 5 min, scans `MEMORIES_TABLE` + `SharedHnsw` and refreshes
+//! Every 5 min, scans every space's `MEMORIES_TABLE` and refreshes
 //! a per-shard `Stats` cache. The `ADMIN_STATS` handler holds a clone
 //! of [`StatisticsUpdateWorker::cache_handle`] and reads the cache
 //! without doing the scan itself.
@@ -36,7 +36,7 @@ use crate::worker::Worker;
 pub struct Stats {
     pub memory_count: u64,
     pub tombstone_count: u64,
-    /// `tombstone_count / total_entries` (HNSW len). `0.0` if empty.
+    /// `tombstone_count / memory_count`, from the rows. `0.0` if empty.
     pub tombstone_ratio: f32,
     /// nanos since the oldest memory's `created_at`. `None` if empty.
     pub oldest_memory_age_nanos: Option<u64>,
@@ -117,14 +117,14 @@ async fn do_stats_cycle(
 ) -> Result<usize, WorkerError> {
     let started = Instant::now();
     let now_nanos = now_unix_nanos();
-    let index = ctx.ops.executor.index.clone();
-
     let mut memory_count = 0;
+    let mut tombstone_count = 0;
     let mut oldest_created: Option<u64> = None;
     let mut newest_created: Option<u64> = None;
     for metadata in ctx.ops.executor.stores.sweep_targets() {
-        let (count, oldest, newest) = scan_memories(&metadata)?;
+        let (count, forgotten, oldest, newest) = scan_memories(&metadata)?;
         memory_count += count;
+        tombstone_count += forgotten;
         if let Some(value) = oldest {
             oldest_created = Some(oldest_created.map_or(value, |prior| prior.min(value)));
         }
@@ -136,12 +136,12 @@ async fn do_stats_cycle(
         oldest_created = None;
         newest_created = None;
     }
-    let total_hnsw = index.len() as u64;
-    let tombstone_count = index.tombstone_count() as u64;
-    let tombstone_ratio = if total_hnsw == 0 {
+    // From the rows, which are authoritative: the share of memory rows a
+    // FORGET has soft-tombstoned.
+    let tombstone_ratio = if memory_count == 0 {
         0.0
     } else {
-        tombstone_count as f32 / total_hnsw as f32
+        tombstone_count as f32 / memory_count as f32
     };
 
     let snapshot = Stats {
@@ -169,7 +169,7 @@ async fn do_stats_cycle(
 
 fn scan_memories(
     metadata: &brain_planner::SharedMetadataDb,
-) -> Result<(u64, Option<u64>, Option<u64>), WorkerError> {
+) -> Result<(u64, u64, Option<u64>, Option<u64>), WorkerError> {
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("stats rtxn: {e:?}")))?;
@@ -178,6 +178,7 @@ fn scan_memories(
         .map_err(|e| WorkerError::Ops(format!("open MEMORIES: {e:?}")))?;
 
     let mut count = 0u64;
+    let mut forgotten = 0u64;
     let mut oldest: Option<u64> = None;
     let mut newest: Option<u64> = None;
     for entry in table
@@ -187,11 +188,12 @@ fn scan_memories(
         let (_, value) = entry.map_err(|e| WorkerError::Ops(format!("memory row: {e:?}")))?;
         let meta = value.value();
         count += 1;
+        forgotten += u64::from(!meta.is_active());
         let c = meta.created_at_unix_nanos;
         oldest = Some(oldest.map_or(c, |o| o.min(c)));
         newest = Some(newest.map_or(c, |n| n.max(c)));
     }
-    Ok((count, oldest, newest))
+    Ok((count, forgotten, oldest, newest))
 }
 
 fn now_unix_nanos() -> u64 {

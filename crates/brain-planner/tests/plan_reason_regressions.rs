@@ -24,7 +24,6 @@ use brain_core::{
     StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::IndexParams;
 use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
@@ -90,6 +89,39 @@ fn sim_vector(sim: f32, axis: usize) -> [f32; VECTOR_DIM] {
     v
 }
 
+/// The caller space's memories, probed by exact cosine — what the read path's
+/// single-space lane does for a space under the brute-force tier.
+struct ExactSpace(Vec<(MemoryId, [f32; VECTOR_DIM])>);
+
+impl brain_index::SemanticRetriever for ExactSpace {
+    fn retrieve(
+        &self,
+        query: &brain_index::SemanticQuery,
+        _scope: brain_index::SemanticScope,
+        config: &brain_index::SemanticRetrieverConfig,
+        _arena: Option<&dyn brain_index::SpaceVectorSource>,
+    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+        let brain_index::SemanticQuery::Vector(q) = query else {
+            return Ok(Vec::new());
+        };
+        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut hits: Vec<(MemoryId, f32)> = self
+            .0
+            .iter()
+            .map(|(id, v)| {
+                let dot: f32 = q.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
+                (*id, dot / (norm(&q[..]) * norm(v)))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        hits.truncate(config.top_k);
+        Ok(brain_index::project_memory_hits(
+            hits,
+            config.similarity_threshold,
+        ))
+    }
+}
+
 struct NopWriter;
 impl WriterHandle for NopWriter {
     fn reserve_memory_id<'a>(
@@ -131,13 +163,8 @@ fn build_fixture(
     let shard_store: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
 
-    let (shared, mut hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
-        brain_index::SharedHnsw::from_index(idx)
-    };
-    let ctx = ExecutorContext::new(
+    let mut ctx = ExecutorContext::new(
         Arc::new(AxisZeroDispatcher) as Arc<dyn Dispatcher>,
-        shared,
         shard_store,
         Arc::new(NopWriter) as Arc<dyn WriterHandle>,
     )
@@ -213,13 +240,12 @@ fn build_fixture(
     }
     wtxn.commit().unwrap();
 
-    for (i, sim) in sims.iter().enumerate() {
-        if let Some(sim) = sim {
-            hnsw_writer
-                .insert(ids[i], &sim_vector(*sim, i + 1))
-                .unwrap();
-        }
-    }
+    let indexed: Vec<(MemoryId, [f32; VECTOR_DIM])> = sims
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sim)| sim.map(|sim| (ids[i], sim_vector(sim, i + 1))))
+        .collect();
+    ctx.semantic = Some(Arc::new(ExactSpace(indexed)));
     Fixture {
         ctx,
         ids,

@@ -4,9 +4,8 @@
 //! with the parameters and lifecycle (build, search, snapshot, rebuild).
 //!
 //! This crate is a **closed leaf**: vectors in, candidates out. It has
-//! no dependency on `brain-storage` or `brain-metadata`; the cross-crate
-//! composition (rebuilding the HNSW from arena slots + active-memory
-//! scans) lives in a higher-layer crate.
+//! no dependency on `brain-storage` or `brain-metadata`; folding a space's
+//! own rows into its graph lives in a higher-layer crate.
 //!
 //! The lexical half is per space. A space's two tantivy indexes are its
 //! own, so no read walks another space's postings and no commit advances
@@ -33,9 +32,8 @@ pub mod hype_hnsw;
 pub mod idmap;
 pub mod params;
 pub mod persistence;
-pub mod rebuild;
 pub mod semantic_retriever;
-pub mod shared;
+pub mod space_graph;
 pub mod space_vector_source;
 pub mod statement_hnsw;
 pub mod statement_question_hnsw;
@@ -63,7 +61,6 @@ pub use persistence::{
     load_derived_snapshot, save_derived_snapshot, DerivedBody, LoadedDerived, ParamsFingerprint,
     ParsedDerivedBody, SnapshotError, SourceDigest,
 };
-pub use rebuild::RebuildReport;
 pub use semantic_retriever::{
     ensure_embedder_match, project_memory_hits, project_statement_hits,
     validate_filters_for_scope as validate_semantic_filters, SemanticError, SemanticFilters,
@@ -72,7 +69,6 @@ pub use semantic_retriever::{
     DEFAULT_TIMEOUT_MS as SEMANTIC_DEFAULT_TIMEOUT_MS, DEFAULT_TOP_K as SEMANTIC_DEFAULT_TOP_K,
     EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };
-pub use shared::{FlushReport, PendingEntry, SharedHnsw, Writer};
 pub use space_vector_source::SpaceVectorSource;
 pub use statement_hnsw::{
     RebuildReport as StatementRebuildReport, StatementHnswError, StatementHnswIndex,

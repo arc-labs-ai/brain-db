@@ -344,26 +344,6 @@ async fn metrics_emits_build_info_and_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn metrics_emits_hnsw_counts() {
-    let server = start_admin_with_shards(1).await;
-    let (code, body) = http_get(server.admin_addr, "/metrics").await;
-    assert_eq!(code, 200);
-    assert!(
-        body.contains("brain_hnsw_node_count{shard=\"0\"}"),
-        "missing brain_hnsw_node_count; body:\n{body}"
-    );
-    assert!(
-        body.contains("brain_hnsw_tombstone_count{shard=\"0\"}"),
-        "missing brain_hnsw_tombstone_count"
-    );
-    assert!(
-        body.contains("brain_hnsw_tombstone_ratio{shard=\"0\"}"),
-        "missing brain_hnsw_tombstone_ratio"
-    );
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_emits_retriever_and_query_series() {
     // The retriever_* / query_* families are always wired (recall runs
     // on every shard), so their series are present at startup with zero
@@ -449,10 +429,10 @@ async fn metrics_emits_worker_counters() {
     let server = start_admin_with_shards(1).await;
     let (code, body) = http_get(server.admin_addr, "/metrics").await;
     assert_eq!(code, 200);
-    // brain-workers ships 12 background workers per shard.
+    // brain-workers ships a set of background workers per shard.
     // We assert presence of at least the headline cycle counters for
     // a couple of well-known names; counts are 0 (workers sleep).
-    for worker in ["decay", "consolidation", "hnsw_maintenance"] {
+    for worker in ["decay", "consolidation", "statistics"] {
         let needle = format!("brain_worker_cycles_total{{shard=\"0\",worker=\"{worker}\"}}");
         assert!(body.contains(&needle), "missing {needle}; body:\n{body}");
     }
@@ -687,26 +667,9 @@ async fn config_set_level_unavailable_without_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rebuild_ann_alias_still_works() {
-    // Back-compat: POST /v1/rebuild-ann rebuilds the memory HNSW and
-    // returns 201 with an entries/elapsed body.
-    let server = start_admin_with_shards(1).await;
-    let (code, body) = http_post_authed(server.admin_addr, "/v1/rebuild-ann").await;
-    assert_eq!(code, 201, "rebuild-ann should succeed; body:\n{body}");
-    assert!(body.contains("\"entries\""), "body:\n{body}");
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_each_target_returns_201() {
     let server = start_admin_with_shards(1).await;
-    for target in [
-        "memory_hnsw",
-        "entity_hnsw",
-        "hype_hnsw",
-        "statement_question_hnsw",
-        "all",
-    ] {
+    for target in ["entity_hnsw", "hype_hnsw", "statement_question_hnsw", "all"] {
         let path = format!("/v1/rebuild?index={target}");
         let (code, body) = http_post_authed(server.admin_addr, &path).await;
         assert_eq!(code, 201, "rebuild {target} should 201; body:\n{body}");

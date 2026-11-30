@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, SessionId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{
@@ -93,15 +92,12 @@ fn build_fixture_with(bus: EventBus) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     // One resolver for the writer and the executor both: a second over this
     // shard root could not open the per-namespace file redb already holds.
     let stores = brain_ops::test_support::keyed_stores_for_tests(metadata, tempdir.path());
-    let writer =
-        Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer).with_event_bus(bus.clone()));
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()).with_event_bus(bus.clone()));
     let executor = brain_ops::test_support::executor_sharing_stores(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
         stores,
         writer as Arc<dyn WriterHandle>,
     );

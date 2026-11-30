@@ -2543,7 +2543,6 @@ mod auto_supersede_question_bridge_tests {
     use brain_index::statement_question_hnsw::{
         statement_question_default_params, StatementQuestionHnswIndex,
     };
-    use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::{DeclScope, MetadataDb, RowScope};
     use brain_planner::SharedMetadataDb;
@@ -2572,8 +2571,7 @@ mod auto_supersede_question_bridge_tests {
         let dir = TempDir::new().unwrap();
         let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
         let metadata: SharedMetadataDb = Arc::new(db);
-        let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata), hnsw_writer);
+        let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata));
         let bridge = Arc::new(RwLock::new(
             StatementQuestionHnswIndex::new(statement_question_default_params()).unwrap(),
         ));

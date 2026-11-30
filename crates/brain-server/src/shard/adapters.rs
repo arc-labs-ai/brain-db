@@ -1,9 +1,7 @@
 //! Background-worker source adapters wired to per-shard state.
 //!
-//! There are four pluggable "source" traits with `Disabled*` defaults:
+//! There are three pluggable "source" traits with `Disabled*` defaults:
 //!
-//! - `RebuildSource`: feeds `HnswMaintenanceWorker` the active
-//!   `(MemoryId, vector)` pairs for full rebuild.
 //! - `WalRetentionSource`: tells `WalRetentionWorker` which segments
 //!   are past `durable_lsn` and removes them.
 //! - `SnapshotSource`: backs `SnapshotWorker`'s take / list / delete.
@@ -15,7 +13,7 @@
 //!
 //! Every worker is registered against the per-shard scheduler with the
 //! `Disabled*` defaults; real adapters are plugged in for the first
-//! three. The fourth — cache eviction — stays disabled and is
+//! two. The third — cache eviction — stays disabled and is
 //! constructed at the call-site (no adapter struct here).
 //!
 //! All adapters are `!Send + !Sync` by construction (they hold
@@ -36,10 +34,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brain_core::{MemoryId, SlotIndex, SlotVersion};
-use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_ops::memory_artifact::decode_vector;
+use brain_core::{SlotIndex, SlotVersion};
+use brain_index::{SpaceVectorSource, VECTOR_DIM};
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
 use brain_storage::arena::ArenaFile;
@@ -48,7 +44,6 @@ use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
 use brain_storage::wal::CheckpointFuture as WalCheckpointFuture;
 use brain_storage::wal::Wal;
-use brain_workers::hnsw_maint::{RebuildSource, RebuildSourceError, SnapshotFuture};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
     SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture,
@@ -57,7 +52,6 @@ use brain_workers::wal_retention::{
     CheckpointDesc, CheckpointFuture, DeleteFuture as WalDeleteFuture, SegmentDesc,
     SegmentListFuture, WalRetentionSource, WalRetentionSourceError,
 };
-use redb::ReadableTable;
 
 use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
 
@@ -110,159 +104,6 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
                 "entity-HNSW insert failed; entity is durable but tier-3-unreachable until a rebuild",
             );
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RedbRebuildSource — enumerate live vectors from the authoritative redb store.
-// ---------------------------------------------------------------------------
-
-/// Yields a `(MemoryId, vector)` for every live (active, non-hard-forgotten)
-/// memory by joining `MEMORIES_TABLE` (membership + tombstone state) with
-/// redb `memory_vectors`, the embedding's only durable home.
-///
-/// This is the rebuild substrate for **runtime** full rebuilds (the HNSW
-/// maintenance worker and the admin `rebuild-ann` route). Unlike
-/// the durable metadata source, it sees memories encoded in the current run: the
-/// arena is populated only by WAL recovery on restart, so a live encode never
-/// reaches it, whereas its vector is committed to redb on the ENCODE ack path.
-/// Rebuilding from the arena alone would silently drop every same-run memory;
-/// rebuilding from redb yields the complete live set.
-///
-/// A memory row has two durable homes, and a complete rebuild reads both. A
-/// live write lands in its own namespace's store under `ns/<id>/`; WAL replay
-/// applies into the shard store, which is what makes a crashed shard
-/// restartable. So a rebuild over either one alone publishes a graph missing
-/// the other's memories, and the index is shard-wide, so the scan gathers every
-/// namespace plus the shard store and the caller publishes once.
-///
-/// **A namespace store's row wins** wherever a memory is in both. Replay runs
-/// at boot and live writes follow it, so the namespace copy is the later one —
-/// and a memory FORGOTten after a restart is tombstoned there while the shard
-/// store still holds the active row replay wrote. Preferring the shard store
-/// would put a forgotten memory back in the searchable graph.
-///
-/// Each store's scan runs under its own redb read txn (snapshot-isolated), so a
-/// concurrent writer on the shard can't tear an enumeration.
-pub(crate) struct RedbRebuildSource<const D: usize> {
-    stores: brain_planner::executor::context::NamespaceStores,
-    shard_root: PathBuf,
-}
-
-impl<const D: usize> RedbRebuildSource<D> {
-    pub(crate) fn new(
-        stores: brain_planner::executor::context::NamespaceStores,
-        shard_root: PathBuf,
-    ) -> Self {
-        Self { stores, shard_root }
-    }
-}
-
-impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
-    fn snapshot_vectors(&self) -> SnapshotFuture<'_, D> {
-        // A rebuild replaces the live graph, so a store set missing one
-        // namespace would publish that tenant's memories as unsearchable.
-        // Refuse instead and leave the graph as it is.
-        let stores =
-            crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
-                .map_err(RebuildSourceError::Failed);
-        Box::pin(async move {
-            let stores = stores?;
-            let mut out = Vec::new();
-            // Every memory id a space store holds a row for, whatever its
-            // state, claimed once so no id is published twice.
-            let mut claimed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
-            let scan = |metadata: &SharedMetadataDb,
-                        claimed: &mut std::collections::HashSet<[u8; 16]>,
-                        out: &mut Vec<(MemoryId, [f32; D])>,
-                        claim: bool|
-             -> Result<(), RebuildSourceError> {
-                let rtxn = metadata
-                    .read_txn()
-                    .map_err(|e| RebuildSourceError::Failed(format!("read_txn: {e}")))?;
-                let table = rtxn
-                    .open_table(MEMORIES_TABLE)
-                    .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
-                // One reader for the whole scan, not one per row: this walks
-                // every live memory in the store.
-                //
-                // The captured scope is a placeholder and MUST stay unused:
-                // a rebuild spans every space in the store, so there is no one
-                // caller scope to assert, and every read below goes through
-                // `get_of_row`, which takes the keying from the row's own
-                // scope. A `get(id)` on this reader would check against
-                // namespace 0 and refuse everything.
-                let vectors = brain_metadata::VectorReader::open(
-                    &rtxn,
-                    metadata.subject_keys(),
-                    brain_metadata::RowScope::from_bytes(0, [0u8; 16]),
-                )
-                .map_err(|e| RebuildSourceError::Failed(format!("open vector reader: {e}")))?;
-                for entry in table
-                    .iter()
-                    .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
-                {
-                    let (key_guard, row_guard) = entry
-                        .map_err(|e| RebuildSourceError::Failed(format!("memories row: {e}")))?;
-                    let key = key_guard.value();
-                    if claim {
-                        claimed.insert(key);
-                    } else if claimed.contains(&key) {
-                        continue;
-                    }
-                    let row = row_guard.value();
-                    // A tombstoned (inactive) or hard-forgotten memory must not
-                    // re-enter the searchable graph. This is the durable live-row
-                    // filter used by the metadata source.
-                    if !row.is_active() || row.is_hard_forgotten() {
-                        continue;
-                    }
-                    // The vector lives in redb `memory_vectors`, written on the
-                    // ack path. A missing row means the memory has no stored
-                    // vector — skip rather than insert a zero vector that would
-                    // pollute nearest-neighbour scores.
-                    // Three states. `Ok(None)` is a memory with no stored
-                    // vector; an `Err` is a vector that is THERE and will not
-                    // open — an erased subject's embedding. Both skip the
-                    // row, because a rebuild must not abort over one erasure,
-                    // but only the second is logged: conflating them would
-                    // make a sealed class read as an absent one.
-                    let vec = match vectors
-                        .get_of_row(&row)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| {
-                            b.map(|b| decode_vector(&b).map_err(|e| e.to_string()))
-                                .transpose()
-                        }) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "brain_server::rebuild",
-                                memory_id = ?key,
-                                error = %e,
-                                "stored vector did not open; this row stays out of the rebuilt \
-                                 index",
-                            );
-                            continue;
-                        }
-                    };
-                    let mut v = [0.0_f32; D];
-                    // D == VECTOR_DIM in every shard monomorphisation; the min
-                    // guard keeps a mismatched const from panicking.
-                    let n = v.len().min(vec.len());
-                    v[..n].copy_from_slice(&vec[..n]);
-                    out.push((MemoryId::from_be_bytes(key), v));
-                }
-                Ok(())
-            };
-            // Every memory row is in its space's own store; the shard store
-            // holds none (architecture §2).
-            for metadata in crate::shard::rebuild::TenantStores::tenant_stores(&stores) {
-                scan(metadata, &mut claimed, &mut out, true)?;
-            }
-            Ok(out)
-        })
     }
 }
 
@@ -431,7 +272,6 @@ impl WalRetentionSource for WalDirRetentionSource {
 ///   <data_dir>/<shard_id>/snapshots/<snapshot_id>/
 ///     arena.bin       (copy of the arena at checkpoint time)
 ///     metadata.redb   (copy of the redb file under read txn)
-///     hnsw.{graph,data,brain}   (SharedHnsw::save_snapshot output)
 ///     entity_hnsw.{graph,data,brain}, hype_hnsw.{graph,data,brain},
 ///     statement_hnsw.{graph,data,brain}, statement_question_hnsw.{graph,data,brain}
 ///     manifest.toml   ({ shard_uuid, durable_lsn, taken_at, ... })
@@ -439,9 +279,8 @@ impl WalRetentionSource for WalDirRetentionSource {
 ///
 /// `take_snapshot` runs the procedure (CHECKPOINT_BEGIN →
 /// msync arena → CHECKPOINT_END), copies the on-disk arena + metadata
-/// files, then asks the per-shard `SharedHnsw` to write its snapshot
-/// triple (`hnsw.graph` / `hnsw.data` / `hnsw.brain` per SD-4.5-1)
-/// into the same directory. Taking the snapshot advances the shard's durable
+/// files, then writes the derived index snapshots into the same directory.
+/// Taking the snapshot advances the shard's durable
 /// point so retention can retire the bytes covered by that bound.
 ///
 /// The checkpoint's `durable_lsn` is covered by the bundled `metadata.redb`:
@@ -450,8 +289,8 @@ impl WalRetentionSource for WalDirRetentionSource {
 /// `durable_lsn` forward. `arena.bin` is a derived at-rest image, never the
 /// sole home of anything recovery needs. A live memory's embedding is
 /// committed to redb `memory_vectors` on the ENCODE ack path, arena slot
-/// contents are materialised only by WAL replay, and every HNSW rebuild — at
-/// boot and at runtime — enumerates redb. A torn or stale arena image therefore
+/// contents are materialised only by WAL replay, and every index rebuild
+/// enumerates redb. A torn or stale arena image therefore
 /// costs nothing a rebuild from redb does not restore. The msync guarantees
 /// that every arena write made on the shard reactor before the checkpoint — the
 /// allocator's pending-write flags and the slot contents materialised by a
@@ -476,9 +315,7 @@ pub(crate) struct ShardSnapshotSource {
     /// namespace can be provisioned after the shard started.
     tenant_stores: brain_planner::executor::context::NamespaceStores,
     shard_root: PathBuf,
-    hnsw: SharedHnsw,
-    /// The derived HNSW indexes whose snapshots ride in the same bundle as
-    /// the memory graph's.
+    /// The derived HNSW indexes whose snapshots ride in the bundle.
     derived: crate::shard::rebuild::DerivedIndexes,
     next_checkpoint_id: RefCell<u64>,
     /// The per-shard writer's redb-committed-LSN watermark. The
@@ -501,7 +338,6 @@ impl ShardSnapshotSource {
         wal: Rc<RefCell<Option<Wal>>>,
         metadata: SharedMetadataDb,
         tenant_stores: brain_planner::executor::context::NamespaceStores,
-        hnsw: SharedHnsw,
         redb_committed_watermark: RedbCommittedWatermark,
         derived: crate::shard::rebuild::DerivedIndexes,
     ) -> Self {
@@ -533,7 +369,6 @@ impl ShardSnapshotSource {
             metadata,
             tenant_stores,
             shard_root,
-            hnsw,
             derived,
             next_checkpoint_id: RefCell::new(next_id),
             redb_committed_watermark,
@@ -836,16 +671,11 @@ impl SnapshotSource for ShardSnapshotSource {
                 }
             }
 
-            // 7. HNSW snapshot (graph + data + brain wrapper). Writes
-            //    three files under `dir` with basename "hnsw"; per
-            //    SD-4.5-1, `hnsw_rs::file_dump` is a 2-file format and
-            //    the wrapper carries shard_uuid + durable_lsn + the
-            //    BLAKE3 footer.
-            let durable_lsn_for_hnsw =
+            // 7. Derived index snapshots. No memory graph rides in the
+            //    bundle: a space's memory graph is folded from its own rows
+            //    and is never persisted with vectors.
+            let durable_lsn_for_derived =
                 brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
-            self.hnsw
-                .save_snapshot(&dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
-                .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
             // The derived snapshots are caches over rows this bundle already
             // captured, so a sweep that cannot be completed costs the bundle
             // nothing but the snapshots: the restore rebuilds them from rows.
@@ -856,7 +686,7 @@ impl SnapshotSource for ShardSnapshotSource {
                 Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
                     &dir,
                     self.shard_uuid,
-                    durable_lsn_for_hnsw,
+                    durable_lsn_for_derived,
                     &stores,
                     &self.derived,
                 ),
@@ -871,9 +701,9 @@ impl SnapshotSource for ShardSnapshotSource {
             //    durable_lsn — the point recovery replays the bundled WAL
             //    up to. Hash every bundle file (arena, metadata, each WAL
             //    segment) with BLAKE3 so restore can verify integrity
-            //    before swapping files into the live data dir. The HNSW
-            //    triple is intentionally excluded: it's rebuilt on
-            //    restore, never trusted from the bundle.
+            //    before swapping files into the live data dir. The derived
+            //    snapshots are intentionally excluded: they are rebuilt
+            //    on restore, never trusted from the bundle.
             let mut files = std::collections::BTreeMap::new();
             for rel in std::iter::once("arena.bin".to_string())
                 .chain(std::iter::once("metadata.redb".to_string()))
@@ -1084,202 +914,6 @@ mod tests {
         handle.join().expect("join glommio executor")
     }
 
-    // ---- RedbRebuildSource ------------------------------------------------
-
-    /// The runtime rebuild source must enumerate the durable redb store, not
-    /// the arena: a memory encoded in the current run has its vector in redb
-    /// (written on the ENCODE ack path) but never in the arena (populated only
-    /// by WAL recovery). This proves the source returns exactly the live
-    /// (active, vector-bearing) memories and skips tombstoned rows and rows
-    /// with no stored vector.
-    ///
-    /// The rows are seeded in the **per-namespace** store, which is where the
-    /// writer puts them, and the shard store is left empty: a source reading
-    /// the shard store returns nothing and publishing that empties the memory
-    /// graph on the first maintenance rebuild.
-    #[test]
-    fn redb_rebuild_source_enumerates_live_same_run_memories() {
-        use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-        use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
-        use brain_ops::memory_artifact::put_memory_vector;
-        use brain_planner::executor::context::NamespaceStores;
-
-        let tmp = TempDir::new().unwrap();
-        let shard_root = tmp.path().to_path_buf();
-        let md_path = brain_storage::ShardPaths::at(&shard_root).metadata_db();
-        let md = MetadataDb::open(&md_path)
-            .expect("MetadataDb::open")
-            .with_entity_keys(std::sync::Arc::new(
-                brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            ));
-        let shard_store: SharedMetadataDb = Arc::new(md);
-        let resolver = NamespaceStores::new(shard_store.clone(), shard_root.clone())
-            .with_key_sources(std::sync::Arc::new(
-                brain_planner::executor::context::FixtureKeySources,
-            ));
-        let metadata = resolver
-            .space(NamespaceId::SYSTEM, [0u8; 16])
-            .expect("the namespace store opens");
-
-        let space: SpaceId = [0u8; 16].into();
-        let row = |slot: u64| {
-            MemoryMetadata::new_active(
-                MemoryId::pack(0, slot, 1),
-                NamespaceId::SYSTEM,
-                space,
-                SessionId(1),
-                slot,
-                1,
-                // No contributing end user and no credential chain in a
-                // fixture row: a delegated write names no subject, and the
-                // lowest tier is the one a replay can never raise.
-                None,
-                brain_core::TrustTier::Asserted,
-                MemoryKind::Episodic,
-                [0u8; 16],
-                0.5,
-                8,
-                1_700_000_000_000_000_000,
-            )
-        };
-        let live_vec = |first: f32| {
-            let mut v = vec![0.0_f32; VECTOR_DIM];
-            v[0] = first;
-            v
-        };
-
-        // slot 1 + 2: active with a stored vector → returned.
-        // slot 3: tombstoned (ACTIVE cleared) but has a vector → skipped.
-        // slot 4: active but no artifact bundle → skipped.
-        {
-            let wtxn = metadata.write_txn().expect("write_txn");
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-                let m1 = row(1);
-                let m2 = row(2);
-                let mut m3 = row(3);
-                m3.set_flag(flags::ACTIVE, false);
-                let m4 = row(4);
-                t.insert(&m1.memory_id_bytes, &m1).unwrap();
-                t.insert(&m2.memory_id_bytes, &m2).unwrap();
-                t.insert(&m3.memory_id_bytes, &m3).unwrap();
-                t.insert(&m4.memory_id_bytes, &m4).unwrap();
-            }
-            for (slot, first) in [(1u64, 0.25_f32), (2, 0.5), (3, 0.75)] {
-                let id = MemoryId::pack(0, slot, 1);
-                put_memory_vector(
-                    &wtxn,
-                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                        .expect("keying"),
-                    id.to_be_bytes(),
-                    &live_vec(first),
-                )
-                .expect("seed vector");
-            }
-            wtxn.commit().expect("commit");
-        }
-
-        // WAL replay applies each record in its own space's store, so a
-        // memory only replay wrote back sits in a space store like any other:
-        //
-        // slot 9: live, in a SECOND space's store — the rebuild covers every
-        //         space store, not only the nil space's.
-        // slot 3: a stale live copy of the row the nil space's store has
-        //         TOMBSTONED, left in the shard store, which holds no memory
-        //         row the rebuild reads (§2); it must not resurrect.
-        let other_space: SpaceId = [7u8; 16].into();
-        let other_ord = resolver
-            .space_ord(NamespaceId::SYSTEM, other_space)
-            .expect("space ordinal");
-        let other = resolver
-            .space(NamespaceId::SYSTEM, other_space)
-            .expect("the second space store opens");
-        {
-            let id = MemoryId::pack_in(0, other_ord, 9, 1);
-            let mut replayed = row(9);
-            replayed.memory_id_bytes = id.to_be_bytes();
-            replayed.space_id_bytes = other_space.into();
-            let wtxn = other.write_txn().expect("write_txn");
-            wtxn.open_table(MEMORIES_TABLE)
-                .expect("open memories")
-                .insert(&replayed.memory_id_bytes, &replayed)
-                .unwrap();
-            put_memory_vector(
-                &wtxn,
-                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                    .expect("keying"),
-                id.to_be_bytes(),
-                &live_vec(0.9),
-            )
-            .expect("seed vector");
-            wtxn.commit().expect("commit");
-        }
-        {
-            let wtxn = shard_store.write_txn().expect("write_txn");
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-                let forgotten_live = row(3);
-                t.insert(&forgotten_live.memory_id_bytes, &forgotten_live)
-                    .unwrap();
-            }
-            let id = MemoryId::pack(0, 3, 1);
-            put_memory_vector(
-                &wtxn,
-                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                    .expect("keying"),
-                id.to_be_bytes(),
-                &live_vec(0.75),
-            )
-            .expect("seed vector");
-            wtxn.commit().expect("commit");
-        }
-
-        let pairs = glommio_run({
-            let resolver = resolver.clone();
-            let shard_root = shard_root.clone();
-            move || async move {
-                let src: RedbRebuildSource<{ VECTOR_DIM }> =
-                    RedbRebuildSource::new(resolver, shard_root);
-                src.snapshot_vectors().await
-            }
-        })
-        .expect("snapshot_vectors");
-
-        assert_eq!(
-            pairs.len(),
-            3,
-            "the two live nil-space rows plus the second space's row"
-        );
-        let (_m1, v1) = pairs
-            .iter()
-            .find(|(m, _)| m.slot() == 1)
-            .expect("slot 1 present");
-        assert!((v1[0] - 0.25).abs() < f32::EPSILON);
-        let (_m2, v2) = pairs
-            .iter()
-            .find(|(m, _)| m.slot() == 2)
-            .expect("slot 2 present");
-        assert!((v2[0] - 0.5).abs() < f32::EPSILON);
-        assert!(
-            pairs.iter().all(|(m, _)| m.slot() != 3),
-            "a memory tombstoned in its space store stays excluded, whatever a stale \
-             shard-store copy says"
-        );
-        assert!(
-            pairs.iter().all(|(m, _)| m.slot() != 4),
-            "vectorless memory must be excluded"
-        );
-        assert!(
-            pairs.iter().any(|(m, _)| m.slot() == 9),
-            "a live row in another space's store is rebuild input"
-        );
-    }
-
-    // ---- WalDirRetentionSource --------------------------------------------
-
     #[test]
     fn retention_source_durable_lsn_round_trips_via_metadata_db() {
         let tmp = TempDir::new().unwrap();
@@ -1413,9 +1047,6 @@ mod tests {
                     .last()
                     .expect("active segment")
                     .segment_seq;
-                let (hnsw, _writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
-                        .expect("SharedHnsw::new");
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root,
@@ -1425,7 +1056,6 @@ mod tests {
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
-                    hnsw,
                     RedbCommittedWatermark::sealed_through(u64::MAX),
                     crate::shard::rebuild::DerivedIndexes::empty(),
                 );
@@ -1529,27 +1159,6 @@ mod tests {
                     .expect("Wal::create_with_config");
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
 
-                // Populate the HNSW so save_snapshot isn't a no-op.
-                let (hnsw_shared, _hnsw_writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
-                        .expect("SharedHnsw::new");
-                let mut v = [0.0_f32; VECTOR_DIM];
-                v[0] = 1.0;
-                let mid = MemoryId::pack(0, 0, 1);
-                hnsw_shared.insert_recovery(mid, &v);
-                // Publish pending into the main epoch so save_snapshot
-                // (which snapshots `main`) isn't an empty-graph no-op.
-                let params = hnsw_shared.params();
-                hnsw_shared
-                    .flush_with_rebuild(move |pending| {
-                        let pairs: Vec<_> =
-                            pending.iter().map(|e| (e.memory_id, e.vector)).collect();
-                        let (idx, _) = brain_index::rebuild::rebuild_impl(params, pairs)?;
-                        Ok(idx)
-                    })
-                    .expect("flush_with_rebuild publishes the vector");
-                assert!(!hnsw_shared.is_empty(), "HNSW main must be non-empty");
-
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root_cloned.clone(),
@@ -1559,7 +1168,6 @@ mod tests {
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
-                    hnsw_shared,
                     // Watermark seeded past the WAL tail so this
                     // bundle-completeness test exercises the normal
                     // (all-committed) checkpoint path.
@@ -1601,8 +1209,8 @@ mod tests {
             "bundle must carry ≥1 WAL segment (the checkpoint tail)"
         );
         assert!(
-            snap_dir.join("hnsw.brain").is_file(),
-            "non-empty HNSW snapshot marker present"
+            !snap_dir.join("hnsw.brain").exists() && !snap_dir.join("hnsw.hnsw.data").exists(),
+            "no memory graph rides in the bundle: it would carry plaintext vectors"
         );
 
         let manifest =
@@ -1680,8 +1288,6 @@ mod tests {
                 let arena = ArenaFile::open(&arena_path, uuid, 8).expect("reopen arena");
                 let arena_cell = Rc::new(RefCell::new(arena));
                 let wal_cell = Rc::new(RefCell::new(None));
-                let (hnsw_shared, _w) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root,
@@ -1691,7 +1297,6 @@ mod tests {
                     wal_cell,
                     metadata.clone(),
                     test_resolver(&metadata),
-                    hnsw_shared,
                     RedbCommittedWatermark::new(),
                     crate::shard::rebuild::DerivedIndexes::empty(),
                 );
@@ -1797,9 +1402,6 @@ mod tests {
                     .await
                     .expect("Wal::create_with_config");
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
-                let (hnsw_shared, _hnsw_writer) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1())
-                        .expect("SharedHnsw::new");
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snapshots_root.clone(),
@@ -1809,7 +1411,6 @@ mod tests {
                     wal_cell.clone(),
                     shard_store.clone(),
                     resolver,
-                    hnsw_shared,
                     RedbCommittedWatermark::sealed_through(u64::MAX),
                     crate::shard::rebuild::DerivedIndexes::empty(),
                 );
@@ -1838,19 +1439,27 @@ mod tests {
             snap_dir.join("metadata.redb").exists(),
             "the bundle carries the shard store"
         );
-        let pairs = glommio_run({
-            let resolver = resolver.clone();
-            let shard_root = shard_root.clone();
-            move || async move {
-                let src: RedbRebuildSource<{ VECTOR_DIM }> =
-                    RedbRebuildSource::new(resolver, shard_root);
-                src.snapshot_vectors().await
-            }
-        })
-        .expect("snapshot_vectors");
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].0.slot(), 3);
-        assert!((pairs[0].1[0] - 0.75).abs() < f32::EPSILON);
+        // The bundled space store carries the memory's vector row, which is
+        // the only home its embedding needs: nothing is rebuilt from the arena.
+        let manifest =
+            SnapshotManifest::read_from(&snap_dir.join(MANIFEST_FILE)).expect("manifest.json");
+        let rows = manifest
+            .files
+            .keys()
+            .find(|k| k.ends_with("/rows.redb"))
+            .expect("the bundle carries the space's rows");
+        let bundled = MetadataDb::open(snap_dir.join(rows)).expect("open bundled space store");
+        let rtxn = bundled.read_txn().expect("read_txn");
+        let vectors = rtxn
+            .open_table(brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE)
+            .expect("open memory vectors");
+        assert!(
+            vectors
+                .get(&memory_id.to_be_bytes())
+                .expect("vector read")
+                .is_some(),
+            "the bundled store holds the memory's vector row"
+        );
     }
 
     // ---- HIGH-1: snapshot-id resume across restart ------------------------
@@ -1897,8 +1506,6 @@ mod tests {
             let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
             let arena_cell = Rc::new(RefCell::new(arena));
             let wal_cell = Rc::new(RefCell::new(None));
-            let (hnsw_shared, _w) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
             let src = ShardSnapshotSource::new(
                 uuid,
                 snapshots_root,
@@ -1908,7 +1515,6 @@ mod tests {
                 wal_cell,
                 metadata.clone(),
                 test_resolver(&metadata),
-                hnsw_shared,
                 RedbCommittedWatermark::new(),
                 crate::shard::rebuild::DerivedIndexes::empty(),
             );
@@ -2002,8 +1608,6 @@ mod tests {
                     wal.append(encode_record(slot)).await.expect("wal append");
                 }
                 let wal_cell = Rc::new(RefCell::new(Some(wal)));
-                let (hnsw, _w) =
-                    brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
                 let src = ShardSnapshotSource::new(
                     uuid,
                     snap_root,
@@ -2013,7 +1617,6 @@ mod tests {
                     wal_cell.clone(),
                     metadata.clone(),
                     test_resolver(&metadata),
-                    hnsw,
                     wm,
                     crate::shard::rebuild::DerivedIndexes::empty(),
                 );
@@ -2060,8 +1663,6 @@ mod tests {
                 .expect("Wal::create_with_config");
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let watermark = RedbCommittedWatermark::sealed_through(2);
-            let (hnsw, _writer) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 snapshot_root_for_executor,
@@ -2071,7 +1672,6 @@ mod tests {
                 wal_cell.clone(),
                 metadata.clone(),
                 test_resolver(&metadata),
-                hnsw,
                 watermark.clone(),
                 crate::shard::rebuild::DerivedIndexes::empty(),
             ));
@@ -2128,8 +1728,6 @@ mod tests {
                 .await
                 .expect("Wal::create_with_config");
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
-            let (hnsw, _writer) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
             let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
                 uuid,
                 base.join("snapshots"),
@@ -2139,7 +1737,6 @@ mod tests {
                 wal_cell.clone(),
                 metadata.clone(),
                 test_resolver(&metadata),
-                hnsw,
                 watermark.clone(),
                 crate::shard::rebuild::DerivedIndexes::empty(),
             ));

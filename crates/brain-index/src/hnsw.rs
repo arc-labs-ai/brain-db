@@ -272,6 +272,12 @@ impl HnswIndex {
     /// Borrow the internal id-map. Snapshot writers need this to
     /// serialise the forward direction + `next_id`.
     #[must_use]
+    /// The underlying graph, for [`crate::space_graph::AdjacencyGraph`] to
+    /// capture its structure from.
+    pub(crate) fn inner(&self) -> &Hnsw<'static, f32, DistCosine> {
+        &self.inner
+    }
+
     pub fn id_map(&self) -> &IdMap {
         &self.id_map
     }

@@ -16,9 +16,6 @@ tracing.workspace = true
 blake3.workspace = true
 crc32c.workspace = true
 parking_lot.workspace = true
-# Lock-free publication for SharedHnsw's two-tier main/pending model:
-# reads against the published main HNSW never block on writes.
-arc-swap = { workspace = true }
 # Lexical retrieval. tantivy provides the BM25 index used by the
 # LexicalRetriever, with a per-shard on-disk layout. Schema-version
 # stamping uses serde_json on the tantivy IndexMeta payload.

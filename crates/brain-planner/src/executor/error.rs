@@ -19,9 +19,7 @@ pub enum ExecError {
     #[error("embedding failed: {0}")]
     EmbedFailed(#[from] EmbedError),
 
-    /// ANN search returned an error (or panicked behind a result;
-    /// `SharedHnsw::search_active` itself is infallible, so this is
-    /// mostly future-proofing).
+    /// The semantic retriever failed to probe a space for a text seed.
     #[error("ANN search failed: {0}")]
     IndexSearchFailed(String),
 

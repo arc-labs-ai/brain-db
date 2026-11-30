@@ -1102,7 +1102,7 @@ pub struct EncodeTraceRelation {
 /// One index the write landed in.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeTraceIndex {
-    /// Index name — e.g. `memory_hnsw`, `memory_text`, `statement_text`.
+    /// Index name — e.g. `memory_vectors`, `memory_text`, `statement_text`.
     pub name: String,
     /// Whether the memory was inserted (`Ok`) or the index was not
     /// applicable to this write (`Skipped`).

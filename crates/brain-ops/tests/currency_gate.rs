@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 use brain_core::{SpaceId, StatementId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::statement::resolve::{currency_to_byte, tier_byte};
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
@@ -95,7 +94,6 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     // ONE resolver, shared by the writer and the executor. Two resolvers over
     // one shard root would each open the same per-namespace file, and redb
     // refuses the second open — so a fixture with two never reaches the gate.
@@ -112,10 +110,9 @@ fn fixture() -> Fixture {
         dir.path().to_path_buf(),
     )
     .with_key_sources(Arc::new(FixtureKeySources));
-    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()));
     let mut executor = ExecutorContext::new(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
         metadata.clone(),
         writer as Arc<dyn WriterHandle>,
     );

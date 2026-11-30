@@ -21,7 +21,6 @@ use brain_core::{
     StatementKind, StatementObject, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::IndexParams;
 use brain_metadata::entity::ops::{entity_put, MentionWrite};
 use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::statement_create;
@@ -242,12 +241,21 @@ fn make_id(i: u64) -> MemoryId {
 struct Fixture {
     ctx: ExecutorContext,
     ids: Vec<MemoryId>,
-    /// The HNSW single-writer handle, shared (via `Arc<RwLock<..>>`)
-    /// with `ctx.index`. Kept so trace tests can tombstone a memory
-    /// (`index_writer.mark_tombstoned(id)`) and have it immediately
-    /// visible via `ctx.index.is_tombstoned`.
-    index_writer: brain_index::Writer,
     _tempdir: tempfile::TempDir,
+}
+
+/// Soft-forget `id`: its row stays, ACTIVE clears — what a FORGET does.
+fn forget(fix: &Fixture, id: MemoryId) {
+    use redb::ReadableTable;
+    let store = fix.ctx.tenant_store().expect("tenant store");
+    let wtxn = store.write_txn().unwrap();
+    {
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut meta = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        meta.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
+        table.insert(id.to_be_bytes(), meta).unwrap();
+    }
+    wtxn.commit().unwrap();
 }
 
 fn build_fixture(
@@ -260,13 +268,8 @@ fn build_fixture(
     let shard_store: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
 
-    let (shared, hnsw_writer) = {
-        let idx = brain_index::HnswIndex::new(IndexParams::default_v1()).unwrap();
-        brain_index::SharedHnsw::from_index(idx)
-    };
     let ctx = ExecutorContext::new(
         Arc::new(dispatcher) as Arc<dyn Dispatcher>,
-        shared,
         shard_store,
         Arc::new(NopWriter) as Arc<dyn WriterHandle>,
     )
@@ -344,7 +347,6 @@ fn build_fixture(
     Fixture {
         ctx,
         ids,
-        index_writer: hnsw_writer,
         _tempdir: tempdir,
     }
 }
@@ -883,10 +885,8 @@ fn reason_trace_fixture() -> Fixture {
 
 #[tokio::test]
 async fn reason_trace_disabled_by_default_leaves_trace_none() {
-    let mut fix = reason_trace_fixture();
-    fix.index_writer
-        .mark_tombstoned(fix.ids[3])
-        .expect("mark_tombstoned must succeed in-test");
+    let fix = reason_trace_fixture();
+    forget(&fix, fix.ids[3]);
 
     let plan = reason_plan(fix.ids[0], 16);
     let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
@@ -903,10 +903,8 @@ async fn reason_trace_disabled_by_default_leaves_trace_none() {
 
 #[tokio::test]
 async fn reason_trace_records_considered_dropped_edges_and_score_breakdown() {
-    let mut fix = reason_trace_fixture();
-    fix.index_writer
-        .mark_tombstoned(fix.ids[3])
-        .expect("mark_tombstoned must succeed in-test");
+    let fix = reason_trace_fixture();
+    forget(&fix, fix.ids[3]);
 
     let plan = reason_plan(fix.ids[0], 16);
     let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
@@ -1126,10 +1124,8 @@ async fn reason_analogical_fit_neutral_when_no_statement_resolves() {
     // scoring entry's analogical_fit must be exactly 1.0 — the
     // feature must be invisible on a corpus with no typed-graph
     // structure at all.
-    let mut fix = reason_trace_fixture();
-    fix.index_writer
-        .mark_tombstoned(fix.ids[3])
-        .expect("mark_tombstoned must succeed in-test");
+    let fix = reason_trace_fixture();
+    forget(&fix, fix.ids[3]);
 
     let plan = reason_plan(fix.ids[0], 16);
     let res = execute_reason(plan, &fix.ctx, true).await.unwrap();

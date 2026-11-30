@@ -20,7 +20,6 @@ const EXPECTED_DASHBOARDS: &[&str] = &[
     "overview",
     "per-shard",
     "storage",
-    "hnsw",
     "workers",
     "network",
     "errors",

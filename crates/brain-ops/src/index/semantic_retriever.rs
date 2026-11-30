@@ -5,8 +5,8 @@
 //! native-buildable on macOS). The impl ties together:
 //!
 //! - `brain-embed::Dispatcher` — for the `SemanticQuery::Text` path.
-//! - `brain-index::SharedHnsw` — substrate memory HNSW
-//!   reader handle.
+//! - per-space memory graphs, built from a space's own rows for spaces above
+//!   the brute-force tier; smaller spaces are scanned exactly.
 //! - `brain-index::StatementHnswIndex` — statement HNSW, populated by
 //!   the statement-embedding worker. A production shard wires it; it
 //!   is `None` only in a fixture built without one.
@@ -33,8 +33,8 @@ use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
     ensure_embedder_match, project_memory_hits, project_statement_hits, validate_semantic_filters,
     HnswIndex, IndexParams, RankedItem, RankedItemId, SemanticError, SemanticFilters,
-    SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope, SharedHnsw,
-    SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX, VECTOR_DIM,
+    SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope, SpaceVectorSource,
+    SEMANTIC_EF_SEARCH_MAX, VECTOR_DIM,
 };
 use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
@@ -44,32 +44,16 @@ use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use futures_lite::future::block_on;
 use parking_lot::RwLock;
+use redb::ReadableTable;
 
-/// Cap on a space's live memory count for the exact brute-force lane. At or
-/// below this, a single-space memory query does an exact cosine scan of only
-/// that space's own stored vectors — the by-id `MEMORY_VECTORS_TABLE` rows,
-/// not the arena (recall = 1.0, where the filtered shared-HNSW walk
-/// misses a sparse tenant at high selectivity). Above it the space is served
-/// by its own HNSW graph ([`BrainSemanticRetriever::per_space_memory`]), which
-/// keeps the walk inside one tenant's vectors at a fraction of the scan's
-/// cost. This threshold is a fixed constant because the `[index]` TOML surface
+/// The brute-force tier: a space's live memory count at or below which its
+/// memory lane is an exact cosine scan of its own stored vectors (the by-id
+/// `MEMORY_VECTORS_TABLE` rows; recall = 1.0). Above it the space is served
+/// by its own graph ([`BrainSemanticRetriever::per_space_memory`]) once that
+/// graph covers it, and by the exact scan until then. This threshold is a fixed constant because the `[index]` TOML surface
 /// does not yet carry an index-tuning block, and the value is calibrated by
 /// the recall probe.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
-
-/// Whether a read scoped to exactly one space admits soft-forgotten
-/// memories.
-///
-/// It does not. Both single-space lanes — the exact scan and the space's own
-/// graph — enumerate the space's own timeline, and a FORGET removes a
-/// memory's timeline row, so a forgotten memory is outside what the space
-/// lists. `include_tombstoned` therefore widens the namespace-wide lane,
-/// where the shared graph still carries a forgotten memory's node, and
-/// does not widen a single-space read. Without this the two single-space
-/// lanes would answer the same request differently: the exact scan can
-/// never reach a forgotten memory, while a graph folded before the FORGET
-/// keeps its node and can.
-const SINGLE_SPACE_INCLUDE_TOMBSTONED: bool = false;
 
 /// Vectors one [`BrainSemanticRetriever::warm_space_graphs`] call folds, across
 /// every resident graph. It bounds how long the warm pass holds the shard's
@@ -84,10 +68,10 @@ pub const SPACE_GRAPH_WARM_BUDGET: usize = 16;
 /// [`BrainSemanticRetriever::warm_space_graphs`], never to a caller. Keeping a
 /// built graph current is work proportional to the writes between two of a
 /// space's own reads, which is a handful, and a space that had to wait for a
-/// warm pass to absorb each write would spend its writing life on the shared
+/// warm pass to absorb each write would spend its writing life on the exact scan
 /// path. So a query folds up to this many outstanding rows and answers from
 /// its own graph; a space with more outstanding than this is handed to the
-/// warm pass and served by the shared graph until it is covered.
+/// warm pass and served by the exact scan until it is covered.
 const SPACE_GRAPH_CATCHUP_MAX: usize = 4;
 
 /// Resident bytes the per-space graphs may hold across every space on a
@@ -107,7 +91,7 @@ const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
 const SPACE_HNSW_MAX_SPACES: usize = 4;
 
 /// Nodes the per-space graphs may hold across every space on a shard. A space
-/// whose row count alone exceeds this keeps the shared path.
+/// whose row count alone exceeds this is scanned exactly.
 const fn space_hnsw_max_nodes() -> usize {
     SPACE_HNSW_BUDGET_BYTES / SPACE_HNSW_BYTES_PER_NODE
 }
@@ -153,7 +137,7 @@ impl SpaceGraphCache {
 
     /// Borrow a space's graph, building an empty one when the space has none.
     /// Returns `None` when `rows` exceeds the resident node ceiling — such a
-    /// space keeps the shared path.
+    /// space is scanned exactly.
     fn entry(
         &mut self,
         key: (u32, [u8; 16]),
@@ -211,7 +195,6 @@ impl SpaceGraphCache {
 #[derive(Clone)]
 pub struct BrainSemanticRetriever {
     embedder: Arc<dyn Dispatcher>,
-    memory_index: SharedHnsw,
     statement_index: Option<Arc<RwLock<StatementHnswIndex>>>,
     /// Optional HyPE pool. When wired, a memory-scope search also probes
     /// the hypothetical-question embeddings with the same query vector and
@@ -241,25 +224,26 @@ pub struct BrainSemanticRetriever {
     /// Per-space HNSW graphs for spaces too large to scan exactly. Derived
     /// from redb on demand; shared by every clone of this retriever.
     space_graphs: Arc<RwLock<SpaceGraphCache>>,
+    /// Geometry and search knobs every per-space graph is built with.
+    graph_params: IndexParams,
 }
 
 impl BrainSemanticRetriever {
     #[must_use]
     pub fn new(
         embedder: Arc<dyn Dispatcher>,
-        memory_index: SharedHnsw,
         statement_index: Option<Arc<RwLock<StatementHnswIndex>>>,
         stores: NamespaceStores,
     ) -> Self {
         Self {
             embedder,
-            memory_index,
             statement_index,
             hype_index: None,
             statement_question_index: None,
             stores,
             active_model_fp: None,
             space_graphs: Arc::new(RwLock::new(SpaceGraphCache::new())),
+            graph_params: IndexParams::default_v1(),
         }
     }
 
@@ -316,6 +300,14 @@ impl BrainSemanticRetriever {
             .map(|graph| graph.index.len())
     }
 
+    /// Build every per-space graph with `params` (the shard's `[hnsw]`
+    /// section) instead of the shipped defaults.
+    #[must_use]
+    pub fn with_index_params(mut self, params: IndexParams) -> Self {
+        self.graph_params = params;
+        self
+    }
+
     /// Bind the retriever to the embedding model the shard's indexes
     /// hold. Production shards pass the model their arena holds;
     /// without it the retriever cannot tell a cue from another model
@@ -362,100 +354,65 @@ impl BrainSemanticRetriever {
         }
     }
 
+    /// The memory lane: one probe per space the read covers, merged by score.
+    ///
+    /// Every space is searched on its own (§5): a space at or below
+    /// [`SPACE_BRUTEFORCE_MAX`] by an exact scan of its own rows, a larger one
+    /// by its own graph once that graph covers it, and by the exact scan until
+    /// then. No probe walks a structure holding another space's vectors, so
+    /// no tenant's corpus shapes another tenant's answer. Scores are cosines
+    /// under one embedding model, so merging them across spaces of one lane
+    /// is a merge of one quantity; fusion across lanes stays rank-based.
     fn search_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
-        arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
-        // Single-space brute-force lane. When the query is scoped to exactly
-        // one space, the shard read path is active (`arena.is_some()` — the
-        // arena handle is the read-path marker, not the vector source; see
-        // below), and that space is small, exact-scan only that space's own
-        // vectors instead of walking the shared HNSW graph (which misses a
-        // sparse tenant at high selectivity). Returns `Some` with the final
-        // hits (HyPE union already applied); `None` means "space missing, too
-        // large, or no live vectors resolved — use the shared HNSW path".
-        //
-        // The arena is only the routing signal: its mmap is populated solely
-        // by WAL recovery on restart, so a memory encoded in the current run
-        // is absent from it. The live by-id vectors live in the redb artifact
-        // store (written on the ENCODE ack path), which `brute_force_memory`
-        // reads directly — resolving from the arena would drop every same-run
-        // memory and return a degraded set.
-        if filters.space_ids.len() == 1 && arena.is_some() {
-            let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
-            let hits = match self.space_row_count(filters.namespace_id, space_bytes)? {
-                None => None,
-                Some(rows) if rows <= SPACE_BRUTEFORCE_MAX => {
-                    self.brute_force_memory(vector, config, filters)?
-                }
-                Some(rows) => self.per_space_memory(vector, config, filters, rows)?,
+        let namespace_id = filters.namespace_id;
+        let spaces: Vec<[u8; 16]> = if filters.space_ids.is_empty() {
+            self.namespace_store(namespace_id)?
+                .space_ordinals(namespace_id)
+                .map_err(|e| SemanticError::Internal(format!("space ordinals: {e}")))?
+                .into_iter()
+                .map(|(space, _)| space)
+                .collect()
+        } else {
+            filters.space_ids.iter().map(|a| (*a).into()).collect()
+        };
+        let mut hits: Vec<(MemoryId, f32)> = Vec::new();
+        for space in spaces {
+            let Some(rows) = self.space_row_count(namespace_id, space)? else {
+                continue;
             };
-            if let Some(hits) = hits {
-                return Ok(hits);
+            // A read that admits forgotten memories is served exactly: a
+            // space's graph is folded from its live timeline and cannot
+            // promise to hold a memory forgotten before it was folded.
+            let graph_hits = if rows > SPACE_BRUTEFORCE_MAX && !filters.include_tombstoned {
+                self.per_space_memory(vector, config, filters, space, rows)?
+            } else {
+                None
+            };
+            match graph_hits {
+                Some(found) => hits.extend(found),
+                None => hits.extend(self.brute_force_memory(vector, config, filters, space)?),
             }
         }
-
-        let namespace_id = filters.namespace_id;
-        // A memory's row lives in its own space's store, named by the ordinal
-        // its id carries; each candidate is checked against that store.
-        let table = self.stores.memory_tables(MEMORIES_TABLE);
-
-        let space_filter: HashSet<[u8; 16]> =
-            filters.space_ids.iter().map(|a| (*a).into()).collect();
-        let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
-        let created_range = filters.created_at_ms.clone();
-        let session_filter = filters.session_ids.clone();
-        let include_tombstoned = filters.include_tombstoned;
-
-        let id_passes = |id: MemoryId| -> bool {
-            if id.namespace().raw() != namespace_id {
-                return false;
-            }
-            let key = id.raw().to_be_bytes();
-            let Some(memories) = table.for_memory(id) else {
-                return false;
-            };
-            let Some(row_guard) = memories.get(&key).ok().flatten() else {
-                return false;
-            };
-            memory_row_passes(
-                &row_guard.value(),
-                namespace_id,
-                &space_filter,
-                kind_filter,
-                created_range.as_ref(),
-                &session_filter,
-                include_tombstoned,
-            )
-        };
-
-        let ef = resolve_probe_ef(
-            config.ef_search,
-            config.top_k,
-            self.memory_index.len(),
-            self.memory_index.params().ef_factor,
-        );
-        let hits = self
-            .memory_index
-            .search(vector, config.top_k, Some(ef), id_passes);
+        hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.raw().cmp(&b.0.raw()))
+        });
+        hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
-
-        // HyPE union: probe the question-vector pool with the same query
-        // vector, keep only hits that pass the same metadata filters as
-        // the direct lane, and merge best-per-memory. Recall-additive — a
-        // direct hit is never dropped; a memory found only via HyPE joins
-        // the lane. Done while the read txn + table are still open so the
-        self.apply_hype_union(&mut direct, vector, config, filters, &table);
-
+        let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
+        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
         Ok(direct)
     }
 
     /// The space's live memory count from the SPACES registry — the routing
     /// input that decides between an exact scan, the space's own graph, and
-    /// the shared graph. `None` when the space has no registry row.
+    /// the exact scan. `None` when the space has no registry row.
     ///
     /// The registry row is the namespace's own, so it is read from the
     /// namespace's own store. Read from the shard store it is always absent,
@@ -501,14 +458,14 @@ impl BrainSemanticRetriever {
     /// [`SPACE_GRAPH_CATCHUP_MAX`] outstanding rows, and only to absorb the
     /// writes that landed since the graph last covered the space. A space with
     /// more outstanding than that is handed to
-    /// [`BrainSemanticRetriever::warm_space_graphs`] and served by the shared
+    /// [`BrainSemanticRetriever::warm_space_graphs`] and served by the exact scan
     /// path meanwhile, so construction never lands on the request lane.
     ///
     /// `rows` is the space's registry write count, which only ever grows, so
     /// it bounds the graph from above and never under-states what the budget
     /// must hold.
     ///
-    /// Returns `Ok(None)` — the caller falls through to the shared graph —
+    /// Returns `Ok(None)` — the caller scans the space exactly —
     /// when the space is too large to hold a resident graph, or when the graph
     /// still needs a build to hold every row the space's timeline lists.
     fn per_space_memory(
@@ -516,10 +473,10 @@ impl BrainSemanticRetriever {
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
+        space_bytes: [u8; 16],
         rows: u64,
-    ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
+    ) -> Result<Option<Vec<(MemoryId, f32)>>, SemanticError> {
         let namespace_id = filters.namespace_id;
-        let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
         let store = self.space_store(namespace_id, space_bytes)?;
         let rtxn = store
             .read_txn()
@@ -528,7 +485,7 @@ impl BrainSemanticRetriever {
         let Some(graph) = cache.entry(
             (namespace_id, space_bytes),
             usize::try_from(rows).unwrap_or(usize::MAX),
-            self.memory_index.params(),
+            self.graph_params,
         ) else {
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",
@@ -645,8 +602,7 @@ impl BrainSemanticRetriever {
         let memories = rtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
-        let space_filter: HashSet<[u8; 16]> =
-            filters.space_ids.iter().map(|a| (*a).into()).collect();
+        let space_filter: HashSet<[u8; 16]> = HashSet::from([space_bytes]);
         let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
         let created_range = filters.created_at_ms.clone();
         let session_filter = filters.session_ids.clone();
@@ -662,9 +618,8 @@ impl BrainSemanticRetriever {
                 kind_filter,
                 created_range.as_ref(),
                 &session_filter,
-                // A single-space read reaches live memories only. See
-                // `SINGLE_SPACE_INCLUDE_TOMBSTONED`.
-                SINGLE_SPACE_INCLUDE_TOMBSTONED,
+                // Only a live-only read reaches a graph; see `search_memory`.
+                false,
             )
         };
         let ef = resolve_probe_ef(
@@ -676,19 +631,16 @@ impl BrainSemanticRetriever {
         let hits = graph
             .index
             .search(vector, config.top_k, Some(ef), id_passes);
-        let mut direct = project_memory_hits(hits, config.similarity_threshold);
-        let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
-        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
         drop(rtxn);
         drop(cache);
-        Ok(Some(direct))
+        Ok(Some(hits))
     }
 
     /// Fold vectors into the per-space graphs a query asked for, and report
     /// how many were folded.
     ///
     /// This is where a space's own graph is built. A query never builds one —
-    /// it marks the space and takes the shared path, so index construction
+    /// it marks the space and scans it exactly, so index construction
     /// costs a caller nothing. The warm pass serves the most recently queried
     /// space first and stops after `budget` vectors so the shard's executor
     /// is handed back; a background driver calls it until it reports `0`,
@@ -821,66 +773,27 @@ impl BrainSemanticRetriever {
 
     /// Exact-cosine scan of one space's own vectors.
     ///
-    /// Precondition: `filters.space_ids.len() == 1` and the caller has
-    /// established the space's row count is at or below
-    /// `SPACE_BRUTEFORCE_MAX`. It does not read the registry. It range-scans that space's
-    /// `MEMORIES_BY_SPACE_TIMELINE_TABLE` keyspace, resolves each candidate's
-    /// vector from the redb artifact store (the live by-id store — the arena
-    /// mmap holds only WAL-recovered vectors and is empty for same-run
-    /// encodes), drops tombstoned rows
-    /// (see [`SINGLE_SPACE_INCLUDE_TOMBSTONED`]), scores
-    /// exact cosine, keeps hits clearing the threshold, and then applies the
-    /// **same HyPE union** the shared path applies — the entire reason this
-    /// lane lives in the retriever, so single-space paraphrase recall is
-    /// never dropped.
-    ///
-    /// Returns `Ok(None)` (fall through to the shared HNSW path) when the
-    /// space is missing, too large, or when it had live candidates but none
-    /// resolved to a vector — the latter guards against a degraded empty
-    /// result when the artifact store is momentarily behind the timeline
-    /// index; the shared HNSW (which carries the live vectors in its pending
-    /// buffer) then serves the query.
+    /// The space's store holds only that space's rows, so the scan walks its
+    /// memory rows, keeps the ones clearing every filter, resolves each
+    /// survivor's vector from the by-id vector rows and scores exact cosine.
+    /// A vector that will not open is an erased subject's embedding: that
+    /// candidate drops out, which is the erasure guarantee working.
     fn brute_force_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
-    ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
+        space_bytes: [u8; 16],
+    ) -> Result<Vec<(MemoryId, f32)>, SemanticError> {
         let namespace_id = filters.namespace_id;
-        let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
-
         let store = self.space_store(namespace_id, space_bytes)?;
         let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
-
-        let timeline_t = rtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .map_err(|e| SemanticError::Internal(format!("open timeline table: {e}")))?;
-
-        let prefix = space_timeline_prefix_space(namespace_id, space_bytes);
-        let upper = prefix_successor(&prefix);
-        let lower_bound: std::ops::Bound<&[u8]> = std::ops::Bound::Included(&prefix[..]);
-        let upper_bound: std::ops::Bound<&[u8]> = match &upper {
-            Some(u) => std::ops::Bound::Excluded(u.as_slice()),
-            None => std::ops::Bound::Unbounded,
-        };
-
-        let range = timeline_t
-            .range::<&[u8]>((lower_bound, upper_bound))
-            .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
-
-        // The tombstone gate needs the row's ACTIVE flag; the timeline key
-        // carries only scope, not liveness. Open the memories table once and
-        // look each candidate up (cheap point gets, bounded by the small
-        // space's candidate count).
         let memories_t = rtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
-
-        // One reader for the whole scan. This lane resolves a vector PER
-        // CANDIDATE, up to `SPACE_BRUTEFORCE_MAX` of them, so a reader opened
-        // inside the loop would pay three redb table opens on every one.
+        // One reader for the whole scan, not three table opens per candidate.
         let vectors = brain_metadata::VectorReader::open(
             &rtxn,
             store.subject_keys(),
@@ -888,59 +801,28 @@ impl BrainSemanticRetriever {
         )
         .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
 
+        let space_filter: HashSet<[u8; 16]> = HashSet::from([space_bytes]);
+        let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
         let query_norm = l2_norm(vector);
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
-        // Track whether any live candidate resolved a vector. If the space
-        // had candidates but none resolved, the artifact store is behind the
-        // timeline — fall through to the shared HNSW rather than return an
-        // empty set (the bug this lane previously hit: same-run encodes are
-        // absent from the arena, so every candidate was skipped).
-        let mut candidates: usize = 0;
-        let mut resolved: usize = 0;
-        for entry in range {
-            let (k, _v) =
-                entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
-            let key = k.value();
-            if key.len() != SPACE_TIMELINE_KEY_LEN {
+        let rows = memories_t
+            .iter()
+            .map_err(|e| SemanticError::Internal(format!("memory scan: {e}")))?;
+        for entry in rows {
+            let (key, row) =
+                entry.map_err(|e| SemanticError::Internal(format!("memory row read: {e}")))?;
+            if !memory_row_passes(
+                &row.value(),
+                namespace_id,
+                &space_filter,
+                kind_filter,
+                filters.created_at_ms.as_ref(),
+                &filters.session_ids,
+                filters.include_tombstoned,
+            ) {
                 continue;
             }
-            // Session scope is carried inline in the key (bytes 28..36) —
-            // no extra row lookup needed to honour `session_ids`.
-            if !filters.session_ids.is_empty() {
-                let mut sid = [0u8; 8];
-                sid.copy_from_slice(&key[28..36]);
-                if !filters.session_ids.contains(&u64::from_be_bytes(sid)) {
-                    continue;
-                }
-            }
-            let mut idb = [0u8; 16];
-            idb.copy_from_slice(&key[36..52]);
-            let id = MemoryId::from_raw(u128::from_be_bytes(idb));
-
-            // Tombstone gate: a single-space read reaches live memories only
-            // (see `SINGLE_SPACE_INCLUDE_TOMBSTONED`), so a soft-forgotten
-            // row is excluded whatever the request asked for. A missing row
-            // means the memory is gone (hard forget) — skip it.
-            match memories_t.get(&id.raw().to_be_bytes()) {
-                Ok(Some(g)) => {
-                    if !g.value().is_active() {
-                        continue;
-                    }
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(SemanticError::Internal(format!("memory row read: {e}"))),
-            }
-            candidates += 1;
-
-            // Live by-id vector store (redb artifact), NOT the arena mmap:
-            // the arena is empty for anything encoded this run.
-            //
-            // A vector that will not open is an erased subject's embedding:
-            // that candidate drops out of the lane, which is the guarantee
-            // working, and it is counted as RESOLVED so the fall-through to
-            // the shared graph does not fire. Falling through would hand the
-            // query to a lane that cannot read the row either, and would hide
-            // the refusal behind an empty answer.
+            let id = MemoryId::from_raw(u128::from_be_bytes(key.value()));
             let v = match vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
                 b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
                     .transpose()
@@ -953,46 +835,23 @@ impl BrainSemanticRetriever {
                         namespace_id,
                         memory_id = id.raw(),
                         error = %e,
-                        "single-space scan: stored vector did not open; candidate dropped",
+                        "space scan: stored vector did not open; candidate dropped",
                     );
-                    resolved += 1;
                     continue;
                 }
             };
-            resolved += 1;
             let cos = cosine_prenorm(vector, query_norm, &v);
             if cos >= config.similarity_threshold {
                 hits.push((id, cos));
             }
         }
-
-        // Fall through to the shared HNSW when live candidates existed but
-        // none had a resolvable vector — the shared graph holds the live
-        // vectors in its pending buffer and will serve them.
-        if candidates > 0 && resolved == 0 {
-            tracing::debug!(
-                target: "brain_ops::semantic_retriever",
-                namespace_id,
-                candidates,
-                "brute-force fallthrough: no candidate vector resolved from artifact store",
-            );
-            return Ok(None);
-        }
-
-        // Exact top-k: sort descending, break ties deterministically on id.
         hits.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.raw().cmp(&b.0.raw()))
         });
         hits.truncate(config.top_k);
-        let mut direct = project_memory_hits(hits, config.similarity_threshold);
-
-        let hype_rows = self.stores.memory_tables(MEMORIES_TABLE);
-        self.apply_hype_union(&mut direct, vector, config, filters, &hype_rows);
-        drop(rtxn);
-
-        Ok(Some(direct))
+        Ok(hits)
     }
 
     /// Union HyPE question-vector hits into a memory lane's direct hits.
@@ -1173,7 +1032,7 @@ impl SemanticRetriever for BrainSemanticRetriever {
         query: &SemanticQuery,
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
-        arena: Option<&dyn SpaceVectorSource>,
+        _arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
         validate_semantic_filters(&config.filters.0, scope)?;
         // The cue must come from the model that produced the indexed
@@ -1194,13 +1053,10 @@ impl SemanticRetriever for BrainSemanticRetriever {
 
         let t_search = std::time::Instant::now();
         let result = match scope {
-            // Brute-force is Memory-only: `Both` (typed-graph QUERY /
-            // entity-anchored) keeps the shared-HNSW path, so it passes
-            // `None` for the arena.
-            SemanticScope::Memory => self.search_memory(&vector, config, &config.filters.0, arena),
+            SemanticScope::Memory => self.search_memory(&vector, config, &config.filters.0),
             SemanticScope::Statement => self.search_statement(&vector, config, &config.filters.0),
             SemanticScope::Both => {
-                let memory = self.search_memory(&vector, config, &config.filters.0, None)?;
+                let memory = self.search_memory(&vector, config, &config.filters.0)?;
                 let statement = self.search_statement(&vector, config, &config.filters.0)?;
                 Ok(self.merge_and_rerank(memory, statement, config))
             }
@@ -1602,7 +1458,9 @@ fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> 
     if denom <= f32::EPSILON {
         return 0.0;
     }
-    dot.reduce_add() / denom
+    // Rounding can land a parallel pair a hair outside [-1, 1]; a cosine is
+    // reported as a bounded similarity, so it is clamped back.
+    (dot.reduce_add() / denom).clamp(-1.0, 1.0)
 }
 
 fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {

@@ -428,7 +428,6 @@ dependencies = [
 name = "brain-index"
 version = "0.4.3"
 dependencies = [
- "arc-swap",
  "blake3",
  "brain-core",
  "crc32c",

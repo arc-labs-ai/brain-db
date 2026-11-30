@@ -20,7 +20,6 @@ use brain_core::{
     WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::entity::flags as entity_flags;
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -953,12 +952,9 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
 
         let shard =
             Arc::new(MetadataDb::open(root.join("metadata.redb")).expect("open shard store"));
-        let (hnsw, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw");
-        let writer: Arc<dyn WriterHandle> =
-            Arc::new(RealWriterHandle::for_tests(shard.clone(), hnsw_writer));
+        let writer: Arc<dyn WriterHandle> = Arc::new(RealWriterHandle::for_tests(shard.clone()));
         let executor = ExecutorContext::new(
             Arc::new(NoopDispatcher) as Arc<dyn Dispatcher>,
-            hnsw,
             shard,
             writer,
         );

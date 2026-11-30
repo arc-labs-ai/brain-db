@@ -689,8 +689,8 @@ pub async fn handle_txn_commit(
     }
 
     // Post-commit index cleanup for the txn's tombstones, mirroring the
-    // direct FORGET handler. The writer's Tombstone phase updates redb +
-    // the memory HNSW, but the lexical (tantivy) row and the HyPE
+    // direct FORGET handler. The writer's Tombstone phase updates redb,
+    // which every memory probe reads, but the lexical (tantivy) row and the HyPE
     // question-vectors are maintained outside the write path — without
     // this, an in-txn FORGET would leave the memory searchable via the
     // lexical lane and keep its hypothetical-question vectors live.

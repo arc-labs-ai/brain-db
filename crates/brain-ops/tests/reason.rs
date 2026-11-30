@@ -9,7 +9,6 @@ use brain_core::{
     StatementValue, SubjectRef,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
@@ -69,12 +68,9 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let metadata: SharedMetadataDb = Arc::new(metadata);
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );

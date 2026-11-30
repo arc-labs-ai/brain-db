@@ -3,8 +3,8 @@
 //! This module ships only the **trait** — the real writer lands with
 //! the workers and server.
 //!
-//! Tests use a `FakeWriterHandle` that drives the test `MetadataDb` and
-//! `SharedHnsw` synchronously without WAL — enough to exercise the
+//! Tests use a `FakeWriterHandle` that drives the test `MetadataDb`
+//! synchronously without WAL — enough to exercise the
 //! interface but not the durability story.
 
 use std::future::Future;

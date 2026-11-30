@@ -920,7 +920,6 @@ mod tests {
     mod tenant {
         use super::super::*;
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
         use brain_metadata::schema::store::schema_upload;
         use brain_metadata::MetadataDb;
         use brain_planner::SharedMetadataDb;
@@ -970,11 +969,8 @@ mod tests {
                 wtxn.commit().unwrap();
                 id
             };
-            let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
             let executor = crate::test_support::keyed_executor_for_tests(
                 Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-                shared,
-                hnsw_writer,
                 metadata.clone(),
                 dir.path(),
             )

@@ -269,7 +269,6 @@ mod tests {
         use std::sync::Arc;
 
         use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
         use brain_planner::{
             ExecutorContext, SharedMetadataDb, WriterError as PlannerWriterError, WriterHandle,
         };
@@ -316,10 +315,8 @@ mod tests {
         let db_path = tempdir.path().join("metadata.redb");
         let metadata: SharedMetadataDb =
             Arc::new(brain_metadata::MetadataDb::open(&db_path).unwrap());
-        let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-            shared,
             metadata,
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
         );

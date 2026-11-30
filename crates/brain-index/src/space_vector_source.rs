@@ -1,8 +1,6 @@
-//! Borrowed by-slot vector source for the per-space brute-force lane.
-//!
-//! Single-space RECALL over a small tenant is served by an exact cosine
-//! scan of only that space's vectors instead of a filtered walk of the
-//! shared HNSW graph, which misses a sparse tenant at high selectivity.
+//! Borrowed by-slot vector source: the shard's arena, as the read path
+//! hands it to the semantic retriever. Every memory lane reads its vectors
+//! from a space's by-id rows, so no lane depends on what this returns.
 //!
 //! `brain-index` (and its consumer `brain-planner`) must not depend on
 //! `brain-storage`, so the arena is reached through this object-safe

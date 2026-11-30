@@ -20,7 +20,6 @@ use brain_core::{
     Cardinality, Entity, EntityId, EntityType, ExtractorId, NamespaceId, RelationId, SessionId,
     SpaceId,
 };
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::relation::types::relation_type_intern;
@@ -174,12 +173,11 @@ fn a_relation_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
-        hnsw_writer,
-    )
+    let writer = RealWriterHandle::new(brain_ops::test_support::keyed_stores_for_tests(
+        db.clone(),
+        dir.path(),
+    ))
     .with_wal_sink(sink.clone());
     let refusal = futures_lite::future::block_on(writer.submit(write))
         .expect_err("a tombstone naming an unknown relation is refused");
@@ -229,12 +227,11 @@ fn an_entity_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
-        hnsw_writer,
-    )
+    let writer = RealWriterHandle::new(brain_ops::test_support::keyed_stores_for_tests(
+        db.clone(),
+        dir.path(),
+    ))
     .with_wal_sink(sink.clone());
     futures_lite::future::block_on(writer.submit(write))
         .expect_err("a tombstone naming an unknown entity is refused");
@@ -318,12 +315,11 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
     )
     .with_namespace(NamespaceId::SYSTEM);
 
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db.clone(), dir.path()),
-        hnsw_writer,
-    )
+    let writer = RealWriterHandle::new(brain_ops::test_support::keyed_stores_for_tests(
+        db.clone(),
+        dir.path(),
+    ))
     .with_wal_sink(sink.clone());
     futures_lite::future::block_on(writer.submit(write))
         .expect_err("a relation create whose `from` entity is unregistered is refused");
@@ -383,12 +379,10 @@ fn fresh_writer(
     db: Arc<MetadataDb>,
     shard_root: &std::path::Path,
 ) -> (RealWriterHandle, Arc<RecordingWalSink>) {
-    let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db, shard_root),
-        hnsw_writer,
-    )
+    let writer = RealWriterHandle::new(brain_ops::test_support::keyed_stores_for_tests(
+        db, shard_root,
+    ))
     .with_wal_sink(sink.clone());
     (writer, sink)
 }

@@ -134,7 +134,7 @@ pub async fn fetch_extractor_context(
         row.value().session_id
     };
 
-    // Step 2: top_m + 1 semantic hits over the memory HNSW. The "+1"
+    // Step 2: top_m + 1 semantic hits over the memory lane. The "+1"
     // reserves room for the self-match that we drop in step 3 so a
     // top_m=10 fetch still yields up to 10 real neighbors.
     let cap = config.top_m.saturating_add(1).max(1);
@@ -259,7 +259,7 @@ mod tests {
 
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
-    use brain_index::{IndexParams, RankedItem, SemanticError, SemanticRetriever, SharedHnsw};
+    use brain_index::{RankedItem, SemanticError, SemanticRetriever};
     use brain_metadata::tables::memory::MemoryMetadata;
     use brain_planner::{ExecutorContext, WriterError as PlannerWriterError, WriterHandle};
 
@@ -323,13 +323,11 @@ mod tests {
                     brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 )),
         );
-        let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         // Key sources on the chain from `new`, before anything resolves a
         // store: a payload is sealed, so a keyless namespace store writes
         // none and reads none.
         let executor = ExecutorContext::new(
             Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-            shared,
             metadata,
             Arc::new(NopWriter) as Arc<dyn WriterHandle>,
         )

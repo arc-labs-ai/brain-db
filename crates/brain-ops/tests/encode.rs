@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, DispatchOutcome, OpsContext};
@@ -82,11 +81,8 @@ fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );
@@ -276,15 +272,15 @@ fn encode_trace_populated_when_requested() {
             trace.stages.iter().all(|s| s.latency_us < u64::MAX),
             "each phase latency is a real microsecond reading",
         );
-        // The memory landed in the mandatory HNSW; the artifacts section is
+        // The memory landed in its mandatory vector row; the artifacts section is
         // always present (possibly empty) so a caller can render it.
         assert!(
             trace
                 .artifacts
                 .indexes
                 .iter()
-                .any(|i| i.name == "memory_hnsw"),
-            "artifacts must record the memory HNSW insertion",
+                .any(|i| i.name == "memory_vectors"),
+            "artifacts must record the memory's vector row",
         );
         assert!(
             !trace.artifacts.dedup.was_deduplicated,

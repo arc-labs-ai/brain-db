@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
@@ -42,7 +41,6 @@ impl Dispatcher for NopDispatcher {
 struct Fixture {
     ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
-    index: SharedHnsw,
     _tempdir: tempfile::TempDir,
 }
 
@@ -53,7 +51,6 @@ fn build_fixture() -> Fixture {
         tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
     );
-    let index = fx.index.clone();
     // The store the sweep reaches, not the shard store.
     let metadata = fx.tenant.clone();
     let executor = fx.executor;
@@ -61,7 +58,6 @@ fn build_fixture() -> Fixture {
     Fixture {
         ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
-        index,
         _tempdir: tempdir,
     }
 }
@@ -153,40 +149,31 @@ fn seeded_memories_reflected_in_count() {
 }
 
 #[test]
-fn tombstone_count_reflects_hnsw_state() {
+fn tombstone_count_reflects_forgotten_rows() {
     glommio_run(|| async {
         let fix = build_fixture();
-        // Insert 4 vectors via SharedHnsw (writer is owned by
-        // RealWriterHandle — reach through with a fresh writer pair
-        // and swap).
-        let (replacement_reader, mut replacement_writer) =
-            SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let _ = replacement_reader;
+        let now = now_unix_nanos();
         for slot in 1..=4u64 {
-            let mut v = [0.0f32; VECTOR_DIM];
-            v[(slot as usize) % VECTOR_DIM] = 1.0;
-            replacement_writer.insert(make_id(slot), &v).unwrap();
+            seed_memory(&fix.metadata, slot, now);
         }
-        replacement_writer.mark_tombstoned(make_id(1)).unwrap();
-        replacement_writer.mark_tombstoned(make_id(2)).unwrap();
-        // Build a fresh HnswIndex with the same content and swap it
-        // into the fixture's live index.
-        let source: Vec<_> = (1..=4u64)
-            .map(|slot| {
-                let mut v = [0.0f32; VECTOR_DIM];
-                v[(slot as usize) % VECTOR_DIM] = 1.0;
-                (make_id(slot), v)
-            })
-            .collect();
-        let (mut new_idx, _r) =
-            brain_index::rebuild::rebuild_impl(fix.index.params(), source).unwrap();
-        new_idx.mark_tombstoned(make_id(1)).unwrap();
-        new_idx.mark_tombstoned(make_id(2)).unwrap();
-        fix.index.swap(new_idx);
+        // Soft-forget two of the four: the row stays, ACTIVE clears.
+        use redb::ReadableTable;
+        let wtxn = fix.metadata.write_txn().unwrap();
+        {
+            let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=2u64 {
+                let id = make_id(slot);
+                let mut meta = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+                meta.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
+                table.insert(id.to_be_bytes(), meta).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
 
         let worker = StatisticsUpdateWorker::new();
         run_one(&worker, fix.ctx).await.unwrap();
         let s = worker.snapshot();
+        assert_eq!(s.memory_count, 4);
         assert_eq!(s.tombstone_count, 2);
         assert!(
             (s.tombstone_ratio - 0.5).abs() < 1e-5,

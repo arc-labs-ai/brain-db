@@ -1135,7 +1135,7 @@ mod tests {
         let parts = crate::test_support::shard_parts(tempdir.path());
 
         let (ex_tx, ex_rx) = flume::unbounded::<brain_ops::ExtractorEnqueue>();
-        let mut writer = RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
+        let mut writer = RealWriterHandle::new(parts.stores.clone());
         writer.set_extractor_sender(ex_tx);
         let writer = Arc::new(writer);
 
@@ -1147,7 +1147,6 @@ mod tests {
         // The writer and the executor over the one resolver.
         let executor = crate::test_support::executor_over(
             &parts.stores,
-            parts.index,
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
             writer as Arc<dyn WriterHandle>,
         );

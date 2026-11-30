@@ -54,8 +54,6 @@ use futures_lite::future::block_on;
 /// moved the aggregate, not just touched one item at the margin.
 const ANALOGICAL_TAG_THRESHOLD: f32 = 0.01;
 
-const BASE_RECALL_EF: usize = 32;
-
 /// Run the evidence-traversal executor and project its result into a
 /// stream of `InferenceStep` frames followed by a terminal summary.
 ///
@@ -654,10 +652,10 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
             let id = MemoryId::from(*raw);
-            // A tombstoned seed returns an empty base. The downstream
-            // BFS short-circuits to an empty result set, matching
-            // `search_active`'s silent-filter for ByText seeds.
-            if ctx.index.is_tombstoned(id) {
+            // A forgotten seed returns an empty base. The downstream
+            // BFS short-circuits to an empty result set, as a ByText seed
+            // never reaches a forgotten memory.
+            if !ctx.memory_is_live(id) {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             // Tenant wall: a foreign-tenant seed id would let REASON aggregate
@@ -693,12 +691,11 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
+            // The probe is the caller's own space; the scope check stays as
+            // the tenant wall every seed passes.
             let hits: Vec<(MemoryId, f32)> = ctx
-                .index
-                .search_active(&vector, k, Some(BASE_RECALL_EF))
+                .caller_space_neighbours(&vector, k)?
                 .into_iter()
-                // The shard HNSW is tenant-blind; keep only the caller's own
-                // memories as base candidates.
                 .filter(|(id, _)| ctx.memory_in_caller_scope(*id))
                 .collect();
             let base_trace = if trace {
@@ -869,7 +866,7 @@ fn walk_outward(
         if trace {
             let mut kept = Vec::with_capacity(neighbours.len());
             for (k, t, w) in neighbours {
-                if ctx.index.is_tombstoned(t) {
+                if !ctx.memory_is_live(t) {
                     walk_trace
                         .dropped_by_tombstone
                         .push(ReasonTraceEdgeCandidate {
@@ -885,7 +882,7 @@ fn walk_outward(
             }
             neighbours = kept;
         } else {
-            neighbours.retain(|(_, t, _)| !ctx.index.is_tombstoned(*t));
+            neighbours.retain(|(_, t, _)| ctx.memory_is_live(*t));
         }
 
         if let Some(snap) = &ctx.txn {

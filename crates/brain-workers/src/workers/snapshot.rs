@@ -8,13 +8,11 @@
 //!
 //! ## What a snapshot covers
 //!
-//! The memory-HNSW graph, and only that. `ShardSnapshotSource` in
-//! brain-server drives `SharedHnsw::save_snapshot`, which gives a fast
-//! memory-index cold-start. A snapshot is **not** a full-shard backup:
-//! it bundles neither the arena, nor metadata-redb, nor the WAL tail,
-//! and writes no manifest, so there is no checkpoint-then-copy
-//! sequencing to depend on. A deployment that needs a restorable backup
-//! must take one with external tooling.
+//! `ShardSnapshotSource` in brain-server checkpoints the WAL and bundles
+//! the arena, the shard store, each namespace's `ns.meta` and each
+//! space's rows, the WAL tail and the derived index snapshots, with a
+//! manifest of BLAKE3 digests. No memory graph rides in the bundle: a
+//! space's graph is folded from its own rows.
 //!
 //! [`DisabledSnapshotSource`] is the default for deployments that
 //! prefer exactly that; `ShardSnapshotSource` is the live source.
@@ -220,19 +218,36 @@ impl Worker for SnapshotWorker {
     }
 }
 
+/// Whether any space on the shard holds a memory row — the test for "there
+/// is something worth checkpointing".
+#[must_use]
+pub fn any_memory(stores: &brain_planner::executor::context::NamespaceStores) -> bool {
+    use redb::ReadableTableMetadata;
+    stores.sweep_targets().iter().any(|store| {
+        store
+            .read_txn()
+            .ok()
+            .and_then(|rtxn| {
+                rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                    .ok()
+            })
+            .and_then(|table| table.len().ok())
+            .is_some_and(|n| n > 0)
+    })
+}
+
 async fn do_snapshot_cycle(
     worker: &SnapshotWorker,
     ctx: &WorkerContext,
 ) -> Result<usize, WorkerError> {
-    // Skip when there's nothing meaningful to snapshot. The empty-HNSW
-    // case fires on every shard's first tick (workers run a cycle
-    // immediately at register, before any encodes have populated the
-    // index) — without this guard each shard would write a redundant
-    // CHECKPOINT_BEGIN/END pair to the WAL at startup, which throws
-    // off any consumer that reasons about exact LSN positions
-    // (recovery tests, downstream tooling). Admin-driven take_snapshot
-    // calls bypass the worker and don't need this gate.
-    if ctx.ops.executor.index.is_empty() {
+    // Skip when there's nothing meaningful to snapshot: no space holds a
+    // memory yet. This fires on every fresh shard's first tick (workers run
+    // a cycle immediately at register, before any encode) — without this
+    // guard each shard would write a redundant CHECKPOINT_BEGIN/END pair to
+    // the WAL at startup, which throws off any consumer that reasons about
+    // exact LSN positions (recovery tests, downstream tooling). Admin-driven
+    // take_snapshot calls bypass the worker and don't need this gate.
+    if !any_memory(&ctx.ops.executor.stores) {
         return Ok(0);
     }
 

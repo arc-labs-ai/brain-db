@@ -50,6 +50,10 @@ pub use aids::question::{
     statement_question_delete, statement_question_has_vectors, statement_question_iter_all,
     statement_question_put, StatementQuestionOpError, StatementQuestionRebuildRow,
 };
+pub use aids::statement::{
+    statement_vector_delete, statement_vector_get, statement_vector_put, statement_vectors_iter,
+    StatementVectorOpError,
+};
 pub use aids::{AidsCache, AidsCacheError, AIDS_CACHE_FILE, AIDS_CACHE_FORMAT};
 pub use api_keys::{
     api_key_create, api_key_list_for_space, api_key_lookup_by_hash, api_key_lookup_by_secret,

@@ -187,7 +187,6 @@ fn build_write(request_id: &[u8; 16], ctx: &OpsContext, phase: Phase, domain: &[
 mod tests {
     use super::*;
     use brain_embed::{Dispatcher, VECTOR_DIM};
-    use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::tables::session::{
         session_range_bounds, session_scope_range_bounds, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
     };
@@ -220,11 +219,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata"));
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
         let executor = crate::test_support::keyed_executor_for_tests(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            hnsw_writer,
             metadata.clone(),
             dir.path(),
         );

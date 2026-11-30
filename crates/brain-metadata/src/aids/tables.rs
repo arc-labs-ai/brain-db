@@ -1,4 +1,4 @@
-//! The three tables `aids.cache` holds.
+//! The tables `aids.cache` holds.
 //!
 //! All three were rows in `metadata.redb` until §2's file was built. They are
 //! plaintext, keyed on an id with no subject in it, and derived — which is
@@ -70,7 +70,23 @@ pub const STATEMENT_QUESTION_VECTORS_TABLE: TableDefinition<
     [u8; STATEMENT_QUESTION_VALUE_BYTES],
 > = TableDefinition::new("statement_question_vectors");
 
-/// Create all three tables so a read on a cold cache finds them empty rather
+/// Bytes per stored statement embedding: `VECTOR_DIM` little-endian `f32`.
+pub const STATEMENT_VECTOR_BYTES: usize = brain_core::VECTOR_DIM * core::mem::size_of::<f32>();
+
+/// `StatementId.to_bytes()` (16 bytes) → the statement's embedding, the
+/// little-endian `[f32; VECTOR_DIM]` image of its rendered embed text.
+///
+/// The statement lane's vectors, per space. Derived from the statement's text
+/// by the embed worker, so it is an aid like the others here: plaintext,
+/// droppable, never in the snapshot set, and refilled by requeueing the
+/// space's live statements when it is found empty.
+pub const STATEMENT_VECTORS_TABLE: TableDefinition<
+    'static,
+    [u8; 16],
+    [u8; STATEMENT_VECTOR_BYTES],
+> = TableDefinition::new("statement_vectors");
+
+/// Create every table so a read on a cold cache finds them empty rather
 /// than absent.
 ///
 /// # Errors
@@ -80,10 +96,11 @@ pub fn materialize(wtxn: &super::AidWrite) -> Result<(), super::AidsCacheError> 
     let _ = wtxn.open_table(HYPE_QUESTION_VECTORS_TABLE)?;
     let _ = wtxn.open_table(HYPE_GENERATION_TABLE)?;
     let _ = wtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE)?;
+    let _ = wtxn.open_table(STATEMENT_VECTORS_TABLE)?;
     Ok(())
 }
 
-/// Remove every row from all three tables, returning how many went.
+/// Remove every row from every table, returning how many went.
 ///
 /// # Errors
 /// redb failure.
@@ -124,10 +141,21 @@ pub fn clear_all(wtxn: &super::AidWrite) -> Result<usize, super::AidsCacheError>
             t.remove(&key)?;
         }
     }
+    {
+        let mut t = wtxn.open_table(STATEMENT_VECTORS_TABLE)?;
+        let keys: Vec<[u8; 16]> = t
+            .iter()?
+            .map(|e| e.map(|(k, _)| k.value()))
+            .collect::<Result<_, _>>()?;
+        removed += keys.len();
+        for key in keys {
+            t.remove(&key)?;
+        }
+    }
     Ok(removed)
 }
 
-/// How many aid rows the cache holds, across all three tables.
+/// How many aid rows the cache holds, across every table.
 ///
 /// # Errors
 /// redb failure.
@@ -144,6 +172,10 @@ pub fn count_all(rtxn: &super::AidRead) -> Result<usize, super::AidsCacheError> 
         total += 1;
     }
     for entry in rtxn.open_table(STATEMENT_QUESTION_VECTORS_TABLE)?.iter()? {
+        entry?;
+        total += 1;
+    }
+    for entry in rtxn.open_table(STATEMENT_VECTORS_TABLE)?.iter()? {
         entry?;
         total += 1;
     }

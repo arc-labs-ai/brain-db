@@ -895,7 +895,6 @@ fn default_hype_num_questions() -> usize {
 pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
     pub consolidation_interval_sec: Option<u64>,
-    pub hnsw_maintenance_interval_sec: Option<u64>,
     /// Cadence of the per-space HNSW graph build. A marked space waits at
     /// most this long for its own graph, so it is the degraded window a cold
     /// large tenant sees — separate from the rebuild decision's cadence
@@ -977,10 +976,10 @@ impl WorkersConfig {
     /// without a compile error.
     ///
     /// `access_boost` is deliberately absent. It is a registered maintenance
-    /// worker with no cadence key — thirteen workers, twelve keys — and its
+    /// worker with no cadence key — twelve workers, eleven keys — and its
     /// tick is a property of the build.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 12] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 11] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -991,10 +990,6 @@ impl WorkersConfig {
         [
             resolve(WorkerKind::Decay, self.decay_interval_sec),
             resolve(WorkerKind::Consolidation, self.consolidation_interval_sec),
-            resolve(
-                WorkerKind::HnswMaintenance,
-                self.hnsw_maintenance_interval_sec,
-            ),
             resolve(
                 WorkerKind::SpaceGraphWarm,
                 self.space_graph_warm_interval_sec,
@@ -2284,10 +2279,6 @@ impl Config {
                 w.consolidation_interval_sec,
             ),
             (
-                "workers.hnsw_maintenance_interval_sec",
-                w.hnsw_maintenance_interval_sec,
-            ),
-            (
                 "workers.space_graph_warm_interval_sec",
                 w.space_graph_warm_interval_sec,
             ),
@@ -2487,7 +2478,6 @@ mod tests {
         let cfg = WorkersConfig {
             decay_interval_sec: Some(1_001),
             consolidation_interval_sec: Some(1_002),
-            hnsw_maintenance_interval_sec: Some(1_003),
             space_graph_warm_interval_sec: Some(1_012),
             idempotency_cleanup_interval_sec: Some(1_004),
             slot_reclamation_interval_sec: Some(1_005),
@@ -2503,7 +2493,6 @@ mod tests {
         let WorkersConfig {
             decay_interval_sec,
             consolidation_interval_sec,
-            hnsw_maintenance_interval_sec,
             space_graph_warm_interval_sec,
             idempotency_cleanup_interval_sec,
             slot_reclamation_interval_sec,
@@ -2537,11 +2526,6 @@ mod tests {
                 "workers.consolidation_interval_sec",
                 WorkerKind::Consolidation,
                 consolidation_interval_sec,
-            ),
-            (
-                "workers.hnsw_maintenance_interval_sec",
-                WorkerKind::HnswMaintenance,
-                hnsw_maintenance_interval_sec,
             ),
             (
                 "workers.space_graph_warm_interval_sec",
@@ -2657,7 +2641,7 @@ mod tests {
         }
 
         // `access_boost` is a registered maintenance worker with no cadence
-        // key — thirteen workers, twelve keys. It must not appear here, or
+        // key — twelve workers, eleven keys. It must not appear here, or
         // registration would claim a cadence no config declares.
         assert!(
             !resolved

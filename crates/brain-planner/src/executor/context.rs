@@ -16,7 +16,7 @@ use brain_core::{
     BackfillId, BackfillProgress, BackfillRequest, EdgeKind, MemoryId, MemoryKind, SessionId,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{SharedHnsw, SpaceVectorSource};
+use brain_index::SpaceVectorSource;
 use brain_metadata::{EntityKeys, MetadataDb, SpaceKeys};
 
 use super::writer::WriterHandle;
@@ -396,6 +396,20 @@ impl NamespaceStores {
         Ok(self
             .namespace(namespace)?
             .space_ordinal_assign(namespace.raw(), space.into())?)
+    }
+
+    /// Where one space's files live under this shard.
+    pub fn space_paths(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: impl Into<[u8; 16]>,
+    ) -> Result<brain_storage::SpacePaths, brain_metadata::MetadataDbError> {
+        let ord = self.space_ord(namespace, space)?;
+        Ok(brain_storage::SpacePaths::at(
+            &self.shard_root,
+            namespace,
+            ord,
+        ))
     }
 
     /// The store of the space a memory lives in, read off its id.
@@ -826,11 +840,15 @@ pub trait BackfillControl {
 }
 
 /// Executor-side context. Cheap to clone (every field is `Arc` or
-/// already cheap-clone like `SharedHnsw`).
+/// already cheap to clone).
 #[derive(Clone)]
 pub struct ExecutorContext {
     pub embedder: Arc<dyn Dispatcher>,
-    pub index: SharedHnsw,
+    /// The read path's semantic retriever, installed by the ops context
+    /// that wraps this executor. Seeds a REASON or PATH from text by
+    /// probing the caller's own space (§5). `None` in an executor no ops
+    /// context wraps, where a text seed finds nothing.
+    pub semantic: Option<Arc<dyn brain_index::SemanticRetriever>>,
     /// Namespace→store resolver. **The only way to reach a metadata store from
     /// here**, deliberately: there is no bare `metadata` field any more.
     ///
@@ -870,9 +888,8 @@ pub struct ExecutorContext {
     pub caller_space_string: String,
     /// Per-shard by-slot vector source, wired at shard construction over
     /// the arena. `Some` on the live shard read path; `None` in tests and
-    /// non-arena callers. Feeds the single-space brute-force retrieval
-    /// lane — an exact cosine scan of a small tenant's own vectors, which
-    /// the filtered shared-HNSW walk misses at high selectivity. Held as
+    /// non-arena callers. Handed to the semantic retriever, whose lanes read
+    /// every vector from the by-id rows rather than through it. Held as
     /// `Rc<dyn _>` (the arena is `!Send`), which makes this context
     /// `!Send` — already true of the whole dispatch path (`OpsContext`),
     /// so no new constraint. `Clone` still holds (`Rc: Clone`).
@@ -921,13 +938,12 @@ impl ExecutorContext {
     #[must_use]
     pub fn new(
         embedder: Arc<dyn Dispatcher>,
-        index: SharedHnsw,
         metadata: SharedMetadataDb,
         writer: Arc<dyn WriterHandle>,
     ) -> Self {
         Self {
             embedder,
-            index,
+            semantic: None,
             stores: {
                 let shard_root = metadata
                     .path()
@@ -1012,6 +1028,57 @@ impl ExecutorContext {
     /// another tenant's memory by id. Reads the owner scope from
     /// `MEMORIES_TABLE` and compares BOTH halves. Fail-closed: a missing row or
     /// any read error returns `false` (deny), never a wrong-tenant true.
+    /// Whether `id` names a memory whose row exists and is not forgotten.
+    /// The row is authoritative; nothing else records liveness.
+    #[must_use]
+    pub fn memory_is_live(&self, id: MemoryId) -> bool {
+        let Ok(store) = self.stores.memory_store(id) else {
+            return false;
+        };
+        let Ok(rtxn) = store.read_txn() else {
+            return false;
+        };
+        let Ok(table) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
+            return false;
+        };
+        matches!(table.get(&id.to_be_bytes()), Ok(Some(row)) if row.value().is_active())
+    }
+
+    /// The `k` live memories of the caller's own space nearest `vector`,
+    /// strongest first: a probe of that space alone (§5), never of a
+    /// structure holding another tenant's vectors.
+    pub fn caller_space_neighbours(
+        &self,
+        vector: &[f32; brain_index::VECTOR_DIM],
+        k: usize,
+    ) -> Result<Vec<(MemoryId, f32)>, super::error::ExecError> {
+        let Some(semantic) = &self.semantic else {
+            return Ok(Vec::new());
+        };
+        let mut config = brain_index::SemanticRetrieverConfig {
+            top_k: k,
+            similarity_threshold: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        config.filters.0.namespace_id = self.caller_namespace.raw();
+        config.filters.0.space_ids = vec![self.caller_space];
+        let items = semantic
+            .retrieve(
+                &brain_index::SemanticQuery::Vector(Box::new(*vector)),
+                brain_index::SemanticScope::Memory,
+                &config,
+                None,
+            )
+            .map_err(|e| super::error::ExecError::IndexSearchFailed(e.to_string()))?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| match item.id {
+                brain_index::RankedItemId::Memory(id) => Some((id, item.score)),
+                _ => None,
+            })
+            .collect())
+    }
+
     #[must_use]
     pub fn memory_in_caller_scope(&self, id: MemoryId) -> bool {
         let Ok(store) = self.tenant_store() else {

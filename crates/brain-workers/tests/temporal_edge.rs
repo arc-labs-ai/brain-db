@@ -53,14 +53,13 @@ fn build_fixture() -> Fixture {
     let (tx, rx) = flume::bounded(64);
 
     let writer = Arc::new(
-        RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer)
+        RealWriterHandle::new(parts.stores.clone())
             .with_event_bus(bus.clone())
             .with_wal_sink(sink.clone()),
     );
     // The writer and the executor over the one resolver.
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
-        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         writer.clone() as Arc<dyn WriterHandle>,
     );

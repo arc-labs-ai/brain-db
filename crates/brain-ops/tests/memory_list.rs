@@ -16,7 +16,6 @@
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
 use brain_ops::{dispatch, OpsContext, RequestCaller};
@@ -88,12 +87,9 @@ fn build_fixture() -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         embedder,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );

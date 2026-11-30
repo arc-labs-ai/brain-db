@@ -121,10 +121,7 @@ impl Default for TemporalEdgeKnobs {
 /// Cosine similarity between two equal-length f32 vectors. Returns
 /// `None` when either magnitude is effectively zero — callers treat
 /// that as "no topical signal" and skip the gate rather than writing a
-/// NaN-weighted edge. Kept in this module (rather than only in tests)
-/// so the gate can swap to a direct vector path if HNSW gains a
-/// per-id vector accessor.
-#[cfg(test)]
+/// NaN-weighted edge.
 fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
     debug_assert_eq!(a.len(), b.len());
     let mut dot = 0.0_f32;
@@ -312,59 +309,40 @@ async fn do_temporal_edge_cycle(
 
         // Topical gate. Without this every in-window successor would
         // get a `FollowedBy` edge regardless of content — "I had
-        // lunch" followed by "deployed to prod" would link. We need
-        // the predecessor's vector to compute cosine; HNSW exposes no
-        // per-id vector accessor, so we instead piggy-back on a knn
-        // search of the new vector and read the predecessor's
-        // similarity from the result set. If the predecessor doesn't
-        // appear in the top-K (with K wide enough for reasonable
-        // recall), it's far enough in cosine space that the gate would
-        // have rejected it anyway — treat as below-topical and drop.
+        // lunch" followed by "deployed to prod" would link. The gate is
+        // the exact cosine of the two memories' own stored vectors; a
+        // predecessor whose vector cannot be read (absent, or its
+        // subject erased) has no topical signal and is dropped.
         //
         // All-zero stub embeddings (no model wired) produce no usable
-        // topical signal; `cosine_similarity` returns `None` and we
-        // skip the gate so test fixtures and pre-embedder deployments
-        // still derive temporal edges.
+        // topical signal, so the gate is skipped and test fixtures and
+        // pre-embedder deployments still derive temporal edges.
         if !new_vector.iter().all(|c| *c == 0.0) {
-            // K = 64 matches default ef_search. The widest practical
-            // case is "the predecessor is a top-64 neighbour" — true
-            // for any topical link in space-journaling workloads;
-            // very-distant predecessors are precisely the ones we
-            // want to drop.
-            const TOPICAL_KNN_K: usize = 64;
-            const TOPICAL_KNN_EF: usize = 128;
-            let hits = ctx.ops.executor.index.search_active(
-                &new_vector,
-                TOPICAL_KNN_K,
-                Some(TOPICAL_KNN_EF),
-            );
-            let prev_similarity = hits.iter().find(|(id, _)| *id == prev_id).map(|(_, s)| *s);
-            // Synthesise a `None`-as-below-threshold signal: if HNSW
-            // didn't return the predecessor in the top-K, the cosine
-            // is below the smallest result in `hits` — necessarily
-            // below the threshold for any reasonable K.
-            let topical_signal = prev_similarity;
-            if let Some(sim) = topical_signal {
-                if sim.is_finite() && sim < knobs.topical_threshold {
-                    tracing::debug!(
-                        target: "brain_workers::temporal_edge",
-                        source = ?new_memory_id,
-                        predecessor = ?prev_id,
-                        cos = sim,
-                        threshold = knobs.topical_threshold,
-                        "temporal-edge candidate below topical threshold; dropping"
-                    );
-                    worker.metrics.inc_skip(TemporalSkipReason::BelowTopical);
-                    continue;
-                }
-            } else {
-                // Predecessor not in top-K → drop. Documented above.
+            let prev_vector = ctx
+                .ops
+                .semantic_retriever
+                .vector_for(prev_id)
+                .ok()
+                .flatten();
+            let Some(sim) = prev_vector.and_then(|prev| cosine_similarity(&new_vector, &prev))
+            else {
                 tracing::debug!(
                     target: "brain_workers::temporal_edge",
                     source = ?new_memory_id,
                     predecessor = ?prev_id,
+                    "temporal-edge predecessor has no readable vector; treating as below topical threshold"
+                );
+                worker.metrics.inc_skip(TemporalSkipReason::BelowTopical);
+                continue;
+            };
+            if sim < knobs.topical_threshold {
+                tracing::debug!(
+                    target: "brain_workers::temporal_edge",
+                    source = ?new_memory_id,
+                    predecessor = ?prev_id,
+                    cos = sim,
                     threshold = knobs.topical_threshold,
-                    "temporal-edge predecessor not in top-K; treating as below topical threshold"
+                    "temporal-edge candidate below topical threshold; dropping"
                 );
                 worker.metrics.inc_skip(TemporalSkipReason::BelowTopical);
                 continue;

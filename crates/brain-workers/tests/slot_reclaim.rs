@@ -78,13 +78,12 @@ fn build_fixture_at(
     sink: Option<Arc<dyn brain_ops::writer::WalSink>>,
 ) -> Fixture {
     let parts = brain_workers::test_support::shard_parts(tempdir.path());
-    let mut writer = brain_ops::RealWriterHandle::new(parts.stores.clone(), parts.hnsw_writer);
+    let mut writer = brain_ops::RealWriterHandle::new(parts.stores.clone());
     if let Some(sink) = sink {
         writer = writer.with_wal_sink(sink);
     }
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
-        parts.index,
         Arc::new(MockDispatcher),
         Arc::new(writer),
     );

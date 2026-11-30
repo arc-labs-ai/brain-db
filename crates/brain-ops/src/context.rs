@@ -97,7 +97,7 @@ impl CrossEncoderSlot {
 
 #[derive(Clone)]
 pub struct OpsContext {
-    /// Inner executor context — embedder, index, metadata, writer.
+    /// Inner executor context — embedder, stores, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
     pub executor: ExecutorContext,
     /// Wire-level session that issued **this request**, stamped
@@ -239,9 +239,8 @@ pub struct OpsContext {
     /// is a core shard capability, and a shard that can't serve
     /// lexical queries refuses to spawn (see `ShardError::TantivyInitFailed`).
     pub lexical_retriever: Arc<dyn LexicalRetriever>,
-    /// Per-shard semantic retriever. Reads the memory HNSW + the
-    /// statement HNSW. Mandatory once the shard is spawned — the
-    /// HNSW is constructed at spawn time and can't be missing.
+    /// Per-shard semantic retriever. Probes each space's memories and the
+    /// statement HNSW. Mandatory once the shard is spawned.
     pub semantic_retriever: Arc<dyn SemanticRetriever>,
     /// Per-shard graph retriever. Reads the entity / relation /
     /// statement redb tables. Mandatory: the metadata DB is open
@@ -329,11 +328,12 @@ impl OpsContext {
     /// [`crate::test_support`].
     #[must_use]
     pub fn new(
-        executor: ExecutorContext,
+        mut executor: ExecutorContext,
         lexical_retriever: Arc<dyn LexicalRetriever>,
         semantic_retriever: Arc<dyn SemanticRetriever>,
         graph_retriever: Arc<dyn GraphRetriever>,
     ) -> Self {
+        executor.semantic = Some(semantic_retriever.clone());
         let events = Arc::new(EventBus::default());
         let subscriptions = Arc::new(SubscriptionRegistry::new(events.clone()));
         Self {
@@ -568,6 +568,7 @@ impl OpsContext {
     /// Replace the semantic retriever.
     #[must_use]
     pub fn with_semantic_retriever(mut self, retriever: Arc<dyn SemanticRetriever>) -> Self {
+        self.executor.semantic = Some(retriever.clone());
         self.semantic_retriever = retriever;
         self
     }

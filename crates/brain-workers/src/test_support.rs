@@ -26,7 +26,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_embed::Dispatcher;
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::RealWriterHandle;
 use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
@@ -36,41 +35,30 @@ use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 /// configure the writer — an event bus, a WAL sink, a job channel, a metrics
 /// handle.
 ///
-/// Build the writer with `RealWriterHandle::new(stores.clone(), hnsw_writer)`
+/// Build the writer with `RealWriterHandle::new(stores.clone())`
 /// and finish with [`executor_over`], which is what keeps the single resolver.
 pub struct ShardParts {
     /// The one resolver. The writer and the executor both go through this
     /// value; neither may build its own.
     pub stores: NamespaceStores,
-    /// The read side of the memory HNSW.
-    pub index: SharedHnsw,
-    /// The write side, consumed by whichever writer the fixture builds.
-    pub hnsw_writer: brain_index::Writer,
     /// Shard-level state: the namespace name→id registry, worker checkpoints.
     pub shard: SharedMetadataDb,
 }
 
-/// Open a keyed shard root at `shard_root` and mint the HNSW pair.
+/// Open a keyed shard root at `shard_root`.
 ///
 /// # Panics
-/// On a shard store that will not open or an HNSW that will not build — both a
-/// bug in the fixture rather than a case under test.
+/// On a shard store that will not open — a bug in the fixture rather than a
+/// case under test.
 #[must_use]
 pub fn shard_parts(shard_root: &Path) -> ShardParts {
     let shard: SharedMetadataDb = Arc::new(
         MetadataDb::open(shard_root.join("metadata.redb")).expect("shard store must open"),
     );
-    let (index, hnsw_writer) =
-        SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new must succeed");
     // On the chain from `new`, before anything resolves a store.
     let stores = NamespaceStores::new(shard.clone(), shard_root.to_path_buf())
         .with_key_sources(Arc::new(FixtureKeySources));
-    ShardParts {
-        stores,
-        index,
-        hnsw_writer,
-        shard,
-    }
+    ShardParts { stores, shard }
 }
 
 /// An executor resolving through `stores` — the same resolver the writer was
@@ -81,11 +69,10 @@ pub fn shard_parts(shard_root: &Path) -> ShardParts {
 #[must_use]
 pub fn executor_over(
     stores: &NamespaceStores,
-    index: SharedHnsw,
     embedder: Arc<dyn Dispatcher>,
     writer: Arc<dyn WriterHandle>,
 ) -> ExecutorContext {
-    let mut executor = ExecutorContext::new(embedder, index, Arc::clone(stores.shared()), writer);
+    let mut executor = ExecutorContext::new(embedder, Arc::clone(stores.shared()), writer);
     executor.stores = stores.clone();
     executor
 }
@@ -107,7 +94,6 @@ pub fn tenant_store(executor: &ExecutorContext) -> SharedMetadataDb {
 pub struct ShardFixture {
     pub executor: ExecutorContext,
     pub writer: Arc<RealWriterHandle>,
-    pub index: SharedHnsw,
     /// Shard-level state: the namespace registry, worker checkpoints.
     pub shard: SharedMetadataDb,
     /// The caller namespace's own database — where a write lands, where a
@@ -153,7 +139,7 @@ impl brain_planner::executor::context::NamespaceKeySources for SubjectsKeySource
 /// else.
 ///
 /// # Panics
-/// On a shard store that will not open or an HNSW that will not build.
+/// On a shard store that will not open.
 #[must_use]
 pub fn shard_parts_admitting(
     shard_root: &Path,
@@ -162,16 +148,9 @@ pub fn shard_parts_admitting(
     let shard: SharedMetadataDb = Arc::new(
         MetadataDb::open(shard_root.join("metadata.redb")).expect("shard store must open"),
     );
-    let (index, hnsw_writer) =
-        SharedHnsw::new(IndexParams::default_v1()).expect("SharedHnsw::new must succeed");
     let stores = NamespaceStores::new(shard.clone(), shard_root.to_path_buf())
         .with_key_sources(Arc::new(SubjectsKeySource(subjects.to_vec())));
-    ShardParts {
-        stores,
-        index,
-        hnsw_writer,
-        shard,
-    }
+    ShardParts { stores, shard }
 }
 
 /// [`shard_fixture`] whose key source admits each of `subjects`.
@@ -181,24 +160,13 @@ pub fn shard_fixture_admitting(
     embedder: Arc<dyn Dispatcher>,
     subjects: &[brain_metadata::tables::entity_mention::SubjectId],
 ) -> ShardFixture {
-    let ShardParts {
-        stores,
-        index,
-        hnsw_writer,
-        shard,
-    } = shard_parts_admitting(shard_root, subjects);
-    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
-    let executor = executor_over(
-        &stores,
-        index.clone(),
-        embedder,
-        writer.clone() as Arc<dyn WriterHandle>,
-    );
+    let ShardParts { stores, shard } = shard_parts_admitting(shard_root, subjects);
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()));
+    let executor = executor_over(&stores, embedder, writer.clone() as Arc<dyn WriterHandle>);
     let tenant = tenant_store(&executor);
     ShardFixture {
         executor,
         writer,
-        index,
         shard,
         tenant,
     }
@@ -210,24 +178,13 @@ pub fn shard_fixture_admitting(
 /// [`executor_over`] instead.
 #[must_use]
 pub fn shard_fixture(shard_root: &Path, embedder: Arc<dyn Dispatcher>) -> ShardFixture {
-    let ShardParts {
-        stores,
-        index,
-        hnsw_writer,
-        shard,
-    } = shard_parts(shard_root);
-    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
-    let executor = executor_over(
-        &stores,
-        index.clone(),
-        embedder,
-        writer.clone() as Arc<dyn WriterHandle>,
-    );
+    let ShardParts { stores, shard } = shard_parts(shard_root);
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()));
+    let executor = executor_over(&stores, embedder, writer.clone() as Arc<dyn WriterHandle>);
     let tenant = tenant_store(&executor);
     ShardFixture {
         executor,
         writer,
-        index,
         shard,
         tenant,
     }

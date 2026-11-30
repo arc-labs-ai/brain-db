@@ -50,9 +50,9 @@ pub use worker::{drive_batch, Worker};
 // is reachable as `brain_workers::<worker>::<Type>`.
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
-    consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
-    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, statement_embed, statistics,
-    temporal_edge, wal_retention,
+    consolidation, counter_reconcile, decay, edge_scrub, extractor, idempotency_cleanup,
+    slot_reclaim, snapshot, space_graph_warm, statement_embed, statistics, temporal_edge,
+    wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -91,10 +91,6 @@ pub use workers::entity_collect::{
 pub use workers::extractor::{
     ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
     DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE, DEFAULT_EXTRACTOR_SKIP_AUDITED,
-};
-pub use workers::hnsw_maint::{
-    decide_action, Action, DisabledRebuildSource, HnswMaintenanceWorker, IndexStats, RebuildSource,
-    RebuildSourceError, RebuildThresholds, SnapshotFuture,
 };
 pub use workers::hype::{HypeGenOutcome, HypeGenerator};
 pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOTENCY_TTL};

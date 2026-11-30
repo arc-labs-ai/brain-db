@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::run_in_glommio;
@@ -76,12 +75,9 @@ async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) ->
     let space = SpaceId(Uuid::nil());
     let mut ids = Vec::with_capacity(n_memories);
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let metadata: SharedMetadataDb = Arc::new(metadata);
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         tempdir.path(),
     );
@@ -495,11 +491,8 @@ fn plan_by_text_overlapping_endpoints_returns_start_to_goal_path() {
         let tempdir = tempfile::tempdir().unwrap();
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(CityDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            hnsw_writer,
             metadata.clone(),
             tempdir.path(),
         );

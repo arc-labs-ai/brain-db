@@ -857,9 +857,10 @@ fn build_encode_artifacts(
     };
     let has_statements = !statements.is_empty();
     let indexes = vec![
-        // The memory HNSW is mandatory and always receives the new vector.
+        // The by-id vector row is mandatory and always receives the new
+        // vector; every memory probe reads it.
         EncodeTraceIndex {
-            name: "memory_hnsw".into(),
+            name: "memory_vectors".into(),
             status: EncodeTraceStageStatus::Ok,
         },
         EncodeTraceIndex {

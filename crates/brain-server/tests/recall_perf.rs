@@ -31,10 +31,9 @@ use std::time::{Duration, Instant};
 use brain_core::MemoryId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
-    GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, IndexParams, LexicalError,
-    LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
+    GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, LexicalError, LexicalQuery,
+    LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
     SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope,
-    SharedHnsw,
 };
 use brain_metadata::MetadataDb;
 use brain_ops::test_support::{run_in_glommio, single_body};
@@ -151,7 +150,6 @@ fn build_fixture() -> Fixture {
     let db_path = tempdir.path().join("metadata.redb");
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).expect("open metadata"));
 
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
     // One resolver, keyed, shared by the writer and the executor. A keyless
     // store provisions no space and admits no write, so an ENCODE through this
     // fixture would be refused; the fixture sources are in-process material
@@ -163,11 +161,10 @@ fn build_fixture() -> Fixture {
     .with_key_sources(Arc::new(
         brain_planner::executor::context::FixtureKeySources,
     ));
-    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let writer = Arc::new(RealWriterHandle::new(stores.clone()));
 
     let mut executor = ExecutorContext::new(
         Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
         metadata,
         writer as Arc<dyn WriterHandle>,
     );

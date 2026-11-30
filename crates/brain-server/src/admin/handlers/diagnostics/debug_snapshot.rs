@@ -6,7 +6,7 @@
 //! - `pending_requests` from the shard's dispatch-queue depth
 //!   (`ShardHandle::queue_depth`),
 //! - `derivation_queue` from `extraction_backlog()`, and
-//! - `in_memory_state_summary` from `hnsw_snapshot()` + `storage_stats()`.
+//! - `in_memory_state_summary` from `storage_stats()`.
 //!
 //! `pending_requests` and `derivation_queue` are different queues and
 //! must stay apart: the first is requests waiting milliseconds for the
@@ -91,24 +91,19 @@ pub async fn debug_snapshot(
         }
     }
 
-    // in_memory_state_summary: HNSW node/tombstone counts + arena / WAL /
-    // metadata footprint. Both reads round-trip through the executor; on
-    // failure (shard disconnected mid-scrape) we emit `null` and warn,
-    // rather than fail the whole snapshot.
+    // in_memory_state_summary: arena / WAL / metadata footprint. The read
+    // round-trips through the executor; on failure (shard disconnected
+    // mid-scrape) we emit `null` and warn, rather than fail the whole
+    // snapshot.
     body.push_str(",\"in_memory_state_summary\":");
-    let hnsw = shard.hnsw_snapshot().await;
-    let storage = shard.storage_stats().await;
-    match (hnsw, storage) {
-        (Ok(h), Ok(s)) => {
+    match shard.storage_stats().await {
+        Ok(s) => {
             write!(
                 &mut body,
-                "{{\"hnsw\":{{\"node_count\":{hn},\"tombstone_count\":{ht}}},\
-                 \"arena\":{{\"capacity_bytes\":{ac},\"used_bytes\":{au},\
+                "{{\"arena\":{{\"capacity_bytes\":{ac},\"used_bytes\":{au},\
                  \"slots_used\":{asu},\"slots_free\":{asf}}},\
                  \"wal\":{{\"size_bytes\":{ws},\"segments\":{wg}}},\
                  \"metadata\":{{\"size_bytes\":{ms}}}}}",
-                hn = h.node_count,
-                ht = h.tombstone_count,
                 ac = s.arena_capacity_bytes,
                 au = s.arena_used_bytes,
                 asu = s.arena_slots_used,
@@ -119,13 +114,8 @@ pub async fn debug_snapshot(
             )
             .expect("string write");
         }
-        (hnsw_res, storage_res) => {
-            if let Err(e) = hnsw_res {
-                warn!(shard = shard_id, error = %e, "hnsw_snapshot failed");
-            }
-            if let Err(e) = storage_res {
-                warn!(shard = shard_id, error = %e, "storage_stats failed");
-            }
+        Err(e) => {
+            warn!(shard = shard_id, error = %e, "storage_stats failed");
             body.push_str("null");
         }
     }

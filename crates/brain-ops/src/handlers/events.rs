@@ -127,7 +127,6 @@ mod tests {
     use super::*;
     use brain_core::SpaceId;
     use brain_embed::{Dispatcher, VECTOR_DIM};
-    use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::MetadataDb;
     use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
     use brain_protocol::{EntityCreatedEvent, EntityUnmergedEvent, SchemaUpdatedEvent};
@@ -157,14 +156,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata"));
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).expect("hnsw");
         let writer = Arc::new(
-            crate::writer::RealWriterHandle::for_tests(metadata.clone(), hnsw_writer)
-                .with_space_id(space),
+            crate::writer::RealWriterHandle::for_tests(metadata.clone()).with_space_id(space),
         );
         let executor = ExecutorContext::new(
             Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-            shared,
             metadata,
             writer as Arc<dyn WriterHandle>,
         );

@@ -168,15 +168,6 @@ groups:
 
   - name: brain-medium
     rules:
-      - alert: BrainHighTombstoneRatio
-        expr: brain_hnsw_tombstone_ratio > 0.3
-        for: 30m
-        labels:
-          severity: medium
-        annotations:
-          summary: "HNSW tombstone ratio above 30%"
-          description: "Index is accumulating tombstones — recall latency/quality will degrade until maintenance compacts it."
-
       - alert: BrainArenaNearCapacity
         expr: brain_arena_used_bytes / clamp_min(brain_arena_capacity_bytes, 1) > 0.9
         for: 15m

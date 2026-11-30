@@ -24,7 +24,6 @@ use std::sync::Arc;
 
 use brain_core::SpaceId;
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::llm_credential::{CredentialWrite, LlmCredentialAccess, LlmCredentialDb};
 use brain_metadata::tables::llm_credential::CredentialPurpose;
@@ -217,15 +216,12 @@ fn build(probe_outcome: VerifyOutcome, measured: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let metadata: SharedMetadataDb =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
     let operator_embeds = Arc::new(AtomicUsize::new(0));
     let executor = brain_ops::test_support::keyed_executor_for_tests(
         Arc::new(TaggedDispatcher {
             tag: 0.0,
             calls: operator_embeds.clone(),
         }) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
         metadata.clone(),
         dir.path(),
     );
@@ -395,14 +391,11 @@ fn the_vector_space_check_now_needs_the_provider_to_have_been_called() {
         let dir = tempfile::tempdir().unwrap();
         let metadata: SharedMetadataDb =
             Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-        let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let executor = brain_ops::test_support::keyed_executor_for_tests(
             Arc::new(TaggedDispatcher {
                 tag: 0.0,
                 calls: Arc::new(AtomicUsize::new(0)),
             }) as Arc<dyn Dispatcher>,
-            shared,
-            hnsw_writer,
             metadata.clone(),
             dir.path(),
         );

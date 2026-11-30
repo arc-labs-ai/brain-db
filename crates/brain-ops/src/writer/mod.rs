@@ -1,7 +1,7 @@
 //! Real per-shard write surface.
 //!
 //! Implements `brain_planner::WriterHandle` against real
-//! `MetadataDb` + `HnswWriter`. Idempotency lives here: the
+//! namespace stores. Idempotency lives here: the
 //! lookup-then-act protocol writes the response payload in the
 //! **same redb txn** as the memory row, so a replay can never observe
 //! a committed row without its cached response.
@@ -38,14 +38,13 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
-use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
 use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::subscribe::EventBus;
 
-/// Real per-shard writer backed by `MetadataDb` + `HnswWriter`. A
+/// Real per-shard writer backed by the namespace stores. A
 /// production writer additionally carries the WAL sink, the event bus
 /// and the derivation-worker channels; each of those is optional so a
 /// unit-test writer can run without a shard around it.
@@ -54,7 +53,6 @@ pub struct RealWriterHandle {
     /// [`Write::namespace`] names, so a batch can never land in another
     /// tenant's database.
     stores: brain_planner::executor::context::NamespaceStores,
-    hnsw_writer: Mutex<HnswWriter>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
     /// an owned reservation spans WAL awaits without holding a mutex guard.
     memory_lifecycle: Mutex<HashSet<MemoryId>>,
@@ -611,7 +609,7 @@ impl RealWriterHandle {
     ///   redb refuses a second open of the same per-namespace file.
     #[doc(hidden)]
     #[must_use]
-    pub fn for_tests(metadata: SharedMetadataDb, hnsw_writer: HnswWriter) -> Self {
+    pub fn for_tests(metadata: SharedMetadataDb) -> Self {
         let root = metadata
             .path()
             .parent()
@@ -622,18 +620,13 @@ impl RealWriterHandle {
                 .with_key_sources(std::sync::Arc::new(
                     brain_planner::executor::context::FixtureKeySources,
                 )),
-            hnsw_writer,
         )
     }
 
     #[must_use]
-    pub fn new(
-        stores: brain_planner::executor::context::NamespaceStores,
-        hnsw_writer: HnswWriter,
-    ) -> Self {
+    pub fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
         Self {
             stores,
-            hnsw_writer: Mutex::new(hnsw_writer),
             memory_lifecycle: Mutex::new(HashSet::new()),
             slots: Mutex::new(SlotRun { next: 1, end: 1 }),
             embedding_model_fp_active: None,
@@ -906,13 +899,6 @@ impl RealWriterHandle {
     #[must_use]
     pub(crate) fn wal_sink_ref(&self) -> Option<&Arc<dyn wal_sink::WalSink>> {
         self.wal_sink.as_ref()
-    }
-
-    /// Lock the HNSW writer for the unified path's side-effect step.
-    /// Returns a `MutexGuard` so the caller holds the lock for the
-    /// minimum window (single insert / mark_tombstoned).
-    pub(crate) fn hnsw_writer_lock(&self) -> parking_lot::MutexGuard<'_, brain_index::Writer> {
-        self.hnsw_writer.lock()
     }
 
     #[must_use]
@@ -1482,9 +1468,7 @@ mod cursor_tests {
     use futures_lite::future::block_on;
 
     fn writer(metadata: brain_planner::SharedMetadataDb) -> RealWriterHandle {
-        let (_shared, hnsw_writer) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-        RealWriterHandle::for_tests(metadata, hnsw_writer)
+        RealWriterHandle::for_tests(metadata)
     }
 
     fn put_memory(db: &brain_metadata::MetadataDb, id: MemoryId) {

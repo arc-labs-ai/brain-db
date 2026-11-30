@@ -47,28 +47,44 @@ impl Dispatcher for NopDispatcher {
 fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
     let tempdir = tempfile::tempdir().unwrap();
 
-    let mut parts = brain_workers::test_support::shard_parts(tempdir.path());
+    let parts = brain_workers::test_support::shard_parts(tempdir.path());
 
-    // Seed one entry so the HNSW is non-empty: `do_snapshot_cycle` skips
-    // empty-HNSW shards (no semantic state worth checkpointing), but these
-    // tests exercise the retention path and need the cycle to actually
-    // call the (mock) snapshot source.
-    parts
-        .hnsw_writer
-        .insert(brain_core::MemoryId::pack(0, 1, 1), &[0.0; VECTOR_DIM])
-        .unwrap();
-
-    let writer = Arc::new(RealWriterHandle::new(
-        parts.stores.clone(),
-        parts.hnsw_writer,
-    ));
+    let writer = Arc::new(RealWriterHandle::new(parts.stores.clone()));
     // The writer and the executor over the one resolver.
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
-        parts.index,
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         writer as Arc<dyn WriterHandle>,
     );
+    // Seed one memory row: `do_snapshot_cycle` skips a shard with no memory
+    // (nothing worth checkpointing), and these tests exercise the retention
+    // path, so the cycle must actually call the (mock) snapshot source.
+    {
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        let tenant = brain_workers::test_support::tenant_store(&executor);
+        let id = brain_core::MemoryId::pack(0, 1, 1);
+        let wtxn = tenant.write_txn().unwrap();
+        {
+            let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let meta = MemoryMetadata::new_active(
+                id,
+                brain_core::NamespaceId::SYSTEM,
+                brain_core::SpaceId::default(),
+                brain_core::SessionId(1),
+                1,
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                brain_core::MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                16,
+                1,
+            );
+            table.insert(id.to_be_bytes(), meta).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
 
     (
         Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),

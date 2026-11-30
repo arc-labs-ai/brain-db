@@ -199,17 +199,10 @@ service_name = "brain-server"
 # leaves the built-in cadence in place. Each value must be >= 1; a zero is
 # refused at boot. Most operators never touch these.
 #
-# `access_boost` is a twelfth maintenance worker with no key here — its tick is
+# `access_boost` is one more maintenance worker with no key here — its tick is
 # a property of the build.
-#
-# `hnsw_maintenance_interval_sec` is how often a shard's tombstone ratio is
-# CHECKED, not how often the index is reclaimed. Above 0.30 the check rebuilds
-# the index there and then; between 0.15 and 0.30 it only records that a
-# rebuild is due, so a workload sitting in that band reclaims nothing however
-# often it is checked.
 decay_interval_sec = 3600
 consolidation_interval_sec = 300
-hnsw_maintenance_interval_sec = 300
 idempotency_cleanup_interval_sec = 3600
 slot_reclamation_interval_sec = 600
 wal_retention_interval_sec = 60
