@@ -28,7 +28,7 @@
 //!    `max_runtime`: a forward pass cannot be interrupted, so the
 //!    budget is checked between batches and a row the cycle did not
 //!    reach keeps its queue entry for the next tick.
-//! 3. Tombstoned / superseded rows surfaced by the peek are skipped
+//! 3. Missing / tombstoned / superseded rows surfaced by the peek are skipped
 //!    and removed from the queue; the worker never embeds a row that
 //!    `SemanticRetriever` would post-filter away.
 //!
@@ -256,9 +256,13 @@ impl StatementEmbedWorker {
                 let statement = match statement_get(&rtxn, *id) {
                     Ok(Some(s)) => s,
                     Ok(None) => {
-                        // Row vanished — either the test fixture is
-                        // unusual, or a parallel write reaped it. Drop
-                        // the queue entry rather than ticking forever.
+                        // A missing statement leaves a stale queue entry with
+                        // no text or billing space. Retire it without embedding.
+                        tracing::warn!(
+                            target: "brain_workers::statement_embed",
+                            statement_id = ?id,
+                            "statement row missing; retiring stale embed queue entry",
+                        );
                         to_drop.push(*id);
                         continue;
                     }
@@ -287,6 +291,15 @@ impl StatementEmbedWorker {
                     Ok(text) => {
                         if let Some(space) = statement_space(&rtxn, *id)? {
                             to_embed.entry(space).or_default().push((*id, text));
+                        } else {
+                            // An absent row cannot supply a billing space, so
+                            // retire its stale queue entry without embedding.
+                            tracing::warn!(
+                                target: "brain_workers::statement_embed",
+                                statement_id = ?id,
+                                "statement row missing; retiring stale embed queue entry",
+                            );
+                            to_drop.push(*id);
                         }
                     }
                     Err(reason) => {
@@ -389,15 +402,15 @@ impl StatementEmbedWorker {
             }
         }
 
-        // 5. Drop the queue entries: rows we just embedded + rows we
-        //    found already in the HNSW + ineligible rows, less any row the
-        //    question bridge deferred.
+        // 5. Drop embedded / already indexed rows unless the question bridge
+        //    deferred them. Missing and ineligible statements are retired even
+        //    when the bridge runs out of time: they have no questions to embed.
         let mut removable: Vec<StatementId> =
             Vec::with_capacity(embedded.len() + already_in_hnsw.len() + to_drop.len());
         removable.extend_from_slice(&embedded);
         removable.extend_from_slice(&already_in_hnsw);
-        removable.extend_from_slice(&to_drop);
         removable.retain(|id| !bridge_deferred.contains(id));
+        removable.extend_from_slice(&to_drop);
         if !removable.is_empty() {
             let wtxn = metadata
                 .write_txn()
@@ -1704,6 +1717,108 @@ mod tests {
             );
         }
         assert_eq!(queue_len(&fx.metadata), 0, "queue drained");
+    }
+
+    #[test]
+    fn tick_retires_missing_statement_without_reporting_an_embed() {
+        let dispatcher = Arc::new(HashDispatcher::new());
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let missing = seed_statement(&fx.metadata, 0);
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut statements = wtxn.open_table(STATEMENTS_TABLE).unwrap();
+                statements.remove(&missing.to_bytes()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 1);
+        {
+            let rtxn = fx.metadata.read_txn().unwrap();
+            assert!(statement_get(&rtxn, missing).unwrap().is_none());
+            assert_eq!(statement_space(&rtxn, missing).unwrap(), None);
+        }
+
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+        assert_eq!(queue_len(&fx.metadata), 0, "stale entry retired");
+        assert!(!fx.hnsw.read().contains(missing));
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1);
+        assert_eq!(snapshot.embed_errors_total, 0);
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 0);
+        assert_eq!(queue_len(&fx.metadata), 0, "stale entry stays retired");
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.cycles_total, 2);
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1, "retirement counted once");
+    }
+
+    #[test]
+    fn tick_embeds_present_statement_alongside_stale_queue_entry() {
+        let dispatcher = Arc::new(HashDispatcher::new());
+        let fx = fixture_with_dispatcher(dispatcher.clone());
+        let present = seed_statement(&fx.metadata, 0);
+        let missing = StatementId::new();
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut queue = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                queue.insert(&missing.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(queue_len(&fx.metadata), 2);
+
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone());
+
+        assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 2);
+        assert_eq!(queue_len(&fx.metadata), 0);
+        assert!(fx.hnsw.read().contains(present));
+        assert!(!fx.hnsw.read().contains(missing));
+        assert_eq!(dispatcher.embed_count.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 1);
+        assert_eq!(snapshot.rows_skipped_total, 1);
+        assert_eq!(snapshot.embed_errors_total, 0);
+    }
+
+    #[test]
+    fn stale_queue_entry_is_retired_even_when_question_bridge_defers() {
+        let fx = fixture();
+        let missing = StatementId::new();
+        {
+            let wtxn = fx.metadata.write_txn().unwrap();
+            {
+                let mut queue = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE).unwrap();
+                queue.insert(&missing.to_bytes(), &now()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        let metrics = Arc::new(StatementEmbedMetrics::new());
+        let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+            .with_metrics(metrics.clone())
+            .with_question_bridge(question_bridge());
+        let started = Instant::now() - worker.config.max_runtime;
+
+        // A missing statement has no bridge work, even after the cycle budget expires.
+        let processed =
+            on_shard(worker.drain_store(&fx.metadata, "test", &fx.worker_ctx, started)).unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(queue_len(&fx.metadata), 0);
+        assert!(!fx.hnsw.read().contains(missing));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rows_embedded_total, 0);
+        assert_eq!(snapshot.rows_skipped_total, 1);
     }
 
     #[test]
