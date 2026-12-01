@@ -189,7 +189,7 @@ use crate::tables::entity_mention::{SubjectId, SubjectKeyState};
 use crate::tables::fingerprint::{
     dedup_mac_key_row, partition_bounds, DEDUP_MAC_KEYS_TABLE, FINGERPRINTS_TABLE,
 };
-use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
+use crate::tables::forget_undo::{forget_undo_memory_bounds, ForgetUndoKey, FORGET_UNDO_LOG_TABLE};
 use crate::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
@@ -483,7 +483,7 @@ pub fn subject_erase_phase1_live_store(
         // entity graph attributed it to nobody else, so what is left of
         // it here is a record about one subject.
         if memory_mention_keys(wtxn, scope, memory)?.is_empty() {
-            report.citations_dropped += drop_citation_records(wtxn, memory)?;
+            report.citations_dropped += drop_citation_records(wtxn, scope, memory)?;
             erased.push(memory);
         }
     }
@@ -757,13 +757,15 @@ fn drop_dedup_entries(
 /// made it.
 fn drop_citation_records(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     memory: MemoryId,
 ) -> Result<usize, EntityOpError> {
     let m = memory.to_be_bytes();
-    let doomed: Vec<([u8; 16], [u8; 16])> = {
+    let doomed: Vec<ForgetUndoKey> = {
         let t = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
         let mut found = Vec::new();
-        for entry in t.range((m, [0u8; 16])..=(m, [0xFFu8; 16]))? {
+        let (lo, hi) = forget_undo_memory_bounds(scope, m);
+        for entry in t.range(lo..=hi)? {
             let (k, _) = entry?;
             found.push(k.value());
         }

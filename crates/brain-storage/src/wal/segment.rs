@@ -190,11 +190,12 @@ impl WalSegment {
 
         let file = BufferedFile::create(&path).await?;
 
-        // Reserve the rollover range without changing the logical file
+        // Reserve the opening range without changing the logical file
         // length. Recovery therefore continues to read only record bytes,
-        // while later appends do not need to extend filesystem extents.
+        // while appends inside the reservation do not need to extend
+        // filesystem extents. Appends past it extend as they go.
         if let Err(error) = file
-            .pre_allocate(crate::WAL_SEGMENT_SIZE_BYTES as u64, true)
+            .pre_allocate(crate::WAL_SEGMENT_PREALLOCATE_BYTES as u64, true)
             .await
         {
             tracing::warn!(

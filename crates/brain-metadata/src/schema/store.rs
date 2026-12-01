@@ -590,12 +590,48 @@ pub fn schema_namespaces(rtxn: &ReadTransaction) -> Result<Vec<String>, SchemaSt
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::scope::{RowScope, SPACE_BASE};
     use brain_protocol::schema::{parse_schema, validate};
     use redb::{Database, ReadableDatabase};
 
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    /// Evidence memories reside in the statement's namespace and space.
+    fn seed_evidence_memory(
+        wtxn: &redb::WriteTransaction,
+        id: brain_core::MemoryId,
+    ) -> brain_core::MemoryId {
+        let scope = test_scope();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            brain_core::SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            0,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     fn open_db(dir: &tempfile::TempDir) -> Database {
@@ -966,10 +1002,12 @@ mod tests {
                 predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, 0).unwrap();
             let p_out =
                 predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "ghost", 0, 0).unwrap();
+            let evidence_memory =
+                seed_evidence_memory(&wtxn, MemoryId::pack(1, SessionId::DEFAULT.into(), 0));
             let mk_stmt = |pid| {
                 let id = StatementId::new();
                 let evidence_entry = EvidenceEntry::from_parts(
-                    MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                    evidence_memory,
                     brain_core::WriterIdentity::from_key_id(1),
                     1.0,
                     0,

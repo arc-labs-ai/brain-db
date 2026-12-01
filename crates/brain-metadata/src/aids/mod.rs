@@ -18,11 +18,13 @@
 //!
 //! - **the snapshot set is `rows.redb` + `vectors.arena` + `archive/`**
 //!   (**I2**), and this file is none of the three, so no snapshot carries it.
-//!   The aid vectors are plaintext — 1024 `f32` lanes per row, and §14's
-//!   physics says a stored embedding reconstructs an approximation of its
-//!   source text — so a plaintext aid inside `rows.redb` was a falsifier of
-//!   §2's "a snapshot holds no plaintext index". Moving the file out is what
-//!   makes that claim true, rather than sealing a cache in place.
+//!   The arena carries slot metadata and no vectors; memory embeddings
+//!   remain sealed in the row store. The aid vectors are plaintext — 1024
+//!   `f32` lanes per row, and §14's physics says a stored embedding
+//!   reconstructs an approximation of its source text — so a plaintext aid
+//!   inside `rows.redb` would falsify §2's "a snapshot holds no plaintext
+//!   index". Keeping the aid cache outside the snapshot set keeps plaintext
+//!   aid vectors out of snapshots.
 //! - **it is droppable**, and dropping it loses nothing the engine cannot
 //!   recompute: the HyPE question TEXT is persisted in the per-memory
 //!   write-artifact bundle, sealed under the row's own key
@@ -56,9 +58,12 @@ use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadTransaction, ReadableDatabase, TableDefinition, WriteTransaction};
 
+pub mod budget;
 pub mod hype;
 pub mod question;
+pub mod sealed;
 pub mod tables;
+pub mod trim;
 
 /// The file name §2 specifies, beside the row store it was taken out of.
 ///

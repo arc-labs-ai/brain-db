@@ -54,6 +54,7 @@ use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{
     allocate_evidence_overflow, evidence_overflow_load, statement_create, statement_supersede,
 };
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{
     metadata_from_statement, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
@@ -82,12 +83,44 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
     (dir, md)
 }
 
-/// A store seeded with the subject and the predicate every claim here uses.
+/// A store seeded with the subject, resident evidence and predicate the claims use.
 /// Both sides of every comparison start from this, so the only difference
 /// between them is how the claim arrived.
-fn seeded(subject: EntityId) -> (tempfile::TempDir, MetadataDb, PredicateId) {
+fn seeded(
+    subject: EntityId,
+    evidence: &[EvidenceEntry],
+) -> (tempfile::TempDir, MetadataDb, PredicateId) {
     let (dir, md) = open_db();
     let wtxn = md.db().begin_write().unwrap();
+    for entry in evidence {
+        let memory = entry.memory_id;
+        let row = MemoryMetadata::new_active(
+            memory,
+            scope().namespace(),
+            scope().space(),
+            SessionId::DEFAULT,
+            memory.slot(),
+            memory.version(),
+            None,
+            TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            T0,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&memory.to_be_bytes(), &row).unwrap();
+        }
+        memory_scope_index_put(
+            &wtxn,
+            scope().namespace_id,
+            scope().space_id_bytes,
+            memory.to_be_bytes(),
+        )
+        .unwrap();
+    }
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -165,7 +198,7 @@ fn live_create(
 ) -> Statement {
     let reference = if ev.len() > brain_core::INLINE_EVIDENCE_CAP {
         let wtxn = md.db().begin_write().unwrap();
-        let oid = allocate_evidence_overflow(&wtxn, ev, T0).unwrap();
+        let oid = allocate_evidence_overflow(&wtxn, scope(), ev, T0).unwrap();
         wtxn.commit().unwrap();
         EvidenceRef::Overflow(oid)
     } else {
@@ -227,7 +260,7 @@ fn resolved_evidence(db: &redb::Database, id: StatementId) -> Option<Vec<Evidenc
         None => Some(m.evidence_inline.iter().map(|e| e.to_entry()).collect()),
         Some(b) => {
             let rtxn = db.begin_read().unwrap();
-            evidence_overflow_load(&rtxn, EvidenceOverflowId::from(b)).unwrap()
+            evidence_overflow_load(&rtxn, scope(), EvidenceOverflowId::from(b)).unwrap()
         }
     }
 }
@@ -288,12 +321,12 @@ fn a_statement_over_the_inline_cap_keeps_every_evidence_entry_through_a_replay()
     let sid = StatementId::new();
     let ev = entries(9);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let live_ev = resolved_evidence(live.db(), sid).expect("live evidence resolves");
     assert_eq!(live_ev, ev, "the live write stores every entry");
 
-    let (_dr, mut rep, pid2) = seeded(subject);
+    let (_dr, mut rep, pid2) = seeded(subject, &ev);
     assert_eq!(pid, pid2, "both stores must intern the same predicate");
     replay(
         &mut rep,
@@ -324,14 +357,14 @@ fn the_replayed_overflow_row_is_keyed_by_the_id_the_live_write_pinned() {
     let sid = StatementId::new();
     let ev = entries(12);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let live_row = row(live.db(), sid).unwrap();
     let pinned = live_row
         .evidence_overflow_id_bytes
         .expect("twelve entries spill");
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     replay(
         &mut rep,
         1,
@@ -348,7 +381,7 @@ fn the_replayed_overflow_row_is_keyed_by_the_id_the_live_write_pinned() {
     );
     let rtxn = rep.db().begin_read().unwrap();
     assert!(
-        evidence_overflow_load(&rtxn, EvidenceOverflowId::from(pinned))
+        evidence_overflow_load(&rtxn, scope(), EvidenceOverflowId::from(pinned))
             .unwrap()
             .is_some(),
         "and that id must name a row"
@@ -368,7 +401,7 @@ fn eight_or_fewer_evidence_entries_write_no_overflow_row_on_either_path() {
     let sid = StatementId::new();
     let ev = entries(8);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     assert_eq!(
         row(live.db(), sid).unwrap().evidence_overflow_id_bytes,
@@ -376,7 +409,7 @@ fn eight_or_fewer_evidence_entries_write_no_overflow_row_on_either_path() {
         "eight entries stay inline on the live path"
     );
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     let body = create_body(&s, &ev);
     assert!(
         body.evidence_overflow.is_empty(),
@@ -421,8 +454,8 @@ fn a_clean_replay_leaves_no_statement_citing_a_missing_overflow_row() {
     let ids = [StatementId::new(), StatementId::new(), StatementId::new()];
     let evs = [entries(3), entries(9), entries(40)];
 
-    let (_dl, live, pid) = seeded(subject);
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &evs.concat());
+    let (_dr, mut rep, _) = seeded(subject, &evs.concat());
     for (i, (id, ev)) in ids.iter().zip(evs.iter()).enumerate() {
         let s = live_create(&live, *id, subject, pid, &format!("acme-{i}"), ev);
         replay(
@@ -442,7 +475,7 @@ fn a_clean_replay_leaves_no_statement_citing_a_missing_overflow_row() {
         let m = m.value();
         if let Some(b) = m.evidence_overflow_id_bytes {
             assert!(
-                evidence_overflow_load(&rtxn, EvidenceOverflowId::from(b))
+                evidence_overflow_load(&rtxn, scope(), EvidenceOverflowId::from(b))
                     .unwrap()
                     .is_some(),
                 "statement {:?} cites an overflow row the replayed store does not hold",
@@ -467,7 +500,7 @@ fn a_replayed_overflow_create_rebuilds_every_index_the_live_write_wrote() {
     let sid = StatementId::new();
     let ev = entries(9);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let want = evidence_tables(live.db());
     assert_eq!(
@@ -477,7 +510,7 @@ fn a_replayed_overflow_create_rebuilds_every_index_the_live_write_wrote() {
          row, one embed-queue row"
     );
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     replay(
         &mut rep,
         1,
@@ -506,11 +539,11 @@ fn replaying_an_overflow_create_twice_leaves_one_overflow_row() {
     let sid = StatementId::new();
     let ev = entries(9);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let body = encode_statement_create(&create_body(&s, &ev));
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     replay(&mut rep, 1, WalRecordKind::StatementCreate, body.clone()).expect("first replay");
     let after_one = evidence_tables(rep.db());
     replay(&mut rep, 1, WalRecordKind::StatementCreate, body).expect("second replay");
@@ -540,12 +573,12 @@ fn a_record_pinning_an_overflow_id_with_no_entries_is_refused() {
     let sid = StatementId::new();
     let ev = entries(9);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let mut body = create_body(&s, &ev);
     body.evidence_overflow.clear();
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     let before = evidence_tables(rep.db());
     let err = replay(
         &mut rep,
@@ -574,7 +607,7 @@ fn a_record_carrying_overflow_entries_for_an_inline_statement_is_refused() {
     let sid = StatementId::new();
     let ev = entries(3);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &ev);
     let s = live_create(&live, sid, subject, pid, "acme", &ev);
     let mut body = create_body(&s, &ev);
     body.evidence_overflow = ev
@@ -582,7 +615,7 @@ fn a_record_carrying_overflow_entries_for_an_inline_statement_is_refused() {
         .map(brain_metadata::tables::statement::EvidenceEntryRow::from_entry)
         .collect();
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &ev);
     let err = replay(
         &mut rep,
         1,
@@ -617,11 +650,11 @@ fn a_replayed_supersession_keeps_the_replacements_overflow_evidence() {
     let old_ev = entries(2);
     let new_ev = entries(11);
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &new_ev);
     let old = live_create(&live, old_id, subject, pid, "acme", &old_ev);
 
     let wtxn = live.db().begin_write().unwrap();
-    let oid = allocate_evidence_overflow(&wtxn, &new_ev, T0).unwrap();
+    let oid = allocate_evidence_overflow(&wtxn, scope(), &new_ev, T0).unwrap();
     wtxn.commit().unwrap();
     let new = claim(
         new_id,
@@ -639,7 +672,7 @@ fn a_replayed_supersession_keeps_the_replacements_overflow_evidence() {
         "the live replacement cites all eleven"
     );
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &new_ev);
     replay(
         &mut rep,
         1,
@@ -699,7 +732,7 @@ fn a_fold_that_spills_is_re_derived_by_replay_rather_than_pinned() {
     // the ones the target does not know and the merged list spills.
     let second_ev: Vec<EvidenceEntry> = entries(13)[8..].to_vec();
 
-    let (_dl, live, pid) = seeded(subject);
+    let (_dl, live, pid) = seeded(subject, &entries(13));
     let first = live_create(&live, first_id, subject, pid, "acme", &first_ev);
     let second = live_create(&live, second_id, subject, pid, "acme", &second_ev);
     let live_row = row(live.db(), first_id).unwrap();
@@ -709,7 +742,7 @@ fn a_fold_that_spills_is_re_derived_by_replay_rather_than_pinned() {
     let live_ev = resolved_evidence(live.db(), first_id).unwrap();
     assert_eq!(live_ev.len(), 13, "eight plus five distinct sources");
 
-    let (_dr, mut rep, _) = seeded(subject);
+    let (_dr, mut rep, _) = seeded(subject, &entries(13));
     for (lsn, (s, ev)) in [(&first, &first_ev), (&second, &second_ev)]
         .into_iter()
         .enumerate()

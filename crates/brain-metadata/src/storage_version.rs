@@ -37,6 +37,8 @@
 
 use redb::{Database, ReadableDatabase, TableDefinition};
 
+pub mod space_stamp;
+
 /// The schema version this crate writes. Every redb file carries it, and a
 /// file written against a different version is refused at open, so a layout
 /// mismatch is reported as a version error.

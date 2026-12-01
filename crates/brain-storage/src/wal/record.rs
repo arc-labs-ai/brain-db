@@ -524,11 +524,15 @@ mod tests {
             old_version: 7,
             new_version: 8,
             memory_id: brain_core::MemoryId::pack(1, 0xCAFE, 7),
+            at_unix_nanos: 1_700_000_000_000_000_002,
         });
         let record = WalRecord::from_typed(Lsn(1), 0, 1234, 0xAA, &payload);
         assert_eq!(record.kind, WalRecordKind::Reclaim);
+        assert_eq!(record.payload.len(), 40);
+        assert_eq!(record.encoded_len(), HEADER_LEN + 40 + FOOTER_LEN);
 
         let buf = record.encode();
+        assert_eq!(buf.len(), record.encoded_len());
         let DecodeOutcome::Record { record: back, .. } = WalRecord::decode_one(&buf).unwrap()
         else {
             panic!("expected Record");

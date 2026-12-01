@@ -23,8 +23,8 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::tables::entity::flags as entity_flags;
 use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::worker_checkpoints;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use brain_metadata::{
     entity_forget_memory, entity_identity_get, entity_put, entity_recoverable_name,
     entity_resolve_or_create, statement_create, statement_get, try_collect, Collected,
@@ -107,9 +107,12 @@ fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> Mention
     )
 }
 
-/// A memory row forgotten at `tombstoned_at`. The grace pass reads this
-/// row to decide whether the window has closed.
-fn seed_forgotten_memory(db: &MetadataDb, memory: u128, tombstoned_at: u64) {
+/// A resident memory and its membership entry share the statement's scope.
+fn seed_memory(
+    wtxn: &redb::WriteTransaction,
+    memory: u128,
+    tombstoned_at: Option<u64>,
+) -> MemoryId {
     let id = MemoryId::from_raw(memory);
     let mut row = MemoryMetadata::new_active(
         id,
@@ -126,13 +129,27 @@ fn seed_forgotten_memory(db: &MetadataDb, memory: u128, tombstoned_at: u64) {
         16,
         NOW,
     );
-    row.forgot_at_unix_nanos = Some(tombstoned_at);
-    row.tombstoned_at_unix_nanos = Some(tombstoned_at);
-    let wtxn = db.write_txn().unwrap();
+    row.forgot_at_unix_nanos = tombstoned_at;
+    row.tombstoned_at_unix_nanos = tombstoned_at;
     {
         let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
         t.insert(&id.to_be_bytes(), &row).unwrap();
     }
+    memory_scope_index_put(
+        wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    id
+}
+
+/// A memory row forgotten at `tombstoned_at`. The grace pass reads this
+/// row to decide whether the window has closed.
+fn seed_forgotten_memory(db: &MetadataDb, memory: u128, tombstoned_at: u64) {
+    let wtxn = db.write_txn().unwrap();
+    seed_memory(&wtxn, memory, Some(tombstoned_at));
     wtxn.commit().unwrap();
 }
 
@@ -159,14 +176,15 @@ fn recoverable_name(
 }
 
 fn fact(
+    wtxn: &redb::WriteTransaction,
     id: StatementId,
     subject: EntityId,
     predicate: PredicateId,
-    evidence: MemoryId,
+    evidence: u128,
 ) -> Statement {
     let mut entries: SmallVec<[EvidenceEntry; brain_core::INLINE_EVIDENCE_CAP]> = SmallVec::new();
     entries.push(EvidenceEntry::from_parts(
-        evidence,
+        seed_memory(wtxn, evidence, None),
         brain_core::WriterIdentity::from_key_id(1),
         0.9,
         NOW,
@@ -360,7 +378,7 @@ fn a_statement_citing_the_entity_keeps_the_row_unnamed_and_stays_current() {
         &wtxn,
         scope(),
         SessionId::DEFAULT,
-        &fact(statement_id, id, predicate, MemoryId::from_raw(9)),
+        &fact(&wtxn, statement_id, id, predicate, 9),
         NOW,
     )
     .unwrap();
@@ -684,7 +702,7 @@ fn phase_two_keeps_an_orphaned_row_that_something_readable_still_cites() {
         &wtxn,
         scope(),
         SessionId::DEFAULT,
-        &fact(statement_id, id, predicate, MemoryId::from_raw(9)),
+        &fact(&wtxn, statement_id, id, predicate, 9),
         NOW,
     )
     .unwrap();
@@ -1026,9 +1044,9 @@ fn is_orphaned(db: &MetadataDb, id: EntityId) -> bool {
         .is_some_and(|row| row.flags & entity_flags::ORPHANED != 0)
 }
 
-fn checkpoint_key() -> Vec<u8> {
-    let mut out = Vec::with_capacity(20);
-    out.extend_from_slice(&NamespaceId::SYSTEM.raw().to_be_bytes());
-    out.extend_from_slice(&SPACE);
-    out
+fn checkpoint_key() -> CheckpointSubject {
+    CheckpointSubject::Scope {
+        namespace_id: NamespaceId::SYSTEM.raw(),
+        space_id_bytes: SPACE,
+    }
 }

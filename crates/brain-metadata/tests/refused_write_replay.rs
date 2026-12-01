@@ -33,8 +33,8 @@ use brain_metadata::recovery::phase_bodies::{
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
-    keystore_names, space_get, space_purge, InMemorySpaceKeys, MetadataDb, RowScope, SpaceKeyError,
-    SpaceKeys, SpacePurgeReport,
+    keystore_names, space_delete_registry, space_get, InMemorySpaceKeys, MetadataDb, RowScope,
+    SpaceKeyError, SpaceKeys, SpacePurgeReport,
 };
 use brain_storage::arena::file::ArenaFile;
 use brain_storage::recovery::{
@@ -317,10 +317,11 @@ fn session_create_record(byte: u8, session_id: u64, at: u64) -> WalRecord {
 fn purge_space(meta: &MetadataDb, byte: u8) -> SpacePurgeReport {
     let s = scope(byte);
     let wtxn = meta.write_txn().expect("write txn");
-    let report = space_purge(
+    let report = space_delete_registry(
         &wtxn,
         None,
         meta.space_keys(),
+        None,
         s.namespace_id,
         s.space_id_bytes,
         NOW_MS,

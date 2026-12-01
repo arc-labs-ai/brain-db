@@ -39,7 +39,10 @@ use brain_metadata::tables::fingerprint::{
     content_hash, dedup_mac, ensure_dedup_mac, fingerprint_key, FingerprintEntry,
     FINGERPRINTS_TABLE,
 };
-use brain_metadata::tables::forget_undo::{record_kind, ForgetUndoRecord, FORGET_UNDO_LOG_TABLE};
+use brain_metadata::tables::forget_undo::{
+    forget_undo_key, forget_undo_memory_bounds, record_kind, ForgetUndoRecord,
+    FORGET_UNDO_LOG_TABLE,
+};
 use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use brain_metadata::{
     entity_identity_get, entity_lookup_by_name_tag, entity_mentions, entity_resolve_or_create,
@@ -523,7 +526,8 @@ fn undo_records(db: &MetadataDb, memory: u128) -> usize {
     let rtxn = db.read_txn().unwrap();
     let t = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
     let m = MemoryId::from_raw(memory).to_be_bytes();
-    t.range((m, [0u8; 16])..=(m, [0xFFu8; 16])).unwrap().count()
+    let (lo, hi) = forget_undo_memory_bounds(scope(), m);
+    t.range(lo..=hi).unwrap().count()
 }
 
 #[test]
@@ -575,7 +579,11 @@ fn phase_1_names_the_citations_on_a_row_that_survives_it() {
     {
         let mut t = wtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
         t.insert(
-            &(MemoryId::from_raw(1).to_be_bytes(), relation_id.to_bytes()),
+            &forget_undo_key(
+                scope(),
+                MemoryId::from_raw(1).to_be_bytes(),
+                relation_id.to_bytes(),
+            ),
             &ForgetUndoRecord {
                 record_kind: record_kind::RELATION,
                 dropped_memory_id_bytes: MemoryId::from_raw(1).to_be_bytes(),

@@ -128,7 +128,7 @@ pub fn statement_supersede(
     // Aggregate confidence over per-entry evidence metadata when
     // present (shared with statement_create — wire-vs-in-process split).
     let extracted_at = new_to_insert.extracted_at_unix_nanos;
-    recompute_confidence_from_evidence(wtxn, &mut new_to_insert, extracted_at)?;
+    recompute_confidence_from_evidence(wtxn, scope, &mut new_to_insert, extracted_at)?;
 
     // Update old in place — flip is_current, set valid_to (Fact /
     // Preference only) if not already pinned (caller-supplied

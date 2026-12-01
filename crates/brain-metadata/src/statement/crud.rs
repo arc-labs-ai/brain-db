@@ -10,13 +10,13 @@ use brain_core::{EvidenceEntry, EvidenceRef, Predicate, Statement, StatementObje
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::statement::{
-    cell_index_key, confidence_bucket, metadata_from_statement, statement_from_metadata,
-    tombstone_reason, EvidenceOverflow, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
-    STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
-    STATEMENT_EMBED_QUEUE_TABLE,
+    cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
+    statement_from_metadata, tombstone_reason, EvidenceOverflow, StatementMetadata,
+    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
+    STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
 };
 
 use super::StatementOpError;
@@ -42,13 +42,16 @@ pub fn statement_get(
 }
 
 /// Load an evidence-overflow row. Caller passes the id from
-/// [`EvidenceRef::Overflow`].
+/// [`EvidenceRef::Overflow`] and the owning statement's scope.
 pub fn evidence_overflow_load(
     rtxn: &ReadTransaction,
+    scope: RowScope,
     id: EvidenceOverflowId,
 ) -> Result<Option<Vec<EvidenceEntry>>, StatementOpError> {
     let t = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-    let row: Option<EvidenceOverflow> = t.get(&id.to_bytes())?.map(|g| g.value());
+    let row: Option<EvidenceOverflow> = t
+        .get(&evidence_overflow_key(scope, id.to_bytes()))?
+        .map(|g| g.value());
     Ok(row.as_ref().map(EvidenceOverflow::to_entries))
 }
 
@@ -66,11 +69,12 @@ pub fn evidence_overflow_load(
 /// entries cannot write the row the statement cites.
 pub fn allocate_evidence_overflow(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     entries: &[EvidenceEntry],
     now_unix_nanos: u64,
 ) -> Result<EvidenceOverflowId, StatementOpError> {
     let id = EvidenceOverflowId::new();
-    super::evidence::evidence_overflow_put(wtxn, id, entries, now_unix_nanos)?;
+    super::evidence::evidence_overflow_put(wtxn, scope, id, entries, now_unix_nanos)?;
     Ok(id)
 }
 
@@ -89,6 +93,11 @@ pub fn allocate_evidence_overflow(
 ///
 /// An `Event` is append-only by kind: it carries a point in time rather than a
 /// cell value, so it is inserted without resolution.
+///
+/// Every memory subject and evidence memory must reside in `scope`, including
+/// evidence stored in overflow. Missing and non-resident memories both return
+/// [`StatementOpError::UnknownEvidenceMemory`]. Soft-forgotten resident memories
+/// remain eligible as subjects and evidence.
 pub fn statement_create(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -98,10 +107,9 @@ pub fn statement_create(
 ) -> Result<StatementId, StatementOpError> {
     validate_statement_shape(s)?;
 
-    // Subject is an entity, or the source memory itself (temporal
-    // Events). Pending subjects are not yet supported here. Entity
-    // subjects must exist; a memory subject carries no entity to check and
-    // has no cell to resolve against — the cell index is keyed on an entity.
+    // Entity subjects must reside in scope. Memory subjects are checked with
+    // evidence below; they bypass the entity resolution ladder. Pending
+    // subjects are not supported.
     let subject_entity: Option<EntityId> = match s.subject {
         SubjectRef::Entity(e) => Some(e),
         SubjectRef::Memory(_) => None,
@@ -117,6 +125,11 @@ pub fn statement_create(
             return Err(StatementOpError::UnknownSubject(e));
         }
     }
+
+    // Resolution may fold evidence into an existing claim without inserting
+    // the incoming statement. Its memory subject and every citation must
+    // belong to this space before the cell can change.
+    require_resident_memories(wtxn, scope, s)?;
 
     // Predicate must be registered. Validate against its constraints.
     let pred = predicate_get_via(wtxn, s.predicate)?
@@ -144,7 +157,7 @@ pub fn statement_create(
     // on a live row (the confidence sweep and the FORGET cascade), which
     // call `rekey_predicate_index`.
     let mut to_insert = s.clone();
-    recompute_confidence_from_evidence(wtxn, &mut to_insert, now_unix_nanos)?;
+    recompute_confidence_from_evidence(wtxn, scope, &mut to_insert, now_unix_nanos)?;
 
     if s.kind == StatementKind::Event {
         // An Event is append-only and carries its own occurrence time, which
@@ -345,6 +358,10 @@ pub(super) fn insert_new_statement(
     session: brain_core::SessionId,
     s: &Statement,
 ) -> Result<(), StatementOpError> {
+    // Explicit supersession also inserts through this path. No statement or
+    // subject or reverse-evidence index entry may name a foreign memory.
+    require_resident_memories(wtxn, scope, s)?;
+
     let mut m = metadata_from_statement(s, scope);
     // Stamp the real per-utterance session onto the row (the brain-core
     // `Statement` has no session slot, so `metadata_from_statement`
@@ -468,7 +485,9 @@ pub(super) fn insert_new_statement(
             EvidenceRef::Overflow(id) => {
                 // Walk the overflow row to populate the reverse index.
                 let ot = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-                let row: Option<EvidenceOverflow> = ot.get(&id.to_bytes())?.map(|g| g.value());
+                let row: Option<EvidenceOverflow> = ot
+                    .get(&evidence_overflow_key(scope, id.to_bytes()))?
+                    .map(|g| g.value());
                 let Some(over) = row else {
                     return Err(StatementOpError::InvalidArgument(
                         "evidence overflow id references missing row",
@@ -887,11 +906,12 @@ pub fn flip_by_subject_to_current(
 /// place.
 pub(super) fn recompute_confidence_from_evidence(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     stmt: &mut Statement,
     now_unix_nanos: u64,
 ) -> Result<(), StatementOpError> {
-    if evidence_has_per_entry_metadata(wtxn, &stmt.evidence)? {
-        let entries = resolve_evidence_entries(wtxn, &stmt.evidence)?;
+    if evidence_has_per_entry_metadata(wtxn, scope, &stmt.evidence)? {
+        let entries = resolve_evidence_entries(wtxn, scope, &stmt.evidence)?;
         stmt.confidence = brain_core::aggregate_confidence(
             &entries,
             now_unix_nanos,
@@ -959,13 +979,16 @@ pub(super) fn flip_by_subject_to_noncurrent(
 /// note in `statement_create`.
 pub(super) fn evidence_has_per_entry_metadata(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     evidence: &EvidenceRef,
 ) -> Result<bool, StatementOpError> {
     match evidence {
         EvidenceRef::Inline(entries) => Ok(entries.iter().any(|e| e.confidence_milli > 0)),
         EvidenceRef::Overflow(id) => {
             let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            let row: Option<EvidenceOverflow> = t.get(&id.to_bytes())?.map(|g| g.value());
+            let row: Option<EvidenceOverflow> = t
+                .get(&evidence_overflow_key(scope, id.to_bytes()))?
+                .map(|g| g.value());
             let Some(over) = row else {
                 return Ok(false);
             };
@@ -978,13 +1001,16 @@ pub(super) fn evidence_has_per_entry_metadata(
 /// Inline → clone; Overflow → load + project the four parallel vectors.
 pub(super) fn resolve_evidence_entries(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     evidence: &EvidenceRef,
 ) -> Result<Vec<EvidenceEntry>, StatementOpError> {
     match evidence {
         EvidenceRef::Inline(entries) => Ok(entries.to_vec()),
         EvidenceRef::Overflow(id) => {
             let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            let row: Option<EvidenceOverflow> = t.get(&id.to_bytes())?.map(|g| g.value());
+            let row: Option<EvidenceOverflow> = t
+                .get(&evidence_overflow_key(scope, id.to_bytes()))?
+                .map(|g| g.value());
             let Some(over) = row else {
                 return Err(StatementOpError::InvalidArgument(
                     "evidence overflow id references missing row",
@@ -993,6 +1019,39 @@ pub(super) fn resolve_evidence_entries(
             Ok(over.to_entries())
         }
     }
+}
+
+/// Memory subjects and citations must belong to the statement's namespace
+/// and space, regardless of forget flags. Absent and non-resident memories
+/// produce the same refusal naming only the supplied memory id (I5).
+fn require_resident_memories(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    statement: &Statement,
+) -> Result<(), StatementOpError> {
+    use crate::tables::memory::MEMORIES_TABLE;
+
+    let entries = resolve_evidence_entries(wtxn, scope, &statement.evidence)?;
+    let subject = match statement.subject {
+        SubjectRef::Memory(id) => Some(id),
+        _ => None,
+    };
+    let memories = wtxn.open_table(MEMORIES_TABLE)?;
+    for id in subject
+        .into_iter()
+        .chain(entries.into_iter().map(|entry| entry.memory_id))
+    {
+        let row = memories.get(&id.to_be_bytes())?;
+        let resident = row.is_some_and(|row| {
+            let memory = row.value();
+            memory.namespace_id == scope.namespace_id
+                && memory.space_id_bytes == scope.space_id_bytes
+        });
+        if !resident {
+            return Err(StatementOpError::UnknownEvidenceMemory(id));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +1126,14 @@ fn predicate_get_via(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    mod resident_memory {
+        use crate as metadata;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/resident_memory.rs"
+        ));
+    }
+
     use super::super::list::{statement_history, statement_list, StatementListFilter};
     use super::super::supersede::statement_supersede;
     use super::super::tombstone::statement_tombstone;
@@ -1087,6 +1154,254 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::MetadataDb::open(dir.path().join("md.redb")).unwrap();
         (dir, db)
+    }
+
+    fn put_memory(
+        wtxn: &WriteTransaction,
+        scope: RowScope,
+        id: MemoryId,
+    ) -> crate::tables::memory::MemoryMetadata {
+        use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+
+        let memory = MemoryMetadata::new_active(
+            id,
+            brain_core::NamespaceId::from(scope.namespace_id),
+            scope.space_id_bytes.into(),
+            SessionId::DEFAULT,
+            0,
+            1,
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            T0,
+        );
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id.to_be_bytes(), &memory)
+            .unwrap();
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        memory
+    }
+
+    fn cite_memory(statement: &mut Statement, id: MemoryId) {
+        let mut entries = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
+        entries.push(EvidenceEntry {
+            memory_id: id,
+            writer: brain_core::WriterIdentity::from_key_id(1),
+            confidence_milli: 0,
+            timestamp_unix_nanos: 0,
+            extractor_id: brain_core::ExtractorId::from(0),
+        });
+        statement.evidence = EvidenceRef::Inline(Box::new(entries));
+    }
+
+    fn memory_refusal(wtxn: &WriteTransaction, statement: &Statement, id: MemoryId) -> String {
+        let error =
+            statement_create(wtxn, test_scope(), SessionId::DEFAULT, statement, T0).unwrap_err();
+        assert!(matches!(error, StatementOpError::UnknownEvidenceMemory(found) if found == id));
+        let message = error.to_string();
+        assert_eq!(message, format!("evidence memory {id:?} not found"));
+        assert!(!message.contains("statement not found"));
+        assert!(!message.contains(&format!("{:?}", statement.id)));
+        assert!(wtxn
+            .open_table(STATEMENTS_TABLE)
+            .unwrap()
+            .get(&statement.id.to_bytes())
+            .unwrap()
+            .is_none());
+        message
+    }
+
+    #[test]
+    fn absent_and_non_resident_evidence_have_identical_refusals() {
+        for overflow in [false, true] {
+            let (_dir, mut db) = open_db();
+            let subject = make_entity(&mut db, "subject");
+            let object = make_entity(&mut db, "object");
+            let predicate = intern_fact_entity_pred(&mut db, "evidence_residence");
+            let memory = MemoryId::from_raw(41);
+            let mut statement = fresh_fact(subject, predicate, object);
+            cite_memory(&mut statement, memory);
+            let wtxn = db.write_txn().unwrap();
+            if overflow {
+                let entries =
+                    resolve_evidence_entries(&wtxn, test_scope(), &statement.evidence).unwrap();
+                statement.evidence = EvidenceRef::Overflow(
+                    allocate_evidence_overflow(&wtxn, test_scope(), &entries, T0).unwrap(),
+                );
+            }
+            let absent = memory_refusal(&wtxn, &statement, memory);
+            for foreign in [
+                RowScope::from_bytes(test_scope().namespace_id, [0xCD; 16]),
+                RowScope::from_bytes(42, test_scope().space_id_bytes),
+            ] {
+                put_memory(&wtxn, foreign, memory);
+                assert_eq!(memory_refusal(&wtxn, &statement, memory), absent);
+            }
+        }
+    }
+
+    #[test]
+    fn absent_and_non_resident_memory_subjects_have_identical_refusals() {
+        let (_dir, mut db) = open_db();
+        let subject = make_entity(&mut db, "subject");
+        let object = make_entity(&mut db, "object");
+        let predicate = intern_fact_entity_pred(&mut db, "memory_subject_residence");
+        let memory = MemoryId::from_raw(42);
+        let mut statement = fresh_fact(subject, predicate, object);
+        statement.subject = SubjectRef::Memory(memory);
+        let wtxn = db.write_txn().unwrap();
+        let absent = memory_refusal(&wtxn, &statement, memory);
+        for foreign in [
+            RowScope::from_bytes(test_scope().namespace_id, [0xCD; 16]),
+            RowScope::from_bytes(42, test_scope().space_id_bytes),
+        ] {
+            put_memory(&wtxn, foreign, memory);
+            assert_eq!(memory_refusal(&wtxn, &statement, memory), absent);
+        }
+    }
+
+    #[test]
+    fn soft_forgotten_resident_memory_is_accepted_as_subject_and_evidence() {
+        use crate::tables::memory::{flags, MEMORIES_TABLE};
+
+        let (_dir, mut db) = open_db();
+        let subject = make_entity(&mut db, "subject");
+        let object = make_entity(&mut db, "object");
+        let predicate = intern_fact_entity_pred(&mut db, "forgotten_memory");
+        let memory_id = MemoryId::from_raw(43);
+        let mut statement = fresh_fact(subject, predicate, object);
+        statement.subject = SubjectRef::Memory(memory_id);
+        cite_memory(&mut statement, memory_id);
+        let wtxn = db.write_txn().unwrap();
+        let mut memory = put_memory(&wtxn, test_scope(), memory_id);
+        memory.set_flag(flags::ACTIVE, false);
+        memory.forgot_at_unix_nanos = Some(T0);
+        memory.tombstoned_at_unix_nanos = Some(T0);
+        wtxn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&memory_id.to_be_bytes(), &memory)
+            .unwrap();
+        assert!(!memory.is_active());
+        assert!(!memory.is_hard_forgotten());
+        assert_eq!(
+            statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &statement, T0).unwrap(),
+            statement.id,
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let stored = statement_get(&rtxn, statement.id).unwrap().unwrap();
+        assert_eq!(stored.subject, SubjectRef::Memory(memory_id));
+        assert_eq!(stored.evidence, statement.evidence);
+        let scope = test_scope();
+        assert_eq!(
+            rtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)
+                .unwrap()
+                .get(&(
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    memory_id.to_be_bytes(),
+                    statement.kind.as_u8(),
+                    predicate.raw(),
+                    1u8,
+                    statement.id.to_bytes(),
+                ))
+                .unwrap()
+                .map(|row| row.value()),
+            Some(statement.id.to_bytes()),
+        );
+        assert!(rtxn
+            .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+            .unwrap()
+            .get(&(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory_id.to_be_bytes(),
+                statement.id.to_bytes(),
+            ))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn resolve_cell_checks_memory_subjects_and_evidence_at_insertion() {
+        for memory_subject in [false, true] {
+            let (_dir, mut db) = open_db();
+            let subject = make_entity(&mut db, "subject");
+            let object = make_entity(&mut db, "object");
+            let predicate = intern_fact_entity_pred(&mut db, "resolved_memory");
+            let memory_id = MemoryId::from_raw(44);
+            let mut statement = fresh_fact(subject, predicate, object);
+            if memory_subject {
+                statement.subject = SubjectRef::Memory(memory_id);
+            } else {
+                cite_memory(&mut statement, memory_id);
+            }
+            let wtxn = db.write_txn().unwrap();
+            let pred = predicate_get_via(&wtxn, predicate).unwrap().unwrap();
+            put_memory(
+                &wtxn,
+                RowScope::from_bytes(test_scope().namespace_id, [0xCD; 16]),
+                memory_id,
+            );
+            let error = super::super::resolve::resolve_cell(
+                &wtxn,
+                test_scope(),
+                SessionId::DEFAULT,
+                &statement,
+                &pred,
+                false,
+                T0,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                StatementOpError::UnknownEvidenceMemory(found) if found == memory_id
+            ));
+            assert!(wtxn
+                .open_table(STATEMENTS_TABLE)
+                .unwrap()
+                .get(&statement.id.to_bytes())
+                .unwrap()
+                .is_none());
+
+            let mut memory = put_memory(&wtxn, test_scope(), memory_id);
+            memory.set_flag(crate::tables::memory::flags::ACTIVE, false);
+            memory.forgot_at_unix_nanos = Some(T0);
+            memory.tombstoned_at_unix_nanos = Some(T0);
+            wtxn.open_table(crate::tables::memory::MEMORIES_TABLE)
+                .unwrap()
+                .insert(&memory_id.to_be_bytes(), &memory)
+                .unwrap();
+            assert_eq!(
+                super::super::resolve::resolve_cell(
+                    &wtxn,
+                    test_scope(),
+                    SessionId::DEFAULT,
+                    &statement,
+                    &pred,
+                    false,
+                    T0,
+                )
+                .unwrap(),
+                statement.id,
+            );
+            wtxn.commit().unwrap();
+            let rtxn = db.read_txn().unwrap();
+            let stored = statement_get(&rtxn, statement.id).unwrap().unwrap();
+            assert_eq!(stored.subject, statement.subject);
+            assert_eq!(stored.evidence, statement.evidence);
+        }
     }
 
     /// Insert a Person entity in the open db; return its EntityId.
@@ -2245,6 +2560,7 @@ mod tests {
         }));
 
         let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(&wtxn, test_scope(), mem).unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f, 0).unwrap();
         wtxn.commit().unwrap();
 
@@ -2387,7 +2703,10 @@ mod tests {
             .collect();
 
         let wtxn = db.write_txn().unwrap();
-        let overflow_id = allocate_evidence_overflow(&wtxn, &entries, 1).unwrap();
+        for entry in &entries {
+            resident_memory::write_memory(&wtxn, test_scope(), entry.memory_id).unwrap();
+        }
+        let overflow_id = allocate_evidence_overflow(&wtxn, test_scope(), &entries, 1).unwrap();
         let mut s = fresh_fact(subj, pred, obj);
         s.evidence = EvidenceRef::Overflow(overflow_id);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
@@ -2399,7 +2718,9 @@ mod tests {
             EvidenceRef::Overflow(id) => assert_eq!(id, overflow_id),
             _ => panic!("expected Overflow variant"),
         }
-        let resolved = evidence_overflow_load(&rtxn, overflow_id).unwrap().unwrap();
+        let resolved = evidence_overflow_load(&rtxn, test_scope(), overflow_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(resolved.len(), 10);
 
         // Reverse-evidence index: each memory points to the statement.
@@ -2449,6 +2770,12 @@ mod tests {
         s.evidence = EvidenceRef::Inline(Box::new(sv));
 
         let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(
+            &wtxn,
+            test_scope(),
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        )
+        .unwrap();
         statement_create(
             &wtxn,
             test_scope(),
@@ -2493,6 +2820,12 @@ mod tests {
         s.evidence = EvidenceRef::Inline(Box::new(sv));
 
         let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(
+            &wtxn,
+            test_scope(),
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        )
+        .unwrap();
         statement_create(
             &wtxn,
             test_scope(),

@@ -147,6 +147,15 @@ pub fn configure_embed_passes(passes: usize) -> bool {
 /// that it costs what it holds and no more.
 pub const EMBED_CACHE_MEMORY_PERCENT: u64 = 5;
 
+/// The per-space HNSW graphs' share of sensed memory.
+///
+/// One budget serves every space resident on a shard, and a space reaches it
+/// only with more rows than the exact-scan ceiling, so the share decides how
+/// many large tenants a shard answers from their own graph rather than from
+/// the shared walk. A smaller box holds fewer of them and serves the rest
+/// from the shared graph, which is slower per query and never wrong.
+pub const SPACE_GRAPH_MEMORY_PERCENT: u64 = 5;
+
 /// The smallest embedding cache this server will run with.
 ///
 /// 4 MiB holds a few thousand vectors. Below a cache that can span one
@@ -157,9 +166,9 @@ pub const MIN_EMBED_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The machine-derived memory shares cannot promise more than the machine has.
 ///
-/// Forty-five percent in total, leaving the HNSW graphs, the write arena, the
-/// classifier weights (~582 MiB, loaded once *per shard*), the request path
-/// and the allocator's own slack the remaining fifty-five. The assertion is
+/// Fifty percent in total, leaving the shared HNSW graphs, the write arena,
+/// the classifier weights (~582 MiB, loaded once *per shard*), the request
+/// path and the allocator's own slack the remaining fifty. The assertion is
 /// here so that raising any one share has to be argued against the others at
 /// compile time rather than discovered under memory pressure.
 const _: () = assert!(
@@ -168,6 +177,7 @@ const _: () = assert!(
         + LLM_CACHE_MEMORY_PERCENT
         + TEXT_WRITER_HEAP_MEMORY_PERCENT
         + EMBED_CACHE_MEMORY_PERCENT
+        + SPACE_GRAPH_MEMORY_PERCENT
         <= 50,
     "the machine-derived shares must leave the majority of memory to the \
      indexes, the arena, the model weights and the request path"
@@ -271,6 +281,17 @@ pub fn text_writer_heap_share_for(available_bytes: Option<u64>) -> Option<u64> {
     share_for(available_bytes, TEXT_WRITER_HEAP_MEMORY_PERCENT)
 }
 
+/// Bytes the per-space HNSW graphs may occupy, summed over every space on
+/// one shard.
+///
+/// Takes no shard count: each shard holds its own graphs and reads this whole
+/// share, because a shard admits a space only while its own resident nodes
+/// clear the ceiling this implies.
+#[must_use]
+pub fn space_graph_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
+}
+
 /// What the sizing resolver reads about this machine.
 ///
 /// One reading of each fact, taken before anything derived from it is
@@ -288,6 +309,7 @@ pub fn probe(available_bytes: Option<u64>, shards: usize) -> brain_core::bounds:
         metadata_cache_share_bytes: metadata_cache_share_for(available_bytes),
         llm_cache_share_bytes: llm_cache_share_for(available_bytes),
         text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
+        space_graph_share_bytes: space_graph_share_for(available_bytes),
         shards,
         blocking_pool_width: SHARD_BLOCKING_THREADS,
         text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,
@@ -996,6 +1018,10 @@ mod tests {
         assert_eq!(
             p.text_writer_heap_share_bytes,
             text_writer_heap_share_for(Some(8 * GIB))
+        );
+        assert_eq!(
+            p.space_graph_share_bytes,
+            space_graph_share_for(Some(8 * GIB))
         );
         assert_eq!(
             p.text_writers_per_shard,

@@ -42,10 +42,12 @@ pub mod residency;
 pub mod schema_version;
 pub mod scope;
 pub mod session;
+pub mod shard_model;
 pub mod slot_version;
 pub mod space;
 pub mod statement;
 pub mod text;
+pub mod vector_pointer;
 pub mod worker_checkpoints;
 
 /// Boilerplate `redb::Value` impl for an rkyv-archived struct.

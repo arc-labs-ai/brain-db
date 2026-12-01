@@ -20,7 +20,7 @@ use brain_core::{
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::tables::worker_checkpoints;
+use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_workers::workers::backfill::{BackfillWorker, MAX_ATTEMPTS_PER_ITEM, WORKER_ID};
@@ -112,11 +112,11 @@ fn seed_memory(metadata: &SharedMetadataDb, slot: u64) -> MemoryId {
 /// Reconstruct the worker's per-pair checkpoint key. Matches the
 /// `item_key_for` layout in the worker: `memory_id` big-endian (16 bytes)
 /// followed by `extractor_id` little-endian (4 bytes).
-fn item_key(memory_id: MemoryId, extractor_id_raw: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(20);
-    k.extend_from_slice(&memory_id.raw().to_be_bytes());
-    k.extend_from_slice(&extractor_id_raw.to_le_bytes());
-    k
+fn item_key(memory_id: MemoryId, extractor_id_raw: u32) -> CheckpointSubject {
+    CheckpointSubject::MemoryExtractor {
+        memory: memory_id.to_be_bytes(),
+        extractor_id: extractor_id_raw,
+    }
 }
 
 fn checkpoint_completed(metadata: &SharedMetadataDb, memory_id: MemoryId, ext: u32) -> bool {

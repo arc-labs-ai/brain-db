@@ -190,7 +190,7 @@ async fn do_reclaim_cycle(
                     WorkerError::Ops("slot reclaim requires the durable shard writer".into())
                 })?;
             if writer
-                .reclaim_memory(id, cutoff_nanos)
+                .reclaim_memory(id, cutoff_nanos, now_nanos)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("slot reclaim: {e}")))?
             {
@@ -247,6 +247,7 @@ fn reclaim_one(
                 slot_id: id.slot(),
                 old_version: id.version(),
                 new_version,
+                at_unix_nanos: now_unix_nanos(),
             },
         )
         .map_err(|e| WorkerError::Ops(e.to_string()))?;
@@ -602,11 +603,12 @@ mod tests {
     #[test]
     fn reclaim_reaps_forget_undo_rows_after_grace() {
         use brain_metadata::tables::forget_undo::{
-            outcome, record_kind, ForgetUndoRecord, FORGET_UNDO_LOG_TABLE,
+            forget_undo_key, outcome, record_kind, ForgetUndoRecord, FORGET_UNDO_LOG_TABLE,
         };
         let (_dir, db) = open_shared();
         let id = MemoryId::pack(1, 7, 0);
         let mem = id.to_be_bytes();
+        let scope = brain_metadata::RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
         let tombstoned_at = 10_000u64;
         seed_soft_forgotten(&db, id, tombstoned_at);
 
@@ -631,10 +633,10 @@ mod tests {
                     outcome: outcome::TOMBSTONED,
                     grace_expiry_unix_nanos: tombstoned_at + 100,
                 };
-                t.insert(&(mem, dep_a), &rec).unwrap();
+                t.insert(&forget_undo_key(scope, mem, dep_a), &rec).unwrap();
                 let mut rel = rec.clone();
                 rel.record_kind = record_kind::RELATION;
-                t.insert(&(mem, dep_b), &rel).unwrap();
+                t.insert(&forget_undo_key(scope, mem, dep_b), &rel).unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -646,8 +648,14 @@ mod tests {
         // Undo rows for this memory are gone.
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
-        assert!(t.get(&(mem, dep_a)).unwrap().is_none());
-        assert!(t.get(&(mem, dep_b)).unwrap().is_none());
+        assert!(t
+            .get(&forget_undo_key(scope, mem, dep_a))
+            .unwrap()
+            .is_none());
+        assert!(t
+            .get(&forget_undo_key(scope, mem, dep_b))
+            .unwrap()
+            .is_none());
     }
 
     /// Reclamation must retire the slot it frees: the version row outlives the

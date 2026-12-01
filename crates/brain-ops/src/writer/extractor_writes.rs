@@ -115,6 +115,7 @@ pub fn statement_create_internal(
     // the same memory adds no evidence.
     let evidence = pack_evidence_ids(
         wtxn,
+        scope,
         payload.evidence_memory_ids.clone(),
         payload.writer.identity(),
         payload.confidence,
@@ -217,6 +218,7 @@ mod tests {
     use brain_metadata::relation::types::relation_type_intern_or_get;
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::statement_get;
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::MetadataDb;
     use tempfile::TempDir;
 
@@ -224,6 +226,38 @@ mod tests {
 
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
+    }
+
+    /// Evidence memories reside in the statement's namespace and space.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction, id: MemoryId) -> MemoryId {
+        let scope = test_scope();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            NOW,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     fn put_person(db: &mut MetadataDb, canonical: &str) -> EntityId {
@@ -275,7 +309,7 @@ mod tests {
                     "Senior Engineer".into(),
                 )),
                 confidence: 0.9,
-                evidence_memory_ids: vec![MemoryId::pack(0, 7, 1)],
+                evidence_memory_ids: vec![seed_evidence_memory(&wtxn, MemoryId::pack(0, 7, 1))],
                 extractor_id: ExtractorId::from(11),
                 schema_version: 0,
                 extracted_at_unix_nanos: NOW,

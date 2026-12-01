@@ -51,6 +51,8 @@ impl RealWriterHandle {
 
     /// Reclaim an eligible tombstone after its decision is WAL-durable.
     ///
+    /// `at_unix_nanos` is the worker's decision time for evidence confidence and
+    /// statement tombstones, persisted unchanged in the WAL payload.
     /// Returns false when absent, restored, within grace, exhausted, or busy.
     /// The production WAL drain reserves the LSN before returning it. Failed
     /// apply leaves that reservation outstanding so checkpoints cannot erase
@@ -60,6 +62,7 @@ impl RealWriterHandle {
         &self,
         id: MemoryId,
         cutoff_nanos: u64,
+        at_unix_nanos: u64,
     ) -> Result<bool, WriterError> {
         let mut reservation = match self.reserve_memory_lifecycle(std::iter::once(id)) {
             Ok(reservation) => reservation,
@@ -96,18 +99,20 @@ impl RealWriterHandle {
                     slot_id: id.slot(),
                     old_version: id.version(),
                     new_version,
+                    at_unix_nanos,
                 },
                 row.space_id_bytes,
             )
         };
         let (payload, space) = decision;
+        payload.validate().map_err(internal)?;
         let lsn = if let Some(sink) = self.wal_sink_ref() {
             // From this point cancellation or apply failure requires replay.
             reservation.release_on_drop = false;
             let record = WalRecord::from_typed(
                 Lsn(0),
                 0,
-                crate::clock::now_unix_nanos(),
+                payload.at_unix_nanos,
                 u64::from_be_bytes(space[8..].try_into().expect("space low half is 8 bytes")),
                 &WalPayload::Reclaim(payload),
             );
@@ -214,18 +219,22 @@ mod tests {
                 Err(WriterError::Conflict(_))
             ));
             let payload = WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap();
-            assert!(matches!(payload, WalPayload::Reclaim(p) if p.memory_id == id));
+            assert!(
+                matches!(payload, WalPayload::Reclaim(p) if p.memory_id == id && p.at_unix_nanos == 30)
+            );
+            assert_eq!(msg.records[0].timestamp_ns, 30);
             writer.redb_committed_watermark().reserve(1, 1);
             writer.redb_committed_watermark().reserve(2, 2);
             writer.redb_committed_watermark().commit(2, 2);
             assert_eq!(writer.redb_committed_watermark().load(), 0);
             msg.reply.send(Ok(vec![Lsn(1)])).unwrap();
         };
-        let (result, ()) = futures_lite::future::zip(writer.reclaim_memory(id, 20), barrier).await;
+        let (result, ()) =
+            futures_lite::future::zip(writer.reclaim_memory(id, 20, 30), barrier).await;
         assert!(result.unwrap());
         assert!(!exists(&db, id));
         assert_eq!(writer.redb_committed_watermark().load(), 2);
-        assert!(!writer.reclaim_memory(id, 20).await.unwrap());
+        assert!(!writer.reclaim_memory(id, 20, 30).await.unwrap());
     }
 
     #[tokio::test]
@@ -234,7 +243,7 @@ mod tests {
         let writer = writer(&dir).with_wal_sink(Arc::new(FailingWalSink::new("disk failure")));
         let id = MemoryId::pack(0, 9, 1);
         let db = seed(&writer, id);
-        assert!(writer.reclaim_memory(id, 20).await.is_err());
+        assert!(writer.reclaim_memory(id, 20, 30).await.is_err());
         assert!(exists(&db, id));
         let txn = db.read_txn().unwrap();
         assert!(txn
@@ -252,10 +261,10 @@ mod tests {
         let writer = writer(&dir).with_wal_sink(sink.clone());
         let id = MemoryId::pack(0, 9, 1);
         seed(&writer, id);
-        assert!(!writer.reclaim_memory(id, 10).await.unwrap());
+        assert!(!writer.reclaim_memory(id, 10, 30).await.unwrap());
         let exhausted = MemoryId::pack(0, 10, u32::MAX);
         seed(&writer, exhausted);
-        assert!(!writer.reclaim_memory(exhausted, 20).await.unwrap());
+        assert!(!writer.reclaim_memory(exhausted, 20, 30).await.unwrap());
         assert!(sink.is_empty());
     }
 
@@ -292,7 +301,7 @@ mod tests {
         let restore_dir = tempfile::tempdir().unwrap();
         let restored_writer = self::writer(&restore_dir);
         let restored = seed(&restored_writer, id);
-        assert!(writer.reclaim_memory(id, 20).await.unwrap());
+        assert!(writer.reclaim_memory(id, 20, 30).await.unwrap());
         assert!(!exists(&db, id));
         let record = &sink.appended()[0];
         let payload = WalPayload::decode(record.kind, &record.payload).unwrap();
@@ -324,7 +333,7 @@ mod tests {
         let writer = writer(&dir).with_wal_sink(sink);
         let id = MemoryId::pack(0, 15, 1);
         let db = seed(&writer, id);
-        let mut future = Box::pin(writer.reclaim_memory(id, 20));
+        let mut future = Box::pin(writer.reclaim_memory(id, 20, 30));
         assert!(futures_lite::future::poll_once(&mut future).await.is_none());
         let msg = drain.recv_async().await.unwrap();
         writer.redb_committed_watermark().reserve(1, 1);
@@ -364,7 +373,7 @@ mod tests {
             WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap()
         };
         let (result, payload) =
-            futures_lite::future::zip(writer.reclaim_memory(id, 20), barrier).await;
+            futures_lite::future::zip(writer.reclaim_memory(id, 20, 30), barrier).await;
         assert!(result.is_err());
         assert!(
             exists(&db, id),

@@ -254,6 +254,13 @@ impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
         self.inner.embed_batch(texts)
     }
 
+    /// Pure passthrough on the same terms as [`Self::embed_batch`], and
+    /// answered by the inner dispatcher's own query path — so whatever marks
+    /// a query for that provider is applied exactly once.
+    fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+        self.inner.embed_query_batch(texts)
+    }
+
     fn query_prefix(&self) -> &str {
         self.inner.query_prefix()
     }
@@ -626,6 +633,159 @@ mod tests {
         block_on(cache.embed("a")).unwrap();
         assert_eq!(cache.stats().misses, 1);
         assert_eq!(cache.stats().hits, 0);
+    }
+
+    /// A provider with four distinct paths — passage single, passage batch,
+    /// query single, query batch — each answering with its own lane and
+    /// counting its own calls. Which lane a vector carries is which path the
+    /// cache reached.
+    struct FourWayMock {
+        passage_calls: AtomicU64,
+        passage_batch_calls: AtomicU64,
+        query_calls: AtomicU64,
+        query_batch_calls: AtomicU64,
+    }
+
+    const FOUR_WAY_PASSAGE: f32 = 1.0;
+    const FOUR_WAY_PASSAGE_BATCH: f32 = 2.0;
+    const FOUR_WAY_QUERY: f32 = 3.0;
+    const FOUR_WAY_QUERY_BATCH: f32 = 4.0;
+
+    impl FourWayMock {
+        fn new() -> Self {
+            Self {
+                passage_calls: AtomicU64::new(0),
+                passage_batch_calls: AtomicU64::new(0),
+                query_calls: AtomicU64::new(0),
+                query_batch_calls: AtomicU64::new(0),
+            }
+        }
+        /// `(passage, passage_batch, query, query_batch)`.
+        fn counts(&self) -> (u64, u64, u64, u64) {
+            (
+                self.passage_calls.load(Ordering::Relaxed),
+                self.passage_batch_calls.load(Ordering::Relaxed),
+                self.query_calls.load(Ordering::Relaxed),
+                self.query_batch_calls.load(Ordering::Relaxed),
+            )
+        }
+        fn lane(value: f32) -> [f32; VECTOR_DIM] {
+            let mut v = [0.0_f32; VECTOR_DIM];
+            v[0] = value;
+            v
+        }
+    }
+
+    impl Dispatcher for FourWayMock {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Self::lane(FOUR_WAY_PASSAGE))
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.passage_batch_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![Self::lane(FOUR_WAY_PASSAGE_BATCH); texts.len()])
+            })
+        }
+        fn embed_query<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.query_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Self::lane(FOUR_WAY_QUERY))
+            })
+        }
+        fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.query_batch_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![Self::lane(FOUR_WAY_QUERY_BATCH); texts.len()])
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0x4F; 16]
+        }
+    }
+
+    /// A query batch is answered by the wrapped provider's QUERY batch path.
+    /// Routing it to the passage batch instead returns passage vectors for
+    /// cues — vectors in the wrong space, which score plausibly and nothing
+    /// downstream can detect.
+    #[test]
+    fn a_query_batch_reaches_the_inner_query_path() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        let out = block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+
+        assert_eq!(out.len(), 2, "one vector per cue");
+        for v in &out {
+            assert_eq!(
+                v[0], FOUR_WAY_QUERY_BATCH,
+                "a query batch must not be answered from the passage batch path",
+            );
+        }
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 0, 1),
+            "exactly one call, on the query batch path",
+        );
+    }
+
+    /// The passage batch stays on the passage path, so the two batch sides
+    /// are not one path with two names.
+    #[test]
+    fn a_passage_batch_reaches_the_inner_passage_path() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        let out = block_on(cache.embed_batch(&["priya works at stripe"])).unwrap();
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][0], FOUR_WAY_PASSAGE_BATCH);
+        assert_eq!(cache.inner().counts(), (0, 1, 0, 0));
+    }
+
+    /// A query batch is a passthrough: it neither reads the cue cache nor
+    /// fills it, so a later single query for a text the batch covered still
+    /// reaches the provider.
+    #[test]
+    fn a_query_batch_leaves_the_cue_cache_empty() {
+        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
+        block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+
+        let stats = cache.stats();
+        assert_eq!(stats.size, 0, "a batch fills no rows");
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0, "a batch is not a lookup");
+
+        // The same cue, now as a single query: the provider is reached again.
+        let single = block_on(cache.embed_query("who owns billing")).unwrap();
+        assert_eq!(single[0], FOUR_WAY_QUERY, "answered on the query side");
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 1),
+            "the batch left nothing for the single query to read",
+        );
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().size, 1);
+
+        // That single query DID fill a row; a repeat is served from it.
+        let repeat = block_on(cache.embed_query("who owns billing")).unwrap();
+        assert_eq!(repeat[0], FOUR_WAY_QUERY);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 1),
+            "the cached cue must not reach the provider twice",
+        );
+
+        // And a cached single query does not satisfy a later batch either.
+        let again = block_on(cache.embed_query_batch(&["who owns billing"])).unwrap();
+        assert_eq!(again[0][0], FOUR_WAY_QUERY_BATCH);
+        assert_eq!(
+            cache.inner().counts(),
+            (0, 0, 1, 2),
+            "a batch never reads the cue cache",
+        );
     }
 
     /// A provider that marks the query side by a request field rather than

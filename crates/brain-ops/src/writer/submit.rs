@@ -1468,11 +1468,20 @@ mod tests {
         space: SpaceId,
         object_text: &str,
     ) -> StatementId {
+        let memory = MemoryId::pack(0, 1, 0);
+        writer
+            .submit(Write::single(
+                WriteId::new(),
+                space,
+                upsert_stamped(memory, [0xAA; 16]),
+            ))
+            .await
+            .expect("the statement's subject and evidence memory must reside in its space");
         let phase = Phase::UpsertStatement {
             id: StatementId::new(),
             kind: StatementKind::Fact,
             session: SessionId(0),
-            subject: SubjectRef::Memory(MemoryId::pack(0, 1, 0)),
+            subject: SubjectRef::Memory(memory),
             predicate: PredicateId::default(),
             object: StatementObject::Value(StatementValue::Text(object_text.into())),
             polarity: brain_core::Polarity::Affirmed,
@@ -1481,7 +1490,7 @@ mod tests {
             asserted_by: None,
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(vec![EvidenceEntry::from_parts(
-                MemoryId::pack(0, 1, 0),
+                memory,
                 brain_core::WriterIdentity::from_key_id(1),
                 0.9,
                 1_700_000_000_000,

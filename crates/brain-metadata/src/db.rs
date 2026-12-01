@@ -161,6 +161,10 @@ pub enum MetadataDbError {
     /// the interned id would put two shards' first tenants in one place.
     #[error("namespace storage address: {0}")]
     NamespaceAddress(#[from] brain_storage::NamespaceCatalogError),
+
+    /// Reclaiming the store's free pages failed. The store is unchanged.
+    #[error("redb compaction error: {0}")]
+    Compaction(#[from] redb::CompactionError),
 }
 
 impl MetadataDb {
@@ -209,6 +213,24 @@ impl MetadataDb {
             space_keys: None,
             aids: None,
         })
+    }
+
+    /// Reclaim the pages this store's committed writes left behind.
+    ///
+    /// redb is a copy-on-write B-tree: a committed write allocates new pages
+    /// and the pages it replaced are reusable only once every read
+    /// transaction that could still reference them has ended. A store written
+    /// in many small transactions therefore holds pages no row needs, and
+    /// this is what returns them to the file.
+    ///
+    /// Answers whether anything moved. Exclusive for the whole call: no
+    /// transaction on this store may be open, and none can be opened until it
+    /// returns, so a caller runs it where the shard is not serving reads.
+    ///
+    /// # Errors
+    /// Any redb compaction failure. The store is unchanged when it fails.
+    pub fn compact(&mut self) -> Result<bool, MetadataDbError> {
+        Ok(self.db.compact()?)
     }
 
     /// Attach the retrieval-aid cache that sits beside this store.

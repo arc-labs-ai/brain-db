@@ -352,7 +352,12 @@ pub async fn handle_statement_get(
         (current, false)
     };
 
-    let view = project_view(&rtxn, &mut PredicateQnames::new(), &current)?;
+    let view = project_view(
+        &rtxn,
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space),
+        &mut PredicateQnames::new(),
+        &current,
+    )?;
     Ok(StatementGetResponse {
         statement: view,
         returned_via_supersession,
@@ -1009,7 +1014,7 @@ pub async fn handle_statement_history(
             if !req.include_tombstoned && s.tombstoned {
                 continue;
             }
-            items.push(project_view(&rtxn, &mut qnames, s)?);
+            items.push(project_view(&rtxn, scope, &mut qnames, s)?);
         }
         let next = match (page.has_more, page.last_version) {
             (true, Some(v)) => {
@@ -1273,7 +1278,7 @@ pub async fn handle_statement_list(
         let mut qnames = PredicateQnames::new();
         let mut out = Vec::with_capacity(page_rows.len());
         for s in &page_rows {
-            out.push(project_view(&rtxn, &mut qnames, s)?);
+            out.push(project_view(&rtxn, scope, &mut qnames, s)?);
         }
         let count = out.len() as u32;
         let next_cursor = match (has_more, last) {
@@ -1583,6 +1588,7 @@ fn build_statement_from_create(
 /// the projected value looks healthy.
 fn project_view(
     rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     qnames: &mut PredicateQnames,
     s: &Statement,
 ) -> Result<StatementView, OpError> {
@@ -1601,7 +1607,7 @@ fn project_view(
     // metadata separately if needed.
     let mut s = s.clone();
     if let brain_core::EvidenceRef::Overflow(id) = s.evidence {
-        let entries = evidence_overflow_load(rtxn, id)
+        let entries = evidence_overflow_load(rtxn, scope, id)
             .map_err(OpError::from)?
             .unwrap_or_else(|| {
                 // A live statement pointing at an overflow row the store no
@@ -2053,6 +2059,10 @@ mod project_view_tests {
     /// delta has to be the only one projecting while it does.
     static DEGRADE_COUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    fn scope() -> brain_metadata::RowScope {
+        brain_metadata::RowScope::from_bytes(7, [8; 16])
+    }
+
     const NOW: u64 = 1_700_000_000_000_000_000;
 
     /// `MetadataDb::open` seeds the system schema, so every catalog table
@@ -2113,7 +2123,7 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let p = intern(&db, "employs");
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, &mut PredicateQnames::new(), &statement(p))
+        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
             .expect("healthy row projects");
         assert_eq!(view.predicate, "acme:employs");
     }
@@ -2133,6 +2143,7 @@ mod project_view_tests {
             .rows(ReadDegradeReason::PredicateQnameMissing);
         let view = project_view(
             &rtxn,
+            scope(),
             &mut PredicateQnames::new(),
             &statement(PredicateId::from(4242)),
         )
@@ -2160,7 +2171,7 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::PredicateQnameMissing);
-        let view = project_view(&rtxn, &mut PredicateQnames::new(), &statement(p))
+        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
             .expect("healthy row projects");
         assert_eq!(view.predicate, "acme:employs");
         let after = read_degrade_metrics()
@@ -2184,7 +2195,7 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rtxn = db.read_txn().expect("read txn");
         let orphan = statement(PredicateId::from(4242));
-        let view = project_view(&rtxn, &mut PredicateQnames::new(), &orphan)
+        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
             .expect("an orphaned predicate must not fail the projection");
         assert_eq!(view.predicate, "");
         assert_eq!(view.statement_id, orphan.id.to_bytes());
@@ -2212,7 +2223,7 @@ mod project_view_tests {
         let names: Vec<String> = page
             .iter()
             .map(|s| {
-                project_view(&rtxn, &mut qnames, s)
+                project_view(&rtxn, scope(), &mut qnames, s)
                     .expect("no row may fail the page")
                     .predicate
             })
@@ -2232,7 +2243,7 @@ mod project_view_tests {
         let p = intern(&db, "employs");
         let orphan = statement_with_evidence(p, EvidenceRef::Overflow(EvidenceOverflowId::new()));
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, &mut PredicateQnames::new(), &orphan)
+        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
             .expect("a missing overflow row must not fail the projection");
         assert_eq!(view.statement_id, orphan.id.to_bytes());
         assert_eq!(view.predicate, "acme:employs");
@@ -2257,7 +2268,7 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
-        project_view(&rtxn, &mut PredicateQnames::new(), &orphan)
+        project_view(&rtxn, scope(), &mut PredicateQnames::new(), &orphan)
             .expect("a missing overflow row must not fail the projection");
         let after = read_degrade_metrics()
             .snapshot()
@@ -2282,7 +2293,7 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::EvidenceOverflowMissing);
-        project_view(&rtxn, &mut PredicateQnames::new(), &statement(p))
+        project_view(&rtxn, scope(), &mut PredicateQnames::new(), &statement(p))
             .expect("healthy row projects");
         let after = read_degrade_metrics()
             .snapshot()
@@ -2333,7 +2344,9 @@ mod project_view_tests {
         let mut qnames = PredicateQnames::new();
         let views: Vec<_> = page
             .iter()
-            .map(|s| project_view(&rtxn, &mut qnames, s).expect("no row may fail the page"))
+            .map(|s| {
+                project_view(&rtxn, scope(), &mut qnames, s).expect("no row may fail the page")
+            })
             .collect();
         assert_eq!(views.len(), 3);
         assert!(matches!(
@@ -2379,13 +2392,14 @@ mod project_view_tests {
         ];
         let overflow_id = {
             let wtxn = db.write_txn().expect("write txn");
-            let id = allocate_evidence_overflow(&wtxn, &entries, NOW).expect("allocate overflow");
+            let id = allocate_evidence_overflow(&wtxn, scope(), &entries, NOW)
+                .expect("allocate overflow");
             wtxn.commit().expect("commit overflow");
             id
         };
         let s = statement_with_evidence(p, EvidenceRef::Overflow(overflow_id));
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, &mut PredicateQnames::new(), &s)
+        let view = project_view(&rtxn, scope(), &mut PredicateQnames::new(), &s)
             .expect("a live overflow row must project");
         assert!(matches!(
             view.evidence,

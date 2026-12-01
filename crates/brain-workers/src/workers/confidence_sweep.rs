@@ -589,7 +589,7 @@ fn materialise_evidence(
 ) -> Result<Vec<EvidenceEntry>, WorkerError> {
     if let Some(overflow_bytes) = meta.evidence_overflow_id_bytes {
         let overflow_id = EvidenceOverflowId::from(overflow_bytes);
-        let resolved = evidence_overflow_load(rtxn, overflow_id)
+        let resolved = evidence_overflow_load(rtxn, meta.scope(), overflow_id)
             .map_err(|e| WorkerError::Internal(format!("overflow load: {e}")))?
             .unwrap_or_default();
         return Ok(resolved);
@@ -704,6 +704,7 @@ mod tests {
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{allocate_evidence_overflow, statement_create, statement_get};
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::MetadataDb;
 
     use parking_lot::RwLock;
@@ -878,6 +879,39 @@ mod tests {
         }
     }
 
+    /// Evidence memories are resident in the statement's namespace and space.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction, slot: u32, created_at: u64) -> MemoryId {
+        let id = MemoryId::pack(slot, SessionId::DEFAULT.into(), 0);
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            created_at,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
+    }
+
     /// Seed one Fact statement with the given extraction time and a
     /// single evidence row at the same timestamp + confidence. Returns
     /// the StatementId.
@@ -941,7 +975,7 @@ mod tests {
         // is older than the row by `offset` nanos).
         let evidence_ts = extracted_at.saturating_sub(evidence_age_offset_ns);
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack((n as u16).into(), SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn, u32::from(n), evidence_ts),
             brain_core::WriterIdentity::from_key_id(1),
             evidence_confidence,
             evidence_ts,
@@ -1398,7 +1432,11 @@ mod tests {
             let entries: Vec<EvidenceEntry> = (0..12)
                 .map(|i| {
                     EvidenceEntry::from_parts(
-                        MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0),
+                        seed_evidence_memory(
+                            &wtxn,
+                            u32::from(i as u16).saturating_add(1),
+                            extracted_at,
+                        ),
                         brain_core::WriterIdentity::from_key_id(1),
                         0.5,
                         extracted_at,
@@ -1406,7 +1444,8 @@ mod tests {
                     )
                 })
                 .collect();
-            let overflow_id = allocate_evidence_overflow(&wtxn, &entries, extracted_at).unwrap();
+            let overflow_id =
+                allocate_evidence_overflow(&wtxn, __ts(), &entries, extracted_at).unwrap();
             let evidence = EvidenceRef::Overflow(overflow_id);
 
             let stmt_id = StatementId::new();

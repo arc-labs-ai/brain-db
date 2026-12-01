@@ -152,11 +152,11 @@ pub fn read_cell(
     let claims = readout
         .claims
         .into_iter()
-        .map(|s| with_citations(rtxn, s))
+        .map(|s| with_citations(rtxn, scope, s))
         .collect::<Result<Vec<_>, _>>()?;
     let contesting = contesting_rows
         .into_iter()
-        .map(|s| with_citations(rtxn, s))
+        .map(|s| with_citations(rtxn, scope, s))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(CellReading {
@@ -171,9 +171,10 @@ pub fn read_cell(
 
 fn with_citations(
     rtxn: &ReadTransaction,
+    scope: RowScope,
     statement: Statement,
 ) -> Result<CellClaim, CellReadError> {
-    let cites = read_evidence_ids(rtxn, &statement.evidence)
+    let cites = read_evidence_ids(rtxn, scope, &statement.evidence)
         .map_err(|e| CellReadError::Index(format!("read_evidence_ids: {e}")))?;
     Ok(CellClaim { statement, cites })
 }

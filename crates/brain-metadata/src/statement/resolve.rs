@@ -612,8 +612,9 @@ fn fold_evidence_into(
     let prior_reference = statement_from_metadata(&m)
         .ok_or(StatementOpError::DecodeFailed)?
         .evidence;
-    let mut existing = super::evidence::read_evidence_entries_w(wtxn, &prior_reference)?;
-    let incoming_entries = super::evidence::read_evidence_entries_w(wtxn, &incoming.evidence)?;
+    let mut existing = super::evidence::read_evidence_entries_w(wtxn, m.scope(), &prior_reference)?;
+    let incoming_entries =
+        super::evidence::read_evidence_entries_w(wtxn, m.scope(), &incoming.evidence)?;
 
     let known = |e: &EvidenceEntry, set: &[EvidenceEntry]| set.iter().any(|k| k.key() == e.key());
     let mut appended = false;
@@ -627,17 +628,18 @@ fn fold_evidence_into(
         return Ok(());
     }
 
-    let reference = super::evidence::pack_evidence_entries(wtxn, existing.clone(), now_unix_nanos)?;
+    let reference =
+        super::evidence::pack_evidence_entries(wtxn, m.scope(), existing.clone(), now_unix_nanos)?;
     // A fold only ever grows the list, so an already-spilled claim spills
     // again under a fresh id. The row the claim cited is no longer cited by
     // anything once the new reference is stamped, and nothing else reaches it:
     // leaving it behind is an overflow row no statement names.
     if reference != prior_reference {
-        super::evidence::reclaim_evidence_overflow(wtxn, &prior_reference)?;
+        super::evidence::reclaim_evidence_overflow(wtxn, m.scope(), &prior_reference)?;
     }
     let mut folded = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
     folded.evidence = reference;
-    super::crud::recompute_confidence_from_evidence(wtxn, &mut folded, now_unix_nanos)?;
+    super::crud::recompute_confidence_from_evidence(wtxn, m.scope(), &mut folded, now_unix_nanos)?;
 
     let old_confidence = m.confidence;
     let rebuilt = metadata_from_statement(&folded, m.scope());
@@ -1219,6 +1221,14 @@ pub fn contest_list_open(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    mod resident_memory {
+        use crate as metadata;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/resident_memory.rs"
+        ));
+    }
+
     use super::*;
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
@@ -1770,6 +1780,7 @@ mod tests {
     /// recompute has something to aggregate — a wire-shaped entry carries zero
     /// and keeps the caller's statement-level value instead.
     fn claim_citing(
+        db: &crate::MetadataDb,
         subject: EntityId,
         predicate: PredicateId,
         value: &str,
@@ -1777,9 +1788,17 @@ mod tests {
         memory_slot: u64,
         extractor: u32,
     ) -> Statement {
+        let wtxn = db.write_txn().unwrap();
+        let memory = resident_memory::write_memory(
+            &wtxn,
+            test_scope(),
+            brain_core::MemoryId::pack(1, memory_slot, 0),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
         let mut s = claim(subject, predicate, value, TrustTier::Observed, writer);
         s.evidence = EvidenceRef::inline_from_slice(&[brain_core::EvidenceEntry::from_parts(
-            brain_core::MemoryId::pack(1, memory_slot, 0),
+            memory,
             writer.identity(),
             0.6,
             T0,
@@ -1791,7 +1810,9 @@ mod tests {
     fn entries_of(db: &crate::MetadataDb, id: StatementId) -> Vec<brain_core::EvidenceEntry> {
         let wtxn = db.write_txn().unwrap();
         let s = load(db, id);
-        let out = crate::statement::evidence::read_evidence_entries_w(&wtxn, &s.evidence).unwrap();
+        let out =
+            crate::statement::evidence::read_evidence_entries_w(&wtxn, test_scope(), &s.evidence)
+                .unwrap();
         wtxn.commit().unwrap();
         out
     }
@@ -1814,6 +1835,7 @@ mod tests {
         let memory = 7;
 
         let first = claim_citing(
+            &db,
             subj,
             pred,
             "berlin",
@@ -1825,6 +1847,7 @@ mod tests {
         let after_one = load(&db, first.id).confidence;
 
         let second = claim_citing(
+            &db,
             subj,
             pred,
             "berlin",
@@ -1869,11 +1892,11 @@ mod tests {
         let writer = WriterChannel::first_party(1);
         let memory = 7;
 
-        let first = claim_citing(subj, pred, "berlin", writer, memory, 0);
+        let first = claim_citing(&db, subj, pred, "berlin", writer, memory, 0);
         write(&db, &first, T0);
         let before = load(&db, first.id).confidence;
 
-        let again = claim_citing(subj, pred, "berlin", writer, memory, 9);
+        let again = claim_citing(&db, subj, pred, "berlin", writer, memory, 9);
         write(&db, &again, T0);
 
         assert_eq!(
@@ -1903,13 +1926,13 @@ mod tests {
         let writer = WriterChannel::first_party(1);
         let memory = 7;
 
-        let first = claim_citing(subj, pred, "berlin", writer, memory, 0);
+        let first = claim_citing(&db, subj, pred, "berlin", writer, memory, 0);
         write(&db, &first, T0);
         let before = load(&db, first.id).confidence;
         let recency_before = entries_of(&db, first.id)[0].timestamp_unix_nanos;
 
         for i in 1..=50u64 {
-            let again = claim_citing(subj, pred, "berlin", writer, memory, 0);
+            let again = claim_citing(&db, subj, pred, "berlin", writer, memory, 0);
             write(&db, &again, T0 + i * DAY);
         }
 
@@ -1935,11 +1958,11 @@ mod tests {
         let pred = intern_multi(&db, "two_places");
         let writer = WriterChannel::first_party(1);
 
-        let first = claim_citing(subj, pred, "berlin", writer, 7, 0);
+        let first = claim_citing(&db, subj, pred, "berlin", writer, 7, 0);
         write(&db, &first, T0);
         let before = load(&db, first.id).confidence;
 
-        let elsewhere = claim_citing(subj, pred, "berlin", writer, 8, 0);
+        let elsewhere = claim_citing(&db, subj, pred, "berlin", writer, 8, 0);
         write(&db, &elsewhere, T0);
 
         assert_eq!(entries_of(&db, first.id).len(), 2);
@@ -1966,6 +1989,9 @@ mod tests {
         let subj = make_entity(&db, "ada");
         let pred = intern_multi(&db, "wire_corroborated");
         let memory = brain_core::MemoryId::pack(1, 7, 0);
+        let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(&wtxn, test_scope(), memory).unwrap();
+        wtxn.commit().unwrap();
 
         let wire_claim = |writer: WriterChannel| {
             let mut s = claim(subj, pred, "berlin", TrustTier::Observed, writer);
@@ -2027,11 +2053,11 @@ mod tests {
         // Rung 3's half: that pair is one channel.
         assert_eq!(first_party.identity(), delegated.identity());
 
-        let first = claim_citing(subj, pred, "berlin", first_party, memory, 0);
+        let first = claim_citing(&db, subj, pred, "berlin", first_party, memory, 0);
         write(&db, &first, T0);
         let before = load(&db, first.id).confidence;
 
-        let same_key_delegated = claim_citing(subj, pred, "berlin", delegated, memory, 0);
+        let same_key_delegated = claim_citing(&db, subj, pred, "berlin", delegated, memory, 0);
         write(&db, &same_key_delegated, T0);
 
         assert_eq!(

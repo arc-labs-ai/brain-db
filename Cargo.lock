@@ -519,6 +519,7 @@ dependencies = [
  "brain-rerank",
  "brain-storage",
  "ciborium",
+ "criterion",
  "flume 0.11.1",
  "futures-lite 2.6.1",
  "glommio",

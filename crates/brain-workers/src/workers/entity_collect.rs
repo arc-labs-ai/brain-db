@@ -105,7 +105,7 @@ use brain_metadata::tables::entity_mention::{
     RELATIONS_BY_SUBJECT_TABLE,
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::worker_checkpoints;
+use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use brain_metadata::{
     entity_collect_orphaned, entity_forget_grace_expire, subject_erase_phase1_live_store,
     MetadataDb, RowScope, SubjectId, SubjectKeyState,
@@ -601,24 +601,25 @@ pub fn forget_grace_expire_pass(
 // Pass 2 — erasure phase 2.
 // ---------------------------------------------------------------------------
 
-/// The checkpoint key for one scope's phase-2 deadline.
-fn scope_key(scope: RowScope) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20);
-    out.extend_from_slice(&scope.namespace_id.to_be_bytes());
-    out.extend_from_slice(&scope.space_id_bytes);
-    out
+/// The subject of one scope's phase-2 deadline.
+#[must_use]
+fn checkpoint_subject(scope: RowScope) -> CheckpointSubject {
+    CheckpointSubject::Scope {
+        namespace_id: scope.namespace_id,
+        space_id_bytes: scope.space_id_bytes,
+    }
 }
 
 /// Scopes in `metadata` holding at least one `ORPHANED` entity row, and
 /// how many each holds.
-fn orphaned_scopes(metadata: &MetadataDb) -> Result<BTreeMap<Vec<u8>, usize>, WorkerError> {
+fn orphaned_scopes(metadata: &MetadataDb) -> Result<BTreeMap<(u32, [u8; 16]), usize>, WorkerError> {
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("entity collect phase2 rtxn: {e}")))?;
     let table = rtxn
         .open_table(ENTITIES_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entities: {e}")))?;
-    let mut out: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut out: BTreeMap<(u32, [u8; 16]), usize> = BTreeMap::new();
     for entry in table
         .iter()
         .map_err(|e| WorkerError::Ops(format!("iter entities: {e}")))?
@@ -626,18 +627,14 @@ fn orphaned_scopes(metadata: &MetadataDb) -> Result<BTreeMap<Vec<u8>, usize>, Wo
         let (_, v) = entry.map_err(|e| WorkerError::Ops(format!("entity row: {e}")))?;
         let row = v.value();
         if row.is_orphaned() {
-            *out.entry(scope_key(row.scope())).or_insert(0) += 1;
+            let scope = row.scope();
+            let orphaned = out
+                .entry((scope.namespace_id, scope.space_id_bytes))
+                .or_insert(0);
+            *orphaned = orphaned.saturating_add(1);
         }
     }
     Ok(out)
-}
-
-fn scope_from_key(key: &[u8]) -> RowScope {
-    let mut ns = [0u8; 4];
-    ns.copy_from_slice(&key[..4]);
-    let mut space = [0u8; 16];
-    space.copy_from_slice(&key[4..20]);
-    RowScope::from_bytes(u32::from_be_bytes(ns), space)
 }
 
 /// Collect the orphaned rows erasure phase 1 left behind, in every scope
@@ -667,8 +664,11 @@ pub fn erasure_phase2_pass(
     if limit == 0 {
         return Ok(report);
     }
-    for (key, orphaned) in orphaned_scopes(metadata)?.into_iter().take(limit) {
-        let scope = scope_from_key(&key);
+    for ((namespace_id, space_id_bytes), orphaned) in
+        orphaned_scopes(metadata)?.into_iter().take(limit)
+    {
+        let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
+        let subject = checkpoint_subject(scope);
         report.scopes_visited += 1;
 
         // The deadline's start: an existing non-terminal checkpoint
@@ -679,7 +679,7 @@ pub fn erasure_phase2_pass(
             let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint rtxn: {e}")))?;
-            worker_checkpoints::get(&rtxn, WORKER_ID, &key)
+            worker_checkpoints::get(&rtxn, WORKER_ID, &subject)
                 .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint get: {e}")))?
         };
         let (observed_at, misses) = match &existing {
@@ -688,7 +688,7 @@ pub fn erasure_phase2_pass(
                 let wtxn = metadata
                     .write_txn()
                     .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint wtxn: {e}")))?;
-                worker_checkpoints::mark_started(&wtxn, WORKER_ID, &key, now_unix_nanos)
+                worker_checkpoints::mark_started(&wtxn, WORKER_ID, &subject, now_unix_nanos)
                     .map_err(|e| WorkerError::Ops(format!("phase2 mark started: {e}")))?;
                 wtxn.commit()
                     .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint commit: {e}")))?;
@@ -733,14 +733,13 @@ pub fn erasure_phase2_pass(
                     let wtxn = metadata
                         .write_txn()
                         .map_err(|e| WorkerError::Ops(format!("phase2 done wtxn: {e}")))?;
-                    worker_checkpoints::mark_completed(&wtxn, WORKER_ID, &key, now_unix_nanos)
+                    worker_checkpoints::mark_completed(&wtxn, WORKER_ID, &subject, now_unix_nanos)
                         .map_err(|e| WorkerError::Ops(format!("phase2 mark completed: {e}")))?;
                     wtxn.commit()
                         .map_err(|e| WorkerError::Ops(format!("phase2 done commit: {e}")))?;
                 } else if overdue_by > 0 {
                     report.overdue.push(record_miss(
                         metadata,
-                        &key,
                         scope,
                         now_unix_nanos,
                         overdue_by,
@@ -754,7 +753,6 @@ pub fn erasure_phase2_pass(
                 if overdue_by > 0 {
                     report.overdue.push(record_miss(
                         metadata,
-                        &key,
                         scope,
                         now_unix_nanos,
                         overdue_by,
@@ -772,7 +770,6 @@ pub fn erasure_phase2_pass(
 #[allow(clippy::too_many_arguments)]
 fn record_miss(
     metadata: &MetadataDb,
-    key: &[u8],
     scope: RowScope,
     now_unix_nanos: u64,
     overdue_by_nanos: u64,
@@ -783,8 +780,14 @@ fn record_miss(
     let wtxn = metadata
         .write_txn()
         .map_err(|e| WorkerError::Ops(format!("phase2 miss wtxn: {e}")))?;
-    worker_checkpoints::mark_failed(&wtxn, WORKER_ID, key, reason.clone(), now_unix_nanos)
-        .map_err(|e| WorkerError::Ops(format!("phase2 mark failed: {e}")))?;
+    worker_checkpoints::mark_failed(
+        &wtxn,
+        WORKER_ID,
+        &checkpoint_subject(scope),
+        reason.clone(),
+        now_unix_nanos,
+    )
+    .map_err(|e| WorkerError::Ops(format!("phase2 mark failed: {e}")))?;
     wtxn.commit()
         .map_err(|e| WorkerError::Ops(format!("phase2 miss commit: {e}")))?;
     Ok(OverdueScope {
@@ -1095,8 +1098,24 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_key_round_trips() {
+    fn checkpoint_subject_names_the_namespace_and_space() {
         let scope = RowScope::from_bytes(7, [0xAB; 16]);
-        assert_eq!(scope_from_key(&scope_key(scope)), scope);
+        let subject = checkpoint_subject(scope);
+        assert_eq!(
+            subject,
+            CheckpointSubject::Scope {
+                namespace_id: 7,
+                space_id_bytes: [0xAB; 16],
+            }
+        );
+        assert_eq!(CheckpointSubject::decode(&subject.encode()), Ok(subject));
+        assert_ne!(
+            subject,
+            checkpoint_subject(RowScope::from_bytes(8, [0xAB; 16]))
+        );
+        assert_ne!(
+            subject,
+            checkpoint_subject(RowScope::from_bytes(7, [0xAC; 16]))
+        );
     }
 }

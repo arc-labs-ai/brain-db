@@ -243,29 +243,10 @@ impl HypeGenerator {
             };
         }
 
-        // Embed each question with the query transform — at read time the
+        // Embed every question with the query transform — at read time the
         // user query is embedded the same way, so question↔query cosine
         // is in-distribution.
-        let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(questions.len());
-        // Each question is offloaded on its own: `Dispatcher` has no batch
-        // form for query embeddings, and batching here would mean re-applying
-        // `BGE_QUERY_PREFIX` at the call site and forking the dispatcher's
-        // query/passage cache keying. The count is clamped to
-        // `MAX_QUESTIONS_PER_MEMORY`, so one offload per question is cheap and
-        // yields to the reactor between questions.
-        for q in &questions {
-            match brain_ops::embedding::embed_query_reactor_safe(&self.embedder, q).await {
-                Ok(v) => vectors.push(v),
-                Err(e) => {
-                    tracing::warn!(
-                        target: "brain_workers::hype",
-                        memory_id = ?memory_id,
-                        error = %e,
-                        "HyPE question embed failed; skipping this question",
-                    );
-                }
-            }
-        }
+        let vectors = embed_questions(&self.embedder, memory_id, &questions).await;
         if vectors.is_empty() {
             return HypeGenOutcome {
                 questions_written: 0,
@@ -472,12 +453,7 @@ impl HypeGenerator {
             };
         }
 
-        let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(questions.len());
-        for q in &questions {
-            if let Ok(v) = brain_ops::embedding::embed_query_reactor_safe(&self.embedder, q).await {
-                vectors.push(v);
-            }
-        }
+        let vectors = embed_questions(&self.embedder, memory_id, &questions).await;
         if vectors.is_empty() {
             return HypeGenOutcome {
                 questions_written: 0,
@@ -907,6 +883,46 @@ fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Embed a memory's questions, as one pass when the provider takes the batch.
+///
+/// A batch is one fate: a provider that cannot answer every row fails the
+/// whole set, so a refused batch is retried one question at a time and a
+/// single refused question then costs only itself. Questions that do not
+/// embed are absent from the result, so the caller reads its length rather
+/// than assuming one vector per question.
+async fn embed_questions(
+    embedder: &Arc<dyn Dispatcher>,
+    memory_id: MemoryId,
+    questions: &[String],
+) -> Vec<[f32; VECTOR_DIM]> {
+    match brain_ops::embedding::embed_query_batch_reactor_safe(embedder, questions.to_vec()).await {
+        Ok(vectors) => return vectors,
+        Err(error) => {
+            tracing::warn!(
+                target: "brain_workers::hype",
+                memory_id = ?memory_id,
+                %error,
+                "HyPE question batch refused; embedding one question at a time",
+            );
+        }
+    }
+    let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(questions.len());
+    for question in questions {
+        match brain_ops::embedding::embed_query_reactor_safe(embedder, question).await {
+            Ok(vector) => vectors.push(vector),
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_workers::hype",
+                    memory_id = ?memory_id,
+                    %error,
+                    "HyPE question embed failed; skipping this question",
+                );
+            }
+        }
+    }
+    vectors
 }
 
 #[cfg(test)]

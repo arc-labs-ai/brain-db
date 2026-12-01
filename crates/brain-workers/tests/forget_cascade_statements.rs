@@ -13,9 +13,7 @@ use brain_core::{
     Entity, EntityType, EvidenceEntry, EvidenceRef, PredicateId, Statement, StatementId,
     StatementKind, StatementObject, StatementValue, SubjectRef,
 };
-use brain_core::{
-    EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId, SpaceId,
-};
+use brain_core::{EntityId, ExtractorId, MemoryId, MemoryKind, NodeRef, Salience, SessionId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern;
@@ -209,7 +207,7 @@ fn upsert_memory(writer: &RealWriterHandle, id: MemoryId) {
         subject: None,
         tier: brain_core::TrustTier::Observed,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     // We block on the future via a dummy tokio runtime — the writer
     // returns immediately for the in-process test path.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -226,7 +224,7 @@ fn tombstone_memory(writer: &RealWriterHandle, id: MemoryId, mode: TombstoneMode
         reason: 0,
         at_unix_nanos: NOW + 1,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

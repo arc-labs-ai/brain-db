@@ -28,6 +28,7 @@ use brain_metadata::statement::statement_create;
 use brain_metadata::tables::edge::{
     derived_by, link, origin, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use redb::ReadableDatabase;
 
@@ -144,6 +145,32 @@ fn write_statement(
     );
     mutate(&mut stmt);
     let wtxn = db.begin_write().unwrap();
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope().namespace(),
+        scope().space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        &wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     statement_create(&wtxn, scope(), SessionId::DEFAULT, &stmt, T0).expect("create");
     wtxn.commit().unwrap();
     sid

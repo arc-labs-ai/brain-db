@@ -1438,6 +1438,7 @@ mod tests {
             old_version: old_v,
             new_version: new_v,
             memory_id: brain_core::MemoryId::pack(1, slot, old_v),
+            at_unix_nanos: 1_700_000_000_000_000_002,
         };
         WalRecord::from_typed(
             Lsn(0),
@@ -1806,6 +1807,7 @@ mod tests {
             old_version: 1,
             new_version: 2,
             memory_id: MemoryId::pack(1, 5, 1),
+            at_unix_nanos: 1_700_000_000_000_000_002,
         };
         reclaim_slot(&mut arena, &record, &payload).unwrap();
         assert!(arena.slot(5).is_occupied());
@@ -1823,10 +1825,14 @@ mod tests {
             old_version: 1,
             new_version: 2,
             memory_id: MemoryId::pack(1, 6, 1),
+            at_unix_nanos: 1_700_000_000_000_000_002,
         };
         assert!(reclaim_slot(&mut arena, &record, &payload).is_err());
         payload.memory_id = MemoryId::pack(1, 5, 1);
         payload.new_version = 1;
+        assert!(reclaim_slot(&mut arena, &record, &payload).is_err());
+        payload.new_version = 2;
+        payload.at_unix_nanos = 0;
         assert!(reclaim_slot(&mut arena, &record, &payload).is_err());
         assert_eq!(arena.slot(5).metadata.slot_version, 0);
         assert!(!arena.slot(5).is_occupied());

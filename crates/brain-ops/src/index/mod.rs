@@ -4,5 +4,9 @@
 //! both wire-opcode handling and the write engine.
 
 pub mod graph_retriever;
+pub mod hype_contribution;
+pub mod read_trace;
+pub mod scan_plan;
 pub mod semantic_retriever;
+pub mod space_scan;
 pub mod text_indexer;

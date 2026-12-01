@@ -28,11 +28,10 @@
 //!
 //! ## What does NOT live here
 //!
-//! - **The vector's other homes** — the in-RAM HNSW (search index) and,
-//!   post-restart, the mmap'd `vectors.arena` (a recovery image, populated
-//!   only by WAL recovery, whose per-vector accessor has no production
-//!   caller). This table is the durable by-id lookup the live path resolves
-//!   from, and it is the copy a read actually reads.
+//! - **The in-RAM HNSW copy** — the search index holds the other copy of a
+//!   memory's embedding. This table is its only durable home and supplies
+//!   the live by-id lookup and post-restart index rebuild. The arena carries
+//!   slot metadata and no vectors.
 //! - **Alignment guarantees** — an AEAD open hands back an owned `Vec<u8>`
 //!   with no alignment promise, so a reader decodes via `f32::from_le_bytes`
 //!   over four-byte chunks rather than a zero-copy cast.

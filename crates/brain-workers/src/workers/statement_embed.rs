@@ -706,6 +706,7 @@ mod tests {
 
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::statement::{statement_create, statement_tombstone};
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::statement::STATEMENT_EMBED_QUEUE_TABLE;
     use brain_metadata::MetadataDb;
 
@@ -975,6 +976,39 @@ mod tests {
         1_700_000_000_000_000_000
     }
 
+    /// Evidence belongs to the same namespace and space as the statement.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction) -> MemoryId {
+        let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            now(),
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
+    }
+
     /// Seed a single Fact statement with a Person subject + object and
     /// an `is_stateful = false` predicate. Returns the StatementId.
     fn seed_statement(metadata: &Arc<MetadataDb>, n: u8) -> StatementId {
@@ -1032,7 +1066,7 @@ mod tests {
 
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn),
             brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),
@@ -1156,7 +1190,7 @@ mod tests {
         .unwrap();
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn),
             brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),
@@ -1252,8 +1286,10 @@ mod tests {
         let subj_id = EntityId::new();
         let obj_id = EntityId::new();
         let pred_id;
+        let evidence_memory;
         {
             let wtxn = fx.metadata.write_txn().unwrap();
+            evidence_memory = seed_evidence_memory(&wtxn);
             brain_metadata::entity::ops::entity_put_named(
                 &wtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
@@ -1299,7 +1335,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            evidence_memory,
             brain_core::WriterIdentity::from_key_id(1),
             0.9,
             now(),

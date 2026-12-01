@@ -21,6 +21,7 @@ use brain_core::{
     SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
 };
 use brain_metadata::cascade::{cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 use brain_metadata::DeclScope;
 use brain_metadata::{
@@ -89,10 +90,41 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
     id
 }
 
-fn memory_ids(n: usize) -> Vec<MemoryId> {
-    (0..n)
+fn memory_ids(db: &MetadataDb, n: usize) -> Vec<MemoryId> {
+    let ids: Vec<_> = (0..n)
         .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
-        .collect()
+        .collect();
+    let wtxn = db.write_txn().unwrap();
+    for memory in &ids {
+        let row = MemoryMetadata::new_active(
+            *memory,
+            scope().namespace(),
+            scope().space(),
+            SessionId::DEFAULT,
+            memory.slot(),
+            memory.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            NOW,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&memory.to_be_bytes(), &row).unwrap();
+        }
+        memory_scope_index_put(
+            &wtxn,
+            scope().namespace_id,
+            scope().space_id_bytes,
+            memory.to_be_bytes(),
+        )
+        .unwrap();
+    }
+    wtxn.commit().unwrap();
+    ids
 }
 
 /// Inline evidence in exactly the shape `evidence_ref_from_wire`
@@ -154,7 +186,7 @@ fn soft_undo() -> Option<UndoWriteCtx> {
 #[test]
 fn the_write_path_keeps_the_callers_confidence_over_two_citations() {
     let (_dir, db) = open_db();
-    let mems = memory_ids(2);
+    let mems = memory_ids(&db, 2);
     let stmt = create_wire_written_fact(&db, &mems);
     let conf = statement_row(&db, stmt).confidence;
     assert!(
@@ -170,7 +202,7 @@ fn the_write_path_keeps_the_callers_confidence_over_two_citations() {
 #[test]
 fn forgetting_one_of_two_wire_citations_keeps_the_callers_confidence() {
     let (_dir, db) = open_db();
-    let mems = memory_ids(2);
+    let mems = memory_ids(&db, 2);
     let stmt = create_wire_written_fact(&db, &mems);
 
     let wtxn = db.write_txn().unwrap();
@@ -196,7 +228,7 @@ fn forgetting_one_of_two_wire_citations_keeps_the_callers_confidence() {
 #[test]
 fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
     let (_dir, db) = open_db();
-    let mems = memory_ids(2);
+    let mems = memory_ids(&db, 2);
     let stmt = create_wire_written_fact(&db, &mems);
 
     let wtxn = db.write_txn().unwrap();
@@ -207,7 +239,7 @@ fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
     assert_eq!(summary.evidence_dropped, 1);
 
     let wtxn = db.write_txn().unwrap();
-    let rsummary = cascade_revert_forget(&wtxn, mems[0], NOW + 2, BATCH).unwrap();
+    let rsummary = cascade_revert_forget(&wtxn, scope(), mems[0], NOW + 2, BATCH).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(rsummary.statements_reverted, 1);
 
@@ -227,7 +259,7 @@ fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
 #[test]
 fn forgetting_the_sole_wire_citation_still_tombstones() {
     let (_dir, db) = open_db();
-    let mems = memory_ids(1);
+    let mems = memory_ids(&db, 1);
     let stmt = create_wire_written_fact(&db, &mems);
 
     let wtxn = db.write_txn().unwrap();
@@ -298,7 +330,7 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
 #[test]
 fn forgetting_one_of_three_mixed_citations_recomputes_over_the_survivors() {
     let (_dir, db) = open_db();
-    let mems = memory_ids(3);
+    let mems = memory_ids(&db, 3);
     let stmt = create_mixed_evidence_fact(&db, &mems);
     assert!(
         (statement_row(&db, stmt).confidence - CALLER_CONFIDENCE).abs() < 1e-6,

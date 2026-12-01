@@ -19,6 +19,7 @@ use brain_core::{
 use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_get};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
@@ -33,22 +34,51 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
     (dir, md)
 }
 
-fn put_subject(db: &redb::Database) -> EntityId {
+/// Create the statement subject and a resident evidence memory with its scope membership.
+fn put_subject(db: &redb::Database) -> (EntityId, MemoryId) {
     let id = EntityId::new();
+    let memory_id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
     let wtxn = db.begin_write().unwrap();
+    let memory = MemoryMetadata::new_active(
+        memory_id,
+        scope.namespace_id.into(),
+        scope.space_id_bytes.into(),
+        SessionId::DEFAULT,
+        memory_id.slot(),
+        memory_id.version(),
+        None,
+        TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory_id.to_be_bytes(), &memory).unwrap();
+    }
+    memory_scope_index_put(
+        &wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory_id.to_be_bytes(),
+    )
+    .unwrap();
     entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-        RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
+        scope,
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
-        brain_core::MemoryId::from_raw(1),
+        memory_id,
         T0,
     )
     .unwrap();
     wtxn.commit().unwrap();
-    id
+    (id, memory_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +146,7 @@ proptest! {
     ) {
         let (_dir, md) = open_db();
         let db = md.db();
-        let subject = put_subject(db);
+        let (subject, memory_id) = put_subject(db);
 
         // Intern a predicate for this case so the storage layer's
         // predicate_get check finds something.
@@ -132,7 +162,7 @@ proptest! {
         // suppressing the noisy-OR aggregation path so the
         // statement's explicit `confidence` survives the write.
         let evidence_entry = EvidenceEntry {
-            memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            memory_id,
             writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
@@ -212,7 +242,7 @@ proptest! {
 fn known_text_value_roundtrips() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let subject = put_subject(db);
+    let (subject, memory_id) = put_subject(db);
 
     let pid = {
         let wtxn = db.begin_write().unwrap();
@@ -223,7 +253,7 @@ fn known_text_value_roundtrips() {
 
     let sid = StatementId::new();
     let evidence_entry = EvidenceEntry::from_parts(
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory_id,
         brain_core::WriterIdentity::from_key_id(1),
         1.0,
         0,

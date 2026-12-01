@@ -13,7 +13,7 @@ use brain_core::{
     EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, Statement, StatementKind,
     StatementObject, SubjectRef,
 };
-use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, StatementId};
+use brain_core::{MemoryId, MemoryKind, SessionId, StatementId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
@@ -128,7 +128,7 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
         subject: None,
         tier: brain_core::TrustTier::Observed,
     };
-    let write = Write::single(WriteId::new(), SpaceId::default(), phase);
+    let write = Write::single(WriteId::new(), __ts().space(), phase);
     fixture.writer.submit(write).await.expect("seed submit");
     id
 }

@@ -22,6 +22,7 @@ use brain_core::{
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::{statement_create, statement_get};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_workers::{ConfidenceSweepKnobs, ConfidenceSweepWorker, WorkerContext};
 
@@ -77,6 +78,38 @@ fn fixture() -> Fixture {
 
 fn scope() -> brain_metadata::RowScope {
     brain_metadata::RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xA1; 16])
+}
+
+/// Evidence memories reside in the statement's namespace and space.
+fn seed_evidence_memory(wtxn: &redb::WriteTransaction, id: MemoryId, created_at: u64) -> MemoryId {
+    let scope = scope();
+    let row = MemoryMetadata::new_active(
+        id,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        16,
+        created_at,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&id.to_be_bytes(), row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    id
 }
 
 /// Seed a Fact whose inline evidence is exactly what
@@ -137,7 +170,11 @@ fn seed_wire_written_fact(
 
     // The wire shape: a memory id and nothing else.
     let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry {
-        memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory_id: seed_evidence_memory(
+            &wtxn,
+            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            extracted_at,
+        ),
         writer: brain_core::WriterIdentity::from_key_id(1),
         confidence_milli: 0,
         timestamp_unix_nanos: 0,
@@ -290,14 +327,22 @@ fn seed_mixed_evidence_fact(
 
     let evidence = EvidenceRef::inline_from_slice(&[
         EvidenceEntry::from_parts(
-            MemoryId::pack(2, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(
+                &wtxn,
+                MemoryId::pack(2, SessionId::DEFAULT.into(), 0),
+                extracted_at,
+            ),
             brain_core::WriterIdentity::from_key_id(1),
             entry_confidence,
             extracted_at,
             ExtractorId::from(0),
         ),
         EvidenceEntry {
-            memory_id: MemoryId::pack(3, SessionId::DEFAULT.into(), 0),
+            memory_id: seed_evidence_memory(
+                &wtxn,
+                MemoryId::pack(3, SessionId::DEFAULT.into(), 0),
+                extracted_at,
+            ),
             writer: brain_core::WriterIdentity::from_key_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,

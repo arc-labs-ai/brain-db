@@ -1,0 +1,907 @@
+//! Durable sealed frames in arrival order, and atomic publication of a space's tip.
+//!
+//! The caller serializes writers to each segment and keeps its pathname stable
+//! while it is open. Readers use independent file handles and never move the
+//! writer's cursor. Sealing and subject-key ownership belong to the caller.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use brain_core::SpaceId;
+
+use super::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
+use super::{FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES, TIP_BYTES};
+use crate::layout::SpacePaths;
+
+const FRAME_HEADER_BYTES: usize = FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES);
+
+/// One appended frame as `(byte offset, nonce, sealed bytes including the tag)`.
+pub type SegmentFrame = (u64, [u8; FRAME_NONCE_BYTES], Vec<u8>);
+
+/// A refused segment operation or tip publication.
+#[derive(Debug, thiserror::Error)]
+pub enum SegmentError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error("segment header is torn: found {found} bytes; a whole header requires {needed}")]
+    TornHeader { found: u64, needed: usize },
+    #[error("offset {offset} precedes the first frame at byte {first_frame}")]
+    OffsetBeforeFrames { offset: u64, first_frame: usize },
+    #[error("segment creation time precedes the Unix epoch: {0}")]
+    CreationBeforeEpoch(#[from] std::time::SystemTimeError),
+    #[error("segment creation time {nanos} nanoseconds exceeds the header's u64 timestamp")]
+    CreationTimeOverflow { nanos: u128 },
+    #[error("sealed frame has {found} bytes; the length prefix holds at most {maximum}")]
+    SealedTooLarge { found: usize, maximum: u32 },
+    #[error("segment has {bytes} bytes; its offsets cannot be addressed on this platform")]
+    SegmentTooLarge { bytes: u64 },
+    #[error("frame at {offset} with {sealed} sealed bytes exceeds the segment byte counter")]
+    ByteCountOverflow { offset: u64, sealed: usize },
+    #[error("segment already contains {frames} frames; another cannot be counted")]
+    FrameCountOverflow { frames: u64 },
+    #[error("tip has {found} bytes; a whole tip requires exactly {needed}")]
+    InvalidTipLength { found: u64, needed: usize },
+    #[error("segment {} requires recovery after an unsuccessful append", path.display())]
+    RecoveryRequired { path: PathBuf },
+    #[error("segment {} has {found} bytes; its writer recorded {recorded}", path.display())]
+    SegmentLengthChanged {
+        path: PathBuf,
+        found: u64,
+        recorded: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendState {
+    Ready,
+    RecoveryRequired,
+}
+
+/// One append-only `.vec` file in one space.
+///
+/// Appends require exclusive writer ownership, including across other handles
+/// and processes. Every successful append syncs its bytes before returning its
+/// offset. A failed write or sync refuses further appends until the caller
+/// performs recovery and reopens the file. Opening refuses an incomplete tail;
+/// it never truncates or discards authoritative bytes.
+#[derive(Debug)]
+pub struct VectorSegment {
+    file: File,
+    path: PathBuf,
+    header: SegmentHeader,
+    bytes_written: u64,
+    frames: u64,
+    append_state: AppendState,
+}
+
+impl VectorSegment {
+    /// Open or create `sequence` under this space's vector directory.
+    ///
+    /// New and zero-length files receive a synced header before any frame.
+    /// Existing headers must name this space and this build's vector layout;
+    /// corrupt or incomplete headers are refused without changing their bytes.
+    /// Existing frames are counted in arrival order. The file and its directory
+    /// entry are synced before the segment is returned.
+    pub fn open(paths: &SpacePaths, space: SpaceId, sequence: u64) -> Result<Self, SegmentError> {
+        ensure_durable_directory(&paths.vectors())?;
+        let path = paths.vector_segment(sequence);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
+        let mut bytes_written = file.metadata()?.len();
+        let header = if bytes_written == 0 {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let created_at =
+                u64::try_from(nanos).map_err(|_| SegmentError::CreationTimeOverflow { nanos })?;
+            let header = SegmentHeader::new(*space.0.as_bytes(), sequence, created_at);
+            file.write_all(&header.to_bytes())?;
+            file.sync_all()?;
+            bytes_written = SEGMENT_HEADER_BYTES as u64;
+            header
+        } else {
+            if bytes_written < SEGMENT_HEADER_BYTES as u64 {
+                return Err(SegmentError::TornHeader {
+                    found: bytes_written,
+                    needed: SEGMENT_HEADER_BYTES,
+                });
+            }
+            let mut raw = [0; SEGMENT_HEADER_BYTES];
+            file.read_exact(&mut raw)?;
+            let header = SegmentHeader::from_bytes(&raw)?;
+            header.accept(*space.0.as_bytes())?;
+            header
+        };
+        let length = addressable_length(bytes_written)?;
+        let mut offset = SEGMENT_HEADER_BYTES;
+        let mut frames = 0u64;
+        while offset < length {
+            let header = read_header(&mut file, offset, length)?;
+            frames = frames
+                .checked_add(1)
+                .ok_or(SegmentError::FrameCountOverflow { frames })?;
+            offset = header.next;
+        }
+        file.sync_all()?;
+        File::open(paths.vectors())?.sync_all()?;
+        Ok(Self {
+            file,
+            path,
+            header,
+            bytes_written,
+            frames,
+            append_state: AppendState::Ready,
+        })
+    }
+
+    /// Append one sealed frame in arrival order and return its byte offset.
+    ///
+    /// `fsync` completes before success is returned: the returned offset names
+    /// bytes that survive a crash. The caller may publish a tip counting this
+    /// frame only after this operation succeeds. No tip is advanced here.
+    pub fn append_sealed(
+        &mut self,
+        nonce: &[u8; FRAME_NONCE_BYTES],
+        sealed: &[u8],
+    ) -> Result<u64, SegmentError> {
+        self.append_with_sync(nonce, sealed, File::sync_all)
+    }
+
+    fn append_with_sync(
+        &mut self,
+        nonce: &[u8; FRAME_NONCE_BYTES],
+        sealed: &[u8],
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<u64, SegmentError> {
+        if self.append_state == AppendState::RecoveryRequired {
+            return Err(SegmentError::RecoveryRequired {
+                path: self.path.clone(),
+            });
+        }
+        let sealed_length =
+            u32::try_from(sealed.len()).map_err(|_| SegmentError::SealedTooLarge {
+                found: sealed.len(),
+                maximum: u32::MAX,
+            })?;
+        let offset = self.bytes_written;
+        let bytes_written = offset
+            .checked_add(FRAME_HEADER_BYTES as u64)
+            .and_then(|bytes| bytes.checked_add(u64::from(sealed_length)))
+            .ok_or(SegmentError::ByteCountOverflow {
+                offset,
+                sealed: sealed.len(),
+            })?;
+        addressable_length(bytes_written)?;
+        let frames = self
+            .frames
+            .checked_add(1)
+            .ok_or(SegmentError::FrameCountOverflow {
+                frames: self.frames,
+            })?;
+        let found = self.file.metadata()?.len();
+        if found != offset {
+            self.append_state = AppendState::RecoveryRequired;
+            return Err(SegmentError::SegmentLengthChanged {
+                path: self.path.clone(),
+                found,
+                recorded: offset,
+            });
+        }
+
+        self.append_state = AppendState::RecoveryRequired;
+        self.file.write_all(nonce)?;
+        self.file.write_all(&sealed_length.to_le_bytes())?;
+        self.file.write_all(sealed)?;
+        sync(&self.file)?;
+        self.bytes_written = bytes_written;
+        self.frames = frames;
+        self.append_state = AppendState::Ready;
+        Ok(offset)
+    }
+
+    /// Read the nonce and sealed bytes at an offset returned by an append.
+    ///
+    /// Offsets inside the segment header are refused. An incomplete frame
+    /// header or payload is a framing refusal, including an offset at or beyond
+    /// the end of the file. Interior offsets are not frame identifiers; callers
+    /// must retain offsets returned by the writer.
+    pub fn read_at(&self, offset: u64) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), SegmentError> {
+        if offset < SEGMENT_HEADER_BYTES as u64 {
+            return Err(SegmentError::OffsetBeforeFrames {
+                offset,
+                first_frame: SEGMENT_HEADER_BYTES,
+            });
+        }
+        let mut file = File::open(&self.path)?;
+        let length = addressable_length(file.metadata()?.len())?;
+        let offset = addressable_length(offset)?;
+        let header = read_header(&mut file, offset, length)?;
+        let mut sealed = vec![0; header.sealed_length];
+        file.read_exact(&mut sealed)?;
+        Ok((header.nonce, sealed))
+    }
+
+    /// Read every frame in append order as `(offset, nonce, sealed)`.
+    ///
+    /// A crash-truncated trailing header or payload returns
+    /// [`FrameError::FramingTruncated`]. No partial tail is silently dropped;
+    /// the caller decides recovery. Each scan uses an independent read cursor.
+    pub fn read_all(&self) -> Result<Vec<SegmentFrame>, SegmentError> {
+        let mut file = File::open(&self.path)?;
+        let length = addressable_length(file.metadata()?.len())?;
+        let mut offset = SEGMENT_HEADER_BYTES;
+        let mut frames = Vec::new();
+        while offset < length {
+            let header = read_header(&mut file, offset, length)?;
+            let mut sealed = vec![0; header.sealed_length];
+            file.read_exact(&mut sealed)?;
+            frames.push((offset as u64, header.nonce, sealed));
+            offset = header.next;
+        }
+        Ok(frames)
+    }
+
+    /// The accepted header identifying this segment's space and vector layout.
+    #[must_use]
+    pub fn header(&self) -> SegmentHeader {
+        self.header
+    }
+
+    /// Header and frame bytes accounted for at open or by synced appends.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Complete frames accounted for at open or by successful, synced appends.
+    #[must_use]
+    pub fn frame_count(&self) -> u64 {
+        self.frames
+    }
+}
+
+/// A header whose entire sealed payload fits inside the scanned file length.
+struct FrameHeader {
+    nonce: [u8; FRAME_NONCE_BYTES],
+    sealed_length: usize,
+    next: usize,
+}
+
+fn addressable_length(bytes: u64) -> Result<usize, SegmentError> {
+    usize::try_from(bytes).map_err(|_| SegmentError::SegmentTooLarge { bytes })
+}
+
+fn read_header(file: &mut File, offset: usize, length: usize) -> Result<FrameHeader, SegmentError> {
+    let truncated_header = || FrameError::FramingTruncated {
+        offset,
+        claimed: 0,
+        available: length.saturating_sub(offset),
+    };
+    let header_end = offset
+        .checked_add(FRAME_HEADER_BYTES)
+        .ok_or_else(truncated_header)?;
+    if header_end > length {
+        return Err(truncated_header().into());
+    }
+    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut nonce = [0; FRAME_NONCE_BYTES];
+    let mut sealed_length = [0; FRAME_LEN_BYTES];
+    file.read_exact(&mut nonce)?;
+    file.read_exact(&mut sealed_length)?;
+    let claimed = u32::from_le_bytes(sealed_length) as usize;
+    let available = length.saturating_sub(header_end);
+    let truncated_payload = || FrameError::FramingTruncated {
+        offset,
+        claimed,
+        available,
+    };
+    if claimed > available {
+        return Err(truncated_payload().into());
+    }
+    let next = header_end
+        .checked_add(claimed)
+        .ok_or_else(truncated_payload)?;
+    Ok(FrameHeader {
+        nonce,
+        sealed_length: claimed,
+        next,
+    })
+}
+
+/// Read a whole space tip without opening any vector segment.
+///
+/// A space with no tip file returns [`Tip::empty()`], including a space whose
+/// directory has never been created. Any present file must be exactly
+/// [`TIP_BYTES`] bytes; damaged tips are refused rather than treated as empty.
+pub fn read_tip(paths: &SpacePaths) -> Result<Tip, SegmentError> {
+    let mut file = match File::open(paths.tip()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Tip::empty()),
+        Err(error) => return Err(error.into()),
+    };
+    let found = file.metadata()?.len();
+    if found != TIP_BYTES as u64 {
+        return Err(SegmentError::InvalidTipLength {
+            found,
+            needed: TIP_BYTES,
+        });
+    }
+    let mut bytes = [0; TIP_BYTES];
+    file.read_exact(&mut bytes)?;
+    Ok(Tip::from_bytes(bytes))
+}
+
+/// Atomically publish a whole space tip and sync its directory entry.
+///
+/// A unique sibling temporary file is written and synced, renamed over `tip`,
+/// then the directory is synced. A reader observes either the whole previous
+/// tip or the whole new tip, never a partial write. Success makes the new tip
+/// durable. An error after rename can leave the whole new tip visible.
+///
+/// The caller serializes tip writers and supplies only counts of frames whose
+/// appends have already succeeded; publication does not inspect sealed bodies.
+pub fn write_tip(paths: &SpacePaths, tip: Tip) -> Result<(), SegmentError> {
+    write_tip_with_sync(paths, tip, File::sync_all)
+}
+
+fn write_tip_with_sync(
+    paths: &SpacePaths,
+    tip: Tip,
+    mut sync: impl FnMut(&File) -> io::Result<()>,
+) -> Result<(), SegmentError> {
+    ensure_durable_directory(paths.root())?;
+    let temporary = paths
+        .root()
+        .join(format!("tip.{}.tmp", uuid::Uuid::now_v7()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let staged = file.write_all(&tip.to_bytes()).and_then(|()| sync(&file));
+    if let Err(error) = staged {
+        drop(file);
+        fs::remove_file(&temporary)?;
+        return Err(error.into());
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, paths.tip()) {
+        fs::remove_file(&temporary)?;
+        return Err(error.into());
+    }
+    sync(&File::open(paths.root())?)?;
+    Ok(())
+}
+
+/// Newly created directories and their parent entries are durable on return.
+fn ensure_durable_directory(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is not a directory", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    ensure_durable_directory(parent)?;
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::metadata(path)?.is_dir() {
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    File::open(path)?.sync_all()?;
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::format::{VECTOR_SEGMENT_FORMAT_VERSION, VECTOR_SEGMENT_MAGIC};
+
+    const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([0xA5; 16]));
+
+    fn space(root: &Path) -> SpacePaths {
+        SpacePaths::at(root, SPACE)
+    }
+
+    fn overwrite_header(paths: &SpacePaths, sequence: u64, mut header: SegmentHeader) {
+        header.header_crc32c = 0;
+        header.header_crc32c = crc32c::crc32c(&header.to_bytes());
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(paths.vector_segment(sequence))
+            .unwrap();
+        file.write_all(&header.to_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn empty_segment_and_unwritten_space_have_no_frames_or_tip() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        assert_eq!(read_tip(&paths).unwrap(), Tip::empty());
+        assert!(!paths.root().exists());
+
+        let segment = VectorSegment::open(&paths, SPACE, 7).unwrap();
+        assert_eq!(segment.bytes(), SEGMENT_HEADER_BYTES as u64);
+        assert_eq!(segment.frame_count(), 0);
+        assert_eq!(segment.read_all().unwrap(), Vec::new());
+        let raw = fs::read(paths.vector_segment(7)).unwrap();
+        assert_eq!(&raw[..VECTOR_SEGMENT_MAGIC.len()], &VECTOR_SEGMENT_MAGIC);
+        assert_eq!(raw, segment.header().to_bytes());
+        assert_eq!(segment.header().space, *SPACE.0.as_bytes());
+        assert_eq!(segment.header().sequence, 7);
+        assert_eq!(segment.header().vector_dim, brain_core::VECTOR_DIM as u32);
+        assert_eq!(read_tip(&paths).unwrap(), Tip::empty());
+        assert!(!paths.tip().exists());
+    }
+
+    #[test]
+    fn zero_length_file_receives_a_header_and_first_frame_follows_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        fs::create_dir_all(paths.vectors()).unwrap();
+        fs::write(paths.vector_segment(4), b"").unwrap();
+
+        let mut segment = VectorSegment::open(&paths, SPACE, 4).unwrap();
+        let raw = fs::read(paths.vector_segment(4)).unwrap();
+        assert_eq!(raw.len(), SEGMENT_HEADER_BYTES);
+        assert_eq!(&raw[..VECTOR_SEGMENT_MAGIC.len()], &VECTOR_SEGMENT_MAGIC);
+        assert_eq!(raw, segment.header().to_bytes());
+        assert_eq!(segment.header().sequence, 4);
+        assert_eq!(segment.frame_count(), 0);
+        assert_eq!(segment.read_all().unwrap(), Vec::new());
+        let offset = segment
+            .append_sealed(&[3; FRAME_NONCE_BYTES], b"sealed")
+            .unwrap();
+        assert_eq!(offset, SEGMENT_HEADER_BYTES as u64);
+        assert_eq!(
+            segment.read_at(offset).unwrap(),
+            ([3; FRAME_NONCE_BYTES], b"sealed".to_vec())
+        );
+    }
+
+    #[test]
+    fn segment_restored_into_another_space_is_refused_without_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 2).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"foreign vectors")
+            .unwrap();
+        drop(segment);
+        let foreign_space = SpaceId(uuid::Uuid::from_bytes([0x5A; 16]));
+        let destination = SpacePaths::at(directory.path(), foreign_space);
+        fs::create_dir_all(destination.vectors()).unwrap();
+        let original = fs::read(paths.vector_segment(2)).unwrap();
+        fs::copy(paths.vector_segment(2), destination.vector_segment(2)).unwrap();
+
+        assert!(matches!(
+            VectorSegment::open(&destination, foreign_space, 2),
+            Err(SegmentError::Format(FormatError::ForeignSpace))
+        ));
+        assert_eq!(fs::read(destination.vector_segment(2)).unwrap(), original);
+    }
+
+    #[test]
+    fn another_format_version_is_refused_before_frames_are_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"sealed")
+            .unwrap();
+        let mut header = segment.header();
+        drop(segment);
+        let version = VECTOR_SEGMENT_FORMAT_VERSION.saturating_add(1);
+        header.format_version = version;
+        overwrite_header(&paths, 0, header);
+        let original = fs::read(paths.vector_segment(0)).unwrap();
+
+        assert!(matches!(VectorSegment::open(&paths, SPACE, 0),
+            Err(SegmentError::Format(FormatError::Version { found, expected }))
+            if found == version && expected == VECTOR_SEGMENT_FORMAT_VERSION));
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), original);
+    }
+
+    #[test]
+    fn another_vector_dimension_is_refused_instead_of_reading_at_the_wrong_stride() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"vectors with another width")
+            .unwrap();
+        let mut header = segment.header();
+        drop(segment);
+        header.vector_dim = 768;
+        overwrite_header(&paths, 0, header);
+        let original = fs::read(paths.vector_segment(0)).unwrap();
+
+        assert!(matches!(VectorSegment::open(&paths, SPACE, 0),
+            Err(SegmentError::Format(FormatError::Dim { found: 768, expected }))
+            if expected == brain_core::VECTOR_DIM as u32));
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), original);
+    }
+
+    #[test]
+    fn a_flipped_header_bit_is_refused_without_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        drop(segment);
+        let mut damaged = fs::read(paths.vector_segment(0)).unwrap();
+        damaged[31] ^= 1;
+        fs::write(paths.vector_segment(0), &damaged).unwrap();
+
+        assert!(matches!(
+            VectorSegment::open(&paths, SPACE, 0),
+            Err(SegmentError::Format(FormatError::HeaderChecksum))
+        ));
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), damaged);
+    }
+
+    #[test]
+    fn every_nonempty_short_header_is_refused_as_a_torn_create() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        fs::create_dir_all(paths.vectors()).unwrap();
+        let header = SegmentHeader::new(*SPACE.0.as_bytes(), 0, 1).to_bytes();
+        for length in 1..SEGMENT_HEADER_BYTES {
+            let torn = &header[..length];
+            fs::write(paths.vector_segment(0), torn).unwrap();
+            assert!(matches!(VectorSegment::open(&paths, SPACE, 0),
+                Err(SegmentError::TornHeader { found, needed })
+                if found == length as u64 && needed == SEGMENT_HEADER_BYTES));
+            assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), torn);
+        }
+    }
+
+    #[test]
+    fn headerless_frames_are_refused_without_a_compatibility_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        fs::create_dir_all(paths.vectors()).unwrap();
+        let mut headerless = vec![1; FRAME_NONCE_BYTES];
+        headerless.extend_from_slice(&(SEGMENT_HEADER_BYTES as u32).to_le_bytes());
+        headerless.extend_from_slice(&[2; SEGMENT_HEADER_BYTES]);
+        fs::write(paths.vector_segment(0), &headerless).unwrap();
+
+        assert!(matches!(VectorSegment::open(&paths, SPACE, 0),
+            Err(SegmentError::Format(FormatError::NotASegment { found }))
+            if found == [1; 8]));
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), headerless);
+    }
+
+    #[test]
+    fn returned_offsets_and_counters_survive_reopening_in_arrival_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 3).unwrap();
+        let first = segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"later")
+            .unwrap();
+        let second = segment
+            .append_sealed(&[2; FRAME_NONCE_BYTES], b"backdated")
+            .unwrap();
+        let first_frame = SEGMENT_HEADER_BYTES as u64;
+        assert_eq!(first, first_frame);
+        assert_eq!(second, first_frame.saturating_add(33));
+        assert_eq!(segment.bytes(), first_frame.saturating_add(70));
+        assert_eq!(segment.frame_count(), 2);
+        assert_eq!(
+            segment.read_at(second).unwrap(),
+            ([2; FRAME_NONCE_BYTES], b"backdated".to_vec())
+        );
+        assert_eq!(
+            segment.read_at(first).unwrap(),
+            ([1; FRAME_NONCE_BYTES], b"later".to_vec())
+        );
+        let header = segment.header();
+        drop(segment);
+
+        let mut reopened = VectorSegment::open(&paths, SPACE, 3).unwrap();
+        assert_eq!(reopened.header(), header);
+        assert_eq!(reopened.bytes(), first_frame.saturating_add(70));
+        assert_eq!(
+            reopened.read_at(first).unwrap(),
+            ([1; FRAME_NONCE_BYTES], b"later".to_vec())
+        );
+        assert_eq!(
+            reopened.read_at(second).unwrap(),
+            ([2; FRAME_NONCE_BYTES], b"backdated".to_vec())
+        );
+        assert_eq!(reopened.frame_count(), 2);
+        assert_eq!(
+            reopened.read_all().unwrap(),
+            vec![
+                (first, [1; FRAME_NONCE_BYTES], b"later".to_vec()),
+                (second, [2; FRAME_NONCE_BYTES], b"backdated".to_vec()),
+            ]
+        );
+        let third = reopened
+            .append_sealed(&[3; FRAME_NONCE_BYTES], b"")
+            .unwrap();
+        assert_eq!(third, first_frame.saturating_add(70));
+        assert_eq!(reopened.bytes(), first_frame.saturating_add(98));
+        assert_eq!(reopened.frame_count(), 3);
+        assert_eq!(
+            reopened.read_at(third).unwrap(),
+            ([3; FRAME_NONCE_BYTES], Vec::new())
+        );
+    }
+
+    #[test]
+    fn append_syncs_the_complete_frame_before_acknowledging_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        let mut sync_calls = 0;
+        let segment_header = segment.header();
+        let offset = segment
+            .append_with_sync(&[9; FRAME_NONCE_BYTES], b"sealed", |file| {
+                assert_eq!(
+                    file.metadata()?.len(),
+                    (SEGMENT_HEADER_BYTES as u64).saturating_add(34)
+                );
+                let mut expected = segment_header.to_bytes().to_vec();
+                expected.extend_from_slice(&[9; FRAME_NONCE_BYTES]);
+                expected.extend_from_slice(&6u32.to_le_bytes());
+                expected.extend_from_slice(b"sealed");
+                assert_eq!(fs::read(paths.vector_segment(0))?, expected);
+                file.sync_all()?;
+                sync_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sync_calls, 1);
+        assert_eq!(offset, SEGMENT_HEADER_BYTES as u64);
+        assert_eq!(
+            segment.bytes(),
+            (SEGMENT_HEADER_BYTES as u64).saturating_add(34)
+        );
+        assert_eq!(segment.frame_count(), 1);
+    }
+
+    #[test]
+    fn failed_sync_does_not_acknowledge_a_frame_and_requires_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"first")
+            .unwrap();
+        let result = segment.append_with_sync(&[2; FRAME_NONCE_BYTES], b"second", |file| {
+            assert_eq!(
+                file.metadata()?.len(),
+                (SEGMENT_HEADER_BYTES as u64).saturating_add(67)
+            );
+            Err(io::Error::other("sync refused"))
+        });
+        match result {
+            Err(SegmentError::Io(error)) => assert_eq!(error.to_string(), "sync refused"),
+            other => panic!("expected sync refusal, found {other:?}"),
+        }
+        assert_eq!(
+            segment.bytes(),
+            (SEGMENT_HEADER_BYTES as u64).saturating_add(33)
+        );
+        assert_eq!(segment.frame_count(), 1);
+        assert!(
+            matches!(segment.append_sealed(&[3; FRAME_NONCE_BYTES], b"third"),
+            Err(SegmentError::RecoveryRequired { path }) if path == paths.vector_segment(0))
+        );
+        assert_eq!(
+            fs::metadata(paths.vector_segment(0)).unwrap().len(),
+            (SEGMENT_HEADER_BYTES as u64).saturating_add(67)
+        );
+    }
+
+    #[test]
+    fn scans_refuse_every_incomplete_trailing_header_and_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"first")
+            .unwrap();
+        let complete = fs::read(paths.vector_segment(0)).unwrap();
+        let mut trailing = vec![2; FRAME_NONCE_BYTES];
+        trailing.extend_from_slice(&3u32.to_le_bytes());
+        trailing.extend_from_slice(b"tag");
+        for kept in 1..trailing.len() {
+            let mut bytes = complete.clone();
+            bytes.extend_from_slice(&trailing[..kept]);
+            fs::write(paths.vector_segment(0), &bytes).unwrap();
+            let (claimed, available) = if kept < FRAME_HEADER_BYTES {
+                (0, kept)
+            } else {
+                (3, kept.saturating_sub(FRAME_HEADER_BYTES))
+            };
+            let expected = FrameError::FramingTruncated {
+                offset: SEGMENT_HEADER_BYTES.saturating_add(33),
+                claimed,
+                available,
+            };
+            match segment.read_all() {
+                Err(SegmentError::Frame(found)) => assert_eq!(found, expected),
+                other => panic!("expected truncated scan at {kept}, found {other:?}"),
+            }
+            match VectorSegment::open(&paths, SPACE, 0) {
+                Err(SegmentError::Frame(found)) => assert_eq!(found, expected),
+                other => panic!("expected truncated open at {kept}, found {other:?}"),
+            }
+            assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn invalid_offsets_and_external_length_changes_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        for offset in 0..SEGMENT_HEADER_BYTES as u64 {
+            assert!(matches!(segment.read_at(offset),
+                Err(SegmentError::OffsetBeforeFrames { offset: found, first_frame })
+                if found == offset && first_frame == SEGMENT_HEADER_BYTES));
+        }
+        for offset in [
+            SEGMENT_HEADER_BYTES as u64,
+            (SEGMENT_HEADER_BYTES as u64).saturating_add(1),
+            u64::MAX,
+        ] {
+            match segment.read_at(offset) {
+                Err(SegmentError::Frame(FrameError::FramingTruncated {
+                    claimed,
+                    available,
+                    ..
+                })) => {
+                    assert_eq!((claimed, available), (0, 0));
+                }
+                Err(SegmentError::SegmentTooLarge { bytes }) => assert_eq!(bytes, offset),
+                other => panic!("expected invalid offset refusal, found {other:?}"),
+            }
+        }
+        fs::write(paths.vector_segment(0), b"partial").unwrap();
+        assert!(
+            matches!(segment.append_sealed(&[0; FRAME_NONCE_BYTES], b"sealed"),
+            Err(SegmentError::SegmentLengthChanged { found: 7, recorded, .. })
+            if recorded == SEGMENT_HEADER_BYTES as u64)
+        );
+        assert_eq!(fs::read(paths.vector_segment(0)).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn tip_publication_syncs_before_rename_and_syncs_directory_afterward() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let old = Tip {
+            frames: 2,
+            rows: 19,
+        };
+        let new = Tip {
+            frames: 3,
+            rows: 25,
+        };
+        write_tip(&paths, old).unwrap();
+        let mut old_reader = File::open(paths.tip()).unwrap();
+        let mut sync_calls = 0;
+        write_tip_with_sync(&paths, new, |file| {
+            match sync_calls {
+                0 => {
+                    assert!(file.metadata()?.is_file());
+                    assert_eq!(file.metadata()?.len(), TIP_BYTES as u64);
+                    assert_eq!(read_tip(&paths).unwrap(), old);
+                }
+                1 => {
+                    assert!(file.metadata()?.is_dir());
+                    assert_eq!(read_tip(&paths).unwrap(), new);
+                }
+                _ => panic!("unexpected additional publication sync"),
+            }
+            file.sync_all()?;
+            sync_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sync_calls, 2);
+        let mut old_bytes = Vec::new();
+        old_reader.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, old.to_bytes());
+        assert_eq!(fs::read(paths.tip()).unwrap(), new.to_bytes());
+        assert_eq!(read_tip(&paths).unwrap(), new);
+        assert_eq!(fs::read_dir(paths.root()).unwrap().count(), 1);
+        assert!(!paths.vectors().exists());
+    }
+
+    #[test]
+    fn failed_staging_sync_preserves_the_previous_whole_tip() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let old = Tip { frames: 1, rows: 7 };
+        write_tip(&paths, old).unwrap();
+        let result = write_tip_with_sync(
+            &paths,
+            Tip {
+                frames: 2,
+                rows: 12,
+            },
+            |_| Err(io::Error::other("tip sync refused")),
+        );
+        match result {
+            Err(SegmentError::Io(error)) => assert_eq!(error.to_string(), "tip sync refused"),
+            other => panic!("expected tip sync refusal, found {other:?}"),
+        }
+        assert_eq!(read_tip(&paths).unwrap(), old);
+        assert_eq!(fs::read_dir(paths.root()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn readers_observe_only_whole_tips_during_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let old = Tip {
+            frames: 0x1111_1111_1111_1111,
+            rows: 0x2222_2222_2222_2222,
+        };
+        let new = Tip {
+            frames: 0x3333_3333_3333_3333,
+            rows: 0x4444_4444_4444_4444,
+        };
+        write_tip(&paths, old).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                start.wait();
+                for _ in 0..512 {
+                    let observed = read_tip(&paths).unwrap();
+                    assert!(observed == old || observed == new, "torn tip: {observed:?}");
+                }
+            });
+            start.wait();
+            for _ in 0..16 {
+                write_tip(&paths, new).unwrap();
+                write_tip(&paths, old).unwrap();
+            }
+            reader.join().unwrap();
+        });
+        assert_eq!(read_tip(&paths).unwrap(), old);
+    }
+
+    #[test]
+    fn present_tips_with_wrong_lengths_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        fs::create_dir_all(paths.root()).unwrap();
+        for found in [0, 1, 15, 17, 32] {
+            fs::write(paths.tip(), vec![0; found]).unwrap();
+            assert!(matches!(read_tip(&paths),
+                Err(SegmentError::InvalidTipLength { found: actual, needed: TIP_BYTES })
+                if actual == found as u64));
+        }
+        fs::remove_file(paths.tip()).unwrap();
+        fs::create_dir(paths.tip()).unwrap();
+        assert!(read_tip(&paths).is_err());
+    }
+}

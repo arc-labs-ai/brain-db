@@ -1712,9 +1712,8 @@ fn a_space_beyond_the_node_budget_evicts_nobody() {
 #[test]
 fn the_least_recently_queried_space_is_the_one_evicted() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let spaces: Vec<SpaceId> = (0..=super::SPACE_HNSW_MAX_SPACES)
-        .map(|_| SpaceId::new())
-        .collect();
+    let max_spaces = super::space_hnsw_max_spaces();
+    let spaces: Vec<SpaceId> = (0..=max_spaces).map(|_| SpaceId::new()).collect();
     for (n, space) in spaces.iter().enumerate() {
         plant_space_memory(&metadata, n as u64 + 1, *space, 1, graded(n + 1), false);
         register_space(&metadata, *space, super::SPACE_BRUTEFORCE_MAX + 1);
@@ -1723,18 +1722,14 @@ fn the_least_recently_queried_space_is_the_one_evicted() {
 
     // Fill the cache, then query every space but the first again, so the
     // first is the one that went longest without a query.
-    for space in &spaces[..super::SPACE_HNSW_MAX_SPACES] {
+    for space in &spaces[..max_spaces] {
         retrieve_space(&retriever, &space_config(*space), graded(0));
     }
-    for space in &spaces[1..super::SPACE_HNSW_MAX_SPACES] {
+    for space in &spaces[1..max_spaces] {
         retrieve_space(&retriever, &space_config(*space), graded(0));
     }
     // The extra space needs a slot.
-    retrieve_space(
-        &retriever,
-        &space_config(spaces[super::SPACE_HNSW_MAX_SPACES]),
-        graded(0),
-    );
+    retrieve_space(&retriever, &space_config(spaces[max_spaces]), graded(0));
 
     assert_eq!(
         retriever.space_graph_nodes(ns(), spaces[0].into()),
@@ -2602,10 +2597,250 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
     );
 }
 
-/// The knowledge space may hold more than `top_k` stronger matches. The cut
-/// still keeps the caller's own answer, because the lane order is the
-/// precedence and the later rank-own-space-first pass can only reorder what
-/// survived.
+fn space_lane_hit(slot: u64, score: f32) -> RankedItem {
+    RankedItem {
+        id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
+        rank: 0,
+        score,
+        snippet: None,
+    }
+}
+
+#[test]
+fn stronger_later_lane_hits_survive_a_full_first_lane() {
+    let own = vec![
+        space_lane_hit(1, 0.20),
+        space_lane_hit(2, 0.40),
+        space_lane_hit(3, 0.10),
+        space_lane_hit(4, 0.30),
+    ];
+    let knowledge = vec![
+        space_lane_hit(10, 0.90),
+        space_lane_hit(11, 1.00),
+        space_lane_hit(12, 0.80),
+    ];
+
+    let merged = super::merge_space_lanes(vec![own, knowledge], 3);
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        vec![
+            space_lane_hit(11, 1.00).id,
+            space_lane_hit(10, 0.90).id,
+            space_lane_hit(2, 0.40).id,
+        ],
+        "the later lane keeps its best hit and wins the shared slot by score",
+    );
+}
+
+#[test]
+fn each_space_lane_keeps_its_floor_against_stronger_later_hits() {
+    let own = vec![
+        space_lane_hit(1, 0.20),
+        space_lane_hit(2, 0.40),
+        space_lane_hit(3, 0.10),
+        space_lane_hit(4, 0.30),
+    ];
+    let knowledge = (10..17).map(|slot| space_lane_hit(slot, 0.90)).collect();
+
+    let merged = super::merge_space_lanes(vec![own, knowledge], 6);
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [10, 11, 12, 2, 4, 1]
+            .map(|slot| space_lane_hit(slot, 0.0).id)
+            .to_vec(),
+        "each lane keeps its three best hits",
+    );
+}
+
+#[test]
+fn underfilled_space_lane_returns_its_unused_share_to_the_score_pool() {
+    let sparse = vec![space_lane_hit(1, 0.10)];
+    let second = vec![
+        space_lane_hit(10, 0.60),
+        space_lane_hit(11, 0.90),
+        space_lane_hit(12, 0.50),
+        space_lane_hit(13, 0.80),
+        space_lane_hit(14, 0.40),
+    ];
+    let third = vec![
+        space_lane_hit(20, 0.70),
+        space_lane_hit(21, 0.30),
+        space_lane_hit(22, 0.20),
+    ];
+
+    let merged = super::merge_space_lanes(vec![sparse, second, third], 7);
+
+    assert_eq!(merged.len(), 7);
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [11, 13, 20, 10, 12, 21, 1]
+            .map(|slot| space_lane_hit(slot, 0.0).id)
+            .to_vec(),
+        "the unused reservation and division remainder go to the best remaining scores",
+    );
+}
+
+#[test]
+fn space_lane_deduplication_keeps_the_best_score_and_first_lane_reservation() {
+    let own = vec![
+        space_lane_hit(1, 0.10),
+        space_lane_hit(2, 0.20),
+        space_lane_hit(3, 0.30),
+    ];
+    let knowledge = vec![
+        space_lane_hit(1, 0.95),
+        space_lane_hit(1, 0.40),
+        space_lane_hit(10, 0.90),
+        space_lane_hit(11, 0.80),
+        space_lane_hit(12, 0.70),
+    ];
+
+    let merged = super::merge_space_lanes(vec![own, knowledge], 4);
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [1, 10, 11, 3]
+            .map(|slot| space_lane_hit(slot, 0.0).id)
+            .to_vec(),
+    );
+    assert_eq!(merged[0].score, 0.95);
+    assert_eq!(
+        merged
+            .iter()
+            .filter(|item| item.id == space_lane_hit(1, 0.0).id)
+            .count(),
+        1,
+    );
+    assert!(merged.windows(2).all(|w| w[0].score >= w[1].score));
+    assert_eq!(
+        merged.iter().map(|item| item.rank).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4],
+    );
+}
+
+#[test]
+fn a_single_space_lane_preserves_its_order_ranks_and_payloads_when_truncated() {
+    let mut direct = space_lane_hit(1, 0.20);
+    direct.rank = 7;
+    direct.snippet = Some("direct answer".to_owned());
+    let mut bridge = space_lane_hit(2, 0.90);
+    bridge.rank = 9;
+    bridge.snippet = Some("question bridge".to_owned());
+
+    let merged = super::merge_space_lanes(vec![vec![direct, bridge, space_lane_hit(3, 1.00)]], 2);
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        vec![space_lane_hit(1, 0.0).id, space_lane_hit(2, 0.0).id],
+    );
+    assert_eq!(
+        merged.iter().map(|item| item.score).collect::<Vec<_>>(),
+        vec![0.20, 0.90],
+    );
+    assert_eq!(
+        merged.iter().map(|item| item.rank).collect::<Vec<_>>(),
+        vec![7, 9],
+    );
+    assert_eq!(merged[0].snippet.as_deref(), Some("direct answer"));
+    assert_eq!(merged[1].snippet.as_deref(), Some("question bridge"));
+}
+
+#[test]
+fn a_zero_space_lane_budget_returns_no_hits() {
+    for lanes in [
+        Vec::new(),
+        vec![vec![space_lane_hit(1, 0.20)]],
+        vec![vec![space_lane_hit(1, 0.20)], vec![space_lane_hit(2, 0.90)]],
+    ] {
+        assert!(super::merge_space_lanes(lanes, 0).is_empty());
+    }
+}
+
+#[test]
+fn more_space_lanes_than_slots_spend_the_budget_by_score() {
+    let merged = super::merge_space_lanes(
+        vec![
+            vec![space_lane_hit(1, 0.10)],
+            vec![space_lane_hit(2, 0.80)],
+            vec![space_lane_hit(3, 0.90)],
+        ],
+        2,
+    );
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        vec![space_lane_hit(3, 0.90).id, space_lane_hit(2, 0.80).id],
+    );
+}
+
+#[test]
+fn empty_space_lanes_return_their_reservations_to_nonempty_lanes() {
+    let merged = super::merge_space_lanes(
+        vec![
+            Vec::new(),
+            vec![space_lane_hit(1, 0.20), space_lane_hit(2, 0.10)],
+            Vec::new(),
+            vec![space_lane_hit(3, 0.90), space_lane_hit(4, 0.80)],
+        ],
+        4,
+    );
+
+    assert_eq!(merged.len(), 4);
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [3, 4, 1, 2]
+            .map(|slot| space_lane_hit(slot, 0.0).id)
+            .to_vec(),
+    );
+    assert!(super::merge_space_lanes(vec![Vec::new(), Vec::new()], 4).is_empty());
+    assert!(super::merge_space_lanes(Vec::new(), 4).is_empty());
+}
+
+#[test]
+fn equal_space_lane_scores_keep_first_seen_lane_and_hit_order() {
+    for top_k in [1, 3] {
+        let merged = super::merge_space_lanes(
+            vec![
+                vec![space_lane_hit(3, 0.50), space_lane_hit(1, 0.50)],
+                vec![space_lane_hit(4, 0.50), space_lane_hit(2, 0.50)],
+            ],
+            top_k,
+        );
+        let expected = if top_k == 1 { vec![3] } else { vec![3, 1, 4] };
+
+        assert_eq!(
+            merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|slot| space_lane_hit(slot, 0.0).id)
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn deduplicated_space_lane_score_ties_keep_first_seen_order() {
+    let own = vec![space_lane_hit(3, 0.20), space_lane_hit(1, 0.50)];
+    let knowledge = vec![
+        space_lane_hit(4, 0.50),
+        space_lane_hit(3, 0.50),
+        space_lane_hit(2, 0.50),
+    ];
+
+    let merged = super::merge_space_lanes(vec![own, knowledge], 3);
+
+    assert_eq!(
+        merged.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [3, 1, 4].map(|slot| space_lane_hit(slot, 0.0).id).to_vec(),
+        "a raised duplicate score must retain the id's first-seen lane and hit order",
+    );
+    assert!(merged.iter().all(|item| item.score == 0.50));
+}
+
+/// The caller's own space retains its reserved share even when every
+/// knowledge-space match has a higher score.
 #[test]
 fn a_stronger_knowledge_lane_cannot_push_the_own_space_answer_out_of_the_cut() {
     let hit = |slot: u64, score: f32| RankedItem {
@@ -2726,5 +2961,107 @@ fn a_corpus_with_no_hits_leaves_the_other_untouched() {
     assert_eq!(
         merged.iter().map(|i| i.rank).collect::<Vec<_>>(),
         vec![1, 2, 3]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The per-space graph budget.
+//
+// `install_space_graph_budget` writes a process-wide `OnceLock`, so a test
+// that installs a budget fixes it for every other test in the binary. These
+// tests therefore exercise only the derivations, against the fallback budget
+// in force when nothing has installed one.
+// ---------------------------------------------------------------------------
+
+/// A cap of zero spaces refuses every graph and hands every tenant to the
+/// shared walk, so the cap is at least one whatever the budget is. Any
+/// budget `install_space_graph_budget` accepts is raised to
+/// `SPACE_HNSW_MIN_BUDGET_BYTES`, and that minimum alone derives a cap of
+/// one without the clamp doing the work.
+#[test]
+fn the_space_graph_cap_is_never_zero() {
+    assert!(
+        super::space_hnsw_max_spaces() >= 1,
+        "a zero cap refuses every per-space graph",
+    );
+
+    let smallest_nodes = super::SPACE_HNSW_MIN_BUDGET_BYTES / super::SPACE_HNSW_BYTES_PER_NODE;
+    assert!(
+        smallest_nodes / (super::SPACE_BRUTEFORCE_MAX as usize + 1) >= 1,
+        "the smallest accepted budget must hold one space's worth of nodes \
+         before the floor is applied",
+    );
+}
+
+/// The cap never promises more nodes than the budget holds. The admission
+/// path checks both — a space count and a node total — and a cap derived
+/// loosely would admit a last graph the node ceiling then refuses, leaving a
+/// slot that nothing can ever fill.
+#[test]
+fn the_space_cap_never_promises_more_nodes_than_the_budget_holds() {
+    let max_spaces = super::space_hnsw_max_spaces();
+    let max_nodes = super::space_hnsw_max_nodes();
+    let per_space = super::SPACE_BRUTEFORCE_MAX as usize + 1;
+
+    assert!(
+        max_spaces * per_space <= max_nodes,
+        "{max_spaces} spaces of {per_space} nodes exceeds the {max_nodes}-node budget",
+    );
+    // And the cap is the largest count that fits: one more would not.
+    assert!(
+        (max_spaces + 1) * per_space > max_nodes,
+        "the cap leaves a whole space's worth of budget unused",
+    );
+}
+
+/// A space reaches the graph cache only above `SPACE_BRUTEFORCE_MAX` — at or
+/// below it a query scans the space exactly. The smallest budget a shard
+/// runs with therefore holds at least one space that is actually eligible.
+#[test]
+fn the_smallest_budget_holds_one_eligible_space() {
+    let smallest_nodes = super::SPACE_HNSW_MIN_BUDGET_BYTES / super::SPACE_HNSW_BYTES_PER_NODE;
+    assert!(
+        smallest_nodes > super::SPACE_BRUTEFORCE_MAX as usize,
+        "a budget below the brute-force threshold holds no space that needs a graph",
+    );
+    assert_eq!(
+        smallest_nodes,
+        super::SPACE_BRUTEFORCE_MAX as usize + 1,
+        "the minimum is exactly one eligible space and no more",
+    );
+}
+
+/// The numbers the fallback budget derives. A change to `VECTOR_DIM`, to the
+/// per-node edge allowance or to the budget itself resizes the per-space
+/// graph cache, which this records rather than letting it move silently.
+#[test]
+fn the_fallback_budget_derives_the_shipped_ceilings() {
+    assert_eq!(super::SPACE_HNSW_BUDGET_FALLBACK_BYTES, 512 * 1024 * 1024);
+    assert_eq!(super::SPACE_HNSW_BYTES_PER_NODE, VECTOR_DIM * 4 + 1024);
+    assert_eq!(super::SPACE_HNSW_BYTES_PER_NODE, 5_120);
+    assert_eq!(super::SPACE_BRUTEFORCE_MAX, 20_000);
+
+    assert_eq!(
+        super::space_hnsw_budget_bytes(),
+        super::SPACE_HNSW_BUDGET_FALLBACK_BYTES,
+        "no test may install a budget: the fallback is what this binary runs",
+    );
+    assert_eq!(super::space_hnsw_max_nodes(), 104_857);
+    assert_eq!(super::space_hnsw_max_spaces(), 5);
+    assert_eq!(super::SPACE_HNSW_MIN_BUDGET_BYTES, 102_405_120);
+}
+
+/// The resident nodes the graphs may hold stay inside the bytes the budget
+/// named: the node ceiling times what a node costs never exceeds it.
+#[test]
+fn the_node_ceiling_stays_inside_the_budget() {
+    let max_nodes = super::space_hnsw_max_nodes();
+    assert!(
+        max_nodes * super::SPACE_HNSW_BYTES_PER_NODE <= super::space_hnsw_budget_bytes(),
+        "the node ceiling spends more than the budget",
+    );
+    assert!(
+        (max_nodes + 1) * super::SPACE_HNSW_BYTES_PER_NODE > super::space_hnsw_budget_bytes(),
+        "the node ceiling leaves a whole node's budget unused",
     );
 }

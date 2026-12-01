@@ -26,7 +26,10 @@
 )]
 #![forbid(unsafe_code)]
 
+pub mod adjacency;
+pub mod codes;
 pub mod entity_hnsw;
+pub mod graph_frontier;
 pub mod graph_retriever;
 pub mod hnsw;
 pub mod hype_hnsw;

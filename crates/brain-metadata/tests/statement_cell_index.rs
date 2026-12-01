@@ -18,6 +18,7 @@ use brain_metadata::statement::{
     cell_index_resubject, statement_cell_read, statement_create, statement_list_accessed,
     statement_tombstone, ListIndex, StatementListFilter,
 };
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{cell_index_bounds, STATEMENTS_BY_CELL_TABLE};
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use redb::{ReadableDatabase, ReadableTable};
@@ -70,10 +71,38 @@ fn claim(
     valid: (Option<u64>, Option<u64>),
 ) -> StatementId {
     let id = StatementId::new();
+    let wtxn = db.begin_write().unwrap();
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope().namespace(),
+        scope().space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        &wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     // `confidence_milli = 0` marks "no per-evidence metadata", which keeps
     // the explicit confidence from being recomputed by noisy-OR.
     let evidence = EvidenceEntry {
-        memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory_id: memory,
         writer: brain_core::WriterIdentity::from_key_id(1),
         confidence_milli: 0,
         timestamp_unix_nanos: 0,
@@ -96,7 +125,6 @@ fn claim(
     );
     stmt.valid_from_unix_nanos = valid.0;
     stmt.valid_to_unix_nanos = valid.1;
-    let wtxn = db.begin_write().unwrap();
     let written =
         statement_create(&wtxn, scope(), SessionId::DEFAULT, &stmt, T0).expect("create claim");
     wtxn.commit().unwrap();

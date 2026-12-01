@@ -23,6 +23,7 @@ use brain_metadata::schema::predicate::predicate_intern;
 use brain_metadata::statement::{
     statement_create, statement_get, statement_retract, statement_tombstone,
 };
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_workers::workers::statement_reclaim::StatementReclaimWorker;
@@ -154,15 +155,49 @@ fn intern_predicate(metadata: &SharedMetadataDb, name: &str, created: u64) -> Pr
     id
 }
 
+/// Evidence is resident in the same scope as every statement citing it.
+fn seed_evidence_memory(wtxn: &redb::WriteTransaction, created: u64) -> MemoryId {
+    let id = MemoryId::pack(0, 1, 1);
+    let scope = __ts();
+    let row = MemoryMetadata::new_active(
+        id,
+        scope.namespace(),
+        scope.space(),
+        brain_core::SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        16,
+        created,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&id.to_be_bytes(), row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    id
+}
+
 fn seed_statement(
     metadata: &SharedMetadataDb,
     predicate: PredicateId,
     subject: EntityId,
     created: u64,
 ) -> StatementId {
+    let wtxn = metadata.write_txn().unwrap();
     let id = StatementId::new();
     let entries = vec![EvidenceEntry::from_parts(
-        MemoryId::pack(0, 1, 1),
+        seed_evidence_memory(&wtxn, created),
         brain_core::WriterIdentity::from_key_id(1),
         0.9,
         created,
@@ -185,7 +220,6 @@ fn seed_statement(
         1,
     );
     s.confidence = conf;
-    let wtxn = metadata.write_txn().unwrap();
     statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, created).unwrap();
     wtxn.commit().unwrap();
     id

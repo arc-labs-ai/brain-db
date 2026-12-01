@@ -38,17 +38,25 @@ use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{ConsolidatePayload, ReclaimPayload};
 use redb::ReadableTable;
 
+use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
+use crate::registry::decrement_space_memory_count;
+use crate::statement::evidence::{
+    read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
+};
 use crate::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
-use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
+use crate::tables::forget_undo::{
+    forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
+};
 use crate::tables::memory::{
     flags, memory_kind_to_u8, memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
     MEMORIES_TABLE,
 };
 use crate::tables::memory_payload;
 use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
+use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
-use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 use crate::tables::text::TEXTS_TABLE;
 
 use super::memory::copy_sealed_into;
@@ -57,6 +65,8 @@ use super::transient;
 impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
     /// The row removal and retirement commit together; repeated application is safe.
+    /// Citing statements end in the state the FORGET cascade would leave them in,
+    /// regardless of which runs first.
     pub fn apply_reclaim(&self, lsn: u64, p: &ReclaimPayload) -> Result<(), MetadataSinkError> {
         p.validate()
             .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
@@ -80,14 +90,26 @@ impl MetadataDb {
             if let Some((namespace_id, space_id_bytes)) = scope {
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
+                decrement_space_memory_count(&wtxn, namespace_id, space_id_bytes)
+                    .map_err(transient)?;
 
-                strip_evidence_rows(&wtxn, namespace_id, space_id_bytes, p.memory_id)?;
+                strip_evidence_rows(
+                    &wtxn,
+                    namespace_id,
+                    space_id_bytes,
+                    p.memory_id,
+                    p.at_unix_nanos,
+                )?;
+                strip_undo_rows(
+                    &wtxn,
+                    RowScope::from_bytes(namespace_id, space_id_bytes),
+                    p.memory_id,
+                )?;
             }
             // By-id cleanup is safe even if a prior apply already removed the row.
             memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
             memory_payload::remove_vector(&wtxn, p.memory_id).map_err(transient)?;
             purge_adjacent_edges(&wtxn, p.memory_id)?;
-            strip_undo_rows(&wtxn, p.memory_id)?;
             {
                 let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
                 texts.remove(&key).map_err(transient)?;
@@ -282,24 +304,64 @@ fn purge_adjacent_edges(
     Ok(())
 }
 
-/// Remove every residual evidence-index entry owned by the reclaimed memory.
+/// Citing statements end in the state the FORGET cascade would leave them in,
+/// regardless of which runs first: surviving evidence determines confidence,
+/// exhausted evidence tombstones the claim, and the evidence index agrees.
 fn strip_evidence_rows(
     wtxn: &redb::WriteTransaction,
     namespace_id: u32,
     space_id_bytes: [u8; 16],
     id: MemoryId,
+    at_unix_nanos: u64,
 ) -> Result<(), MetadataSinkError> {
     let key = id.to_be_bytes();
     let lo = (namespace_id, space_id_bytes, key, [0u8; 16]);
     let hi = (namespace_id, space_id_bytes, key, [0xFFu8; 16]);
+    let victims: Vec<[u8; 16]> = {
+        let evidence = wtxn
+            .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+            .map_err(transient)?;
+        evidence
+            .range(lo..=hi)
+            .map_err(transient)?
+            .map(|entry| entry.map(|(key, _)| key.value().3).map_err(transient))
+            .collect::<Result<_, _>>()?
+    };
+    let mut evidence_effects = Vec::new();
+    {
+        let mut statements = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
+        for statement_id in &victims {
+            let row = statements
+                .get(statement_id)
+                .map_err(transient)?
+                .map(|row| row.value());
+            if let Some(mut row) = row {
+                if row.scope() != RowScope::from_bytes(namespace_id, space_id_bytes) {
+                    return Err(MetadataSinkError::Corruption(
+                        "reclaimed memory's evidence index names a statement in another scope"
+                            .into(),
+                    ));
+                }
+                if remove_evidence_memory(wtxn, &mut row, id).map_err(transient)? {
+                    let surviving =
+                        read_statement_evidence_entries_w(wtxn, &row).map_err(transient)?;
+                    evidence_effects.push(rescore_after_evidence_removal(
+                        &mut row,
+                        &surviving,
+                        at_unix_nanos,
+                        DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+                    ));
+                    statements.insert(statement_id, &row).map_err(transient)?;
+                }
+            }
+        }
+    }
+    for effects in evidence_effects {
+        let _ = effects.finish(wtxn).map_err(transient)?;
+    }
     let mut evidence = wtxn
         .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
         .map_err(transient)?;
-    let victims: Vec<[u8; 16]> = evidence
-        .range(lo..=hi)
-        .map_err(transient)?
-        .map(|entry| entry.map(|(key, _)| key.value().3).map_err(transient))
-        .collect::<Result<_, _>>()?;
     for statement in victims {
         evidence
             .remove(&(namespace_id, space_id_bytes, key, statement))
@@ -311,28 +373,54 @@ fn strip_evidence_rows(
 /// Reclamation is the only reaping site for the undo journal: past grace,
 /// a soft FORGET is irreversible, and the dropped-entry columns these rows
 /// carry are writer-identity residue.
-fn strip_undo_rows(wtxn: &redb::WriteTransaction, id: MemoryId) -> Result<(), MetadataSinkError> {
+fn strip_undo_rows(
+    wtxn: &redb::WriteTransaction,
+    scope: RowScope,
+    id: MemoryId,
+) -> Result<(), MetadataSinkError> {
     let key = id.to_be_bytes();
     let mut undo = wtxn.open_table(FORGET_UNDO_LOG_TABLE).map_err(transient)?;
+    let (lo, hi) = forget_undo_memory_bounds(scope, key);
     let victims: Vec<[u8; 16]> = undo
-        .range((key, [0u8; 16])..=(key, [0xFFu8; 16]))
+        .range(lo..=hi)
         .map_err(transient)?
-        .map(|entry| entry.map(|(key, _)| key.value().1).map_err(transient))
+        .map(|entry| entry.map(|(key, _)| key.value().3).map_err(transient))
         .collect::<Result<_, _>>()?;
     for dependent in victims {
-        undo.remove(&(key, dependent)).map_err(transient)?;
+        undo.remove(&forget_undo_key(scope, key, dependent))
+            .map_err(transient)?;
     }
     Ok(())
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    mod resident_memory {
+        use crate as metadata;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/resident_memory.rs"
+        ));
+    }
+
     use super::*;
+    use crate::schema::predicate::predicate_intern_or_get;
+    use crate::statement::{pack_evidence_entries, read_evidence_ids, statement_create};
     use crate::tables::edge::{derived_by, origin, EdgeData};
     use crate::tables::forget_undo::{outcome, record_kind, ForgetUndoRecord};
     use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-    use brain_core::{EdgeKind, NamespaceId, RequestId, SpaceId};
+    use crate::tables::statement::{
+        confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
+        StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    };
+    use crate::DeclScope;
+    use brain_core::{
+        aggregate_confidence, ConfidenceConfig, EdgeKind, EvidenceEntry, ExtractorId, NamespaceId,
+        Polarity, RequestId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
+        StatementValue, SubjectRef, TombstoneReason, TrustTier, WriterChannel, WriterIdentity,
+        INLINE_EVIDENCE_CAP,
+    };
     use brain_storage::recovery::MetadataSink;
     use brain_storage::wal::payload::{
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, WalPayload,
@@ -435,15 +523,364 @@ mod tests {
     fn reclaim(db: &MetadataDb, lsn: u64, id: MemoryId) {
         db.apply(
             lsn,
-            TS + lsn,
+            TS + lsn + 1_000_000_000,
             &WalPayload::Reclaim(ReclaimPayload {
                 slot_id: id.slot(),
                 old_version: id.version(),
                 new_version: id.version() + 1,
                 memory_id: id,
+                at_unix_nanos: TS + lsn,
             }),
         )
         .unwrap();
+    }
+
+    fn seed_evidence_claim(db: &MetadataDb, entries: Vec<EvidenceEntry>) -> StatementMetadata {
+        let scope = RowScope::from_bytes(1, aid(1).into());
+        let subject = mid(1_000, 1);
+        let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(&wtxn, scope, subject).unwrap();
+        for entry in &entries {
+            resident_memory::write_memory(&wtxn, scope, entry.memory_id).unwrap();
+        }
+        let predicate =
+            predicate_intern_or_get(&wtxn, DeclScope::base("test"), "claim", 0, TS).unwrap();
+        let evidence = pack_evidence_entries(&wtxn, scope, entries, TS).unwrap();
+        let claim = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Memory(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text("retained claim".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            evidence,
+            ExtractorId::from(1),
+            TS,
+            1,
+        );
+        assert_eq!(
+            statement_create(&wtxn, scope, SessionId::DEFAULT, &claim, TS).unwrap(),
+            claim.id,
+        );
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        let row = statements.get(&claim.id.to_bytes()).unwrap().unwrap();
+        row.value()
+    }
+
+    fn evidence_entries(entry_count: u16) -> Vec<EvidenceEntry> {
+        (0..entry_count)
+            .map(|i| {
+                EvidenceEntry::from_parts(
+                    mid(u64::from(i) + 1, 1),
+                    WriterIdentity::from_key_id(u64::from(i) + 1),
+                    0.7,
+                    TS + u64::from(i),
+                    ExtractorId::from(u32::from(i)),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_reclaimed_evidence(entry_count: u16) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let entries = evidence_entries(entry_count);
+        let victim = entries[0].memory_id;
+        let original = seed_evidence_claim(&db, entries.clone());
+        let single_source = seed_evidence_claim(&db, vec![entries[0]]);
+        assert_eq!(
+            original.evidence_overflow_id_bytes.is_some(),
+            usize::from(entry_count) > INLINE_EVIDENCE_CAP,
+        );
+
+        reclaim(&db, 1, victim);
+
+        let after_first = {
+            let rtxn = db.read_txn().unwrap();
+            let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let overflow = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+            let mut rows = Vec::new();
+            let mut expected_index = BTreeSet::new();
+            let mut expected_predicate_index = BTreeSet::new();
+            for mut before in [original.clone(), single_source] {
+                let row = statements
+                    .get(&before.statement_id_bytes)
+                    .unwrap()
+                    .unwrap()
+                    .value();
+                let claim = statement_from_metadata(&row).unwrap();
+                let ids = read_evidence_ids(&rtxn, row.scope(), &claim.evidence).unwrap();
+                let expected: Vec<_> = if row.statement_id_bytes == original.statement_id_bytes {
+                    entries[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    ids,
+                    expected
+                        .iter()
+                        .map(|entry| entry.memory_id)
+                        .collect::<Vec<_>>(),
+                );
+                let stored_entries = match row.evidence_overflow_id_bytes {
+                    Some(id) => {
+                        assert!(row.evidence_inline.is_empty());
+                        assert_ne!(Some(id), before.evidence_overflow_id_bytes);
+                        overflow
+                            .get(&evidence_overflow_key(row.scope(), id))
+                            .unwrap()
+                            .unwrap()
+                            .value()
+                            .to_entries()
+                    }
+                    None => row
+                        .evidence_inline
+                        .iter()
+                        .map(EvidenceEntryRow::to_entry)
+                        .collect(),
+                };
+                assert_eq!(stored_entries, expected);
+                assert_eq!(
+                    row.evidence_overflow_id_bytes.is_some(),
+                    expected.len() > INLINE_EVIDENCE_CAP,
+                );
+                if let Some(id) = before.evidence_overflow_id_bytes {
+                    assert!(overflow
+                        .get(&evidence_overflow_key(before.scope(), id))
+                        .unwrap()
+                        .is_none());
+                }
+                for id in ids {
+                    expected_index.insert((
+                        row.namespace_id,
+                        row.space_id_bytes,
+                        id.to_be_bytes(),
+                        row.statement_id_bytes,
+                    ));
+                }
+                before.confidence = aggregate_confidence(
+                    &expected,
+                    TS + 1,
+                    StatementKind::from_u8(before.kind),
+                    &ConfidenceConfig::default_v1(),
+                );
+                if expected.is_empty() {
+                    before.tombstoned = 1;
+                    before.tombstoned_at_unix_nanos = Some(TS + 1);
+                    before.tombstone_reason = TombstoneReason::SourceMemoryForgotten.as_u8();
+                    before.record_invalidated_at_unix_nanos = Some(TS + 1);
+                    if before.is_current != 0 {
+                        before.currency = crate::statement::resolve::currency_to_byte(
+                            brain_core::Currency::Unsupported,
+                        );
+                        before.state_since_unix_nanos = TS + 1;
+                    }
+                    before.is_current = 0;
+                } else {
+                    assert!(!row.is_tombstoned());
+                    expected_predicate_index.insert((
+                        row.namespace_id,
+                        row.space_id_bytes,
+                        row.predicate_id,
+                        row.kind,
+                        confidence_bucket(row.confidence),
+                        row.statement_id_bytes,
+                    ));
+                }
+                before.evidence_inline = row.evidence_inline.clone();
+                before.evidence_overflow_id_bytes = row.evidence_overflow_id_bytes;
+                assert_eq!(row, before);
+                rows.push(row);
+            }
+            assert_eq!(statements.len().unwrap(), rows.len() as u64);
+            assert_eq!(
+                overflow.len().unwrap(),
+                u64::from(entries.len() - 1 > INLINE_EVIDENCE_CAP),
+            );
+            let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+            let actual_index: BTreeSet<_> = index
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect();
+            assert_eq!(actual_index, expected_index);
+            let predicate_index = rtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE).unwrap();
+            let actual_predicate_index: BTreeSet<_> = predicate_index
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect();
+            assert_eq!(actual_predicate_index, expected_predicate_index);
+            let lo = (1, aid(1).into(), victim.to_be_bytes(), [0; 16]);
+            let hi = (1, aid(1).into(), victim.to_be_bytes(), [0xFF; 16]);
+            assert_eq!(index.range(lo..=hi).unwrap().count(), 0);
+            rows
+        };
+
+        reclaim(&db, 1, victim);
+
+        let rtxn = db.read_txn().unwrap();
+        let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        for before in after_first {
+            let after = statements
+                .get(&before.statement_id_bytes)
+                .unwrap()
+                .unwrap()
+                .value();
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn reclaim_rescores_inline_evidence_and_tombstones_exhausted_claims() {
+        for count in [1, 3] {
+            assert_reclaimed_evidence(count);
+        }
+    }
+
+    #[test]
+    fn reclaim_releases_overflow_when_remaining_evidence_fits_inline() {
+        assert_reclaimed_evidence(9);
+    }
+
+    #[test]
+    fn reclaim_repacks_overflow_when_remaining_evidence_exceeds_inline_cap() {
+        assert_reclaimed_evidence(10);
+    }
+
+    #[test]
+    fn evidence_removal_is_idempotent_and_removes_every_writer_citing_the_memory() {
+        for count in [3, 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(&dir);
+            let mut entries = evidence_entries(count);
+            let victim = entries[0].memory_id;
+            entries[1].memory_id = victim;
+            let original = seed_evidence_claim(&db, entries.clone());
+            let mut row = original.clone();
+            let wtxn = db.write_txn().unwrap();
+            assert!(!remove_evidence_memory(&wtxn, &mut row, mid(999, 1)).unwrap());
+            assert_eq!(row, original);
+            assert!(remove_evidence_memory(&wtxn, &mut row, victim).unwrap());
+            let after = row.clone();
+            assert!(!remove_evidence_memory(&wtxn, &mut row, victim).unwrap());
+            assert_eq!(row, after);
+            let claim = statement_from_metadata(&row).unwrap();
+            assert_eq!(
+                crate::statement::read_evidence_entries_w(&wtxn, row.scope(), &claim.evidence)
+                    .unwrap(),
+                entries[2..],
+            );
+            if let Some(id) = original.evidence_overflow_id_bytes {
+                assert!(wtxn
+                    .open_table(EVIDENCE_OVERFLOW_TABLE)
+                    .unwrap()
+                    .get(&evidence_overflow_key(row.scope(), id))
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reclaim_replay_uses_stored_time_and_preserves_tombstones_on_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let entries = evidence_entries(1);
+        let victim = entries[0].memory_id;
+        let before = seed_evidence_claim(&db, entries);
+        let payload = WalPayload::Reclaim(ReclaimPayload {
+            slot_id: victim.slot(),
+            old_version: victim.version(),
+            new_version: victim.version() + 1,
+            memory_id: victim,
+            at_unix_nanos: TS + 1,
+        });
+        db.apply(1, TS + 1_000_000_000, &payload).unwrap();
+        let after = {
+            let rtxn = db.read_txn().unwrap();
+            let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+            table
+                .get(&before.statement_id_bytes)
+                .unwrap()
+                .unwrap()
+                .value()
+        };
+        assert!(after.is_tombstoned());
+        assert_eq!(after.tombstoned_at_unix_nanos, Some(TS + 1));
+        assert_eq!(after.state_since_unix_nanos, TS + 1);
+        assert_eq!(after.record_invalidated_at_unix_nanos, Some(TS + 1));
+        assert_eq!(after.confidence, 0.0);
+        db.apply(1, TS + 2_000_000_000, &payload).unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        assert_eq!(
+            table
+                .get(&before.statement_id_bytes)
+                .unwrap()
+                .unwrap()
+                .value(),
+            after,
+        );
+    }
+
+    #[test]
+    fn reclaim_decrements_space_memory_count_once_and_soft_forget_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let enc = sample_encode(1, 1);
+        let victim = enc.memory_id;
+        let mut other = sample_encode(2, 1);
+        other.request_id = rid(2);
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
+        soft_forget(&db, 3, TS + 2, victim, 1);
+        let count = || {
+            crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+                .unwrap()
+                .unwrap()
+                .memory_count
+        };
+        assert_eq!(count(), 2);
+
+        reclaim(&db, 4, victim);
+        assert_eq!(count(), 1);
+        reclaim(&db, 4, victim);
+        assert_eq!(count(), 1);
+        reclaim(&db, 5, mid(2, 1));
+        assert_eq!(count(), 0);
+        reclaim(&db, 5, mid(2, 1));
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn reclaim_without_a_space_row_does_not_create_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let scope = RowScope::from_bytes(1, aid(1).into());
+        let victim = mid(1, 1);
+        let wtxn = db.write_txn().unwrap();
+        resident_memory::write_memory(&wtxn, scope, victim).unwrap();
+        wtxn.commit().unwrap();
+
+        reclaim(&db, 1, victim);
+        reclaim(&db, 1, victim);
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(crate::registry::space_get(&rtxn, 1, aid(1).into())
+            .unwrap()
+            .is_none());
+        assert!(rtxn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(&victim.to_be_bytes())
+            .unwrap()
+            .is_none());
     }
 
     fn edge_key(from: MemoryId, to: MemoryId) -> Vec<u8> {
@@ -507,7 +944,14 @@ mod tests {
         };
         wtxn.open_table(FORGET_UNDO_LOG_TABLE)
             .unwrap()
-            .insert(&(victim.to_be_bytes(), DEPENDENT), &undo)
+            .insert(
+                &forget_undo_key(
+                    RowScope::from_bytes(namespace_id, space_id_bytes),
+                    victim.to_be_bytes(),
+                    DEPENDENT,
+                ),
+                &undo,
+            )
             .unwrap();
         wtxn.commit().unwrap();
     }
@@ -635,7 +1079,11 @@ mod tests {
         assert!(rtxn
             .open_table(FORGET_UNDO_LOG_TABLE)
             .unwrap()
-            .get(&(victim.to_be_bytes(), DEPENDENT))
+            .get(&forget_undo_key(
+                RowScope::from_bytes(namespace_id, space_id_bytes),
+                victim.to_be_bytes(),
+                DEPENDENT
+            ))
             .unwrap()
             .is_none());
         assert!(rtxn
