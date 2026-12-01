@@ -1552,7 +1552,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (space.memory_count, space.tombstone_count, space.rows_scanned()),
+            (
+                space.memory_count,
+                space.tombstone_count,
+                space.rows_scanned()
+            ),
             (0, 1, 1),
         );
         assert_eq!(

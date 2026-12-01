@@ -710,7 +710,12 @@ mod tests {
         seed(&metadata, DOC);
 
         let resp = handle_schema_drop(
-            drop_req(schema_drop_target::PREDICATE, "acme:prefers", false, [9u8; 16]),
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "acme:prefers",
+                false,
+                [9u8; 16],
+            ),
             &ctx,
         )
         .await
@@ -729,7 +734,12 @@ mod tests {
         seed(&metadata, DOC);
 
         let err = handle_schema_drop(
-            drop_req(schema_drop_target::PREDICATE, "brain:prefers", false, [10u8; 16]),
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "brain:prefers",
+                false,
+                [10u8; 16],
+            ),
             &ctx,
         )
         .await
@@ -768,7 +778,12 @@ mod tests {
     #[test]
     fn both_spellings_of_one_name_hash_to_one_request() {
         let bare = drop_req(schema_drop_target::PREDICATE, "prefers", false, [9u8; 16]);
-        let qualified = drop_req(schema_drop_target::PREDICATE, "acme:prefers", false, [9u8; 16]);
+        let qualified = drop_req(
+            schema_drop_target::PREDICATE,
+            "acme:prefers",
+            false,
+            [9u8; 16],
+        );
         let bare_name = normalize_target_name(&bare.namespace, &bare.target_name).unwrap();
         let qualified_name =
             normalize_target_name(&qualified.namespace, &qualified.target_name).unwrap();
