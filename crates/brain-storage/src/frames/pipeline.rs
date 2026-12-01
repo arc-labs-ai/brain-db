@@ -1,15 +1,15 @@
-//! Publish vector frames in arrival order under one space and subject key.
+//! Publish key-homogeneous frames through one segment and one tip per space.
 //!
 //! Publication order is seal → append → fsync → advance and persist the tip.
 //! `VectorSegment::append_sealed` completes the append and fsync before it
-//! returns. Only then may this pipeline publish a tip covering that frame.
+//! returns. Only then may this appender publish a tip covering that frame.
 //! A reader must never prove coverage over bytes a crash could remove.
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use brain_core::VECTOR_DIM;
+use brain_core::{SpaceId, VECTOR_DIM};
 
 use super::format::SEGMENT_HEADER_BYTES;
 use super::segment::{read_tip, write_tip, SegmentError, VectorSegment};
@@ -17,19 +17,94 @@ use super::writer::{FrameKey, FrameWriter, WriterError};
 use super::{Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES};
 use crate::layout::SpacePaths;
 
-/// Seals a frame body for one `FrameKey`.
+/// The destination authenticated with a sealed frame.
+///
+/// `frame_index` is zero-based within `segment`, independent of the space's
+/// total frame count. `class` identifies the payload purpose, such as
+/// `"memory_embedding"`. Opening requires the same segment, index, and class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameBinding<'a> {
+    pub segment: u64,
+    pub frame_index: u64,
+    pub class: &'a str,
+}
+
+impl FrameBinding<'_> {
+    /// Associated data: domain tag, little-endian segment and index, then class.
+    ///
+    /// The two integers have fixed widths; all remaining bytes belong to class.
+    #[must_use]
+    pub fn associated_data(self) -> Vec<u8> {
+        let mut bytes = b"brain:vector-frame:v1\0".to_vec();
+        bytes.extend_from_slice(&self.segment.to_le_bytes());
+        bytes.extend_from_slice(&self.frame_index.to_le_bytes());
+        bytes.extend_from_slice(self.class.as_bytes());
+        bytes
+    }
+}
+
+/// Seals a frame under its key and authenticates its destination and class.
+///
+/// Implementations must use [`FrameBinding::associated_data`] as AEAD
+/// associated data. The key selects the space payload key or subject data key.
 pub trait FrameSealer {
     /// Returns the nonce used and the sealed bytes, including the tag.
     fn seal(
         &self,
         key: FrameKey,
+        binding: FrameBinding<'_>,
         body: &[u8],
     ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError>;
+}
+
+/// Opens a frame only under its sealing key, destination, and payload class.
+pub trait FrameOpener {
+    /// Authenticate [`FrameBinding::associated_data`] before returning plaintext.
+    ///
+    /// A wrong key, destination, class, nonce, or altered seal must be refused.
+    fn open(
+        &self,
+        key: FrameKey,
+        binding: FrameBinding<'_>,
+        nonce: &[u8; FRAME_NONCE_BYTES],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, PipelineError>;
+}
+
+/// Open a frame using its actual segment and zero-based index at `frame_offset`.
+///
+/// Refuses another space or an offset that is not a frame boundary. The opener
+/// authenticates the derived destination and the caller's expected class;
+/// relocating a seal requires opening and resealing it at the new position.
+pub fn open_frame<O: FrameOpener>(
+    segment: &VectorSegment,
+    opener: &O,
+    key: FrameKey,
+    frame_offset: u64,
+    class: &str,
+) -> Result<Vec<u8>, PipelineError> {
+    let header = segment.header();
+    header
+        .accept(*key.space.0.as_bytes())
+        .map_err(SegmentError::from)?;
+    let frame_index = segment.frame_index_at(frame_offset)?;
+    let (nonce, sealed) = segment.read_at(frame_offset)?;
+    opener.open(
+        key,
+        FrameBinding {
+            segment: header.sequence,
+            frame_index,
+            class,
+        },
+        &nonce,
+        &sealed,
+    )
 }
 
 /// Where one row's vector landed, for the pointer table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
+    pub key: FrameKey,
     pub row_id: u128,
     pub segment: u64,
     pub frame_offset: u64,
@@ -51,6 +126,14 @@ pub enum PipelineError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error("open refused for frame key {key:?}: {source}")]
+    Open {
+        key: FrameKey,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("appender for space {expected:?} refuses frame key {found:?}")]
+    ForeignSpace { expected: SpaceId, found: FrameKey },
     #[error("vector segment {} has no canonical sequence name", path.display())]
     InvalidSegmentName { path: PathBuf },
     #[error("vector segment {} is not a regular file", path.display())]
@@ -58,7 +141,10 @@ pub enum PipelineError {
     #[error("{frames} preceding frames plus {segment_frames} segment frames exceed the counter")]
     FrameCountOverflow { frames: u64, segment_frames: u64 },
     /// The published tip names frames missing from the durable segments.
-    #[error("tip publishes {tip_frames} frames but segments contain only {segment_frames}; published frames are missing")]
+    #[error(
+        "tip publishes {tip_frames} frames but segments contain only {segment_frames}; \
+         published frames are missing"
+    )]
     TipFrameCountMismatch {
         tip_frames: u64,
         segment_frames: u64,
@@ -72,49 +158,66 @@ pub enum PipelineError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SegmentSequence(u64);
 
-#[derive(Debug)]
-enum FrameStage {
-    Collecting(Vec<(u128, [f32; VECTOR_DIM])>),
-    Publishing {
-        tip: Tip,
-        placements: Vec<Placement>,
-    },
-}
-
-/// One exclusively owned writer for a space, under a fixed subject key.
+/// One exclusively owned appender for all sealing keys in a space.
 ///
-/// The caller serializes all segment and tip writers for this space, including
-/// other processes, and supplies paths belonging to `key.space`. Staged rows
-/// remain in arrival order. `FrameWriter` produces each frame's body without
-/// taking ownership of the pipeline's staged rows before sealing succeeds.
+/// The caller serializes segment and tip writers across handles and processes,
+/// and supplies paths belonging to `space`. Each key has its own partial frame;
+/// rows under different keys never share a frame. Rows retain arrival order
+/// within each key. Full frames publish immediately; `flush` seals every partial
+/// frame, including short frames, in order of their first staged row.
 ///
-/// The order is seal → append → fsync → advance and persist the tip. A failed
-/// seal preserves staged rows and the tip. A push that would complete a frame
-/// is accepted only after its seal succeeds; retrying a refused push does not
-/// duplicate its row. After a successful append, a failed tip publication
-/// retains the placements, and `flush` retries publication without resealing
-/// or appending. New rows are refused until that publication succeeds.
+/// The tip advances only after a frame is sealed and its append is synced.
+/// A failed seal retains staged rows. A frame-filling push is accepted only
+/// after sealing succeeds, so retrying a seal refusal cannot duplicate its row.
+/// A failed tip publication retains the durable frame's placements; `flush`
+/// retries publication without another seal or append. New pushes are refused
+/// until that publication succeeds. Placements from earlier frames in a failed
+/// flush remain available through the next successful push or flush.
 ///
 /// Appends use the newest segment. No segment rotation policy is imposed.
+///
+/// ```
+/// use brain_core::VECTOR_DIM;
+/// use brain_storage::frames::pipeline::{FrameAppender, FrameSealer, PipelineError};
+/// use brain_storage::frames::writer::FrameKey;
+/// use brain_storage::layout::SpacePaths;
+///
+/// # fn append<S: FrameSealer>(
+/// #     paths: SpacePaths, key: FrameKey, sealer: &S,
+/// # ) -> Result<(), PipelineError> {
+/// let mut appender = FrameAppender::open(paths, key.space, "memory_embedding")?;
+/// appender.push(sealer, key, 42, [0.0; VECTOR_DIM])?;
+/// let placements = appender.flush(sealer)?;
+/// assert_eq!(placements[0].key, key);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
-pub struct FramePipeline {
+pub struct FrameAppender {
     paths: SpacePaths,
     segment: VectorSegment,
-    writer: FrameStage,
-    key: FrameKey,
+    writers: Vec<FrameWriter>,
+    space: SpaceId,
+    class: String,
     tip: Tip,
+    pending_tip: Option<Tip>,
+    placements: Vec<Placement>,
     sequence: SegmentSequence,
 }
 
-impl FramePipeline {
-    /// Open a space's pipeline, resuming the tip and the newest segment.
+impl FrameAppender {
+    /// Open a space's appender for `class`, resuming its tip and newest segment.
     ///
     /// Complete frames beyond the persisted tip are truncated and the affected
     /// files synced before accepting appends. No committed pointer can name an
     /// unpublished frame, so discarding that tail preserves every published row.
     /// The tip's frame and row counts remain unchanged. A tip publishing more
     /// frames than the segments contain is refused as missing durable frames.
-    pub fn open(paths: SpacePaths, key: FrameKey) -> Result<Self, PipelineError> {
+    pub fn open(
+        paths: SpacePaths,
+        space: SpaceId,
+        class: impl Into<String>,
+    ) -> Result<Self, PipelineError> {
         let tip = read_tip(&paths)?;
         let sequences = segment_sequences(&paths)?;
         let sequence = match sequences.last() {
@@ -127,11 +230,11 @@ impl FramePipeline {
             if preceding == sequence {
                 continue;
             }
-            let segment = VectorSegment::open(&paths, key.space, preceding.0)?;
+            let segment = VectorSegment::open(&paths, space, preceding.0)?;
             frames = count_frames(frames, segment.frame_count())?;
             preceding_segments.push((preceding, segment.frame_count()));
         }
-        let mut segment = VectorSegment::open(&paths, key.space, sequence.0)?;
+        let mut segment = VectorSegment::open(&paths, space, sequence.0)?;
         let segment_frames = count_frames(frames, segment.frame_count())?;
         if segment_frames < tip.frames {
             return Err(PipelineError::TipFrameCountMismatch {
@@ -144,7 +247,7 @@ impl FramePipeline {
             for (preceding, frame_count) in preceding_segments {
                 let retained_frames = published_frames.min(frame_count);
                 if retained_frames < frame_count {
-                    let preceding_segment = VectorSegment::open(&paths, key.space, preceding.0)?;
+                    let preceding_segment = VectorSegment::open(&paths, space, preceding.0)?;
                     truncate_unpublished_frames(
                         &paths,
                         preceding,
@@ -155,60 +258,71 @@ impl FramePipeline {
                 published_frames = published_frames.saturating_sub(retained_frames);
             }
             truncate_unpublished_frames(&paths, sequence, &segment, published_frames)?;
-            segment = VectorSegment::open(&paths, key.space, sequence.0)?;
+            segment = VectorSegment::open(&paths, space, sequence.0)?;
         }
         Ok(Self {
             paths,
             segment,
-            writer: FrameStage::Collecting(Vec::new()),
-            key,
+            writers: Vec::new(),
+            space,
+            class: class.into(),
             tip,
+            pending_tip: None,
+            placements: Vec::new(),
             sequence,
         })
     }
 
-    /// Stage one row, returning the placements of any frame it completes.
+    /// Stage a row under its sealing key, returning any newly published placements.
     ///
-    /// While a frame is filling, returns no placements. If sealing refuses a
-    /// frame-filling push, the offered row is not accepted and all previously
-    /// staged rows remain available. An append failure can require segment
-    /// recovery; the journal remains authoritative for unacknowledged writes.
+    /// A key from another space is refused. Filling a key's buffer seals only
+    /// that key's frame. A seal refusal does not accept the offered row. An
+    /// append failure can require recovery; the journal covers unacknowledged
+    /// writes. A tip publication failure accepts the row into a durable frame;
+    /// retry `flush` before offering another row.
     pub fn push<S: FrameSealer>(
         &mut self,
         sealer: &S,
+        key: FrameKey,
         row_id: u128,
         vector: [f32; VECTOR_DIM],
     ) -> Result<Vec<Placement>, PipelineError> {
-        match &mut self.writer {
-            FrameStage::Collecting(rows) => {
-                if rows.len().saturating_add(1) < FRAME_MAX_ROWS {
-                    rows.push((row_id, vector));
-                    return Ok(Vec::new());
-                }
-            }
-            FrameStage::Publishing { tip, .. } => {
-                return Err(PipelineError::TipPublicationPending { tip: *tip });
-            }
+        if key.space != self.space {
+            return Err(PipelineError::ForeignSpace {
+                expected: self.space,
+                found: key,
+            });
         }
-        self.seal_staged(sealer, Some((row_id, vector)))
+        if let Some(tip) = self.pending_tip {
+            return Err(PipelineError::TipPublicationPending { tip });
+        }
+        let index = self.writers.iter().position(|writer| writer.key() == key);
+        let index = index.unwrap_or_else(|| {
+            self.writers.push(FrameWriter::new(key));
+            self.writers.len() - 1
+        });
+        if self.writers[index].len() + 1 < FRAME_MAX_ROWS {
+            self.writers[index].push(key, row_id, vector)?;
+        } else {
+            self.seal_staged(sealer, index, Some((row_id, vector)))?;
+            self.publish_tip()?;
+        }
+        Ok(std::mem::take(&mut self.placements))
     }
 
-    /// Seal whatever is staged, however short, and return its placements.
+    /// Seal every partial frame and return all newly published placements.
     ///
-    /// An idle flush changes nothing. A failed seal keeps all staged rows.
-    /// After a failed tip publication, retries publish the already durable
-    /// frame and return its saved placements without another append or seal.
+    /// Short frames are legal. An idle flush changes nothing. A failed seal
+    /// retains that key's rows and all remaining partial frames. Placements for
+    /// frames already appended are retained across failures. A failed tip
+    /// publication is retried before sealing another frame.
     pub fn flush<S: FrameSealer>(&mut self, sealer: &S) -> Result<Vec<Placement>, PipelineError> {
-        match &mut self.writer {
-            FrameStage::Collecting(_) => self.seal_staged(sealer, None),
-            FrameStage::Publishing { tip, placements } => {
-                write_tip(&self.paths, *tip)?;
-                self.tip = *tip;
-                let placements = std::mem::take(placements);
-                self.writer = FrameStage::Collecting(Vec::new());
-                Ok(placements)
-            }
+        self.publish_tip()?;
+        while !self.writers.is_empty() {
+            self.seal_staged(sealer, 0, None)?;
+            self.publish_tip()?;
         }
+        Ok(std::mem::take(&mut self.placements))
     }
 
     /// The published tip, counting only frames already sealed and synced.
@@ -217,36 +331,35 @@ impl FramePipeline {
         self.tip
     }
 
-    /// Rows staged but not yet in any frame.
+    /// Rows staged across all keys but not yet in any durable frame.
     ///
-    /// A reader must cover these from the journal, not from the segments.
-    /// Rows awaiting tip publication are already in a durable frame.
+    /// A reader covers these from the journal. Rows awaiting tip publication
+    /// are already in a durable frame and are excluded.
     #[must_use]
     pub fn staged(&self) -> usize {
-        match &self.writer {
-            FrameStage::Collecting(rows) => rows.len(),
-            FrameStage::Publishing { .. } => 0,
+        self.writers.iter().map(FrameWriter::len).sum()
+    }
+
+    fn publish_tip(&mut self) -> Result<(), PipelineError> {
+        if let Some(tip) = self.pending_tip {
+            write_tip(&self.paths, tip)?;
+            self.tip = tip;
+            self.pending_tip = None;
         }
+        Ok(())
     }
 
     fn seal_staged<S: FrameSealer>(
         &mut self,
         sealer: &S,
+        index: usize,
         additional: Option<(u128, [f32; VECTOR_DIM])>,
-    ) -> Result<Vec<Placement>, PipelineError> {
-        let rows = match &self.writer {
-            FrameStage::Collecting(rows) => rows,
-            FrameStage::Publishing { tip, .. } => {
-                return Err(PipelineError::TipPublicationPending { tip: *tip });
-            }
-        };
-        let mut writer = FrameWriter::new(self.key);
-        for (row_id, vector) in rows.iter().copied().chain(additional) {
-            writer.push(self.key, row_id, vector)?;
+    ) -> Result<(), PipelineError> {
+        let mut writer = self.writers[index].clone();
+        if let Some((row_id, vector)) = additional {
+            writer.push(writer.key(), row_id, vector)?;
         }
-        let Some(body) = writer.take_body()? else {
-            return Ok(Vec::new());
-        };
+        let body = writer.take_body()?.expect("staged frames contain rows");
         let rows = body.rows() as u64;
         let overflow = || PipelineError::TipOverflow {
             tip: self.tip,
@@ -256,19 +369,27 @@ impl FramePipeline {
             frames: self.tip.frames.checked_add(1).ok_or_else(overflow)?,
             rows: self.tip.rows.checked_add(rows).ok_or_else(overflow)?,
         };
-        let (nonce, sealed) = sealer.seal(body.key, &body.body)?;
+        let binding = FrameBinding {
+            segment: self.sequence.0,
+            frame_index: self.segment.frame_count(),
+            class: &self.class,
+        };
+        let (nonce, sealed) = sealer.seal(body.key, binding, &body.body)?;
         let frame_offset = self.segment.append_sealed(&nonce, &sealed)?;
-        let placements = (0u16..)
-            .zip(body.row_ids)
-            .map(|(row_index, row_id)| Placement {
-                row_id,
-                segment: self.sequence.0,
-                frame_offset,
-                row_index,
-            })
-            .collect();
-        self.writer = FrameStage::Publishing { tip, placements };
-        self.flush(sealer)
+        self.writers.remove(index);
+        self.placements.extend(
+            (0u16..)
+                .zip(body.row_ids)
+                .map(|(row_index, row_id)| Placement {
+                    key: body.key,
+                    row_id,
+                    segment: self.sequence.0,
+                    frame_offset,
+                    row_index,
+                }),
+        );
+        self.pending_tip = Some(tip);
+        Ok(())
     }
 }
 
@@ -348,8 +469,9 @@ mod tests {
 
     const KEY: FrameKey = FrameKey {
         space: SpaceId(uuid::Uuid::from_bytes([1; 16])),
-        subject: SubjectId::from_bytes([2; 16]),
+        subject: Some(SubjectId::from_bytes([2; 16])),
     };
+    const CLASS: &str = "memory_embedding";
     const NONCE: [u8; FRAME_NONCE_BYTES] = [7; FRAME_NONCE_BYTES];
 
     /// Identity sealing with a fixed nonce is a test double, not encryption.
@@ -359,9 +481,11 @@ mod tests {
         fn seal(
             &self,
             key: FrameKey,
+            binding: FrameBinding<'_>,
             body: &[u8],
         ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
             assert_eq!(key, KEY);
+            assert_eq!(binding.class, CLASS);
             Ok((NONCE, body.to_vec()))
         }
     }
@@ -372,6 +496,7 @@ mod tests {
         fn seal(
             &self,
             key: FrameKey,
+            _binding: FrameBinding<'_>,
             _body: &[u8],
         ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
             Err(PipelineError::Seal {
@@ -398,11 +523,440 @@ mod tests {
         }
     }
 
+    struct OracleFrame {
+        key: FrameKey,
+        aad: Vec<u8>,
+        body: Vec<u8>,
+    }
+
+    /// An authenticated-seal oracle that checks the supplied associated data.
+    #[derive(Default)]
+    struct BindingSealer {
+        frames: std::cell::RefCell<Vec<OracleFrame>>,
+    }
+
+    impl FrameSealer for BindingSealer {
+        fn seal(
+            &self,
+            key: FrameKey,
+            binding: FrameBinding<'_>,
+            body: &[u8],
+        ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
+            let mut frames = self.frames.borrow_mut();
+            let token = (frames.len() as u64).to_le_bytes().to_vec();
+            frames.push(OracleFrame {
+                key,
+                aad: binding.associated_data(),
+                body: body.to_vec(),
+            });
+            Ok((NONCE, token))
+        }
+    }
+
+    impl FrameOpener for BindingSealer {
+        fn open(
+            &self,
+            key: FrameKey,
+            binding: FrameBinding<'_>,
+            nonce: &[u8; FRAME_NONCE_BYTES],
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, PipelineError> {
+            let frames = self.frames.borrow();
+            for (index, frame) in frames.iter().enumerate() {
+                if sealed == (index as u64).to_le_bytes()
+                    && *nonce == NONCE
+                    && key == frame.key
+                    && binding.associated_data() == frame.aad
+                {
+                    return Ok(frame.body.clone());
+                }
+            }
+            Err(PipelineError::Open {
+                key,
+                source: Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "frame authentication refused",
+                )),
+            })
+        }
+    }
+
+    #[test]
+    fn several_keys_share_one_segment_and_tip_without_sharing_frames() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let other = FrameKey {
+            subject: Some(SubjectId::from_bytes([3; 16])),
+            ..KEY
+        };
+        let space_key = FrameKey {
+            subject: None,
+            ..KEY
+        };
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        for key in [KEY, other, space_key] {
+            assert!(appender
+                .push(&sealer, key, 1, [1.0; VECTOR_DIM])
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(appender.staged(), 3);
+        assert_eq!(appender.tip(), Tip::empty());
+        for row_id in 2..FRAME_MAX_ROWS as u128 {
+            assert!(appender
+                .push(&sealer, other, row_id, [2.0; VECTOR_DIM])
+                .unwrap()
+                .is_empty());
+        }
+        let full = appender
+            .push(&sealer, other, 256, [2.0; VECTOR_DIM])
+            .unwrap();
+        assert_eq!(full.len(), FRAME_MAX_ROWS);
+        assert!(full.iter().all(|placement| placement.key == other));
+        assert_eq!(appender.staged(), 2);
+        assert_eq!(
+            appender.tip(),
+            Tip {
+                frames: 1,
+                rows: 256
+            }
+        );
+        assert_eq!(read_tip(&paths).unwrap(), appender.tip());
+        appender.push(&sealer, KEY, 2, [3.0; VECTOR_DIM]).unwrap();
+        appender
+            .push(&sealer, space_key, 2, [4.0; VECTOR_DIM])
+            .unwrap();
+        let short = appender.flush(&sealer).unwrap();
+        assert_eq!(
+            short.iter().map(|p| p.key).collect::<Vec<_>>(),
+            vec![KEY, KEY, space_key, space_key]
+        );
+        assert_eq!(
+            short.iter().map(|p| p.row_id).collect::<Vec<_>>(),
+            vec![1, 2, 1, 2]
+        );
+        assert_eq!(
+            appender.tip(),
+            Tip {
+                frames: 3,
+                rows: 260
+            }
+        );
+        assert_eq!(read_tip(&paths).unwrap(), appender.tip());
+        assert_eq!(appender.staged(), 0);
+        assert_eq!(appender.segment.frame_count(), 3);
+        assert!(appender.flush(&RefusingSealer).unwrap().is_empty());
+        for (index, frame) in [&full[..], &short[..2], &short[2..]]
+            .into_iter()
+            .enumerate()
+        {
+            let first = frame[0];
+            assert!(frame.iter().all(|p| p.key == first.key
+                && p.segment == 0
+                && p.frame_offset == first.frame_offset));
+            let body = open_frame(
+                &appender.segment,
+                &sealer,
+                first.key,
+                first.frame_offset,
+                CLASS,
+            )
+            .unwrap();
+            assert_eq!(
+                row_ids(&body).unwrap(),
+                frame.iter().map(|p| p.row_id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                appender.segment.frame_index_at(first.frame_offset).unwrap(),
+                index as u64
+            );
+            for wrong_key in [KEY, other, space_key]
+                .into_iter()
+                .filter(|key| *key != first.key)
+            {
+                assert!(matches!(
+                    open_frame(
+                        &appender.segment,
+                        &sealer,
+                        wrong_key,
+                        first.frame_offset,
+                        CLASS
+                    ),
+                    Err(PipelineError::Open { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_key_seal_refusal_retains_earlier_placements_and_remaining_rows() {
+        struct RefuseKey<'a> {
+            sealer: &'a BindingSealer,
+            key: FrameKey,
+        }
+        impl FrameSealer for RefuseKey<'_> {
+            fn seal(
+                &self,
+                key: FrameKey,
+                binding: FrameBinding<'_>,
+                body: &[u8],
+            ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
+                if key == self.key {
+                    RefusingSealer.seal(key, binding, body)
+                } else {
+                    self.sealer.seal(key, binding, body)
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let other = FrameKey {
+            subject: None,
+            ..KEY
+        };
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        appender.push(&sealer, KEY, 1, [1.0; VECTOR_DIM]).unwrap();
+        appender.push(&sealer, other, 2, [2.0; VECTOR_DIM]).unwrap();
+        let refusing = RefuseKey {
+            sealer: &sealer,
+            key: other,
+        };
+        assert!(matches!(
+            appender.flush(&refusing),
+            Err(PipelineError::Seal { .. })
+        ));
+        assert_eq!(appender.tip(), Tip { frames: 1, rows: 1 });
+        assert_eq!(read_tip(&paths).unwrap(), appender.tip());
+        assert_eq!(appender.staged(), 1);
+        assert_eq!(appender.segment.frame_count(), 1);
+        let placements = appender.flush(&sealer).unwrap();
+        assert_eq!(
+            placements.iter().map(|p| p.row_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            placements.iter().map(|p| p.key).collect::<Vec<_>>(),
+            vec![KEY, other]
+        );
+        assert_eq!(appender.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(appender.segment.frame_count(), 2);
+        assert_eq!(sealer.frames.borrow().len(), 2);
+        assert!(appender.flush(&sealer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreign_space_refusal_keeps_every_keys_partial_frame_and_tip() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        appender.push(&sealer, KEY, 1, [1.0; VECTOR_DIM]).unwrap();
+        let other = FrameKey {
+            subject: None,
+            ..KEY
+        };
+        appender.push(&sealer, other, 2, [2.0; VECTOR_DIM]).unwrap();
+        let foreign = FrameKey {
+            space: SpaceId(uuid::Uuid::from_bytes([9; 16])),
+            ..KEY
+        };
+        assert!(
+            matches!(appender.push(&sealer, foreign, 3, [3.0; VECTOR_DIM]),
+            Err(PipelineError::ForeignSpace { expected, found })
+                if expected == KEY.space && found == foreign)
+        );
+        assert_eq!(appender.tip(), Tip::empty());
+        assert_eq!(appender.staged(), 2);
+        assert_eq!(appender.segment.frame_count(), 0);
+        assert_eq!(appender.flush(&sealer).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_tip_publication_preserves_other_keys_and_never_appends_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let other = FrameKey {
+            subject: None,
+            ..KEY
+        };
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        appender.push(&sealer, KEY, 1, [1.0; VECTOR_DIM]).unwrap();
+        appender.push(&sealer, other, 2, [2.0; VECTOR_DIM]).unwrap();
+        fs::create_dir(paths.tip()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                appender.flush(&sealer),
+                Err(PipelineError::Segment(SegmentError::Io(_)))
+            ));
+            assert_eq!(appender.tip(), Tip::empty());
+            assert_eq!(appender.segment.frame_count(), 1);
+            assert_eq!(appender.staged(), 1);
+            assert_eq!(sealer.frames.borrow().len(), 1);
+        }
+        assert!(matches!(
+            appender.push(&sealer, other, 3, [3.0; VECTOR_DIM]),
+            Err(PipelineError::TipPublicationPending { .. })
+        ));
+        fs::remove_dir(paths.tip()).unwrap();
+        let placements = appender.flush(&sealer).unwrap();
+        assert_eq!(
+            placements.iter().map(|p| p.row_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            placements.iter().map(|p| p.key).collect::<Vec<_>>(),
+            vec![KEY, other]
+        );
+        assert_eq!(appender.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(read_tip(&paths).unwrap(), appender.tip());
+        assert_eq!(appender.segment.frame_count(), 2);
+        assert_eq!(appender.staged(), 0);
+        assert_eq!(sealer.frames.borrow().len(), 2);
+    }
+
+    #[test]
+    fn moving_a_sealed_frame_to_another_position_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        appender.push(&sealer, KEY, 42, [4.2; VECTOR_DIM]).unwrap();
+        let original = appender.flush(&sealer).unwrap()[0];
+        let body = open_frame(
+            &appender.segment,
+            &sealer,
+            KEY,
+            original.frame_offset,
+            CLASS,
+        )
+        .unwrap();
+        assert_eq!(decode_body(&body).unwrap(), vec![(42, [4.2; VECTOR_DIM])]);
+        let (nonce, sealed) = appender.segment.read_at(original.frame_offset).unwrap();
+        let moved_offset = appender.segment.append_sealed(&nonce, &sealed).unwrap();
+        assert_ne!(moved_offset, original.frame_offset);
+        assert_eq!(appender.segment.frame_index_at(moved_offset).unwrap(), 1);
+        assert!(matches!(
+            open_frame(&appender.segment, &sealer, KEY, moved_offset, CLASS),
+            Err(PipelineError::Open { .. })
+        ));
+        let mut other_segment = VectorSegment::open(&paths, KEY.space, 1).unwrap();
+        let other_offset = other_segment.append_sealed(&nonce, &sealed).unwrap();
+        assert_eq!(other_segment.frame_index_at(other_offset).unwrap(), 0);
+        assert!(matches!(
+            open_frame(&other_segment, &sealer, KEY, other_offset, CLASS),
+            Err(PipelineError::Open { .. })
+        ));
+        assert!(matches!(
+            open_frame(
+                &appender.segment,
+                &sealer,
+                KEY,
+                original.frame_offset,
+                "memory_text"
+            ),
+            Err(PipelineError::Open { .. })
+        ));
+        assert_eq!(
+            open_frame(
+                &appender.segment,
+                &sealer,
+                KEY,
+                original.frame_offset,
+                CLASS
+            )
+            .unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn resumed_binding_uses_the_segment_local_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let body = encode_body(&[(1, [1.0; VECTOR_DIM])]).unwrap();
+        for sequence in [0, 7] {
+            let binding = FrameBinding {
+                segment: sequence,
+                frame_index: 0,
+                class: CLASS,
+            };
+            let (nonce, sealed) = sealer.seal(KEY, binding, &body).unwrap();
+            let mut segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
+            segment.append_sealed(&nonce, &sealed).unwrap();
+        }
+        write_tip(&paths, Tip { frames: 2, rows: 2 }).unwrap();
+        for index in [1, 2] {
+            let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            appender.push(&sealer, KEY, 42, [4.2; VECTOR_DIM]).unwrap();
+            let placement = appender.flush(&sealer).unwrap()[0];
+            assert_eq!(placement.segment, 7);
+            let binding = FrameBinding {
+                segment: 7,
+                frame_index: index,
+                class: CLASS,
+            };
+            assert_eq!(
+                sealer.frames.borrow().last().unwrap().aad,
+                binding.associated_data()
+            );
+            let opened = open_frame(
+                &appender.segment,
+                &sealer,
+                KEY,
+                placement.frame_offset,
+                CLASS,
+            )
+            .unwrap();
+            assert_eq!(row_ids(&opened).unwrap(), vec![42]);
+            assert_eq!(
+                appender.tip(),
+                Tip {
+                    frames: index + 2,
+                    rows: index + 2
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn associated_data_encoding_covers_segment_index_and_class() {
+        let binding = FrameBinding {
+            segment: 7,
+            frame_index: 11,
+            class: CLASS,
+        };
+        let mut expected = b"brain:vector-frame:v1\0".to_vec();
+        expected.extend_from_slice(&7u64.to_le_bytes());
+        expected.extend_from_slice(&11u64.to_le_bytes());
+        expected.extend_from_slice(CLASS.as_bytes());
+        assert_eq!(binding.associated_data(), expected);
+        for other in [
+            FrameBinding {
+                segment: 8,
+                ..binding
+            },
+            FrameBinding {
+                frame_index: 12,
+                ..binding
+            },
+            FrameBinding {
+                class: "memory_text",
+                ..binding
+            },
+        ] {
+            assert_ne!(binding.associated_data(), other.associated_data());
+        }
+    }
+
     #[test]
     fn filling_a_frame_publishes_all_rows_at_one_offset() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(pipeline.tip(), Tip::empty());
         assert_eq!(pipeline.staged(), 0);
         assert_eq!(pipeline.flush(&RefusingSealer).unwrap(), Vec::new());
@@ -410,7 +964,12 @@ mod tests {
 
         for row_id in 0..FRAME_MAX_ROWS.saturating_sub(1) {
             let placements = pipeline
-                .push(&RefusingSealer, row_id as u128, [row_id as f32; VECTOR_DIM])
+                .push(
+                    &RefusingSealer,
+                    KEY,
+                    row_id as u128,
+                    [row_id as f32; VECTOR_DIM],
+                )
                 .unwrap();
             assert_eq!(placements, Vec::new());
             assert_eq!(pipeline.staged(), row_id.saturating_add(1));
@@ -420,13 +979,19 @@ mod tests {
         }
         let last = FRAME_MAX_ROWS.saturating_sub(1);
         let placements = pipeline
-            .push(&IdentitySealer, last as u128, [last as f32; VECTOR_DIM])
+            .push(
+                &IdentitySealer,
+                KEY,
+                last as u128,
+                [last as f32; VECTOR_DIM],
+            )
             .unwrap();
         assert_eq!(placements.len(), FRAME_MAX_ROWS);
         for (index, placement) in placements.iter().enumerate() {
             assert_eq!(
                 *placement,
                 Placement {
+                    key: KEY,
                     row_id: index as u128,
                     segment: 0,
                     frame_offset: SEGMENT_HEADER_BYTES as u64,
@@ -451,11 +1016,11 @@ mod tests {
     fn partial_flush_publishes_once_and_reopen_continues_the_segment() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         for row_id in [90, 3, 90] {
             assert_eq!(
                 pipeline
-                    .push(&IdentitySealer, row_id, [2.0; VECTOR_DIM])
+                    .push(&IdentitySealer, KEY, row_id, [2.0; VECTOR_DIM])
                     .unwrap(),
                 Vec::new()
             );
@@ -486,7 +1051,7 @@ mod tests {
         let tip_bytes = fs::read(paths.tip()).unwrap();
         drop(pipeline);
 
-        let mut reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), Tip { frames: 1, rows: 3 });
         assert_eq!(reopened.staged(), 0);
         assert_eq!(reopened.segment.frame_count(), 1);
@@ -495,7 +1060,7 @@ mod tests {
         assert_eq!(fs::read(paths.tip()).unwrap(), tip_bytes);
         assert_eq!(
             reopened
-                .push(&IdentitySealer, 1, [-1.0; VECTOR_DIM])
+                .push(&IdentitySealer, KEY, 1, [-1.0; VECTOR_DIM])
                 .unwrap(),
             Vec::new()
         );
@@ -504,6 +1069,7 @@ mod tests {
         assert_eq!(
             second,
             vec![Placement {
+                key: KEY,
                 row_id: 1,
                 segment: 0,
                 frame_offset: append_offset,
@@ -522,12 +1088,12 @@ mod tests {
     fn several_full_and_partial_frames_count_every_pushed_row() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         let mut placements = Vec::new();
         for row_id in 0..519u128 {
             placements.extend(
                 pipeline
-                    .push(&IdentitySealer, row_id, [0.5; VECTOR_DIM])
+                    .push(&IdentitySealer, KEY, row_id, [0.5; VECTOR_DIM])
                     .unwrap(),
             );
         }
@@ -566,16 +1132,16 @@ mod tests {
     fn refused_seals_preserve_partial_rows_and_the_published_tip() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         pipeline
-            .push(&IdentitySealer, 8, [8.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 8, [8.0; VECTOR_DIM])
             .unwrap();
         pipeline.flush(&IdentitySealer).unwrap();
         pipeline
-            .push(&IdentitySealer, 9, [9.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 9, [9.0; VECTOR_DIM])
             .unwrap();
         pipeline
-            .push(&IdentitySealer, 2, [-2.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 2, [-2.0; VECTOR_DIM])
             .unwrap();
         let tip = pipeline.tip();
         let bytes = pipeline.segment.bytes();
@@ -613,14 +1179,14 @@ mod tests {
     fn refused_frame_filling_push_can_be_retried_without_losing_or_duplicating_rows() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         for row_id in 0..255u128 {
             pipeline
-                .push(&IdentitySealer, row_id, [1.0; VECTOR_DIM])
+                .push(&IdentitySealer, KEY, row_id, [1.0; VECTOR_DIM])
                 .unwrap();
         }
         assert!(matches!(
-            pipeline.push(&RefusingSealer, 255, [2.0; VECTOR_DIM]),
+            pipeline.push(&RefusingSealer, KEY, 255, [2.0; VECTOR_DIM]),
             Err(PipelineError::Seal { .. })
         ));
         assert_eq!(pipeline.tip(), Tip::empty());
@@ -628,7 +1194,7 @@ mod tests {
         assert_eq!(pipeline.staged(), 255);
         assert_eq!(pipeline.segment.bytes(), SEGMENT_HEADER_BYTES as u64);
         let placements = pipeline
-            .push(&IdentitySealer, 255, [2.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 255, [2.0; VECTOR_DIM])
             .unwrap();
         assert_eq!(placements.len(), 256);
         assert_eq!(
@@ -660,6 +1226,7 @@ mod tests {
             fn seal(
                 &self,
                 key: FrameKey,
+                binding: FrameBinding<'_>,
                 body: &[u8],
             ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
                 assert_eq!(read_tip(&self.paths).unwrap(), self.tip);
@@ -667,19 +1234,21 @@ mod tests {
                     fs::metadata(self.paths.vector_segment(0)).unwrap().len(),
                     self.bytes
                 );
-                IdentitySealer.seal(key, body)
+                IdentitySealer.seal(key, binding, body)
             }
         }
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         for row_id in [7, 4] {
             let sealer = ObservingSealer {
                 paths: paths.clone(),
                 tip: pipeline.tip(),
                 bytes: pipeline.segment.bytes(),
             };
-            pipeline.push(&sealer, row_id, [1.0; VECTOR_DIM]).unwrap();
+            pipeline
+                .push(&sealer, KEY, row_id, [1.0; VECTOR_DIM])
+                .unwrap();
             let placements = pipeline.flush(&sealer).unwrap();
             assert_eq!(placements.len(), 1);
             assert_placements(&paths, &placements);
@@ -692,9 +1261,9 @@ mod tests {
     fn failed_tip_publication_retries_after_the_durable_append_without_appending_twice() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         pipeline
-            .push(&IdentitySealer, 42, [4.2; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 42, [4.2; VECTOR_DIM])
             .unwrap();
         fs::create_dir(paths.tip()).unwrap();
         assert!(matches!(
@@ -711,7 +1280,7 @@ mod tests {
         );
         let bytes = durable.bytes();
         assert!(matches!(
-            pipeline.push(&IdentitySealer, 99, [9.9; VECTOR_DIM]),
+            pipeline.push(&IdentitySealer, KEY, 99, [9.9; VECTOR_DIM]),
             Err(PipelineError::TipPublicationPending {
                 tip: Tip { frames: 1, rows: 1 }
             })
@@ -722,6 +1291,7 @@ mod tests {
         assert_eq!(
             placements,
             vec![Placement {
+                key: KEY,
                 row_id: 42,
                 segment: 0,
                 frame_offset: SEGMENT_HEADER_BYTES as u64,
@@ -740,11 +1310,11 @@ mod tests {
     fn unpublished_tail_is_truncated_idempotently_before_the_next_append() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         for row_ids in [vec![90, 3], vec![7]] {
             for row_id in row_ids {
                 pipeline
-                    .push(&IdentitySealer, row_id, [row_id as f32; VECTOR_DIM])
+                    .push(&IdentitySealer, KEY, row_id, [row_id as f32; VECTOR_DIM])
                     .unwrap();
             }
             pipeline.flush(&IdentitySealer).unwrap();
@@ -768,7 +1338,7 @@ mod tests {
         drop(segment);
 
         for _ in 0..2 {
-            let reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             assert_eq!(reopened.tip(), published_tip);
             assert_eq!(reopened.staged(), 0);
             assert_eq!(reopened.segment.frame_count(), 2);
@@ -781,10 +1351,10 @@ mod tests {
             assert_eq!(fs::read(paths.tip()).unwrap(), tip_bytes);
         }
 
-        let mut reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         for (row_id, vector) in [(2, [2.0; VECTOR_DIM]), (1, [-1.0; VECTOR_DIM])] {
             assert_eq!(
-                reopened.push(&IdentitySealer, row_id, vector).unwrap(),
+                reopened.push(&IdentitySealer, KEY, row_id, vector).unwrap(),
                 Vec::new()
             );
         }
@@ -793,12 +1363,14 @@ mod tests {
             placements,
             vec![
                 Placement {
+                    key: KEY,
                     row_id: 2,
                     segment: 0,
                     frame_offset: published_end,
                     row_index: 0,
                 },
                 Placement {
+                    key: KEY,
                     row_id: 1,
                     segment: 0,
                     frame_offset: published_end,
@@ -840,7 +1412,7 @@ mod tests {
         assert_eq!(segment.frame_count(), 1);
         drop(segment);
 
-        let reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), Tip::empty());
         assert_eq!(read_tip(&paths).unwrap(), Tip::empty());
         assert_eq!(reopened.segment.frame_count(), 0);
@@ -863,7 +1435,7 @@ mod tests {
         let tip_bytes = fs::read(paths.tip()).unwrap();
 
         assert!(matches!(
-            FramePipeline::open(paths.clone(), KEY),
+            FrameAppender::open(paths.clone(), KEY.space, CLASS),
             Err(PipelineError::TipFrameCountMismatch {
                 tip_frames: 2,
                 segment_frames: 1,
@@ -893,7 +1465,7 @@ mod tests {
         let tip = Tip { frames: 1, rows: 1 };
         write_tip(&paths, tip).unwrap();
 
-        let mut reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), tip);
         assert_eq!(read_tip(&paths).unwrap(), tip);
         assert_eq!(reopened.segment.frame_count(), 0);
@@ -902,12 +1474,13 @@ mod tests {
             assert_eq!(fs::read(paths.vector_segment(sequence)).unwrap(), expected);
         }
         reopened
-            .push(&IdentitySealer, 3, [3.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 3, [3.0; VECTOR_DIM])
             .unwrap();
         let placements = reopened.flush(&IdentitySealer).unwrap();
         assert_eq!(
             placements,
             vec![Placement {
+                key: KEY,
                 row_id: 3,
                 segment: 10_000_000_000,
                 frame_offset: SEGMENT_HEADER_BYTES as u64,
@@ -932,9 +1505,9 @@ mod tests {
     fn append_refusal_preserves_the_tip_and_staged_rows() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         pipeline
-            .push(&IdentitySealer, 42, [4.2; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 42, [4.2; VECTOR_DIM])
             .unwrap();
         fs::write(paths.vector_segment(0), b"foreign").unwrap();
         assert!(matches!(
@@ -969,15 +1542,16 @@ mod tests {
             segment.append_sealed(&NONCE, &body).unwrap();
         }
         write_tip(&paths, Tip { frames: 2, rows: 2 }).unwrap();
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         let offset = pipeline.segment.bytes();
         pipeline
-            .push(&IdentitySealer, 8, [2.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 8, [2.0; VECTOR_DIM])
             .unwrap();
         let placements = pipeline.flush(&IdentitySealer).unwrap();
         assert_eq!(
             placements,
             vec![Placement {
+                key: KEY,
                 row_id: 8,
                 segment: 10_000_000_000,
                 frame_offset: offset,
@@ -1001,13 +1575,13 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let malformed = paths.vectors().join("7.vec");
         fs::write(&malformed, []).unwrap();
-        assert!(
-            matches!(FramePipeline::open(paths.clone(), KEY), Err(PipelineError::InvalidSegmentName { path }) if path == malformed)
-        );
+        let result = FrameAppender::open(paths.clone(), KEY.space, CLASS);
+        assert!(matches!(result,
+            Err(PipelineError::InvalidSegmentName { path }) if path == malformed));
         fs::remove_file(malformed).unwrap();
         write_tip(&paths, Tip { frames: 1, rows: 1 }).unwrap();
         assert!(matches!(
-            FramePipeline::open(paths, KEY),
+            FrameAppender::open(paths, KEY.space, CLASS),
             Err(PipelineError::TipFrameCountMismatch {
                 tip_frames: 1,
                 segment_frames: 0
@@ -1019,9 +1593,9 @@ mod tests {
     fn tip_overflow_refuses_before_sealing_or_appending() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         pipeline
-            .push(&IdentitySealer, 1, [1.0; VECTOR_DIM])
+            .push(&IdentitySealer, KEY, 1, [1.0; VECTOR_DIM])
             .unwrap();
         for tip in [
             Tip {
@@ -1034,9 +1608,9 @@ mod tests {
             },
         ] {
             pipeline.tip = tip;
-            assert!(
-                matches!(pipeline.flush(&RefusingSealer), Err(PipelineError::TipOverflow { tip: found, rows: 1 }) if found == tip)
-            );
+            let result = pipeline.flush(&RefusingSealer);
+            assert!(matches!(result,
+                Err(PipelineError::TipOverflow { tip: found, rows: 1 }) if found == tip));
             assert_eq!(pipeline.tip(), tip);
             assert_eq!(pipeline.staged(), 1);
             assert_eq!(pipeline.segment.bytes(), SEGMENT_HEADER_BYTES as u64);

@@ -12,7 +12,13 @@ use crate::frames::writer::FrameKey;
 use crate::frames::{Tip, FRAME_MAX_ROWS};
 
 const RECORD_HEADER_BYTES: usize = 8;
-const ROW_HEADER_BYTES: usize = 52;
+const ROW_HEADER_BYTES: usize = 53;
+
+/// Byte offset of a row header's id, after its space and optional subject.
+const ROW_ID_OFFSET: usize = 16 + 1 + 16;
+
+/// Byte offset of a row header's sealed length, after its id.
+const SEALED_LENGTH_OFFSET: usize = ROW_ID_OFFSET + 16;
 
 /// One atomic write, including rows destined for different spaces.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,8 +86,12 @@ pub enum ApplyError {
 
 impl WriteRecord {
     /// Encode `[namespace u32][row count u32]`, followed by each row's
-    /// `[space 16][subject 16][row id u128][sealed length u32][sealed bytes]`.
-    /// All integers are little-endian.
+    /// `[space 16][subject present 1][subject 16][row id u128]`
+    /// `[sealed length u32][sealed bytes]`. All integers are little-endian.
+    ///
+    /// A zero presence byte means the row seals under the space key rather
+    /// than a subject data key. Its sixteen subject bytes are written zero and
+    /// are not read back, so the row header stays one fixed width.
     ///
     /// Refuses row counts and sealed lengths that exceed `u32::MAX`, naming
     /// the zero-based row index for an oversized sealed row. Payloads larger
@@ -94,7 +104,8 @@ impl WriteRecord {
         for (index, row) in self.rows.iter().enumerate() {
             let sealed_length = payload_sealed_length(index, row.sealed_row.len())?;
             payload.extend_from_slice(row.key.space.0.as_bytes());
-            payload.extend_from_slice(&row.key.subject.to_bytes());
+            payload.push(u8::from(row.key.subject.is_some()));
+            payload.extend_from_slice(&row.key.subject.map_or([0; 16], |s| s.to_bytes()));
             payload.extend_from_slice(&row.row_id.to_le_bytes());
             payload.extend_from_slice(&sealed_length.to_le_bytes());
             payload.extend_from_slice(&row.sealed_row);
@@ -129,10 +140,11 @@ impl WriteRecord {
             let mut subject = [0; 16];
             let mut row_id = [0; 16];
             space.copy_from_slice(&header[..16]);
-            subject.copy_from_slice(&header[16..32]);
-            row_id.copy_from_slice(&header[32..48]);
+            let subject_named = header[16] != 0;
+            subject.copy_from_slice(&header[17..33]);
+            row_id.copy_from_slice(&header[33..49]);
             let sealed_length =
-                u32::from_le_bytes([header[48], header[49], header[50], header[51]]) as usize;
+                u32::from_le_bytes([header[49], header[50], header[51], header[52]]) as usize;
             let (sealed_row, rest) = sealed_and_remaining.split_at_checked(sealed_length).ok_or(
                 ApplyError::RowTruncated {
                     row,
@@ -143,7 +155,7 @@ impl WriteRecord {
             rows.push(RowWrite {
                 key: FrameKey {
                     space: SpaceId(Uuid::from_bytes(space)),
-                    subject: SubjectId::from_bytes(subject),
+                    subject: subject_named.then(|| SubjectId::from_bytes(subject)),
                 },
                 row_id: u128::from_le_bytes(row_id),
                 sealed_row: sealed_row.to_vec(),
@@ -288,15 +300,15 @@ mod tests {
 
     const CALLER: FrameKey = FrameKey {
         space: SpaceId(Uuid::from_bytes([2; 16])),
-        subject: SubjectId::from_bytes([3; 16]),
+        subject: Some(SubjectId::from_bytes([3; 16])),
     };
     const KNOWLEDGE: FrameKey = FrameKey {
         space: SpaceId(Uuid::from_bytes([1; 16])),
-        subject: SubjectId::from_bytes([3; 16]),
+        subject: Some(SubjectId::from_bytes([3; 16])),
     };
     const OTHER_SUBJECT: FrameKey = FrameKey {
         space: SpaceId(Uuid::from_bytes([2; 16])),
-        subject: SubjectId::from_bytes([4; 16]),
+        subject: Some(SubjectId::from_bytes([4; 16])),
     };
 
     fn row(key: FrameKey, row_id: u128, sealed_row: &[u8]) -> RowWrite {
@@ -331,12 +343,32 @@ mod tests {
             (OTHER_SUBJECT, 17, &[9, 8][..]),
         ] {
             expected.extend_from_slice(key.space.0.as_bytes());
-            expected.extend_from_slice(&key.subject.to_bytes());
+            expected.push(u8::from(key.subject.is_some()));
+            expected.extend_from_slice(&key.subject.map_or([0; 16], |s| s.to_bytes()));
             expected.extend_from_slice(&row_id.to_le_bytes());
             expected.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
             expected.extend_from_slice(sealed);
         }
         assert_eq!(payload, expected);
+    }
+
+    /// A row sealed under the space carries no subject, and the decode must
+    /// report its absence rather than an all-zero subject id.
+    #[test]
+    fn a_space_sealed_row_round_trips_without_a_subject() {
+        const SPACE_SEALED: FrameKey = FrameKey {
+            space: SpaceId(Uuid::from_bytes([7; 16])),
+            subject: None,
+        };
+        let record = WriteRecord {
+            namespace_id: 9,
+            rows: vec![row(SPACE_SEALED, 3, &[1, 2, 3])],
+        };
+        let payload = record.to_payload().unwrap();
+        let decoded = WriteRecord::from_payload(&payload).unwrap();
+        assert_eq!(decoded.rows[0].key.subject, None);
+        assert_eq!(decoded.rows[0].key.space, SPACE_SEALED.space);
+        assert_eq!(decoded.rows[0].row_id, 3);
     }
 
     #[test]
@@ -353,9 +385,11 @@ mod tests {
         let second = first | (1u128 << 64);
         let write = record(vec![row(CALLER, first, &[]), row(CALLER, second, &[])]);
         let payload = write.to_payload().unwrap();
-        assert_eq!(payload.len(), 112);
-        assert_eq!(&payload[40..56], &first.to_le_bytes());
-        assert_eq!(&payload[92..108], &second.to_le_bytes());
+        assert_eq!(payload.len(), RECORD_HEADER_BYTES + 2 * ROW_HEADER_BYTES);
+        let first_at = RECORD_HEADER_BYTES + ROW_ID_OFFSET;
+        assert_eq!(&payload[first_at..first_at + 16], &first.to_le_bytes());
+        let second_at = RECORD_HEADER_BYTES + ROW_HEADER_BYTES + ROW_ID_OFFSET;
+        assert_eq!(&payload[second_at..second_at + 16], &second.to_le_bytes());
         let parsed = WriteRecord::from_payload(&payload).unwrap();
         assert_eq!(parsed, write);
         assert_ne!(parsed.rows[0].row_id, parsed.rows[1].row_id);
@@ -375,8 +409,8 @@ mod tests {
             WriteRecord::from_payload(short),
             Err(ApplyError::RowTruncated {
                 row: 1,
-                found: 53,
-                needed: 55
+                found: ROW_HEADER_BYTES + 1,
+                needed: ROW_HEADER_BYTES + 3
             }),
         );
         let short = &payload[..payload.len().saturating_sub(4)];
@@ -384,8 +418,8 @@ mod tests {
             WriteRecord::from_payload(short),
             Err(ApplyError::RowTruncated {
                 row: 1,
-                found: 51,
-                needed: 52
+                found: ROW_HEADER_BYTES - 1,
+                needed: ROW_HEADER_BYTES
             }),
         );
     }
@@ -404,8 +438,16 @@ mod tests {
                     assert!(length < 8);
                 }
                 ApplyError::RowTruncated { row, found, needed } => {
-                    assert_eq!(row, usize::from(length >= 60));
-                    assert_eq!(found, length.saturating_sub(if row == 0 { 8 } else { 60 }));
+                    let row_one_at = RECORD_HEADER_BYTES + ROW_HEADER_BYTES;
+                    assert_eq!(row, usize::from(length >= row_one_at));
+                    assert_eq!(
+                        found,
+                        length.saturating_sub(if row == 0 {
+                            RECORD_HEADER_BYTES
+                        } else {
+                            row_one_at
+                        })
+                    );
                     assert!(needed > found);
                 }
                 other => panic!("unexpected refusal: {other:?}"),
@@ -422,7 +464,7 @@ mod tests {
             Err(ApplyError::RowTruncated {
                 row: 0,
                 found: 0,
-                needed: 52
+                needed: ROW_HEADER_BYTES
             }),
         );
 
@@ -433,16 +475,17 @@ mod tests {
             Err(ApplyError::RowTruncated {
                 row: 1,
                 found: 0,
-                needed: 52
+                needed: ROW_HEADER_BYTES
             }),
         );
         payload[4..8].copy_from_slice(&1u32.to_le_bytes());
-        payload[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        let sealed_length_at = RECORD_HEADER_BYTES + SEALED_LENGTH_OFFSET;
+        payload[sealed_length_at..sealed_length_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             WriteRecord::from_payload(&payload),
             Err(ApplyError::RowTruncated {
                 row: 0,
-                found: 52,
+                found: ROW_HEADER_BYTES,
                 needed: ROW_HEADER_BYTES.saturating_add(u32::MAX as usize),
             }),
         );

@@ -1,4 +1,4 @@
-//! Accumulate one space's and one subject's rows in arrival order.
+//! Accumulate rows in arrival order under one space or subject sealing key.
 //!
 //! Refused pushes preserve all pending rows. Taking a body drains those rows
 //! only after encoding succeeds; an idle writer produces no frame.
@@ -7,11 +7,12 @@ use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
 
 use super::{encode_body, FrameError, FRAME_MAX_ROWS};
 
-/// The key a frame's rows are all under. A frame is one space and one subject.
+/// The sealing key shared by every row in a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameKey {
     pub space: SpaceId,
-    pub subject: SubjectId,
+    /// `None` selects the space payload key; `Some` selects a subject data key.
+    pub subject: Option<SubjectId>,
 }
 
 /// A refusal to accept a row or encode the pending frame.
@@ -30,11 +31,11 @@ pub enum WriterError {
     Frame(#[from] FrameError),
 }
 
-/// Holds at most one frame of rows under a fixed space and subject key.
+/// Holds at most one frame of rows under a fixed sealing key.
 ///
 /// Rows retain push order, including duplicate row ids. Rejected pushes do
 /// not change the pending frame. Taking a body leaves the key unchanged.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FrameWriter {
     key: FrameKey,
     rows: Vec<(u128, [f32; VECTOR_DIM])>,
@@ -49,7 +50,7 @@ impl FrameWriter {
         }
     }
 
-    /// Add a row under this frame's space and subject key.
+    /// Add a row under this frame's sealing key.
     ///
     /// A foreign key is refused even when the frame is full. Mixing subjects
     /// would prevent destruction of one subject's key from erasing their rows.
@@ -74,6 +75,12 @@ impl FrameWriter {
         }
         self.rows.push((row_id, vector));
         Ok(())
+    }
+
+    /// The sealing key shared by every pending row.
+    #[must_use]
+    pub fn key(&self) -> FrameKey {
+        self.key
     }
 
     /// Whether the next push would overflow the frame.
@@ -138,8 +145,27 @@ mod tests {
 
     const KEY: FrameKey = FrameKey {
         space: SpaceId(uuid::Uuid::from_bytes([1; 16])),
-        subject: SubjectId::from_bytes([2; 16]),
+        subject: Some(SubjectId::from_bytes([2; 16])),
     };
+
+    #[test]
+    fn space_sealed_rows_have_no_subject_and_refuse_subject_rows() {
+        let key = FrameKey {
+            subject: None,
+            ..KEY
+        };
+        let mut writer = FrameWriter::new(key);
+        assert_eq!(writer.key(), key);
+        writer.push(key, 17, [3.5; VECTOR_DIM]).unwrap();
+        assert!(matches!(writer.push(KEY, 99, [9.0; VECTOR_DIM]),
+            Err(WriterError::ForeignKey { expected, found }) if expected == key && found == KEY));
+        let body = writer.take_body().unwrap().unwrap();
+        assert_eq!(body.key.subject, None);
+        assert_eq!(
+            decode_body(&body.body).unwrap(),
+            vec![(17, [3.5; VECTOR_DIM])]
+        );
+    }
 
     #[test]
     fn idle_writer_produces_no_frame() {
@@ -163,7 +189,11 @@ mod tests {
                 ..KEY
             },
             FrameKey {
-                subject: SubjectId::from_bytes([9; 16]),
+                subject: Some(SubjectId::from_bytes([9; 16])),
+                ..KEY
+            },
+            FrameKey {
+                subject: None,
                 ..KEY
             },
         ] {
@@ -188,8 +218,8 @@ mod tests {
     #[test]
     fn transposed_space_and_subject_are_refused_without_changing_pending_rows() {
         let transposed = FrameKey {
-            space: SpaceId(uuid::Uuid::from_bytes(KEY.subject.to_bytes())),
-            subject: SubjectId::from_bytes(*KEY.space.0.as_bytes()),
+            space: SpaceId(uuid::Uuid::from_bytes(KEY.subject.unwrap().to_bytes())),
+            subject: Some(SubjectId::from_bytes(*KEY.space.0.as_bytes())),
         };
         assert_ne!(KEY, transposed);
 
@@ -281,7 +311,7 @@ mod tests {
         );
         assert_eq!(writer.len(), FRAME_MAX_ROWS);
         let foreign = FrameKey {
-            subject: SubjectId::from_bytes([9; 16]),
+            subject: Some(SubjectId::from_bytes([9; 16])),
             ..KEY
         };
         assert_eq!(

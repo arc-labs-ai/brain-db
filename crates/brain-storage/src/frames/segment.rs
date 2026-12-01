@@ -2,7 +2,7 @@
 //!
 //! The caller serializes writers to each segment and keeps its pathname stable
 //! while it is open. Readers use independent file handles and never move the
-//! writer's cursor. Sealing and subject-key ownership belong to the caller.
+//! writer's cursor. Sealing and sealing-key ownership belong to the caller.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -33,6 +33,10 @@ pub enum SegmentError {
     TornHeader { found: u64, needed: usize },
     #[error("offset {offset} precedes the first frame at byte {first_frame}")]
     OffsetBeforeFrames { offset: u64, first_frame: usize },
+    #[error("offset {offset} is not the start of a frame")]
+    NotFrameBoundary { offset: u64 },
+    #[error("segment header names sequence {found}; expected {expected}")]
+    ForeignSequence { expected: u64, found: u64 },
     #[error("segment creation time precedes the Unix epoch: {0}")]
     CreationBeforeEpoch(#[from] std::time::SystemTimeError),
     #[error("segment creation time {nanos} nanoseconds exceeds the header's u64 timestamp")]
@@ -84,7 +88,7 @@ impl VectorSegment {
     /// Open or create `sequence` under this space's vector directory.
     ///
     /// New and zero-length files receive a synced header before any frame.
-    /// Existing headers must name this space and this build's vector layout;
+    /// Existing headers must name this space, sequence, and build's vector layout;
     /// corrupt or incomplete headers are refused without changing their bytes.
     /// Existing frames are counted in arrival order. The file and its directory
     /// entry are synced before the segment is returned.
@@ -117,6 +121,12 @@ impl VectorSegment {
             file.read_exact(&mut raw)?;
             let header = SegmentHeader::from_bytes(&raw)?;
             header.accept(*space.0.as_bytes())?;
+            if header.sequence != sequence {
+                return Err(SegmentError::ForeignSequence {
+                    expected: sequence,
+                    found: header.sequence,
+                });
+            }
             header
         };
         let length = addressable_length(bytes_written)?;
@@ -226,6 +236,39 @@ impl VectorSegment {
         let mut sealed = vec![0; header.sealed_length];
         file.read_exact(&mut sealed)?;
         Ok((header.nonce, sealed))
+    }
+
+    /// Resolve an append's byte offset to its zero-based frame index.
+    ///
+    /// Only frame starts are accepted. Interior offsets and offsets at or beyond
+    /// the end of the segment are refused. The scan reads framing headers only.
+    pub fn frame_index_at(&self, frame_offset: u64) -> Result<u64, SegmentError> {
+        if frame_offset < SEGMENT_HEADER_BYTES as u64 {
+            return Err(SegmentError::OffsetBeforeFrames {
+                offset: frame_offset,
+                first_frame: SEGMENT_HEADER_BYTES,
+            });
+        }
+        let mut file = File::open(&self.path)?;
+        let length = addressable_length(file.metadata()?.len())?;
+        let mut offset = SEGMENT_HEADER_BYTES;
+        let mut index = 0u64;
+        while offset < length {
+            let header = read_header(&mut file, offset, length)?;
+            if offset as u64 == frame_offset {
+                return Ok(index);
+            }
+            if offset as u64 > frame_offset {
+                break;
+            }
+            offset = header.next;
+            index = index
+                .checked_add(1)
+                .ok_or(SegmentError::FrameCountOverflow { frames: index })?;
+        }
+        Err(SegmentError::NotFrameBoundary {
+            offset: frame_offset,
+        })
     }
 
     /// Read every frame in append order as `(offset, nonce, sealed)`.
@@ -434,6 +477,47 @@ mod tests {
             .unwrap();
         file.write_all(&header.to_bytes()).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn frame_indexes_count_frame_starts_and_refuse_other_offsets() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        let first = segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"first")
+            .unwrap();
+        let second = segment
+            .append_sealed(&[2; FRAME_NONCE_BYTES], b"second")
+            .unwrap();
+        assert_eq!(segment.frame_index_at(first).unwrap(), 0);
+        assert_eq!(segment.frame_index_at(second).unwrap(), 1);
+        for offset in [first + 1, second - 1, segment.bytes(), u64::MAX] {
+            assert!(matches!(segment.frame_index_at(offset),
+                Err(SegmentError::NotFrameBoundary { offset: found }) if found == offset));
+        }
+        assert!(matches!(
+            segment.frame_index_at(0),
+            Err(SegmentError::OffsetBeforeFrames { .. })
+        ));
+    }
+
+    #[test]
+    fn relocating_a_whole_segment_to_another_sequence_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let segment = VectorSegment::open(&paths, SPACE, 0).unwrap();
+        drop(segment);
+        fs::copy(paths.vector_segment(0), paths.vector_segment(1)).unwrap();
+        let bytes = fs::read(paths.vector_segment(1)).unwrap();
+        assert!(matches!(
+            VectorSegment::open(&paths, SPACE, 1),
+            Err(SegmentError::ForeignSequence {
+                expected: 1,
+                found: 0
+            })
+        ));
+        assert_eq!(fs::read(paths.vector_segment(1)).unwrap(), bytes);
     }
 
     #[test]
