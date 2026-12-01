@@ -128,9 +128,7 @@ async fn do_reconcile_cycle(
                         .map_err(|e| WorkerError::Ops(format!("space get: {e:?}")))?
                         .map(|a| a.value());
                     let Some(mut row) = row else { continue };
-                    if row.memory_count == counts.live
-                        && row.tombstone_count == counts.tombstoned
-                    {
+                    if row.memory_count == counts.live && row.tombstone_count == counts.tombstoned {
                         continue;
                     }
                     row.memory_count = counts.live;
@@ -178,7 +176,9 @@ async fn do_reconcile_cycle(
                 "counter reconciliation cycle"
             );
         }
-        total_fixed = total_fixed.saturating_add(fixed).saturating_add(spaces_fixed);
+        total_fixed = total_fixed
+            .saturating_add(fixed)
+            .saturating_add(spaces_fixed);
     }
     Ok(total_fixed)
 }
