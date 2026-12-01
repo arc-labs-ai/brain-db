@@ -6,16 +6,15 @@
 //! them; the space's own declarations; and the registry rows that record the
 //! space exists.
 //!
-//! Each table is reached either by a range over the scope's own leading key
+//! Data tables are reached either by a range over the scope's own leading key
 //! prefix or by a point delete of an id such a range yielded, so the work is
-//! proportional to the space's own data and a scan never traverses another
-//! tenant's rows.
+//! proportional to the space's own data. Declaration cleanup matches the exact
+//! space even when its namespace name is unavailable in the local registry.
 //!
 //! ## What a caller may rely on
 //!
-//! - A space with no registry row is left untouched. The registry row is the
-//!   space's existence proof, so a selector naming a space that was never
-//!   provisioned erases nothing.
+//! - A space with no registry row still has its declarations erased. Its key
+//!   and data rows are left untouched; a purge never provisions a space.
 //! - No index entry outlives the row it addresses: an id is collected from the
 //!   union of every scoped index that can name it, so a row reachable from any
 //!   one index is erased along with all of them.
@@ -112,7 +111,8 @@ use crate::tables::text::TEXTS_TABLE;
 /// What one space erase removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpacePurgeReport {
-    /// Whether the space had a registry row. `false` means nothing was erased.
+    /// Whether the space had a registry row. Declarations can be erased even
+    /// when this is `false`.
     pub existed: bool,
     /// Whether this purge reached the namespace's credential store. `false`
     /// means the space's provider overrides are still readable and a caller
@@ -128,6 +128,10 @@ pub struct SpacePurgeReport {
     pub relations: u64,
     /// Session registry rows erased.
     pub sessions: u64,
+    /// Declarations erased: vocabulary entries, coined-predicate reviews,
+    /// schema versions, and active-version pointers. Secondary indexes are
+    /// not counted separately.
+    pub declarations: u64,
     /// Retrieval-aid rows dropped from `aids.cache`. Zero when no cache is
     /// attached, which is a cold cache and not a residue.
     pub aids: u64,
@@ -194,12 +198,10 @@ pub enum SpacePurgeError {
 /// one it must not perform, and the space stands so a retry can still
 /// make the guarantee.
 ///
-/// Erases nothing for a space with no registry row: the report carries
-/// `existed = false`, the transaction is left unchanged, and **no key is
-/// destroyed** — a no-op must not append a destruction record for a key
-/// that never existed. Re-running the erase on an already-erased space
-/// is that same no-op, which is what makes a replay of the durable
-/// delete record safe.
+/// A space with no registry row still has its declarations erased, reported
+/// in `declarations` with `existed = false`. No key destruction is attempted:
+/// a purged key stays destroyed, and a never-provisioned key stays absent.
+/// Data rows and credentials are untouched on this path.
 ///
 /// # Errors
 /// Returns the redb or sub-operation failure that stopped the erase. The caller
@@ -215,11 +217,16 @@ pub fn space_purge(
     now_unix_ms: u64,
 ) -> Result<SpacePurgeReport, SpacePurgeError> {
     let space_id = scope.space_id();
-    {
+    let absent = {
         let spaces = wtxn.open_table(SPACES_TABLE)?;
-        if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
-            return Ok(SpacePurgeReport::default());
-        }
+        let row = spaces.get(&space_key(namespace_id, space_id))?;
+        row.is_none()
+    };
+    if absent {
+        return Ok(SpacePurgeReport {
+            declarations: purge_declarations(wtxn, namespace_id, space_id)?,
+            ..SpacePurgeReport::default()
+        });
     }
 
     // First, before anything is released.
@@ -271,7 +278,7 @@ pub fn space_purge(
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
     purge_audit_trail(wtxn, namespace_id, space_id)?;
     purge_fingerprints(wtxn, space_id)?;
-    purge_declarations(wtxn, namespace_id, space_id)?;
+    report.declarations = purge_declarations(wtxn, namespace_id, space_id)?;
     release_residency(wtxn, namespace_id, space_id)?;
     report.sessions = purge_registry(wtxn, namespace_id, space_id)?;
 
@@ -1037,24 +1044,37 @@ fn purge_fingerprints(wtxn: &WriteTransaction, space_id: [u8; 16]) -> Result<(),
     Ok(())
 }
 
-/// Remove the vocabulary and credentials the space itself declared. The
+/// Remove the vocabulary and schema documents the space itself declared. The
 /// namespace-wide base declarations every space in the tenant resolves are a
 /// different scope and stay.
 fn purge_declarations(
     wtxn: &WriteTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
-) -> Result<(), SpacePurgeError> {
-    let mut types: Vec<(String, u32)> = Vec::new();
+) -> Result<u64, SpacePurgeError> {
+    let namespace = namespace_name_wtxn(wtxn, NamespaceId::from(namespace_id))?;
+    let mut types: Vec<(u32, String, u32)> = Vec::new();
     {
         let table = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
-        for entry in table.range((namespace_id, space_id, "")..)? {
-            let (key, value) = entry?;
-            let key = key.value();
-            if key.0 != namespace_id || key.1 != space_id {
-                break;
+        if namespace.is_some() {
+            for entry in table.range((namespace_id, space_id, "")..)? {
+                let (key, value) = entry?;
+                let key = key.value();
+                if key.0 != namespace_id || key.1 != space_id {
+                    break;
+                }
+                types.push((key.0, key.2.to_owned(), value.value()));
             }
-            types.push((key.2.to_owned(), value.value()));
+        } else {
+            // A tenant store can intern declaration names under local ids.
+            // The namespace-folded space id still identifies its declarations.
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = key.value();
+                if key.1 == space_id {
+                    types.push((key.0, key.2.to_owned(), value.value()));
+                }
+            }
         }
     }
     if !types.is_empty() {
@@ -1075,10 +1095,10 @@ fn purge_declarations(
             cursor.insert(&(), &high)?;
         }
         drop(cursor);
-        for (name, type_id) in &types {
+        for (type_namespace, name, type_id) in &types {
             wtxn.open_table(ENTITY_TYPES_TABLE)?.remove(type_id)?;
             wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?.remove(&(
-                namespace_id,
+                *type_namespace,
                 space_id,
                 name.as_str(),
             ))?;
@@ -1171,27 +1191,61 @@ fn purge_declarations(
             .remove(&(space_id, qname.as_str()))?;
     }
 
-    let Some(namespace) = namespace_name_wtxn(wtxn, NamespaceId::from(namespace_id))? else {
-        return Ok(());
-    };
-    let name = namespace.as_str();
-    let mut versions: Vec<u32> = Vec::new();
+    let mut versions: Vec<(String, u32)> = Vec::new();
     {
         let table = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-        for entry in table.range((name, space_id, 0u32)..=(name, space_id, u32::MAX))? {
-            let (key, _) = entry?;
-            versions.push(key.value().2);
+        if let Some(name) = namespace.as_deref() {
+            for entry in table.range((name, space_id, 0u32)..=(name, space_id, u32::MAX))? {
+                let (key, _) = entry?;
+                versions.push((name.to_owned(), key.value().2));
+            }
+        } else {
+            for entry in table.iter()? {
+                let (key, _) = entry?;
+                let key = key.value();
+                if key.1 == space_id {
+                    versions.push((key.0.to_owned(), key.2));
+                }
+            }
+        }
+    }
+    let mut active_names = Vec::new();
+    {
+        let table = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+        if let Some(name) = namespace.as_deref() {
+            if table.get(&(name, space_id))?.is_some() {
+                active_names.push(name.to_owned());
+            }
+        } else {
+            for entry in table.iter()? {
+                let (key, _) = entry?;
+                let key = key.value();
+                if key.1 == space_id {
+                    active_names.push(key.0.to_owned());
+                }
+            }
+        }
+    }
+    let declarations = (types.len()
+        + coined.len()
+        + predicates.len()
+        + relation_types.len()
+        + extractors.len()
+        + versions.len()
+        + active_names.len()) as u64;
+    {
+        let mut table = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
+        for (name, version) in versions {
+            table.remove(&(name.as_str(), space_id, version))?;
         }
     }
     {
-        let mut table = wtxn.open_table(SCHEMA_VERSIONS_TABLE)?;
-        for version in versions {
-            table.remove(&(name, space_id, version))?;
+        let mut table = wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?;
+        for name in active_names {
+            table.remove(&(name.as_str(), space_id))?;
         }
     }
-    wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?
-        .remove(&(name, space_id))?;
-    Ok(())
+    Ok(declarations)
 }
 
 /// Release the space's resident charge and drop its accounting row.

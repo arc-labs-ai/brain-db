@@ -3863,6 +3863,230 @@ mod tests {
         );
     }
 
+    fn space_schema_update_body(space: [u8; 16]) -> Vec<u8> {
+        use crate::recovery::phase_bodies::{encode_schema_update, SchemaUpdateBody};
+
+        encode_schema_update(&SchemaUpdateBody {
+            namespace: "acme".into(),
+            version: 1,
+            space,
+            blob: b"namespace acme\ndefine entity_type Project { attributes {} }\n".to_vec(),
+            created_at_unix_nanos: NOW,
+            replace_all: false,
+            drops: Vec::new(),
+        })
+    }
+
+    fn space_delete_body(scope: RowScope) -> Vec<u8> {
+        crate::recovery::phase_bodies::encode_space_delete(
+            &crate::recovery::phase_bodies::SpaceDeleteBody {
+                namespace_id: scope.namespace_id,
+                space_id: scope.space_id_bytes,
+            },
+        )
+    }
+
+    #[test]
+    fn replayed_purge_clears_a_resurrected_schema() {
+        use crate::schema::store::{schema_active_exact, schema_get};
+        use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
+        use redb::ReadableTable as _;
+
+        // A shard id need not be the id assigned by a tenant's local registry.
+        for namespace_id in [1, 7] {
+            let dir = TempDir::new().unwrap();
+            let (db, _space_keys) = db_with_space_keys(&dir);
+            let scope = RowScope::from_bytes(namespace_id, [0xAB; 16]);
+            let decl = DeclScope::space("acme", scope.space_id_bytes);
+            let create = space_create_body(scope);
+            let schema = space_schema_update_body(scope.space_id_bytes);
+            let delete = space_delete_body(scope);
+
+            for _ in 0..2 {
+                db.apply_space_create(1, &create).unwrap();
+                db.apply_schema_update(2, &schema).unwrap();
+                {
+                    let rtxn = db.read_txn().unwrap();
+                    assert!(schema_get(&rtxn, decl, 1).unwrap().is_some());
+                    assert_eq!(
+                        crate::namespace::namespace_name(
+                            &rtxn,
+                            brain_core::NamespaceId::from(namespace_id),
+                        )
+                        .unwrap()
+                        .is_some(),
+                        namespace_id == 1,
+                    );
+                }
+                db.apply_space_delete(3, NOW, &delete).unwrap();
+
+                let rtxn = db.read_txn().unwrap();
+                assert!(schema_get(&rtxn, decl, 1).unwrap().is_none());
+                assert_eq!(schema_active_exact(&rtxn, decl).unwrap(), None);
+                assert!(rtxn
+                    .open_table(ENTITY_TYPES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .get(&(1, scope.space_id_bytes, "Project"))
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn absent_space_purge_clears_declarations_and_reports_them() {
+        use crate::registry::keys::RefuseSpaceKeys;
+        use crate::registry::space_delete_registry;
+        use crate::schema::store::{schema_active_exact, schema_get};
+        use crate::space::purge::{space_purge, SpacePurgeReport};
+
+        for direct in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let (db, _space_keys) = db_with_space_keys(&dir);
+            let scope = RowScope::from_bytes(1, [0xAB; 16]);
+            let decl = DeclScope::space("acme", scope.space_id_bytes);
+            let schema = space_schema_update_body(scope.space_id_bytes);
+            db.apply_space_create(1, &space_create_body(scope)).unwrap();
+            db.apply_schema_update(2, &schema).unwrap();
+
+            let wtxn = db.write_txn().unwrap();
+            let first = space_delete_registry(
+                &wtxn,
+                None,
+                db.space_keys(),
+                None,
+                scope.namespace_id,
+                scope.space_id_bytes,
+                NOW / 1_000_000,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            assert!(first.existed);
+            assert_eq!(first.declarations, 3);
+
+            db.apply_schema_update(2, &schema).unwrap();
+            {
+                let rtxn = db.read_txn().unwrap();
+                assert!(schema_get(&rtxn, decl, 1).unwrap().is_some());
+            }
+            let wtxn = db.write_txn().unwrap();
+            // This key source refuses every destruction, so declaration-only
+            // cleanup must not ask it to destroy a key.
+            let report = if direct {
+                space_purge(
+                    &wtxn,
+                    None,
+                    &RefuseSpaceKeys,
+                    None,
+                    scope.namespace_id,
+                    decl,
+                    NOW / 1_000_000,
+                )
+            } else {
+                space_delete_registry(
+                    &wtxn,
+                    None,
+                    &RefuseSpaceKeys,
+                    None,
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    NOW / 1_000_000,
+                )
+            }
+            .unwrap();
+            wtxn.commit().unwrap();
+
+            assert_eq!(
+                report,
+                SpacePurgeReport {
+                    declarations: 3,
+                    ..SpacePurgeReport::default()
+                },
+            );
+            assert_ne!(report, first);
+            let rtxn = db.read_txn().unwrap();
+            assert!(schema_get(&rtxn, decl, 1).unwrap().is_none());
+            assert_eq!(schema_active_exact(&rtxn, decl).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn replayed_purge_keeps_the_space_and_key_unprovisionable() {
+        use crate::registry::keys::{keystore_names, SpaceKeyError, SpaceKeys as _};
+        use crate::registry::{space_create, space_get, RegistryError};
+
+        let dir = TempDir::new().unwrap();
+        let (db, space_keys) = db_with_space_keys(&dir);
+        let scope = RowScope::from_bytes(1, [0xAB; 16]);
+        for _ in 0..2 {
+            db.apply_space_create(1, &space_create_body(scope)).unwrap();
+            db.apply_schema_update(2, &space_schema_update_body(scope.space_id_bytes))
+                .unwrap();
+            db.apply_space_delete(3, NOW, &space_delete_body(scope))
+                .unwrap();
+        }
+
+        let (namespace, space) = keystore_names(scope);
+        assert!(space_keys.is_destroyed(&namespace, &space));
+        assert!(!space_keys.holds_space_key(&namespace, &space));
+        assert!(matches!(
+            space_keys.mint_space_key(&namespace, &space),
+            Err(SpaceKeyError::Keystore(
+                brain_crypto::KeystoreError::SpaceKeyDestroyed { .. }
+            )),
+        ));
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            space_create(
+                &wtxn,
+                space_keys.as_ref(),
+                scope.namespace_id,
+                scope.space_id_bytes,
+                "u:ab".into(),
+                NOW,
+                None,
+            ),
+            Err(RegistryError::SpaceKey(SpaceKeyError::Keystore(
+                brain_crypto::KeystoreError::SpaceKeyDestroyed { .. }
+            ))),
+        ));
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert!(space_get(&rtxn, scope.namespace_id, scope.space_id_bytes)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn post_purge_schema_update_for_another_space_still_applies() {
+        use crate::schema::store::{schema_active_exact, schema_get};
+
+        for namespace_id in [1, 7] {
+            let dir = TempDir::new().unwrap();
+            let (db, _space_keys) = db_with_space_keys(&dir);
+            let scope = RowScope::from_bytes(namespace_id, [0xAB; 16]);
+            let sibling = [0xCD; 16];
+            let delete = space_delete_body(scope);
+            db.apply_space_create(1, &space_create_body(scope)).unwrap();
+            db.apply_schema_update(2, &space_schema_update_body(scope.space_id_bytes))
+                .unwrap();
+            db.apply_space_delete(3, NOW, &delete).unwrap();
+            db.apply_schema_update(4, &space_schema_update_body(sibling))
+                .unwrap();
+            db.apply_space_delete(3, NOW, &delete).unwrap();
+
+            let rtxn = db.read_txn().unwrap();
+            let sibling_decl = DeclScope::space("acme", sibling);
+            assert!(schema_get(&rtxn, sibling_decl, 1).unwrap().is_some());
+            assert_eq!(schema_active_exact(&rtxn, sibling_decl).unwrap(), Some(1));
+            assert!(
+                schema_get(&rtxn, DeclScope::space("acme", scope.space_id_bytes), 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn schema_drop_and_replace_replay_reconstruct_final_state() {
         use crate::recovery::phase_bodies::{
