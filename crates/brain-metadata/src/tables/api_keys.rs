@@ -386,7 +386,10 @@ mod permission_gate_tests {
         );
         assert_eq!(bits::READ_ONLY, bits::RECALL | bits::INTROSPECT);
         assert_eq!(bits::READ_WRITE & bits::INTROSPECT, bits::INTROSPECT);
-        assert_eq!(bits::READ_WRITE & (bits::SCHEMA_ADMIN | bits::MAINTENANCE), 0);
+        assert_eq!(
+            bits::READ_WRITE & (bits::SCHEMA_ADMIN | bits::MAINTENANCE),
+            0
+        );
         let scoped = bits::INTROSPECT | bits::SCHEMA_ADMIN | bits::MAINTENANCE;
         assert_eq!(bits::FULL & scoped, scoped);
         assert_eq!(

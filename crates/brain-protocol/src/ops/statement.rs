@@ -1183,7 +1183,8 @@ mod tests_resp {
     fn wire_evidence_uses_the_authenticated_source_group() {
         let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 7);
         let wire = EvidenceRefWire::Inline(vec![memory.to_be_bytes()]);
-        let alice = brain_core::WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));
+        let alice =
+            brain_core::WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));
         let bob = brain_core::WriterChannel::delegated(7, 71, SubjectRef::Entity(EntityId::new()));
         let alice_evidence = evidence_ref_from_wire(&wire, alice.source_group()).unwrap();
         let bob_evidence = evidence_ref_from_wire(&wire, bob.source_group()).unwrap();

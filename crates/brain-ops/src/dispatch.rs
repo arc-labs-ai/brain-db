@@ -211,7 +211,9 @@ impl RequestCaller {
             Some(subject) => brain_core::WriterChannel::delegated(
                 group_id,
                 writer_id,
-                brain_core::SubjectRef::Entity(brain_core::EntityId::from_bytes(subject.to_bytes())),
+                brain_core::SubjectRef::Entity(brain_core::EntityId::from_bytes(
+                    subject.to_bytes(),
+                )),
             ),
             None if self.delegated => brain_core::WriterChannel {
                 key_id: writer_id,
@@ -1385,8 +1387,7 @@ mod tests {
 
     #[test]
     fn different_credentials_are_independent_source_groups() {
-        let subject =
-            brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let subject = brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
         let principal = full_caller().delegated(Some(subject));
         let mut other_user = principal.clone();
         other_user.user_id[0] ^= 1;
