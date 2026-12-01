@@ -888,18 +888,17 @@ pub fn writer_error_from_wal_sink(e: WalSinkError) -> WriterError {
     }
 }
 
-/// Refuse a write whose vectors were produced by an embedding model
-/// other than the one the shard's arena holds.
+/// Refuse a write whose vectors cannot be proven to come from the
+/// embedding model the shard's arena holds.
 ///
 /// Vectors from two models are not comparable: such a vector scores as
 /// noise, and the HNSW edges built from its distances degrade the
 /// same-model vectors around it until the graph is rebuilt. Neither is
 /// repairable from the read side, so the write is refused.
 ///
-/// `UpsertMemory` is the only phase that both carries a vector and
-/// names the model that produced it. `UpdateEmbedding` carries a
-/// vector and no fingerprint; `ADMIN_MIGRATE_EMBEDDINGS` is refused on
-/// the wire, so no caller submits one.
+/// `UpsertMemory` must name the bound model. `UpdateEmbedding` carries
+/// no producing-model fingerprint, so it cannot prove a match and is
+/// refused whenever a model is bound.
 fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         if let Phase::UpsertMemory {
@@ -913,6 +912,12 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
                      vectors from two models are not comparable, so the write is refused"
                 )));
             }
+        } else if matches!(phase, Phase::UpdateEmbedding { .. }) {
+            return Err(WriterError::InvalidRequest(format!(
+                "embedding model unverified: UpdateEmbedding carries no producing-model \
+                 fingerprint to match the shard's index model {active:02x?}; \
+                 vectors from an unproven model are not comparable, so the write is refused"
+            )));
         }
     }
     Ok(())
@@ -2080,6 +2085,114 @@ mod tests {
             !memory_row_present(&metadata, id),
             "the refused write must commit no metadata"
         );
+    }
+
+    #[tokio::test]
+    async fn submit_refuses_update_embedding_without_model_proof() {
+        use crate::writer::wal_sink::RecordingWalSink;
+
+        let (_dir, mut writer, shared) = build_writer_with_shared();
+        let metadata = writer.shared_store().clone();
+        let sink = Arc::new(RecordingWalSink::new());
+        writer = writer.with_wal_sink(sink.clone());
+        writer.seed_embedding_model([0xAA; 16]);
+        let id = MemoryId::pack(0, 1, 0);
+        let write = Write::single(
+            WriteId::new(),
+            SpaceId::new(),
+            Phase::UpdateEmbedding {
+                id,
+                new_vector: Box::new(one_hot(1)),
+            },
+        );
+
+        let err = writer
+            .submit(write)
+            .await
+            .expect_err("an embedding update must prove its producing model");
+        assert!(
+            matches!(
+                err,
+                WriterError::InvalidRequest(ref m) if m.contains("embedding model unverified")
+            ),
+            "got {err:?}",
+        );
+        assert!(sink.is_empty(), "the refused write must not reach the WAL");
+        assert!(
+            !shared.contains(id),
+            "the unproven vector must not reach HNSW",
+        );
+        assert!(!memory_row_present(&metadata, id));
+    }
+
+    #[tokio::test]
+    async fn submit_matching_upsert_does_not_prove_update_embedding_model() {
+        use crate::writer::wal_sink::RecordingWalSink;
+
+        let (_dir, mut writer, shared) = build_writer_with_shared();
+        let metadata = writer.shared_store().clone();
+        let sink = Arc::new(RecordingWalSink::new());
+        writer = writer.with_wal_sink(sink.clone());
+        writer.seed_embedding_model([0xAA; 16]);
+        let id = MemoryId::pack(0, 1, 0);
+        let write = Write::from_phases(
+            WriteId::new(),
+            SpaceId::new(),
+            vec![
+                upsert_stamped(id, [0xAA; 16]),
+                Phase::UpdateEmbedding {
+                    id,
+                    new_vector: Box::new([0.5_f32; VECTOR_DIM]),
+                },
+            ],
+        );
+
+        let err = writer
+            .submit(write)
+            .await
+            .expect_err("a matching upsert cannot attest an embedding update's producing model");
+        assert!(
+            matches!(
+                err,
+                WriterError::InvalidRequest(ref m) if m.contains("embedding model unverified")
+            ),
+            "got {err:?}",
+        );
+        assert!(
+            sink.is_empty(),
+            "the entire write must be refused before WAL append",
+        );
+        assert!(!shared.contains(id), "neither phase may reach HNSW");
+        assert!(!memory_row_present(&metadata, id));
+    }
+
+    #[tokio::test]
+    async fn an_unseeded_writer_accepts_update_embedding() {
+        let (_dir, writer, shared) = build_writer_with_shared();
+        let id = MemoryId::pack(0, 1, 0);
+        let space = SpaceId::new();
+        writer
+            .submit(Write::single(
+                WriteId::new(),
+                space,
+                upsert_stamped(id, [0xCD; 16]),
+            ))
+            .await
+            .expect("create the memory to update");
+
+        let ack = writer
+            .submit(Write::single(
+                WriteId::new(),
+                space,
+                Phase::UpdateEmbedding {
+                    id,
+                    new_vector: Box::new(one_hot(1)),
+                },
+            ))
+            .await
+            .expect("an unbound writer accepts an embedding update");
+        assert!(matches!(ack.single_phase(), PhaseAck::EmbeddingUpdated));
+        assert!(shared.contains(id));
     }
 
     #[tokio::test]
