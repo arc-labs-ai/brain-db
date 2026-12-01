@@ -408,9 +408,9 @@ pub fn space_list(
 
 /// Physically erase every row owned by `(namespace, space)`.
 ///
-/// An absent space row is an idempotent no-op and returns `Ok(false)`. A
-/// present row is removed together with its memories, graph, declarations,
-/// indexes, vectors, audit rows, sessions, and registry data.
+/// An absent space row still has its declarations erased, without touching
+/// its key. A present row is removed together with its memories, graph,
+/// declarations, indexes, vectors, audit rows, sessions, and registry data.
 ///
 /// `credentials` belongs to the named namespace. Its space overrides commit
 /// their erasure before the metadata transaction releases the space's rows.
@@ -429,11 +429,21 @@ pub fn space_delete_registry(
     space_id: [u8; 16],
     now_unix_ms: u64,
 ) -> Result<SpacePurgeReport, SpacePurgeError> {
-    {
+    let absent = {
         let spaces = wtxn.open_table(SPACES_TABLE)?;
-        if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
-            return Ok(SpacePurgeReport::default());
-        }
+        let row = spaces.get(&space_key(namespace_id, space_id))?;
+        row.is_none()
+    };
+    if absent {
+        return space_purge(
+            wtxn,
+            aids,
+            space_keys,
+            None,
+            namespace_id,
+            DeclScope::space("", space_id),
+            now_unix_ms,
+        );
     }
     // The namespace NAME is required by one thing only: erasing the space's
     // provider overrides, which are keyed by name in their own file. A caller
