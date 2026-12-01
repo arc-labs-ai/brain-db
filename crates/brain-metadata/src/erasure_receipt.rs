@@ -105,7 +105,15 @@ pub const NOT_REACHED: [NotReachedClass; 32] = [
     NotReachedClass { class: "a memory's text, write-artifact bundle and embedding where the memory names no subject", covered_by: "the space-level payload key: a space purge destroys it, and no subject erasure can name it. Cover, not erasure" },
     NotReachedClass { class: "the aid vector tables", covered_by: "droppability. The rows live outside the row store and outside the snapshot set, and the file is dropped by phase 1, by a space purge, by FORGET, by slot reclaim and by statement retirement" },
     NotReachedClass { class: "lexical term dictionaries and postings, and graph adjacency", covered_by: "rebuilt away by phase 2, and excluded from the snapshot set, so no backup of an index survives for a restore to resurrect" },
-    NotReachedClass { class: "the trigram index and entity vectors", covered_by: "in the live store, torn down with the last readable mention. In a pre-erasure snapshot, snapshot retention and nothing else" },
+    NotReachedClass {
+        class: "the trigram index and entity vectors",
+        covered_by: "in the live store, the trigram index is torn down with the last readable \
+            mention. The entity vector row is unlinked from the B-tree at the same point, not \
+            overwritten. Its plaintext bytes remain in a freed page of the live database file \
+            until redb reuses that page, which nothing in this engine forces. A file-level copy \
+            of the store taken after erasure can still contain the vector. In a pre-erasure \
+            snapshot or a post-erasure file-level copy, snapshot retention and nothing else",
+    },
     NotReachedClass { class: "the pooled lexical writer's heap", covered_by: "zeroed at phase 1" },
     NotReachedClass { class: "the derivation workers' buffers", covered_by: "not zeroable: cancellation is not promised. Bounded by the fence dropping their output, and by the provider's retention class" },
     NotReachedClass { class: "the resident decrypted view", covered_by: "zeroed at phase 1. Swap and core dumps are an operator-environment concern: the guarantee is about data at rest" },
@@ -782,6 +790,20 @@ mod tests {
         assert!(text.contains("every phase-body record in the WAL"));
         assert!(text.contains("a keystore backup older than a destruction"));
         assert!(text.contains("the endpoint's retention"));
+        assert!(text.contains(
+            "The entity vector row is unlinked from the B-tree at the same point, not overwritten."
+        ));
+        assert!(text.contains(
+            "Its plaintext bytes remain in a freed page of the live database file until redb \
+             reuses that page, which nothing in this engine forces."
+        ));
+        assert!(text.contains(
+            "A file-level copy of the store taken after erasure can still contain the vector."
+        ));
+        assert!(text.contains(
+            "In a pre-erasure snapshot or a post-erasure file-level copy, snapshot retention \
+             and nothing else"
+        ));
         // A disclosed hole renders with its cover, so a reader sees "nothing".
         assert!(text.contains("nothing. An Inactive space"));
         // The LLM cache is no longer a hole: its values and its address are
