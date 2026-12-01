@@ -101,7 +101,7 @@ pub struct NotReachedClass {
 /// Holding the two in agreement is review work that no build step can check,
 /// and by the register's own rule a new place a payload or an identifier is
 /// written is an entry in this column before it is code.
-pub const NOT_REACHED: [NotReachedClass; 32] = [
+pub const NOT_REACHED: [NotReachedClass; 33] = [
     NotReachedClass { class: "a memory's text, write-artifact bundle and embedding where the memory names no subject", covered_by: "the space-level payload key: a space purge destroys it, and no subject erasure can name it. Cover, not erasure" },
     NotReachedClass { class: "the aid vector tables", covered_by: "droppability. The rows live outside the row store and outside the snapshot set, and the file is dropped by phase 1, by a space purge, by FORGET, by slot reclaim and by statement retirement" },
     NotReachedClass { class: "lexical term dictionaries and postings, and graph adjacency", covered_by: "rebuilt away by phase 2, and excluded from the snapshot set, so no backup of an index survives for a restore to resurrect" },
@@ -114,9 +114,27 @@ pub const NOT_REACHED: [NotReachedClass; 32] = [
             of the store taken after erasure can still contain the vector. In a pre-erasure \
             snapshot or a post-erasure file-level copy, snapshot retention and nothing else",
     },
-    NotReachedClass { class: "the pooled lexical writer's heap", covered_by: "zeroed at phase 1" },
+    NotReachedClass {
+        class: "the resident search indexes: memory HNSW, entity HNSW, statement-question index, \
+            HyPE pool and per-space graph cache",
+        covered_by: "nothing until the indexes are rebuilt. An erased subject's plaintext \
+            vectors remain in them until then. A recall with include_text=false can still \
+            return the memory's id and a similarity score computed against its erased vector. \
+            With include_text=true the refused text read fails the whole recall. The index \
+            snapshot carries the same plaintext vectors at rest; restarting does not clear them",
+    },
+    NotReachedClass {
+        class: "the pooled lexical writer's heap",
+        covered_by: "not zeroed by erasure. Bounded by the holding process's lifetime: a process \
+            holding it can retain the plaintext until it exits",
+    },
     NotReachedClass { class: "the derivation workers' buffers", covered_by: "not zeroable: cancellation is not promised. Bounded by the fence dropping their output, and by the provider's retention class" },
-    NotReachedClass { class: "the resident decrypted view", covered_by: "zeroed at phase 1. Swap and core dumps are an operator-environment concern: the guarantee is about data at rest" },
+    NotReachedClass {
+        class: "the resident decrypted view",
+        covered_by: "not zeroed by erasure. Bounded by the holding process's lifetime: a process \
+            holding it can retain the plaintext until it exits. Swap and core dumps are an \
+            operator-environment concern",
+    },
     NotReachedClass { class: "a provider's own copy of text sent out", covered_by: "the endpoint's retention and training class, named in this receipt" },
     NotReachedClass { class: "the content-dedup index", covered_by: "the digests are keyed under a per-space-and-subject MAC key that phase 1 destroys, so even a pre-erasure copy of the index admits no probe" },
     NotReachedClass { class: "the WAL record's plaintext pinned context", covered_by: "nothing. An Inactive space that is never activated never advances past it, and the WAL is shard-wide" },
@@ -144,7 +162,7 @@ pub const NOT_REACHED: [NotReachedClass; 32] = [
     NotReachedClass { class: "a keystore backup older than a destruction", covered_by: "the keystore's open rule. A keystore opens only at the anchored destruction log's head, so a backup behind that head does not open until the missing destructions are replayed into it, and destruction log retention outlives any keystore backup" },
 ];
 
-const _: () = assert!(NOT_REACHED.len() == 32);
+const _: () = assert!(NOT_REACHED.len() == 33);
 
 /// The register's canonical rendering: one line per class, `class` then
 /// `covered_by`, tab-separated, newline-terminated, in declaration order.
@@ -784,12 +802,31 @@ mod tests {
             .append(draft(ReceiptKind::Phase1), &signer)
             .unwrap()
             .receipt;
-        assert_eq!(r.not_reached_count, 32);
+        assert_eq!(r.not_reached_count, 33);
         assert_eq!(r.not_reached_digest, not_reached_digest());
         let text = r.render();
         assert!(text.contains("every phase-body record in the WAL"));
         assert!(text.contains("a keystore backup older than a destruction"));
         assert!(text.contains("the endpoint's retention"));
+        assert!(text.contains(
+            "the resident search indexes: memory HNSW, entity HNSW, statement-question index, \
+             HyPE pool and per-space graph cache"
+        ));
+        assert!(text.contains(
+            "nothing until the indexes are rebuilt. An erased subject's plaintext vectors \
+             remain in them until then."
+        ));
+        assert!(text.contains(
+            "A recall with include_text=false can still return the memory's id and a similarity \
+             score computed against its erased vector."
+        ));
+        assert!(text.contains(
+            "With include_text=true the refused text read fails the whole recall."
+        ));
+        assert!(text.contains(
+            "The index snapshot carries the same plaintext vectors at rest; restarting does \
+             not clear them"
+        ));
         assert!(text.contains(
             "The entity vector row is unlinked from the B-tree at the same point, not overwritten."
         ));
@@ -815,6 +852,20 @@ mod tests {
         assert!(NOT_REACHED
             .iter()
             .all(|e| !e.class.is_empty() && !e.covered_by.is_empty()));
+    }
+    #[test]
+    fn resident_buffers_disclose_plaintext_retention_without_claiming_zeroing() {
+        for class in ["the pooled lexical writer's heap", "the resident decrypted view"] {
+            let entry = NOT_REACHED.iter().find(|entry| entry.class == class).unwrap();
+            assert!(entry.covered_by.starts_with("not zeroed by erasure."));
+            assert!(entry.covered_by.contains("holding process's lifetime"));
+            assert!(entry
+                .covered_by
+                .contains("holding it can retain the plaintext until it exits"));
+        }
+        assert!(NOT_REACHED
+            .iter()
+            .all(|entry| !entry.covered_by.contains("zeroed at phase 1")));
     }
     #[test]
     fn the_register_digest_binds_the_enumeration_the_receipt_was_issued_under() {
