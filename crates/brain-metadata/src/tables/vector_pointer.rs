@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 
+use brain_core::MemoryId;
 use brain_storage::frames::FRAME_MAX_ROWS;
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 /// Which key opens the frame row this pointer names.
 ///
@@ -37,7 +39,12 @@ pub enum VectorPointerError {
     InvalidSealedUnder { tag: u8 },
 }
 
-/// Where one row's vector lives inside a space's segments.
+/// The exact `(segment, frame_offset, row_index)` placement of one memory's vector.
+///
+/// Every pointer names a frame and a row within the frame row bound; there is no
+/// unplaced pointer. The memory's space determines which segment directory to use.
+/// A placement does not prove that its frame exists on disk. A pointer whose frame
+/// is missing is a recovery concern the caller must handle, not an absent vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorPointer {
     /// Segment sequence number inside the space's `vectors/` directory.
@@ -54,7 +61,10 @@ pub struct VectorPointer {
 pub const VECTOR_POINTER_BYTES: usize = 19;
 
 impl VectorPointer {
-    /// Construct a pointer to a row permitted by the frame format.
+    /// Construct a pointer with an exact frame placement and a permitted row index.
+    ///
+    /// The caller supplies the placement returned by the frame append. Construction
+    /// does not check the frame's existence, durability, row count, or memory identity.
     ///
     /// # Errors
     /// Refuses row indices at or above [`FRAME_MAX_ROWS`].
@@ -124,12 +134,119 @@ impl VectorPointer {
     }
 }
 
-/// `MemoryId.to_be_bytes()` maps to the pointer to its vector.
+/// `MemoryId.to_be_bytes()` maps to its vector's exact frame placement.
+///
+/// Materialized by [`super::materialize_all_tables`] on store open.
 pub const MEMORY_VECTOR_POINTERS_TABLE: redb::TableDefinition<
     'static,
     [u8; 16],
     [u8; VECTOR_POINTER_BYTES],
 > = redb::TableDefinition::new("memory_vector_pointers");
+
+/// Why a vector placement could not be stored, read, or removed.
+#[derive(thiserror::Error, Debug)]
+pub enum VectorPointerOpError {
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("invalid vector pointer for memory {memory_id:?}: {source}")]
+    InvalidPointer {
+        memory_id: MemoryId,
+        #[source]
+        source: VectorPointerError,
+    },
+}
+
+/// Store `memory_id`'s exact frame placement in the caller's write transaction.
+///
+/// Requires a complete [`VectorPointer`]; an unplaced vector cannot be stored.
+/// Replaces any prior placement for this id. The caller must fsync the frame before
+/// committing this transaction and commit the memory row in the same transaction.
+/// A crash between the frame fsync and the pointer commit can leave an unreferenced
+/// frame. A pointer present with no frame on disk is a recovery concern the caller
+/// must handle; this table neither checks nor repairs frame files.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_vector_pointer_put(
+    wtxn: &WriteTransaction,
+    memory_id: MemoryId,
+    pointer: VectorPointer,
+) -> Result<(), VectorPointerOpError> {
+    let mut table = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    table.insert(&memory_id.to_be_bytes(), &pointer.to_bytes())?;
+    Ok(())
+}
+
+/// Read `memory_id`'s exact frame placement from this transaction's snapshot.
+///
+/// Returns `None` only when the id has no pointer. The caller must resolve the
+/// memory's space and handle a missing frame as a recovery concern.
+///
+/// # Errors
+/// Returns a redb failure or refuses a stored pointer with an invalid row or sealing tag.
+pub fn memory_vector_pointer_get(
+    rtxn: &ReadTransaction,
+    memory_id: MemoryId,
+) -> Result<Option<VectorPointer>, VectorPointerOpError> {
+    let table = rtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    pointer_from_table(&table, memory_id)
+}
+
+/// Remove `memory_id`'s placement in the caller's write transaction.
+///
+/// An absent id is a no-op. Removing a pointer does not remove its frame or any
+/// other row in that frame. The caller coordinates the memory's deletion in this
+/// transaction and frame reclamation after readers no longer need the frame.
+///
+/// # Errors
+/// Returns the redb failure that stopped the removal.
+pub fn memory_vector_pointer_remove(
+    wtxn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<(), VectorPointerOpError> {
+    let mut table = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    table.remove(&memory_id.to_be_bytes())?;
+    Ok(())
+}
+
+/// Resolve a shortlist of memory ids to exact frame placements in one snapshot.
+///
+/// Opens the table once, omits absent ids, and retains input order and duplicate
+/// occurrences. The result feeds [`group_by_frame`] directly. Empty input returns
+/// no placements. The caller must establish that the ids belong to one space before
+/// grouping them: segment and frame numbers are local to a space. Missing frame files
+/// remain the caller's recovery concern.
+///
+/// # Errors
+/// Returns a redb failure or refuses any stored pointer with an invalid row or sealing tag.
+pub fn memory_vector_pointer_get_batch(
+    rtxn: &ReadTransaction,
+    memory_ids: &[MemoryId],
+) -> Result<Vec<(u128, VectorPointer)>, VectorPointerOpError> {
+    let table = rtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    let mut pointers = Vec::with_capacity(memory_ids.len());
+    for &memory_id in memory_ids {
+        if let Some(pointer) = pointer_from_table(&table, memory_id)? {
+            pointers.push((memory_id.raw(), pointer));
+        }
+    }
+    Ok(pointers)
+}
+
+fn pointer_from_table(
+    table: &impl ReadableTable<[u8; 16], [u8; VECTOR_POINTER_BYTES]>,
+    memory_id: MemoryId,
+) -> Result<Option<VectorPointer>, VectorPointerOpError> {
+    table
+        .get(&memory_id.to_be_bytes())?
+        .map(|row| {
+            VectorPointer::from_bytes(row.value())
+                .map_err(|source| VectorPointerOpError::InvalidPointer { memory_id, source })
+        })
+        .transpose()
+}
 
 /// All requested rows served by opening one frame in a space's segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +285,155 @@ pub fn group_by_frame(pointers: &[(u128, VectorPointer)]) -> Vec<FrameFetch> {
             }
         })
         .collect()
+}
+
+#[cfg(all(test, not(miri)))]
+mod table_tests {
+    use super::*;
+    use redb::ReadableDatabase;
+
+    #[test]
+    fn pointer_table_round_trips_and_replaces_a_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let memory_id = MemoryId::pack(7, 12, 1);
+        let subject = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
+        let space = VectorPointer::new(3, 8192, 0, SealedUnder::Space).unwrap();
+
+        for pointer in [subject, space] {
+            let wtxn = db.begin_write().unwrap();
+            memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            assert_eq!(
+                memory_vector_pointer_get(&rtxn, memory_id).unwrap(),
+                Some(pointer),
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_store_has_no_pointer_for_an_absent_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            memory_vector_pointer_get(&rtxn, MemoryId::pack(7, 12, 1)).unwrap(),
+            None,
+        );
+    }
+
+    #[test]
+    fn removal_leaves_other_pointers_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let removed = MemoryId::pack(7, 12, 1);
+        let retained = MemoryId::pack(7, 13, 1);
+        let pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
+        let wtxn = db.begin_write().unwrap();
+        for memory_id in [removed, retained] {
+            memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.begin_write().unwrap();
+        memory_vector_pointer_remove(&wtxn, removed).unwrap();
+        memory_vector_pointer_remove(&wtxn, removed).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(memory_vector_pointer_get(&rtxn, removed).unwrap(), None);
+        assert_eq!(
+            memory_vector_pointer_get(&rtxn, retained).unwrap(),
+            Some(pointer),
+        );
+    }
+
+    #[test]
+    fn batch_preserves_requested_occurrences_and_groups_by_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let first = MemoryId::pack(7, 12, 1);
+        let second = MemoryId::pack(7, 13, 1);
+        let absent = MemoryId::pack(7, 14, 1);
+        let first_pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
+        let second_pointer = VectorPointer::new(2, 4096, 1, SealedUnder::Subject).unwrap();
+        let wtxn = db.begin_write().unwrap();
+        memory_vector_pointer_put(&wtxn, first, first_pointer).unwrap();
+        memory_vector_pointer_put(&wtxn, second, second_pointer).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let pointers =
+            memory_vector_pointer_get_batch(&rtxn, &[first, absent, second, first]).unwrap();
+        assert_eq!(
+            pointers,
+            vec![
+                (first.raw(), first_pointer),
+                (second.raw(), second_pointer),
+                (first.raw(), first_pointer),
+            ],
+        );
+        assert_eq!(
+            group_by_frame(&pointers),
+            vec![FrameFetch {
+                segment: 2,
+                frame_offset: 4096,
+                rows: vec![(second.raw(), 1), (first.raw(), 3), (first.raw(), 3)],
+            }],
+        );
+        assert!(memory_vector_pointer_get_batch(&rtxn, &[])
+            .unwrap()
+            .is_empty());
+        assert!(memory_vector_pointer_get_batch(&rtxn, &[absent])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_aborted_write_does_not_publish_a_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let memory_id = MemoryId::pack(7, 12, 1);
+        let pointer = VectorPointer::new(2, 4096, 3, SealedUnder::Subject).unwrap();
+        let wtxn = db.begin_write().unwrap();
+        memory_vector_pointer_put(&wtxn, memory_id, pointer).unwrap();
+        wtxn.abort().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(memory_vector_pointer_get(&rtxn, memory_id).unwrap(), None);
+    }
+
+    #[test]
+    fn single_and_batch_reads_refuse_invalid_stored_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::fresh_db(&dir);
+        let memory_id = MemoryId::pack(7, 12, 1);
+        let mut raw = VectorPointer::new(2, 4096, 3, SealedUnder::Subject)
+            .unwrap()
+            .to_bytes();
+        raw[18] = 2;
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE).unwrap();
+            table.insert(&memory_id.to_be_bytes(), &raw).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let single_error = memory_vector_pointer_get(&rtxn, memory_id).unwrap_err();
+        let batch_error = memory_vector_pointer_get_batch(&rtxn, &[memory_id]).unwrap_err();
+        for error in [single_error, batch_error] {
+            assert!(matches!(
+                error,
+                VectorPointerOpError::InvalidPointer {
+                    memory_id: id,
+                    source: VectorPointerError::InvalidSealedUnder { tag: 2 },
+                } if id == memory_id
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

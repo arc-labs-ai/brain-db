@@ -187,10 +187,12 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
         STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
     };
     use text::TEXTS_TABLE;
+    use vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
     use worker_checkpoints::WORKER_CHECKPOINTS_TABLE;
 
     let _ = wtxn.open_table(SPACES_TABLE)?;
     let _ = wtxn.open_table(MEMORY_VECTORS_TABLE)?;
+    let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?;
