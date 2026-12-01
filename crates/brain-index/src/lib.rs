@@ -86,14 +86,13 @@ pub use statement_question_hnsw::{
     StatementQuestionHnswError, StatementQuestionHnswIndex,
 };
 pub use tantivy_shard::{
-    active_lexical_language, build_analyzer, expanded_memory_body, is_unsegmented_script,
-    lexical_terms, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
-    BrainTokenizer, IndexHandle, IndexStatus, LexicalDirs, LexicalError, LexicalFilters,
-    LexicalIndexes, LexicalOpenError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    LexicalScope, NamespaceLexical, NamespaceLexicalStartup, RankedItem, RankedItemId,
-    RebuildReason as TantivyRebuildReason, TantivyLexicalRetriever, WriterPermit, WriterPermits,
-    BRAIN_SCHEMA_VERSION, BRAIN_TOKENIZER_NAME, DEFAULT_RESIDENT_NAMESPACES,
-    DEFAULT_WRITER_PERMITS, OLD_SUFFIX as TANTIVY_OLD_SUFFIX,
-    REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
+    active_lexical_language, build_analyzer, expanded_memory_body, indexed_form_fingerprint,
+    is_unsegmented_script, lexical_terms, memory_text_schema, schema_payload_json,
+    statements_schema, BrainSchemaPayload, BrainTokenizer, IndexHandle, IndexStatus, LexicalDirs,
+    LexicalError, LexicalFilters, LexicalIndexes, LexicalOpenError, LexicalQuery, LexicalRetriever,
+    LexicalRetrieverConfig, LexicalScope, NamespaceLexical, NamespaceLexicalStartup, RankedItem,
+    RankedItemId, RebuildReason as TantivyRebuildReason, TantivyLexicalRetriever, WriterPermit,
+    WriterPermits, BRAIN_TOKENIZER_NAME, DEFAULT_RESIDENT_NAMESPACES, DEFAULT_WRITER_PERMITS,
+    OLD_SUFFIX as TANTIVY_OLD_SUFFIX, REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
 };
 pub use tombstones::TombstoneBitmap;

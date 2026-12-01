@@ -20,15 +20,15 @@ parking_lot.workspace = true
 # reads against the published main HNSW never block on writes.
 arc-swap = { workspace = true }
 # Lexical retrieval. tantivy provides the BM25 index used by the
-# LexicalRetriever, with a per-shard on-disk layout. Schema-version
+# LexicalRetriever, with a per-shard on-disk layout. Indexed-form
 # stamping uses serde_json on the tantivy IndexMeta payload.
 tantivy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Brain-side analyzer (URL + code-ID preservation + Porter English
 # stemming + NFC normalization). Registered under tantivy's `"default"`
-# analyzer name so the existing index schemas pick it up without a
-# schema-version bump.
+# analyzer name. The indexed-form stamp is derived from the analyzer's term
+# output, so adopting or changing an analyzer moves it automatically.
 regex = { workspace = true }
 rust-stemmers = { workspace = true }
 unicode-normalization = { workspace = true }

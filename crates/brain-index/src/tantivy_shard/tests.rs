@@ -5,15 +5,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tantivy::schema::FieldType;
+use tantivy::schema::{FieldType, Schema, TEXT};
 use tantivy::{Index, TantivyDocument};
 use tempfile::TempDir;
 
 use super::{
-    active_lexical_language, build_analyzer, memory_text_schema, schema_payload_json,
-    statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes,
-    LexicalScope, NamespaceLexical, RebuildReason, WriterPermits, BRAIN_SCHEMA_VERSION,
-    BRAIN_TOKENIZER_NAME, OLD_SUFFIX, REBUILD_SUFFIX,
+    active_lexical_language, build_analyzer, fingerprint_inputs, indexed_form_fingerprint,
+    lexical_terms, memory_text_schema, schema_payload_json, statements_schema, BrainSchemaPayload,
+    IndexHandle, IndexStatus, LexicalDirs, LexicalIndexes, LexicalScope, NamespaceLexical,
+    RebuildReason, WriterPermits, BRAIN_TOKENIZER_NAME, OLD_SUFFIX, PROBES, REBUILD_SUFFIX,
 };
 
 /// Resolves each namespace's index directories under one root.
@@ -139,7 +139,60 @@ fn statements_schema_matches_spec() {
 }
 
 // ---------------------------------------------------------------------------
-// open(): fresh, reopen, version mismatch, corrupt payload.
+// Indexed-form fingerprint.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn indexed_form_fingerprint_is_stable_within_a_process() {
+    let first = indexed_form_fingerprint();
+    assert_eq!(first, indexed_form_fingerprint());
+    assert_eq!(first.len(), 16);
+    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+}
+
+#[test]
+fn indexed_form_fingerprint_changes_when_either_schema_changes() {
+    fn with_extra_field(schema: &Schema) -> Schema {
+        let mut builder = Schema::builder();
+        for (_, entry) in schema.fields() {
+            builder.add_field(entry.clone());
+        }
+        builder.add_text_field("extra", TEXT);
+        builder.build()
+    }
+
+    let memory = memory_text_schema();
+    let statements = statements_schema();
+    let terms = lexical_terms("running");
+    let original = fingerprint_inputs(&memory, &statements, &terms);
+
+    assert_ne!(
+        original,
+        fingerprint_inputs(&with_extra_field(&memory), &statements, &terms)
+    );
+    assert_ne!(
+        original,
+        fingerprint_inputs(&memory, &with_extra_field(&statements), &terms)
+    );
+}
+
+#[test]
+fn indexed_form_fingerprint_changes_when_emitted_terms_change() {
+    let memory = memory_text_schema();
+    let statements = statements_schema();
+    let mut terms: Vec<String> = PROBES
+        .iter()
+        .map(|probe| lexical_terms(probe).join("\0"))
+        .collect();
+    let original = fingerprint_inputs(&memory, &statements, &terms);
+    assert_eq!(original, indexed_form_fingerprint());
+
+    terms[0].push_str("\0additional-term");
+    assert_ne!(original, fingerprint_inputs(&memory, &statements, &terms));
+}
+
+// ---------------------------------------------------------------------------
+// open(): fresh, reopen, indexed-form mismatch, corrupt payload.
 // ---------------------------------------------------------------------------
 
 /// An empty lexical directory means the namespace's rows have not been indexed,
@@ -216,14 +269,10 @@ fn a_committed_index_reopens_ready() {
 }
 
 #[test]
-fn open_returns_needs_rebuild_on_version_mismatch() {
+fn open_returns_needs_rebuild_on_indexed_form_mismatch() {
     let dir = TempDir::new().expect("tempdir");
 
-    // First open creates the index dir. Then stamp a stale
-    // payload into meta.json directly — the same field
-    // `inspect_payload` reads (writers use a Prepared-
-    // commit-with-payload flow, but for this test the
-    // file-level edit is the smallest reproducer).
+    // A foreign indexed form requires a rebuild even when the language matches.
     let dirs = TestDirs::at(dir.path());
     let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
@@ -234,7 +283,7 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let stale_payload = serde_json::to_string(&BrainSchemaPayload {
-        brain_schema_version: 99,
+        indexed_form: "different-indexed-form".to_string(),
         lexical_language: brain_index_active_language(),
     })
     .expect("serialize stale payload");
@@ -248,12 +297,12 @@ fn open_returns_needs_rebuild_on_version_mismatch() {
     let again = NamespaceLexical::open(&dirs, NS).expect("re-open");
     match again.memory_status {
         IndexStatus::NeedsRebuild {
-            reason: RebuildReason::SchemaVersionMismatch { found, expected },
+            reason: RebuildReason::IndexedFormMismatch { found, expected },
         } => {
-            assert_eq!(found, 99);
-            assert_eq!(expected, BRAIN_SCHEMA_VERSION);
+            assert_eq!(found, "different-indexed-form");
+            assert_eq!(expected, indexed_form_fingerprint());
         }
-        other => panic!("expected SchemaVersionMismatch, got {other:?}"),
+        other => panic!("expected IndexedFormMismatch, got {other:?}"),
     }
 }
 
@@ -295,7 +344,7 @@ fn open_returns_needs_rebuild_on_corrupt_meta() {
 fn schema_payload_json_round_trips() {
     let s = schema_payload_json();
     let parsed: BrainSchemaPayload = serde_json::from_str(&s).expect("parse");
-    assert_eq!(parsed.brain_schema_version, BRAIN_SCHEMA_VERSION);
+    assert_eq!(parsed.indexed_form, indexed_form_fingerprint());
     assert_eq!(parsed.lexical_language, active_lexical_language());
 }
 
@@ -305,14 +354,18 @@ fn brain_index_active_language() -> String {
 }
 
 #[test]
-fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
+fn lexical_language_mismatch_takes_precedence_over_indexed_form_mismatch() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
     let _ = NamespaceLexical::open(&dirs, NS).expect("first open");
 
-    // Stamp a payload whose schema version is current but whose terms were
-    // produced by another stemmer: the index holds words this process would
-    // never ask for.
+    // A language mismatch reports the actionable language names even when
+    // the analyzer's fingerprint also differs.
+    let foreign_language = if active_lexical_language() == "turkish" {
+        "english"
+    } else {
+        "turkish"
+    };
     let meta_path = dirs
         .dir(NS, LexicalScope::MemoryText)
         .expect("a lexical directory")
@@ -320,8 +373,8 @@ fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
     let raw = fs::read_to_string(&meta_path).expect("read meta.json");
     let mut meta: serde_json::Value = serde_json::from_str(&raw).expect("parse meta.json");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
-        brain_schema_version: BRAIN_SCHEMA_VERSION,
-        lexical_language: "turkish".to_string(),
+        indexed_form: "foreign-indexed-form".to_string(),
+        lexical_language: foreign_language.to_string(),
     })
     .expect("serialize payload");
     meta["payload"] = serde_json::Value::String(foreign_payload);
@@ -336,7 +389,7 @@ fn open_returns_needs_rebuild_on_lexical_language_mismatch() {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::LexicalLanguageMismatch { found, expected },
         } => {
-            assert_eq!(found, "turkish");
+            assert_eq!(found, foreign_language);
             assert_eq!(expected, active_lexical_language());
         }
         other => panic!("expected LexicalLanguageMismatch, got {other:?}"),

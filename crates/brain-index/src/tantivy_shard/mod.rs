@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tantivy::schema::{Schema, FAST, INDEXED, STORED, STRING, TEXT};
@@ -29,17 +29,63 @@ pub use tokenizer::{
     BRAIN_TOKENIZER_NAME,
 };
 
-/// Brain-side schema version stamped on the tantivy `IndexMeta::payload`.
-///
-/// Identifies the indexed form, including schema shape and analyzer term
-/// output. A mismatch on open means the index must be rebuilt.
-///
-/// The analyzer's term output is part of the indexed form, so this value must
-/// move whenever the analyzer changes what terms it emits — not only when the
-/// schema gains or loses a field. An index left stamped with a value its terms
-/// no longer match opens as `Ready` and misses silently, which is the one
-/// failure this constant exists to prevent.
-pub const BRAIN_SCHEMA_VERSION: u32 = 1;
+const PROBES: &[&str] = &[
+    // Word inflections are stemmed in the active language.
+    "running runners jumped",
+    // Case folding applies to Unicode letters.
+    "MiXeD ÄÖÜ",
+    // Decomposed accents are normalized to NFC before tokenization.
+    "cafe\u{301}",
+    // URLs remain whole terms, including their path and query.
+    "https://example.com/path?q=running",
+    // Ticket IDs and dotted or underscored identifiers remain whole terms.
+    "ACME-1247 brain_storage module.fn",
+    // Punctuation separates ordinary words.
+    "hello,world! isn't",
+    // Digits survive in numeric and alphanumeric runs.
+    "12345 abc123",
+    // Unsegmented CJK runs emit overlapping character bigrams.
+    "中文搜索",
+    // Stop words remain indexed.
+    "the and or",
+];
+
+/// Fingerprint of the indexed form: both schemas' field shape, the
+/// analyzer's registered name, and the terms the analyzer actually emits.
+/// Stamped on `IndexMeta::payload` and compared on open; a mismatch means
+/// the index holds terms this build cannot query, so it must be rebuilt.
+#[must_use]
+pub fn indexed_form_fingerprint() -> &'static str {
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
+        let terms: Vec<String> = PROBES
+            .iter()
+            .map(|probe| lexical_terms(probe).join("\0"))
+            .collect();
+        fingerprint_inputs(&memory_text_schema(), &statements_schema(), &terms)
+    })
+}
+
+fn fingerprint_inputs(memory: &Schema, statements: &Schema, terms: &[String]) -> String {
+    let memory = serde_json::to_string(memory).expect("invariant: memory schema always serialises");
+    let statements =
+        serde_json::to_string(statements).expect("invariant: statements schema always serialises");
+    let terms = serde_json::to_string(terms).expect("invariant: analyzer terms always serialise");
+    let mut hasher = blake3::Hasher::new();
+    // Domain tags and NUL separators keep the JSON inputs and tokenizer name distinct.
+    for (tag, value) in [
+        ("memory-schema", memory.as_str()),
+        ("statements-schema", statements.as_str()),
+        ("tokenizer-name", BRAIN_TOKENIZER_NAME),
+        ("analyzer-terms", terms.as_str()),
+    ] {
+        hasher.update(tag.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex()[..16].to_string()
+}
 
 /// Suffix for the scratch directory the rebuild worker builds the new
 /// index into before the atomic swap (`<live>.rebuild`). Public so the
@@ -172,7 +218,7 @@ pub struct NamespaceLexicalStartup {
 /// Per-index readiness reported by [`NamespaceLexical::open`].
 #[derive(Debug)]
 pub enum IndexStatus {
-    /// Index opened cleanly; schema version matches.
+    /// Index opened cleanly; indexed form and language match.
     Ready,
     /// Caller must rebuild before reads are valid.
     NeedsRebuild { reason: RebuildReason },
@@ -192,8 +238,11 @@ pub enum RebuildReason {
     FreshDirectory,
     /// The directory existed but tantivy could not open it.
     OpenFailed(String),
-    /// `meta.json` payload mismatched [`BRAIN_SCHEMA_VERSION`].
-    SchemaVersionMismatch { found: u32, expected: u32 },
+    /// `meta.json` payload mismatched [`indexed_form_fingerprint`].
+    IndexedFormMismatch {
+        found: String,
+        expected: &'static str,
+    },
     /// The index holds terms stemmed in a different language than this
     /// process queries with.
     LexicalLanguageMismatch {
@@ -337,7 +386,7 @@ pub fn statements_schema() -> Schema {
 /// by the indexer worker on first commit. The open path only reads it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BrainSchemaPayload {
-    pub brain_schema_version: u32,
+    pub indexed_form: String,
     /// Stemming language whose terms this index holds, from
     /// [`active_lexical_language`].
     /// An index built under one language answers queries stemmed by another
@@ -368,9 +417,7 @@ impl NamespaceLexical {
             open_or_create(&statement_dir, statements_schema())
                 .map_err(|error| error.into_public(namespace))?;
 
-        // Register the brain analyzer on both indexes. Override
-        // of tantivy's built-in `"default"` name so the TEXT
-        // fields pick it up without a schema-version bump.
+        // Both indexes' TEXT fields use the brain analyzer registered as `"default"`.
         memory_index
             .tokenizers()
             .register(BRAIN_TOKENIZER_NAME, build_analyzer());
@@ -477,7 +524,7 @@ fn open_or_create(dir: &Path, schema: Schema) -> Result<(Index, IndexStatus), Op
 /// - Any leftover `.rebuild` / `.old` directories are removed afterward.
 ///
 /// "Complete" means the directory opens as a tantivy index *and* carries a
-/// stamped brain schema-version payload — an in-progress rebuild has a
+/// stamped indexed-form payload — an in-progress rebuild has a
 /// `meta.json` (tantivy writes one at creation) but no payload until its
 /// final commit, so a half-built rebuild is never mistaken for a finished
 /// one. A no-op when neither sibling exists.
@@ -544,14 +591,14 @@ fn is_completed_index(dir: &Path) -> bool {
     matches!(
         serde_json::from_str::<BrainSchemaPayload>(raw),
         Ok(payload)
-            if payload.brain_schema_version == BRAIN_SCHEMA_VERSION
+            if payload.indexed_form == indexed_form_fingerprint()
                 && payload.lexical_language == tokenizer::active_lexical_language()
     )
 }
 
 /// Inspect a freshly opened `Index`'s metadata payload for the indexed form
-/// this build queries: the schema version and the stemming language. `Ready`
-/// requires a stamped payload whose version and language both match. An index
+/// this build queries: the indexed-form fingerprint and the stemming language. `Ready`
+/// requires a stamped payload whose fingerprint and language both match. An index
 /// carrying no payload has never been committed against, which is
 /// [`RebuildReason::FreshDirectory`] however many times it is re-opened: the
 /// stamp is the only thing that distinguishes a namespace whose rows are
@@ -578,19 +625,19 @@ fn inspect_payload(index: &Index) -> IndexStatus {
 
     let parsed: Result<BrainSchemaPayload, _> = serde_json::from_str(raw);
     match parsed {
-        Ok(payload) if payload.brain_schema_version != BRAIN_SCHEMA_VERSION => {
-            IndexStatus::NeedsRebuild {
-                reason: RebuildReason::SchemaVersionMismatch {
-                    found: payload.brain_schema_version,
-                    expected: BRAIN_SCHEMA_VERSION,
-                },
-            }
-        }
         Ok(payload) if payload.lexical_language != tokenizer::active_lexical_language() => {
             IndexStatus::NeedsRebuild {
                 reason: RebuildReason::LexicalLanguageMismatch {
                     found: payload.lexical_language,
                     expected: tokenizer::active_lexical_language(),
+                },
+            }
+        }
+        Ok(payload) if payload.indexed_form != indexed_form_fingerprint() => {
+            IndexStatus::NeedsRebuild {
+                reason: RebuildReason::IndexedFormMismatch {
+                    found: payload.indexed_form,
+                    expected: indexed_form_fingerprint(),
                 },
             }
         }
@@ -863,7 +910,7 @@ impl LexicalIndexes {
     ///
     /// The incompleteness a running process can produce is already covered
     /// elsewhere, which is why no queue is kept here. A fresh directory is
-    /// stamped complete by the indexer's first commit. A schema-version or
+    /// stamped complete by the indexer's first commit. An indexed-form or
     /// stemming-language mismatch is fixed for the life of the process, so it
     /// can only be found at the first open of a namespace and is rebuilt by
     /// boot recovery. A failed rebuild swap returns its own error to the
@@ -887,13 +934,13 @@ impl LexicalIndexes {
     }
 }
 
-/// Serialise the payload for writers to stamp on first commit: the schema
-/// version and the stemming language the terms were produced under. Exposed
+/// Serialise the payload for writers to stamp on first commit: the indexed-form
+/// fingerprint and the stemming language the terms were produced under. Exposed
 /// here so the writer side doesn't re-define the JSON shape.
 #[must_use]
 pub fn schema_payload_json() -> String {
     serde_json::to_string(&BrainSchemaPayload {
-        brain_schema_version: BRAIN_SCHEMA_VERSION,
+        indexed_form: indexed_form_fingerprint().to_string(),
         lexical_language: tokenizer::active_lexical_language().to_string(),
     })
     .expect("invariant: BrainSchemaPayload always serialises")
