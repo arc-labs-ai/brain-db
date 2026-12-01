@@ -820,9 +820,9 @@ mod tests {
             "A recall with include_text=false can still return the memory's id and a similarity \
              score computed against its erased vector."
         ));
-        assert!(text.contains(
-            "With include_text=true the refused text read fails the whole recall."
-        ));
+        assert!(
+            text.contains("With include_text=true the refused text read fails the whole recall.")
+        );
         assert!(text.contains(
             "The index snapshot carries the same plaintext vectors at rest; restarting does \
              not clear them"
@@ -855,8 +855,14 @@ mod tests {
     }
     #[test]
     fn resident_buffers_disclose_plaintext_retention_without_claiming_zeroing() {
-        for class in ["the pooled lexical writer's heap", "the resident decrypted view"] {
-            let entry = NOT_REACHED.iter().find(|entry| entry.class == class).unwrap();
+        for class in [
+            "the pooled lexical writer's heap",
+            "the resident decrypted view",
+        ] {
+            let entry = NOT_REACHED
+                .iter()
+                .find(|entry| entry.class == class)
+                .unwrap();
             assert!(entry.covered_by.starts_with("not zeroed by erasure."));
             assert!(entry.covered_by.contains("holding process's lifetime"));
             assert!(entry
