@@ -291,6 +291,27 @@ fn plant(
     vector: Option<[f32; VECTOR_DIM]>,
     tombstoned: bool,
 ) -> MemoryId {
+    let wtxn = metadata.write_txn().expect("wtxn");
+    let id = plant_in_txn(
+        &wtxn, slot, version, space, session_id, created_ms, vector, tombstoned,
+    );
+    wtxn.commit().expect("commit");
+    id
+}
+
+/// Plant the same row, timeline key and sealed vector in a caller-owned
+/// transaction, so measurement fixtures can commit a batch at a time.
+#[allow(clippy::too_many_arguments)]
+fn plant_in_txn(
+    wtxn: &redb::WriteTransaction,
+    slot: u64,
+    version: u32,
+    space: SpaceId,
+    session_id: u64,
+    created_ms: u64,
+    vector: Option<[f32; VECTOR_DIM]>,
+    tombstoned: bool,
+) -> MemoryId {
     use brain_metadata::tables::memory::flags;
     let id = MemoryId::pack(0, slot, version);
     let namespace = brain_core::NamespaceId::SYSTEM;
@@ -313,7 +334,6 @@ fn plant(
         mem.set_flag(flags::ACTIVE, false);
     }
     let space_bytes: [u8; 16] = space.into();
-    let wtxn = metadata.write_txn().expect("wtxn");
     {
         let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
         t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
@@ -332,9 +352,8 @@ fn plant(
     // Outside the block: the vector seals against the memory row, so this
     // reads MEMORIES and the table above must be closed first.
     if let Some(v) = vector.as_ref() {
-        plant_vector(&wtxn, id, v);
+        plant_vector(wtxn, id, v);
     }
-    wtxn.commit().expect("commit");
     id
 }
 
@@ -981,6 +1000,139 @@ fn similarity_threshold_drops_low_scores() {
 // ---------------------------------------------------------------------------
 // Single-space exact-scan lane.
 // ---------------------------------------------------------------------------
+
+/// Attribute one exact scan at the 20,000-row cap, using the emitted stage costs.
+/// Setup commits 1,000 rows per transaction; existing planting helpers still
+/// commit once per row. The vector query calls no embedder and needs no provider
+/// key, network or running stack. The thread-local subscriber captures DEBUG
+/// events without a logging environment variable or a global subscriber.
+///
+/// The stages will not sum to `scan_micros`: six unconditional clock reads per
+/// candidate (three `Instant::now()`/`elapsed()` pairs) put roughly 120,000 clock
+/// reads inside this scan. Loop work and timer overhead remain outside the
+/// reported stage totals. `scan_micros` also excludes sorting, projection and
+/// HyPE, which runs afterward; its share is printed against the scan for scale.
+///
+/// `hype_micros` is not measurable here: the fixture leaves `hype_index: None`,
+/// so the near-zero value is only the no-op path. Production shards wire a HyPE
+/// index; the production HyPE share is out of scope for this harness.
+///
+/// The page cache will be warm: setup just wrote every row. This measures the
+/// warm lane, not production cold-cache behaviour. One scan is a sample, not p50.
+/// Run in release mode; debug vector-scan timings are not informative:
+///
+/// ```text
+/// devcontainer exec --workspace-folder . cargo test --release \
+///   -p brain-ops --lib exact_scan_latency_attribution_at_cap -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "manual warm-cache latency measurement; never run in CI"]
+fn exact_scan_latency_attribution_at_cap() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[derive(Default)]
+    struct Fields(BTreeMap<String, String>);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    struct Collector(Arc<Mutex<Vec<Fields>>>);
+
+    impl Subscriber for Collector {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "brain_ops::semantic_retriever"
+                && *metadata.level() == Level::DEBUG
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            if fields.0.get("message").map(String::as_str) == Some("single-space scan stage costs")
+            {
+                self.0.lock().expect("collector lock").push(fields);
+            }
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let rows = super::SPACE_BRUTEFORCE_MAX;
+    for first in (0..rows).step_by(1_000) {
+        let wtxn = metadata.write_txn().expect("batch txn");
+        for slot in first..(first + 1_000).min(rows) {
+            plant_in_txn(&wtxn, slot, 1, space, 0, slot, Some(one_hot(0)), false);
+        }
+        wtxn.commit().expect("batch commit");
+    }
+    register_space(&metadata, space, rows);
+
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let result = tracing::subscriber::with_default(Collector(events.clone()), || {
+        retrieve_space(&retriever, &config, one_hot(0))
+    });
+
+    let events = events.lock().expect("collector lock");
+    assert_eq!(events.len(), 1, "one exact scan must emit its stage costs");
+    let field = |name: &str| -> u128 {
+        events[0]
+            .0
+            .get(name)
+            .unwrap_or_else(|| panic!("scan event missing {name}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("scan field {name} is not an integer: {e}"))
+    };
+    assert_eq!(field("candidates"), u128::from(rows), "scan every live row");
+    assert_eq!(field("resolved"), u128::from(rows), "resolve every vector");
+    assert_eq!(
+        result.len(),
+        config.top_k,
+        "planted vectors must return hits",
+    );
+
+    let scan_micros = field("scan_micros");
+    assert_ne!(scan_micros, 0, "stage shares need a nonzero denominator");
+    println!(
+        "warm exact scan: candidates={rows}, resolved={rows}, hits={}",
+        result.len(),
+    );
+    for name in [
+        "scan_micros",
+        "liveness_micros",
+        "vector_micros",
+        "score_micros",
+        "hype_micros",
+    ] {
+        let micros = field(name);
+        let share = 100.0 * micros as f64 / scan_micros as f64;
+        println!("{name}={micros} us ({share:.2}% of scan_micros)");
+    }
+    println!("HyPE share is out of scope: no HyPE index; its no-op runs after the scan.");
+}
 
 #[test]
 fn bruteforce_returns_planted_space_exact_topk() {
