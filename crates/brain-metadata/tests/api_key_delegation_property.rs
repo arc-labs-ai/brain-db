@@ -1,6 +1,6 @@
 //! Delegation attenuates — the four properties, over the whole bit set.
 //!
-//! The capability bitfield is nine bits, so `0..=bits::ALL` enumerates every
+//! The capability bitfield is twelve bits, so `0..=bits::ALL` enumerates every
 //! bitfield that exists and the first three properties are proved by
 //! exhaustion rather than sampled. Chains longer than two hops are sampled,
 //! with the adversarial worst case (a re-delegation naming every bit) also

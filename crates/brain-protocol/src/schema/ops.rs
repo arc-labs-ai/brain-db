@@ -208,7 +208,7 @@ pub mod schema_drop_target {
 /// namespace-wide `SCHEMA_REPLACE`: removes (narrows) a single declared
 /// predicate or relation_type from the active schema set, then bumps the
 /// namespace to a new schema version whose document no longer declares
-/// the dropped type. Admin-only, tenant-bound like `SCHEMA_REPLACE`.
+/// the dropped type. Requires `SCHEMA_ADMIN`, tenant-bound like `SCHEMA_REPLACE`.
 ///
 /// Safety posture (mirrors `SCHEMA_REPLACE`'s explicit-confirmation
 /// contract): dropping a type that still has live (non-tombstoned) rows

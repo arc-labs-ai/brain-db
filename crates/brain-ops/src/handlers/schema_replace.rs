@@ -53,8 +53,8 @@ fn format_reference_count(count: usize) -> String {
     }
 }
 
-/// Handle a `SCHEMA_REPLACE` request. Admin-only at the dispatch
-/// layer; this function trusts the caller to be authorised.
+/// Handle a `SCHEMA_REPLACE` request. Dispatch requires `SCHEMA_ADMIN`;
+/// this function trusts the caller to be authorised.
 pub async fn handle_schema_replace(
     req: SchemaReplaceRequest,
     ctx: &OpsContext,

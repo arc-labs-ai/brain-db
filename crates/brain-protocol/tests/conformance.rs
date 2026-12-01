@@ -3745,8 +3745,10 @@ fn corpus() -> Vec<Case> {
     // last key of each map and is omitted when `None`, so the non-delegated
     // fixtures above are byte-identical to their pre-`act_as` form. `grant`
     // is the third, optional key of the `act_as` map (omitted when 0): the
-    // read-shaped verbs pin its absence, the mutating verbs pin the delegable
-    // bits — SCHEMA_UPLOAD (16) for UPLOAD, ADMIN (32) for REPLACE / DROP.
+    // read-shaped verbs pin its absence, the mutating verbs pin explicit
+    // bitfields: SCHEMA_UPLOAD (16) for UPLOAD, ADMIN (32) for REPLACE / DROP.
+    // Wire encoding accepts these bitfields; authorization rejects the
+    // non-delegable ADMIN grants. Authorized REPLACE / DROP need SCHEMA_ADMIN.
     let tenant = |grant: u32| {
         Some(ActAs {
             namespace: "org".into(),

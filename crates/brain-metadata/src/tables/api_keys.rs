@@ -35,7 +35,7 @@ pub mod permissions {
     pub const LINK: u32 = 1 << 3;
     /// May upload schemas.
     pub const SCHEMA_UPLOAD: u32 = 1 << 4;
-    /// May call ADMIN_* ops (including key minting and revocation).
+    /// May mint and revoke API keys.
     pub const ADMIN: u32 = 1 << 5;
     /// May run data-plane ops on behalf of another identity via the
     /// per-request `act_as` field, bounded by the key's `may_act`
@@ -63,19 +63,56 @@ pub mod permissions {
     /// able to make a higher-tier claim unreportable.
     pub const RESOLVE: u32 = 1 << 8;
 
+    /// May read namespace configuration through the extractor list. Does
+    /// not permit configuration changes or inspecting another tenant's
+    /// configuration. Shared built-in extractors are included. Delegable:
+    /// inspecting the granted namespace confers no authority beyond the
+    /// delegator's scope.
+    pub const INTROSPECT: u32 = 1 << 9;
+    /// May replace and drop declared types in the caller's schema scope.
+    /// Does not permit changes outside that scope or credential issuance.
+    /// Replacements require explicit confirmation; drops must pass the
+    /// type-reference checks. Delegable: schema changes stay within the
+    /// scope the delegator granted.
+    pub const SCHEMA_ADMIN: u32 = 1 << 10;
+    /// May cancel a backfill in the caller's scope by its backfill id.
+    /// Does not permit starting backfills or controlling another scope's
+    /// runs. Delegable: cancellation controls only work in the scope the
+    /// delegator granted and confers no additional authority.
+    pub const MAINTENANCE: u32 = 1 << 11;
+
     /// Every capability bit this engine defines. A bitfield carrying
     /// anything outside this mask names a capability that does not exist.
-    pub const ALL: u32 =
-        ENCODE | RECALL | FORGET | LINK | SCHEMA_UPLOAD | ADMIN | ACT_AS | LLM_CREDENTIAL | RESOLVE;
+    pub const ALL: u32 = ENCODE
+        | RECALL
+        | FORGET
+        | LINK
+        | SCHEMA_UPLOAD
+        | ADMIN
+        | ACT_AS
+        | LLM_CREDENTIAL
+        | RESOLVE
+        | INTROSPECT
+        | SCHEMA_ADMIN
+        | MAINTENANCE;
 
     /// Common bundles. A standard space gets read + write + link.
     pub const STANDARD_SPACE: u32 = ENCODE | RECALL | FORGET | LINK;
     /// Read-only observer (no mutation).
-    pub const READ_ONLY: u32 = RECALL;
-    /// Everything but admin.
-    pub const READ_WRITE: u32 = ENCODE | RECALL | FORGET | LINK | SCHEMA_UPLOAD;
+    pub const READ_ONLY: u32 = RECALL | INTROSPECT;
+    /// Ordinary reads, writes, additive schema uploads and configuration reads.
+    pub const READ_WRITE: u32 = ENCODE | RECALL | FORGET | LINK | SCHEMA_UPLOAD | INTROSPECT;
     /// Full powers including admin.
-    pub const FULL: u32 = ENCODE | RECALL | FORGET | LINK | SCHEMA_UPLOAD | ADMIN | LLM_CREDENTIAL;
+    pub const FULL: u32 = ENCODE
+        | RECALL
+        | FORGET
+        | LINK
+        | SCHEMA_UPLOAD
+        | ADMIN
+        | LLM_CREDENTIAL
+        | INTROSPECT
+        | SCHEMA_ADMIN
+        | MAINTENANCE;
 
     /// Bits that never survive a delegation hop: each one mints, grants or
     /// widens authority, and authority a delegated principal holds outlives
@@ -310,7 +347,51 @@ mod permission_gate_tests {
         );
         assert_eq!(
             effective,
-            bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD | bits::RESOLVE
+            bits::STANDARD_SPACE
+                | bits::SCHEMA_UPLOAD
+                | bits::RESOLVE
+                | bits::INTROSPECT
+                | bits::SCHEMA_ADMIN
+                | bits::MAINTENANCE
+        );
+    }
+
+    #[test]
+    fn introspection_delegates_but_credential_authority_does_not() {
+        assert_eq!(
+            bits::delegated_permissions(bits::FULL, bits::INTROSPECT),
+            bits::INTROSPECT
+        );
+        assert_eq!(bits::delegated_permissions(bits::FULL, bits::ADMIN), 0);
+    }
+
+    #[test]
+    fn scoped_control_survives_delegation_without_authority_bits() {
+        let scoped = bits::SCHEMA_ADMIN | bits::MAINTENANCE;
+        let authority = bits::ADMIN | bits::ACT_AS | bits::LLM_CREDENTIAL;
+        let grant = scoped | authority;
+        let hop1 = bits::delegated_permissions(bits::ALL, grant);
+        assert_eq!(hop1, scoped);
+        assert_eq!(bits::delegated_permissions(hop1, grant), scoped);
+        for bit in [bits::ADMIN, bits::ACT_AS, bits::LLM_CREDENTIAL] {
+            assert_eq!(bits::delegated_permissions(bits::ALL, bit), 0);
+        }
+    }
+
+    #[test]
+    fn bundles_grant_only_their_intended_capabilities() {
+        assert_eq!(
+            bits::STANDARD_SPACE,
+            bits::ENCODE | bits::RECALL | bits::FORGET | bits::LINK
+        );
+        assert_eq!(bits::READ_ONLY, bits::RECALL | bits::INTROSPECT);
+        assert_eq!(bits::READ_WRITE & bits::INTROSPECT, bits::INTROSPECT);
+        assert_eq!(bits::READ_WRITE & (bits::SCHEMA_ADMIN | bits::MAINTENANCE), 0);
+        let scoped = bits::INTROSPECT | bits::SCHEMA_ADMIN | bits::MAINTENANCE;
+        assert_eq!(bits::FULL & scoped, scoped);
+        assert_eq!(
+            bits::NON_DELEGABLE,
+            bits::ADMIN | bits::ACT_AS | bits::LLM_CREDENTIAL
         );
     }
 
