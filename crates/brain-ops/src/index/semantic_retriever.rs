@@ -1855,7 +1855,7 @@ fn l2_norm(v: &[f32; VECTOR_DIM]) -> f32 {
 /// Cosine similarity between the query (with precomputed norm `a_norm`)
 /// and candidate `b`, SIMD-accelerated over 8-wide lanes. Returns 0.0 when
 /// either vector has zero magnitude (degenerate — never a real match).
-fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> f32 {
+pub(crate) fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> f32 {
     use wide::f32x8;
     let mut dot = f32x8::ZERO;
     let mut bsq = f32x8::ZERO;

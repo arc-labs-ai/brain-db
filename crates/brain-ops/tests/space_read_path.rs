@@ -6,11 +6,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use brain_core::{SpaceId, VECTOR_DIM};
+    use brain_index::tombstones::TombstoneBitmap;
     use brain_metadata::tables::vector_pointer::{
         group_by_frame, FrameFetch, SealedUnder, VectorPointer, VectorPointerError,
         VECTOR_POINTER_BYTES,
     };
-    use brain_ops::cache::result::{CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey};
+    use brain_ops::cache::result::{
+        CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
+    };
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
     use brain_ops::index::space_scan::{
@@ -190,13 +193,13 @@ mod tests {
             hits.iter()
                 .map(|&(row_id, _)| row_id)
                 .collect::<BTreeSet<_>>(),
-            expected.keys().copied().collect()
+            expected.keys().copied().collect(),
         );
         for &(row_id, score) in hits {
             assert!(
                 (f64::from(score) - expected[&row_id]).abs() < 2e-6,
                 "row {row_id}: found {score}, expected {}",
-                expected[&row_id]
+                expected[&row_id],
             );
             assert!((-1.0..=1.0).contains(&score));
         }
@@ -213,7 +216,7 @@ mod tests {
             Tip {
                 frames: 1,
                 rows: 40
-            }
+            },
         );
         assert_eq!(coverage(space.tip, space.tip), Coverage::Covered);
         let planned = strategy(space.tip, 20_000, 10);
@@ -224,7 +227,7 @@ mod tests {
             PlanCost {
                 frames_to_open: 1,
                 rows_to_score: 40
-            }
+            },
         );
 
         let (hits, report) =
@@ -233,9 +236,10 @@ mod tests {
             report,
             ScanReport {
                 frames_opened: 1,
+                frames_refused: 0,
                 rows_scored: 40,
                 rows_dropped_dead: 0,
-            }
+            },
         );
         assert_eq!(report.frames_opened, allowance.frames_to_open);
         assert_eq!(report.rows_scored, allowance.rows_to_score);
@@ -250,7 +254,12 @@ mod tests {
                 .total_cmp(&left.1)
                 .then_with(|| left.0.cmp(&right.0))
         });
-        assert_eq!(hits, body_scores);
+        // These fixtures are unit vectors. Cosine and the storage dot product
+        // agree within f32 reduction rounding, without requiring identical bits.
+        for ((row_id, cosine), (stored_id, dot)) in hits.iter().zip(&body_scores) {
+            assert_eq!(row_id, stored_id);
+            assert!((cosine - dot).abs() < 2e-6);
+        }
         let (top_ten, limited) =
             exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
         assert_eq!(top_ten, hits[..10]);
@@ -265,7 +274,7 @@ mod tests {
             Tip {
                 frames: 12,
                 rows: 3_072
-            }
+            },
         );
         let pointers: Vec<_> = [255, 0, 113, 7]
             .into_iter()
@@ -282,7 +291,7 @@ mod tests {
                     .into_iter()
                     .map(|row| (space.rows[7][row].0, u16::try_from(row).unwrap()))
                     .collect(),
-            }]
+            }],
         );
         let planned = strategy(space.tip, 2_000, 1);
         assert_eq!(planned, Strategy::CodesThenRescore { shortlist: 4 });
@@ -291,7 +300,7 @@ mod tests {
             PlanCost {
                 frames_to_open: 1,
                 rows_to_score: 4,
-            }
+            },
         );
 
         let (shortlisted, short_report) = rescore(
@@ -307,9 +316,10 @@ mod tests {
             short_report,
             ScanReport {
                 frames_opened: 1,
+                frames_refused: 0,
                 rows_scored: 4,
                 rows_dropped_dead: 0,
-            }
+            },
         );
         assert_eq!(space.source.opened(), vec![address]);
         let wanted: BTreeSet<_> = pointers.iter().map(|&(row_id, _)| row_id).collect();
@@ -328,7 +338,7 @@ mod tests {
             PlanCost {
                 frames_to_open: 12,
                 rows_to_score: 3_072,
-            }
+            },
         );
         let (all, exact_report) = exact_scan(
             &space.source,
@@ -342,9 +352,10 @@ mod tests {
             exact_report,
             ScanReport {
                 frames_opened: 12,
+                frames_refused: 0,
                 rows_scored: 3_072,
                 rows_dropped_dead: 0,
-            }
+            },
         );
         assert_eq!(space.source.opened(), space.source.append_order);
         assert_eq!(all.len(), 3_072);
@@ -400,21 +411,21 @@ mod tests {
             originals
                 .iter()
                 .map(|&(row_id, _)| (row_id, row_id))
-                .collect()
+                .collect(),
         );
         assert_eq!(
             space.source.opened(),
             grouped
                 .iter()
                 .map(|fetch| (fetch.segment, fetch.frame_offset))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
         );
 
         let mut invalid_tag = originals[0].1.to_bytes();
         invalid_tag[18] = 2;
         assert_eq!(
             VectorPointer::from_bytes(invalid_tag),
-            Err(VectorPointerError::InvalidSealedUnder { tag: 2 })
+            Err(VectorPointerError::InvalidSealedUnder { tag: 2 }),
         );
         let index = u16::try_from(FRAME_MAX_ROWS).unwrap();
         let mut invalid_row = originals[0].1.to_bytes();
@@ -424,7 +435,7 @@ mod tests {
             Err(VectorPointerError::RowIndexOutOfBounds {
                 index,
                 bound: FRAME_MAX_ROWS
-            })
+            }),
         );
 
         let short_space = SpaceFixture::new(1, 2);
@@ -468,21 +479,23 @@ mod tests {
             exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
         let ids: Vec<_> = hits.into_iter().map(|(row_id, _)| row_id).collect();
         let old_tip = space.tip;
-        cache.put(key.clone(), vec![(space_bytes, old_tip)], ids.clone());
+        let mut state = SpaceState::new(old_tip, TombstoneBitmap::new());
+        cache.put(key.clone(), vec![(space_bytes, &state)], ids.clone());
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&key, &[(space_bytes, old_tip)]), Some(ids));
+        assert_eq!(cache.get(&key, &[(space_bytes, &state)]), Some(ids));
 
         space.source.append(0, &[(u128::MAX, space.query)]);
         space.tip = space.tip.appended(1);
+        state.set_tip(space.tip);
         assert_eq!(space.tip, Tip { frames: 2, rows: 5 });
         assert_eq!(
             coverage(space.tip, old_tip),
             Coverage::Behind {
                 tail_frames: 1,
                 tail_rows: 1,
-            }
+            },
         );
-        assert_eq!(cache.get(&key, &[(space_bytes, space.tip)]), None);
+        assert_eq!(cache.get(&key, &[(space_bytes, &state)]), None);
         assert_eq!(cache.len(), 0);
         assert_eq!(
             cache.stats(),
@@ -492,10 +505,12 @@ mod tests {
                 stale: 1,
                 evictions: 0,
                 rejected: 0,
-            }
+            },
         );
-        assert_eq!(cache.get(&key, &[(space_bytes, old_tip)]), None);
+        state.set_tip(old_tip);
+        assert_eq!(cache.get(&key, &[(space_bytes, &state)]), None);
         assert_eq!(cache.stats().stale, 1);
+        state.set_tip(space.tip);
 
         let (fresh, report) =
             exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
@@ -503,15 +518,8 @@ mod tests {
         let fresh_ids: Vec<_> = fresh.into_iter().map(|(row_id, _)| row_id).collect();
         assert_eq!(fresh_ids.len(), 5);
         assert_eq!(fresh_ids[0], u128::MAX);
-        cache.put(
-            key.clone(),
-            vec![(space_bytes, space.tip)],
-            fresh_ids.clone(),
-        );
-        assert_eq!(
-            cache.get(&key, &[(space_bytes, space.tip)]),
-            Some(fresh_ids)
-        );
+        cache.put(key.clone(), vec![(space_bytes, &state)], fresh_ids.clone());
+        assert_eq!(cache.get(&key, &[(space_bytes, &state)]), Some(fresh_ids));
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.stats(),
@@ -521,7 +529,7 @@ mod tests {
                 stale: 1,
                 evictions: 0,
                 rejected: 0,
-            }
+            },
         );
     }
 
@@ -538,9 +546,10 @@ mod tests {
             report,
             ScanReport {
                 frames_opened: 1,
+                frames_refused: 0,
                 rows_scored: 40,
                 rows_dropped_dead: 2,
-            }
+            },
         );
         assert_eq!(hits.len(), 38);
         let live_rows: Vec<_> = space.rows[0]
@@ -588,7 +597,7 @@ mod tests {
                     .embed()
                     .saturating_add(shares.scan())
                     .saturating_add(shares.other()),
-                10_000
+                10_000,
             );
             if embed_micros == 900 {
                 assert!(trace
@@ -608,7 +617,7 @@ mod tests {
         assert_eq!(coverage_name(&coverage(space.tip, Tip::empty())), "behind");
         assert_eq!(
             strategy_name(strategy(space.tip, 0, 10)),
-            "codes_then_rescore"
+            "codes_then_rescore",
         );
     }
 
@@ -625,7 +634,7 @@ mod tests {
                     rows: 99
                 }
             ),
-            Coverage::Empty
+            Coverage::Empty,
         );
         let planned = strategy(space.tip, 20_000, 10);
         assert_eq!(planned, Strategy::ExactScan { frames: 0 });
@@ -634,7 +643,7 @@ mod tests {
             PlanCost {
                 frames_to_open: 0,
                 rows_to_score: 0,
-            }
+            },
         );
         let (hits, report) =
             exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
@@ -643,9 +652,10 @@ mod tests {
             report,
             ScanReport {
                 frames_opened: 0,
+                frames_refused: 0,
                 rows_scored: 0,
                 rows_dropped_dead: 0,
-            }
+            },
         );
         assert_eq!(space.source.frames().unwrap(), Vec::<(u64, u64)>::new());
         assert_eq!(space.source.opened(), Vec::<(u64, u64)>::new());

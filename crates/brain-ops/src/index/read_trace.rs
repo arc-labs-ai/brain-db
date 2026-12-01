@@ -241,6 +241,7 @@ mod tests {
     fn space_read(space: u8, frames: u64, rows: u64, micros: u64) -> SpaceRead {
         let report = ScanReport {
             frames_opened: frames,
+            frames_refused: 0,
             rows_scored: rows,
             rows_dropped_dead: 2,
         };

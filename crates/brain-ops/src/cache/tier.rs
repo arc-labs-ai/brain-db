@@ -1,16 +1,15 @@
 //! Model-bound answers for cue vectors supplied by the read path.
 //!
 //! Cue vectors live in `brain_embed::CachingDispatcher`'s byte-budgeted cache.
-//! This tier stores ranked ids against authoritative space tips and holds only
+//! This tier stores ranked ids against authoritative space generations and holds only
 //! the index's model binding. It neither caches vectors nor normalizes text.
 //! A supplied vector can reach the result cache even when dispatcher caching
-//! is disabled. Space invalidation removes answers without clearing that cache.
+//! is disabled. Tombstones stale answers through their owning space state.
 
 use brain_core::VECTOR_DIM;
-use brain_storage::frames::Tip;
 
 use super::cue::{CueError, CueMemo, ModelFingerprint};
-use super::result::{CueDigest, FilterDigest, ResultCache, ResultKey};
+use super::result::{CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState};
 
 /// Ranked answers and the model binding of the index they were computed from.
 pub struct CacheTier {
@@ -36,7 +35,7 @@ pub struct TierStats {
     pub answered: u64,
     pub vector_only: u64,
     pub cold: u64,
-    /// Answers removed because their recorded space tips no longer match.
+    /// Answers removed because their recorded space generations no longer match.
     pub stale: u64,
 }
 
@@ -54,7 +53,7 @@ impl CacheTier {
     /// Checks the supplied vector's model before consulting ranked answers.
     ///
     /// Supply the producing dispatcher's fingerprint and exactly one current
-    /// tip for every touched space. A model mismatch refuses the lookup without
+    /// state for every touched space. A model mismatch refuses the lookup without
     /// changing answers or counters. `None` records a read still awaiting its
     /// dispatcher vector; it does not consult the result cache.
     pub fn lookup(
@@ -62,7 +61,7 @@ impl CacheTier {
         fingerprint: ModelFingerprint,
         vector: Option<&[f32; VECTOR_DIM]>,
         namespace_id: u32,
-        tips: &[([u8; 16], Tip)],
+        states: &[([u8; 16], &SpaceState)],
         top_k: u32,
         filters: FilterDigest,
     ) -> Result<Lookup, CueError> {
@@ -74,11 +73,11 @@ impl CacheTier {
         let key = ResultKey::new(
             Self::cue_hash(cue.vector()),
             namespace_id,
-            tips.iter().map(|(space, _)| *space).collect(),
+            states.iter().map(|(space, _)| *space).collect(),
             top_k,
             filters,
         );
-        Ok(match self.results.get(&key, tips) {
+        Ok(match self.results.get(&key, states) {
             Some(ids) => Lookup::Answered { ids },
             None => Lookup::VectorOnly {
                 vector: Box::new(*cue.vector()),
@@ -87,7 +86,7 @@ impl CacheTier {
     }
 
     /// Records an answer only for a cue produced by the bound index model.
-    /// Supply exactly one computed tip per touched space. Duplicate space tips
+    /// Supply exactly one stable state per touched space. Duplicate space states
     /// refuse storage and remove any previous answer for that result key.
     /// Model mismatches leave existing answers and counters unchanged.
     #[allow(
@@ -101,7 +100,7 @@ impl CacheTier {
         fingerprint: ModelFingerprint,
         vector: &[f32; VECTOR_DIM],
         namespace_id: u32,
-        tips: Vec<([u8; 16], Tip)>,
+        states: Vec<([u8; 16], &SpaceState)>,
         top_k: u32,
         filters: FilterDigest,
         ids: Vec<u128>,
@@ -110,17 +109,12 @@ impl CacheTier {
         let key = ResultKey::new(
             Self::cue_hash(cue.vector()),
             namespace_id,
-            tips.iter().map(|(space, _)| *space).collect(),
+            states.iter().map(|(space, _)| *space).collect(),
             top_k,
             filters,
         );
-        self.results.put(key, tips, ids);
+        self.results.put(key, states, ids);
         Ok(())
-    }
-
-    /// Drops answers touching this space after FORGET or erasure.
-    pub fn invalidate_space(&mut self, space: [u8; 16]) -> usize {
-        self.results.invalidate_space(space)
     }
 
     #[must_use]
@@ -150,8 +144,9 @@ impl CacheTier {
 mod tests {
     use super::{CacheTier, Lookup, TierStats};
     use crate::cache::cue::{CueError, ModelFingerprint};
-    use crate::cache::result::{CueDigest, FilterDigest};
+    use crate::cache::result::{CueDigest, FilterDigest, SpaceState};
     use brain_core::VECTOR_DIM;
+    use brain_index::tombstones::TombstoneBitmap;
     use brain_storage::frames::Tip;
 
     const MODEL: ModelFingerprint = ModelFingerprint::new([1; 16]);
@@ -162,32 +157,36 @@ mod tests {
     const TOP_K: u32 = 10;
     const FILTERS: FilterDigest = FilterDigest([5; 32]);
     const TIP: Tip = Tip { frames: 2, rows: 8 };
-    const TIPS: [([u8; 16], Tip); 2] = [(A, TIP), (B, TIP)];
 
     fn vector() -> [f32; VECTOR_DIM] {
         std::array::from_fn(|lane| lane as f32 * 0.25 - 128.0)
     }
 
-    fn populated() -> CacheTier {
+    fn space() -> SpaceState {
+        SpaceState::new(TIP, TombstoneBitmap::new())
+    }
+
+    fn populated() -> (CacheTier, [SpaceState; 2]) {
+        let [a, b] = [space(), space()];
         let mut tier = CacheTier::new(4, MODEL);
         tier.remember_answer(
             MODEL,
             &vector(),
             NAMESPACE,
-            TIPS.to_vec(),
+            vec![(A, &a), (B, &b)],
             TOP_K,
             FILTERS,
             vec![17, 0, u128::MAX],
         )
         .unwrap();
-        tier
+        (tier, [a, b])
     }
 
     #[test]
     fn missing_vector_requires_dispatcher_without_consulting_answers() {
-        let mut tier = populated();
+        let (mut tier, [a, b]) = populated();
         assert_eq!(
-            tier.lookup(MODEL, None, NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(MODEL, None, NAMESPACE, &[(A, &a), (B, &b)], TOP_K, FILTERS),
             Ok(Lookup::Cold),
         );
         assert_eq!(
@@ -195,7 +194,7 @@ mod tests {
             TierStats {
                 cold: 1,
                 ..TierStats::default()
-            }
+            },
         );
         assert_eq!(tier.results.stats().misses, 0);
         assert_eq!(tier.results.len(), 1);
@@ -203,9 +202,17 @@ mod tests {
 
     #[test]
     fn supplied_vector_returns_every_lane_on_an_answer_miss() {
+        let [a, b] = [space(), space()];
         let mut tier = CacheTier::new(4, MODEL);
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::VectorOnly {
                 vector: Box::new(vector())
             }),
@@ -215,16 +222,23 @@ mod tests {
             TierStats {
                 vector_only: 1,
                 ..TierStats::default()
-            }
+            },
         );
     }
 
     #[test]
     fn supplied_vector_reaches_answers_without_any_cue_memo_entry() {
-        let mut tier = populated();
+        let (mut tier, [a, b]) = populated();
         assert_eq!(tier.stats(), TierStats::default());
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::Answered {
                 ids: vec![17, 0, u128::MAX]
             }),
@@ -234,57 +248,82 @@ mod tests {
             TierStats {
                 answered: 1,
                 ..TierStats::default()
-            }
+            },
         );
     }
 
     #[test]
     fn advancing_or_regressing_either_space_removes_the_answer() {
-        for space in [A, B] {
+        for changed_space in [A, B] {
             for changed in [Tip { frames: 3, rows: 9 }, Tip { frames: 1, rows: 4 }] {
-                let mut tier = populated();
-                let current = TIPS.map(|(held_space, tip)| {
-                    (held_space, if held_space == space { changed } else { tip })
-                });
+                let (mut tier, [mut a, mut b]) = populated();
+                if changed_space == A {
+                    a.set_tip(changed);
+                } else {
+                    b.set_tip(changed);
+                }
                 assert_eq!(
-                    tier.lookup(MODEL, Some(&vector()), NAMESPACE, &current, TOP_K, FILTERS),
-                    Ok(Lookup::VectorOnly {
-                        vector: Box::new(vector())
-                    }),
-                );
-                assert_eq!(
-                    tier.stats(),
-                    TierStats {
-                        vector_only: 1,
-                        stale: 1,
-                        ..TierStats::default()
-                    }
-                );
-                assert_eq!(
-                    tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+                    tier.lookup(
+                        MODEL,
+                        Some(&vector()),
+                        NAMESPACE,
+                        &[(A, &a), (B, &b)],
+                        TOP_K,
+                        FILTERS,
+                    ),
                     Ok(Lookup::VectorOnly {
                         vector: Box::new(vector())
                     }),
                 );
                 assert_eq!(tier.stats().stale, 1);
                 assert_eq!(tier.results.len(), 0);
+                a.set_tip(TIP);
+                b.set_tip(TIP);
+                assert_eq!(
+                    tier.lookup(
+                        MODEL,
+                        Some(&vector()),
+                        NAMESPACE,
+                        &[(A, &a), (B, &b)],
+                        TOP_K,
+                        FILTERS,
+                    ),
+                    Ok(Lookup::VectorOnly {
+                        vector: Box::new(vector())
+                    }),
+                );
+                assert_eq!(tier.stats().stale, 1);
             }
         }
     }
 
     #[test]
     fn answers_follow_vector_bytes_independently_of_cue_text() {
-        let mut tier = populated();
+        let (mut tier, [a, b]) = populated();
         let identical = vector();
         assert_eq!(
-            tier.lookup(MODEL, Some(&identical), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&identical),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::Answered {
                 ids: vec![17, 0, u128::MAX]
             }),
         );
         let different = [9.0; VECTOR_DIM];
         assert_eq!(
-            tier.lookup(MODEL, Some(&different), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&different),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::VectorOnly {
                 vector: Box::new(different)
             }),
@@ -293,7 +332,7 @@ mod tests {
 
     #[test]
     fn another_model_cannot_read_or_replace_an_answer_even_with_identical_lanes() {
-        let mut tier = populated();
+        let (mut tier, [a, b]) = populated();
         let refusal = CueError::ModelMismatch {
             expected: MODEL,
             found: OTHER_MODEL,
@@ -303,7 +342,7 @@ mod tests {
                 OTHER_MODEL,
                 Some(&vector()),
                 NAMESPACE,
-                &TIPS,
+                &[(A, &a), (B, &b)],
                 TOP_K,
                 FILTERS
             ),
@@ -314,7 +353,7 @@ mod tests {
                 OTHER_MODEL,
                 &vector(),
                 NAMESPACE,
-                TIPS.to_vec(),
+                vec![(A, &a), (B, &b)],
                 TOP_K,
                 FILTERS,
                 vec![99],
@@ -325,7 +364,14 @@ mod tests {
         assert_eq!(tier.results.stats().rejected, 0);
         assert_eq!(tier.results.len(), 1);
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::Answered {
                 ids: vec![17, 0, u128::MAX]
             }),
@@ -333,22 +379,29 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_removes_only_answers_touching_the_space() {
-        let mut tier = populated();
+    fn tombstone_mutation_removes_only_answers_touching_the_space() {
+        let (mut tier, [mut a, b]) = populated();
         tier.remember_answer(
             MODEL,
             &vector(),
             NAMESPACE,
-            vec![(B, TIP)],
+            vec![(B, &b)],
             TOP_K,
             FILTERS,
             vec![42],
         )
         .unwrap();
-        assert_eq!(tier.invalidate_space(A), 1);
-        assert_eq!(tier.invalidate_space(A), 0);
+        a.tombstone(17);
+        assert_eq!(a.tip(), TIP);
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::VectorOnly {
                 vector: Box::new(vector())
             }),
@@ -358,7 +411,7 @@ mod tests {
                 MODEL,
                 Some(&vector()),
                 NAMESPACE,
-                &[(B, TIP)],
+                &[(B, &b)],
                 TOP_K,
                 FILTERS
             ),
@@ -369,22 +422,28 @@ mod tests {
             TierStats {
                 answered: 1,
                 vector_only: 1,
+                stale: 1,
                 ..TierStats::default()
-            }
+            },
         );
     }
 
     #[test]
     fn read_restrictions_isolate_answers_and_space_order_is_canonical() {
-        let mut tier = populated();
-        for (namespace, tips, top_k, filters) in [
-            (8, TIPS.to_vec(), TOP_K, FILTERS),
-            (NAMESPACE, vec![(A, TIP)], TOP_K, FILTERS),
-            (NAMESPACE, TIPS.to_vec(), 11, FILTERS),
-            (NAMESPACE, TIPS.to_vec(), TOP_K, FilterDigest([9; 32])),
+        let (mut tier, [a, b]) = populated();
+        for (namespace, states, top_k, filters) in [
+            (8, vec![(A, &a), (B, &b)], TOP_K, FILTERS),
+            (NAMESPACE, vec![(A, &a)], TOP_K, FILTERS),
+            (NAMESPACE, vec![(A, &a), (B, &b)], 11, FILTERS),
+            (
+                NAMESPACE,
+                vec![(A, &a), (B, &b)],
+                TOP_K,
+                FilterDigest([9; 32]),
+            ),
         ] {
             assert_eq!(
-                tier.lookup(MODEL, Some(&vector()), namespace, &tips, top_k, filters),
+                tier.lookup(MODEL, Some(&vector()), namespace, &states, top_k, filters),
                 Ok(Lookup::VectorOnly {
                     vector: Box::new(vector())
                 }),
@@ -395,7 +454,7 @@ mod tests {
                 MODEL,
                 Some(&vector()),
                 NAMESPACE,
-                &[(B, TIP), (A, TIP)],
+                &[(B, &b), (A, &a)],
                 TOP_K,
                 FILTERS,
             ),
@@ -406,13 +465,13 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_space_tips_refuse_storage_and_remove_the_previous_answer() {
-        let mut tier = populated();
+    fn duplicate_space_states_refuse_storage_and_remove_the_previous_answer() {
+        let (mut tier, [a, b]) = populated();
         tier.remember_answer(
             MODEL,
             &vector(),
             NAMESPACE,
-            vec![(A, TIP), (B, TIP), (A, TIP)],
+            vec![(A, &a), (B, &b), (A, &a)],
             TOP_K,
             FILTERS,
             vec![99],
@@ -421,7 +480,14 @@ mod tests {
         assert_eq!(tier.results.stats().rejected, 1);
         assert_eq!(tier.results.len(), 0);
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::VectorOnly {
                 vector: Box::new(vector())
             }),
@@ -441,12 +507,13 @@ mod tests {
 
     #[test]
     fn disabled_result_storage_still_checks_models_and_returns_the_supplied_vector() {
+        let [a, b] = [space(), space()];
         let mut tier = CacheTier::new(0, MODEL);
         tier.remember_answer(
             MODEL,
             &vector(),
             NAMESPACE,
-            TIPS.to_vec(),
+            vec![(A, &a), (B, &b)],
             TOP_K,
             FILTERS,
             vec![1],
@@ -454,7 +521,14 @@ mod tests {
         .unwrap();
         assert_eq!(tier.results.len(), 0);
         assert_eq!(
-            tier.lookup(MODEL, Some(&vector()), NAMESPACE, &TIPS, TOP_K, FILTERS),
+            tier.lookup(
+                MODEL,
+                Some(&vector()),
+                NAMESPACE,
+                &[(A, &a), (B, &b)],
+                TOP_K,
+                FILTERS
+            ),
             Ok(Lookup::VectorOnly {
                 vector: Box::new(vector())
             }),
@@ -464,7 +538,7 @@ mod tests {
                 OTHER_MODEL,
                 Some(&vector()),
                 NAMESPACE,
-                &TIPS,
+                &[(A, &a), (B, &b)],
                 TOP_K,
                 FILTERS
             ),
@@ -478,7 +552,7 @@ mod tests {
             TierStats {
                 vector_only: 1,
                 ..TierStats::default()
-            }
+            },
         );
     }
 
@@ -495,7 +569,7 @@ mod tests {
             TierStats {
                 cold: u64::MAX,
                 ..TierStats::default()
-            }
+            },
         );
     }
 
@@ -519,7 +593,7 @@ mod tests {
         negative_zero[0] = -0.0;
         assert_ne!(
             CacheTier::cue_hash(&positive_zero),
-            CacheTier::cue_hash(&negative_zero)
+            CacheTier::cue_hash(&negative_zero),
         );
     }
 }
