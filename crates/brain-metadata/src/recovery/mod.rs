@@ -460,7 +460,8 @@ mod tests {
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
     use crate::tables::memory::{
-        flags, memory_kind_to_u8, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+        flags, memory_kind_to_u8, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+        MEMORIES_TABLE,
     };
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
@@ -1523,6 +1524,53 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn replaying_an_encode_then_forget_sequence_moves_the_counters_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        let encode = WalPayload::Encode(enc);
+        let forget = WalPayload::Forget(forget_payload(id, 2, ForgetMode::Soft, 1));
+        db.apply(1, TS, &encode).unwrap();
+        db.apply(2, TS + 1, &forget).unwrap();
+
+        db.apply(1, TS, &encode).unwrap();
+        db.apply(2, TS + 1, &forget).unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let space = crate::registry::space_get(&rtxn, 1, aid(1).into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (space.memory_count, space.tombstone_count, space.rows_scanned()),
+            (0, 1, 1),
+        );
+        assert_eq!(
+            rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1,
+        );
+        assert_eq!(
+            rtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1,
+        );
     }
 
     #[test]
