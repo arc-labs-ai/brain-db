@@ -4938,7 +4938,7 @@ pub fn spawn_shard(
             }
 
             // StatementEmbedWorker — drains the redb embed queue, runs
-            // each pending statement through the BGE dispatcher, and
+            // each pending statement on its owning space's credential, and
             // populates the per-shard StatementHnswIndex. Without this
             // worker the retrieval path's statement-corpus semantic
             // retriever returns zero hits and recall degenerates to
@@ -4952,7 +4952,6 @@ pub fn spawn_shard(
                 let worker = brain_workers::StatementEmbedWorker::new(
                     stores.clone(),
                     statement_hnsw_for_shard.clone(),
-                    dispatcher.clone(),
                 )
                 .with_metrics(statement_embed_metrics_for_closure.clone())
                 .with_question_bridge(statement_question_hnsw_for_shard.clone());
