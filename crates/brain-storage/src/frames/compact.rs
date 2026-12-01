@@ -40,9 +40,10 @@ pub struct CompactionReport {
 
 /// Plan a rewrite over frame bodies a caller has already opened.
 ///
-/// All bodies must belong to one space and one subject: survivors from distinct
-/// input frames can share an output frame and must be sealed with that subject's
-/// key. Bodies must be supplied in arrival order. Surviving rows retain their
+/// All bodies must belong to one sealing key, either a subject data key or a
+/// space payload key. Survivors from distinct input frames can share an output
+/// frame and must be sealed with that same key at the output position. Bodies
+/// must be supplied in arrival order. Surviving rows retain their
 /// relative order and their vectors, including repeated row ids. Every output
 /// body except the last is full; no empty body is emitted.
 ///

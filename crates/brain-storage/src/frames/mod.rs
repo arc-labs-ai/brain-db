@@ -9,13 +9,16 @@
 //! ## What a frame guarantees
 //!
 //! **Every row in one frame is under one key.** A frame is written for one
-//! space and one subject, so destroying that subject's key makes every row in
-//! it unreadable. A caller that mixes subjects into a frame breaks subject
-//! erasure, and [`encode_body`] cannot check that for itself.
+//! space and either one subject or the space payload key. Destroying a subject's
+//! key makes every row in that subject's frames unreadable. Space-sealed rows
+//! have no subject. [`pipeline::FrameAppender`] keeps these key domains apart;
+//! [`encode_body`] cannot check ownership itself.
 //!
 //! **Row ids live inside the sealed body.** Reordering rows within a frame,
 //! or substituting one frame's body for another's, changes bytes the seal
 //! covers. The row id a scan reports is therefore the id the writer sealed.
+//! [`pipeline::FrameBinding`] authenticates segment, frame index, and payload
+//! class; [`pipeline::open_frame`] derives the position from the destination.
 //!
 //! ## What this module does not do
 //!

@@ -8,7 +8,9 @@ mod tests {
 
     use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
     use brain_storage::frames::compact::{plan_rewrite, CompactionIntent};
-    use brain_storage::frames::pipeline::{FramePipeline, FrameSealer, PipelineError, Placement};
+    use brain_storage::frames::pipeline::{
+        FrameAppender, FrameBinding, FrameSealer, PipelineError, Placement,
+    };
     use brain_storage::frames::segment::{read_tip, write_tip, SegmentError, VectorSegment};
     use brain_storage::frames::writer::{FrameKey, FrameWriter};
     use brain_storage::frames::{
@@ -21,8 +23,10 @@ mod tests {
 
     const KEY: FrameKey = FrameKey {
         space: SpaceId(uuid::Uuid::from_bytes([1; 16])),
-        subject: SubjectId::from_bytes([2; 16]),
+        subject: Some(SubjectId::from_bytes([2; 16])),
     };
+
+    const CLASS: &str = "memory_embedding";
 
     // This identity sealer is a test double and seals nothing. The real key
     // schedule belongs to the keystore; these nonces only identify frame indexes.
@@ -34,9 +38,13 @@ mod tests {
         fn seal(
             &self,
             key: FrameKey,
+            binding: FrameBinding<'_>,
             body: &[u8],
         ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError> {
             assert_eq!(key, KEY);
+            assert_eq!(binding.segment, 0);
+            assert_eq!(binding.frame_index, self.frame_index);
+            assert_eq!(binding.class, CLASS);
             Ok((nonce(self.frame_index), body.to_vec()))
         }
     }
@@ -80,7 +88,7 @@ mod tests {
     }
 
     fn write_rows(
-        pipeline: &mut FramePipeline,
+        pipeline: &mut FrameAppender,
         row_ids: impl IntoIterator<Item = u128>,
     ) -> Vec<Placement> {
         let mut placements = Vec::new();
@@ -88,7 +96,7 @@ mod tests {
             let sealer = IdentitySealer {
                 frame_index: pipeline.tip().frames,
             };
-            placements.extend(pipeline.push(&sealer, row_id, vector(row_id)).unwrap());
+            placements.extend(pipeline.push(&sealer, KEY, row_id, vector(row_id)).unwrap());
         }
         let sealer = IdentitySealer {
             frame_index: pipeline.tip().frames,
@@ -139,7 +147,7 @@ mod tests {
     fn rows_written_are_rows_read() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(pipeline.tip(), Tip::empty());
         let placements = write_rows(&mut pipeline, 0..600);
         assert_eq!(pipeline.staged(), 0);
@@ -170,6 +178,7 @@ mod tests {
         for (offset, _, body) in segment.read_all().unwrap() {
             for (index, (row_id, _)) in decode_body(&body).unwrap().into_iter().enumerate() {
                 expected_placements.push(Placement {
+                    key: KEY,
                     row_id,
                     segment: 0,
                     frame_offset: offset,
@@ -188,7 +197,7 @@ mod tests {
         let first = 1u128;
         let second = first | (1u128 << 64);
         let placements = {
-            let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             write_rows(&mut pipeline, [first, second])
         };
         assert_eq!(
@@ -196,7 +205,7 @@ mod tests {
             vec![first, second]
         );
         assert_ne!(placements[0].row_id, placements[1].row_id);
-        let reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), Tip { frames: 1, rows: 2 });
         assert_rows(&read_bodies(&paths), &[first, second]);
     }
@@ -206,7 +215,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let earlier_tip = {
-            let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             assert_eq!(write_rows(&mut pipeline, 0..300).len(), 300);
             pipeline.tip()
         };
@@ -219,7 +228,7 @@ mod tests {
         );
         let earlier_bytes = std::fs::read(paths.vector_segment(0)).unwrap();
 
-        let mut reopened = FramePipeline::open(paths.clone(), KEY).unwrap();
+        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), earlier_tip);
         assert_eq!(read_tip(&paths).unwrap(), earlier_tip);
         let placements = write_rows(&mut reopened, 300..400);
@@ -227,6 +236,7 @@ mod tests {
         assert_eq!(
             placements[0],
             Placement {
+                key: KEY,
                 row_id: 300,
                 segment: 0,
                 frame_offset: u64::try_from(earlier_bytes.len()).unwrap(),
@@ -257,7 +267,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         {
-            let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             assert_eq!(write_rows(&mut pipeline, 0..300).len(), 300);
             assert_eq!(
                 pipeline.tip(),
@@ -279,7 +289,15 @@ mod tests {
             let (nonce, sealed) = IdentitySealer {
                 frame_index: published_tip.frames,
             }
-            .seal(body.key, &body.body)
+            .seal(
+                body.key,
+                FrameBinding {
+                    segment: 0,
+                    frame_index: published_tip.frames,
+                    class: CLASS,
+                },
+                &body.body,
+            )
             .unwrap();
             let mut segment = VectorSegment::open(&paths, KEY.space, 0).unwrap();
             let earlier_end = segment.bytes();
@@ -302,7 +320,7 @@ mod tests {
         drop(segment);
 
         // An unpublished tail must not prevent opening the published store.
-        let reopened = FramePipeline::open(paths.clone(), KEY)
+        let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS)
             .expect("reopening must recover a durable frame beyond the published tip");
         assert_eq!(reopened.tip(), published_tip);
         assert_eq!(
@@ -319,7 +337,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         {
-            let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             assert_eq!(write_rows(&mut pipeline, 0..600).len(), 600);
         }
         let segment = VectorSegment::open(&paths, KEY.space, 0).unwrap();
@@ -375,7 +393,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         {
-            let mut pipeline = FramePipeline::open(paths.clone(), KEY).unwrap();
+            let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             assert_eq!(write_rows(&mut pipeline, 0..400).len(), 400);
         }
         let bodies = read_bodies(&paths);
@@ -413,7 +431,15 @@ mod tests {
             let (nonce, sealed) = IdentitySealer {
                 frame_index: tip.frames,
             }
-            .seal(KEY, body)
+            .seal(
+                KEY,
+                FrameBinding {
+                    segment: 0,
+                    frame_index: tip.frames,
+                    class: CLASS,
+                },
+                body,
+            )
             .unwrap();
             replacement.append_sealed(&nonce, &sealed).unwrap();
             tip = tip.appended(u64::try_from(decode_body(body).unwrap().len()).unwrap());
@@ -427,7 +453,7 @@ mod tests {
             }
         );
         drop(replacement);
-        let reopened = FramePipeline::open(replacement_paths.clone(), KEY).unwrap();
+        let reopened = FrameAppender::open(replacement_paths.clone(), KEY.space, CLASS).unwrap();
         assert_eq!(reopened.tip(), tip);
         assert_rows(&read_bodies(&replacement_paths), &expected_ids);
     }
@@ -437,7 +463,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let journal_path = directory.path().join("namespace.journal");
         let other_subject = FrameKey {
-            subject: SubjectId::from_bytes([3; 16]),
+            subject: Some(SubjectId::from_bytes([3; 16])),
             ..KEY
         };
         let writes = [

@@ -1,6 +1,6 @@
-//! Choose cluster-local frame membership for one space and one subject.
+//! Choose cluster-local frame membership under one sealing key.
 //!
-//! Callers supply rows from a single subject's key domain and preserve the
+//! Callers supply rows from a single sealing-key domain and preserve the
 //! returned frame boundaries when preparing bodies for sealing. Grouping does
 //! not open, seal, or persist frames.
 //!
@@ -25,7 +25,7 @@ pub struct Centroid {
 /// Rows and vectors for one rewritten frame, in reproducible grouping order.
 ///
 /// Each pair can be passed directly to `FrameWriter::push` under the caller's
-/// space and subject key. Callers must preserve the returned frame boundaries.
+/// sealing key. Callers must preserve the returned frame boundaries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameGroup {
     pub centroid: u32,
@@ -561,7 +561,7 @@ mod tests {
 
         let key = FrameKey {
             space: SpaceId(uuid::Uuid::from_bytes([1; 16])),
-            subject: SubjectId::from_bytes([2; 16]),
+            subject: Some(SubjectId::from_bytes([2; 16])),
         };
         let count = FRAME_MAX_ROWS.saturating_add(3);
         let expected: Vec<_> = (0..count)
@@ -740,8 +740,14 @@ mod tests {
         assert_eq!(observed.rows, 32);
         assert_eq!(observed.frames_grouped, 1);
         assert!(observed.frames_grouped < observed.frames_arrival);
-        assert!(observed.frames_grouped.saturating_mul(16) <= observed.frames_arrival,
-            "one cluster's 32 candidates must open at least 16x fewer frames: grouped={}, arrival={}",
-            observed.frames_grouped, observed.frames_arrival);
+        assert!(
+            observed.frames_grouped.saturating_mul(16) <= observed.frames_arrival,
+            concat!(
+                "one cluster's 32 candidates must open at least 16x fewer frames: ",
+                "grouped={}, arrival={}",
+            ),
+            observed.frames_grouped,
+            observed.frames_arrival
+        );
     }
 }
