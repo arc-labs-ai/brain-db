@@ -144,10 +144,7 @@ impl StatementEmbedWorker {
     /// generates + embeds templated questions for the eligible statements it
     /// processes, idempotent on the statement's own stored question vectors.
     #[must_use]
-    pub fn with_question_bridge(
-        mut self,
-        bridge: Arc<RwLock<StatementQuestionHnswIndex>>,
-    ) -> Self {
+    pub fn with_question_bridge(mut self, bridge: Arc<RwLock<StatementQuestionHnswIndex>>) -> Self {
         self.question_bridge = Some(bridge);
         self
     }
@@ -451,7 +448,7 @@ impl StatementEmbedWorker {
         // Render questions for statements that lack them. Each question is
         // tagged with the reified-fact slot it leaves unbound (Object / Subject
         // / Time) so a read-time hit projects the matched slot's value.
-        let mut to_generate: Vec<(StatementId, [u8; 16], Vec<(Slot, String)>)> = Vec::new();
+        let mut to_generate: Vec<PendingQuestions> = Vec::new();
         {
             let rtxn = metadata
                 .read_txn()
@@ -558,6 +555,10 @@ impl StatementEmbedWorker {
 }
 
 /// Each statement is billed to the credential registered for its stored space.
+/// One statement's pending question points: the statement, the space whose
+/// credential pays for the embedding, and each question's slot and text.
+type PendingQuestions = (StatementId, [u8; 16], Vec<(Slot, String)>);
+
 fn statement_space(
     rtxn: &redb::ReadTransaction,
     id: StatementId,
@@ -1179,8 +1180,7 @@ mod tests {
             1,
         );
 
-        let id =
-            statement_create(&wtxn, scope, brain_core::SessionId::DEFAULT, &s, now()).unwrap();
+        let id = statement_create(&wtxn, scope, brain_core::SessionId::DEFAULT, &s, now()).unwrap();
         wtxn.commit().unwrap();
         id
     }

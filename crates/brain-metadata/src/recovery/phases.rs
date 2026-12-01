@@ -3890,7 +3890,6 @@ mod tests {
     fn replayed_purge_clears_a_resurrected_schema() {
         use crate::schema::store::{schema_active_exact, schema_get};
         use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
-        use redb::ReadableTable as _;
 
         // A shard id need not be the id assigned by a tenant's local registry.
         for namespace_id in [1, 7] {

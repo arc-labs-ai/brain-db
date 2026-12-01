@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use brain_core::{
     Cardinality, EntityId, EntityType, EntityTypeId, ExtractorId, MemoryId, MemoryKind,
-    NamespaceId, Relation, RelationId, RelationTypeId, SessionId, SpaceId, Statement,
-    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+    NamespaceId, Relation, RelationId, RelationTypeId, SessionId, SpaceId, Statement, StatementId,
+    StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
 };
 use brain_crypto::{
     generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
@@ -384,8 +384,7 @@ fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once()
         let wtxn = aids.write_txn().unwrap();
         for memory in [1u128, 2, 3] {
             let id = MemoryId::from_raw(memory);
-            brain_metadata::hype_vector_put(&wtxn, id, 0, &[0.5; brain_core::VECTOR_DIM])
-                .unwrap();
+            brain_metadata::hype_vector_put(&wtxn, id, 0, &[0.5; brain_core::VECTOR_DIM]).unwrap();
             brain_metadata::hype_generation_put(
                 &wtxn,
                 id,
@@ -411,7 +410,10 @@ fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once()
         for memory in [1u128, 2] {
             let id = MemoryId::from_raw(memory);
             assert!(!brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
-            assert_eq!(brain_metadata::hype_generation_get(&rtxn, id).unwrap(), None);
+            assert_eq!(
+                brain_metadata::hype_generation_get(&rtxn, id).unwrap(),
+                None
+            );
         }
         let id = MemoryId::from_raw(3);
         assert!(brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
