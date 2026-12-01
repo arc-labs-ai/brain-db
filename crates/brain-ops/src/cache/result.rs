@@ -1,11 +1,12 @@
-//! Answers remain reusable only while every space's authoritative tip matches.
+//! Answers remain reusable only while every space's read state matches.
 //!
-//! Tip changes, including regressions, remove cached answers. FORGET and erasure
-//! require explicit space invalidation even when the tip remains unchanged.
+//! A space owns its tombstones and generation. Appends, tombstones, and rebuilds
+//! change that generation as part of the mutation, without an invalidation hook.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use brain_index::tombstones::TombstoneBitmap;
 use brain_storage::frames::Tip;
 
 /// Digest of the cue vector's little-endian lanes.
@@ -59,22 +60,106 @@ impl ResultKey {
     }
 }
 
-/// Exactly one tip per named space, ordered by space id.
-#[derive(PartialEq, Eq)]
-struct SpaceTips(Vec<([u8; 16], Tip)>);
+/// A space's authoritative frame tip and tombstones for cached reads.
+///
+/// Mutation changes a private generation identity. Cached generations keep their
+/// allocation alive, so identity cannot wrap, reset, saturate, or be reused while
+/// an answer still refers to it. Reopening a space creates a distinct generation.
+/// Tombstones are exposed read-only; changing them requires a state mutation.
+#[derive(Debug)]
+pub struct SpaceState {
+    tip: Tip,
+    tombstones: TombstoneBitmap,
+    generation: Rc<()>,
+}
 
-impl SpaceTips {
-    fn parse(spaces: &[[u8; 16]], mut tips: Vec<([u8; 16], Tip)>) -> Option<Self> {
-        tips.sort_unstable_by_key(|(space, _)| *space);
-        if tips.len() != spaces.len() || !spaces.iter().eq(tips.iter().map(|(space, _)| space)) {
+impl SpaceState {
+    #[must_use]
+    pub fn new(tip: Tip, tombstones: TombstoneBitmap) -> Self {
+        Self {
+            tip,
+            tombstones,
+            generation: Rc::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn tip(&self) -> Tip {
+        self.tip
+    }
+
+    #[must_use]
+    pub fn tombstones(&self) -> &TombstoneBitmap {
+        &self.tombstones
+    }
+
+    /// Records an appended or regressed frame tip; either change stales answers.
+    pub fn set_tip(&mut self, tip: Tip) {
+        if self.tip != tip {
+            self.tip = tip;
+            self.generation = Rc::new(());
+        }
+    }
+
+    /// Removes a row from reads and stales answers in the same mutation.
+    /// Repeating a tombstone leaves the read state unchanged.
+    pub fn tombstone(&mut self, row_id: u32) {
+        if !self.tombstones.is_set(row_id) {
+            self.tombstones.set(row_id);
+            self.generation = Rc::new(());
+        }
+    }
+
+    /// Installs rebuilt or recovered state, always refusing earlier answers.
+    /// Resetting the tombstone count or restoring a tip cannot restore a generation.
+    pub fn replace(&mut self, tip: Tip, tombstones: TombstoneBitmap) {
+        *self = Self::new(tip, tombstones);
+    }
+}
+
+struct SpaceVersion {
+    tip: Tip,
+    generation: Rc<()>,
+}
+
+impl PartialEq for SpaceVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.tip == other.tip && Rc::ptr_eq(&self.generation, &other.generation)
+    }
+}
+
+impl Eq for SpaceVersion {}
+
+/// Exactly one generation per named space, ordered by space id.
+#[derive(PartialEq, Eq)]
+struct SpaceVersions(Vec<([u8; 16], SpaceVersion)>);
+
+impl SpaceVersions {
+    fn parse(spaces: &[[u8; 16]], states: &[([u8; 16], &SpaceState)]) -> Option<Self> {
+        let mut versions: Vec<_> = states
+            .iter()
+            .map(|(space, state)| {
+                (
+                    *space,
+                    SpaceVersion {
+                        tip: state.tip,
+                        generation: Rc::clone(&state.generation),
+                    },
+                )
+            })
+            .collect();
+        versions.sort_unstable_by_key(|(space, _)| *space);
+        if versions.len() != spaces.len()
+            || !spaces.iter().eq(versions.iter().map(|(space, _)| space))
+        {
             return None;
         }
-        Some(Self(tips))
+        Some(Self(versions))
     }
 }
 
 struct CachedResult {
-    tips: SpaceTips,
+    versions: SpaceVersions,
     ids: Vec<u128>,
     previous: Option<Rc<ResultKey>>,
     next: Option<Rc<ResultKey>>,
@@ -105,18 +190,22 @@ impl ResultCache {
         }
     }
 
-    /// Returns the answer only when every named space still has the same tip.
+    /// Returns an answer only while every space has its recorded read state.
     ///
-    /// Supply exactly one current tip for each space in the key, in any order.
-    /// Missing, additional, duplicate, or changed tips remove a resident entry
+    /// Supply exactly one current state owner per space in the key, in any order.
+    /// Missing, additional, duplicate, or changed states remove a resident entry
     /// and count as both a miss and a stale eviction. Absent keys count as misses.
-    pub fn get(&mut self, key: &ResultKey, tips: &[([u8; 16], Tip)]) -> Option<Vec<u128>> {
+    pub fn get(
+        &mut self,
+        key: &ResultKey,
+        states: &[([u8; 16], &SpaceState)],
+    ) -> Option<Vec<u128>> {
         let Some((resident, entry)) = self.entries.get_key_value(key) else {
             self.stats.misses = self.stats.misses.saturating_add(1);
             return None;
         };
-        let current = SpaceTips::parse(&key.spaces, tips.to_vec());
-        if current.as_ref() != Some(&entry.tips) {
+        let current = SpaceVersions::parse(&key.spaces, states);
+        if current.as_ref() != Some(&entry.versions) {
             self.remove(key);
             self.stats.misses = self.stats.misses.saturating_add(1);
             self.stats.stale = self.stats.stale.saturating_add(1);
@@ -130,15 +219,15 @@ impl ResultCache {
         Some(ids)
     }
 
-    /// Records an answer against exactly one tip for each space in the key.
+    /// Records an answer against exactly one current state per space in the key.
     ///
-    /// Tip order is immaterial. Incomplete or ambiguous coverage refuses the
-    /// answer and removes any previous answer for this key. Replacing a key
-    /// refreshes its recency without counting a capacity eviction.
-    /// Tip coverage refusals increment `rejected`, including while disabled.
-    pub fn put(&mut self, key: ResultKey, tips: Vec<([u8; 16], Tip)>, ids: Vec<u128>) {
+    /// The states must remain stable from search through storage. Incomplete or
+    /// ambiguous coverage refuses storage and removes a previous answer for this
+    /// key. Replacing a key refreshes recency without a capacity eviction.
+    /// Coverage refusals increment `rejected`, including while disabled.
+    pub fn put(&mut self, key: ResultKey, states: Vec<([u8; 16], &SpaceState)>, ids: Vec<u128>) {
         self.remove(&key);
-        let Some(tips) = SpaceTips::parse(&key.spaces, tips) else {
+        let Some(versions) = SpaceVersions::parse(&key.spaces, &states) else {
             self.stats.rejected = self.stats.rejected.saturating_add(1);
             return;
         };
@@ -157,27 +246,13 @@ impl ResultCache {
         self.entries.insert(
             Rc::clone(&key),
             CachedResult {
-                tips,
+                versions,
                 ids,
                 previous: None,
                 next: None,
             },
         );
         self.append_recent(&key);
-    }
-
-    /// Drops all answers touching a space after FORGET or erasure.
-    pub fn invalidate_space(&mut self, space: [u8; 16]) -> usize {
-        let removed: Vec<_> = self
-            .entries
-            .keys()
-            .filter(|key| key.spaces.contains(&space))
-            .map(Rc::clone)
-            .collect();
-        for key in &removed {
-            self.remove(key);
-        }
-        removed.len()
     }
 
     #[must_use]
@@ -257,13 +332,14 @@ pub struct CacheStats {
     pub misses: u64,
     pub stale: u64,
     pub evictions: u64,
-    /// Writes refused because tips do not cover exactly the key's spaces.
+    /// Writes refused because states do not cover exactly the key's spaces.
     pub rejected: u64,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey};
+    use super::{CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState};
+    use brain_index::tombstones::TombstoneBitmap;
     use brain_storage::frames::Tip;
 
     const A: [u8; 16] = [1; 16];
@@ -276,36 +352,118 @@ mod tests {
     }
 
     #[test]
-    fn same_tips_return_ids_unchanged_and_owned() {
+    fn a_tombstone_must_refuse_an_answer_even_when_the_tip_is_unchanged() {
+        let mut cache = ResultCache::with_capacity(1);
+        let key = key(1, vec![A]);
+        let mut space = SpaceState::new(TIP, TombstoneBitmap::new());
+        cache.put(key.clone(), vec![(A, &space)], vec![11]);
+        assert_eq!(cache.get(&key, &[(A, &space)]), Some(vec![11]));
+
+        space.tombstone(11);
+        assert_eq!(space.tip(), TIP);
+        assert!(space.tombstones().is_set(11));
+        let answer = cache.get(&key, &[(A, &space)]);
+        assert!(
+            answer.is_none(),
+            "a cached answer contains row 11 after its tombstone: {answer:?}",
+        );
+        assert_eq!(cache.stats().stale, 1);
+    }
+
+    #[test]
+    fn a_reset_or_same_count_with_different_tombstones_cannot_restore_a_generation() {
+        let mut cache = ResultCache::with_capacity(1);
+        let key = key(1, vec![A]);
+        let mut bitmap = TombstoneBitmap::new();
+        bitmap.set(10);
+        let mut space = SpaceState::new(TIP, bitmap);
+        cache.put(key.clone(), vec![(A, &space)], vec![11]);
+
+        let mut replacement = TombstoneBitmap::new();
+        replacement.set(11);
+        assert_eq!(replacement.count(), space.tombstones().count());
+        space.replace(TIP, replacement);
+        assert_eq!(cache.get(&key, &[(A, &space)]), None);
+
+        cache.put(key.clone(), vec![(A, &space)], vec![12]);
+        space.replace(TIP, TombstoneBitmap::new());
+        space.tombstone(11);
+        assert_eq!(space.tombstones().count(), 1);
+        assert_eq!(cache.get(&key, &[(A, &space)]), None);
+        assert_eq!(cache.stats().stale, 2);
+    }
+
+    #[test]
+    fn an_unobserved_tip_round_trip_cannot_revive_an_answer() {
+        let mut cache = ResultCache::with_capacity(1);
+        let key = key(1, vec![A]);
+        let mut space = SpaceState::new(TIP, TombstoneBitmap::new());
+        cache.put(key.clone(), vec![(A, &space)], vec![11]);
+        space.set_tip(Tip::empty());
+        space.set_tip(TIP);
+        assert_eq!(cache.get(&key, &[(A, &space)]), None);
+    }
+
+    #[test]
+    fn reopening_identical_space_state_cannot_revive_an_answer() {
+        let mut cache = ResultCache::with_capacity(1);
+        let key = key(1, vec![A]);
+        let space = SpaceState::new(TIP, TombstoneBitmap::new());
+        cache.put(key.clone(), vec![(A, &space)], vec![11]);
+        drop(space);
+        let reopened = SpaceState::new(TIP, TombstoneBitmap::new());
+        assert_eq!(cache.get(&key, &[(A, &reopened)]), None);
+    }
+
+    #[test]
+    fn repeated_tombstones_preserve_answers_computed_after_the_first_tombstone() {
+        let mut cache = ResultCache::with_capacity(1);
+        let key = key(1, vec![A]);
+        let mut space = SpaceState::new(TIP, TombstoneBitmap::new());
+        space.tombstone(11);
+        cache.put(key.clone(), vec![(A, &space)], vec![12]);
+        space.tombstone(11);
+        space.set_tip(TIP);
+        assert_eq!(cache.get(&key, &[(A, &space)]), Some(vec![12]));
+    }
+
+    #[test]
+    fn same_states_return_ids_unchanged_and_owned() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(2);
         let key = key(1, vec![A, B]);
         let ids = vec![u128::MAX, 17, 17, 0];
-        cache.put(key.clone(), vec![(B, TIP), (A, TIP)], ids.clone());
-        let mut answer = cache.get(&key, &[(A, TIP), (B, TIP)]).unwrap();
+        cache.put(key.clone(), vec![(B, &b), (A, &a)], ids.clone());
+        let mut answer = cache.get(&key, &[(A, &a), (B, &b)]).unwrap();
         assert_eq!(answer, ids);
         answer.clear();
-        assert_eq!(cache.get(&key, &[(B, TIP), (A, TIP)]), Some(ids));
+        assert_eq!(cache.get(&key, &[(B, &b), (A, &a)]), Some(ids));
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.stats(),
             CacheStats {
                 hits: 2,
                 ..CacheStats::default()
-            }
+            },
         );
     }
 
     #[test]
     fn any_changed_space_tip_removes_the_entry() {
+        let mut a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let mut b = SpaceState::new(TIP, TombstoneBitmap::new());
         for space in [A, B] {
             for changed in [Tip { frames: 3, rows: 8 }, Tip { frames: 2, rows: 9 }] {
                 let mut cache = ResultCache::with_capacity(2);
                 let key = key(1, vec![A, B]);
-                cache.put(key.clone(), vec![(A, TIP), (B, TIP)], vec![11]);
-                let current = [
-                    (A, if space == A { changed } else { TIP }),
-                    (B, if space == B { changed } else { TIP }),
-                ];
+                cache.put(key.clone(), vec![(A, &a), (B, &b)], vec![11]);
+                if space == A {
+                    a.set_tip(changed);
+                } else {
+                    b.set_tip(changed);
+                }
+                let current = [(A, &a), (B, &b)];
                 assert_eq!(cache.get(&key, &current), None);
                 assert_eq!(cache.len(), 0);
                 assert_eq!(
@@ -314,9 +472,9 @@ mod tests {
                         misses: 1,
                         stale: 1,
                         ..CacheStats::default()
-                    }
+                    },
                 );
-                assert_eq!(cache.get(&key, &[(A, TIP), (B, TIP)]), None);
+                assert_eq!(cache.get(&key, &[(A, &a), (B, &b)]), None);
                 assert_eq!(cache.stats().misses, 2);
                 assert_eq!(cache.stats().stale, 1);
             }
@@ -325,67 +483,72 @@ mod tests {
 
     #[test]
     fn different_space_sets_do_not_share_answers() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(2);
         let original = key(1, vec![A]);
-        cache.put(original.clone(), vec![(A, TIP)], vec![11]);
+        cache.put(original.clone(), vec![(A, &a)], vec![11]);
         for spaces in [vec![B], vec![A, B], vec![]] {
-            assert_eq!(cache.get(&key(1, spaces), &[(A, TIP), (B, TIP)]), None);
+            assert_eq!(cache.get(&key(1, spaces), &[(A, &a), (B, &b)]), None);
         }
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&original, &[(A, TIP)]), Some(vec![11]));
+        assert_eq!(cache.get(&original, &[(A, &a)]), Some(vec![11]));
         assert_eq!(cache.stats().misses, 3);
         assert_eq!(cache.stats().stale, 0);
     }
 
     #[test]
     fn space_order_and_repeated_space_names_are_canonical() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
         let forward = key(1, vec![A, B]);
         let reverse = key(1, vec![B, A]);
         assert_eq!(forward, reverse);
         assert_eq!(forward, key(1, vec![B, A, B]));
         assert_eq!(reverse.spaces, vec![A, B]);
         let mut cache = ResultCache::with_capacity(1);
-        cache.put(forward, vec![(A, TIP), (B, TIP)], vec![11]);
-        assert_eq!(cache.get(&reverse, &[(B, TIP), (A, TIP)]), Some(vec![11]));
+        cache.put(forward, vec![(A, &a), (B, &b)], vec![11]);
+        assert_eq!(cache.get(&reverse, &[(B, &b), (A, &a)]), Some(vec![11]));
     }
 
     #[test]
-    fn invalidate_space_removes_exactly_its_answers() {
+    fn tombstones_stale_exactly_the_answers_touching_their_space() {
         let mut cache = ResultCache::with_capacity(4);
-        let a = key(1, vec![A]);
+        let mut a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
+        let only_a = key(1, vec![A]);
         let ab = key(2, vec![A, B]);
-        let b = key(3, vec![B]);
+        let only_b = key(3, vec![B]);
         let empty = key(4, vec![]);
-        cache.put(a.clone(), vec![(A, TIP)], vec![1]);
-        cache.put(ab.clone(), vec![(A, TIP), (B, TIP)], vec![2]);
-        cache.put(b.clone(), vec![(B, TIP)], vec![3]);
+        cache.put(only_a.clone(), vec![(A, &a)], vec![1]);
+        cache.put(ab.clone(), vec![(A, &a), (B, &b)], vec![2]);
+        cache.put(only_b.clone(), vec![(B, &b)], vec![3]);
         cache.put(empty.clone(), vec![], vec![4]);
-        assert_eq!(cache.invalidate_space(A), 2);
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get(&a, &[(A, TIP)]), None);
-        assert_eq!(cache.get(&ab, &[(A, TIP), (B, TIP)]), None);
-        assert_eq!(cache.get(&b, &[(B, TIP)]), Some(vec![3]));
+        a.tombstone(1);
+        assert_eq!(cache.get(&only_a, &[(A, &a)]), None);
+        assert_eq!(cache.get(&ab, &[(A, &a), (B, &b)]), None);
+        assert_eq!(cache.get(&only_b, &[(B, &b)]), Some(vec![3]));
         assert_eq!(cache.get(&empty, &[]), Some(vec![4]));
-        assert_eq!(cache.invalidate_space(A), 0);
-        assert_eq!(cache.invalidate_space(C), 0);
+        assert_eq!(cache.len(), 2);
         assert_eq!(cache.stats().evictions, 0);
-        assert_eq!(cache.stats().stale, 0);
+        assert_eq!(cache.stats().stale, 2);
     }
 
     #[test]
     fn get_refreshes_lru_before_capacity_eviction() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(2);
         let oldest = key(1, vec![A]);
         let second = key(2, vec![A]);
         let newest = key(3, vec![A]);
-        cache.put(oldest.clone(), vec![(A, TIP)], vec![1]);
-        cache.put(second.clone(), vec![(A, TIP)], vec![2]);
-        assert_eq!(cache.get(&oldest, &[(A, TIP)]), Some(vec![1]));
-        cache.put(newest.clone(), vec![(A, TIP)], vec![3]);
+        cache.put(oldest.clone(), vec![(A, &a)], vec![1]);
+        cache.put(second.clone(), vec![(A, &a)], vec![2]);
+        assert_eq!(cache.get(&oldest, &[(A, &a)]), Some(vec![1]));
+        cache.put(newest.clone(), vec![(A, &a)], vec![3]);
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get(&oldest, &[(A, TIP)]), Some(vec![1]));
-        assert_eq!(cache.get(&second, &[(A, TIP)]), None);
-        assert_eq!(cache.get(&newest, &[(A, TIP)]), Some(vec![3]));
+        assert_eq!(cache.get(&oldest, &[(A, &a)]), Some(vec![1]));
+        assert_eq!(cache.get(&second, &[(A, &a)]), None);
+        assert_eq!(cache.get(&newest, &[(A, &a)]), Some(vec![3]));
         assert_eq!(cache.stats().evictions, 1);
     }
 
@@ -401,22 +564,25 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_or_ambiguous_tip_coverage_is_refused() {
+    fn incomplete_or_ambiguous_state_coverage_is_refused() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
+        let c = SpaceState::new(TIP, TombstoneBitmap::new());
         let invalid = [
             vec![],
-            vec![(A, TIP)],
-            vec![(A, TIP), (C, TIP)],
-            vec![(A, TIP), (A, TIP)],
-            vec![(A, TIP), (B, TIP), (C, TIP)],
+            vec![(A, &a)],
+            vec![(A, &a), (C, &c)],
+            vec![(A, &a), (A, &a)],
+            vec![(A, &a), (B, &b), (C, &c)],
         ];
-        for tips in invalid {
+        for states in invalid {
             let mut cache = ResultCache::with_capacity(1);
             let key = key(1, vec![A, B]);
-            cache.put(key.clone(), tips.clone(), vec![99]);
+            cache.put(key.clone(), states.clone(), vec![99]);
             assert!(cache.is_empty());
             assert_eq!(cache.stats().rejected, 1);
-            cache.put(key.clone(), vec![(A, TIP), (B, TIP)], vec![11]);
-            assert_eq!(cache.get(&key, &tips), None);
+            cache.put(key.clone(), vec![(A, &a), (B, &b)], vec![11]);
+            assert_eq!(cache.get(&key, &states), None);
             assert!(cache.is_empty());
             assert_eq!(cache.stats().stale, 1);
         }
@@ -424,31 +590,33 @@ mod tests {
 
     #[test]
     fn invalid_replacement_removes_previous_answer() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(1);
         let key = key(1, vec![A]);
-        cache.put(key.clone(), vec![(A, TIP)], vec![11]);
+        cache.put(key.clone(), vec![(A, &a)], vec![11]);
         cache.put(key.clone(), vec![], vec![99]);
         assert_eq!(cache.len(), 0);
-        assert_eq!(cache.get(&key, &[(A, TIP)]), None);
+        assert_eq!(cache.get(&key, &[(A, &a)]), None);
         assert_eq!(cache.stats().evictions, 0);
         assert_eq!(cache.stats().rejected, 1);
     }
 
     #[test]
     fn replacement_refreshes_recency_without_evicting_another_key() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(2);
         let first = key(1, vec![A]);
         let second = key(2, vec![A]);
         let third = key(3, vec![A]);
-        cache.put(first.clone(), vec![(A, TIP)], vec![1]);
-        cache.put(second.clone(), vec![(A, TIP)], vec![2]);
-        cache.put(first.clone(), vec![(A, TIP)], vec![10]);
+        cache.put(first.clone(), vec![(A, &a)], vec![1]);
+        cache.put(second.clone(), vec![(A, &a)], vec![2]);
+        cache.put(first.clone(), vec![(A, &a)], vec![10]);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.stats().evictions, 0);
-        cache.put(third.clone(), vec![(A, TIP)], vec![3]);
-        assert_eq!(cache.get(&first, &[(A, TIP)]), Some(vec![10]));
-        assert_eq!(cache.get(&second, &[(A, TIP)]), None);
-        assert_eq!(cache.get(&third, &[(A, TIP)]), Some(vec![3]));
+        cache.put(third.clone(), vec![(A, &a)], vec![3]);
+        assert_eq!(cache.get(&first, &[(A, &a)]), Some(vec![10]));
+        assert_eq!(cache.get(&second, &[(A, &a)]), None);
+        assert_eq!(cache.get(&third, &[(A, &a)]), Some(vec![3]));
         assert_eq!(cache.stats().evictions, 1);
     }
 
@@ -460,35 +628,37 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.get(&key, &[]), None);
-        assert_eq!(cache.invalidate_space(A), 0);
         assert_eq!(
             cache.stats(),
             CacheStats {
                 misses: 1,
                 ..CacheStats::default()
-            }
+            },
         );
     }
 
     #[test]
     fn clear_preserves_counters_and_resets_recency() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
+        let b = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(1);
         let first = key(1, vec![A]);
-        cache.put(first.clone(), vec![(A, TIP)], vec![11]);
-        assert_eq!(cache.get(&first, &[(A, TIP)]), Some(vec![11]));
+        cache.put(first.clone(), vec![(A, &a)], vec![11]);
+        assert_eq!(cache.get(&first, &[(A, &a)]), Some(vec![11]));
         let stats = cache.stats();
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.stats(), stats);
         let second = key(2, vec![B]);
-        cache.put(second.clone(), vec![(B, TIP)], vec![22]);
-        assert_eq!(cache.get(&first, &[(A, TIP)]), None);
-        assert_eq!(cache.get(&second, &[(B, TIP)]), Some(vec![22]));
+        cache.put(second.clone(), vec![(B, &b)], vec![22]);
+        assert_eq!(cache.get(&first, &[(A, &a)]), None);
+        assert_eq!(cache.get(&second, &[(B, &b)]), Some(vec![22]));
         assert_eq!(cache.stats().evictions, 0);
     }
 
     #[test]
     fn all_read_restrictions_participate_in_the_key() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
         let original = key(1, vec![A]);
         let mut changed_cue = original.clone();
         changed_cue.cue = CueDigest([9; 32]);
@@ -499,7 +669,7 @@ mod tests {
         let mut changed_filters = original.clone();
         changed_filters.filters = FilterDigest([9; 32]);
         let mut cache = ResultCache::with_capacity(1);
-        cache.put(original.clone(), vec![(A, TIP)], vec![11]);
+        cache.put(original.clone(), vec![(A, &a)], vec![11]);
         for changed in [
             changed_cue,
             changed_namespace,
@@ -507,17 +677,19 @@ mod tests {
             changed_filters,
         ] {
             assert_ne!(changed, original);
-            assert_eq!(cache.get(&changed, &[(A, TIP)]), None);
+            assert_eq!(cache.get(&changed, &[(A, &a)]), None);
         }
-        assert_eq!(cache.get(&original, &[(A, TIP)]), Some(vec![11]));
+        assert_eq!(cache.get(&original, &[(A, &a)]), Some(vec![11]));
     }
 
     #[test]
     fn regressed_tips_are_stale_too() {
+        let mut a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(1);
         let key = key(1, vec![A]);
-        cache.put(key.clone(), vec![(A, TIP)], vec![11]);
-        assert_eq!(cache.get(&key, &[(A, Tip { frames: 1, rows: 4 })]), None);
+        cache.put(key.clone(), vec![(A, &a)], vec![11]);
+        a.set_tip(Tip { frames: 1, rows: 4 });
+        assert_eq!(cache.get(&key, &[(A, &a)]), None);
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.stats().stale, 1);
     }
@@ -534,14 +706,15 @@ mod tests {
 
     #[test]
     fn reduced_capacity_evicts_until_the_new_answer_fits() {
+        let a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut cache = ResultCache::with_capacity(3);
         for cue in 1..=3 {
-            cache.put(key(cue, vec![A]), vec![(A, TIP)], vec![u128::from(cue)]);
+            cache.put(key(cue, vec![A]), vec![(A, &a)], vec![u128::from(cue)]);
         }
         cache.capacity = 1;
-        cache.put(key(4, vec![A]), vec![(A, TIP)], vec![4]);
+        cache.put(key(4, vec![A]), vec![(A, &a)], vec![4]);
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&key(4, vec![A]), &[(A, TIP)]), Some(vec![4]));
+        assert_eq!(cache.get(&key(4, vec![A]), &[(A, &a)]), Some(vec![4]));
         assert_eq!(cache.stats().evictions, 3);
     }
 
