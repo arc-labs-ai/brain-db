@@ -1214,18 +1214,11 @@ pub fn contest_list_open(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    mod resident_memory {
-        use crate as metadata;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/resident_memory.rs"
-        ));
-    }
-
     use super::*;
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
+    use crate::test_support as resident_memory;
     use brain_core::{
         Entity, EntityType, EvidenceRef, ExtractorId, Polarity, PredicateId, SessionId,
         StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
