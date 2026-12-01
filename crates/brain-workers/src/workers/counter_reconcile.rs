@@ -1,15 +1,15 @@
 //! Counter reconciliation worker.
 //!
 //! Walks `MEMORIES_TABLE` and verifies each row's `edges_out_count` /
-//! `edges_in_count` against the live edge tables. Drift gets fixed.
+//! `edges_in_count` against the live edge tables. Complete table walks also
+//! reconcile each observed space's live and tombstoned memory counts.
 //! Drift is expected to be near-zero in normal operation; a non-trivial
 //! rate indicates a bug worth investigating.
 //!
-//! v1 reconciles **only** per-memory edge counts. Other counters
-//! (`SessionMetadata.memory_count`, `SpaceMetadata` counters, per-shard
-//! cluster totals) lack the v1 plumbing — no SESSIONS_TABLE, no space
-//! admin ops, no cluster layer.
+//! Session memory counts, space session counts, and per-shard cluster totals
+//! are not reconciled by this worker.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use brain_core::MemoryId;
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::space::{space_key, SPACES_TABLE};
 use parking_lot::Mutex;
 use redb::ReadableTable;
 use tracing::trace;
@@ -86,16 +87,15 @@ async fn do_reconcile_cycle(
     let mut total_fixed = 0usize;
 
     for metadata in ctx.ops.executor.stores.sweep_targets() {
-        // ── Step A: read txn — collect mismatches (id, true_out,
-        //    true_in) for candidates above the cursor. ────────────────
+        // Keep memory mutations from invalidating the tallies before repair.
+        let wtxn = metadata
+            .write_txn()
+            .map_err(|e| WorkerError::Ops(format!("reconcile wtxn: {e:?}")))?;
         let snapshot = collect_mismatches(&metadata, start_cursor, &cfg, &started)?;
 
-        // ── Step B: wtxn fixes the rows. ────────────────────────────
         let mut fixed = 0usize;
-        if !snapshot.mismatches.is_empty() {
-            let wtxn = metadata
-                .write_txn()
-                .map_err(|e| WorkerError::Ops(format!("reconcile wtxn: {e:?}")))?;
+        let mut spaces_fixed = 0usize;
+        if !snapshot.mismatches.is_empty() || !snapshot.space_mismatches.is_empty() {
             {
                 let mut memories = wtxn
                     .open_table(MEMORIES_TABLE)
@@ -107,8 +107,6 @@ async fn do_reconcile_cycle(
                         .map_err(|e| WorkerError::Ops(format!("memory get: {e:?}")))?
                         .map(|a| a.value());
                     let Some(mut row) = row else { continue };
-                    // Re-check: drift may have been fixed by a writer
-                    // between step A and B. Idempotent.
                     if row.edges_out_count == *true_out && row.edges_in_count == *true_in {
                         continue;
                     }
@@ -118,6 +116,29 @@ async fn do_reconcile_cycle(
                         .insert(key, row)
                         .map_err(|e| WorkerError::Ops(format!("memory update: {e:?}")))?;
                     fixed += 1;
+                }
+            }
+            if !snapshot.space_mismatches.is_empty() {
+                let mut spaces = wtxn
+                    .open_table(SPACES_TABLE)
+                    .map_err(|e| WorkerError::Ops(format!("open SPACES: {e:?}")))?;
+                for (key, counts) in &snapshot.space_mismatches {
+                    let row = spaces
+                        .get(*key)
+                        .map_err(|e| WorkerError::Ops(format!("space get: {e:?}")))?
+                        .map(|a| a.value());
+                    let Some(mut row) = row else { continue };
+                    if row.memory_count == counts.live
+                        && row.tombstone_count == counts.tombstoned
+                    {
+                        continue;
+                    }
+                    row.memory_count = counts.live;
+                    row.tombstone_count = counts.tombstoned;
+                    spaces
+                        .insert(*key, row)
+                        .map_err(|e| WorkerError::Ops(format!("space update: {e:?}")))?;
+                    spaces_fixed += 1;
                 }
             }
             wtxn.commit()
@@ -137,18 +158,35 @@ async fn do_reconcile_cycle(
         if !snapshot.candidates_checked.is_empty() {
             let drift_rate =
                 snapshot.mismatches.len() as f32 / snapshot.candidates_checked.len() as f32;
+            let space_denominator = snapshot.spaces_checked.max(1) as f32;
+            let space_memory_drift_rate =
+                snapshot.space_memory_mismatches as f32 / space_denominator;
+            let space_tombstone_drift_rate =
+                snapshot.space_tombstone_mismatches as f32 / space_denominator;
             trace!(
                 scanned = snapshot.candidates_checked.len(),
                 mismatched = snapshot.mismatches.len(),
                 fixed,
                 drift_rate,
+                spaces_checked = snapshot.spaces_checked,
+                space_memory_mismatched = snapshot.space_memory_mismatches,
+                space_tombstone_mismatched = snapshot.space_tombstone_mismatches,
+                spaces_fixed,
+                space_memory_drift_rate,
+                space_tombstone_drift_rate,
                 cycle_ms = started.elapsed().as_millis() as u64,
                 "counter reconciliation cycle"
             );
         }
-        total_fixed = total_fixed.saturating_add(fixed);
+        total_fixed = total_fixed.saturating_add(fixed).saturating_add(spaces_fixed);
     }
     Ok(total_fixed)
+}
+
+#[derive(Default)]
+struct SpaceCounts {
+    live: u64,
+    tombstoned: u64,
 }
 
 struct ReconcileSnapshot {
@@ -156,6 +194,10 @@ struct ReconcileSnapshot {
     /// (memory_id, true_edges_out, true_edges_in) for rows whose
     /// stored counts disagree with reality.
     mismatches: Vec<(MemoryId, u32, u32)>,
+    space_mismatches: Vec<([u8; 20], SpaceCounts)>,
+    spaces_checked: usize,
+    space_memory_mismatches: usize,
+    space_tombstone_mismatches: usize,
     last_scanned: Option<MemoryId>,
     scanned_to_end: bool,
 }
@@ -180,6 +222,7 @@ fn collect_mismatches(
 
     let mut candidates_checked = Vec::with_capacity(cfg.batch_size.min(1024));
     let mut mismatches = Vec::new();
+    let mut space_counts: BTreeMap<[u8; 20], SpaceCounts> = BTreeMap::new();
     let mut last_scanned: Option<MemoryId> = start_cursor;
     let mut scanned_to_end = true;
 
@@ -191,6 +234,16 @@ fn collect_mismatches(
         let id = MemoryId::from_be_bytes(key.value());
         last_scanned = Some(id);
         let meta: MemoryMetadata = value.value();
+        if start_cursor.is_none() {
+            let counts = space_counts
+                .entry(space_key(meta.namespace_id, meta.space_id_bytes))
+                .or_default();
+            if meta.is_active() {
+                counts.live += 1;
+            } else {
+                counts.tombstoned += 1;
+            }
+        }
 
         let true_out = list_memory_edges_from(&rtxn, id, None, 1)
             .map(|p| p.total)
@@ -217,9 +270,44 @@ fn collect_mismatches(
         }
     }
 
+    let mut space_mismatches = Vec::new();
+    let mut spaces_checked = 0usize;
+    let mut space_memory_mismatches = 0usize;
+    let mut space_tombstone_mismatches = 0usize;
+    // Memory IDs do not group rows by space. A tally is complete only when
+    // this cycle starts without a cursor and reaches the end of the table.
+    // Partial walks and resumed suffixes must never repair space counters.
+    if start_cursor.is_none() && scanned_to_end {
+        let spaces = rtxn
+            .open_table(SPACES_TABLE)
+            .map_err(|e| WorkerError::Ops(format!("open SPACES: {e:?}")))?;
+        for (key, counts) in space_counts {
+            if started.elapsed() >= cfg.max_runtime {
+                break;
+            }
+            let row = spaces
+                .get(key)
+                .map_err(|e| WorkerError::Ops(format!("space get: {e:?}")))?
+                .map(|a| a.value());
+            let Some(row) = row else { continue };
+            spaces_checked += 1;
+            let live_drift = row.memory_count != counts.live;
+            let tombstone_drift = row.tombstone_count != counts.tombstoned;
+            space_memory_mismatches += usize::from(live_drift);
+            space_tombstone_mismatches += usize::from(tombstone_drift);
+            if live_drift || tombstone_drift {
+                space_mismatches.push((key, counts));
+            }
+        }
+    }
+
     Ok(ReconcileSnapshot {
         candidates_checked,
         mismatches,
+        space_mismatches,
+        spaces_checked,
+        space_memory_mismatches,
+        space_tombstone_mismatches,
         last_scanned,
         scanned_to_end,
     })
@@ -245,6 +333,7 @@ mod tests {
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::tables::space::SpaceMetadata;
     use brain_metadata::MetadataDb;
     use std::rc::Rc;
 
@@ -320,6 +409,248 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
         id
+    }
+
+    fn seed_space(
+        metadata: &MetadataDb,
+        namespace: NamespaceId,
+        space: SpaceId,
+        live: u64,
+        tombstoned: u64,
+    ) -> SpaceMetadata {
+        let mut row = SpaceMetadata::new(42, "test:space".into(), Some(vec![1, 2, 3]));
+        row.memory_count = live;
+        row.tombstone_count = tombstoned;
+        row.session_count = 7;
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(space_key(namespace.raw(), space.into()), row.clone())
+            .unwrap();
+        txn.commit().unwrap();
+        row
+    }
+
+    fn seed_space_memory(
+        metadata: &MetadataDb,
+        slot: u64,
+        namespace: NamespaceId,
+        space: SpaceId,
+        active: bool,
+    ) -> MemoryId {
+        let id = MemoryId::pack(namespace.raw(), slot, 0);
+        let mut row = MemoryMetadata::new_active(
+            id,
+            namespace,
+            space,
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            1,
+            1_700_000_000_000_000_000,
+        );
+        row.set_flag(brain_metadata::tables::memory::flags::ACTIVE, active);
+        let txn = metadata.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), row)
+            .unwrap();
+        txn.commit().unwrap();
+        id
+    }
+
+    fn read_space(metadata: &MetadataDb, namespace: NamespaceId, space: SpaceId) -> SpaceMetadata {
+        let txn = metadata.read_txn().unwrap();
+        let table = txn.open_table(SPACES_TABLE).unwrap();
+        let row = table
+            .get(space_key(namespace.raw(), space.into()))
+            .unwrap()
+            .unwrap()
+            .value();
+        row
+    }
+
+    fn space_worker() -> CounterReconcileWorker {
+        let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+        config.batch_size = 4096;
+        CounterReconcileWorker::new().with_config(config)
+    }
+
+    #[test]
+    fn corrects_space_memory_count_down() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let mut expected = seed_space(&fx.metadata, namespace, space, 99, 0);
+        seed_space_memory(&fx.metadata, 100, namespace, space, true);
+        let worker = space_worker();
+        let snapshot =
+            collect_mismatches(&fx.metadata, None, &worker.config, &Instant::now()).unwrap();
+        assert_eq!(snapshot.space_memory_mismatches, 1);
+        assert_eq!(snapshot.space_tombstone_mismatches, 0);
+
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 1);
+        expected.memory_count = 1;
+        assert_eq!(read_space(&fx.metadata, namespace, space), expected);
+    }
+
+    #[test]
+    fn corrects_space_tombstone_count_up() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let mut expected = seed_space(&fx.metadata, namespace, space, 0, 0);
+        seed_space_memory(&fx.metadata, 100, namespace, space, false);
+        let worker = space_worker();
+        let snapshot =
+            collect_mismatches(&fx.metadata, None, &worker.config, &Instant::now()).unwrap();
+        assert_eq!(snapshot.space_memory_mismatches, 0);
+        assert_eq!(snapshot.space_tombstone_mismatches, 1);
+
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 1);
+        expected.tombstone_count = 1;
+        assert_eq!(read_space(&fx.metadata, namespace, space), expected);
+    }
+
+    #[test]
+    fn correct_space_counters_are_untouched_and_report_zero_drift() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let expected = seed_space(&fx.metadata, namespace, space, 1, 1);
+        seed_space_memory(&fx.metadata, 100, namespace, space, true);
+        seed_space_memory(&fx.metadata, 101, namespace, space, false);
+        let worker = space_worker();
+        let snapshot =
+            collect_mismatches(&fx.metadata, None, &worker.config, &Instant::now()).unwrap();
+        assert_eq!(snapshot.spaces_checked, 1);
+        assert_eq!(snapshot.space_memory_mismatches, 0);
+        assert_eq!(snapshot.space_tombstone_mismatches, 0);
+        assert!(snapshot.space_mismatches.is_empty());
+
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 0);
+        assert_eq!(read_space(&fx.metadata, namespace, space), expected);
+    }
+
+    #[test]
+    fn tombstoned_rows_count_only_toward_space_tombstones() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let mut expected = seed_space(&fx.metadata, namespace, space, 2, 0);
+        seed_space_memory(&fx.metadata, 100, namespace, space, true);
+        seed_space_memory(&fx.metadata, 101, namespace, space, false);
+        let worker = space_worker();
+
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 1);
+        expected.memory_count = 1;
+        expected.tombstone_count = 1;
+        let actual = read_space(&fx.metadata, namespace, space);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.rows_scanned(), 2);
+    }
+
+    #[test]
+    fn partial_walk_and_resumed_suffix_do_not_write_space_counters() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let expected = seed_space(&fx.metadata, namespace, space, 99, 99);
+        seed_space_memory(&fx.metadata, 100, namespace, space, true);
+        seed_space_memory(&fx.metadata, 101, namespace, space, false);
+        seed_space_memory(&fx.metadata, 102, namespace, space, true);
+        let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+        config.batch_size = 2;
+        let worker = CounterReconcileWorker::new().with_config(config);
+
+        for cycle in 0..2 {
+            let snapshot = collect_mismatches(
+                &fx.metadata,
+                *worker.cursor.lock(),
+                &worker.config,
+                &Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(snapshot.scanned_to_end, cycle == 1);
+            assert_eq!(snapshot.spaces_checked, 0);
+            assert_eq!(snapshot.space_memory_mismatches, 0);
+            assert_eq!(snapshot.space_tombstone_mismatches, 0);
+            assert!(snapshot.space_mismatches.is_empty());
+            let fixed =
+                futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+            assert_eq!(fixed, 0);
+            assert_eq!(read_space(&fx.metadata, namespace, space), expected);
+        }
+        assert!(worker.cursor.lock().is_none());
+
+        let mut config = worker.config.clone();
+        config.batch_size = 4;
+        let worker = worker.with_config(config);
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 1);
+        let actual = read_space(&fx.metadata, namespace, space);
+        assert_eq!(actual.memory_count, 2);
+        assert_eq!(actual.tombstone_count, 1);
+    }
+
+    #[test]
+    fn runtime_limited_walk_does_not_write_space_counters() {
+        let fx = fixture();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::default();
+        let expected = seed_space(&fx.metadata, namespace, space, 99, 99);
+        seed_space_memory(&fx.metadata, 100, namespace, space, true);
+        seed_space_memory(&fx.metadata, 101, namespace, space, false);
+        let mut config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);
+        config.batch_size = 4096;
+        config.max_runtime = Duration::ZERO;
+        let worker = CounterReconcileWorker::new().with_config(config);
+
+        let snapshot =
+            collect_mismatches(&fx.metadata, None, &worker.config, &Instant::now()).unwrap();
+        assert!(!snapshot.scanned_to_end);
+        assert_eq!(snapshot.spaces_checked, 0);
+        assert!(snapshot.space_mismatches.is_empty());
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 0);
+        assert_eq!(read_space(&fx.metadata, namespace, space), expected);
+    }
+
+    #[test]
+    fn space_counts_are_scoped_by_both_namespace_and_space() {
+        let fx = fixture();
+        let (namespace_a, namespace_b) = brain_ops::test_support::two_namespaces(&fx.metadata);
+        let space_a = SpaceId::default();
+        let space_b: SpaceId = [7; 16].into();
+        seed_space(&fx.metadata, namespace_a, space_a, 99, 99);
+        seed_space(&fx.metadata, namespace_a, space_b, 99, 99);
+        seed_space(&fx.metadata, namespace_b, space_a, 99, 99);
+        seed_space_memory(&fx.metadata, 100, namespace_a, space_a, true);
+        seed_space_memory(&fx.metadata, 101, namespace_a, space_b, false);
+        seed_space_memory(&fx.metadata, 102, namespace_b, space_a, true);
+        seed_space_memory(&fx.metadata, 103, namespace_b, space_a, false);
+        let worker = space_worker();
+
+        let fixed = futures_lite::future::block_on(do_reconcile_cycle(&worker, &fx.ctx)).unwrap();
+        assert_eq!(fixed, 3);
+        for (namespace, space, live, tombstoned) in [
+            (namespace_a, space_a, 1, 0),
+            (namespace_a, space_b, 0, 1),
+            (namespace_b, space_a, 1, 1),
+        ] {
+            let actual = read_space(&fx.metadata, namespace, space);
+            assert_eq!(actual.memory_count, live);
+            assert_eq!(actual.tombstone_count, tombstoned);
+        }
     }
 
     #[test]
