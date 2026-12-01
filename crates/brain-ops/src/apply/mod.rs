@@ -421,7 +421,6 @@ pub fn dispatch(
         Phase::RetierStatement { .. } => statement::apply_retier_statement(wtxn, phase, write),
         Phase::UpdateKind { .. } => memory::apply_update_kind(wtxn, phase, write),
         Phase::UpdateSession { .. } => memory::apply_update_session(wtxn, phase, write),
-        Phase::UpdateEmbedding { .. } => memory::apply_update_embedding(wtxn, phase, write),
         Phase::UpdateEntity { .. } => {
             entity::apply_update_entity(wtxn, required(store, phase)?, phase, write)
         }

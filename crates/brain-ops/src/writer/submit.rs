@@ -896,9 +896,7 @@ pub fn writer_error_from_wal_sink(e: WalSinkError) -> WriterError {
 /// same-model vectors around it until the graph is rebuilt. Neither is
 /// repairable from the read side, so the write is refused.
 ///
-/// `UpsertMemory` must name the bound model. `UpdateEmbedding` carries
-/// no producing-model fingerprint, so it cannot prove a match and is
-/// refused whenever a model is bound.
+/// Every memory vector must name the bound embedding model.
 fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         if let Phase::UpsertMemory {
@@ -912,12 +910,6 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
                      vectors from two models are not comparable, so the write is refused"
                 )));
             }
-        } else if matches!(phase, Phase::UpdateEmbedding { .. }) {
-            return Err(WriterError::InvalidRequest(format!(
-                "embedding model unverified: UpdateEmbedding carries no producing-model \
-                 fingerprint to match the shard's index model {active:02x?}; \
-                 vectors from an unproven model are not comparable, so the write is refused"
-            )));
         }
     }
     Ok(())
@@ -930,7 +922,6 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
 ///
 /// Phases this handles:
 /// - `UpsertMemory`     → HNSW insert
-/// - `UpdateEmbedding`  → HNSW insert (HNSW's insert replaces by id)
 /// - `Tombstone(Memory)`→ HNSW mark_tombstoned
 /// - `Tombstone(Statement)`→ question-bridge mark_statement_tombstoned
 /// - `Supersede(Statement)`→ question-bridge mark_statement_tombstoned on the
@@ -947,11 +938,7 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
 fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         match phase {
-            Phase::UpsertMemory { id, vector, .. }
-            | Phase::UpdateEmbedding {
-                id,
-                new_vector: vector,
-            } => {
+            Phase::UpsertMemory { id, vector, .. } => {
                 // Stage timer: wraps the lock acquisition as well as
                 // the graph insert, because contention on the single
                 // HNSW writer is latency the ack pays either way.
@@ -1061,9 +1048,8 @@ fn retire_question_aids(
 ///
 /// Memory phases (UpsertMemory, Tombstone(Memory), Link, Unlink) and
 /// typed-graph phases (UpsertEntity, ...) publish their corresponding
-/// event types. Phases without a wire surface (UpdateKind,
-/// UpdateEmbedding, …) don't publish — they affect observability through
-/// metrics, not subscribers.
+/// event types. Phases without a wire surface (UpdateKind, UpdateSession)
+/// expose metrics without publishing subscriber events.
 fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_unix_nanos: u64) {
     let Some(bus) = writer.event_bus() else {
         // No bus wired — test path or no-schema deployment that
@@ -1256,15 +1242,13 @@ fn phase_to_envelope(
         | Phase::RejectMerge { .. } => None,
 
         // Substrate phases without a subscribe-feed surface — their
-        // observability is metrics-only. KindUpdated /
-        // ContextUpdated / EmbeddingUpdated don't trigger a wire event
-        // because subscribers don't filter on them.
+        // observability is metrics-only. Kind and session changes do not
+        // publish memory-subscribe events.
         // RestoreMemory publishes no memory-subscribe event — it is an
         // admin-plane lifecycle op, not a client write with a wire surface.
         Phase::RestoreMemory { .. }
         | Phase::UpdateKind { .. }
         | Phase::UpdateSession { .. }
-        | Phase::UpdateEmbedding { .. }
         // Registry phases publish no memory-subscribe event; their wire
         // response comes straight from the handler's WriteAck.
         | Phase::SpaceCreate { .. }
@@ -2088,7 +2072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_refuses_update_embedding_without_model_proof() {
+    async fn submit_matching_upsert_does_not_prove_another_upserts_model() {
         use crate::writer::wal_sink::RecordingWalSink;
 
         let (_dir, mut writer, shared) = build_writer_with_shared();
@@ -2096,65 +2080,25 @@ mod tests {
         let sink = Arc::new(RecordingWalSink::new());
         writer = writer.with_wal_sink(sink.clone());
         writer.seed_embedding_model([0xAA; 16]);
-        let id = MemoryId::pack(0, 1, 0);
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::new(),
-            Phase::UpdateEmbedding {
-                id,
-                new_vector: Box::new(one_hot(1)),
-            },
-        );
-
-        let err = writer
-            .submit(write)
-            .await
-            .expect_err("an embedding update must prove its producing model");
-        assert!(
-            matches!(
-                err,
-                WriterError::InvalidRequest(ref m) if m.contains("embedding model unverified")
-            ),
-            "got {err:?}",
-        );
-        assert!(sink.is_empty(), "the refused write must not reach the WAL");
-        assert!(
-            !shared.contains(id),
-            "the unproven vector must not reach HNSW",
-        );
-        assert!(!memory_row_present(&metadata, id));
-    }
-
-    #[tokio::test]
-    async fn submit_matching_upsert_does_not_prove_update_embedding_model() {
-        use crate::writer::wal_sink::RecordingWalSink;
-
-        let (_dir, mut writer, shared) = build_writer_with_shared();
-        let metadata = writer.shared_store().clone();
-        let sink = Arc::new(RecordingWalSink::new());
-        writer = writer.with_wal_sink(sink.clone());
-        writer.seed_embedding_model([0xAA; 16]);
-        let id = MemoryId::pack(0, 1, 0);
+        let matching_id = MemoryId::pack(0, 1, 0);
+        let mismatched_id = MemoryId::pack(0, 2, 0);
         let write = Write::from_phases(
             WriteId::new(),
             SpaceId::new(),
             vec![
-                upsert_stamped(id, [0xAA; 16]),
-                Phase::UpdateEmbedding {
-                    id,
-                    new_vector: Box::new([0.5_f32; VECTOR_DIM]),
-                },
+                upsert_stamped(matching_id, [0xAA; 16]),
+                upsert_stamped(mismatched_id, [0xCD; 16]),
             ],
         );
 
         let err = writer
             .submit(write)
             .await
-            .expect_err("a matching upsert cannot attest an embedding update's producing model");
+            .expect_err("every memory vector must match the bound embedding model");
         assert!(
             matches!(
                 err,
-                WriterError::InvalidRequest(ref m) if m.contains("embedding model unverified")
+                WriterError::InvalidRequest(ref m) if m.contains("embedding model mismatch")
             ),
             "got {err:?}",
         );
@@ -2162,37 +2106,10 @@ mod tests {
             sink.is_empty(),
             "the entire write must be refused before WAL append",
         );
-        assert!(!shared.contains(id), "neither phase may reach HNSW");
-        assert!(!memory_row_present(&metadata, id));
-    }
-
-    #[tokio::test]
-    async fn an_unseeded_writer_accepts_update_embedding() {
-        let (_dir, writer, shared) = build_writer_with_shared();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        writer
-            .submit(Write::single(
-                WriteId::new(),
-                space,
-                upsert_stamped(id, [0xCD; 16]),
-            ))
-            .await
-            .expect("create the memory to update");
-
-        let ack = writer
-            .submit(Write::single(
-                WriteId::new(),
-                space,
-                Phase::UpdateEmbedding {
-                    id,
-                    new_vector: Box::new(one_hot(1)),
-                },
-            ))
-            .await
-            .expect("an unbound writer accepts an embedding update");
-        assert!(matches!(ack.single_phase(), PhaseAck::EmbeddingUpdated));
-        assert!(shared.contains(id));
+        for id in [matching_id, mismatched_id] {
+            assert!(!shared.contains(id), "neither phase may reach HNSW");
+            assert!(!memory_row_present(&metadata, id));
+        }
     }
 
     #[tokio::test]
@@ -2511,10 +2428,8 @@ mod tests {
         // events for each phase.
     }
 
-    /// A Write that mixes mapped substrate phases with an unmapped
-    /// typed-graph phase must produce a WAL record for every mapped
-    /// phase. The earlier "all-or-nothing" gate dropped the entire
-    /// append, silently demoting WAL-durable writes to redb-only.
+    /// A write with memory and link changes plus an unmapped merge proposal
+    /// rejection must retain every mapped WAL record in its transaction envelope.
     #[tokio::test]
     async fn mixed_mapped_and_unmapped_phases_wal_only_the_mapped() {
         use crate::writer::wal_sink::RecordingWalSink;
@@ -2540,11 +2455,9 @@ mod tests {
             subject: None,
             tier: brain_core::TrustTier::Observed,
         };
-        // UpdateEmbedding has no WAL mapping: the HNSW already absorbed
-        // the vector pre-commit, so WAL append skips this phase.
-        let update_embedding = Phase::UpdateEmbedding {
-            id: MemoryId::pack(0, 1, 0),
-            new_vector: Box::new([0.0_f32; VECTOR_DIM]),
+        let reject_merge = Phase::RejectMerge {
+            proposal_id: brain_core::MergeId::new(),
+            at_unix_nanos: 1_700_000_000_000,
         };
         let link = Phase::Link {
             from: NodeRef::Memory(MemoryId::pack(0, 1, 0)),
@@ -2560,12 +2473,10 @@ mod tests {
         let write = Write::from_phases(
             WriteId::new(),
             SpaceId::default(),
-            vec![upsert, update_embedding, link],
+            vec![upsert, reject_merge, link],
         );
-        // The unmapped UpdateEmbedding phase is skipped at the WAL layer;
-        // WAL append runs before apply opens its wtxn, so the recording
-        // sink sees the durable framing we're asserting on regardless of
-        // apply's outcome.
+        // Memory and link records reach the WAL even when the merge proposal
+        // is absent and its rejection fails.
         let _ = writer.submit(write).await;
 
         let kinds: Vec<WalRecordKind> = sink.appended().iter().map(|r| r.kind).collect();
@@ -2593,26 +2504,18 @@ mod tests {
         let sink = Arc::new(RecordingWalSink::new());
         writer = writer.with_wal_sink(sink.clone());
 
-        // Two phases with no WAL mapping: UpdateEmbedding rewrites a vector
-        // the HNSW already absorbed pre-commit; RejectMerge resolves a merge
-        // proposal at apply time, so it has no replayable body.
-        let reject_merge = Phase::RejectMerge {
+        let reject_merge = || Phase::RejectMerge {
             proposal_id: brain_core::MergeId::new(),
             at_unix_nanos: 1_700_000_000_000,
-        };
-        let update_embedding = Phase::UpdateEmbedding {
-            id: MemoryId::pack(0, 1, 0),
-            new_vector: Box::new([0.0_f32; VECTOR_DIM]),
         };
 
         let write = Write::from_phases(
             WriteId::new(),
             SpaceId::default(),
-            vec![reject_merge, update_embedding],
+            vec![reject_merge(), reject_merge()],
         );
-        // The phases will fail in apply (no rows to update), but the WAL
-        // append happens before apply — we only care that nothing reached
-        // the WAL when every phase is unmapped.
+        // Merge proposal rejections append no WAL records, including when
+        // their proposals are absent and the write fails.
         let _ = writer.submit(write).await;
 
         assert!(

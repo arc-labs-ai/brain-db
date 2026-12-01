@@ -42,15 +42,9 @@
 //! `WalPayload::PhaseBody`, which carries the rkyv-encoded phase body;
 //! recovery decodes and re-applies it.
 //!
-//! Six phases map to no payload, and the caller (submit()) skips the
-//! WAL append for them — their durability rides the redb commit's
-//! fsync: `UpdateEmbedding` (the HNSW absorbed the vector pre-commit),
-//! `ApproveMerge` / `RejectMerge` (they resolve a merge proposal at
-//! apply time and would need a handler-side pre-resolution first), and
-//! the three currency-moving phases `ResolveConflict` / `VoidStatement` /
-//! `RetierStatement`, which have no `PhaseBody` counterpart in
-//! `brain_metadata::recovery::phase_bodies` and therefore no recovery
-//! replay.
+//! Five phases have no WAL replay: merge proposal approvals and rejections,
+//! conflict resolutions, statement voids, and statement retiering. Their
+//! durability comes from the metadata commit's fsync.
 
 use brain_core::{EdgeOrigin, NodeRef};
 use brain_metadata::recovery::phase_bodies::{
@@ -912,10 +906,8 @@ fn non_relation_phase_to_wal_payload(
             )))
         }
 
-        // No wire-replay semantic — UpdateEmbedding rewrites a vector
-        // the HNSW already absorbed pre-commit.
-        Phase::UpdateEmbedding { .. }
-        | Phase::ResolveConflict { .. }
+        // Claim currency changes have no WAL replay.
+        Phase::ResolveConflict { .. }
         | Phase::VoidStatement { .. }
         | Phase::RetierStatement { .. } => None,
     }
