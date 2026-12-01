@@ -314,10 +314,9 @@ pub struct LiveStoreReport {
     /// number.
     ///
     /// **Bounded by what this pass can name.** The aid key carries no
-    /// subject, so the drop covers the memories whose every mention was this
-    /// subject's — the same set the citation and dedup sweeps above use. A
-    /// memory this subject contributed to but did not solely own keeps its
-    /// aids, which is the same limit those two sweeps have.
+    /// subject, so the drop covers memories filed under this subject and
+    /// memories whose every mention was this subject's. A memory this subject
+    /// contributed to but did not solely own keeps its aids.
     pub aids_dropped: usize,
 }
 
@@ -488,7 +487,15 @@ pub fn subject_erase_phase1_live_store(
         }
     }
     report.dedup_entries_dropped += drop_dedup_entries(wtxn, scope, subject)?;
-    report.memories_unnamed += unname_subject_memory_rows(wtxn, scope, subject)?;
+    let unnamed = unname_subject_memory_rows(wtxn, scope, subject)?;
+    report.memories_unnamed += unnamed.len();
+    // A memory has exactly one subject, so its aids are not shared with
+    // surviving subjects. Drop aids for every memory filed under this
+    // subject, including those with no mentions, as well as the memories
+    // reached through this subject's mentions alone.
+    erased.extend(unnamed);
+    erased.sort_unstable();
+    erased.dedup();
     report.statements_unnamed += unname_subject_statements(wtxn, scope, subject)?;
     report.aids_dropped += drop_aids(aids, &erased)?;
     Ok(report)
@@ -607,11 +614,12 @@ fn unname_surviving_relation(
 /// Ranges the space's own membership index and filters on the column:
 /// the cost is this space's memories, never another tenant's rows.
 /// Idempotent — a second pass finds no row naming the subject.
+/// Returns the ids of the rows unnamed, whose retrieval aids erasure reaches.
 fn unname_subject_memory_rows(
     wtxn: &WriteTransaction,
     scope: RowScope,
     subject: SubjectId,
-) -> Result<usize, EntityOpError> {
+) -> Result<Vec<MemoryId>, EntityOpError> {
     let in_space: Vec<[u8; 16]> = {
         let t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
         let low = (scope.namespace_id, scope.space_id_bytes, [0u8; 16]);
@@ -638,13 +646,13 @@ fn unname_subject_memory_rows(
         found
     };
 
-    let mut unnamed = 0usize;
+    let mut unnamed = Vec::with_capacity(doomed.len());
     let mut t = wtxn.open_table(MEMORIES_TABLE)?;
     for (id, mut row) in doomed {
         row.subject_bytes = None;
         row.content_hash = None;
         t.insert(&id, &row)?;
-        unnamed += 1;
+        unnamed.push(MemoryId::from_be_bytes(id));
     }
     Ok(unnamed)
 }
