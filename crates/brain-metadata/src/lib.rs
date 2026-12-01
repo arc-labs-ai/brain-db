@@ -38,6 +38,8 @@ pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
 pub mod tables;
+#[doc(hidden)]
+pub mod test_support;
 
 // Item-level re-exports surface frequently-used functions and types at the
 // crate root so callers can import them directly instead of walking the

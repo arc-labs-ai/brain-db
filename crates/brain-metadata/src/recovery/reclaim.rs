@@ -62,9 +62,6 @@ use crate::tables::text::TEXTS_TABLE;
 use super::memory::copy_sealed_into;
 use super::transient;
 
-#[doc(hidden)]
-pub mod test_support;
-
 impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
     /// The row removal and retirement commit together; repeated application is safe.
@@ -422,6 +419,7 @@ mod tests {
         confidence_bucket, evidence_overflow_key, statement_from_metadata, EvidenceEntryRow,
         StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
     };
+    use crate::test_support;
     use crate::DeclScope;
     use brain_core::{
         aggregate_confidence, ConfidenceConfig, EdgeKind, EvidenceEntry, ExtractorId, NamespaceId,

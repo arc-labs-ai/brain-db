@@ -1126,20 +1126,13 @@ fn predicate_get_via(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    mod resident_memory {
-        use crate as metadata;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/resident_memory.rs"
-        ));
-    }
-
     use super::super::list::{statement_history, statement_list, StatementListFilter};
     use super::super::supersede::statement_supersede;
     use super::super::tombstone::statement_tombstone;
     use super::*;
     use crate::schema::predicate::predicate_intern;
     use crate::schema::predicate::predicate_set_volatile;
+    use crate::test_support as resident_memory;
     use brain_core::{Entity, EntityType, StatementValue, TombstoneReason, INLINE_EVIDENCE_CAP};
     use brain_core::{MemoryId, SessionId};
     use smallvec::SmallVec;
