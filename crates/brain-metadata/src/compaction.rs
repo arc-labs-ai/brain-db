@@ -1,19 +1,36 @@
 //! Pure policy for reclaiming a metadata store's copy-on-write garbage.
 //!
+//! The shard writer's maintenance caller must supply a coherent footprint of
+//! one metadata file from successful write work: its file length, live-byte
+//! accounting, and whether read transactions remain open. Live bytes come from
+//! `WriteTransaction::stats().stored_bytes()`; file length comes from filesystem
+//! metadata for `MetadataDb::path()`. The statistics must include all mutations
+//! with table handles closed, and the write must commit successfully. Aborted
+//! writes must not supply accounting.
+//! No commit history or elapsed time is required.
+//!
+//! This module collects no statistics and schedules no work. No production caller
+//! currently supplies the footprint or acts on a verdict; without that caller,
+//! no policy-driven compaction occurs and no reclamation deadline is enforced.
+//!
 //! Open readers always refuse compaction. Missing live-byte ratios and
-//! inconsistent accounting have distinct refusals before size, inflation,
-//! and commit thresholds are considered. The caller must secure exclusive
-//! access before acting on a compact verdict.
+//! inconsistent accounting have distinct refusals before size and inflation
+//! thresholds are considered. Before calling `MetadataDb::compact`, the caller
+//! must drain all transactions and prevent new ones for the entire operation;
+//! a verdict neither acquires exclusive access nor proves it remains available.
+//!
+//! This policy covers only the redb file. It does not reclaim sealed vector
+//! frames or certify hard-forget erasure. Erasure work must not wait for these
+//! size and inflation thresholds.
 
 /// What a store looks like to the compaction policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreFootprint {
-    /// Bytes the file occupies on disk.
+    /// Logical length of this metadata file, in bytes, from filesystem metadata.
     pub file_bytes: u64,
-    /// Bytes the live rows account for, as the caller's own accounting says.
+    /// Bytes occupied by committed keys and values in this metadata file.
+    /// Indexing overhead, fragmentation, and free pages are excluded.
     pub live_bytes: u64,
-    /// Commits since this store was last compacted.
-    pub commits_since_compaction: u64,
     /// Whether any read transaction is open. Compaction requires exclusive access.
     pub readers_open: bool,
 }
@@ -21,8 +38,10 @@ pub struct StoreFootprint {
 /// Whether to compact, and what a refusal is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionVerdict {
-    /// Run it. The estimate never exceeds file bytes minus live bytes.
-    Compact { expected_reclaim_bytes: u64 },
+    /// Run it. File bytes minus live bytes bounds the potential reclaim;
+    /// this includes overhead compaction may retain.
+    /// Actual reclaimed bytes may be zero.
+    Compact { reclaim_upper_bound_bytes: u64 },
     /// A reader is open; compaction needs exclusive access.
     RefusedReadersOpen,
     /// Zero live bytes leave no denominator for the inflation ratio.
@@ -31,8 +50,6 @@ pub enum CompactionVerdict {
     RefusedInconsistentAccounting { file_bytes: u64, live_bytes: u64 },
     /// File size or inflation does not justify the compaction stall.
     RefusedBelowThreshold { ratio_hundredths: u32 },
-    /// Too few commits since the last pass for garbage to have accumulated.
-    RefusedTooSoon { commits: u64 },
 }
 
 /// Thresholds the verdict is taken against. All thresholds are inclusive.
@@ -40,8 +57,6 @@ pub enum CompactionVerdict {
 pub struct CompactionPolicy {
     /// File-to-live ratio in hundredths; 250 requires a file 2.5 times its live bytes.
     pub min_ratio_hundredths: u32,
-    /// Commits that must have landed since the last pass.
-    pub min_commits: u64,
     /// Floor on the file size: a small file's garbage is not worth the stall.
     pub min_file_bytes: u64,
 }
@@ -50,7 +65,6 @@ impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
             min_ratio_hundredths: 250,
-            min_commits: 10_000,
             min_file_bytes: 67_108_864,
         }
     }
@@ -59,9 +73,9 @@ impl Default for CompactionPolicy {
 /// Decide whether exclusive access is justified, without acquiring it or doing I/O.
 ///
 /// Refusal precedence is readers, zero live bytes, inconsistent accounting,
-/// size or ratio thresholds, then commits. Zero live bytes and inconsistent
-/// accounting refuse regardless of policy thresholds. Reaching each threshold
-/// exactly is sufficient.
+/// then size or ratio thresholds. Zero live bytes and inconsistent accounting
+/// refuse regardless of policy thresholds. Reaching each threshold exactly is
+/// sufficient.
 #[must_use]
 pub fn verdict(footprint: StoreFootprint, policy: CompactionPolicy) -> CompactionVerdict {
     if footprint.readers_open {
@@ -85,14 +99,8 @@ pub fn verdict(footprint: StoreFootprint, policy: CompactionPolicy) -> Compactio
         return CompactionVerdict::RefusedBelowThreshold { ratio_hundredths };
     }
 
-    if footprint.commits_since_compaction < policy.min_commits {
-        return CompactionVerdict::RefusedTooSoon {
-            commits: footprint.commits_since_compaction,
-        };
-    }
-
     CompactionVerdict::Compact {
-        expected_reclaim_bytes: footprint.file_bytes.saturating_sub(footprint.live_bytes),
+        reclaim_upper_bound_bytes: footprint.file_bytes.saturating_sub(footprint.live_bytes),
     }
 }
 
@@ -116,7 +124,6 @@ mod tests {
         StoreFootprint {
             file_bytes: 250,
             live_bytes: 100,
-            commits_since_compaction: 10_000,
             readers_open: false,
         }
     }
@@ -124,7 +131,6 @@ mod tests {
     fn policy() -> CompactionPolicy {
         CompactionPolicy {
             min_ratio_hundredths: 250,
-            min_commits: 10_000,
             min_file_bytes: 250,
         }
     }
@@ -135,9 +141,8 @@ mod tests {
             CompactionPolicy::default(),
             CompactionPolicy {
                 min_ratio_hundredths: 250,
-                min_commits: 10_000,
                 min_file_bytes: 67_108_864,
-            }
+            },
         );
     }
 
@@ -146,14 +151,13 @@ mod tests {
         let f = StoreFootprint {
             file_bytes: u64::MAX,
             live_bytes: 1,
-            commits_since_compaction: u64::MAX,
             readers_open: false,
         };
         assert_eq!(
             verdict(f, CompactionPolicy::default()),
             CompactionVerdict::Compact {
-                expected_reclaim_bytes: u64::MAX.saturating_sub(1),
-            }
+                reclaim_upper_bound_bytes: u64::MAX.saturating_sub(1),
+            },
         );
         assert_eq!(
             verdict(
@@ -161,9 +165,9 @@ mod tests {
                     readers_open: true,
                     ..f
                 },
-                CompactionPolicy::default()
+                CompactionPolicy::default(),
             ),
-            CompactionVerdict::RefusedReadersOpen
+            CompactionVerdict::RefusedReadersOpen,
         );
     }
 
@@ -175,12 +179,11 @@ mod tests {
                     StoreFootprint {
                         file_bytes: 0,
                         live_bytes,
-                        commits_since_compaction: 0,
                         readers_open: true,
                     },
                     CompactionPolicy::default(),
                 ),
-                CompactionVerdict::RefusedReadersOpen
+                CompactionVerdict::RefusedReadersOpen,
             );
         }
     }
@@ -204,28 +207,17 @@ mod tests {
             live_bytes: 101,
             ..eligible_store()
         };
-        let too_soon = StoreFootprint {
-            commits_since_compaction: 9_999,
-            ..eligible_store()
-        };
 
-        for (pair, footprint) in [
-            ("readers and zero live bytes", no_live_bytes),
-            ("readers and inconsistent accounting", inconsistent),
-            ("readers and small file", too_small),
-            ("readers and low ratio", low_ratio),
-            ("readers and too few commits", too_soon),
-        ] {
+        for footprint in [no_live_bytes, inconsistent, too_small, low_ratio] {
             assert_eq!(
                 verdict(
                     StoreFootprint {
                         readers_open: true,
                         ..footprint
                     },
-                    policy()
+                    policy(),
                 ),
                 CompactionVerdict::RefusedReadersOpen,
-                "{pair}",
             );
         }
 
@@ -235,14 +227,6 @@ mod tests {
                 "zero live bytes and small file",
                 StoreFootprint {
                     file_bytes: 249,
-                    ..no_live_bytes
-                },
-                CompactionVerdict::RefusedNoLiveBytes,
-            ),
-            (
-                "zero live bytes and too few commits",
-                StoreFootprint {
-                    commits_since_compaction: 9_999,
                     ..no_live_bytes
                 },
                 CompactionVerdict::RefusedNoLiveBytes,
@@ -267,17 +251,6 @@ mod tests {
                 },
             ),
             (
-                "inconsistent accounting and too few commits",
-                StoreFootprint {
-                    commits_since_compaction: 9_999,
-                    ..inconsistent
-                },
-                CompactionVerdict::RefusedInconsistentAccounting {
-                    file_bytes: 250,
-                    live_bytes: 251,
-                },
-            ),
-            (
                 "small file and low ratio",
                 StoreFootprint {
                     file_bytes: 249,
@@ -285,26 +258,6 @@ mod tests {
                 },
                 CompactionVerdict::RefusedBelowThreshold {
                     ratio_hundredths: 249,
-                },
-            ),
-            (
-                "small file and too few commits",
-                StoreFootprint {
-                    commits_since_compaction: 9_999,
-                    ..too_small
-                },
-                CompactionVerdict::RefusedBelowThreshold {
-                    ratio_hundredths: 24_900,
-                },
-            ),
-            (
-                "low ratio and too few commits",
-                StoreFootprint {
-                    commits_since_compaction: 9_999,
-                    ..low_ratio
-                },
-                CompactionVerdict::RefusedBelowThreshold {
-                    ratio_hundredths: 247,
                 },
             ),
         ] {
@@ -317,15 +270,14 @@ mod tests {
         let f = StoreFootprint {
             file_bytes: 67_108_863,
             live_bytes: 1,
-            commits_since_compaction: u64::MAX,
             readers_open: false,
         };
         assert_eq!(inflation_ratio_hundredths(f), Some(u32::MAX));
         assert_eq!(
             verdict(f, CompactionPolicy::default()),
             CompactionVerdict::RefusedBelowThreshold {
-                ratio_hundredths: u32::MAX
-            }
+                ratio_hundredths: u32::MAX,
+            },
         );
     }
 
@@ -335,8 +287,8 @@ mod tests {
         assert_eq!(
             verdict(eligible_store(), policy()),
             CompactionVerdict::Compact {
-                expected_reclaim_bytes: 150
-            }
+                reclaim_upper_bound_bytes: 150,
+            },
         );
         let below = StoreFootprint {
             file_bytes: 249,
@@ -349,31 +301,11 @@ mod tests {
                 CompactionPolicy {
                     min_file_bytes: 0,
                     ..policy()
-                }
+                },
             ),
             CompactionVerdict::RefusedBelowThreshold {
-                ratio_hundredths: 249
-            }
-        );
-    }
-
-    #[test]
-    fn commit_threshold_is_inclusive() {
-        assert_eq!(
-            verdict(eligible_store(), policy()),
-            CompactionVerdict::Compact {
-                expected_reclaim_bytes: 150
-            }
-        );
-        assert_eq!(
-            verdict(
-                StoreFootprint {
-                    commits_since_compaction: 9_999,
-                    ..eligible_store()
-                },
-                policy(),
-            ),
-            CompactionVerdict::RefusedTooSoon { commits: 9_999 }
+                ratio_hundredths: 249,
+            },
         );
     }
 
@@ -391,11 +323,10 @@ mod tests {
                     f,
                     CompactionPolicy {
                         min_ratio_hundredths: 0,
-                        min_commits: 0,
                         min_file_bytes: 0,
-                    }
+                    },
                 ),
-                CompactionVerdict::RefusedNoLiveBytes
+                CompactionVerdict::RefusedNoLiveBytes,
             );
         }
     }
@@ -413,14 +344,13 @@ mod tests {
                 f,
                 CompactionPolicy {
                     min_ratio_hundredths: 0,
-                    min_commits: 0,
                     min_file_bytes: 0,
-                }
+                },
             ),
             CompactionVerdict::RefusedInconsistentAccounting {
                 file_bytes: 99,
                 live_bytes: 100,
-            }
+            },
         );
         assert_eq!(f.file_bytes.saturating_sub(f.live_bytes), 0);
     }
@@ -433,7 +363,7 @@ mod tests {
                 live_bytes: 3,
                 ..eligible_store()
             }),
-            Some(333)
+            Some(333),
         );
         assert_eq!(
             inflation_ratio_hundredths(StoreFootprint {
@@ -441,7 +371,7 @@ mod tests {
                 live_bytes: u64::MAX,
                 ..eligible_store()
             }),
-            Some(100)
+            Some(100),
         );
         assert_eq!(
             inflation_ratio_hundredths(StoreFootprint {
@@ -449,15 +379,14 @@ mod tests {
                 live_bytes: 1,
                 ..eligible_store()
             }),
-            Some(u32::MAX)
+            Some(u32::MAX),
         );
     }
 
     #[test]
-    fn reclaim_estimate_is_bounded_and_can_be_zero() {
+    fn reclaim_upper_bound_is_file_bytes_minus_live_bytes() {
         let permissive = CompactionPolicy {
             min_ratio_hundredths: 0,
-            min_commits: 0,
             min_file_bytes: 0,
         };
         for (file_bytes, live_bytes) in [(1, 1), (250, 100), (u64::MAX, 1)] {
@@ -467,16 +396,16 @@ mod tests {
                 ..eligible_store()
             };
             let CompactionVerdict::Compact {
-                expected_reclaim_bytes,
+                reclaim_upper_bound_bytes,
             } = verdict(f, permissive)
             else {
                 panic!("a qualifying store must compact");
             };
             assert_eq!(
-                expected_reclaim_bytes,
-                file_bytes.saturating_sub(live_bytes)
+                reclaim_upper_bound_bytes,
+                file_bytes.saturating_sub(live_bytes),
             );
-            assert!(expected_reclaim_bytes <= file_bytes);
+            assert!(reclaim_upper_bound_bytes <= file_bytes);
         }
         assert_eq!(
             verdict(
@@ -485,30 +414,27 @@ mod tests {
                     live_bytes: 1,
                     ..eligible_store()
                 },
-                permissive
+                permissive,
             ),
             CompactionVerdict::Compact {
-                expected_reclaim_bytes: 0
-            }
+                reclaim_upper_bound_bytes: 0,
+            },
         );
     }
 
-    /// redb's published benchmark: 4.00 GiB uncompacted and 650.89 MiB compacted.
-    /// The live-byte estimate rounds 650.89 MiB to the nearest byte.
     #[test]
-    fn published_redb_footprint_compacts_under_default_policy() {
+    fn large_inflated_store_compacts_under_default_policy() {
         let f = StoreFootprint {
             file_bytes: 4_294_967_296,
             live_bytes: 682_507_633,
-            commits_since_compaction: 10_000,
             readers_open: false,
         };
         assert_eq!(inflation_ratio_hundredths(f), Some(629));
         assert_eq!(
             verdict(f, CompactionPolicy::default()),
             CompactionVerdict::Compact {
-                expected_reclaim_bytes: 3_612_459_663
-            }
+                reclaim_upper_bound_bytes: 3_612_459_663,
+            },
         );
     }
 }
