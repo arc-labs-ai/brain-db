@@ -90,8 +90,7 @@ impl MetadataDb {
             if let Some((namespace_id, space_id_bytes)) = scope {
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
-                drop_space_tombstone(&wtxn, namespace_id, space_id_bytes)
-                    .map_err(transient)?;
+                drop_space_tombstone(&wtxn, namespace_id, space_id_bytes).map_err(transient)?;
 
                 strip_evidence_rows(
                     &wtxn,
@@ -844,7 +843,11 @@ mod tests {
             let space = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
                 .unwrap()
                 .unwrap();
-            (space.memory_count, space.tombstone_count, space.rows_scanned())
+            (
+                space.memory_count,
+                space.tombstone_count,
+                space.rows_scanned(),
+            )
         };
         assert_eq!(counts(), (1, 1, 2));
 

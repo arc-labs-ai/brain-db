@@ -923,12 +923,8 @@ mod tests {
         assert_ne!(alice.identity(), bob.identity());
         assert_eq!(alice.source_group(), bob.source_group());
 
-        let cur = B::new(&s, &old_v, TrustTier::Observed)
-            .from(100)
-            .by(alice);
-        let inc = B::new(&s, &new_v, TrustTier::Observed)
-            .from(200)
-            .by(bob);
+        let cur = B::new(&s, &old_v, TrustTier::Observed).from(100).by(alice);
+        let inc = B::new(&s, &new_v, TrustTier::Observed).from(200).by(bob);
         let v = resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW);
         assert_eq!(v.rung, Rung::Contest);
         assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));

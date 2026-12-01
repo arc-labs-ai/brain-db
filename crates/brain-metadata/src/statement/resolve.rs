@@ -2056,7 +2056,9 @@ mod tests {
 
         let entries = entries_of(&db, first.id);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().any(|e| e.source_group == alice.source_group()));
+        assert!(entries
+            .iter()
+            .any(|e| e.source_group == alice.source_group()));
         assert!(entries.iter().any(|e| e.source_group == bob.source_group()));
         assert!((load(&db, first.id).confidence - 0.84).abs() < 1e-6);
     }

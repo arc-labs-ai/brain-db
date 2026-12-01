@@ -335,12 +335,13 @@ pub fn apply_tombstone_memory(
             .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?;
     }
     if was_active {
-        brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes)
-            .map_err(|e| match e {
+        brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes).map_err(
+            |e| match e {
                 RegistryError::Storage(e) => ApplyError::storage("registry tombstone", &e),
                 RegistryError::Table(e) => ApplyError::storage("registry tombstone", &e),
                 RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
-            })?;
+            },
+        )?;
     }
 
     // Remove the timeline-index entry — a tombstoned memory must not
@@ -483,12 +484,13 @@ pub fn apply_restore_memory(
             .insert(&id.to_be_bytes(), row)
             .map_err(|e| ApplyError::storage("MEMORIES insert (restore)", &e))?;
     }
-    brain_metadata::registry::restore_space_memory(wtxn, namespace_id, space_bytes)
-        .map_err(|e| match e {
+    brain_metadata::registry::restore_space_memory(wtxn, namespace_id, space_bytes).map_err(
+        |e| match e {
             RegistryError::Storage(e) => ApplyError::storage("registry restore", &e),
             RegistryError::Table(e) => ApplyError::storage("registry restore", &e),
             RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
-        })?;
+        },
+    )?;
 
     // Re-insert the timeline-index entry the tombstone removed so the
     // restored memory is once again a temporal predecessor.

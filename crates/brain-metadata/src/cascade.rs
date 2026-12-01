@@ -2078,7 +2078,8 @@ mod tests {
     use crate::{DeclScope, MetadataDb};
     use brain_core::{
         ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup,
-        Statement, StatementId, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        Statement, StatementId, StatementObject, StatementValue, SubjectRef, TrustTier,
+        WriterChannel,
     };
     use brain_storage::wal::payload::ReclaimPayload;
 

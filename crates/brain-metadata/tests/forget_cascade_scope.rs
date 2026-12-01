@@ -3,9 +3,10 @@
 #[cfg(test)]
 mod tests {
     use brain_core::{
-        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
-        NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, Statement, StatementId,
-        StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+        MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, Statement,
+        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
+        WriterChannel,
     };
     use brain_metadata::cascade::{cascade_forget_to_edges, cascade_forget_to_statements};
     use brain_metadata::entity::ops::{entity_put_named, normalize_name};
