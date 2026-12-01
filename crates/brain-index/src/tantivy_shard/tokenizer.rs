@@ -31,9 +31,8 @@ use rust_stemmers::{Algorithm, Stemmer};
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 use unicode_normalization::UnicodeNormalization;
 
-/// Name the brain analyzer is registered under. Override of
-/// tantivy's built-in `"default"` so the schemas pick
-/// it up without a schema-version bump.
+/// Name the brain analyzer is registered under. Both schemas' `TEXT` fields
+/// use this analyzer, and its term output contributes to the indexed-form stamp.
 pub const BRAIN_TOKENIZER_NAME: &str = "default";
 
 /// `\bhttps?://\S+`.

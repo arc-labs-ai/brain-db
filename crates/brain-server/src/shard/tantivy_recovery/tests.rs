@@ -129,27 +129,32 @@ fn recover_with_corrupt_memory_index_rebuilds() {
 }
 
 #[test]
-fn recover_with_version_mismatch_rebuilds() {
+fn recover_with_indexed_form_mismatch_rebuilds() {
     let (dir, metadata, dirs) = fresh();
     let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
     drop(startup);
 
-    // Stamp a stale payload directly into meta.json (matches the
-    // version-mismatch test pattern).
+    // A foreign indexed form requires recovery to rebuild the namespace's index.
     let meta_path = brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::MemoryText)
         .expect("a lexical directory")
         .join("meta.json");
     let raw = fs::read_to_string(&meta_path).expect("read meta");
     let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse");
     json["payload"] = serde_json::Value::String(
-        serde_json::to_string(&serde_json::json!({ "brain_schema_version": 99 })).expect("ser"),
+        serde_json::to_string(&brain_index::BrainSchemaPayload {
+            indexed_form: "different-indexed-form".to_string(),
+            lexical_language: brain_index::active_lexical_language().to_string(),
+        })
+        .expect("ser"),
     );
     fs::write(&meta_path, serde_json::to_vec_pretty(&json).expect("ser")).expect("write");
 
     let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
     assert!(matches!(
         startup.memory_status,
-        IndexStatus::NeedsRebuild { .. }
+        IndexStatus::NeedsRebuild {
+            reason: brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+        }
     ));
 
     assert!(
