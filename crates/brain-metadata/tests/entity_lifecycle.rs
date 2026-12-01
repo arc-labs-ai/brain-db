@@ -1063,7 +1063,7 @@ fn fact(
     let mut entries: SmallVec<[EvidenceEntry; brain_core::INLINE_EVIDENCE_CAP]> = SmallVec::new();
     entries.push(EvidenceEntry::from_parts(
         evidence,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         0.9,
         NOW,
         ExtractorId::from(1),

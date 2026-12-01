@@ -615,7 +615,7 @@ fn evidence_entry(memory_byte: u8, confidence: f32, timestamp_unix_nanos: u64) -
 
 #[cfg(test)]
 fn evidence_entry_by(
-    writer_key_id: u64,
+    source_group_id: u64,
     memory_byte: u8,
     confidence: f32,
     timestamp_unix_nanos: u64,
@@ -626,7 +626,7 @@ fn evidence_entry_by(
             brain_core::SessionId::DEFAULT.into(),
             0,
         ),
-        brain_core::WriterIdentity::from_key_id(writer_key_id),
+        brain_core::SourceGroup::from_group_id(source_group_id),
         confidence,
         timestamp_unix_nanos,
         ExtractorId::from(0),
@@ -976,7 +976,7 @@ mod tests {
         let evidence_ts = extracted_at.saturating_sub(evidence_age_offset_ns);
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             seed_evidence_memory(&wtxn, u32::from(n), evidence_ts),
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             evidence_confidence,
             evidence_ts,
             ExtractorId::from(0),
@@ -1437,7 +1437,7 @@ mod tests {
                             u32::from(i as u16).saturating_add(1),
                             extracted_at,
                         ),
-                        brain_core::WriterIdentity::from_key_id(1),
+                        brain_core::SourceGroup::from_group_id(1),
                         0.5,
                         extracted_at,
                         ExtractorId::from(0),

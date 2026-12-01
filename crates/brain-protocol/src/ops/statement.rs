@@ -718,14 +718,11 @@ pub fn evidence_memory_ids_from_wire(
 /// layer's overflow row (or from a future add-evidence payload that
 /// carries the metadata explicitly).
 ///
-/// `writer` is the citing source and is **not** on the wire: it comes from the
-/// authenticated caller, like the tier and the claim's own channel. A
-/// request-supplied writer would let one key present itself as many and
-/// corroborate its own claim, which is the manufacturing §6 keys evidence to
-/// prevent.
+/// `source_group` comes from the authenticated credential, never the wire.
+/// A credential contributes once per memory regardless of its delegated subject.
 pub fn evidence_ref_from_wire(
     w: &EvidenceRefWire,
-    writer: brain_core::WriterIdentity,
+    source_group: brain_core::SourceGroup,
 ) -> Result<EvidenceRef, WireToStatementError> {
     match w {
         EvidenceRefWire::Inline(memory_ids) => {
@@ -740,7 +737,7 @@ pub fn evidence_ref_from_wire(
             for mid in memory_ids {
                 entries.push(EvidenceEntry {
                     memory_id: MemoryId::from_be_bytes(*mid),
-                    writer,
+                    source_group,
                     confidence_milli: 0,
                     timestamp_unix_nanos: 0,
                     extractor_id: ExtractorId::from(0),
@@ -852,10 +849,8 @@ impl StatementView {
     /// carries the canonical string and not the interned u32 id.
     pub fn to_statement(&self, predicate: PredicateId) -> Result<Statement, WireToStatementError> {
         let kind = statement_kind_from_wire(self.kind);
-        // The view carries no writer, so the decoded claim's channel is the
-        // one source of the identity its citations are keyed on: a decoded
-        // statement and its evidence name the same writer, whatever that
-        // writer is, rather than two unrelated placeholders.
+        // A wire view carries no provenance. Its projected writer and evidence
+        // group share the view's placeholder channel.
         let writer = brain_core::WriterChannel::first_party(0);
         let subject = if self.flags & 1 != 0 {
             SubjectRef::Pending(brain_core::AuditId::from_bytes(
@@ -893,7 +888,7 @@ impl StatementView {
             predicate,
             object: statement_object_from_wire(&self.object),
             confidence: self.confidence,
-            evidence: evidence_ref_from_wire(&self.evidence, writer.identity())?,
+            evidence: evidence_ref_from_wire(&self.evidence, writer.source_group())?,
             extractor_id: ExtractorId::from(self.extractor_id),
             extracted_at_unix_nanos: self.extracted_at_unix_nanos,
             schema_version: self.schema_version,
@@ -1091,7 +1086,7 @@ mod tests_resp {
                 let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
                 sv.push(EvidenceEntry::from_parts(
                     mem(1),
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     0.8,
                     1_700_000_000_000_000_000,
                     ExtractorId::from(0),
@@ -1185,11 +1180,30 @@ mod tests_resp {
     }
 
     #[test]
+    fn wire_evidence_uses_the_authenticated_source_group() {
+        let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 7);
+        let wire = EvidenceRefWire::Inline(vec![memory.to_be_bytes()]);
+        let alice = brain_core::WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));
+        let bob = brain_core::WriterChannel::delegated(7, 71, SubjectRef::Entity(EntityId::new()));
+        let alice_evidence = evidence_ref_from_wire(&wire, alice.source_group()).unwrap();
+        let bob_evidence = evidence_ref_from_wire(&wire, bob.source_group()).unwrap();
+
+        assert_ne!(alice.identity(), bob.identity());
+        assert_eq!(alice_evidence, bob_evidence);
+        match alice_evidence {
+            EvidenceRef::Inline(entries) => {
+                assert_eq!(entries[0].key(), (alice.source_group(), memory));
+            }
+            other => panic!("expected inline evidence, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn evidence_inline_too_large_rejected() {
         let big = vec![[0u8; 16]; INLINE_EVIDENCE_CAP + 1];
         let err = evidence_ref_from_wire(
             &EvidenceRefWire::Inline(big),
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
         )
         .unwrap_err();
         matches!(
@@ -1210,7 +1224,7 @@ mod tests_resp {
         assert_eq!(wire, EvidenceRefWire::Inline(Vec::new()));
         // And the one wire form decodes to an inline list, never to a pointer:
         // there is no shape a client can send that names an engine id.
-        let back = evidence_ref_from_wire(&wire, brain_core::WriterIdentity::from_key_id(1))
+        let back = evidence_ref_from_wire(&wire, brain_core::SourceGroup::from_group_id(1))
             .expect("the inline form decodes");
         match back {
             EvidenceRef::Inline(entries) => assert!(entries.is_empty()),

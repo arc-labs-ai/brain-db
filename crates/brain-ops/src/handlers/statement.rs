@@ -1509,7 +1509,7 @@ fn build_statement_from_create(
     // dispatcher derived from the authenticated credential. A request field
     // would let one key stage its own corroboration.
     let evidence =
-        evidence_ref_from_wire(&req.evidence, writer.identity()).map_err(|e| match e {
+        evidence_ref_from_wire(&req.evidence, writer.source_group()).map_err(|e| match e {
             brain_protocol::WireToStatementError::EvidenceInlineTooLarge { len, cap } => {
                 OpError::InvalidRequest(format!(
                     "inline evidence list exceeds cap of {cap}; got {len}"
@@ -2322,7 +2322,7 @@ mod project_view_tests {
                 p,
                 EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
                     first_id,
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     1.0,
                     NOW,
                     ExtractorId::from(0),
@@ -2333,7 +2333,7 @@ mod project_view_tests {
                 p,
                 EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
                     third_id,
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     1.0,
                     NOW,
                     ExtractorId::from(0),
@@ -2377,14 +2377,14 @@ mod project_view_tests {
         let entries = vec![
             EvidenceEntry::from_parts(
                 MemoryId::pack(1, 20, 1),
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 1.0,
                 NOW,
                 ExtractorId::from(0),
             ),
             EvidenceEntry::from_parts(
                 MemoryId::pack(1, 21, 1),
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 0.8,
                 NOW,
                 ExtractorId::from(1),

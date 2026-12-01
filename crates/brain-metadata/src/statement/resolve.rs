@@ -586,18 +586,11 @@ fn retire(
 
 /// Record the incoming claim as evidence for the claim it re-asserts.
 ///
-/// Evidence is keyed on `(writer, source)` (§6). A new writer citing a memory
-/// is a new piece of evidence: it is appended and the claim's confidence is
-/// recomputed over the enlarged set, which is the corroboration re-assertion
-/// exists to reward. The same writer citing the same memory again is the same
-/// piece however many extractors read it — nothing is appended, and neither
-/// confidence nor recency moves, which is what stops re-submission from
-/// manufacturing confidence.
-///
-/// The extractor is not in the key. Keying on it made one writer able to
-/// corroborate itself by reaching one memory through two extractors, and made
-/// fifty independent writers citing one memory through one extractor collapse
-/// to a single entry that moved nothing.
+/// Evidence is keyed on `(source_group, memory_id)`. Independent credentials
+/// citing one memory contribute separate entries and raise confidence through
+/// noisy-OR. Repeated citations under one credential contribute once, regardless
+/// of the delegated end user or extractor, and move neither confidence nor
+/// recency.
 fn fold_evidence_into(
     wtxn: &WriteTransaction,
     target: StatementId,
@@ -1335,7 +1328,7 @@ mod tests {
     }
 
     fn own_channel(subject: EntityId) -> WriterChannel {
-        WriterChannel::delegated(9, SubjectRef::Entity(subject))
+        WriterChannel::delegated(9, 9, SubjectRef::Entity(subject))
     }
 
     fn write(db: &crate::MetadataDb, s: &Statement, now: u64) -> StatementId {
@@ -1773,7 +1766,7 @@ mod tests {
         );
     }
 
-    // ── evidence is keyed on (writer, source) ────────────────────────────
+    // ── evidence is keyed on (source_group, memory_id) ────────────────────────────
 
     /// One claim with one evidence entry, cited by `writer` through
     /// `extractor`. The per-entry confidence is populated so the fold's
@@ -1799,7 +1792,7 @@ mod tests {
         let mut s = claim(subject, predicate, value, TrustTier::Observed, writer);
         s.evidence = EvidenceRef::inline_from_slice(&[brain_core::EvidenceEntry::from_parts(
             memory,
-            writer.identity(),
+            writer.source_group(),
             0.6,
             T0,
             ExtractorId::from(extractor),
@@ -1817,16 +1810,8 @@ mod tests {
         out
     }
 
-    /// Two different writers citing one memory through one extractor are TWO
-    /// entries, and the claim's confidence MOVES.
-    ///
-    /// This is the direction that collapsed silently. Keying on
-    /// `(memory, extractor)` folded both writers onto one entry, so fifty
-    /// independent corroborations of a claim left it exactly as weak as one —
-    /// the opposite of what re-assertion by a new witness is for. The
-    /// confidence is asserted and not only the entry count: a key that admits
-    /// the second entry but an aggregation that ignores it is the same defect
-    /// one layer down.
+    /// Independent first-party credentials citing one memory contribute two
+    /// entries and raise confidence through noisy-OR.
     #[test]
     fn two_writers_citing_one_memory_through_one_extractor_are_two_entries_and_confidence_moves() {
         let (_dir, db) = open_db();
@@ -1863,8 +1848,9 @@ mod tests {
             2,
             "two sources are two pieces of evidence, whatever they cite"
         );
-        let writers: std::collections::BTreeSet<_> = entries.iter().map(|e| e.writer).collect();
-        assert_eq!(writers.len(), 2, "both writers are on the record");
+        let groups: std::collections::BTreeSet<_> =
+            entries.iter().map(|e| e.source_group).collect();
+        assert_eq!(groups.len(), 2, "both credential groups are on the record");
 
         let after_two = load(&db, first.id).confidence;
         assert!(
@@ -1910,14 +1896,8 @@ mod tests {
         );
     }
 
-    /// Fifty re-assertions from one writer remain ONE entry, and neither
-    /// confidence nor recency moves.
-    ///
-    /// §6: "Evidence is keyed on `(writer, source)`, so fifty re-assertions
-    /// from one writer are **one** piece of evidence — the count is recorded
-    /// and neither confidence nor recency moves". Recency is the entry's
-    /// `timestamp_unix_nanos`, which drives decay: refreshing it on a repeat
-    /// would let one writer hold its own claim at full strength forever.
+    /// Repeated citations from one credential remain one entry. Repetition
+    /// changes neither confidence nor the observation timestamp used for decay.
     #[test]
     fn fifty_re_assertions_from_one_writer_remain_one_entry_and_move_nothing() {
         let (_dir, db) = open_db();
@@ -1948,9 +1928,8 @@ mod tests {
         );
     }
 
-    /// One writer citing a SECOND memory is a second piece of evidence. The
-    /// key is `(writer, source)` and not the writer alone — a writer that
-    /// found the claim in another place has corroborated it.
+    /// A credential citing a second memory contributes a second piece of
+    /// evidence under its `(source_group, memory_id)` key.
     #[test]
     fn one_writer_citing_a_second_memory_is_a_second_entry() {
         let (_dir, db) = open_db();
@@ -2027,45 +2006,59 @@ mod tests {
     ) -> EvidenceRef {
         EvidenceRef::inline_from_slice(&[brain_core::EvidenceEntry {
             memory_id: memory,
-            writer: writer.identity(),
+            source_group: writer.source_group(),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::from(0),
         }])
     }
 
-    /// The fold and §6c rung 3 agree about what one writer is.
-    ///
-    /// The case that could split them: one key that writes both first-party
-    /// and through a delegation. Rung 3 reads channel identity and calls that
-    /// pair one source updating itself; the fold must call it one writer too,
-    /// or a key could append an entry per `acts_as` it names and corroborate
-    /// its own claim. Both read `WriterChannel::identity`.
+    /// Different end users under one credential contribute only once per memory.
     #[test]
-    fn the_fold_and_rung_three_agree_about_one_writer() {
+    fn two_subjects_in_one_source_group_citing_one_memory_do_not_raise_confidence() {
         let (_dir, db) = open_db();
         let subj = make_entity(&db, "ada");
-        let pred = intern_multi(&db, "one_key_two_ways");
-        let first_party = WriterChannel::first_party(7);
-        let delegated = WriterChannel::delegated(7, SubjectRef::Entity(subj));
-        let memory = 7;
+        let pred = intern_multi(&db, "one_principal_two_subjects");
+        let alice = WriterChannel::delegated(7, 8, SubjectRef::Entity(EntityId::new()));
+        let bob = WriterChannel::delegated(7, 9, SubjectRef::Entity(EntityId::new()));
+        assert_ne!(alice.identity(), bob.identity());
+        assert_eq!(alice.source_group(), bob.source_group());
 
-        // Rung 3's half: that pair is one channel.
-        assert_eq!(first_party.identity(), delegated.identity());
-
-        let first = claim_citing(&db, subj, pred, "berlin", first_party, memory, 0);
+        let first = claim_citing(&db, subj, pred, "berlin", alice, 7, 0);
         write(&db, &first, T0);
-        let before = load(&db, first.id).confidence;
+        assert!((load(&db, first.id).confidence - 0.6).abs() < 1e-6);
 
-        let same_key_delegated = claim_citing(&db, subj, pred, "berlin", delegated, memory, 0);
-        write(&db, &same_key_delegated, T0);
+        let second = claim_citing(&db, subj, pred, "berlin", bob, 7, 0);
+        write(&db, &second, T0);
 
-        assert_eq!(
-            entries_of(&db, first.id).len(),
-            1,
-            "naming a subject must not turn one key into a second source"
-        );
-        assert!((load(&db, first.id).confidence - before).abs() < f32::EPSILON);
+        let entries = entries_of(&db, first.id);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_group, alice.source_group());
+        assert!((load(&db, first.id).confidence - 0.6).abs() < 1e-6);
+    }
+
+    /// Independent principals citing one memory contribute separate evidence.
+    #[test]
+    fn two_principals_citing_one_memory_raise_confidence() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "ada");
+        let pred = intern_multi(&db, "two_principals_one_memory");
+        let alice = WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));
+        let bob = WriterChannel::delegated(8, 80, SubjectRef::Entity(EntityId::new()));
+        assert_ne!(alice.source_group(), bob.source_group());
+
+        let first = claim_citing(&db, subj, pred, "berlin", alice, 7, 0);
+        write(&db, &first, T0);
+        assert!((load(&db, first.id).confidence - 0.6).abs() < 1e-6);
+
+        let second = claim_citing(&db, subj, pred, "berlin", bob, 7, 0);
+        write(&db, &second, T0);
+
+        let entries = entries_of(&db, first.id);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.source_group == alice.source_group()));
+        assert!(entries.iter().any(|e| e.source_group == bob.source_group()));
+        assert!((load(&db, first.id).confidence - 0.84).abs() < 1e-6);
     }
 
     // ── the fold over several current claims ─────────────────────────────

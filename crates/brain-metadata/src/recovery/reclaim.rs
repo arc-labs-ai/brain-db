@@ -417,8 +417,8 @@ mod tests {
     use crate::DeclScope;
     use brain_core::{
         aggregate_confidence, ConfidenceConfig, EdgeKind, EvidenceEntry, ExtractorId, NamespaceId,
-        Polarity, RequestId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
-        StatementValue, SubjectRef, TombstoneReason, TrustTier, WriterChannel, WriterIdentity,
+        Polarity, RequestId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
+        StatementObject, StatementValue, SubjectRef, TombstoneReason, TrustTier, WriterChannel,
         INLINE_EVIDENCE_CAP,
     };
     use brain_storage::recovery::MetadataSink;
@@ -577,7 +577,7 @@ mod tests {
             .map(|i| {
                 EvidenceEntry::from_parts(
                     mid(u64::from(i) + 1, 1),
-                    WriterIdentity::from_key_id(u64::from(i) + 1),
+                    SourceGroup::from_group_id(u64::from(i) + 1),
                     0.7,
                     TS + u64::from(i),
                     ExtractorId::from(u32::from(i)),
@@ -933,7 +933,7 @@ mod tests {
         let undo = ForgetUndoRecord {
             record_kind: record_kind::STATEMENT,
             dropped_memory_id_bytes: victim.to_be_bytes(),
-            dropped_writer_key_id: 0,
+            dropped_source_group_id: 0,
             dropped_confidence_milli: 0,
             dropped_timestamp_unix_nanos: 0,
             dropped_extractor_id: 0,

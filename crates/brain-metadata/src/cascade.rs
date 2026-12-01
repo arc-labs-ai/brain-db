@@ -357,14 +357,14 @@ fn load_overflow_entries(
     let n = over
         .memory_ids
         .len()
-        .min(over.writer_key_ids.len())
+        .min(over.source_group_ids.len())
         .min(over.extractor_ids.len())
         .min(over.confidences_milli.len())
         .min(over.timestamps_unix_nanos.len());
     let entries = (0..n)
         .map(|i| EvidenceEntryRow {
             memory_id_bytes: over.memory_ids[i],
-            writer_key_id: over.writer_key_ids[i],
+            source_group_id: over.source_group_ids[i],
             confidence_milli: over.confidences_milli[i],
             timestamp_unix_nanos: over.timestamps_unix_nanos[i],
             extractor_id: over.extractor_ids[i],
@@ -415,7 +415,7 @@ fn write_statement_undo(
     let rec = ForgetUndoRecord {
         record_kind: undo_record_kind::STATEMENT,
         dropped_memory_id_bytes: entry.memory_id_bytes,
-        dropped_writer_key_id: entry.writer_key_id,
+        dropped_source_group_id: entry.source_group_id,
         dropped_confidence_milli: entry.confidence_milli,
         dropped_timestamp_unix_nanos: entry.timestamp_unix_nanos,
         dropped_extractor_id: entry.extractor_id,
@@ -651,8 +651,8 @@ pub fn cascade_forget_to_edges(
                 record_kind: undo_record_kind::RELATION,
                 dropped_memory_id_bytes: mem_bytes,
                 // Relation evidence is a bare memory id list: it carries no
-                // per-entry writer, so there is none to journal.
-                dropped_writer_key_id: 0,
+                // per-entry source group, so there is none to journal.
+                dropped_source_group_id: 0,
                 dropped_confidence_milli: 0,
                 dropped_timestamp_unix_nanos: 0,
                 dropped_extractor_id: 0,
@@ -832,16 +832,15 @@ fn revert_statement(
     } else {
         row.evidence_inline.clone()
     };
-    // Idempotent on the `(writer, source)` key, not on the memory alone: a
-    // memory cited by two writers is two entries, and re-attaching this
-    // writer's must not be skipped because the other writer's is present.
+    // Restore once per `(source_group, memory_id)`: another credential's
+    // citation of the same memory does not replace the dropped entry.
     if !entries.iter().any(|e| {
         e.memory_id_bytes == rec.dropped_memory_id_bytes
-            && e.writer_key_id == rec.dropped_writer_key_id
+            && e.source_group_id == rec.dropped_source_group_id
     }) {
         entries.push(EvidenceEntryRow {
             memory_id_bytes: rec.dropped_memory_id_bytes,
-            writer_key_id: rec.dropped_writer_key_id,
+            source_group_id: rec.dropped_source_group_id,
             confidence_milli: rec.dropped_confidence_milli,
             timestamp_unix_nanos: rec.dropped_timestamp_unix_nanos,
             extractor_id: rec.dropped_extractor_id,
@@ -1545,7 +1544,7 @@ mod statement_cascade_overflow_tests {
             &wtxn,
             test_scope(),
             ids,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             NOW,
             ExtractorId::from(0),
@@ -2078,9 +2077,8 @@ mod tests {
     use crate::tables::statement::{confidence_bucket, STATEMENTS_BY_PREDICATE_TABLE};
     use crate::{DeclScope, MetadataDb};
     use brain_core::{
-        ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, Statement,
-        StatementId, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
-        WriterIdentity,
+        ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup,
+        Statement, StatementId, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
     use brain_storage::wal::payload::ReclaimPayload;
 
@@ -2097,7 +2095,7 @@ mod tests {
             wtxn,
             scope,
             memories.to_vec(),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             0.1,
             NOW,
             ExtractorId::from(0),

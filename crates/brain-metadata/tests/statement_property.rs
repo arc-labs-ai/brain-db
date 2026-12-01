@@ -163,7 +163,7 @@ proptest! {
         // statement's explicit `confidence` survives the write.
         let evidence_entry = EvidenceEntry {
             memory_id,
-            writer: brain_core::WriterIdentity::from_key_id(1),
+            source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::default(),
@@ -254,7 +254,7 @@ fn known_text_value_roundtrips() {
     let sid = StatementId::new();
     let evidence_entry = EvidenceEntry::from_parts(
         memory_id,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         1.0,
         0,
         ExtractorId::default(),

@@ -134,7 +134,7 @@ fn wire_evidence(ids: &[MemoryId]) -> EvidenceRef {
         .iter()
         .map(|m| EvidenceEntry {
             memory_id: *m,
-            writer: brain_core::WriterIdentity::from_key_id(1),
+            source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::from(0),
@@ -287,7 +287,7 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
             if i == 0 {
                 EvidenceEntry::from_parts(
                     *m,
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     CALLER_CONFIDENCE,
                     NOW,
                     ExtractorId::from(0),
@@ -295,7 +295,7 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
             } else {
                 EvidenceEntry {
                     memory_id: *m,
-                    writer: brain_core::WriterIdentity::from_key_id(1),
+                    source_group: brain_core::SourceGroup::from_group_id(1),
                     confidence_milli: 0,
                     timestamp_unix_nanos: 0,
                     extractor_id: ExtractorId::from(0),

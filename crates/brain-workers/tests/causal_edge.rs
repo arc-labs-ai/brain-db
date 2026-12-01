@@ -197,7 +197,7 @@ fn seed_causal_statement(
     let mut entries: SmallVec<[EvidenceEntry; 8]> = SmallVec::new();
     entries.push(EvidenceEntry::from_parts(
         effect_mem,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         confidence,
         now,
         ExtractorId(0),

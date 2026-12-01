@@ -342,7 +342,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
             0.9,
             EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
                 memory,
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 1.0,
                 0,
                 ExtractorId::default(),
@@ -553,7 +553,7 @@ fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             memory,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),

@@ -121,7 +121,7 @@ fn write_statement(
     .unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
         memory,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         1.0,
         0,
         ExtractorId::default(),

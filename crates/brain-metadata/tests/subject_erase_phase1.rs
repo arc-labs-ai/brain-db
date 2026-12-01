@@ -587,7 +587,7 @@ fn phase_1_names_the_citations_on_a_row_that_survives_it() {
             &ForgetUndoRecord {
                 record_kind: record_kind::RELATION,
                 dropped_memory_id_bytes: MemoryId::from_raw(1).to_be_bytes(),
-                dropped_writer_key_id: 0xABCD_EF01,
+                dropped_source_group_id: 0xABCD_EF01,
                 dropped_confidence_milli: 900,
                 dropped_timestamp_unix_nanos: NOW,
                 dropped_extractor_id: 0,

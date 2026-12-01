@@ -987,7 +987,7 @@ mod tests {
             .map(|i| {
                 brain_core::EvidenceEntry::from_parts(
                     brain_core::MemoryId::from_raw(u128::from(i) + 1),
-                    brain_core::WriterIdentity::from_key_id(u64::from(i) + 100),
+                    brain_core::SourceGroup::from_group_id(u64::from(i) + 100),
                     0.5 + (i as f32) * 0.01,
                     1_700_000_000_000_000_000 + u64::from(i),
                     ExtractorId::from(i + 1),
@@ -1022,29 +1022,20 @@ mod tests {
         );
     }
 
-    /// An evidence entry round-trips through the WAL record WITH its writer,
-    /// inline and in overflow.
-    ///
-    /// **I3**: the evidence set is pinned context, and the post-append rules
-    /// read its `(writer, source)` key — the by-evidence index is built from
-    /// it and the confidence fold aggregates over it. A record that carried
-    /// entries without their writers would replay a claim whose fifty
-    /// independent corroborations had collapsed into one, so each writer is in
-    /// the record. The writers here are distinct per entry: a record that
-    /// dropped the column, or transposed it, cannot pass by agreeing with
-    /// itself on a shared default.
+    /// Evidence source groups survive WAL replay in inline and overflow rows.
+    /// Each entry retains its `(source_group, memory_id)` corroboration key.
     #[test]
-    fn an_evidence_entry_round_trips_through_the_record_with_its_writer() {
-        // Inline: the writers live on `meta.evidence_inline`.
-        let inline_writers: Vec<u64> = (0..3u64).map(|i| i + 500).collect();
+    fn an_evidence_entry_round_trips_through_the_record_with_its_source_group() {
+        // Inline entries retain their credential groups.
+        let inline_groups: Vec<u64> = (0..3u64).map(|i| i + 500).collect();
         let mut meta = sample_statement_metadata();
         meta.evidence_overflow_id_bytes = None;
-        meta.evidence_inline = inline_writers
+        meta.evidence_inline = inline_groups
             .iter()
             .enumerate()
             .map(|(i, w)| EvidenceEntryRow {
                 memory_id_bytes: brain_core::MemoryId::from_raw(i as u128 + 1).to_be_bytes(),
-                writer_key_id: *w,
+                source_group_id: *w,
                 confidence_milli: 700,
                 timestamp_unix_nanos: 1_700_000_000_000_000_000,
                 extractor_id: 0,
@@ -1060,28 +1051,27 @@ mod tests {
             got.meta
                 .evidence_inline
                 .iter()
-                .map(|e| e.writer_key_id)
+                .map(|e| e.source_group_id)
                 .collect::<Vec<_>>(),
-            inline_writers,
-            "the inline entries' writers survive the record, in order"
+            inline_groups,
+            "the inline entries' source groups survive the record, in order"
         );
 
-        // Overflow: the writers ride the body's own entry list, and the
-        // entries a replay would write back carry them.
+        // Overflow entries retain their credential groups through replay.
         let oid = brain_core::EvidenceOverflowId::new();
-        let overflow_writers: Vec<u64> = (0..9u64).map(|i| i + 900).collect();
+        let overflow_groups: Vec<u64> = (0..9u64).map(|i| i + 900).collect();
         let mut meta = sample_statement_metadata();
         meta.evidence_inline.clear();
         meta.evidence_overflow_id_bytes = Some(oid.to_bytes());
         let body = StatementCreateBody {
             meta,
             predicate_intern_hint: None,
-            evidence_overflow: overflow_writers
+            evidence_overflow: overflow_groups
                 .iter()
                 .enumerate()
                 .map(|(i, w)| EvidenceEntryRow {
                     memory_id_bytes: brain_core::MemoryId::from_raw(i as u128 + 1).to_be_bytes(),
-                    writer_key_id: *w,
+                    source_group_id: *w,
                     confidence_milli: 700,
                     timestamp_unix_nanos: 1_700_000_000_000_000_000,
                     extractor_id: 0,
@@ -1093,24 +1083,19 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .map(|e| e.writer.key_id())
+                .map(|e| e.source_group.group_id())
                 .collect::<Vec<_>>(),
-            overflow_writers,
-            "the overflow entries' writers survive the record, in order"
+            overflow_groups,
+            "the overflow entries' source groups survive the record, in order"
         );
 
-        // The writer is IN the encoding, not derived beside it: two records
-        // differing only in an entry's writer are different records. This is
-        // what makes a record that omits the column a record this build cannot
-        // read, rather than one it reads with the column defaulted — the
-        // segment format version refuses such a record outright, and this is
-        // the half of that refusal the body layer owns.
+        // Distinct credential groups produce distinct WAL records.
         let mut other = body.clone();
-        other.evidence_overflow[0].writer_key_id += 1;
+        other.evidence_overflow[0].source_group_id += 1;
         assert_ne!(
             encode_statement_create(&body),
             encode_statement_create(&other),
-            "the citing writer must be part of the record's bytes"
+            "the citing source group must be part of the record's bytes"
         );
 
         // And a record truncated anywhere inside those bytes is refused,
@@ -1146,7 +1131,7 @@ mod tests {
             predicate_intern_hint: None,
             evidence_overflow: vec![EvidenceEntryRow {
                 memory_id_bytes: [1u8; 16],
-                writer_key_id: 100,
+                source_group_id: 100,
                 confidence_milli: 900,
                 timestamp_unix_nanos: 1,
                 extractor_id: 1,
@@ -1192,7 +1177,7 @@ mod tests {
                 .map(|i| EvidenceEntryRow {
                     memory_id_bytes: brain_core::MemoryId::from_raw(u128::from(i) + 1)
                         .to_be_bytes(),
-                    writer_key_id: u64::from(i) + 100,
+                    source_group_id: u64::from(i) + 100,
                     confidence_milli: 500 + i as u16,
                     timestamp_unix_nanos: 1_700_000_000_000_000_000 + u64::from(i),
                     extractor_id: i + 1,

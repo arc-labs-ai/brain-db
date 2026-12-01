@@ -1329,7 +1329,7 @@ mod tests {
         let undo = ForgetUndoRecord {
             record_kind: record_kind::STATEMENT,
             dropped_memory_id_bytes: memory,
-            dropped_writer_key_id: 42,
+            dropped_source_group_id: 42,
             dropped_confidence_milli: 750,
             dropped_timestamp_unix_nanos: T0,
             dropped_extractor_id: 3,
@@ -1342,7 +1342,7 @@ mod tests {
         };
         let entries = vec![EvidenceEntry::from_parts(
             MemoryId::from_be_bytes(memory),
-            brain_core::WriterIdentity::from_key_id(42),
+            brain_core::SourceGroup::from_group_id(42),
             0.75,
             T0,
             ExtractorId::from(3),
@@ -1858,7 +1858,7 @@ mod tests {
             0.8,
             EvidenceRef::Inline(Box::new(smallvec::smallvec![EvidenceEntry {
                 memory_id: MemoryId::from_be_bytes(memories[0]),
-                writer: brain_core::WriterIdentity::from_key_id(1),
+                source_group: brain_core::SourceGroup::from_group_id(1),
                 confidence_milli: 900,
                 timestamp_unix_nanos: T0,
                 extractor_id: ExtractorId::from(0),

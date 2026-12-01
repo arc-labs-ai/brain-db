@@ -103,7 +103,7 @@ fn claim(
     // the explicit confidence from being recomputed by noisy-OR.
     let evidence = EvidenceEntry {
         memory_id: memory,
-        writer: brain_core::WriterIdentity::from_key_id(1),
+        source_group: brain_core::SourceGroup::from_group_id(1),
         confidence_milli: 0,
         timestamp_unix_nanos: 0,
         extractor_id: ExtractorId::default(),

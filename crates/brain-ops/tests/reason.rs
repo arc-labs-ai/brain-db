@@ -541,7 +541,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         let evidence = |mid: MemoryId| {
             EvidenceRef::inline_from_slice(&[EvidenceEntry {
                 memory_id: mid,
-                writer: brain_core::WriterIdentity::from_key_id(1),
+                source_group: brain_core::SourceGroup::from_group_id(1),
                 confidence_milli: 0,
                 timestamp_unix_nanos: 1_700_000_000_000_000_000,
                 extractor_id: ExtractorId::from(0),

@@ -254,9 +254,9 @@ pub fn resolve(
     // dispute, whether it writes first-party or through a delegation — a
     // dispute needs two sources.
     //
-    // `WriterChannel::identity` is the only definition of "the same writer",
-    // and §6's evidence fold keys on the same value: a pair this rung calls one
-    // source is a pair the fold records as one piece of evidence.
+    // Full writer identity includes the delegated subject. Two end users under
+    // one credential can contest each other even though their evidence belongs
+    // to one source group.
     let one_channel = left.writer.identity() == right.writer.identity();
     if predicate.volatile || one_channel {
         // A future `valid_from` is a plan, not a fact: it is stored and both
@@ -358,7 +358,7 @@ pub struct SetVerdict {
     /// cell's. Which of the two rows carries that value is not a question this
     /// ladder has an input for — they are equal in object, polarity and tier —
     /// so folding one into the other is the evidence fold on
-    /// `(writer, source)` and is reported here rather than decided.
+    /// `(source_group, memory_id)` and is reported here rather than decided.
     pub one_claim: Vec<(usize, usize)>,
 }
 
@@ -567,16 +567,10 @@ mod tests {
         }
     }
 
-    const BACKEND: WriterChannel = WriterChannel {
-        key_id: 1,
-        acts_as: None,
-    };
+    const BACKEND: WriterChannel = WriterChannel::first_party(1);
 
     fn own(s: SubjectRef) -> WriterChannel {
-        WriterChannel {
-            key_id: 9,
-            acts_as: Some(s),
-        }
+        WriterChannel::delegated(9, 9, s)
     }
 
     fn single(volatile: bool) -> PredicateFacts {
@@ -913,58 +907,31 @@ mod tests {
         let cur = B::new(&s, &a, TrustTier::Observed).from(100).by(own(s));
         let inc = B::new(&s, &b, TrustTier::Observed)
             .from(200)
-            .by(WriterChannel {
-                key_id: 42,
-                acts_as: Some(s),
-            });
+            .by(WriterChannel::delegated(42, 42, s));
         let v = resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW);
         assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));
     }
 
-    /// Rung 3 and §6's evidence key agree about what one writer is.
-    ///
-    /// The case where they could disagree is one key that writes both
-    /// first-party and through a delegation: if the ladder read `acts_as` and
-    /// the fold did not — or the reverse — one of them would call that pair
-    /// two sources. Rung 3 would contest a writer correcting itself, or the
-    /// fold would append a second entry and let one key raise its own
-    /// confidence by naming a subject. Both read
-    /// [`WriterChannel::identity`], so both say one source.
+    /// End users under one credential can dispute each other while contributing
+    /// only one source of corroboration.
     #[test]
-    fn rung_three_and_the_evidence_key_mean_the_same_writer() {
+    fn two_end_users_under_one_principal_contest() {
         let s = subj(1);
         let (old_v, new_v) = (ent(10), ent(11));
-        let first_party = WriterChannel::first_party(7);
-        let delegated = WriterChannel::delegated(7, s);
+        let alice = WriterChannel::delegated(7, 70, subj(2));
+        let bob = WriterChannel::delegated(7, 71, subj(3));
+        assert_ne!(alice.identity(), bob.identity());
+        assert_eq!(alice.source_group(), bob.source_group());
 
-        // The fold's half: one key is one source whichever way it writes.
-        assert_eq!(
-            first_party.identity(),
-            delegated.identity(),
-            "the evidence key must not split one key into two sources"
-        );
-        // And a genuinely different key is a different source.
-        assert_ne!(
-            first_party.identity(),
-            WriterChannel::first_party(8).identity()
-        );
-
-        // The ladder's half: that same pair is one source updating itself, on
-        // a predicate nobody declared volatile, so rung 3 supersedes rather
-        // than contests.
         let cur = B::new(&s, &old_v, TrustTier::Observed)
             .from(100)
-            .by(first_party);
+            .by(alice);
         let inc = B::new(&s, &new_v, TrustTier::Observed)
             .from(200)
-            .by(delegated);
+            .by(bob);
         let v = resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW);
-        assert_eq!(v.rung, Rung::WorldTime);
-        assert_eq!(
-            v.outcome,
-            Outcome::Holds(Side::Left),
-            "a pair the evidence key calls one writer must not be two sources here"
-        );
+        assert_eq!(v.rung, Rung::Contest);
+        assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));
     }
 
     /// Announcing a plan must not retire the fact that is true today: a

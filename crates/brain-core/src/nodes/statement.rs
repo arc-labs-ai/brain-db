@@ -28,7 +28,7 @@
 //! superseded statement (record axis still active then); a query "what
 //! was true on April 1?" does not (object axis already closed).
 
-use crate::truth::claim::{Currency, Polarity, TrustTier, WriterChannel, WriterIdentity};
+use crate::truth::claim::{Currency, Polarity, SourceGroup, TrustTier, WriterChannel};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -187,29 +187,22 @@ impl StatementObject {
 
 /// One piece of evidence backing a statement.
 ///
-/// Evidence is keyed on `(writer, source)`: `writer` is the source that cited
-/// it, `memory_id` is what was cited. Two writers citing one memory are two
-/// pieces of evidence and raise the claim's confidence; one writer citing one
-/// memory again is the same piece however many extractors read it, and moves
-/// neither confidence nor recency.
+/// Evidence is keyed on `(source_group, memory_id)`: the credential that
+/// contributed it and the memory cited. Independent credentials citing one
+/// memory corroborate it; one credential citing it for multiple end users or
+/// through multiple extractors contributes only once.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceEntry {
     pub memory_id: MemoryId,
-    /// The source that cited `memory_id` — the writer of the write this
-    /// citation arrived on. Half of the key, so an entry cannot exist without
-    /// it: an entry with no writer is one the fold cannot tell from any other
-    /// writer's.
-    pub writer: WriterIdentity,
+    /// The credential that cited `memory_id`, without its delegated subject.
+    pub source_group: SourceGroup,
     /// Per-source confidence in `[0, 1]`. Aggregated into the
     /// statement's `confidence` via noisy-OR.
     pub confidence_milli: u16,
     /// When the evidence was first observed. Drives confidence decay.
     pub timestamp_unix_nanos: u64,
-    /// Which extractor (`0` = user-authored). Descriptive, and deliberately
-    /// **not** part of the key: one writer reaching one memory through two
-    /// extractors has corroborated nothing, and keying on it was a
-    /// self-corroboration path any writer able to trigger two extractors
-    /// could walk.
+    /// Which extractor (`0` = user-authored). Descriptive, not part of the
+    /// key: two extractors under one credential corroborate nothing.
     pub extractor_id: ExtractorId,
 }
 
@@ -224,16 +217,14 @@ impl EvidenceEntry {
 
     /// Build from a float `[0, 1]` confidence.
     ///
-    /// `writer` is the source that cited `memory_id` and has no default: a
-    /// caller that cannot name the writer of the citation cannot build an
-    /// entry.
+    /// `source_group` names the credential citing `memory_id` and has no default.
     ///
     /// # Panics
     /// Panics if `confidence` is not in `[0, 1]` or is NaN.
     #[must_use]
     pub fn from_parts(
         memory_id: MemoryId,
-        writer: WriterIdentity,
+        source_group: SourceGroup,
         confidence: f32,
         timestamp_unix_nanos: u64,
         extractor_id: ExtractorId,
@@ -245,22 +236,20 @@ impl EvidenceEntry {
         let confidence_milli = (confidence * 1000.0).round() as u16;
         Self {
             memory_id,
-            writer,
+            source_group,
             confidence_milli: confidence_milli.min(1000),
             timestamp_unix_nanos,
             extractor_id,
         }
     }
 
-    /// The `(writer, source)` pair this entry is keyed on (§6).
-    ///
-    /// The fold appends an entry whose key it has not seen and increments a
-    /// count on one it has. `extractor_id` is not in it, and neither is the
-    /// per-entry confidence or timestamp — two entries differing only in those
-    /// are one piece of evidence recorded twice.
+    /// The `(source_group, memory_id)` pair distinguishing corroboration from
+    /// repetition. The group excludes the delegated subject, so one credential
+    /// cannot corroborate itself by naming another end user. Extractor,
+    /// confidence and timestamp do not distinguish independent evidence.
     #[must_use]
-    pub const fn key(&self) -> (WriterIdentity, MemoryId) {
-        (self.writer, self.memory_id)
+    pub const fn key(&self) -> (SourceGroup, MemoryId) {
+        (self.source_group, self.memory_id)
     }
 }
 
@@ -715,7 +704,7 @@ mod tests {
     fn sample_evidence() -> EvidenceRef {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             0.9,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -823,7 +812,7 @@ mod tests {
     fn evidence_entry_round_trips_confidence() {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, 0, 0),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             0.873,
             1_700_000_000_000_000_000,
             ExtractorId::default(),
@@ -837,7 +826,7 @@ mod tests {
     fn evidence_entry_clamps_at_one() {
         let entry = EvidenceEntry::from_parts(
             MemoryId::pack(1, 0, 0),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),
@@ -851,7 +840,7 @@ mod tests {
     fn evidence_entry_rejects_out_of_range() {
         let _ = EvidenceEntry::from_parts(
             MemoryId::pack(1, 0, 0),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             1.5,
             0,
             ExtractorId::default(),
@@ -872,38 +861,33 @@ mod tests {
         assert_eq!(r.inline_len(), None);
     }
 
-    // ---- the (writer, source) key ----
+    // ---- the (source_group, memory_id) key ----
 
-    fn entry_by(writer_key: u64, memory: u64, extractor: u32) -> EvidenceEntry {
+    fn entry_by(source_group_id: u64, memory: u64, extractor: u32) -> EvidenceEntry {
         EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), memory as u32),
-            WriterIdentity::from_key_id(writer_key),
+            SourceGroup::from_group_id(source_group_id),
             0.9,
             1_700_000_000_000_000_000,
             ExtractorId::from(extractor),
         )
     }
 
-    /// Two writers citing one memory are two keys. §6's whole point: without
-    /// the writer in the key fifty independent corroborations were one entry
-    /// that moved nothing.
+    /// Independent source groups citing one memory are two keys.
     #[test]
-    fn two_writers_citing_one_memory_are_two_keys() {
+    fn two_source_groups_citing_one_memory_are_two_keys() {
         assert_ne!(entry_by(1, 7, 0).key(), entry_by(2, 7, 0).key());
     }
 
-    /// One writer reaching one memory through two extractors is one key. The
-    /// self-corroboration path: keying on the extractor let a writer able to
-    /// trigger two of them count itself twice.
+    /// One credential reaching one memory through two extractors is one key.
     #[test]
-    fn one_writer_through_two_extractors_is_one_key() {
+    fn one_source_group_through_two_extractors_is_one_key() {
         assert_eq!(entry_by(1, 7, 0).key(), entry_by(1, 7, 9).key());
     }
 
-    /// The key is `(writer, source)` and not the writer alone: one writer
-    /// citing two memories has corroborated its claim from two places.
+    /// One source group citing two memories contributes evidence from two places.
     #[test]
-    fn one_writer_citing_two_memories_are_two_keys() {
+    fn one_source_group_citing_two_memories_are_two_keys() {
         assert_ne!(entry_by(1, 7, 0).key(), entry_by(1, 8, 0).key());
     }
 
@@ -915,14 +899,14 @@ mod tests {
     fn confidence_and_timestamp_are_not_part_of_the_key() {
         let a = EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             0.1,
             1,
             ExtractorId::from(0),
         );
         let b = EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
             0.99,
             999_999,
             ExtractorId::from(0),

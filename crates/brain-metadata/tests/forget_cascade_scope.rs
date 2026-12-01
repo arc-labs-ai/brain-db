@@ -3,10 +3,9 @@
 #[cfg(test)]
 mod tests {
     use brain_core::{
-        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-        MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, Statement, StatementId,
+        Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
+        NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, Statement, StatementId,
         StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
-        WriterIdentity,
     };
     use brain_metadata::cascade::{cascade_forget_to_edges, cascade_forget_to_statements};
     use brain_metadata::entity::ops::{entity_put_named, normalize_name};
@@ -141,7 +140,7 @@ mod tests {
             &brain_protocol::EvidenceRefWire::Inline(
                 memories.iter().map(|id| id.to_be_bytes()).collect(),
             ),
-            WriterIdentity::from_key_id(1),
+            SourceGroup::from_group_id(1),
         )
         .unwrap()
     }
@@ -149,7 +148,7 @@ mod tests {
     fn entry(memory_id: MemoryId) -> EvidenceEntry {
         EvidenceEntry {
             memory_id,
-            writer: WriterIdentity::from_key_id(1),
+            source_group: SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: ExtractorId::from(0),
