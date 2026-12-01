@@ -1525,6 +1525,57 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn forget_and_restore_replay_move_space_counts_only_when_active_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(db_path(&dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let enc = sample_encode(1, 1);
+        let id = enc.memory_id;
+        let mut other = sample_encode(2, 1);
+        let other_id = other.memory_id;
+        other.request_id = rid(2);
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
+        let counts = || {
+            let meta = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+                .unwrap()
+                .unwrap();
+            (meta.memory_count, meta.tombstone_count, meta.rows_scanned())
+        };
+        assert_eq!(counts(), (2, 0, 2));
+
+        let forget = WalPayload::Forget(forget_payload(id, 3, ForgetMode::Soft, 1));
+        for _ in 0..2 {
+            db.apply(3, TS + 2, &forget).unwrap();
+            assert_eq!(counts(), (1, 1, 2));
+        }
+        let restore = WalPayload::RestoreMemory(restore_payload(id, 4, 1));
+        for _ in 0..2 {
+            db.apply(4, TS + 3, &restore).unwrap();
+            assert_eq!(counts(), (2, 0, 2));
+        }
+        db.apply(
+            5,
+            TS + 4,
+            &WalPayload::Forget(forget_payload(id, 5, ForgetMode::Soft, 1)),
+        )
+        .unwrap();
+        db.apply(
+            6,
+            TS + 5,
+            &WalPayload::Forget(forget_payload(other_id, 6, ForgetMode::Soft, 1)),
+        )
+        .unwrap();
+        assert_eq!(counts(), (0, 2, 2));
+    }
+
     /// FORGET replay is idempotent: applying the same record twice leaves
     /// exactly the same row state as applying it once (recovery may replay
     /// records already reflected in the checkpointed redb state).
@@ -1569,6 +1620,12 @@ mod tests {
                 &WalPayload::Forget(forget_payload(id, 2, mode, 1)),
             )
             .unwrap();
+            let space = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+                .unwrap()
+                .unwrap();
+            assert_eq!(space.memory_count, 0);
+            assert_eq!(space.tombstone_count, 1);
+            assert_eq!(space.rows_scanned(), 1);
             let twice = {
                 let rtxn = db.read_txn().unwrap();
                 rtxn.open_table(MEMORIES_TABLE)

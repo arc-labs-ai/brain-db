@@ -302,6 +302,7 @@ pub fn apply_tombstone_memory(
     // Stamp tombstoned_at + clear the ACTIVE flag. After the grace period,
     // the slot-reclamation worker (brain-workers/src/workers/slot_reclaim.rs)
     // tears down the memory and its artifacts keyed by memory id.
+    let was_active = row.flags & brain_metadata::tables::memory::flags::ACTIVE != 0;
     row.tombstoned_at_unix_nanos = Some(*at_unix_nanos);
     row.flags &= !brain_metadata::tables::memory::flags::ACTIVE;
 
@@ -332,6 +333,14 @@ pub fn apply_tombstone_memory(
         memories_t
             .insert(&id.to_be_bytes(), row)
             .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?;
+    }
+    if was_active {
+        brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes)
+            .map_err(|e| match e {
+                RegistryError::Storage(e) => ApplyError::storage("registry tombstone", &e),
+                RegistryError::Table(e) => ApplyError::storage("registry tombstone", &e),
+                RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
+            })?;
     }
 
     // Remove the timeline-index entry — a tombstoned memory must not
@@ -474,6 +483,12 @@ pub fn apply_restore_memory(
             .insert(&id.to_be_bytes(), row)
             .map_err(|e| ApplyError::storage("MEMORIES insert (restore)", &e))?;
     }
+    brain_metadata::registry::restore_space_memory(wtxn, namespace_id, space_bytes)
+        .map_err(|e| match e {
+            RegistryError::Storage(e) => ApplyError::storage("registry restore", &e),
+            RegistryError::Table(e) => ApplyError::storage("registry restore", &e),
+            RegistryError::SpaceKey(e) => ApplyError::Metadata(e.to_string()),
+        })?;
 
     // Re-insert the timeline-index entry the tombstone removed so the
     // restored memory is once again a temporal predecessor.
@@ -1658,6 +1673,48 @@ mod tests {
         Phase::RestoreMemory {
             id,
             at_unix_nanos: 1_700_000_002_000,
+        }
+    }
+
+    #[test]
+    fn forget_and_restore_move_space_counts_only_when_active_changes() {
+        let (_dir, db) = open_db();
+        let id = MemoryId::pack(0, 1, 0);
+        let space = SpaceId::new();
+        let write = fresh_write_for(space);
+        let counts = || {
+            let rtxn = db.read_txn().unwrap();
+            let meta =
+                brain_metadata::space_get(&rtxn, write.namespace.raw(), space_id_bytes(space))
+                    .unwrap()
+                    .unwrap();
+            (meta.memory_count, meta.tombstone_count, meta.rows_scanned())
+        };
+        {
+            let wtxn = db.write_txn().unwrap();
+            apply_upsert_memory(
+                &wtxn,
+                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                &fixture_phase(id),
+                &write,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(counts(), (1, 0, 1));
+
+        for _ in 0..2 {
+            let wtxn = db.write_txn().unwrap();
+            apply_tombstone_memory(&wtxn, &soft_tombstone(id), &write).unwrap();
+            wtxn.commit().unwrap();
+            assert_eq!(counts(), (0, 1, 1));
+        }
+        for _ in 0..2 {
+            let wtxn = db.write_txn().unwrap();
+            apply_restore_memory(&wtxn, &restore(id), &write).unwrap();
+            wtxn.commit().unwrap();
+            assert_eq!(counts(), (1, 0, 1));
         }
     }
 

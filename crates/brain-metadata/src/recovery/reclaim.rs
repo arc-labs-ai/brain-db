@@ -40,7 +40,7 @@ use redb::ReadableTable;
 
 use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
-use crate::registry::decrement_space_memory_count;
+use crate::registry::drop_space_tombstone;
 use crate::statement::evidence::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
 };
@@ -90,7 +90,7 @@ impl MetadataDb {
             if let Some((namespace_id, space_id_bytes)) = scope {
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
-                decrement_space_memory_count(&wtxn, namespace_id, space_id_bytes)
+                drop_space_tombstone(&wtxn, namespace_id, space_id_bytes)
                     .map_err(transient)?;
 
                 strip_evidence_rows(
@@ -830,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_decrements_space_memory_count_once_and_soft_forget_keeps_it() {
+    fn reclaim_decrements_space_tombstone_count_once_and_preserves_live_count() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         let enc = sample_encode(1, 1);
@@ -840,22 +840,24 @@ mod tests {
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
         db.apply(2, TS + 1, &WalPayload::Encode(other)).unwrap();
         soft_forget(&db, 3, TS + 2, victim, 1);
-        let count = || {
-            crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
+        let counts = || {
+            let space = crate::registry::space_get(&db.read_txn().unwrap(), 1, aid(1).into())
                 .unwrap()
-                .unwrap()
-                .memory_count
+                .unwrap();
+            (space.memory_count, space.tombstone_count, space.rows_scanned())
         };
-        assert_eq!(count(), 2);
+        assert_eq!(counts(), (1, 1, 2));
 
         reclaim(&db, 4, victim);
-        assert_eq!(count(), 1);
+        assert_eq!(counts(), (1, 0, 1));
         reclaim(&db, 4, victim);
-        assert_eq!(count(), 1);
-        reclaim(&db, 5, mid(2, 1));
-        assert_eq!(count(), 0);
-        reclaim(&db, 5, mid(2, 1));
-        assert_eq!(count(), 0);
+        assert_eq!(counts(), (1, 0, 1));
+        soft_forget(&db, 5, TS + 4, mid(2, 1), 1);
+        assert_eq!(counts(), (0, 1, 1));
+        reclaim(&db, 6, mid(2, 1));
+        assert_eq!(counts(), (0, 0, 0));
+        reclaim(&db, 6, mid(2, 1));
+        assert_eq!(counts(), (0, 0, 0));
     }
 
     #[test]

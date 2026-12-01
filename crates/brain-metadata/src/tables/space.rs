@@ -85,10 +85,11 @@ pub struct SpaceMetadata {
     pub space_string: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
-    /// Count of memory rows held by this space, including tombstoned rows,
-    /// which remain stored and scanned. Incremented on insertion and
-    /// decremented on reclamation.
+    /// Live (non-tombstoned) memory rows held by this space.
     pub memory_count: u64,
+    /// Tombstoned rows not yet reclaimed. They remain stored and scanned,
+    /// so the space's scan cost is `memory_count + tombstone_count`.
+    pub tombstone_count: u64,
     /// Denormalized session count; display-only. Incremented on session
     /// create and decremented on session delete. No worker reconciles
     /// it.
@@ -112,10 +113,18 @@ impl SpaceMetadata {
             created_at_unix_nanos,
             last_active_unix_nanos: created_at_unix_nanos,
             memory_count: 0,
+            tombstone_count: 0,
             session_count: 0,
             metadata,
             activity: SpaceActivity::Active,
         }
+    }
+
+    /// Rows a scan of this space must walk: live rows plus tombstones that
+    /// reclamation has not yet removed.
+    #[must_use]
+    pub fn rows_scanned(&self) -> u64 {
+        self.memory_count.saturating_add(self.tombstone_count)
     }
 }
 
@@ -168,6 +177,8 @@ mod tests {
         let key = space_key(7, [0x42; 16]);
         let mut m =
             SpaceMetadata::new(1_700_000_000_000_000_000, "s:1".into(), Some(vec![1, 2, 3]));
+        m.memory_count = 2;
+        m.tombstone_count = 3;
         m.activity = SpaceActivity::Offloaded;
 
         let wtxn = db.begin_write().unwrap();
@@ -188,6 +199,21 @@ mod tests {
     fn new_space_is_active() {
         let m = SpaceMetadata::new(1, "s:1".into(), None);
         assert_eq!(m.activity, SpaceActivity::Active);
+        assert_eq!(m.memory_count, 0);
+        assert_eq!(m.tombstone_count, 0);
+        assert_eq!(m.rows_scanned(), 0);
+    }
+
+    #[test]
+    fn rows_scanned_includes_tombstones_and_saturates() {
+        let mut m = SpaceMetadata::new(1, "s:1".into(), None);
+        m.tombstone_count = 3;
+        assert_eq!(m.memory_count, 0);
+        assert_eq!(m.rows_scanned(), 3);
+        m.memory_count = 2;
+        assert_eq!(m.rows_scanned(), 5);
+        m.memory_count = u64::MAX;
+        assert_eq!(m.rows_scanned(), u64::MAX);
     }
 
     #[test]
