@@ -1177,6 +1177,8 @@ pub enum ShardOpError {
 pub struct ShardHandle {
     /// Shared resolver for the namespace registry and tenant row stores.
     pub(crate) namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
+    /// Erasure reaches the live writer without extending its shard lifetime.
+    erasure_writer: Arc<std::sync::OnceLock<std::sync::Weak<RealWriterHandle>>>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     /// Cross-shard event-feed. The shard's
@@ -1248,6 +1250,7 @@ impl ShardHandle {
         let (_events_tx, events_rx) = flume::bounded::<EventEnvelope>(1);
         Self {
             namespace_stores: None,
+            erasure_writer: Arc::new(std::sync::OnceLock::new()),
             shard_id,
             tx,
             events: events_rx,
@@ -1269,6 +1272,29 @@ impl ShardHandle {
     #[must_use]
     pub fn shard_id(&self) -> ShardId {
         self.shard_id
+    }
+
+    /// Synchronously hide phase 1's memories and orphaned entities before receipting.
+    pub(crate) fn evict_erased_subject_indexes(
+        &self,
+        report: &brain_metadata::LiveStoreReport,
+    ) -> brain_ops::writer::ErasureIndexEviction {
+        if let Some(writer) = self.erasure_writer.get().and_then(std::sync::Weak::upgrade) {
+            return writer.evict_erased_subject_indexes(
+                &report.affected_memory_ids,
+                &report.entity.orphaned,
+            );
+        }
+        let eviction = brain_ops::writer::ErasureIndexEviction {
+            unavailable_nodes: report.affected_memory_ids.len() * 2 + report.entity.orphaned.len(),
+            ..Default::default()
+        };
+        warn!(
+            shard_id = self.shard_id,
+            ?eviction,
+            "erasure index writer unavailable after key destruction",
+        );
+        eviction
     }
 
     /// Whether this shard's executor loop is still draining requests.
@@ -3780,6 +3806,8 @@ pub fn spawn_shard(
     let writer_metrics_for_handle: Arc<brain_ops::WriterMetrics> =
         Arc::new(brain_ops::WriterMetrics::new());
     let writer_metrics_for_closure = writer_metrics_for_handle.clone();
+    let erasure_writer = Arc::new(std::sync::OnceLock::new());
+    let erasure_writer_for_closure = erasure_writer.clone();
     // Clone the process-wide dispatcher Arc into the executor closure.
     // The CachingDispatcher built once at startup is shared across every
     // shard, so one cue cache and one bound vector space serve them all no
@@ -4371,7 +4399,14 @@ pub fn spawn_shard(
             // not an optional feature.
             real_writer.set_schema_flag_sweep_sender(schema_flag_sweep_sender);
             real_writer.set_schema_flag_sweep_metrics(schema_migration_metrics.clone());
-            let writer: Arc<dyn WriterHandle> = Arc::new(real_writer);
+            real_writer.set_erasure_indexes(
+                hnsw_shared.clone(),
+                hype_hnsw_for_shard.clone(),
+                entity_hnsw_for_shard.clone(),
+            );
+            let real_writer = Arc::new(real_writer);
+            let _ = erasure_writer_for_closure.set(Arc::downgrade(&real_writer));
+            let writer: Arc<dyn WriterHandle> = real_writer;
             // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
             // open below) so the by-slot vector source can be built and
             // handed to the ExecutorContext here. Single-threaded executor →
@@ -5401,6 +5436,7 @@ pub fn spawn_shard(
     interpret_wal_ready(wal_ready_rx.recv())?;
     let handle = ShardHandle {
         namespace_stores: Some(stores),
+        erasure_writer,
         shard_id,
         tx,
         events: events_rx,

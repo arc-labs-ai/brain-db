@@ -29,6 +29,7 @@ pub(crate) struct StoreSubjectEraser {
 }
 
 struct NamespaceStore {
+    shard: ShardHandle,
     id: NamespaceId,
     db: Arc<MetadataDb>,
     receipt_path: PathBuf,
@@ -80,6 +81,7 @@ impl StoreSubjectEraser {
                 .map_err(|e| failed("namespace store", e))?;
             let receipt_path = paths.root().join(ERASURE_RECEIPTS_FILE);
             return Ok(NamespaceStore {
+                shard: shard.clone(),
                 id,
                 db,
                 receipt_path,
@@ -144,7 +146,7 @@ impl SubjectEraser for StoreSubjectEraser {
         let signer = sources.signer().map_err(|e| failed("signer", e))?;
         // The key half is namespace-scoped: the first successful call destroys
         // the subject's key for every space in the namespace.
-        subject_erase_phase1(
+        let report = subject_erase_phase1(
             &store.db,
             keys.as_ref(),
             &signer,
@@ -155,7 +157,9 @@ impl SubjectEraser for StoreSubjectEraser {
         .map_err(|error| match error {
             Phase1Error::LegalHold(hold) => EraseError::Held(hold),
             other => failed("phase 1", other),
-        })
+        })?;
+        store.shard.evict_erased_subject_indexes(&report.live_store);
+        Ok(report)
     }
 
     fn phase1_live_store(
@@ -182,6 +186,7 @@ impl SubjectEraser for StoreSubjectEraser {
         )
         .map_err(|e| failed("live-store sweep", e))?;
         wtxn.commit().map_err(|e| failed("live-store commit", e))?;
+        store.shard.evict_erased_subject_indexes(&report);
         Ok(report)
     }
 

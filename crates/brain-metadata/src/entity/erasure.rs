@@ -272,6 +272,12 @@ pub struct LiveStoreReport {
     /// The entity graph's half: mentions removed, relation rows removed,
     /// entity rows orphaned, entities that kept a name.
     pub entity: ErasureReport,
+    /// Sorted, deduplicated memories reached through subject ownership or
+    /// mentions belonging solely to the erased subject. The caller must hide
+    /// these memories from the live memory and HyPE indexes before receipting.
+    /// Orphaned entity ids are carried by `entity.orphaned`; shared entities
+    /// keep their surviving mentions and must remain searchable.
+    pub affected_memory_ids: Vec<MemoryId>,
     /// Relation rows that **survive** this erasure — another subject
     /// still asserts them — whose plaintext subject column named the
     /// erased subject and now names nobody.
@@ -498,6 +504,7 @@ pub fn subject_erase_phase1_live_store(
     erased.dedup();
     report.statements_unnamed += unname_subject_statements(wtxn, scope, subject)?;
     report.aids_dropped += drop_aids(aids, &erased)?;
+    report.affected_memory_ids = erased;
     Ok(report)
 }
 
