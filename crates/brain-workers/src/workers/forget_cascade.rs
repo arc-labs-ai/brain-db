@@ -573,7 +573,7 @@ mod tests {
             .map(|(mid, c)| {
                 EvidenceEntry::from_parts(
                     *mid,
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     *c,
                     NOW,
                     CoreExtractorId::from(0),

@@ -148,7 +148,7 @@ fn entries(n: usize) -> Vec<EvidenceEntry> {
         .map(|i| {
             EvidenceEntry::from_parts(
                 MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0),
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 0.5 + (i as f32) * 0.01,
                 T0 + i as u64 + 1,
                 ExtractorId::from(i as u32 + 1),

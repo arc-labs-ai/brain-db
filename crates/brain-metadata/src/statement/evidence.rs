@@ -60,7 +60,7 @@
 
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, EvidenceRef,
-    ExtractorId, MemoryId, StatementId, StatementKind, TombstoneReason, WriterIdentity,
+    ExtractorId, MemoryId, SourceGroup, StatementId, StatementKind, TombstoneReason,
     INLINE_EVIDENCE_CAP,
 };
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -85,15 +85,13 @@ use super::{rekey_predicate_index, StatementOpError};
 /// [`EVIDENCE_OVERFLOW_TABLE`] when the list exceeds
 /// [`INLINE_EVIDENCE_CAP`].
 ///
-/// `writer`, `confidence`, `now_unix_nanos`, and `extractor_id` populate
+/// `source_group`, `confidence`, `now_unix_nanos`, and `extractor_id` populate
 /// every resulting [`EvidenceEntry`] — the call site is responsible for
 /// per-entry metadata when entries truly differ (use
 /// [`pack_evidence_entries`] in that case).
 ///
-/// `writer` is the source citing these memories, which is the write's own
-/// writer: a citation arrives on a write and belongs to whoever made it. One
-/// write citing many memories is one writer over many sources, so a single
-/// parameter covers the list.
+/// `source_group` is the credential citing these memories, without its delegated
+/// subject. Every citation on one write belongs to this group.
 ///
 /// Returns the prepared [`EvidenceRef`]; the caller stamps it onto a
 /// [`brain_core::Statement`] before passing the statement to
@@ -102,14 +100,16 @@ pub fn pack_evidence_ids(
     wtxn: &WriteTransaction,
     scope: RowScope,
     ids: Vec<MemoryId>,
-    writer: WriterIdentity,
+    source_group: SourceGroup,
     confidence: f32,
     now_unix_nanos: u64,
     extractor_id: ExtractorId,
 ) -> Result<EvidenceRef, StatementOpError> {
     let entries: Vec<EvidenceEntry> = ids
         .into_iter()
-        .map(|m| EvidenceEntry::from_parts(m, writer, confidence, now_unix_nanos, extractor_id))
+        .map(|m| {
+            EvidenceEntry::from_parts(m, source_group, confidence, now_unix_nanos, extractor_id)
+        })
         .collect();
     pack_evidence_entries(wtxn, scope, entries, now_unix_nanos)
 }
@@ -454,10 +454,8 @@ mod tests {
     use brain_core::SessionId;
     use redb::ReadableDatabase;
 
-    /// One writer for every entry these tests pack. Keying is covered in
-    /// brain-core and in the fold's own tests; here the writer is a value the
-    /// pack/read round trip has to carry.
-    const W: WriterIdentity = WriterIdentity::from_key_id(1);
+    /// The credential group shared by these entries survives packing and reading.
+    const W: SourceGroup = SourceGroup::from_group_id(1);
 
     fn fresh_db() -> (tempfile::TempDir, redb::Database) {
         let dir = tempfile::tempdir().unwrap();
@@ -788,7 +786,7 @@ mod tests {
             .map(|i| {
                 EvidenceEntry::from_parts(
                     MemoryId::pack(i, SessionId::DEFAULT.into(), 0),
-                    WriterIdentity::from_key_id(u64::from(i) + 100),
+                    SourceGroup::from_group_id(u64::from(i) + 100),
                     0.5 + (i as f32) * 0.01,
                     1_700_000_000 + i as u64,
                     ExtractorId::from(i),

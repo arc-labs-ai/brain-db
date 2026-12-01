@@ -13,7 +13,7 @@
 pub mod claim;
 pub mod ladder;
 
-pub use claim::{Currency, Polarity, TrustTier, WriterChannel, WriterIdentity};
+pub use claim::{Currency, Polarity, SourceGroup, TrustTier, WriterChannel, WriterIdentity};
 pub use ladder::{
     highest_tier, resolve, resolve_set, CellMember, Claim, ContestScope, NoHierarchy, Outcome,
     PredicateFacts, Refinement, Rung, SetVerdict, Side, Standing, Verdict,

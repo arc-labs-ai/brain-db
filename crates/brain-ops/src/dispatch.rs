@@ -187,38 +187,39 @@ impl RequestCaller {
         (!subject.is_knowledge_base()).then_some(subject)
     }
 
-    /// The writer channel every claim this caller writes is keyed on.
-    ///
-    /// §6c's resolution ladder asks one question of it: are two claims in
-    /// one cell from the same channel? One source correcting itself is an
-    /// update, a dispute needs two sources. The channel is the credential —
-    /// the `(org, user)` pair the key resolved to — **and the end user a
-    /// delegated request acts for**, digested to the stable `key_id` the
-    /// ladder compares.
-    ///
-    /// The end user is in the digest because a hosted deployment multiplexes
-    /// every tenant's end users over one service principal. Keyed on the
-    /// credential alone, two end users contradicting each other would read as
-    /// one source correcting itself, and the later write would silently
-    /// supersede a claim it never saw instead of standing as a dispute.
-    ///
-    /// `acts_as` is left unset: it names the *entity* a delegated write
-    /// speaks for, which is a statement subject and not the end user the
-    /// rows belong to, so this layer cannot claim a channel is an entity's
-    /// own.
+    /// The full writer identifies the credential and delegated end user, so
+    /// two end users can dispute each other. The source group identifies only
+    /// the credential, so those users cannot corroborate each other.
     #[must_use]
     pub fn writer_channel(&self) -> brain_core::WriterChannel {
-        let mut h = blake3::Hasher::new();
-        h.update(b"brain_ops::writer_channel:");
-        h.update(&self.org_id);
-        h.update(&self.user_id);
-        if let Some(subject) = self.delegated_subject {
-            h.update(b"acting-for:");
-            h.update(&subject.to_bytes());
+        let digest = |tag: &[u8], subject: Option<brain_core::SubjectId>| {
+            let mut h = blake3::Hasher::new();
+            h.update(tag);
+            h.update(&self.org_id);
+            h.update(&self.user_id);
+            if let Some(subject) = subject {
+                h.update(b"acting-for:");
+                h.update(&subject.to_bytes());
+            }
+            let mut k = [0u8; 8];
+            k.copy_from_slice(&h.finalize().as_bytes()[..8]);
+            u64::from_le_bytes(k)
+        };
+        let group_id = digest(b"brain_ops::source_group:", None);
+        let writer_id = digest(b"brain_ops::writer_channel:", self.delegated_subject);
+        match self.delegated_subject {
+            Some(subject) => brain_core::WriterChannel::delegated(
+                group_id,
+                writer_id,
+                brain_core::SubjectRef::Entity(brain_core::EntityId::from_bytes(subject.to_bytes())),
+            ),
+            None if self.delegated => brain_core::WriterChannel {
+                key_id: writer_id,
+                source_group_id: group_id,
+                acts_as: None,
+            },
+            None => brain_core::WriterChannel::first_party(writer_id),
         }
-        let mut k = [0u8; 8];
-        k.copy_from_slice(&h.finalize().as_bytes()[..8]);
-        brain_core::WriterChannel::first_party(u64::from_le_bytes(k))
     }
 
     /// The trust tier this identity may act and write at (§12a).
@@ -1334,13 +1335,8 @@ mod tests {
         assert_eq!(full_caller().delegated(None).mention_subject(), None);
     }
 
-    /// Two end users carried over one service principal are two sources.
-    ///
-    /// §6c rung 3 asks whether two claims in one cell came from one channel:
-    /// one source correcting itself is an update, two sources are a dispute.
-    /// Were the channel the credential alone, one hosted tenant's end users
-    /// would all share it, and the later of two contradicting claims would
-    /// silently supersede a claim it never saw.
+    /// Two end users under one principal can dispute each other, while their
+    /// agreement counts as one source of corroboration.
     #[test]
     fn two_subjects_under_one_service_principal_are_two_writer_channels() {
         let principal = full_caller();
@@ -1353,9 +1349,23 @@ mod tests {
                 .writer_channel()
         };
         assert_ne!(
-            for_user("alice"),
-            for_user("bob"),
+            for_user("alice").identity(),
+            for_user("bob").identity(),
             "two end users' claims must be able to dispute each other"
+        );
+        assert_eq!(
+            for_user("alice").source_group(),
+            for_user("bob").source_group(),
+            "one principal contributes only once per memory"
+        );
+        assert_eq!(
+            for_user("alice").source_group(),
+            principal
+                .clone()
+                .delegated(None)
+                .writer_channel()
+                .source_group(),
+            "omitting an end user must not create a second source group"
         );
         assert_eq!(
             for_user("alice"),
@@ -1371,6 +1381,27 @@ mod tests {
                 .identity(),
             "a delegation naming an end user is not the principal's own channel"
         );
+    }
+
+    #[test]
+    fn different_credentials_are_independent_source_groups() {
+        let subject =
+            brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let principal = full_caller().delegated(Some(subject));
+        let mut other_user = principal.clone();
+        other_user.user_id[0] ^= 1;
+        let mut other_org = principal.clone();
+        other_org.org_id[0] ^= 1;
+        for other in [other_user, other_org] {
+            assert_ne!(
+                principal.writer_channel().identity(),
+                other.writer_channel().identity()
+            );
+            assert_ne!(
+                principal.writer_channel().source_group(),
+                other.writer_channel().source_group()
+            );
+        }
     }
 
     #[test]

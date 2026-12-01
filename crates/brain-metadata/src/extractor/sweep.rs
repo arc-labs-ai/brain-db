@@ -1060,7 +1060,7 @@ mod reclaim_tests {
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         sv.push(EvidenceEntry::from_parts(
             mem,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.8,
             T0,
             ExtractorId::from(0),
@@ -1373,7 +1373,7 @@ mod supersession_sweep_tests {
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         sv.push(EvidenceEntry::from_parts(
             mem,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.8,
             T0,
             ExtractorId::from(0),

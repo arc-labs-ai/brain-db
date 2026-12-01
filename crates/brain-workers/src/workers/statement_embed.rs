@@ -1067,7 +1067,7 @@ mod tests {
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             seed_evidence_memory(&wtxn),
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1191,7 +1191,7 @@ mod tests {
         let stmt_id = StatementId::new();
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             seed_evidence_memory(&wtxn),
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),
@@ -1336,7 +1336,7 @@ mod tests {
         }
         let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             evidence_memory,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             0.9,
             now(),
             ExtractorId::from(0),

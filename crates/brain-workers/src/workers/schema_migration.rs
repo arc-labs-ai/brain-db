@@ -691,7 +691,7 @@ mod tests {
                 .unwrap();
         let evidence_entry = EvidenceEntry::from_parts(
             seed_evidence_memory(&wtxn, 16),
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),

@@ -622,7 +622,7 @@ mod tests {
                 let rec = ForgetUndoRecord {
                     record_kind: record_kind::STATEMENT,
                     dropped_memory_id_bytes: mem,
-                    dropped_writer_key_id: 1,
+                    dropped_source_group_id: 1,
                     dropped_confidence_milli: 900,
                     dropped_timestamp_unix_nanos: 1_000,
                     dropped_extractor_id: 0,

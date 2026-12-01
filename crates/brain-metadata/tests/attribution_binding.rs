@@ -134,7 +134,7 @@ fn write_statement(
         // confidence_milli = 0 suppresses the noisy-OR aggregation path.
         EvidenceRef::inline_from_slice(&[EvidenceEntry {
             memory_id: memory,
-            writer: brain_core::WriterIdentity::from_key_id(1),
+            source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: T0,
             extractor_id: ExtractorId::default(),

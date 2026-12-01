@@ -1196,7 +1196,7 @@ mod tests {
         let mut entries = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         entries.push(EvidenceEntry {
             memory_id: id,
-            writer: brain_core::WriterIdentity::from_key_id(1),
+            source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: brain_core::ExtractorId::from(0),
@@ -1957,7 +1957,7 @@ mod tests {
         let employer1 = make_entity(&mut db, "acme");
         let employer2 = make_entity(&mut db, "globex");
         let pred = intern_fact_entity_pred_with_stateful(&mut db, "works_at", true);
-        let own = brain_core::WriterChannel::delegated(9, SubjectRef::Entity(subj));
+        let own = brain_core::WriterChannel::delegated(9, 9, SubjectRef::Entity(subj));
 
         let mut f1 = fresh_fact(subj, pred, employer1);
         f1.writer = own;
@@ -2549,7 +2549,7 @@ mod tests {
         f.evidence = EvidenceRef::Inline(Box::new({
             let entry = EvidenceEntry::from_parts(
                 mem,
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 0.8,
                 1_700_000_000_000_000_000,
                 brain_core::ExtractorId::from(0),
@@ -2694,7 +2694,7 @@ mod tests {
             .map(|i| {
                 EvidenceEntry::from_parts(
                     MemoryId::pack((i as u16).into(), SessionId::DEFAULT.into(), 0),
-                    brain_core::WriterIdentity::from_key_id(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     0.7,
                     1_700_000_000_000_000_000,
                     brain_core::ExtractorId::from(0),
@@ -2758,7 +2758,7 @@ mod tests {
         let entry = |writer_key: u64, conf: f32| {
             EvidenceEntry::from_parts(
                 MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-                brain_core::WriterIdentity::from_key_id(writer_key),
+                brain_core::SourceGroup::from_group_id(writer_key),
                 conf,
                 1_700_000_000_000_000_000,
                 brain_core::ExtractorId::from(0),
@@ -2810,7 +2810,7 @@ mod tests {
         s.confidence = 0.42;
         let entry_zero = EvidenceEntry {
             memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            writer: brain_core::WriterIdentity::from_key_id(1),
+            source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
             extractor_id: brain_core::ExtractorId::from(0),

@@ -220,7 +220,7 @@ fn create_fact(
         &wtxn,
         scope(),
         evidence.to_vec(),
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         EV_CONF,
         NOW,
         ExtractorId::from(0),

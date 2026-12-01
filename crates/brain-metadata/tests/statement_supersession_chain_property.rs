@@ -135,7 +135,7 @@ fn create_value_stmt(
         StatementObject::Value(StatementValue::Text(text.into())),
         Polarity::Affirmed,
         TrustTier::Observed,
-        WriterChannel::delegated(9, SubjectRef::Entity(subject)),
+        WriterChannel::delegated(9, 9, SubjectRef::Entity(subject)),
         0.9,
         EvidenceRef::default(),
         ExtractorId::from(0),

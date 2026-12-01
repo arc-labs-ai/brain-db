@@ -1491,7 +1491,7 @@ mod tests {
             confidence: 0.9,
             evidence: EvidenceRefPhase::Inline(vec![EvidenceEntry::from_parts(
                 memory,
-                brain_core::WriterIdentity::from_key_id(1),
+                brain_core::SourceGroup::from_group_id(1),
                 0.9,
                 1_700_000_000_000,
                 ExtractorId::default(),

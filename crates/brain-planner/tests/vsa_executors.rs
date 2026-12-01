@@ -121,7 +121,7 @@ fn make_test_statement(
     );
     let entry = EvidenceEntry::from_parts(
         evidence_memory,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         0.9,
         1_700_000_000_000_000_000,
         ExtractorId::from(0),

@@ -44,7 +44,7 @@ fn memory(n: u128) -> MemoryId {
 fn evidence(mem: MemoryId) -> EvidenceRef {
     let entry = EvidenceEntry::from_parts(
         mem,
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         0.9,
         NOW,
         ExtractorId::from(0),

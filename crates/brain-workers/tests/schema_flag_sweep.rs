@@ -172,7 +172,7 @@ fn write_statement(
         predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW).unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
         seed_evidence_memory(&wtxn),
-        brain_core::WriterIdentity::from_key_id(1),
+        brain_core::SourceGroup::from_group_id(1),
         1.0,
         0,
         ExtractorId::default(),

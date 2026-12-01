@@ -152,7 +152,7 @@ fn statement_for(
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
             memory,
-            brain_core::WriterIdentity::from_key_id(1),
+            brain_core::SourceGroup::from_group_id(1),
             1.0,
             0,
             ExtractorId::default(),

@@ -318,17 +318,17 @@ pub mod tombstone_reason {
 /// Mirrors `brain_core::EvidenceEntry`; uses `confidence_milli`
 /// (u16) so the rkyv-archived shape is fixed-width and cache-friendly.
 ///
-/// `writer_key_id` is the first half of the `(writer, source)` key evidence is
-/// kept under, so it is stored per entry and not per statement: the statement
-/// row's own `writer_key_id` names whoever wrote the claim, while an entry's
-/// names whoever cited that memory, and a re-assertion by a second writer is
-/// exactly the case where those two differ.
+/// The statement row's `writer_key_id` identifies the full writer, including
+/// the delegated subject. Each entry's `source_group_id` identifies the citing
+/// credential without that subject. Evidence from two end users under one
+/// principal therefore shares a group even though their claims have different
+/// writers.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EvidenceEntryRow {
     pub memory_id_bytes: [u8; 16],
     /// The source that cited this memory. Half the key, so a row has no form
     /// in which it is absent.
-    pub writer_key_id: u64,
+    pub source_group_id: u64,
     pub confidence_milli: u16,
     pub timestamp_unix_nanos: u64,
     pub extractor_id: u32,
@@ -339,7 +339,7 @@ impl EvidenceEntryRow {
     pub fn from_entry(e: &EvidenceEntry) -> Self {
         Self {
             memory_id_bytes: e.memory_id.to_be_bytes(),
-            writer_key_id: e.writer.key_id(),
+            source_group_id: e.source_group.group_id(),
             confidence_milli: e.confidence_milli,
             timestamp_unix_nanos: e.timestamp_unix_nanos,
             extractor_id: e.extractor_id.raw(),
@@ -350,7 +350,7 @@ impl EvidenceEntryRow {
     pub fn to_entry(&self) -> EvidenceEntry {
         EvidenceEntry {
             memory_id: MemoryId::from_be_bytes(self.memory_id_bytes),
-            writer: brain_core::WriterIdentity::from_key_id(self.writer_key_id),
+            source_group: brain_core::SourceGroup::from_group_id(self.source_group_id),
             confidence_milli: self.confidence_milli,
             timestamp_unix_nanos: self.timestamp_unix_nanos,
             extractor_id: ExtractorId::from(self.extractor_id),
@@ -762,14 +762,14 @@ impl_redb_rkyv_value!(StatementMetadata, "brain_metadata::StatementMetadata");
 /// `INLINE_EVIDENCE_CAP = 8` inline budget. Five parallel vectors —
 /// index `i` across all five is one `EvidenceEntry`.
 ///
-/// `writer_key_ids[i]` with `memory_ids[i]` is the `(writer, source)` key
-/// entry `i` is kept under, so an overflow row distinguishes two writers
-/// citing one memory exactly as the inline buffer does.
+/// `source_group_ids[i]` with `memory_ids[i]` is entry `i`'s corroboration key.
+/// Independent credentials citing one memory remain distinct in overflow just
+/// as they do in the inline buffer.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct EvidenceOverflow {
     pub overflow_id_bytes: [u8; 16],
     pub memory_ids: Vec<[u8; 16]>,
-    pub writer_key_ids: Vec<u64>,
+    pub source_group_ids: Vec<u64>,
     pub extractor_ids: Vec<u32>,
     pub confidences_milli: Vec<u16>,
     pub timestamps_unix_nanos: Vec<u64>,
@@ -779,7 +779,7 @@ pub struct EvidenceOverflow {
 impl EvidenceOverflow {
     /// Build an overflow row from a slice of brain-core
     /// `EvidenceEntry` values. The five parallel vectors line up:
-    /// `memory_ids[i]`, `writer_key_ids[i]`, `confidences_milli[i]`,
+    /// `memory_ids[i]`, `source_group_ids[i]`, `confidences_milli[i]`,
     /// `timestamps[i]`, `extractor_ids[i]` together describe entry `i`.
     #[must_use]
     pub fn from_entries(
@@ -789,13 +789,13 @@ impl EvidenceOverflow {
     ) -> Self {
         let n = entries.len();
         let mut memory_ids = Vec::with_capacity(n);
-        let mut writer_key_ids = Vec::with_capacity(n);
+        let mut source_group_ids = Vec::with_capacity(n);
         let mut extractor_ids = Vec::with_capacity(n);
         let mut confidences_milli = Vec::with_capacity(n);
         let mut timestamps_unix_nanos = Vec::with_capacity(n);
         for e in entries {
             memory_ids.push(e.memory_id.to_be_bytes());
-            writer_key_ids.push(e.writer.key_id());
+            source_group_ids.push(e.source_group.group_id());
             extractor_ids.push(e.extractor_id.raw());
             confidences_milli.push(e.confidence_milli);
             timestamps_unix_nanos.push(e.timestamp_unix_nanos);
@@ -803,7 +803,7 @@ impl EvidenceOverflow {
         Self {
             overflow_id_bytes: overflow_id.to_bytes(),
             memory_ids,
-            writer_key_ids,
+            source_group_ids,
             extractor_ids,
             confidences_milli,
             timestamps_unix_nanos,
@@ -824,14 +824,14 @@ impl EvidenceOverflow {
         let n = self
             .memory_ids
             .len()
-            .min(self.writer_key_ids.len())
+            .min(self.source_group_ids.len())
             .min(self.extractor_ids.len())
             .min(self.confidences_milli.len())
             .min(self.timestamps_unix_nanos.len());
         (0..n)
             .map(|i| EvidenceEntry {
                 memory_id: MemoryId::from_be_bytes(self.memory_ids[i]),
-                writer: brain_core::WriterIdentity::from_key_id(self.writer_key_ids[i]),
+                source_group: brain_core::SourceGroup::from_group_id(self.source_group_ids[i]),
                 confidence_milli: self.confidences_milli[i],
                 timestamp_unix_nanos: self.timestamps_unix_nanos[i],
                 extractor_id: ExtractorId::from(self.extractor_ids[i]),
@@ -987,11 +987,13 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
 
     let subject = subject_from_bytes(m.subject_entity_bytes, m.subject_kind)?;
 
-    // A delegated write names the subject it was made for; a first-party
-    // write names nobody. An `acts_as` whose kind byte does not decode is
-    // refused rather than read as a delegation for an invented subject.
+    // Stored channels supply writer provenance to the ladder. Corroboration
+    // groups belong to the evidence entries; new citations require the live
+    // authenticated channel. The row carries no credential group for its writer.
+    // An undecodable delegated subject refuses the row.
     let writer = match m.writer_acts_as {
         Some(bytes) => brain_core::WriterChannel::delegated(
+            m.writer_key_id,
             m.writer_key_id,
             subject_from_bytes(bytes, m.writer_acts_as_kind)?,
         ),
@@ -1057,10 +1059,8 @@ mod tests {
     fn sample_evidence_entry(byte: u8, confidence_milli: u16) -> EvidenceEntry {
         EvidenceEntry {
             memory_id: MemoryId::pack((byte as u16).into(), SessionId::DEFAULT.into(), 0),
-            // A distinct writer per sample, so a round trip that lost or
-            // transposed the column shows up as a changed entry rather than
-            // agreeing with itself on a shared default.
-            writer: brain_core::WriterIdentity::from_key_id(u64::from(byte) + 100),
+            // Each entry carries a distinct corroborating credential group.
+            source_group: brain_core::SourceGroup::from_group_id(u64::from(byte) + 100),
             confidence_milli,
             timestamp_unix_nanos: 1_700_000_000_000_000_000,
             extractor_id: ExtractorId::from(0),
@@ -1096,8 +1096,9 @@ mod tests {
         let channels = [
             brain_core::WriterChannel::first_party(0),
             brain_core::WriterChannel::first_party(7),
-            brain_core::WriterChannel::delegated(9, subject),
+            brain_core::WriterChannel::delegated(3, 9, subject),
             brain_core::WriterChannel::delegated(
+                3,
                 9,
                 SubjectRef::Memory(MemoryId::pack(3, SessionId::DEFAULT.into(), 0)),
             ),
@@ -1130,7 +1131,8 @@ mod tests {
                         .expect("a row this crate wrote must decode");
                     assert_eq!(back.polarity, polarity);
                     assert_eq!(back.tier, tier);
-                    assert_eq!(back.writer, writer);
+                    assert_eq!(back.writer.identity(), writer.identity());
+                    assert_eq!(back.writer.acts_as, writer.acts_as);
                 }
             }
         }
@@ -1186,7 +1188,7 @@ mod tests {
             StatementObject::Value(StatementValue::Text("blue".into())),
             brain_core::Polarity::Affirmed,
             brain_core::TrustTier::Observed,
-            brain_core::WriterChannel::delegated(9, SubjectRef::Entity(EntityId::new())),
+            brain_core::WriterChannel::delegated(9, 9, SubjectRef::Entity(EntityId::new())),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),

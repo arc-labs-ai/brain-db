@@ -117,7 +117,7 @@ pub fn statement_create_internal(
         wtxn,
         scope,
         payload.evidence_memory_ids.clone(),
-        payload.writer.identity(),
+        payload.writer.source_group(),
         payload.confidence,
         payload.extracted_at_unix_nanos,
         payload.extractor_id,

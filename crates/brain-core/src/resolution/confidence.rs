@@ -140,7 +140,7 @@ mod tests {
     fn evi(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            crate::WriterIdentity::from_key_id(1),
+            crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,
             ExtractorId::from(0),
@@ -246,7 +246,7 @@ mod proptests {
         (0.0f32..=1.0f32, 0u64..2_000_000_000_000_000_000u64).prop_map(|(c, ts)| {
             EvidenceEntry::from_parts(
                 MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-                crate::WriterIdentity::from_key_id(1),
+                crate::SourceGroup::from_group_id(1),
                 c,
                 ts,
                 ExtractorId::from(0),
@@ -257,7 +257,7 @@ mod proptests {
     fn evi_at(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
             MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            crate::WriterIdentity::from_key_id(1),
+            crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,
             ExtractorId::from(0),

@@ -338,9 +338,23 @@ mod tests {
     #[test]
     fn a_delegated_channel_is_own_only_for_its_own_subject() {
         let (a, b) = (subj(1), subj(2));
-        let w = WriterChannel::delegated(7, a);
+        let w = WriterChannel::delegated(7, 8, a);
         assert!(w.is_own_channel_for(&a));
         assert!(!w.is_own_channel_for(&b));
+    }
+
+    #[test]
+    fn a_first_party_channel_is_its_own_source_group() {
+        let w = WriterChannel::first_party(7);
+        assert_eq!(w.identity().key_id(), w.source_group().group_id());
+    }
+
+    #[test]
+    fn two_delegated_writers_share_the_credentials_source_group() {
+        let alice = WriterChannel::delegated(7, 70, subj(1));
+        let bob = WriterChannel::delegated(7, 71, subj(2));
+        assert_ne!(alice.identity(), bob.identity());
+        assert_eq!(alice.source_group(), bob.source_group());
     }
 
     #[test]
