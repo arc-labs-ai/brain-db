@@ -1816,6 +1816,215 @@ fn a_row_without_a_stored_vector_declines_the_lane() {
     assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
 }
 
+/// Plant a subject-owned vector and the membership entry the erasure sweep reads.
+fn plant_subject_memory(metadata: &MetadataDb, slot: u64, space: SpaceId) -> MemoryId {
+    use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+    use redb::ReadableTable;
+
+    let id = plant_row_only(metadata, slot, space, slot);
+    let wtxn = metadata.write_txn().unwrap();
+    {
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row.subject_bytes = Some(FIXTURE_SUBJECT.to_bytes());
+        table.insert(id.to_be_bytes(), row).unwrap();
+    }
+    brain_metadata::tables::memory::memory_scope_index_put(
+        &wtxn,
+        ns(),
+        space.into(),
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    plant_vector(&wtxn, id, &graded(0));
+    wtxn.commit().unwrap();
+    id
+}
+
+fn erase_fixture_subject(metadata: &MetadataDb, space: SpaceId) {
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+
+    let mut keys = fixture_entity_keys();
+    assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+    let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::subject_erase_phase1_live_store(
+        &wtxn,
+        metadata.aids(),
+        &keys,
+        brain_metadata::RowScope::from_bytes(ns(), space.into()),
+        FIXTURE_SUBJECT,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+}
+
+#[test]
+fn erased_vectors_count_as_covered_and_leave_the_warm_cursor_complete() {
+    // Both sides of the catch-up limit must keep serving the space's own graph.
+    for erased_count in [1, 4, 5, 6] {
+        let (_dir, stores, metadata) = fresh_metadata();
+        let space = SpaceId::new();
+        for slot in 1..=erased_count {
+            plant_subject_memory(&metadata, slot, space);
+        }
+        let live: Vec<_> = (20..26)
+            .map(|slot| plant_space_memory(&metadata, slot, space, slot, graded(1), false))
+            .collect();
+        erase_fixture_subject(&metadata, space);
+        register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+        let retriever = build_retriever_for_query(stores, graded(1));
+        let config = space_config(space);
+
+        assert!(retrieve_space(&retriever, &config, graded(1)).is_empty());
+        assert_eq!(warm(&retriever), live.len());
+        let cursor = {
+            let cache = retriever.space_graphs.read();
+            let graph = &cache.graphs[&(ns(), space.into())];
+            assert!(graph.warm_complete);
+            graph.warm_cursor.clone()
+        };
+        for _ in 0..3 {
+            let found = ids(&retrieve_space(&retriever, &config, graded(1)));
+            assert_eq!(found.len(), live.len());
+            assert!(live.iter().all(|id| found.contains(id)));
+            let cache = retriever.space_graphs.read();
+            let graph = &cache.graphs[&(ns(), space.into())];
+            assert_eq!(graph.index.len(), live.len());
+            assert!(
+                graph.warm_complete,
+                "covered erased rows must not request a build"
+            );
+            assert_eq!(
+                graph.warm_cursor, cursor,
+                "coverage must not reset the warm cursor"
+            );
+        }
+        assert_eq!(warm(&retriever), 0);
+    }
+}
+
+#[test]
+fn a_temporarily_unreadable_vector_leaves_coverage_missing_until_its_row_returns() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let live = plant_space_memory(&metadata, 1, space, 1, graded(1), false);
+    let retry = plant_space_memory(&metadata, 2, space, 2, graded(0), false);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    // Keep the ciphertext and timeline but temporarily remove its keying row.
+    let wtxn = metadata.write_txn().unwrap();
+    let row = wtxn
+        .open_table(MEMORIES_TABLE)
+        .unwrap()
+        .remove(retry.to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    wtxn.commit().unwrap();
+    {
+        let rtxn = metadata.read_txn().unwrap();
+        let reader = brain_metadata::VectorReader::open(
+            &rtxn,
+            metadata.subject_keys(),
+            brain_metadata::RowScope::from_bytes(ns(), space.into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.get(retry),
+            Err(brain_metadata::tables::memory_payload::MemoryPayloadError::NoRow),
+        ));
+    }
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+    assert!(retrieve_space(&retriever, &config, graded(0)).is_empty());
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(1));
+    assert_eq!(warm(&retriever), 0);
+    {
+        let cache = retriever.space_graphs.read();
+        assert!(!cache.graphs[&(ns(), space.into())].warm_complete);
+    }
+
+    let wtxn = metadata.write_txn().unwrap();
+    wtxn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(retry.to_be_bytes(), row)
+        .unwrap();
+    wtxn.commit().unwrap();
+    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
+    assert_eq!(found.first(), Some(&retry));
+    assert!(found.contains(&live));
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
+}
+
+#[test]
+fn storage_errors_are_retryable_and_never_payload_open_refusals() {
+    use brain_metadata::tables::memory_payload::MemoryPayloadError;
+
+    assert!(!super::vector_will_not_open(&MemoryPayloadError::Storage(
+        "transient read failure".into(),
+    )));
+    assert!(!super::vector_will_not_open(&MemoryPayloadError::NoRow));
+    assert!(super::vector_will_not_open(
+        &MemoryPayloadError::SubjectUnnamed
+    ));
+    assert!(super::vector_will_not_open(
+        &MemoryPayloadError::NoSubjectKey
+    ));
+    assert!(super::vector_will_not_open(&MemoryPayloadError::Unreadable));
+}
+
+#[test]
+fn dropping_an_erased_spaces_graph_rebuilds_only_readable_vectors() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let erased = plant_subject_memory(&metadata, 1, space);
+    let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+    assert_eq!(
+        ids(&retrieve_space(&retriever, &config, graded(0)))[0],
+        erased
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
+
+    erase_fixture_subject(&metadata, space);
+    // A clone shares the cache, as the shard's erasure handle does.
+    assert!(!retriever.drop_space_graph(ns() + 1, space.into()));
+    assert!(!retriever.drop_space_graph(ns(), SpaceId::new().into()));
+    assert!(retriever.clone().drop_space_graph(ns(), space.into()));
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+    assert_eq!(
+        ids(&retrieve_space(&retriever, &config, graded(0))),
+        vec![live]
+    );
+    let cache = retriever.space_graphs.read();
+    let graph = &cache.graphs[&(ns(), space.into())];
+    assert_eq!(graph.index.len(), 1);
+    assert!(!graph.index.contains(erased));
+}
+
+#[test]
+fn erasure_in_a_small_space_has_no_cached_graph_to_drop() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    plant_subject_memory(&metadata, 1, space);
+    let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
+    register_space(&metadata, space, 2);
+    let retriever = build_retriever_for_query(stores, graded(0));
+    let config = space_config(space);
+    retrieve_space(&retriever, &config, graded(0));
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+
+    erase_fixture_subject(&metadata, space);
+    assert!(!retriever.drop_space_graph(ns(), space.into()));
+    assert!(!retriever.drop_space_graph(ns(), space.into()));
+    assert_eq!(
+        ids(&retrieve_space(&retriever, &config, graded(0))),
+        vec![live]
+    );
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+}
+
 // ---------------------------------------------------------------------------
 // vector_for — resolve the stored embedding by id instead of re-embedding on
 // the read hot path. The entity-graph walk calls this per candidate; a

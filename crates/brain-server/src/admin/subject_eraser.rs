@@ -158,7 +158,9 @@ impl SubjectEraser for StoreSubjectEraser {
             Phase1Error::LegalHold(hold) => EraseError::Held(hold),
             other => failed("phase 1", other),
         })?;
-        store.shard.evict_erased_subject_indexes(&report.live_store);
+        store
+            .shard
+            .evict_erased_subject_indexes(store.id.raw(), space, &report.live_store);
         Ok(report)
     }
 
@@ -186,7 +188,9 @@ impl SubjectEraser for StoreSubjectEraser {
         )
         .map_err(|e| failed("live-store sweep", e))?;
         wtxn.commit().map_err(|e| failed("live-store commit", e))?;
-        store.shard.evict_erased_subject_indexes(&report);
+        store
+            .shard
+            .evict_erased_subject_indexes(store.id.raw(), space, &report);
         Ok(report)
     }
 

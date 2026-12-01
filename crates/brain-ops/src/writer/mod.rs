@@ -609,6 +609,10 @@ pub struct ErasureIndexEviction {
     pub hype_memories_tombstoned: usize,
     /// Orphaned entities hidden from entity search.
     pub entities_tombstoned: usize,
+    /// Per-space graph entries dropped, releasing their copies of the vectors.
+    pub space_graphs_dropped: usize,
+    /// Space graph caches whose retriever handle was unavailable.
+    pub unavailable_space_graphs: usize,
     /// Requested nodes absent from their index, including optional HyPE points.
     pub absent_nodes: usize,
     /// Requested nodes whose index handle was unavailable.
@@ -897,10 +901,13 @@ impl RealWriterHandle {
     /// Hide erased memories and only orphaned entities from live vector search.
     /// Shared entities with surviving mentions must not be passed here.
     ///
-    /// Tombstones hide search hits; resident plaintext f32 vectors and index
-    /// snapshots retain the vectors until a rebuild. Erasure carries no statement
-    /// ids, so statement-question points remain. The per-space graph cache has no
-    /// removal API and retains its vectors.
+    /// Shared HNSW tombstones hide search hits; its resident plaintext f32 vectors
+    /// and index snapshots retain the vectors until a rebuild. Statement-question
+    /// points remain because erasure leaves every statement standing: it removes
+    /// no evidence, so a statement citing an erased memory keeps its evidence list and stays
+    /// current. Hiding one would make a live claim unreachable through the
+    /// question bridge while the row store still serves it. The shard separately
+    /// drops the erased space's cached graph, if it has one.
     /// Failures are logged and counted: key destruction is already complete.
     pub fn evict_erased_subject_indexes(
         &self,

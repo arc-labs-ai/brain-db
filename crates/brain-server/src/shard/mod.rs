@@ -86,6 +86,9 @@ use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{IndexParams, PendingEntry, SharedHnsw};
 use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
+use brain_metadata::tables::shard_model::{
+    decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
+};
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
@@ -1067,6 +1070,14 @@ pub enum ShardError {
     #[error("failed to bind the shard's embedding model: {0}")]
     EmbeddingModelBind(#[from] brain_storage::arena::ArenaBindError),
 
+    /// The durable vector model conflicts with the model offered at boot.
+    #[error("shard embedding model conflict: {0}")]
+    EmbeddingModelConflict(#[from] brain_metadata::tables::shard_model::ModelBindError),
+
+    /// The model binding must be readable and durable before serving vectors.
+    #[error("shard embedding model metadata failed: {0}")]
+    EmbeddingModelStore(#[from] redb::Error),
+
     #[error("failed to create shard directory at {path}: {source}")]
     DirCreate {
         path: PathBuf,
@@ -1179,6 +1190,12 @@ pub struct ShardHandle {
     pub(crate) namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
     /// Erasure reaches the live writer without extending its shard lifetime.
     erasure_writer: Arc<std::sync::OnceLock<std::sync::Weak<RealWriterHandle>>>,
+    /// Erasure drops a resident space graph without extending the retriever's lifetime.
+    erasure_retriever: Arc<
+        std::sync::OnceLock<
+            std::sync::Weak<brain_ops::index::semantic_retriever::BrainSemanticRetriever>,
+        >,
+    >,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
     /// Cross-shard event-feed. The shard's
@@ -1251,6 +1268,7 @@ impl ShardHandle {
         Self {
             namespace_stores: None,
             erasure_writer: Arc::new(std::sync::OnceLock::new()),
+            erasure_retriever: Arc::new(std::sync::OnceLock::new()),
             shard_id,
             tx,
             events: events_rx,
@@ -1274,26 +1292,53 @@ impl ShardHandle {
         self.shard_id
     }
 
-    /// Synchronously hide phase 1's memories and orphaned entities before receipting.
+    /// Hide phase 1's memories and orphaned entities before receipting, and
+    /// drop the space's cached graph if resident. Only spaces over the scan cap
+    /// (live rows plus unreclaimed tombstones) acquire graphs; typically this
+    /// cache removal is a no-op. Shared HNSW and snapshot vectors remain until
+    /// a rebuild. Unavailable handles are logged and counted, never returned
+    /// as erasure failures after key destruction.
     pub(crate) fn evict_erased_subject_indexes(
         &self,
+        namespace_id: u32,
+        space: [u8; 16],
         report: &brain_metadata::LiveStoreReport,
     ) -> brain_ops::writer::ErasureIndexEviction {
-        if let Some(writer) = self.erasure_writer.get().and_then(std::sync::Weak::upgrade) {
-            return writer.evict_erased_subject_indexes(
-                &report.affected_memory_ids,
-                &report.entity.orphaned,
+        let mut eviction = if let Some(writer) =
+            self.erasure_writer.get().and_then(std::sync::Weak::upgrade)
+        {
+            writer
+                .evict_erased_subject_indexes(&report.affected_memory_ids, &report.entity.orphaned)
+        } else {
+            let eviction = brain_ops::writer::ErasureIndexEviction {
+                unavailable_nodes: report.affected_memory_ids.len() * 2
+                    + report.entity.orphaned.len(),
+                ..Default::default()
+            };
+            warn!(
+                shard_id = self.shard_id,
+                ?eviction,
+                "erasure index writer unavailable after key destruction",
+            );
+            eviction
+        };
+        if let Some(retriever) = self
+            .erasure_retriever
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            eviction.space_graphs_dropped =
+                usize::from(retriever.drop_space_graph(namespace_id, space));
+        } else {
+            eviction.unavailable_space_graphs += 1;
+            warn!(
+                shard_id = self.shard_id,
+                namespace_id,
+                ?space,
+                ?eviction,
+                "erasure space graph retriever unavailable after key destruction",
             );
         }
-        let eviction = brain_ops::writer::ErasureIndexEviction {
-            unavailable_nodes: report.affected_memory_ids.len() * 2 + report.entity.orphaned.len(),
-            ..Default::default()
-        };
-        warn!(
-            shard_id = self.shard_id,
-            ?eviction,
-            "erasure index writer unavailable after key destruction",
-        );
         eviction
     }
 
@@ -3472,38 +3517,6 @@ pub fn spawn_shard(
         "arena opened"
     );
 
-    // ---- 3b. The shard's embedding model ----------------------------------
-    //
-    // A shard's vectors come from one embedding model; vectors from two
-    // models are not comparable. An empty arena is bound to the model
-    // this process loaded, a populated one keeps the model its vectors
-    // came from, and the writer and the retriever are both seeded with
-    // whichever that is.
-    //
-    // When the loaded model is not the one the arena holds, the shard
-    // still serves reads, lexical recall and the graph lanes; every
-    // vector-bearing write and every semantic query is refused, naming
-    // the mismatch. The operator restores the original model directory
-    // or re-ingests into a fresh data set.
-    let loaded_model_fp = cfg.dispatcher.fingerprint();
-    let embedding_model_fp_active = arena.bind_embedding_model(loaded_model_fp)?;
-    match embedding_model_fp_active {
-        Some(fp) if fp == loaded_model_fp => {
-            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
-        }
-        Some(fp) => {
-            error!(
-                shard_id,
-                arena_embedding_model_fp = ?fp,
-                loaded_embedding_model_fp = ?loaded_model_fp,
-                "loaded embedding model is not the one this shard's vectors came from; every \
-                 vector-bearing write and every semantic query will be refused until the \
-                 original model is restored or the data set is re-ingested"
-            );
-        }
-        None => {}
-    }
-
     // ---- 4. MetadataDb open + the namespace-store resolver ----------------
     //
     // The shard store holds what is never split by namespace: the namespace
@@ -3520,6 +3533,54 @@ pub fn spawn_shard(
     // could carry.
     let metadata_path = paths.metadata_db();
     let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&metadata_path)?);
+
+    // The durable binding owns the vector space even when the arena is lost.
+    // A surviving arena establishes an absent binding with its original model.
+    // A blank arena offered another model is refused before it can be bound.
+    let loaded_model_fp = cfg.dispatcher.fingerprint();
+    let embedding_model_fp_active = {
+        let wtxn = metadata.write_txn().map_err(redb::Error::from)?;
+        let bound = {
+            let mut table = wtxn
+                .open_table(SHARD_MODEL_TABLE)
+                .map_err(redb::Error::from)?;
+            let current = read_binding(&table).map_err(redb::Error::from)?;
+            // Zero-fingerprint dispatchers do not establish a model binding.
+            if loaded_model_fp != NO_MODEL {
+                let offered = arena.embedding_model_fp_active().unwrap_or(loaded_model_fp);
+                if let Some(fp) = decide_bind(current, offered)? {
+                    persist_binding(&mut table, fp).map_err(redb::Error::from)?;
+                }
+            }
+            read_binding(&table).map_err(redb::Error::from)?
+        };
+        wtxn.commit().map_err(redb::Error::from)?;
+        match bound {
+            BoundModel::Bound(fp) => Some(fp),
+            BoundModel::Unbound => None,
+        }
+    };
+    if loaded_model_fp != NO_MODEL {
+        if let Some(fp) = embedding_model_fp_active {
+            arena.bind_embedding_model(fp)?;
+        }
+    }
+    match embedding_model_fp_active {
+        Some(fp) if fp == loaded_model_fp => {
+            info!(shard_id, embedding_model_fp = ?fp, "shard embedding model");
+        }
+        Some(fp) => {
+            error!(
+                shard_id,
+                stored_embedding_model_fp = ?fp,
+                loaded_embedding_model_fp = ?loaded_model_fp,
+                "loaded embedding model is not the one this shard's vectors came from; every \
+                 vector-bearing write and every semantic query will be refused until the \
+                 original model is restored or the data set is re-ingested"
+            );
+        }
+        None => {}
+    }
 
     // Namespace→store resolution, keyed once here and shared by WAL recovery,
     // the writer, the executor, the lexical rebuild and every derived-index
@@ -3808,6 +3869,8 @@ pub fn spawn_shard(
     let writer_metrics_for_closure = writer_metrics_for_handle.clone();
     let erasure_writer = Arc::new(std::sync::OnceLock::new());
     let erasure_writer_for_closure = erasure_writer.clone();
+    let erasure_retriever = Arc::new(std::sync::OnceLock::new());
+    let erasure_retriever_for_closure = erasure_retriever.clone();
     // Clone the process-wide dispatcher Arc into the executor closure.
     // The CachingDispatcher built once at startup is shared across every
     // shard, so one cue cache and one bound vector space serve them all no
@@ -3931,14 +3994,17 @@ pub fn spawn_shard(
                 )
                 .with_hype_index(hype_hnsw_for_shard.clone())
                 .with_statement_question_index(statement_question_hnsw_for_shard.clone());
-            // A cue embedded by any model other than the one the indexes
-            // hold is refused before any index is read.
+            // A cue embedded by any model other than the redb binding
+            // is refused before any index is read.
             let semantic_retriever_concrete = match embedding_model_fp_active {
                 Some(fp) => semantic_retriever_concrete.with_active_model_fp(fp),
                 None => semantic_retriever_concrete,
             };
+            let semantic_retriever_concrete = Arc::new(semantic_retriever_concrete);
+            let erasure_retriever_weak = Arc::downgrade(&semantic_retriever_concrete);
+            let _ = erasure_retriever_for_closure.set(erasure_retriever_weak);
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
-                Arc::new(semantic_retriever_concrete);
+                semantic_retriever_concrete;
             // Per-shard graph retriever. Reads the entity / relation /
             // statement redb tables of the namespace the request carries,
             // resolved per walk from the store set rather than from one
@@ -4356,7 +4422,7 @@ pub fn spawn_shard(
                      start: a shard that issues slots a live memory already holds overwrites it."
                 )
             });
-            // Bind the writer to the model the arena holds, so a
+            // Bind the writer to the model committed in redb, so a
             // vector-bearing write carrying any other fingerprint is
             // refused before the WAL append.
             if let Some(fp) = embedding_model_fp_active {
@@ -5437,6 +5503,7 @@ pub fn spawn_shard(
     let handle = ShardHandle {
         namespace_stores: Some(stores),
         erasure_writer,
+        erasure_retriever,
         shard_id,
         tx,
         events: events_rx,
@@ -6502,11 +6569,101 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn erasure_drops_the_space_graph_and_the_next_query_recreates_it() {
+        use brain_core::{NamespaceId, SpaceId};
+        use brain_index::{
+            SemanticFilters, SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever,
+            SemanticRetrieverConfig, SemanticScope, SpaceVectorSource,
+        };
+        use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+        use brain_ops::index::semantic_retriever::{BrainSemanticRetriever, SPACE_BRUTEFORCE_MAX};
+        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+
+        struct NoVectors;
+        impl SpaceVectorSource for NoVectors {
+            fn vector_at(&self, _slot: u64, _version: u32) -> Option<[f32; VECTOR_DIM]> {
+                None
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let shared = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
+        let stores = NamespaceStores::new(shared, dir.path().to_path_buf())
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let store = stores.get(namespace).unwrap();
+        let set_count = |count| {
+            let wtxn = store.write_txn().unwrap();
+            let mut meta = SpaceMetadata::new(0, String::new(), None);
+            meta.memory_count = count;
+            wtxn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(&space_key(namespace.raw(), space.into()), &meta)
+                .unwrap();
+            wtxn.commit().unwrap();
+        };
+        set_count(SPACE_BRUTEFORCE_MAX + 1);
+        let (memory, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let retriever = Arc::new(BrainSemanticRetriever::new(
+            stub_dispatcher(),
+            memory,
+            None,
+            stores,
+        ));
+        let (tx, _rx) = flume::unbounded();
+        let handle = ShardHandle::new_for_test(0, tx);
+        assert!(handle
+            .erasure_retriever
+            .set(Arc::downgrade(&retriever))
+            .is_ok());
+        let retriever_for_ops: Arc<dyn SemanticRetriever> = retriever.clone();
+        let config = SemanticRetrieverConfig {
+            filters: SemanticFiltersConfigSlot(SemanticFilters {
+                namespace_id: namespace.raw(),
+                space_ids: vec![space],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let query = || {
+            let mut vector = [0.0; VECTOR_DIM];
+            vector[0] = 1.0;
+            retriever_for_ops
+                .retrieve(
+                    &SemanticQuery::Vector(Box::new(vector)),
+                    SemanticScope::Memory,
+                    &config,
+                    Some(&NoVectors),
+                )
+                .unwrap();
+        };
+        let report = brain_metadata::LiveStoreReport::default();
+        query();
+        // Cache removal proceeds even if the index writer is unavailable.
+        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
+        assert_eq!(eviction.space_graphs_dropped, 1);
+        assert_eq!(eviction.unavailable_space_graphs, 0);
+        assert!(!retriever.drop_space_graph(namespace.raw(), space.into()));
+        query();
+        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
+        assert_eq!(eviction.space_graphs_dropped, 1);
+
+        set_count(1);
+        query();
+        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
+        assert_eq!(eviction.space_graphs_dropped, 0);
+        assert_eq!(eviction.unavailable_space_graphs, 0);
+    }
+
     /// File-local stub: substrate tests don't exercise embedding quality
     /// and must not reach a billed endpoint per `cargo test` invocation.
     /// Production paths go through the `CachingDispatcher` over the
     /// configured endpoint, built once at startup.
-    struct TestStubDispatcher;
+    struct TestStubDispatcher {
+        fingerprint: [u8; 16],
+    }
     impl Dispatcher for TestStubDispatcher {
         fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
             Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
@@ -6518,12 +6675,141 @@ mod tests {
             ""
         }
         fn fingerprint(&self) -> [u8; 16] {
-            [0; 16]
+            self.fingerprint
         }
     }
 
     fn stub_dispatcher() -> Arc<dyn Dispatcher> {
-        Arc::new(TestStubDispatcher)
+        Arc::new(TestStubDispatcher {
+            fingerprint: NO_MODEL,
+        })
+    }
+
+    async fn encode_with_model_and_stop(dir: &Path, fingerprint: [u8; 16], text: &str) {
+        use brain_ops::DispatchOutcome;
+        use brain_protocol::envelope::request::{EncodeRequest, SpaceCreateRequest};
+        use brain_protocol::envelope::response::ResponseBody;
+
+        let mut cfg = stub_spawn_config(dir);
+        cfg.dispatcher = Arc::new(TestStubDispatcher { fingerprint });
+        let (handle, joiner) = spawn_shard(0, cfg).expect("spawn with offered model");
+        let mut caller = brain_ops::RequestCaller::for_tests();
+        caller.namespace = "shard-model-tests".into();
+        let created = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: *uuid::Uuid::now_v7().as_bytes(),
+                    act_as: None,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .expect("provision space");
+        assert!(matches!(
+            created,
+            DispatchOutcome::Single(ResponseBody::SpaceCreate(_)),
+        ));
+        let encoded = handle
+            .dispatch_op(
+                RequestBody::Encode(EncodeRequest {
+                    text: text.into(),
+                    session_id: 1,
+                    request_id: *uuid::Uuid::now_v7().as_bytes(),
+                    txn_id: None,
+                    occurred_at_unix_nanos: None,
+                    act_as: None,
+                    wait: brain_protocol::WaitMode::Ack,
+                    allow_duplicates: true,
+                }),
+                caller,
+                tracing::Span::none(),
+            )
+            .await
+            .expect("encode must acknowledge");
+        assert!(matches!(
+            encoded,
+            DispatchOutcome::Single(ResponseBody::Encode(_)),
+        ));
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .expect("blocking join")
+            .expect("shard joins cleanly");
+    }
+
+    fn stored_model(dir: &Path) -> BoundModel {
+        let metadata = MetadataDb::open(dir.join("0/metadata.redb")).expect("open metadata");
+        let wtxn = metadata.write_txn().expect("binding transaction");
+        let table = wtxn.open_table(SHARD_MODEL_TABLE).expect("binding table");
+        read_binding(&table).expect("read binding")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_model_survives_arena_loss_and_refuses_another_model_at_boot() {
+        use brain_metadata::tables::shard_model::ModelBindError;
+
+        const MODEL_A: [u8; 16] = [0xA1; 16];
+        const MODEL_B: [u8; 16] = [0xB2; 16];
+        let dir = TempDir::new().unwrap();
+        let arena_path = dir.path().join("0/arena.bin");
+
+        encode_with_model_and_stop(dir.path(), MODEL_A, "first memory").await;
+        assert_eq!(stored_model(dir.path()), BoundModel::Bound(MODEL_A));
+        std::fs::remove_file(&arena_path).unwrap();
+        encode_with_model_and_stop(dir.path(), MODEL_A, "second memory").await;
+        assert_eq!(stored_model(dir.path()), BoundModel::Bound(MODEL_A));
+
+        std::fs::remove_file(&arena_path).unwrap();
+        let mut cfg = stub_spawn_config(dir.path());
+        cfg.dispatcher = Arc::new(TestStubDispatcher {
+            fingerprint: MODEL_B,
+        });
+        assert!(matches!(
+            spawn_shard(0, cfg),
+            Err(ShardError::EmbeddingModelConflict(
+                ModelBindError::AlreadyBoundToAnother {
+                    bound: MODEL_A,
+                    offered: MODEL_B,
+                },
+            )),
+        ));
+        assert_eq!(stored_model(dir.path()), BoundModel::Bound(MODEL_A));
+        let paths = ShardPaths::at(dir.path().join("0"));
+        let uuid = read_or_generate_uuid(&paths.shard_uuid()).unwrap();
+        let arena = ArenaFile::open(&arena_path, uuid, 16).unwrap();
+        assert_eq!(arena.embedding_model_fp_active(), None);
+        drop(arena);
+
+        std::fs::write(&arena_path, []).unwrap();
+        let mut cfg = stub_spawn_config(dir.path());
+        cfg.dispatcher = Arc::new(TestStubDispatcher {
+            fingerprint: MODEL_B,
+        });
+        assert!(matches!(
+            spawn_shard(0, cfg),
+            Err(ShardError::EmbeddingModelConflict(
+                ModelBindError::AlreadyBoundToAnother {
+                    bound: MODEL_A,
+                    offered: MODEL_B,
+                },
+            )),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_fingerprint_keeps_encoding_without_binding_a_model() {
+        let dir = TempDir::new().unwrap();
+        encode_with_model_and_stop(dir.path(), NO_MODEL, "unbound first memory").await;
+        assert_eq!(stored_model(dir.path()), BoundModel::Unbound);
+        std::fs::remove_file(dir.path().join("0/arena.bin")).unwrap();
+        encode_with_model_and_stop(dir.path(), NO_MODEL, "unbound second memory").await;
+        assert_eq!(stored_model(dir.path()), BoundModel::Unbound);
+        let paths = ShardPaths::at(dir.path().join("0"));
+        let uuid = read_or_generate_uuid(&paths.shard_uuid()).unwrap();
+        let arena = ArenaFile::open(paths.arena(), uuid, 16).unwrap();
+        assert_eq!(arena.embedding_model_fp_active(), None);
     }
 
     /// Every cadence `[workers]` declares must belong to a worker the
