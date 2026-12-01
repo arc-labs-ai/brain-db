@@ -830,6 +830,7 @@ impl MetadataDb {
                         subject: mem.subject(),
                         content_hash: mem.content_hash,
                     };
+                    let was_active = mem.flags & flags::ACTIVE != 0;
                     mem.flags &= !flags::ACTIVE;
                     mem.tombstoned_at_unix_nanos = Some(timestamp_ns);
                     if is_hard {
@@ -837,6 +838,14 @@ impl MetadataDb {
                         mem.forgot_at_unix_nanos = Some(timestamp_ns);
                     }
                     t.insert(&key, &mem).map_err(transient)?;
+                    if was_active {
+                        crate::registry::tombstone_space_memory(
+                            &wtxn,
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                        )
+                        .map_err(transient)?;
+                    }
                     Some(captured)
                 } else {
                     // A forget naming no row is one the write path refused:
@@ -990,9 +999,18 @@ impl MetadataDb {
                             subject: mem.subject(),
                             content_hash: mem.content_hash,
                         };
+                        let was_active = mem.flags & flags::ACTIVE != 0;
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
+                        if !was_active {
+                            crate::registry::restore_space_memory(
+                                &wtxn,
+                                mem.namespace_id,
+                                mem.space_id_bytes,
+                            )
+                            .map_err(transient)?;
+                        }
                         Some(captured)
                     }
                     // A hard-forgotten row stays untouched: the restore is a

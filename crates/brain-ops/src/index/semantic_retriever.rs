@@ -45,8 +45,9 @@ use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
-/// Cap on a space's live memory count for the exact brute-force lane. At or
-/// below this, a single-space memory query does an exact cosine scan of only
+/// Cap on a space's scan cost (live rows plus unreclaimed tombstones) for
+/// the exact brute-force lane. At or below this, a single-space memory query
+/// does an exact cosine scan of only
 /// that space's own stored vectors — the by-id `MEMORY_VECTORS_TABLE` rows,
 /// not the arena (recall = 1.0, where the filtered shared-HNSW walk
 /// misses a sparse tenant at high selectivity). Above it the space is served
@@ -377,9 +378,9 @@ impl BrainSemanticRetriever {
         arena: Option<&dyn SpaceVectorSource>,
     ) -> Result<Vec<RankedItem>, SemanticError> {
         // Per-space lanes. A query that names its spaces serves each one from
-        // that space's own vectors — an exact cosine scan when the space is
-        // small, the space's own HNSW graph when it is not — instead of
-        // walking the shared graph, which misses a sparse tenant at high
+        // that space's own vectors — an exact cosine scan when its scan cost
+        // fits the row cap, the space's own HNSW graph when it exceeds it.
+        // The shared graph misses a sparse tenant at high
         // selectivity. The lanes run when the shard read path is active
         // (`arena.is_some()` — the arena handle is the read-path marker, not
         // the vector source; see below).
@@ -483,9 +484,9 @@ impl BrainSemanticRetriever {
         Ok(merge_space_lanes(lanes, config.top_k))
     }
 
-    /// The space's live memory count from the SPACES registry — the routing
-    /// input that decides between an exact scan, the space's own graph, and
-    /// the shared graph. `None` when the space has no registry row.
+    /// The space's scan cost from the SPACES registry: live rows plus
+    /// unreclaimed tombstones. This gates exact scans against the space's
+    /// own graph or the shared graph. `None` when the space has no registry row.
     ///
     /// The registry row is the namespace's own, so it is read from the
     /// namespace's own store. Read from the shard store it is always absent,
@@ -502,7 +503,7 @@ impl BrainSemanticRetriever {
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
         let count = brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
             .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
-            .map(|meta| meta.memory_count);
+            .map(|meta| meta.rows_scanned());
         if count.is_none() {
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",
@@ -534,9 +535,8 @@ impl BrainSemanticRetriever {
     /// [`BrainSemanticRetriever::warm_space_graphs`] and served by the shared
     /// path meanwhile, so construction never lands on the request lane.
     ///
-    /// `rows` is the space's registry write count, which only ever grows, so
-    /// it bounds the graph from above and never under-states what the budget
-    /// must hold.
+    /// `rows` includes live rows and unreclaimed tombstones, so the graph's
+    /// budget covers every stored memory row.
     ///
     /// Returns `Ok(None)` — the caller falls through to the shared graph —
     /// when the space is too large to hold a resident graph, or when the graph

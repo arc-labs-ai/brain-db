@@ -2,9 +2,9 @@
 //!
 //! Session rows are derived view state: every row is reconstructable
 //! from the memory/graph data it summarizes, and recovery replays the write
-//! records cleanly. A space's `memory_count` counts the memory rows it holds,
-//! including tombstoned rows, which remain stored and scanned. Writes of new
-//! rows increment it and reclamation decrements it. These helpers are the
+//! records cleanly. A space's `memory_count` counts its live memory rows;
+//! `tombstone_count` counts tombstoned rows awaiting reclamation. Their sum
+//! is the number of rows a scan must walk. These helpers are the
 //! single write/read surface both the apply layer (live + recovery) and the
 //! wire handlers call.
 //!
@@ -267,9 +267,10 @@ fn bump_space_counts(
     Ok(())
 }
 
-/// Decrement the owning space's memory count after a memory row is removed.
-/// An absent space stays absent, and a count already at zero stays at zero.
-pub(crate) fn decrement_space_memory_count(
+/// A memory this space holds became a tombstone.
+/// Call only when the memory's ACTIVE bit changes from set to clear.
+/// An absent space stays absent, and the live count cannot underflow.
+pub fn tombstone_space_memory(
     wtxn: &WriteTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
@@ -284,6 +285,51 @@ pub(crate) fn decrement_space_memory_count(
         return Ok(());
     };
     m.memory_count = m.memory_count.saturating_sub(1);
+    m.tombstone_count = m.tombstone_count.saturating_add(1);
+    spaces.insert(&key, &m)?;
+    Ok(())
+}
+
+/// A tombstoned memory this space holds became live again.
+/// Call only when the memory's ACTIVE bit changes from clear to set.
+/// An absent space stays absent, and the tombstone count cannot underflow.
+pub fn restore_space_memory(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), RegistryError> {
+    let key = space_key(namespace_id, space_id);
+    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
+    let existing = {
+        let g = spaces.get(&key)?;
+        g.map(|v| v.value())
+    };
+    let Some(mut m) = existing else {
+        return Ok(());
+    };
+    m.memory_count = m.memory_count.saturating_add(1);
+    m.tombstone_count = m.tombstone_count.saturating_sub(1);
+    spaces.insert(&key, &m)?;
+    Ok(())
+}
+
+/// Decrement the owning space's tombstone count after reclamation removes a row.
+/// An absent space stays absent, and a count already at zero stays at zero.
+pub(crate) fn drop_space_tombstone(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), RegistryError> {
+    let key = space_key(namespace_id, space_id);
+    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
+    let existing = {
+        let g = spaces.get(&key)?;
+        g.map(|v| v.value())
+    };
+    let Some(mut m) = existing else {
+        return Ok(());
+    };
+    m.tombstone_count = m.tombstone_count.saturating_sub(1);
     spaces.insert(&key, &m)?;
     Ok(())
 }
@@ -620,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaimed_memory_decrements_only_its_space_count_and_saturates() {
+    fn reclaimed_tombstone_decrements_only_its_space_count_and_saturates() {
         let (_d, db) = db();
         let keys = InMemorySpaceKeys::new();
         let space = [0x11; 16];
@@ -629,12 +675,15 @@ mod tests {
         touch_on_write(&w, &keys, 3, space, "u:1", 0, 200, true).unwrap();
         touch_on_write(&w, &keys, 4, space, "u:1", 0, 300, true).unwrap();
         touch_on_write(&w, &keys, 3, [0x22; 16], "u:2", 0, 300, true).unwrap();
-        decrement_space_memory_count(&w, 3, space).unwrap();
+        tombstone_space_memory(&w, 3, space).unwrap();
+        drop_space_tombstone(&w, 3, space).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
         let s = space_get(&r, 3, space).unwrap().unwrap();
         assert_eq!(s.memory_count, 1);
+        assert_eq!(s.tombstone_count, 0);
+        assert_eq!(s.rows_scanned(), 1);
         assert_eq!(s.session_count, 1);
         assert_eq!(s.created_at_unix_nanos, 100);
         assert_eq!(s.last_active_unix_nanos, 200);
@@ -647,20 +696,24 @@ mod tests {
 
         let w = db.write_txn().unwrap();
         for _ in 0..3 {
-            decrement_space_memory_count(&w, 3, space).unwrap();
+            drop_space_tombstone(&w, 3, space).unwrap();
         }
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
-        assert_eq!(space_get(&r, 3, space).unwrap().unwrap().memory_count, 0);
+        let s = space_get(&r, 3, space).unwrap().unwrap();
+        assert_eq!(s.memory_count, 1);
+        assert_eq!(s.tombstone_count, 0);
     }
 
     #[test]
-    fn reclaimed_memory_does_not_provision_an_absent_space() {
+    fn memory_count_transitions_do_not_provision_an_absent_space() {
         let (_d, db) = db();
         let space = [0x11; 16];
         let w = db.write_txn().unwrap();
-        decrement_space_memory_count(&w, 3, space).unwrap();
+        tombstone_space_memory(&w, 3, space).unwrap();
+        restore_space_memory(&w, 3, space).unwrap();
+        drop_space_tombstone(&w, 3, space).unwrap();
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();

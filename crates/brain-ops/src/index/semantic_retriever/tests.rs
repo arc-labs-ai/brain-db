@@ -1147,6 +1147,36 @@ fn a_space_too_large_to_scan_is_served_by_its_own_graph() {
     assert_eq!(result[0].id, RankedItemId::Memory(id));
 }
 
+#[test]
+fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
+    let mut meta = SpaceMetadata::new(0, String::new(), None);
+    meta.memory_count = 1;
+    meta.tombstone_count = super::SPACE_BRUTEFORCE_MAX;
+    let wtxn = metadata.write_txn().unwrap();
+    wtxn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(&space_key(ns(), space.into()), &meta)
+        .unwrap();
+    wtxn.commit().unwrap();
+
+    let retriever = build_retriever(stores);
+    assert_eq!(
+        retriever.space_row_count(ns(), space.into()).unwrap(),
+        Some(super::SPACE_BRUTEFORCE_MAX + 1),
+    );
+    let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, RankedItemId::Memory(id));
+    assert!(retriever
+        .space_graphs
+        .read()
+        .graphs
+        .contains_key(&(ns(), space.into())));
+}
+
 // ---------------------------------------------------------------------------
 // Same-run encodes resolve via the artifact store, and an unresolvable
 // exact-scan lane falls through to the shared HNSW.
