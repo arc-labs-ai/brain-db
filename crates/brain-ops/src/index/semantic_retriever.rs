@@ -40,6 +40,7 @@ use brain_metadata::tables::memory::{
     space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     SPACE_TIMELINE_KEY_LEN,
 };
+use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::statement::STATEMENTS_TABLE;
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
 use futures_lite::future::block_on;
@@ -151,6 +152,19 @@ fn space_hnsw_max_nodes() -> usize {
     space_hnsw_budget_bytes() / SPACE_HNSW_BYTES_PER_NODE
 }
 
+/// Payload-open refusals cannot supply a graph node. A missing row or a
+/// storage failure is retryable and must never satisfy coverage.
+fn vector_will_not_open(error: &MemoryPayloadError) -> bool {
+    match error {
+        MemoryPayloadError::NoSubjectKey
+        | MemoryPayloadError::NoSpaceKey
+        | MemoryPayloadError::Unreadable
+        | MemoryPayloadError::VariantMismatch
+        | MemoryPayloadError::SubjectUnnamed => true,
+        MemoryPayloadError::NoRow | MemoryPayloadError::Storage(_) => false,
+    }
+}
+
 /// One space's own HNSW graph, holding only that space's vectors.
 struct SpaceGraph {
     index: HnswIndex,
@@ -184,6 +198,10 @@ impl SpaceGraphCache {
             graphs: HashMap::new(),
             clock: 0,
         }
+    }
+
+    fn drop_space(&mut self, namespace_id: u32, space: [u8; 16]) -> bool {
+        self.graphs.remove(&(namespace_id, space)).is_some()
     }
 
     fn resident_nodes(&self) -> usize {
@@ -313,6 +331,15 @@ impl BrainSemanticRetriever {
             .map_err(|e| {
                 SemanticError::Internal(format!("namespace store {namespace} unopenable: {e}"))
             })
+    }
+
+    /// Drop this space's cached graph and its copies of the vectors, if resident.
+    /// Only spaces above the scan cap (live rows plus unreclaimed tombstones)
+    /// acquire entries; for a typical small space this is a no-op. Shared HNSW
+    /// vectors behind tombstones and index snapshots remain until a rebuild.
+    /// Returns whether an entry was dropped. Cache removal is infallible.
+    pub fn drop_space_graph(&self, namespace_id: u32, space: [u8; 16]) -> bool {
+        self.space_graphs.write().drop_space(namespace_id, space)
     }
 
     #[cfg(test)]
@@ -522,7 +549,9 @@ impl BrainSemanticRetriever {
     ///
     /// Coverage is proved on every query, never assumed: the space's timeline
     /// keyspace is scanned and the query is answered only if the graph holds
-    /// every id it lists. Nothing here assumes timeline keys only ever grow,
+    /// every readable vector it lists. A payload that refuses to open counts
+    /// as covered; a storage failure or an absent row or vector does not.
+    /// Nothing here assumes timeline keys only ever grow,
     /// so a backdated write, a clock step, or a restored row re-inserted at
     /// its original time leaves the graph uncovered like any other missing
     /// row. A memory forgotten after it was folded keeps its node and is
@@ -540,7 +569,7 @@ impl BrainSemanticRetriever {
     ///
     /// Returns `Ok(None)` — the caller falls through to the shared graph —
     /// when the space is too large to hold a resident graph, or when the graph
-    /// still needs a build to hold every row the space's timeline lists.
+    /// still needs a build to cover every readable vector the timeline lists.
     fn per_space_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
@@ -582,7 +611,16 @@ impl BrainSemanticRetriever {
         let range = timeline_t
             .range::<&[u8]>((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
-        let mut outstanding: Vec<MemoryId> = Vec::with_capacity(SPACE_GRAPH_CATCHUP_MAX + 1);
+        // One reader for the coverage proof: only payload-open refusals count
+        // as covered without a node. Missing rows, storage failures and vectors
+        // that have not landed leave the graph uncovered and retryable.
+        let vectors = brain_metadata::VectorReader::open(
+            &rtxn,
+            store.subject_keys(),
+            brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
+        )
+        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
+        let mut outstanding = Vec::with_capacity(SPACE_GRAPH_CATCHUP_MAX);
         let mut needs_build = false;
         for entry in range {
             let (key, _) =
@@ -595,62 +633,40 @@ impl BrainSemanticRetriever {
             if graph.index.contains(id) {
                 continue;
             }
-            if outstanding.len() == SPACE_GRAPH_CATCHUP_MAX {
-                needs_build = true;
-                break;
-            }
-            outstanding.push(id);
-        }
-
-        // Catch-up: absorb the writes that landed since this space's graph
-        // last covered it. A row whose vector has not been stored yet cannot
-        // be folded, so the space goes to the warm pass and is picked up once
-        // the vector lands.
-        if !needs_build {
-            // One reader for the whole list: `get_artifact_vector` would open
-            // three redb tables per candidate.
-            let vectors = brain_metadata::VectorReader::open(
-                &rtxn,
-                store.subject_keys(),
-                brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
-            )
-            .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
-            for id in &outstanding {
-                // Three states, not two. A row with no stored vector cannot
-                // be folded yet and the space goes to the warm pass; a vector
-                // that WILL NOT OPEN is an erased subject's embedding, and
-                // folding is skipped for that row alone rather than for the
-                // space — a warm pass would retry it forever.
-                let resolved = match vectors.get(*id).map_err(|e| e.to_string()).and_then(|b| {
-                    b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                        .transpose()
-                }) {
-                    Ok(v) => v,
-                    Err(e) => {
+            let v = match vectors.get(id) {
+                Ok(Some(bytes)) => match crate::memory_artifact::decode_vector(&bytes) {
+                    Ok(v) => Some(v),
+                    Err(error) => {
                         tracing::warn!(
                             target: "brain_ops::semantic_retriever",
                             namespace_id,
                             memory_id = id.raw(),
-                            error = %e,
-                            "per-space graph catch-up: stored vector did not open; this row \
-                             stays out of the graph",
+                            %error,
+                            "per-space graph coverage: invalid stored vector",
                         );
-                        continue;
+                        None
                     }
-                };
-                let Some(v) = resolved else {
-                    tracing::debug!(
-                        target: "brain_ops::semantic_retriever",
-                        namespace_id,
-                        memory_id = id.raw(),
-                        "per-space graph catch-up: row has no stored vector",
-                    );
+                },
+                Err(error) if vector_will_not_open(&error) => continue,
+                Ok(None) | Err(_) => None,
+            };
+            if outstanding.len() == SPACE_GRAPH_CATCHUP_MAX {
+                needs_build = true;
+                break;
+            }
+            outstanding.push((id, v));
+        }
+
+        // Catch-up folds only a bounded set of readable, decoded vectors.
+        if !needs_build {
+            for (id, v) in outstanding {
+                let Some(v) = v else {
                     needs_build = true;
                     break;
                 };
                 graph
                     .index
-                    .insert(*id, &v)
+                    .insert(id, &v)
                     .map_err(|e| SemanticError::Internal(format!("space graph insert: {e}")))?;
             }
         }
@@ -788,35 +804,38 @@ impl BrainSemanticRetriever {
                     graph.warm_cursor = Some(key);
                     continue;
                 }
-                let resolved = match vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
-                    b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                        .transpose()
-                }) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // A vector that will not open never will. The cursor
-                        // advances past it, or the pass stalls on one erased
-                        // subject's row for the life of the process.
+                let bytes = match vectors.get(id) {
+                    Ok(Some(bytes)) => bytes,
+                    Err(error) if vector_will_not_open(&error) => {
+                        // Open refusals cannot be folded. Storage failures
+                        // and absent rows keep the cursor retryable below.
                         tracing::warn!(
                             target: "brain_ops::semantic_retriever",
                             namespace_id,
                             memory_id = id.raw(),
-                            error = %e,
+                            %error,
                             "per-space graph warm: stored vector did not open; skipping this row",
                         );
                         graph.warm_cursor = Some(key);
                         continue;
                     }
+                    Ok(None) => {
+                        exhausted = false;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "brain_ops::semantic_retriever",
+                            namespace_id,
+                            memory_id = id.raw(),
+                            %error,
+                            "per-space graph warm: stored vector read failed; retrying this row",
+                        );
+                        exhausted = false;
+                        break;
+                    }
                 };
-                let Some(v) = resolved else {
-                    // The cursor stays behind this row so the next call
-                    // reaches it again once its vector lands.
-                    tracing::debug!(
-                        target: "brain_ops::semantic_retriever",
-                        namespace_id,
-                        memory_id = id.raw(),
-                        "per-space graph warm: row has no stored vector yet",
-                    );
+                let Ok(v) = crate::memory_artifact::decode_vector(&bytes) else {
                     exhausted = false;
                     break;
                 };
