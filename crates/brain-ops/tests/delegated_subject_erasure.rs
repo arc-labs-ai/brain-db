@@ -27,8 +27,10 @@
 
 use std::sync::Arc;
 
-use brain_core::{SpaceId, SubjectId};
+use brain_core::{EntityId, MemoryId, SessionId, SpaceId, SubjectId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
+use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::api_keys::bits;
 use brain_metadata::registry::keys::InMemorySpaceKeys;
@@ -42,9 +44,10 @@ use brain_planner::executor::context::{
     NamespaceKeyError, NamespaceKeySources, NamespaceKeys, NamespaceStores,
 };
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::request::{RecallRequest, RequestBody};
+use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
 use brain_protocol::{EntityCreateRequest, EntityCreateResponse};
+use parking_lot::RwLock;
 
 /// `Person`, seeded by `MetadataDb::open`.
 const PERSON_TYPE_ID: u32 = 1;
@@ -52,12 +55,18 @@ const NAMESPACE: &str = "acme";
 
 struct NopDispatcher;
 
+fn fixture_vector() -> [f32; VECTOR_DIM] {
+    let mut vector = [0.0; VECTOR_DIM];
+    vector[0] = 1.0;
+    vector
+}
+
 impl Dispatcher for NopDispatcher {
     fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
+        Box::pin(async move { Ok(fixture_vector()) })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+        Box::pin(async move { Ok(vec![fixture_vector(); texts.len()]) })
     }
     fn query_prefix(&self) -> &str {
         ""
@@ -91,6 +100,9 @@ struct Fixture {
     ctx: OpsContext,
     keys: Arc<MintingFixtureKeys>,
     metadata: SharedMetadataDb,
+    writer: Arc<RealWriterHandle>,
+    hype: Arc<RwLock<HypeHnswIndex>>,
+    entities: Arc<RwLock<EntityHnswIndex>>,
 }
 
 fn fixture() -> Fixture {
@@ -101,12 +113,20 @@ fn fixture() -> Fixture {
     let keys = Arc::new(MintingFixtureKeys::new());
     let stores = NamespaceStores::new(metadata.clone(), dir.path().to_path_buf())
         .with_key_sources(Arc::new(SharedEntityKeys(Arc::clone(&keys))));
-    let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+    let hype = Arc::new(RwLock::new(
+        HypeHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+    ));
+    let entities = Arc::new(RwLock::new(
+        EntityHnswIndex::new(EntityHnswParams::default_v1()).unwrap(),
+    ));
+    let mut writer = RealWriterHandle::new(stores.clone(), hnsw_writer);
+    writer.set_erasure_indexes(shared.clone(), hype.clone(), entities.clone());
+    let writer = Arc::new(writer);
     let mut executor = ExecutorContext::new(
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
         shared,
         metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
+        writer.clone() as Arc<dyn WriterHandle>,
     );
     executor.stores = stores;
     let ctx = brain_ops::test_support::ops_context_for_tests(executor, dir.path());
@@ -115,6 +135,9 @@ fn fixture() -> Fixture {
         ctx,
         keys,
         metadata,
+        writer,
+        hype,
+        entities,
     }
 }
 
@@ -386,4 +409,182 @@ fn a_delegated_write_naming_an_erased_subject_is_refused_not_resurrected() {
             .expect("a second end user's write still lands");
         assert!(fix.keys.holds_subject(sam));
     })
+}
+
+async fn recall(fix: &Fixture, subject: SubjectId, cue: &str) -> RecallResponseFrame {
+    let outcome = dispatch(
+        RequestBody::Recall(RecallRequest {
+            scope: Default::default(),
+            trace: false,
+            cue_text: cue.into(),
+            subject_name: String::new(),
+            max_results: 50,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: false,
+            request_id: None,
+            txn_id: None,
+            act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        }),
+        gateway_for(subject),
+        &fix.ctx,
+    )
+    .await
+    .expect("recall dispatch");
+    match single_body(outcome) {
+        ResponseBody::Recall(frame) => frame,
+        other => panic!("expected Recall response, got {other:?}"),
+    }
+}
+
+#[test]
+fn erasure_hides_vectors_but_preserves_another_subjects_memory_and_shared_entity() {
+    run_in_glommio(|| async {
+        let mut fix = fixture();
+        let priya = end_user("priya");
+        let sam = end_user("sam");
+        let cue = "the deployment runs in frankfurt";
+        let surviving = encode(&fix.ctx, gateway_for(sam), 10, cue).await;
+        // Only the survivor needs lexical support; the erased memory is reached
+        // through its vector. This fixture has no background text indexer.
+        fix.ctx.lexical_retriever =
+            brain_ops::test_support::reindex_memory_lexical_for_tests(fix._dir.path(), &fix.ctx);
+        let erased = encode(&fix.ctx, gateway_for(priya), 11, cue).await;
+        let orphaned = EntityId::from_bytes(
+            create_entity(&fix.ctx, gateway_for(priya), 12, "Priya Patel")
+                .await
+                .unwrap()
+                .entity_id,
+        );
+        let shared = EntityId::from_bytes(
+            create_entity(&fix.ctx, gateway_for(priya), 13, "Deployment steward")
+                .await
+                .unwrap()
+                .entity_id,
+        );
+        let namespace = {
+            let rtxn = fix.metadata.read_txn().unwrap();
+            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NAMESPACE)
+                .unwrap()
+                .unwrap()
+        };
+        let store = brain_ops::test_support::tenant_store_for(&fix.ctx, namespace);
+        {
+            let wtxn = store.write_txn().unwrap();
+            brain_metadata::entity_mention_record(
+                &wtxn,
+                fix.keys.as_ref(),
+                shared,
+                &brain_metadata::MentionWrite::named(
+                    sam,
+                    SessionId(0),
+                    MemoryId::from_raw(surviving),
+                    1,
+                    "Deployment steward",
+                ),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        // Workers do not run in this ops fixture, so seed their live indexes.
+        {
+            let mut entities = fix.entities.write();
+            entities.insert(orphaned, &fixture_vector()).unwrap();
+            entities.insert(shared, &fixture_vector()).unwrap();
+            let mut hype = fix.hype.write();
+            hype.insert(MemoryId::from_raw(erased), &fixture_vector());
+            hype.insert(MemoryId::from_raw(surviving), &fixture_vector());
+        }
+        let before = recall(&fix, sam, cue).await;
+        assert!(before.memories.iter().any(|m| m.memory_id == erased));
+        assert!(before.memories.iter().any(|m| m.memory_id == surviving));
+        assert!(fix.ctx.executor.index.contains(MemoryId::from_raw(erased)));
+
+        // The ops fixture has no server admin driver. Exercise its sequence:
+        // key destruction, committed live-store sweep, synchronous eviction.
+        assert!(fix.keys.destroy_subject(priya));
+        let report = {
+            let wtxn = store.write_txn().unwrap();
+            let report = brain_metadata::subject_erase_phase1_live_store(
+                &wtxn,
+                store.aids(),
+                fix.keys.as_ref(),
+                brain_metadata::RowScope::from_bytes(
+                    namespace.raw(),
+                    SpaceId::derive_from_string(NAMESPACE, "gateway").into(),
+                ),
+                priya,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            report
+        };
+        assert!(report
+            .affected_memory_ids
+            .contains(&MemoryId::from_raw(erased)));
+        assert!(!report
+            .affected_memory_ids
+            .contains(&MemoryId::from_raw(surviving)));
+        assert!(report.entity.orphaned.contains(&orphaned));
+        assert!(!report.entity.orphaned.contains(&shared));
+        let eviction = fix
+            .writer
+            .evict_erased_subject_indexes(&report.affected_memory_ids, &report.entity.orphaned);
+        assert_eq!(eviction.failed_nodes, 0);
+        assert_eq!(eviction.unavailable_nodes, 0);
+        assert_eq!(eviction.entities_tombstoned, 1);
+        assert!(!fix.ctx.executor.index.contains(MemoryId::from_raw(erased)));
+        assert!(fix
+            .ctx
+            .executor
+            .index
+            .contains(MemoryId::from_raw(surviving)));
+
+        let after = recall(&fix, sam, cue).await;
+        assert!(!after.memories.iter().any(|m| m.memory_id == erased));
+        assert!(after.memories.iter().any(|m| m.memory_id == surviving));
+        let entities = fix.entities.read();
+        assert!(entities.is_tombstoned(orphaned));
+        assert!(!entities.is_tombstoned(shared));
+        let hits = entities.search(&fixture_vector(), 10).unwrap();
+        assert!(!hits.iter().any(|(id, _)| *id == orphaned));
+        assert!(hits.iter().any(|(id, _)| *id == shared));
+        let hype = fix.hype.read();
+        let hits = hype.search(&fixture_vector(), 10).unwrap();
+        assert!(!hits.iter().any(|(id, _)| *id == MemoryId::from_raw(erased)));
+        assert!(hits
+            .iter()
+            .any(|(id, _)| *id == MemoryId::from_raw(surviving)));
+    });
+}
+
+#[test]
+fn erasure_index_absences_are_counted_without_failing() {
+    run_in_glommio(|| async {
+        let fix = fixture();
+        let memory = MemoryId::from_raw(42);
+        let entity = EntityId::from_bytes([42; 16]);
+        let report = fix
+            .writer
+            .evict_erased_subject_indexes(&[memory], &[entity]);
+        assert_eq!(report.absent_nodes, 3);
+        assert_eq!(report.failed_nodes, 0);
+        assert!(fix.ctx.executor.index.is_tombstoned(memory));
+
+        let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+        let writer = RealWriterHandle::new(fix.ctx.executor.stores.clone(), writer);
+        let report = writer.evict_erased_subject_indexes(&[memory], &[entity]);
+        assert_eq!(report.unavailable_nodes, 2);
+        assert_eq!(report.failed_nodes, 0);
+        assert!(index.is_tombstoned(memory));
+    });
 }

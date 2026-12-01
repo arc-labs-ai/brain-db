@@ -73,6 +73,9 @@ pub trait SubjectEraser: Send + Sync {
     ///
     /// The key half is namespace-scoped, so the first call that succeeds
     /// destroys the subject's key for every space in the namespace.
+    /// The store driver attempts live memory, HyPE and orphaned-entity
+    /// tombstones synchronously before returning. Eviction failures are logged
+    /// and counted without failing phase 1; vectors remain until index rebuild.
     ///
     /// # Errors
     /// [`EraseError::Held`] when this space's own gate refused on a hold and
@@ -92,6 +95,7 @@ pub trait SubjectEraser: Send + Sync {
     ///
     /// It consults no hold: a recorded destruction is the licence, and a hold
     /// that arrives after it has nothing left to preserve.
+    /// The store driver attempts the same synchronous index eviction as phase 1.
     ///
     /// # Errors
     /// [`EraseError::Failed`] when no destruction licenses the sweep, or the

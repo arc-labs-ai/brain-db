@@ -36,7 +36,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, SpaceId};
+use brain_core::{EntityId, MemoryId, NamespaceId, SpaceId};
+use brain_index::entity_hnsw::EntityHnswIndex;
+use brain_index::hype_hnsw::HypeHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::Writer as HnswWriter;
 use brain_planner::{SharedMetadataDb, WriterError, WriterHandle};
@@ -55,6 +57,7 @@ pub struct RealWriterHandle {
     /// tenant's database.
     stores: brain_planner::executor::context::NamespaceStores,
     hnsw_writer: Mutex<HnswWriter>,
+    erasure_indexes: Option<ErasureIndexes>,
     /// Per-memory lifecycle exclusion. The short mutex protects the set only;
     /// an owned reservation spans WAL awaits without holding a mutex guard.
     memory_lifecycle: Mutex<HashSet<MemoryId>>,
@@ -591,6 +594,29 @@ struct SlotRun {
     end: u64,
 }
 
+struct ErasureIndexes {
+    memory: brain_index::SharedHnsw,
+    hype: Arc<RwLock<HypeHnswIndex>>,
+    entity: Arc<RwLock<EntityHnswIndex>>,
+}
+
+/// Search visibility changes attempted after subject key destruction.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ErasureIndexEviction {
+    /// Memory ids hidden by the memory HNSW tombstone overlay.
+    pub memories_tombstoned: usize,
+    /// Memories whose HyPE question points were tombstoned.
+    pub hype_memories_tombstoned: usize,
+    /// Orphaned entities hidden from entity search.
+    pub entities_tombstoned: usize,
+    /// Requested nodes absent from their index, including optional HyPE points.
+    pub absent_nodes: usize,
+    /// Requested nodes whose index handle was unavailable.
+    pub unavailable_nodes: usize,
+    /// Tombstone operations refused by an index.
+    pub failed_nodes: usize,
+}
+
 impl RealWriterHandle {
     /// A writer over `metadata` as the shard store, rooted **beside that
     /// store** and keyed with the in-process fixture key sources.
@@ -634,6 +660,7 @@ impl RealWriterHandle {
         Self {
             stores,
             hnsw_writer: Mutex::new(hnsw_writer),
+            erasure_indexes: None,
             memory_lifecycle: Mutex::new(HashSet::new()),
             slots: Mutex::new(SlotRun { next: 1, end: 1 }),
             embedding_model_fp_active: None,
@@ -851,6 +878,97 @@ impl RealWriterHandle {
     /// minimum window (single insert / mark_tombstoned).
     pub(crate) fn hnsw_writer_lock(&self) -> parking_lot::MutexGuard<'_, brain_index::Writer> {
         self.hnsw_writer.lock()
+    }
+
+    /// Attach the live search indexes reached by subject erasure.
+    pub fn set_erasure_indexes(
+        &mut self,
+        memory: brain_index::SharedHnsw,
+        hype: Arc<RwLock<HypeHnswIndex>>,
+        entity: Arc<RwLock<EntityHnswIndex>>,
+    ) {
+        self.erasure_indexes = Some(ErasureIndexes {
+            memory,
+            hype,
+            entity,
+        });
+    }
+
+    /// Hide erased memories and only orphaned entities from live vector search.
+    /// Shared entities with surviving mentions must not be passed here.
+    ///
+    /// Tombstones hide search hits; resident plaintext f32 vectors and index
+    /// snapshots retain the vectors until a rebuild. Erasure carries no statement
+    /// ids, so statement-question points remain. The per-space graph cache has no
+    /// removal API and retains its vectors.
+    /// Failures are logged and counted: key destruction is already complete.
+    pub fn evict_erased_subject_indexes(
+        &self,
+        memories: &[MemoryId],
+        orphaned: &[EntityId],
+    ) -> ErasureIndexEviction {
+        let mut report = ErasureIndexEviction::default();
+        // These parking_lot locks do not poison after a panic.
+        {
+            let mut writer = self.hnsw_writer.lock();
+            for &memory in memories {
+                // An id absent from the live graph is still tombstoned: the
+                // overlay must hide it if a rebuild or a snapshot restore puts
+                // the node back. The absent count records that it was not
+                // resident; the tombstoned count records that the overlay now
+                // hides it. They are two facts, not one counted twice.
+                if let Some(indexes) = &self.erasure_indexes {
+                    if !indexes.memory.contains(memory) {
+                        report.absent_nodes += 1;
+                    }
+                }
+                match writer.mark_tombstoned(memory) {
+                    Ok(()) => report.memories_tombstoned += 1,
+                    Err(error) => {
+                        report.failed_nodes += 1;
+                        tracing::warn!(?memory, %error, "erasure memory tombstone failed");
+                    }
+                }
+            }
+        }
+        if let Some(indexes) = &self.erasure_indexes {
+            {
+                let mut hype = indexes.hype.write();
+                for &memory in memories {
+                    if hype.contains_memory(memory) {
+                        hype.mark_memory_tombstoned(memory);
+                        report.hype_memories_tombstoned += 1;
+                    } else {
+                        report.absent_nodes += 1;
+                    }
+                }
+            }
+            let mut entity = indexes.entity.write();
+            for &id in orphaned {
+                if !entity.contains(id) {
+                    report.absent_nodes += 1;
+                    continue;
+                }
+                match entity.mark_tombstoned(id) {
+                    Ok(()) => report.entities_tombstoned += 1,
+                    Err(error) => {
+                        report.failed_nodes += 1;
+                        tracing::warn!(?id, %error, "erasure entity tombstone failed");
+                    }
+                }
+            }
+        } else {
+            report.unavailable_nodes = memories.len() + orphaned.len();
+        }
+        if report.absent_nodes + report.unavailable_nodes + report.failed_nodes > 0 {
+            tracing::warn!(
+                ?report,
+                "erasure index eviction encountered unavailable nodes"
+            );
+        } else {
+            tracing::info!(?report, "erasure index eviction completed");
+        }
+        report
     }
 
     #[must_use]
