@@ -62,6 +62,9 @@ use crate::tables::text::TEXTS_TABLE;
 use super::memory::copy_sealed_into;
 use super::transient;
 
+#[doc(hidden)]
+pub mod test_support;
+
 impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
     /// The row removal and retirement commit together; repeated application is safe.
@@ -98,6 +101,7 @@ impl MetadataDb {
                     space_id_bytes,
                     p.memory_id,
                     p.at_unix_nanos,
+                    lsn,
                 )?;
                 strip_undo_rows(
                     &wtxn,
@@ -306,12 +310,14 @@ fn purge_adjacent_edges(
 /// Citing statements end in the state the FORGET cascade would leave them in,
 /// regardless of which runs first: surviving evidence determines confidence,
 /// exhausted evidence tombstones the claim, and the evidence index agrees.
+/// Cross-scope hits leave the foreign statement and its index entry untouched.
 fn strip_evidence_rows(
     wtxn: &redb::WriteTransaction,
     namespace_id: u32,
     space_id_bytes: [u8; 16],
     id: MemoryId,
     at_unix_nanos: u64,
+    lsn: u64,
 ) -> Result<(), MetadataSinkError> {
     let key = id.to_be_bytes();
     let lo = (namespace_id, space_id_bytes, key, [0u8; 16]);
@@ -327,6 +333,7 @@ fn strip_evidence_rows(
             .collect::<Result<_, _>>()?
     };
     let mut evidence_effects = Vec::new();
+    let mut evidence_to_remove = Vec::new();
     {
         let mut statements = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
         for statement_id in &victims {
@@ -336,10 +343,19 @@ fn strip_evidence_rows(
                 .map(|row| row.value());
             if let Some(mut row) = row {
                 if row.scope() != RowScope::from_bytes(namespace_id, space_id_bytes) {
-                    return Err(MetadataSinkError::Corruption(
-                        "reclaimed memory's evidence index names a statement in another scope"
-                            .into(),
-                    ));
+                    tracing::warn!(
+                        target: "brain_metadata::recovery",
+                        lsn,
+                        skipped_id = ?brain_core::StatementId::from_bytes(*statement_id),
+                        memory_id = ?id,
+                        namespace_id,
+                        space_id = ?space_id_bytes,
+                        statement_namespace_id = row.namespace_id,
+                        statement_space_id = ?row.space_id_bytes,
+                        refusal = "statement belongs to another scope",
+                        "reclaimed memory's evidence rewrite refused; skipping statement",
+                    );
+                    continue;
                 }
                 if remove_evidence_memory(wtxn, &mut row, id).map_err(transient)? {
                     let surviving =
@@ -353,6 +369,7 @@ fn strip_evidence_rows(
                     statements.insert(statement_id, &row).map_err(transient)?;
                 }
             }
+            evidence_to_remove.push(*statement_id);
         }
     }
     for effects in evidence_effects {
@@ -361,7 +378,7 @@ fn strip_evidence_rows(
     let mut evidence = wtxn
         .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
         .map_err(transient)?;
-    for statement in victims {
+    for statement in evidence_to_remove {
         evidence
             .remove(&(namespace_id, space_id_bytes, key, statement))
             .map_err(transient)?;
@@ -394,14 +411,6 @@ fn strip_undo_rows(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    mod resident_memory {
-        use crate as metadata;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/resident_memory.rs"
-        ));
-    }
-
     use super::*;
     use crate::schema::predicate::predicate_intern_or_get;
     use crate::statement::{pack_evidence_entries, read_evidence_ids, statement_create};
@@ -538,9 +547,9 @@ mod tests {
         let scope = RowScope::from_bytes(1, aid(1).into());
         let subject = mid(1_000, 1);
         let wtxn = db.write_txn().unwrap();
-        resident_memory::write_memory(&wtxn, scope, subject).unwrap();
+        test_support::write_memory(&wtxn, scope, subject).unwrap();
         for entry in &entries {
-            resident_memory::write_memory(&wtxn, scope, entry.memory_id).unwrap();
+            test_support::write_memory(&wtxn, scope, entry.memory_id).unwrap();
         }
         let predicate =
             predicate_intern_or_get(&wtxn, DeclScope::base("test"), "claim", 0, TS).unwrap();
@@ -753,6 +762,147 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_skips_cross_scope_evidence_and_preserves_in_scope_results() {
+        use crate::recovery::log_capture;
+
+        for count in [3, 10] {
+            let run = |foreign_scope: Option<RowScope>| {
+                let dir = tempfile::tempdir().unwrap();
+                let db = open_db(&dir);
+                let entries = evidence_entries(count);
+                let victim = entries[0].memory_id;
+                let survivor = seed_evidence_claim(&db, entries.clone());
+                let exhausted = seed_evidence_claim(&db, vec![entries[0]]);
+                let foreign = foreign_scope.map(|scope| {
+                    let mut row = exhausted.clone();
+                    // The foreign hit precedes every in-scope claim in the index walk.
+                    row.statement_id_bytes = [0; 16];
+                    row.namespace_id = scope.namespace_id;
+                    row.space_id_bytes = scope.space_id_bytes;
+                    let wtxn = db.write_txn().unwrap();
+                    wtxn.open_table(STATEMENTS_TABLE)
+                        .unwrap()
+                        .insert(&row.statement_id_bytes, &row)
+                        .unwrap();
+                    wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+                        .unwrap()
+                        .insert(
+                            &(
+                                1,
+                                aid(1).into(),
+                                victim.to_be_bytes(),
+                                row.statement_id_bytes,
+                            ),
+                            &(),
+                        )
+                        .unwrap();
+                    wtxn.commit().unwrap();
+                    row
+                });
+
+                let ((), events) = log_capture::capture(|| reclaim(&db, 1, victim));
+                let rtxn = db.read_txn().unwrap();
+                let statements = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+                let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+                if let Some(foreign) = foreign {
+                    assert_eq!(
+                        statements
+                            .get(&foreign.statement_id_bytes)
+                            .unwrap()
+                            .unwrap()
+                            .value(),
+                        foreign,
+                    );
+                    assert!(index
+                        .get(&(
+                            1,
+                            aid(1).into(),
+                            victim.to_be_bytes(),
+                            foreign.statement_id_bytes
+                        ))
+                        .unwrap()
+                        .is_some());
+                    let warning = log_capture::one_recovery_warning(&events);
+                    assert_eq!(warning.field("lsn"), Some("1"));
+                    assert_eq!(
+                        warning.field("skipped_id"),
+                        Some(format!("{:?}", StatementId::from_bytes([0; 16]))).as_deref(),
+                    );
+                    assert_eq!(
+                        warning.field("memory_id"),
+                        Some(format!("{victim:?}")).as_deref(),
+                    );
+                    assert_eq!(warning.field("namespace_id"), Some("1"));
+                    assert_eq!(
+                        warning.field("space_id"),
+                        Some(format!("{:?}", <[u8; 16]>::from(aid(1)))).as_deref(),
+                    );
+                    assert_eq!(
+                        warning.field("statement_namespace_id"),
+                        Some(foreign.namespace_id.to_string()).as_deref(),
+                    );
+                    assert_eq!(
+                        warning.field("statement_space_id"),
+                        Some(format!("{:?}", foreign.space_id_bytes)).as_deref(),
+                    );
+                } else {
+                    log_capture::no_recovery_warnings(&events);
+                }
+                assert!(rtxn
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(&victim.to_be_bytes())
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    rtxn.open_table(SLOT_VERSIONS_TABLE)
+                        .unwrap()
+                        .get(&victim.slot())
+                        .unwrap()
+                        .unwrap()
+                        .value(),
+                    victim.version() + 1,
+                );
+                let claims = [(&survivor, &entries[1..]), (&exhausted, &entries[..0])];
+                claims.map(|(before, expected)| {
+                    let row = statements
+                        .get(&before.statement_id_bytes)
+                        .unwrap()
+                        .unwrap()
+                        .value();
+                    let claim = statement_from_metadata(&row).unwrap();
+                    let ids = read_evidence_ids(&rtxn, row.scope(), &claim.evidence).unwrap();
+                    let expected: Vec<_> = expected.iter().map(|entry| entry.memory_id).collect();
+                    assert_eq!(ids, expected);
+                    assert_eq!(row.is_tombstoned(), expected.is_empty());
+                    assert!(index
+                        .get(&(
+                            1,
+                            aid(1).into(),
+                            victim.to_be_bytes(),
+                            row.statement_id_bytes
+                        ))
+                        .unwrap()
+                        .is_none());
+                    (
+                        row.confidence,
+                        row.tombstoned,
+                        row.tombstoned_at_unix_nanos,
+                        row.tombstone_reason,
+                    )
+                })
+            };
+            let baseline = run(None);
+            for foreign_scope in [
+                RowScope::from_bytes(2, aid(1).into()),
+                RowScope::from_bytes(1, aid(2).into()),
+            ] {
+                assert_eq!(run(Some(foreign_scope)), baseline);
+            }
+        }
+    }
+
+    #[test]
     fn evidence_removal_is_idempotent_and_removes_every_writer_citing_the_memory() {
         for count in [3, 10] {
             let dir = tempfile::tempdir().unwrap();
@@ -870,7 +1020,7 @@ mod tests {
         let scope = RowScope::from_bytes(1, aid(1).into());
         let victim = mid(1, 1);
         let wtxn = db.write_txn().unwrap();
-        resident_memory::write_memory(&wtxn, scope, victim).unwrap();
+        test_support::write_memory(&wtxn, scope, victim).unwrap();
         wtxn.commit().unwrap();
 
         reclaim(&db, 1, victim);
@@ -1147,7 +1297,8 @@ mod tests {
             assert_eq!(
                 after_count,
                 before_count + delta,
-                "table {name}: before={before_count}, after={after_count}, expected delta={delta}; \
+                "table {name}: before={before_count}, after={after_count}, \
+                 expected delta={delta}; \
                  unexpected growth identifies a missing reclaim teardown step",
             );
         }
