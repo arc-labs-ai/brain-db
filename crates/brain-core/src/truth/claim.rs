@@ -75,9 +75,10 @@ impl Polarity {
 /// contest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WriterChannel {
-    /// Stable identifier of the writing key, so two claims can be recognised as
-    /// coming from one channel.
+    /// Stable identifier of the full writer, including any delegated subject.
     pub key_id: u64,
+    /// The writing credential without its delegated subject.
+    pub source_group_id: u64,
     /// The subject this channel is delegated for, when the write was delegated.
     pub acts_as: Option<SubjectRef>,
 }
@@ -87,14 +88,16 @@ impl WriterChannel {
     pub const fn first_party(key_id: u64) -> Self {
         Self {
             key_id,
+            source_group_id: key_id,
             acts_as: None,
         }
     }
 
     #[must_use]
-    pub const fn delegated(key_id: u64, subject: SubjectRef) -> Self {
+    pub const fn delegated(source_group_id: u64, key_id: u64, subject: SubjectRef) -> Self {
         Self {
             key_id,
+            source_group_id,
             acts_as: Some(subject),
         }
     }
@@ -105,35 +108,25 @@ impl WriterChannel {
         self.acts_as.as_ref() == Some(subject)
     }
 
-    /// The identity of the source behind this channel.
-    ///
-    /// The one place "the same writer" is defined. Both questions that ask it
-    /// read this: §6c rung 3 asks whether two claims in one cell are one source
-    /// updating itself, and §6 keys evidence on `(writer, source)` to tell
-    /// corroboration from repetition. A single definition is what keeps the
-    /// ladder and the evidence fold from disagreeing about what one source is.
+    /// The full writer identity used to distinguish an update from a contest.
     #[must_use]
     pub const fn identity(&self) -> WriterIdentity {
         WriterIdentity(self.key_id)
     }
+
+    /// The credential whose agreement counts once for each cited memory.
+    #[must_use]
+    pub const fn source_group(&self) -> SourceGroup {
+        SourceGroup(self.source_group_id)
+    }
 }
 
-/// Which source a claim or an evidence entry came from.
+/// The full writer of a claim: the writing credential and the subject it acts for.
 ///
-/// The writing credential, and never the entity a claim speaks about.
-/// `acts_as` is excluded deliberately: it names the statement subject a write
-/// speaks for, so one key varying that name would present itself as many
-/// sources, append an evidence entry per name, and raise its own confidence —
-/// the manufacturing §6 and §12a exist to stop.
-///
-/// `org`, `user` and the delegated end user are inside the value rather than
-/// beside it: the channel's `key_id` is a digest of the credential's
-/// `(org, user)` pair together with the subject a delegated request acts for,
-/// so two writers are equal here exactly when both are. A hosted deployment
-/// carries every end user over one service principal, so the end user is part
-/// of the source — without it two end users contradicting each other would be
-/// one source correcting itself, and the second claim would supersede the
-/// first instead of disputing it.
+/// The resolution ladder uses this identity to distinguish one writer
+/// correcting itself from a contest between writers. Two end users under one
+/// service principal are different writers. Independent corroboration is
+/// measured by [`SourceGroup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WriterIdentity(u64);
 
@@ -151,6 +144,27 @@ impl WriterIdentity {
     /// The stable key id, for storage and transport only.
     #[must_use]
     pub const fn key_id(self) -> u64 {
+        self.0
+    }
+}
+
+/// The unit of independent corroboration: the writing credential without the
+/// subject it acts for. One credential cannot present itself as many sources
+/// by varying its delegated subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SourceGroup(u64);
+
+impl SourceGroup {
+    /// Rebuild a source group from a stored or transported group id.
+    /// Live writes take their group from [`WriterChannel::source_group`].
+    #[must_use]
+    pub const fn from_group_id(group_id: u64) -> Self {
+        Self(group_id)
+    }
+
+    /// The stable group id, for storage and transport only.
+    #[must_use]
+    pub const fn group_id(self) -> u64 {
         self.0
     }
 }

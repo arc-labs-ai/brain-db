@@ -601,8 +601,8 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         // `schema_namespaces` to the effective namespace, and every schema
         // op binds its namespace check to the effective caller. The
         // mutating ones (UPLOAD / REPLACE / DROP) still need SCHEMA_UPLOAD /
-        // ADMIN on the effective caller, which a delegated op only gets via
-        // an explicit `act_as.grant` (see `ActAs::grant`).
+        // SCHEMA_ADMIN on the effective caller, which a delegated op only
+        // gets via an explicit `act_as.grant` (see `ActAs::grant`).
         RequestBody::GetCapabilities(r) => r.act_as.as_ref(),
         RequestBody::SchemaUpload(r) => r.act_as.as_ref(),
         RequestBody::SchemaGet(r) => r.act_as.as_ref(),

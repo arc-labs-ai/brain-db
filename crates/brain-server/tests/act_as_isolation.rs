@@ -418,8 +418,7 @@ async fn act_as_without_grant_is_denied() {
     let server = start(1).await;
 
     let space = [0xC3u8; 16];
-    // FULL = ENCODE|RECALL|FORGET|LINK|SCHEMA_UPLOAD|ADMIN — deliberately no
-    // ACT_AS bit, and no may_act allowlist.
+    // FULL carries no ACT_AS bit, and this key has no may_act allowlist.
     let token = server.mint("plain", space, brain_metadata::api_keys::bits::FULL);
 
     let mut client = TcpStream::connect(server.data_plane_addr)
@@ -1165,8 +1164,8 @@ async fn a_delegated_identity_never_outranks_its_delegator() {
 
 /// `ADMIN` mints and revokes keys, so it must not survive a delegation hop
 /// into a tenant namespace the request picks. A principal that holds it
-/// cannot hand it over, and the delegate therefore cannot reach an ADMIN-only
-/// op in the tenant's namespace.
+/// cannot hand it over. Schema lifecycle control delegates independently
+/// through SCHEMA_ADMIN within the tenant's namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_never_survives_a_delegation_hop() {
     use brain_metadata::api_keys::bits;
@@ -1230,21 +1229,20 @@ define predicate prefers { kind: Preference object: Value<text> }
         "a grant naming RESOLVE, which this delegator lacks",
     );
 
-    // And ADMIN does not ride along on the maximal grant this delegator CAN
-    // make, so the ADMIN-only op stays out of reach: the delegate holds
-    // SCHEMA_UPLOAD and is still refused.
+    // The maximal grant carries SCHEMA_ADMIN without credential authority.
     let maximal = (bits::ACT_AS | bits::FULL) & bits::DELEGABLE;
+    assert_eq!(maximal & bits::ADMIN, 0);
+    assert_eq!(maximal & bits::SCHEMA_ADMIN, bits::SCHEMA_ADMIN);
     let (op, body) = round_trip(
         &mut svc,
         5,
         replace(act_as_granting("tenant_a", "space-a", maximal)),
     )
     .await;
-    expect_error(
+    assert_eq!(
         op,
-        &body,
-        ErrorCodeWire::PermissionDenied,
-        "SCHEMA_REPLACE under the maximal grant this delegator can make",
+        Opcode::SchemaReplaceResp.as_u16(),
+        "SCHEMA_REPLACE under the maximal grant this delegator can make: {body:?}"
     );
 
     server.stop().await;

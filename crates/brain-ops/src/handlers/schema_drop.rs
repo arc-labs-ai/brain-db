@@ -50,7 +50,7 @@ use crate::write::{Phase, PhaseAck, Write, WriteId};
 /// still have to name it.
 const REFERENCING_ROW_SCAN_CAP: usize = 1;
 
-/// Handle a `SCHEMA_DROP` request. Admin-only at the dispatch layer;
+/// Handle a `SCHEMA_DROP` request. Dispatch requires `SCHEMA_ADMIN`;
 /// this function trusts the caller to be authorised.
 pub async fn handle_schema_drop(
     req: SchemaDropRequest,

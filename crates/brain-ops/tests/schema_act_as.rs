@@ -13,8 +13,9 @@
 //!     tenant's schema;
 //!   - a grant that names nothing receives nothing, so even a read is refused;
 //!     a grant naming `RECALL` reads, one naming `SCHEMA_UPLOAD` uploads, and
-//!     `ADMIN` — which `SCHEMA_REPLACE` needs — never survives the hop at all,
-//!     so `SCHEMA_REPLACE` is unreachable under delegation;
+//!     one naming `SCHEMA_ADMIN` replaces or drops declared types within the
+//!     effective tenant's scope. `ADMIN` never survives the hop;
+//!   - a grant naming `INTROSPECT` may list the tenant's extractors;
 //!   - `GET_CAPABILITIES.schema_namespaces` lists only the caller's own
 //!     namespace — never the roster of tenants on the shard.
 //!
@@ -37,8 +38,8 @@ use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{GetCapabilitiesRequest, ResponseBody};
 use brain_protocol::{
-    ActAs, SchemaGetRequest, SchemaReplaceRequest, SchemaScope, SchemaUploadRequest,
-    SchemaValidateRequest,
+    ActAs, ExtractorListRequest, SchemaDropRequest, SchemaGetRequest, SchemaReplaceRequest,
+    SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
 };
 
 struct NopDispatcher;
@@ -293,11 +294,7 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
         .await;
         assert_unauthorized(foreign_validate, "cross-tenant validate");
 
-        // SCHEMA_REPLACE is the destructive namespace wipe and needs ADMIN,
-        // which is non-delegable: a delegate holding it could mint itself a
-        // credential its delegator never authorized. So REPLACE is
-        // unreachable under delegation whatever the grant names — including
-        // the maximal delegable grant.
+        // Replacing declared types requires a grant naming SCHEMA_ADMIN.
         let replace = |grant: u32, doc: &'static str, rid: u8| {
             dispatch(
                 RequestBody::SchemaReplace(SchemaReplaceRequest {
@@ -314,7 +311,7 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
         for (grant, label) in [
             (su, "replace with only SCHEMA_UPLOAD"),
             (bits::ADMIN, "replace under a grant naming ADMIN"),
-            (bits::ALL, "replace under a grant naming every bit"),
+            (bits::READ_WRITE, "replace with the write bundle"),
         ] {
             assert_eq!(
                 delegated("acme", grant).permissions & bits::ADMIN,
@@ -323,19 +320,89 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
             );
             assert_unauthorized(replace(grant, ACME_V2, 20).await, label);
         }
-        // acme's schema is therefore still at the version its upload left.
+        assert_unauthorized(
+            replace(bits::SCHEMA_ADMIN, GLOBEX_V1, 21).await,
+            "cross-tenant replace",
+        );
+        let replaced = replace(bits::SCHEMA_ADMIN, ACME_V2, 22)
+            .await
+            .expect("SCHEMA_ADMIN delegates within the tenant's scope");
+        match single_body(replaced) {
+            ResponseBody::SchemaReplace(r) => assert_eq!(r.schema_version, 2),
+            other => panic!("expected SchemaReplace, got {other:?}"),
+        }
         assert_eq!(
             get(&ctx, delegated("acme", bits::RECALL), "acme")
                 .await
                 .unwrap(),
-            1
+            2
         );
+
+        let drop = |namespace: &str, grant: u32, rid: u8| {
+            dispatch(
+                RequestBody::SchemaDrop(SchemaDropRequest {
+                    namespace: namespace.into(),
+                    target_kind: brain_protocol::schema_drop_target::PREDICATE,
+                    target_name: "avoids".into(),
+                    force: true,
+                    request_id: [rid; 16],
+                    act_as: act_as("acme", grant),
+                    scope: SchemaScope::Namespace,
+                }),
+                delegated("acme", grant),
+                &ctx,
+            )
+        };
+        assert_unauthorized(
+            drop("acme", bits::READ_WRITE, 23).await,
+            "drop with the write bundle",
+        );
+        assert_unauthorized(
+            drop("globex", bits::SCHEMA_ADMIN, 24).await,
+            "cross-tenant drop",
+        );
+        let dropped = drop("acme", bits::SCHEMA_ADMIN, 25)
+            .await
+            .expect("SCHEMA_ADMIN permits dropping the tenant's declared type");
+        assert!(matches!(single_body(dropped), ResponseBody::SchemaDrop(_)));
         // globex is untouched.
         assert_eq!(
             get(&ctx, delegated("globex", bits::RECALL), "globex")
                 .await
                 .unwrap(),
             1
+        );
+    })
+}
+
+#[test]
+fn delegated_introspection_reaches_extractor_listing() {
+    run_in_glommio(|| async {
+        let (_dir, ctx) = build_ctx();
+        let request = |grant| {
+            RequestBody::ExtractorList(ExtractorListRequest {
+                act_as: act_as("acme", grant),
+            })
+        };
+        let listed = dispatch(
+            request(bits::INTROSPECT),
+            delegated("acme", bits::INTROSPECT),
+            &ctx,
+        )
+        .await
+        .expect("a grant naming INTROSPECT permits extractor listing");
+        match single_body(listed) {
+            ResponseBody::ExtractorList(r) => {
+                assert!(r.is_final);
+                assert!(r.items.iter().all(|item| {
+                    item.namespace == "acme" || item.namespace == brain_extractors::SYSTEM_NAMESPACE
+                }));
+            }
+            other => panic!("expected ExtractorList, got {other:?}"),
+        }
+        assert_unauthorized(
+            dispatch(request(bits::ADMIN), delegated("acme", bits::ADMIN), &ctx).await,
+            "extractor listing under a grant naming ADMIN",
         );
     })
 }

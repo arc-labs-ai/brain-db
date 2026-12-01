@@ -328,9 +328,13 @@ is whole.
   the plaintext never touches disk.
 - **Scope comes from the key record**, not the request: `(namespace, space,
   permissions)` is read out of the key the connection authenticated with.
-- **Permissions are a bitfield** of nine capabilities: `ENCODE`, `RECALL`,
+- **Permissions are a bitfield** of twelve capabilities: `ENCODE`, `RECALL`,
   `FORGET`, `LINK`, `SCHEMA_UPLOAD`, `ADMIN`, `ACT_AS`, `LLM_CREDENTIAL`,
-  `RESOLVE`. `LLM_CREDENTIAL` is separate from both `ADMIN` and the write
+  `RESOLVE`, `INTROSPECT`, `SCHEMA_ADMIN`, `MAINTENANCE`. `INTROSPECT` reads
+  namespace configuration; `SCHEMA_ADMIN` replaces and drops declared types;
+  `MAINTENANCE` controls backfill cancellation. These three are delegable;
+  schema administration and maintenance are excluded from `READ_WRITE`.
+  `LLM_CREDENTIAL` is separate from both `ADMIN` and the write
   bundle on purpose — a key that can store a memory must not also be able to
   replace the credential that pays to process it. `RESOLVE` is in no bundle,
   and needs a trust tier at least as high as the contest it is used on.

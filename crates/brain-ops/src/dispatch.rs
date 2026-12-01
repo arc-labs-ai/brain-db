@@ -1120,14 +1120,11 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         }
 
         // Schema ops. SCHEMA_UPLOAD merges additively (any schema-writer
-        // key); SCHEMA_REPLACE is the destructive namespace wipe, so it
-        // requires the ADMIN capability — a routine upload key must not be
-        // able to drop or narrow an existing namespace.
+        // key); replacing or dropping declarations requires SCHEMA_ADMIN.
+        // A routine upload key must not drop or narrow an existing schema.
         RequestBody::SchemaUpload(_) => (perm_bits::SCHEMA_UPLOAD, "SCHEMA_UPLOAD"),
-        RequestBody::SchemaReplace(_) => (perm_bits::ADMIN, "SCHEMA_REPLACE"),
-        // SCHEMA_DROP narrows a declaration destructively — admin, like
-        // SCHEMA_REPLACE. A routine upload key must not narrow a namespace.
-        RequestBody::SchemaDrop(_) => (perm_bits::ADMIN, "SCHEMA_DROP"),
+        RequestBody::SchemaReplace(_) => (perm_bits::SCHEMA_ADMIN, "SCHEMA_ADMIN"),
+        RequestBody::SchemaDrop(_) => (perm_bits::SCHEMA_ADMIN, "SCHEMA_ADMIN"),
         RequestBody::SchemaGet(_) | RequestBody::SchemaList(_) | RequestBody::SchemaValidate(_) => {
             (perm_bits::RECALL, "SCHEMA_READ")
         }
@@ -1206,8 +1203,11 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
             (perm_bits::FORGET, "REGISTRY_DELETE")
         }
 
-        // Extractor introspection — admin-only.
-        RequestBody::ExtractorList(_) => (perm_bits::ADMIN, "EXTRACTOR_ADMIN"),
+        // Read-only namespace configuration.
+        RequestBody::ExtractorList(_) => (perm_bits::INTROSPECT, "INTROSPECT"),
+
+        // Operational control within the caller's scope.
+        RequestBody::AdminBackfillCancel(_) => (perm_bits::MAINTENANCE, "MAINTENANCE"),
 
         // Admin ops — admin-only.
         RequestBody::AdminStats(_)
@@ -1224,8 +1224,7 @@ fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), O
         | RequestBody::AdminApproveMerge(_)
         | RequestBody::AdminRejectMerge(_)
         | RequestBody::AdminListPendingContradictions(_)
-        | RequestBody::AdminBackfill(_)
-        | RequestBody::AdminBackfillCancel(_) => (perm_bits::ADMIN, "ADMIN"),
+        | RequestBody::AdminBackfill(_) => (perm_bits::ADMIN, "ADMIN"),
 
         // Connection-lifecycle ops never reach the dispatcher in
         // production (the network layer handles them inline); the
@@ -1387,6 +1386,81 @@ mod tests {
         let caller = strict(perm_bits::RECALL, "acme", space(1));
         let err = enforce_permission(&caller, &encode_req()).unwrap_err();
         assert!(matches!(err, OpError::Unauthorized(_)));
+    }
+
+    #[test]
+    fn scoped_permissions_gate_schema_introspection_and_maintenance() {
+        use brain_protocol::{
+            AdminBackfillCancelRequest, ExtractorListRequest, SchemaDropRequest,
+            SchemaReplaceRequest, SchemaScope,
+        };
+
+        let cases = [
+            (
+                RequestBody::SchemaReplace(SchemaReplaceRequest {
+                    schema_document: "namespace acme\n".into(),
+                    force_drop_existing: true,
+                    request_id: [1; 16],
+                    act_as: None,
+                    scope: SchemaScope::Namespace,
+                }),
+                perm_bits::SCHEMA_ADMIN,
+                "SCHEMA_ADMIN",
+            ),
+            (
+                RequestBody::SchemaDrop(SchemaDropRequest {
+                    namespace: "acme".into(),
+                    target_kind: brain_protocol::schema_drop_target::PREDICATE,
+                    target_name: "prefers".into(),
+                    force: true,
+                    request_id: [2; 16],
+                    act_as: None,
+                    scope: SchemaScope::Namespace,
+                }),
+                perm_bits::SCHEMA_ADMIN,
+                "SCHEMA_ADMIN",
+            ),
+            (
+                RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
+                perm_bits::INTROSPECT,
+                "INTROSPECT",
+            ),
+            (
+                RequestBody::AdminBackfillCancel(AdminBackfillCancelRequest {
+                    backfill_id: [3; 16],
+                    request_id: [4; 16],
+                }),
+                perm_bits::MAINTENANCE,
+                "MAINTENANCE",
+            ),
+        ];
+
+        for (req, required, label) in cases {
+            for held in [
+                0,
+                perm_bits::ADMIN,
+                perm_bits::RECALL,
+                perm_bits::SCHEMA_UPLOAD,
+                perm_bits::INTROSPECT,
+                perm_bits::SCHEMA_ADMIN,
+                perm_bits::MAINTENANCE,
+            ] {
+                let caller = strict(held, "acme", space(1));
+                if held == required {
+                    assert!(enforce_permission(&caller, &req).is_ok());
+                } else {
+                    match enforce_permission(&caller, &req).unwrap_err() {
+                        OpError::Unauthorized(message) => {
+                            assert_eq!(message, format!("API key lacks permission: {label}"));
+                        }
+                        other => panic!("expected Unauthorized, got {other:?}"),
+                    }
+                }
+            }
+            let effective = perm_bits::delegated_permissions(perm_bits::ALL, required);
+            let delegate = strict(effective, "acme", space(1)).delegated(None);
+            assert!(enforce_permission(&delegate, &req).is_ok());
+        }
     }
 
     #[test]

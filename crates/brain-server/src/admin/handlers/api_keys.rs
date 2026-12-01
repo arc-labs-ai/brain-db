@@ -95,6 +95,9 @@ impl PermissionsSpec {
                         "ACT_AS" => bits::ACT_AS,
                         "LLM_CREDENTIAL" => bits::LLM_CREDENTIAL,
                         "RESOLVE" => bits::RESOLVE,
+                        "INTROSPECT" => bits::INTROSPECT,
+                        "SCHEMA_ADMIN" => bits::SCHEMA_ADMIN,
+                        "MAINTENANCE" => bits::MAINTENANCE,
                         "STANDARD_SPACE" => bits::STANDARD_SPACE,
                         "READ_ONLY" => bits::READ_ONLY,
                         "READ_WRITE" => bits::READ_WRITE,
@@ -503,6 +506,9 @@ mod tests {
         ("ACT_AS", bits::ACT_AS),
         ("LLM_CREDENTIAL", bits::LLM_CREDENTIAL),
         ("RESOLVE", bits::RESOLVE),
+        ("INTROSPECT", bits::INTROSPECT),
+        ("SCHEMA_ADMIN", bits::SCHEMA_ADMIN),
+        ("MAINTENANCE", bits::MAINTENANCE),
     ];
 
     #[test]
