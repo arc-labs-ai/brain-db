@@ -1234,6 +1234,42 @@ mod tests {
         wtxn.commit().unwrap();
     }
 
+    /// The memory every statement fixture in this module names as its subject.
+    fn subject_memory() -> MemoryId {
+        MemoryId::from_raw(9_999)
+    }
+
+    /// The subject memory row, written in `scope()`. A statement naming a
+    /// subject memory that does not reside in the statement's scope is
+    /// refused, so this row exists before any statement fixture.
+    fn put_subject_memory_row(db: &MetadataDb) {
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+        let memory = subject_memory();
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            if t.get(&memory.to_be_bytes()).unwrap().is_none() {
+                let row = MemoryMetadata::new_active(
+                    memory,
+                    brain_core::NamespaceId::SYSTEM,
+                    brain_core::SpaceId::from([0xAB; 16]),
+                    brain_core::SessionId::DEFAULT,
+                    memory.slot(),
+                    memory.version(),
+                    None,
+                    TrustTier::Observed,
+                    brain_core::MemoryKind::Episodic,
+                    [0u8; 16],
+                    0.5,
+                    4,
+                    NOW,
+                );
+                t.insert(&memory.to_be_bytes(), &row).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+    }
+
     /// A minimal ACTIVE memory row, enough for the rebuild's liveness filter.
     fn put_memory_row(db: &MetadataDb, memory: MemoryId) {
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -1283,9 +1319,11 @@ mod tests {
         // A MEMORY subject, not an entity one. `statement_create` checks an
         // Entity subject against the entity index and refuses an unknown one,
         // so an entity-subject fixture would mint an entity per aid and move
-        // every entity-index count in this module. A `Memory` subject is a
-        // real `SubjectRef` variant with no such check, which keeps this
-        // helper to exactly the row it is for.
+        // every entity-index count in this module.
+        //
+        // A statement's subject memory must reside in the statement's own
+        // scope, so the subject row is written there first.
+        put_subject_memory_row(db);
         let wtxn = db.write_txn().unwrap();
         let predicate = brain_metadata::predicate_intern(
             &wtxn,
@@ -1302,7 +1340,7 @@ mod tests {
         let row = Statement::new_root(
             statement,
             StatementKind::Fact,
-            SubjectRef::Memory(MemoryId::from_raw(9_999)),
+            SubjectRef::Memory(subject_memory()),
             predicate,
             StatementObject::Value(StatementValue::Text("aid owner".into())),
             Polarity::Affirmed,
