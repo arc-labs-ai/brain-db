@@ -1,7 +1,6 @@
 //! Apply functions for memory-shaped phases.
 //!
-//! Covers: UpsertMemory, UpdateKind, UpdateSession,
-//! UpdateEmbedding, and Tombstone(Memory).
+//! Covers: UpsertMemory, UpdateKind, UpdateSession, and Tombstone(Memory).
 
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_metadata::extraction::queue::ExtractionQueueError;
@@ -585,33 +584,6 @@ pub fn apply_update_session(
     }
 
     Ok(PhaseAck::ContextUpdated)
-}
-
-/// Apply [`Phase::UpdateEmbedding`] — clear the memory row's STALE flag.
-///
-/// The phase's `new_vector` is not written here. The embedding's durable
-/// home is the by-id `MEMORY_VECTORS_TABLE` row, and the writer hands the
-/// vector to the HNSW before the wtxn opens; the metadata row carries
-/// only the model fingerprint, which a caller changes by re-submitting
-/// `UpsertMemory`.
-///
-/// No production call site: nothing submits a `Phase::UpdateEmbedding`.
-pub fn apply_update_embedding(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    _write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::UpdateEmbedding { id, new_vector: _ } = phase else {
-        return Err(ApplyError::PhaseMisShape("expected UpdateEmbedding"));
-    };
-    // The metadata row doesn't carry the vector itself; only the model
-    // fingerprint, which the caller stamps via a fresh UpsertMemory if
-    // they need to change it. For embedding updates we clear the STALE
-    // flag (the new vector is fresh by construction).
-    let mut row = load_memory(wtxn, *id)?;
-    row.flags &= !brain_metadata::tables::memory::flags::STALE;
-    write_memory(wtxn, *id, row)?;
-    Ok(PhaseAck::EmbeddingUpdated)
 }
 
 // ---------------------------------------------------------------------------

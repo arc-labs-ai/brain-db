@@ -335,17 +335,6 @@ pub enum Phase {
         new_session_id: SessionId,
     },
 
-    /// Replace a memory's embedding. Apply only clears the row's STALE
-    /// flag — the vector reaches the HNSW through the writer's
-    /// pre-commit side-effect step, not through redb.
-    ///
-    /// No production submitter: `ADMIN_MIGRATE_EMBEDDINGS` is refused
-    /// on the wire.
-    UpdateEmbedding {
-        id: MemoryId,
-        new_vector: Box<[f32; VECTOR_DIM]>,
-    },
-
     /// Full-row replace of an existing entity. Carries the post-edit
     /// state; apply re-reads the current row to preserve immutable
     /// fields (id, entity_type, created_at) and applies the replacement
@@ -638,7 +627,6 @@ pub enum PhaseAck {
     Superseded(SupersedeTarget, SupersedeReplacementId),
     KindUpdated,
     ContextUpdated,
-    EmbeddingUpdated,
     EntityUpdated {
         id: EntityId,
         /// Snapshotted post-commit entity row so the handler can return
@@ -785,7 +773,6 @@ impl Phase {
             Self::RetierStatement { .. } => "retier_statement",
             Self::UpdateKind { .. } => "update_kind",
             Self::UpdateSession { .. } => "update_session",
-            Self::UpdateEmbedding { .. } => "update_embedding",
             Self::UpdateEntity { .. } => "update_entity",
             Self::RenameEntity { .. } => "rename_entity",
             Self::UnmergeEntities { .. } => "unmerge_entities",
@@ -845,7 +832,6 @@ impl Phase {
                         .sum::<usize>()
                     + declared_entity_types.iter().map(String::len).sum::<usize>()
             }
-            Self::UpdateEmbedding { new_vector, .. } => new_vector.len() * size_of::<f32>(),
             Self::UpdateEntity {
                 spelling,
                 attributes_blob,
