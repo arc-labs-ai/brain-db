@@ -2636,9 +2636,9 @@ fn rank_own_space_first(
 }
 
 /// Resolve a statement hit to the memory that is its answer: the first
-/// evidence memory of the (current, non-tombstoned) statement. Returns
-/// `None` when the statement is gone, tombstoned, or carries no inline
-/// evidence — in which case the statement hit contributes no memory.
+/// inline evidence memory of a non-tombstoned statement, even if superseded.
+/// Returns `None` when the statement is gone, tombstoned, or carries no
+/// inline evidence — in which case the statement hit contributes no memory.
 fn statement_evidence_memory(
     rtxn: &redb::ReadTransaction,
     sid: brain_core::StatementId,

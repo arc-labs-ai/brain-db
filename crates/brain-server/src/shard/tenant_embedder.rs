@@ -10,13 +10,17 @@
 //!
 //! A tenant's dispatcher reports the fingerprint the shard's own embedder
 //! reports. The write path stamps every row with the shard embedder's
-//! fingerprint while embedding through the resolved tenant dispatcher, and the
-//! per-shard batch window admits only requests carrying one model's
-//! fingerprint; a dispatcher answering anything else would label a tenant's
-//! vectors with a provenance they do not have. Registration is what makes the
-//! shared fingerprint true: a credential is refused unless the vector space
+//! fingerprint while embedding through the resolved tenant dispatcher; a
+//! dispatcher answering anything else would label a tenant's vectors with a
+//! provenance they do not have. Registration is what makes the shared
+//! fingerprint true: a credential is refused unless the vector space
 //! measured from its endpoint's own rows is the one this shard's index holds.
 //! This resolver does not re-probe.
+//!
+//! Each per-shard batch carries requests for one resolved dispatcher. A
+//! tenant's text is sent only to the endpoint and credential held by that
+//! tenant's own dispatcher; requests for another dispatcher cannot join the
+//! batch, even when their model fingerprints match.
 //!
 //! # Every failure is the operator's embedder
 //!
