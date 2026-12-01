@@ -491,6 +491,14 @@ pub(crate) struct ShardSnapshotSource {
     redb_committed_watermark: RedbCommittedWatermark,
 }
 
+// Allocated ids survive snapshot deletion and restore; losing this marker leaves
+// only surviving directories as evidence, so deleted ids can be reused. A reused
+// id is destructive rather than cosmetic: a snapshot directory name IS the id,
+// `reflink_or_copy` truncates an existing destination, and restore verifies only
+// the shard uuid and the bundle digest — so the second holder of an id overwrites
+// the first, and an external reference to it verifies clean against other bytes.
+const SNAPSHOT_ID_HIGH_WATER_FILE: &str = "snapshot-id-high-water";
+
 impl ShardSnapshotSource {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -516,13 +524,13 @@ impl ShardSnapshotSource {
         let shard_root = metadata_path
             .parent()
             .map_or_else(|| metadata_path.clone(), std::path::Path::to_path_buf);
-        // Resume the checkpoint counter past the highest snapshot id that
-        // already exists on disk. Snapshot directory names *are* the id
-        // (`snapshots/{id:020}`), and `reflink_or_copy` truncates an
-        // existing destination — so if we restarted at 1 the next cycle
-        // would overwrite the oldest surviving bundle, destroying a valid
-        // backup (invariant #7). A missing/empty dir yields 0 → start at 1.
-        let next_id = scan_max_snapshot_id(&snapshots_root).saturating_add(1);
+        let high_water = std::fs::read_to_string(snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let next_id = scan_max_snapshot_id(&snapshots_root)
+            .max(high_water)
+            .saturating_add(1);
         Self {
             shard_uuid,
             snapshots_root,
@@ -541,16 +549,37 @@ impl ShardSnapshotSource {
         }
     }
 
-    fn next_ckpt_id(&self) -> u64 {
+    fn next_ckpt_id(&self) -> Result<u64, SnapshotSourceError> {
         let mut g = self.next_checkpoint_id.borrow_mut();
         let id = *g;
-        *g = g.saturating_add(1);
-        id
+        *g = id
+            .checked_add(1)
+            .ok_or_else(|| SnapshotSourceError::Failed("snapshot id space exhausted".into()))?;
+        persist_snapshot_high_water(&self.snapshots_root, id).map_err(|e| {
+            SnapshotSourceError::Failed(format!("persist snapshot id high-water mark: {e}"))
+        })?;
+        Ok(id)
     }
 
     fn snapshot_dir(&self, id: SnapshotId) -> PathBuf {
         self.snapshots_root.join(format!("{:020}", id.0))
     }
+}
+
+fn persist_snapshot_high_water(root: &std::path::Path, id: u64) -> std::io::Result<()> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(root)?;
+    let temporary = root.join(format!("{SNAPSHOT_ID_HIGH_WATER_FILE}.tmp"));
+    let mut file = std::fs::File::create(&temporary)?;
+    writeln!(file, "{id}")?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, root.join(SNAPSHOT_ID_HIGH_WATER_FILE))?;
+    std::fs::File::open(root)?.sync_all()?;
+    if let Some(parent) = root.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn now_unix_nanos() -> u64 {
@@ -563,9 +592,7 @@ fn now_unix_nanos() -> u64 {
 /// Highest numeric snapshot id present under `root`, or 0 if the
 /// directory is missing, empty, or holds no numerically-named
 /// sub-directories. Non-numeric entries are ignored (mirrors
-/// `list_snapshots`). A read error is treated as "no snapshots" (0) so a
-/// transient stat failure never lets the counter reset and overwrite a
-/// prior bundle — the worst case is a delayed id, never a reused one.
+/// `list_snapshots`). A read error is treated as "no snapshots" (0).
 fn scan_max_snapshot_id(root: &std::path::Path) -> u64 {
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
@@ -590,7 +617,7 @@ fn scan_max_snapshot_id(root: &std::path::Path) -> u64 {
 impl SnapshotSource for ShardSnapshotSource {
     fn take_snapshot(&self) -> TakeFuture<'_> {
         Box::pin(async move {
-            let ckpt_id = self.next_ckpt_id();
+            let ckpt_id = self.next_ckpt_id()?;
             let started = now_unix_nanos();
 
             // 1-3. Inline the checkpoint sequence so the
@@ -1803,9 +1830,75 @@ mod tests {
         assert_eq!(scan_max_snapshot_id(&root), 3);
     }
 
-    /// After a restart the checkpoint counter must resume past the highest
-    /// existing snapshot id — restarting at 1 would let the next cycle's
-    /// `reflink_or_copy` truncate and overwrite bundle #1 (invariant #7).
+    fn snapshot_id_test_source(
+        shard_root: &std::path::Path,
+        uuid: [u8; 16],
+    ) -> ShardSnapshotSource {
+        let arena_path = shard_root.join("arena.bin");
+        let md_path = shard_root.join("metadata.redb");
+        let md = MetadataDb::open(&md_path)
+            .expect("MetadataDb::open")
+            .with_entity_keys(std::sync::Arc::new(
+                brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            ));
+        let metadata: SharedMetadataDb = Arc::new(md);
+        let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
+        let arena_cell = Rc::new(RefCell::new(arena));
+        let wal_cell = Rc::new(RefCell::new(None));
+        let (hnsw_shared, _w) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        ShardSnapshotSource::new(
+            uuid,
+            shard_root.join("snapshots"),
+            arena_path,
+            md_path,
+            arena_cell,
+            wal_cell,
+            metadata.clone(),
+            test_resolver(&metadata),
+            hnsw_shared,
+            RedbCommittedWatermark::new(),
+            crate::shard::rebuild::DerivedIndexes::empty(),
+        )
+    }
+
+    #[test]
+    fn a_deleted_highest_snapshot_id_is_not_reused() {
+        let tmp = TempDir::new().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        let next_id = glommio_run(move || async move {
+            let uuid = *uuid::Uuid::now_v7().as_bytes();
+            let src = snapshot_id_test_source(&tmp_path, uuid);
+            std::fs::create_dir_all(&src.wal_dir).unwrap();
+            let wal = Wal::create_with_config(&src.wal_dir, src.shard_uuid, WalConfig::default())
+                .await
+                .expect("Wal::create_with_config");
+            src.wal.replace(Some(wal));
+
+            assert_eq!(
+                src.take_snapshot().await.expect("first snapshot"),
+                SnapshotId(1),
+            );
+            assert_eq!(
+                src.take_snapshot().await.expect("second snapshot"),
+                SnapshotId(2),
+            );
+            src.delete_snapshot(SnapshotId(2))
+                .await
+                .expect("delete highest snapshot");
+            assert_eq!(scan_max_snapshot_id(&src.snapshots_root), 1);
+
+            let wal = src.wal.borrow_mut().take().expect("active WAL");
+            wal.shutdown().await.expect("Wal::shutdown");
+            drop(src);
+
+            let restarted = snapshot_id_test_source(&tmp_path, uuid);
+            restarted.next_ckpt_id().expect("allocate after restart")
+        });
+        assert_eq!(next_id, 3);
+    }
+
+    /// A missing high-water marker still resumes past every existing snapshot.
     #[test]
     fn new_resumes_checkpoint_counter_past_existing_snapshots() {
         let tmp = TempDir::new().unwrap();
@@ -1815,37 +1908,33 @@ mod tests {
             for id in [1u64, 2, 3] {
                 std::fs::create_dir_all(snapshots_root.join(format!("{id:020}"))).unwrap();
             }
-            let arena_path = tmp_path.join("arena.bin");
-            let md_path = tmp_path.join("metadata.redb");
-            let uuid: [u8; 16] = *uuid::Uuid::now_v7().as_bytes();
-            let md = MetadataDb::open(&md_path)
-                .expect("MetadataDb::open")
-                .with_entity_keys(std::sync::Arc::new(
-                    brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                ));
-            let metadata: SharedMetadataDb = Arc::new(md);
-            let arena = ArenaFile::open(&arena_path, uuid, 8).expect("ArenaFile::open");
-            let arena_cell = Rc::new(RefCell::new(arena));
-            let wal_cell = Rc::new(RefCell::new(None));
-            let (hnsw_shared, _w) =
-                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-            let src = ShardSnapshotSource::new(
-                uuid,
-                snapshots_root,
-                arena_path,
-                md_path,
-                arena_cell,
-                wal_cell,
-                metadata.clone(),
-                test_resolver(&metadata),
-                hnsw_shared,
-                RedbCommittedWatermark::new(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
-            );
-            // The next allocated checkpoint id is 4 → bundle #3 is safe.
+            assert!(!snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE).exists());
+            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes());
             src.next_ckpt_id()
+                .expect("allocate past existing snapshots")
         });
         assert_eq!(next_id, 4);
+    }
+
+    #[test]
+    fn new_resumes_checkpoint_counter_past_high_water_ahead_of_snapshots() {
+        let tmp = TempDir::new().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        let next_id = glommio_run(move || async move {
+            let snapshots_root = tmp_path.join("snapshots");
+            std::fs::create_dir_all(snapshots_root.join(format!("{:020}", 1))).unwrap();
+            let uuid = *uuid::Uuid::now_v7().as_bytes();
+            let src = snapshot_id_test_source(&tmp_path, uuid);
+            assert_eq!(src.next_ckpt_id().expect("allocate without a bundle"), 2);
+            assert_eq!(scan_max_snapshot_id(&snapshots_root), 1);
+            drop(src);
+
+            let restarted = snapshot_id_test_source(&tmp_path, uuid);
+            restarted
+                .next_ckpt_id()
+                .expect("allocate past high-water mark")
+        });
+        assert_eq!(next_id, 3);
     }
 
     // ---- CORE-DURABILITY: checkpoint durable_lsn vs redb-committed watermark
