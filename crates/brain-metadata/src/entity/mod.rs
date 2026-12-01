@@ -10,3 +10,4 @@ pub mod reindex;
 pub mod review;
 pub mod trigram;
 pub mod types;
+pub mod vector_frames;

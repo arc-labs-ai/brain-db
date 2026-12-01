@@ -30,6 +30,7 @@ use brain_metadata::entity::lifecycle::{
     entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
     entity_forget_memory, entity_forget_revert, try_collect, Collected,
 };
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
     entity_get, entity_identity_get, entity_lookup_by_name_tag, entity_mentions, entity_put,
     entity_recoverable_name, entity_rendered_name, entity_resolve_or_create, statement_create,
@@ -617,7 +618,7 @@ fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsuppor
         &wtxn,
         scope(),
         SessionId::DEFAULT,
-        &fact(statement_id, id, predicate, MemoryId::from_raw(7)),
+        &fact(&wtxn, statement_id, id, predicate, MemoryId::from_raw(7)),
         NOW,
     )
     .unwrap();
@@ -730,7 +731,7 @@ fn an_entity_cited_only_by_a_voided_claim_is_collectable() {
         &wtxn,
         scope(),
         SessionId::DEFAULT,
-        &fact(statement_id, id, predicate, MemoryId::from_raw(7)),
+        &fact(&wtxn, statement_id, id, predicate, MemoryId::from_raw(7)),
         NOW,
     )
     .unwrap();
@@ -1027,11 +1028,38 @@ fn edge(
 }
 
 fn fact(
+    wtxn: &redb::WriteTransaction,
     id: StatementId,
     subject: EntityId,
     predicate: PredicateId,
     evidence: MemoryId,
 ) -> Statement {
+    let row = MemoryMetadata::new_active(
+        evidence,
+        scope().namespace(),
+        scope().space(),
+        SessionId::DEFAULT,
+        evidence.slot(),
+        evidence.version(),
+        None,
+        TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        NOW,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&evidence.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        evidence.to_be_bytes(),
+    )
+    .unwrap();
     let mut entries: SmallVec<[EvidenceEntry; brain_core::INLINE_EVIDENCE_CAP]> = SmallVec::new();
     entries.push(EvidenceEntry::from_parts(
         evidence,

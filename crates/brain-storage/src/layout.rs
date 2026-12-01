@@ -77,6 +77,32 @@ pub const WAL_DIR: &str = "wal";
 /// `ns/` — the parent of every namespace's store directory.
 pub const NS_DIR: &str = "ns";
 
+/// `spaces/` — the parent of every space's directory inside one namespace.
+pub const SPACES_DIR: &str = "spaces";
+
+/// `tip` — a space's monotonic watermark: the frames its segments hold and
+/// the rows in them.
+///
+/// A reader that matches a tip it recorded earlier knows no row has been
+/// added since. Written only after the frame it counts is sealed and synced,
+/// so a tip never names a row a reader cannot find.
+pub const SPACE_TIP_FILE: &str = "tip";
+
+/// `vectors/` — a space's sealed vector segments.
+///
+/// Append-only in arrival order. Every frame in a segment is sealed under one
+/// key, so destroying a subject's key makes every frame of theirs
+/// unreadable.
+pub const SPACE_VECTORS_DIR: &str = "vectors";
+
+/// `derived/` — a space's droppable indexes.
+///
+/// Nothing an answer depends on is stored here: every file in it is
+/// reconstructed from the space's sealed segments and its rows, so the
+/// directory may be removed whole at any moment and is outside the snapshot
+/// set.
+pub const SPACE_DERIVED_DIR: &str = "derived";
+
 /// `namespaces.catalog` — the shard's record of which namespaces it holds and
 /// what each one's directory is called.
 pub const NAMESPACE_CATALOG_FILE: &str = "namespaces.catalog";
@@ -356,6 +382,22 @@ impl NamespacePaths {
     /// The namespace's derived LLM cache database.
     pub fn llm_cache_db(&self) -> PathBuf {
         self.root.join(LLM_CACHE_DB_FILE)
+    }
+
+    #[must_use]
+    /// The parent of every space's directory inside this namespace.
+    pub fn spaces_root(&self) -> PathBuf {
+        self.root.join(SPACES_DIR)
+    }
+
+    #[must_use]
+    /// The typed paths one space owns inside this namespace.
+    ///
+    /// A space is named by its own id, which is deployment-unique, so it
+    /// needs no catalog of its own: the namespace's address places the
+    /// directory and the space id names it.
+    pub fn space(&self, space: brain_core::SpaceId) -> SpacePaths {
+        SpacePaths::at(&self.root, space)
     }
 
     #[must_use]
@@ -946,5 +988,78 @@ mod tests {
         assert_ne!(one.statements_tantivy(), two.statements_tantivy());
         assert!(one.memory_text_tantivy().starts_with(one.root()));
         assert!(one.statements_tantivy().starts_with(one.root()));
+    }
+}
+
+/// Typed view of one space's directory inside a namespace.
+///
+/// A space is the unit every read and write already names: the request
+/// carries `(namespace, space)` and the directory is that pair made physical.
+/// Nothing addressed through here reaches another space, so a scan ranges
+/// over exactly the rows the caller owns and a space filter has nothing left
+/// to remove.
+///
+/// `tip` and `vectors/` are authoritative; `derived/` is not, and may be
+/// removed whole at any moment.
+#[derive(Debug, Clone)]
+pub struct SpacePaths {
+    /// The space's directory.
+    pub root: PathBuf,
+}
+
+impl SpacePaths {
+    /// The directory `space` owns inside the namespace rooted at
+    /// `namespace_root`.
+    #[must_use]
+    pub fn at(namespace_root: impl AsRef<Path>, space: brain_core::SpaceId) -> Self {
+        Self {
+            root: namespace_root
+                .as_ref()
+                .join(SPACES_DIR)
+                .join(space.0.to_string()),
+        }
+    }
+
+    /// The space's directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The space's monotonic watermark.
+    #[must_use]
+    pub fn tip(&self) -> PathBuf {
+        self.root.join(SPACE_TIP_FILE)
+    }
+
+    /// The space's sealed vector segments.
+    #[must_use]
+    pub fn vectors(&self) -> PathBuf {
+        self.root.join(SPACE_VECTORS_DIR)
+    }
+
+    /// One vector segment, named for its sequence number and zero-padded to
+    /// ten digits so a directory listing is in append order.
+    #[must_use]
+    pub fn vector_segment(&self, sequence: u64) -> PathBuf {
+        self.vectors().join(format!("{sequence:010}.vec"))
+    }
+
+    /// The space's droppable indexes.
+    #[must_use]
+    pub fn derived(&self) -> PathBuf {
+        self.root.join(SPACE_DERIVED_DIR)
+    }
+
+    /// Create the space's directories, including every parent.
+    ///
+    /// Idempotent: a directory that already exists is left as it is.
+    ///
+    /// # Errors
+    /// Any failure creating a directory.
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.vectors())?;
+        std::fs::create_dir_all(self.derived())?;
+        Ok(())
     }
 }

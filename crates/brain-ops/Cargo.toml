@@ -60,6 +60,7 @@ futures-lite = { workspace = true }
 
 [dev-dependencies]
 brain-crypto = { path = "../brain-crypto" }
+criterion.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 # Subscribe wal-record-projection tests build the exact CBOR event body
@@ -73,3 +74,7 @@ proptest.workspace = true
 # executor; tests drive the futures via the lightweight block-on so
 # they don't pull in tokio for a single async helper.
 futures-lite.workspace = true
+
+[[bench]]
+name = "space_scan"
+harness = false

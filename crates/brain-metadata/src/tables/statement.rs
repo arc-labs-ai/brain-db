@@ -247,8 +247,31 @@ pub const STATEMENT_CHAIN_TABLE: TableDefinition<
     [u8; 16],
 > = TableDefinition::new("statement_chain");
 
-pub const EVIDENCE_OVERFLOW_TABLE: TableDefinition<'static, [u8; 16], EvidenceOverflow> =
+/// `(namespace_id, space_id_bytes, overflow_id_bytes)` → evidence entries.
+/// Readers must hold the owning statement's scope and overflow id. Every
+/// scope's overflow rows occupy one contiguous range.
+pub const EVIDENCE_OVERFLOW_TABLE: TableDefinition<'static, EvidenceOverflowKey, EvidenceOverflow> =
     TableDefinition::new("evidence_overflow");
+
+/// Scope and the overflow id cited by a statement in that scope.
+pub type EvidenceOverflowKey = (u32, [u8; 16], [u8; 16]);
+
+/// Address an overflow row in its owning statement's scope.
+#[must_use]
+pub fn evidence_overflow_key(scope: RowScope, overflow: [u8; 16]) -> EvidenceOverflowKey {
+    (scope.namespace_id, scope.space_id_bytes, overflow)
+}
+
+/// Inclusive bounds for every evidence overflow row in one scope.
+#[must_use]
+pub fn evidence_overflow_scope_bounds(
+    scope: RowScope,
+) -> (EvidenceOverflowKey, EvidenceOverflowKey) {
+    (
+        evidence_overflow_key(scope, [0; 16]),
+        evidence_overflow_key(scope, [0xff; 16]),
+    )
+}
 
 /// Queue of statement ids awaiting Statement-HNSW embedding.
 ///
@@ -1212,7 +1235,7 @@ mod tests {
             .map(|i| sample_evidence_entry(i as u8, (i as u16) * 100))
             .collect();
         let row = EvidenceOverflow::from_entries(id, &entries, 1_700_000_000_000_000_000);
-        let key = row.overflow_id_bytes;
+        let key = evidence_overflow_key(RowScope::from_bytes(7, [8; 16]), row.overflow_id_bytes);
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -1227,5 +1250,76 @@ mod tests {
         assert_eq!(got, row);
         let back = got.to_entries();
         assert_eq!(back, entries);
+    }
+
+    #[test]
+    fn evidence_overflow_scope_ranges_isolate_and_round_trip_interleaved_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::from_bytes(7, [8; 16]);
+        let sibling = RowScope::from_bytes(7, [9; 16]);
+        let stranger = RowScope::from_bytes(8, [8; 16]);
+        let absent = RowScope::from_bytes(7, [10; 16]);
+        let entries = vec![sample_evidence_entry(1, 750)];
+        let expected: Vec<_> = [[0; 16], [2; 16], [0xff; 16]]
+            .into_iter()
+            .map(|id| {
+                (
+                    evidence_overflow_key(scope, id),
+                    EvidenceOverflow::from_entries(EvidenceOverflowId::from(id), &entries, 123),
+                )
+            })
+            .collect();
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+            for (key, row) in &expected {
+                table.insert(key, row).unwrap();
+            }
+            for other in [sibling, stranger] {
+                for id in [[1; 16], [3; 16]] {
+                    let row =
+                        EvidenceOverflow::from_entries(EvidenceOverflowId::from(id), &entries, 456);
+                    table
+                        .insert(&evidence_overflow_key(other, id), &row)
+                        .unwrap();
+                }
+            }
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+        let (lo, hi) = evidence_overflow_scope_bounds(scope);
+        let rows: Vec<_> = table
+            .range(lo..=hi)
+            .unwrap()
+            .map(|entry| {
+                let (key, row) = entry.unwrap();
+                (key.value(), row.value())
+            })
+            .collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows[1].1.to_entries(), entries);
+        let (lo, hi) = evidence_overflow_scope_bounds(absent);
+        assert_eq!(table.range(lo..=hi).unwrap().count(), 0);
+        assert!(table
+            .get(&evidence_overflow_key(sibling, [2; 16]))
+            .unwrap()
+            .is_none());
+        for other in [sibling, stranger] {
+            let (lo, hi) = evidence_overflow_scope_bounds(other);
+            let keys: Vec<_> = table
+                .range(lo..=hi)
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    evidence_overflow_key(other, [1; 16]),
+                    evidence_overflow_key(other, [3; 16]),
+                ]
+            );
+        }
     }
 }

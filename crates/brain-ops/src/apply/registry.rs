@@ -68,9 +68,27 @@ pub fn apply_space_delete(
         return Err(ApplyError::PhaseMisShape("expected SpaceDelete"));
     };
     let (ns, space) = scope_bytes(write);
-    let report =
-        brain_metadata::space_purge(wtxn, aids, space_keys, ns, space, at_unix_nanos / 1_000_000)
-            .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
+    let report = brain_metadata::space_delete_registry(
+        wtxn,
+        aids,
+        space_keys,
+        // The apply path holds a shared handle to the credential store, not
+        // the exclusive one an erase needs, so this purge reaches no provider
+        // override. The space's own overrides stay readable until a caller
+        // holding that store removes them.
+        None,
+        ns,
+        space,
+        at_unix_nanos / 1_000_000,
+    )
+    .map_err(|e| ApplyError::Metadata(format!("space_delete: {e}")))?;
+    if !report.credentials_purged {
+        tracing::warn!(
+            target: "brain_ops::apply",
+            namespace_id = ns,
+            "space delete erased no provider override: the apply path reaches no credential store",
+        );
+    }
     Ok(PhaseAck::SpaceDeleted {
         existed: report.existed,
         memories_purged: report.memories,

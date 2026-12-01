@@ -2045,6 +2045,7 @@ mod tests {
                 old_version,
                 new_version: old_version + 1,
                 memory_id,
+                at_unix_nanos: TS + 1,
             }),
         )
         .unwrap();

@@ -252,21 +252,18 @@ pub struct UnlinkPayload {
     pub namespace_id: NamespaceId,
 }
 
-/// Reclaim payload.
-///
-/// Carries `slot_id`, `old_version`, and `new_version`; we add
-/// `memory_id` so the metadata sink can delete the reclaimed memory's
-/// row by primary key in O(1) instead of scanning the `memories` table.
+/// Slot retirement and evidence cleanup for one departing memory.
 ///
 /// On-disk layout: `slot_id` (u64) → `old_version` (u32) → `new_version`
-/// (u32) → `memory_id` (16 B). The base field ordering is preserved with
-/// the new field appended.
+/// (u32) → `memory_id` (16 B) → `at_unix_nanos` (u64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReclaimPayload {
     pub slot_id: u64,
     pub old_version: u32,
     pub new_version: u32,
     pub memory_id: MemoryId,
+    /// Decision time used for evidence confidence and statement tombstones on replay.
+    pub at_unix_nanos: u64,
 }
 
 impl ReclaimPayload {
@@ -281,6 +278,9 @@ impl ReclaimPayload {
             .is_none_or(|next| self.new_version < next)
         {
             return Err("Reclaim must advance the departing occupant's version without overflow");
+        }
+        if self.at_unix_nanos == 0 {
+            return Err("Reclaim must carry a nonzero timestamp");
         }
         Ok(())
     }
@@ -1339,6 +1339,7 @@ fn encode_reclaim(p: &ReclaimPayload, out: &mut Vec<u8>) {
     put_u32_le(out, p.old_version);
     put_u32_le(out, p.new_version);
     put_memory_id(out, p.memory_id);
+    put_u64_le(out, p.at_unix_nanos);
 }
 
 fn decode_reclaim(r: &mut Reader<'_>) -> Result<ReclaimPayload, WalPayloadError> {
@@ -1347,6 +1348,7 @@ fn decode_reclaim(r: &mut Reader<'_>) -> Result<ReclaimPayload, WalPayloadError>
         old_version: r.u32_le()?,
         new_version: r.u32_le()?,
         memory_id: r.memory_id()?,
+        at_unix_nanos: r.u64_le()?,
     })
 }
 
@@ -1883,6 +1885,7 @@ mod tests {
                 old_version: 3,
                 new_version: 4,
                 memory_id: mid(0xDEAD_BEEF),
+                at_unix_nanos: 1_700_000_000_000_000_002,
             }),
             WalPayload::Consolidate(ConsolidatePayload {
                 new_memory_id: mid(20),
@@ -1999,6 +2002,42 @@ mod tests {
         assert_eq!(
             WalPayload::decode(WalRecordKind::RelationCreate, &bytes).unwrap(),
             WalPayload::RelationLink(relation),
+        );
+    }
+
+    #[test]
+    fn reclaim_round_trips_with_decision_timestamp() {
+        let payload = ReclaimPayload {
+            slot_id: 0xCAFE,
+            old_version: 7,
+            new_version: 8,
+            memory_id: MemoryId::pack(1, 0xCAFE, 7),
+            at_unix_nanos: 1_700_000_000_000_000_002,
+        };
+        assert_eq!(payload.validate(), Ok(()));
+        let encoded = WalPayload::Reclaim(payload).encode_to_bytes();
+        assert_eq!(encoded.len(), 40);
+        assert_eq!(&encoded[32..40], &payload.at_unix_nanos.to_le_bytes());
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::Reclaim, &encoded).unwrap(),
+            WalPayload::Reclaim(payload),
+        );
+    }
+
+    #[test]
+    fn reclaim_rejects_zero_timestamp() {
+        let mut payload = ReclaimPayload {
+            slot_id: 0xCAFE,
+            old_version: 7,
+            new_version: 8,
+            memory_id: MemoryId::pack(1, 0xCAFE, 7),
+            at_unix_nanos: 1_700_000_000_000_000_002,
+        };
+        assert_eq!(payload.validate(), Ok(()));
+        payload.at_unix_nanos = 0;
+        assert_eq!(
+            payload.validate(),
+            Err("Reclaim must carry a nonzero timestamp"),
         );
     }
 

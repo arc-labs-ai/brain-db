@@ -407,7 +407,7 @@ fn evidence_memories(
     scope: RowScope,
     stmt: &Statement,
 ) -> Vec<MemoryId> {
-    read_evidence_ids(rtxn, &stmt.evidence)
+    read_evidence_ids(rtxn, scope, &stmt.evidence)
         .unwrap_or_default()
         .into_iter()
         .filter(|m| memory_time(rtxn, scope, *m).is_some())

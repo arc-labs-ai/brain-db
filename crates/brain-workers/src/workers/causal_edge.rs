@@ -454,8 +454,23 @@ fn collect_pairs_for_statement(
         return Ok(Some(CausalSkipReason::LowConfidence));
     }
 
+    // Evidence and related statements are addressed in the statement's scope.
+    let stmt_scope = {
+        use brain_metadata::tables::statement::STATEMENTS_TABLE;
+        let table = rtxn
+            .open_table(STATEMENTS_TABLE)
+            .map_err(|e| WorkerError::Ops(format!("open STATEMENTS_TABLE: {e}")))?;
+        let row = table
+            .get(&sid.to_bytes())
+            .map_err(|e| WorkerError::Ops(format!("STATEMENTS_TABLE.get: {e}")))?;
+        let Some(row) = row else {
+            return Ok(Some(CausalSkipReason::StatementMissing));
+        };
+        row.value().scope()
+    };
     let effect_memories = top_evidence_memory_ids(
         &rtxn,
+        stmt_scope,
         &statement.evidence,
         knobs.max_effect_memories_per_statement,
     )?;
@@ -497,25 +512,6 @@ fn collect_pairs_for_statement(
         }
     };
 
-    // The processed statement's `(namespace, space)` scope, read from
-    // its row, so the related-statement walk stays within this tenant.
-    let stmt_scope = {
-        use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
-        rtxn.open_table(STATEMENTS_TABLE)
-            .ok()
-            .and_then(|t| {
-                t.get(&sid.to_bytes()).ok().flatten().map(|g| {
-                    let m: StatementMetadata = g.value();
-                    brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
-                })
-            })
-            .unwrap_or_else(|| {
-                brain_metadata::RowScope::from_bytes(
-                    brain_core::NamespaceId::SYSTEM.raw(),
-                    [0u8; 16],
-                )
-            })
-    };
     let related = related_statements_for_entity(
         &rtxn,
         stmt_scope,
@@ -528,8 +524,12 @@ fn collect_pairs_for_statement(
 
     let mut produced = 0usize;
     for r in &related {
-        let cause_memories =
-            top_evidence_memory_ids(&rtxn, &r.evidence, knobs.max_cause_memories_per_statement)?;
+        let cause_memories = top_evidence_memory_ids(
+            &rtxn,
+            stmt_scope,
+            &r.evidence,
+            knobs.max_cause_memories_per_statement,
+        )?;
         for cm in &cause_memories {
             for em in &effect_memories {
                 if cm == em {
@@ -557,6 +557,7 @@ fn collect_pairs_for_statement(
 /// presence here would write an edge that immediately dangles.
 fn top_evidence_memory_ids(
     rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     evidence: &EvidenceRef,
     cap: usize,
 ) -> Result<Vec<MemoryId>, WorkerError> {
@@ -569,7 +570,7 @@ fn top_evidence_memory_ids(
             .map(|e| (e.memory_id, e.confidence_milli))
             .collect(),
         EvidenceRef::Overflow(oid) => {
-            let loaded = evidence_overflow_load(rtxn, *oid)
+            let loaded = evidence_overflow_load(rtxn, scope, *oid)
                 .map_err(|e| WorkerError::Ops(format!("evidence_overflow_load: {e}")))?;
             loaded
                 .unwrap_or_default()

@@ -586,6 +586,12 @@ pub fn relations_with_evidence(
 
 /// Create a new relation.
 ///
+/// Both endpoints must reside in the caller's exact namespace and space.
+/// An absent or non-resident endpoint returns [`RelationOpError::UnknownEntity`]
+/// with the same id, so a refusal reveals no entity in another scope.
+/// Attribution and keying scope mismatches are refused before endpoint
+/// resolution, regardless of whether either endpoint exists.
+///
 /// Endpoints are validated against the entity types the relation type
 /// declares. An inverted relation — one whose endpoints are the exact
 /// mirror image of a concretely declared `from` / `to` pair — is
@@ -613,8 +619,10 @@ pub fn relation_create(
         ));
     }
 
-    let from_entity_type = require_entity_exists(wtxn, r.from_entity)?;
-    let to_entity_type = require_entity_exists(wtxn, r.to_entity)?;
+    require_attribution_scope(scope, attribution)?;
+
+    let from_entity_type = require_entity_exists(wtxn, scope, r.from_entity)?;
+    let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
     let (cardinality, is_symmetric) = (declared.cardinality, declared.is_symmetric);
 
@@ -728,6 +736,9 @@ pub fn relation_create(
 
 /// Supersede `old_id` with `new_relation`.
 ///
+/// Both replacement endpoints must reside in the caller's exact scope;
+/// absent and non-resident endpoints return [`RelationOpError::UnknownEntity`].
+///
 /// `attribution` is the subject asserting the replacement, and the
 /// replacement's properties seal under it. The superseded row keeps its
 /// own subject and its own sealed properties — a supersession rewrites
@@ -762,6 +773,8 @@ pub fn relation_supersede(
     if scope != old.scope() {
         return Err(RelationOpError::NotFound(old_id));
     }
+    require_entity_exists(wtxn, scope, new_relation.from_entity)?;
+    require_entity_exists(wtxn, scope, new_relation.to_entity)?;
     if old.is_tombstoned() {
         return Err(RelationOpError::AlreadyTombstoned(old_id));
     }
@@ -849,15 +862,58 @@ pub fn relation_tombstone(
 // Internal helpers.
 // ---------------------------------------------------------------------------
 
-/// Assert the endpoint entity exists and return its entity type.
+/// Refuse attribution and sealing modes that cannot own a row in `scope`.
+///
+/// Scope and keying refusals depend only on the request. Replay's ciphertext
+/// variant must also match whether the request names a contributing subject.
+fn require_attribution_scope(
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+) -> Result<(), RelationPropertyError> {
+    use crate::tables::entity_mention::{MentionKeyError, MentionSeal};
+
+    let knowledge = scope.is_knowledge_space();
+    if knowledge && attribution.subject().is_some() {
+        return Err(RelationPropertyError::SubjectInKnowledgeSpace);
+    }
+    match attribution {
+        RelationAttribution::Tenant { .. } if !knowledge => {
+            Err(RelationPropertyError::TenantOutsideKnowledgeSpace)
+        }
+        RelationAttribution::Sealed {
+            subject,
+            properties,
+        } => match (properties, subject) {
+            (Some(MentionSeal::Subject(_)), None) | (Some(MentionSeal::Space(_)), Some(_)) => {
+                Err(RelationPropertyError::Key(MentionKeyError::VariantMismatch))
+            }
+            (Some(MentionSeal::Space(_)), None) if !knowledge => {
+                Err(RelationPropertyError::TenantOutsideKnowledgeSpace)
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Return the type of an endpoint resident in the caller's exact scope.
+///
+/// Missing and non-resident ids receive the same refusal and id payload.
+/// An ordinary entity references the knowledge base through
+/// [`crate::tables::entity::EntityMetadata::kb_ref_bytes`]; that pointer does
+/// not make the knowledge-space entity a resident endpoint. A relation may
+/// name a knowledge-space endpoint only when it is itself in that space.
 fn require_entity_exists(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     id: EntityId,
 ) -> Result<EntityTypeId, RelationOpError> {
     use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
     let t = wtxn.open_table(ENTITIES_TABLE)?;
     let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    let row = row.ok_or(RelationOpError::UnknownEntity(id))?;
+    let row = row
+        .filter(|row| row.scope() == scope)
+        .ok_or(RelationOpError::UnknownEntity(id))?;
     Ok(EntityTypeId::from(row.entity_type_id))
 }
 
@@ -1267,6 +1323,13 @@ mod tests {
 
     fn make_entity(db: &mut crate::MetadataDb, name: &str) -> EntityId {
         let id = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, test_scope(), id, name);
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn put_entity_in_scope(wtxn: &WriteTransaction, scope: RowScope, id: EntityId, name: &str) {
         let n = normalize_name(name);
         let e = Entity::new_active(
             id,
@@ -1275,20 +1338,22 @@ mod tests {
             n,
             1_700_000_000_000_000_000,
         );
-        let wtxn = db.write_txn().unwrap();
+        let subject = if scope.is_knowledge_space() {
+            None
+        } else {
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT)
+        };
         entity_put_named(
-            &wtxn,
+            wtxn,
             &crate::tables::entity_mention::fixture_entity_keys(),
-            test_scope(),
+            scope,
             &e,
-            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            subject,
             brain_core::SessionId::DEFAULT,
             brain_core::MemoryId::from_raw(1),
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
-        id
     }
 
     /// Insert an entity of an arbitrary entity type (the `make_entity`
@@ -1485,7 +1550,11 @@ mod tests {
             "a tombstoned relation still names its type"
         );
         let other_scope = RowScope::from_bytes(test_scope().namespace_id + 1, [0xAB; 16]);
-        let second = fresh_rel(relation_type, from, to, false);
+        let other_from = EntityId::new();
+        let other_to = EntityId::new();
+        put_entity_in_scope(&wtxn, other_scope, other_from, "other-from");
+        put_entity_in_scope(&wtxn, other_scope, other_to, "other-to");
+        let second = fresh_rel(relation_type, other_from, other_to, false);
         relation_create(
             &wtxn,
             other_scope,
@@ -1616,6 +1685,381 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RelationOpError::UnknownEntity(_)));
+    }
+
+    #[test]
+    fn create_refuses_attribution_scope_mismatches_before_endpoint_resolution() {
+        use crate::tables::entity_mention::FIXTURE_SUBJECT;
+        use crate::tables::relation::seal_relation_properties;
+
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let knowledge = RowScope::from_bytes(scope.namespace_id, scope.knowledge_space());
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let space_seal = seal_relation_properties(
+            knowledge,
+            RelationId::new(),
+            0,
+            b"tenant assertion",
+            &RelationAttribution::Tenant { keys: &keys },
+        )
+        .unwrap()
+        .unwrap();
+        let wtxn = db.write_txn().unwrap();
+
+        for (scope, attribution, expected) in [
+            (
+                scope,
+                RelationAttribution::Tenant { keys: &keys },
+                RelationPropertyError::TenantOutsideKnowledgeSpace,
+            ),
+            (
+                knowledge,
+                RelationAttribution::Subject {
+                    subject: FIXTURE_SUBJECT,
+                    keys: &keys,
+                },
+                RelationPropertyError::SubjectInKnowledgeSpace,
+            ),
+            (
+                knowledge,
+                RelationAttribution::Sealed {
+                    subject: Some(FIXTURE_SUBJECT),
+                    properties: None,
+                },
+                RelationPropertyError::SubjectInKnowledgeSpace,
+            ),
+            (
+                scope,
+                RelationAttribution::Sealed {
+                    subject: None,
+                    properties: Some(&space_seal),
+                },
+                RelationPropertyError::TenantOutsideKnowledgeSpace,
+            ),
+        ] {
+            for properties in [Vec::new(), b"assertion".to_vec()] {
+                let mut relation = fresh_rel(
+                    RelationTypeId::from(9999),
+                    EntityId::new(),
+                    EntityId::new(),
+                    false,
+                );
+                relation.properties_blob = properties;
+                let refusal = relation_create(
+                    &wtxn,
+                    scope,
+                    &attribution,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                match refusal {
+                    RelationOpError::Properties(found) => assert_eq!(found, expected),
+                    other => panic!("expected {expected:?}, found {other:?}"),
+                }
+                assert!(wtxn
+                    .open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .get(&relation.id.to_bytes())
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn kb_reference_does_not_admit_a_knowledge_space_relation_endpoint() {
+        use crate::entity::ops::entity_set_kb_ref;
+        use crate::tables::entity::ENTITIES_TABLE;
+
+        let (_dir, mut db) = open_db();
+        let local = make_entity(&mut db, "local identity");
+        let ty = intern_type(&mut db, "kb_reference", Cardinality::ManyToMany, false);
+        let scope = test_scope();
+        let knowledge = RowScope::from_bytes(scope.namespace_id, scope.knowledge_space());
+        let canonical = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, knowledge, canonical, "canonical identity");
+        entity_set_kb_ref(&wtxn, local, Some(canonical)).unwrap();
+
+        let row = wtxn
+            .open_table(ENTITIES_TABLE)
+            .unwrap()
+            .get(&local.to_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(row.scope(), scope);
+        assert_eq!(row.kb_ref(), Some(canonical));
+
+        for (from, to) in [(local, canonical), (canonical, local)] {
+            let relation = fresh_rel(ty, from, to, false);
+            let refusal = relation_create(
+                &wtxn,
+                scope,
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &relation,
+                0,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                refusal,
+                RelationOpError::UnknownEntity(id) if id == canonical
+            ));
+            assert!(wtxn
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(&relation.id.to_bytes())
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn create_nonresident_endpoints_are_indistinguishable_from_unknown_ids() {
+        let (_dir, mut db) = open_db();
+        let local = make_entity(&mut db, "resident");
+        let ty = intern_type(&mut db, "residence", Cardinality::ManyToMany, false);
+        let scope = test_scope();
+        let nonresident_scopes = [
+            RowScope::from_bytes(scope.namespace_id, [0xCD; 16]),
+            RowScope::from_bytes(999, scope.space_id_bytes),
+            RowScope::from_bytes(scope.namespace_id, scope.knowledge_space()),
+        ];
+        let wtxn = db.write_txn().unwrap();
+
+        for endpoint_scope in nonresident_scopes {
+            for from_is_nonresident in [true, false] {
+                let endpoint = EntityId::new();
+                let relation = if from_is_nonresident {
+                    fresh_rel(ty, endpoint, local, false)
+                } else {
+                    fresh_rel(ty, local, endpoint, false)
+                };
+                let unknown = relation_create(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &unknown,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+
+                let name = if from_is_nonresident { "from" } else { "to" };
+                put_entity_in_scope(&wtxn, endpoint_scope, endpoint, name);
+                let nonresident = relation_create(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    &relation,
+                    0,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &nonresident,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert_eq!(nonresident.to_string(), unknown.to_string());
+                assert_eq!(format!("{nonresident:?}"), format!("{unknown:?}"));
+                assert!(wtxn
+                    .open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .get(&relation.id.to_bytes())
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn create_with_both_endpoints_in_knowledge_space_round_trips() {
+        let (_dir, mut db) = open_db();
+        let ty = intern_type(
+            &mut db,
+            "knowledge_relation",
+            Cardinality::ManyToMany,
+            false,
+        );
+        let scope = RowScope::from_bytes(test_scope().namespace_id, test_scope().knowledge_space());
+        let from = EntityId::new();
+        let to = EntityId::new();
+        let relation = fresh_rel(ty, from, to, false);
+        let wtxn = db.write_txn().unwrap();
+        put_entity_in_scope(&wtxn, scope, from, "knowledge-from");
+        put_entity_in_scope(&wtxn, scope, to, "knowledge-to");
+        let keys = crate::tables::entity_mention::fixture_entity_keys();
+        let stored = relation_create(
+            &wtxn,
+            scope,
+            &RelationAttribution::Tenant { keys: &keys },
+            brain_core::SessionId::DEFAULT,
+            &relation,
+            0,
+        )
+        .unwrap();
+        assert_eq!(stored, relation.id);
+        let row = wtxn
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(&stored.to_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(row.scope(), scope);
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(relation_get(&rtxn, stored).unwrap(), Some(relation));
+    }
+
+    #[test]
+    fn supersede_refuses_nonresident_endpoints_without_changing_the_old_relation() {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "supersede-from");
+        let to = make_entity(&mut db, "supersede-to");
+        let ty = intern_type(
+            &mut db,
+            "supersede_residence",
+            Cardinality::ManyToMany,
+            false,
+        );
+        let scope = test_scope();
+        let old = fresh_rel(ty, from, to, false);
+        let wtxn = db.write_txn().unwrap();
+        assert_eq!(
+            relation_create(
+                &wtxn,
+                scope,
+                &RelationAttribution::Unattributed,
+                brain_core::SessionId::DEFAULT,
+                &old,
+                0,
+            )
+            .unwrap(),
+            old.id
+        );
+
+        for endpoint_scope in [
+            RowScope::from_bytes(scope.namespace_id, [0xCD; 16]),
+            RowScope::from_bytes(scope.namespace_id, scope.knowledge_space()),
+        ] {
+            for from_is_nonresident in [true, false] {
+                let endpoint = EntityId::new();
+                let replacement = if from_is_nonresident {
+                    fresh_rel(ty, endpoint, to, false)
+                } else {
+                    fresh_rel(ty, from, endpoint, false)
+                };
+                let unknown = relation_supersede(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    old.id,
+                    &replacement,
+                    1,
+                )
+                .unwrap_err();
+                let name = if from_is_nonresident { "from" } else { "to" };
+                put_entity_in_scope(&wtxn, endpoint_scope, endpoint, name);
+                let nonresident = relation_supersede(
+                    &wtxn,
+                    scope,
+                    &RelationAttribution::Unattributed,
+                    brain_core::SessionId::DEFAULT,
+                    old.id,
+                    &replacement,
+                    1,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    &unknown,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert!(matches!(
+                    &nonresident,
+                    RelationOpError::UnknownEntity(id) if *id == endpoint
+                ));
+                assert_eq!(nonresident.to_string(), unknown.to_string());
+                assert_eq!(format!("{nonresident:?}"), format!("{unknown:?}"));
+                let table = wtxn.open_table(RELATION_METADATA_TABLE).unwrap();
+                let row = table.get(&old.id.to_bytes()).unwrap().unwrap().value();
+                assert_eq!(relation_from_metadata(old.id, &row), old);
+                assert!(table.get(&replacement.id.to_bytes()).unwrap().is_none());
+            }
+        }
+        assert_eq!(
+            wtxn.open_table(EDGES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            wtxn.open_table(EDGES_REVERSE_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     // ----- Declared from / to entity type enforcement. -----

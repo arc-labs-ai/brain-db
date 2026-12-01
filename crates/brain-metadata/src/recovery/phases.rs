@@ -661,9 +661,10 @@ impl MetadataDb {
             // commit in SEPARATE transactions, so a statement row already
             // being present is no evidence that the row it cites is.
             if let Some((id, entries)) = &overflow {
-                evidence_overflow_put(&wtxn, *id, entries, s.extracted_at_unix_nanos).map_err(
-                    |e| MetadataSinkError::Corruption(format!("evidence_overflow_put: {e}")),
-                )?;
+                evidence_overflow_put(&wtxn, scope, *id, entries, s.extracted_at_unix_nanos)
+                    .map_err(|e| {
+                        MetadataSinkError::Corruption(format!("evidence_overflow_put: {e}"))
+                    })?;
             }
             // Idempotent re-replay: skip if the row is already present.
             let already = {
@@ -786,9 +787,16 @@ impl MetadataDb {
             // create's: `statement_supersede` inserts the new row through
             // `insert_new_statement`, which reads it.
             if let Some((id, entries)) = &overflow {
-                evidence_overflow_put(&wtxn, *id, entries, new_s.extracted_at_unix_nanos).map_err(
-                    |e| MetadataSinkError::Corruption(format!("evidence_overflow_put: {e}")),
-                )?;
+                evidence_overflow_put(
+                    &wtxn,
+                    b.new.scope(),
+                    *id,
+                    entries,
+                    new_s.extracted_at_unix_nanos,
+                )
+                .map_err(|e| {
+                    MetadataSinkError::Corruption(format!("evidence_overflow_put: {e}"))
+                })?;
             }
             // Idempotent re-replay: the new statement already existing
             // means the supersession (including the old row's flip) already
@@ -1197,8 +1205,10 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
 /// Schema movement reaches the same place. Dropping a predicate leaves
 /// every statement record naming it replaying into `UnknownPredicate`.
 ///
-/// Decode, storage, table and kind-registry faults stay corruption: those
-/// say the substrate is wrong rather than that the world moved on.
+/// Decode, storage, table and kind-registry faults stay corruption. A missing
+/// resident memory also stops recovery: a successful live write can lose its
+/// memory residence later, so skipping would discard a previously accepted
+/// statement.
 fn statement_rejection_is_replayable(e: &StatementOpError) -> bool {
     match e {
         StatementOpError::NotFound(_)
@@ -1219,6 +1229,7 @@ fn statement_rejection_is_replayable(e: &StatementOpError) -> bool {
         | StatementOpError::Table(_)
         | StatementOpError::Kind(_)
         | StatementOpError::DecodeFailed
+        | StatementOpError::UnknownEvidenceMemory(_)
         | StatementOpError::PredicateOp(_)
         | StatementOpError::EntityOp(_) => false,
     }
@@ -1338,6 +1349,11 @@ impl MetadataDb {
                 // in the restart-reconstruction table rather than hidden.
                 self.aids(),
                 self.space_keys(),
+                // Replay holds no handle to the namespace's credential
+                // store, so a replayed delete erases no provider
+                // override. The live apply reaches the same limit; a
+                // caller holding that store removes them.
+                None,
                 b.namespace_id,
                 b.space_id,
                 // The destruction record is stamped in milliseconds; the
@@ -4559,7 +4575,7 @@ define predicate admires {
     /// The fail-stop half of the statement contract, the sibling of the entity
     /// and relation cases: a storage, table, decode or nested-op fault is the
     /// substrate being wrong, not the request, and must keep aborting
-    /// recovery. A refusal the write path hands a caller stays a skip.
+    /// recovery. Stable request refusals stay skips.
     #[test]
     fn statement_storage_faults_are_fail_stop_and_refusals_are_skips() {
         use super::{statement_rejection_is_replayable, StatementOpError};
@@ -4597,5 +4613,13 @@ define predicate admires {
                 "{refusal} is a refusal the write path hands its caller",
             );
         }
+    }
+
+    #[test]
+    fn unknown_evidence_memory_is_not_a_replayable_rejection() {
+        let memory = brain_core::MemoryId::from_raw(41);
+        assert!(!super::statement_rejection_is_replayable(
+            &super::StatementOpError::UnknownEvidenceMemory(memory),
+        ));
     }
 }

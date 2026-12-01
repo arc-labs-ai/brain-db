@@ -136,8 +136,8 @@ pub fn verify_snapshot(
 /// 3. Reflink-copies `arena.bin`, `metadata.redb`, and each bundled WAL
 ///    segment into their `ShardPaths` locations.
 ///
-/// HNSW is intentionally not placed — it's rebuilt on the next spawn
-/// from the restored arena.
+/// HNSW is rebuilt on the next spawn from the restored redb
+/// `memory_vectors` table. Memories with no stored vector are skipped.
 ///
 /// # Errors
 ///

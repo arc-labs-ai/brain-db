@@ -31,6 +31,7 @@ use brain_metadata::schema::predicate::{
     predicate_drop_one, predicate_id_by_qname, predicate_intern_or_get, predicate_lookup_by_qname,
 };
 use brain_metadata::schema::store::{schema_upload, schema_upload_with_mode, SourceMode};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::RelationAttribution;
 use brain_metadata::{
     relation_create, relation_get, relation_list_from, relation_list_to, relation_supersede,
@@ -107,7 +108,38 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
     id
 }
 
-fn statement_for(predicate: brain_core::PredicateId, subject: EntityId) -> Statement {
+fn statement_for(
+    wtxn: &redb::WriteTransaction,
+    predicate: brain_core::PredicateId,
+    subject: EntityId,
+) -> Statement {
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope().namespace(),
+        scope().space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        NOW,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope().namespace_id,
+        scope().space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     Statement::new_root(
         StatementId::new(),
         StatementKind::Preference,
@@ -119,7 +151,7 @@ fn statement_for(predicate: brain_core::PredicateId, subject: EntityId) -> State
         brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            memory,
             brain_core::WriterIdentity::from_key_id(1),
             1.0,
             0,
@@ -560,7 +592,7 @@ fn apply(
             let w = db.write_txn().unwrap();
             let pid = predicate_intern_or_get(&w, DeclScope::base(NS), PREDICATES[name], 0, NOW)
                 .map_err(model_rejection)?;
-            let s = statement_for(pid, entities[0]);
+            let s = statement_for(&w, pid, entities[0]);
             let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
@@ -720,7 +752,7 @@ fn dropping_the_highest_numbered_predicate_then_declaring_a_new_one_leaves_old_r
     for name in ["prefers", "likes"] {
         let w = db.write_txn().unwrap();
         let p = predicate_intern_or_get(&w, DeclScope::base(NS), name, 0, NOW).unwrap();
-        let s = statement_for(p, subject);
+        let s = statement_for(&w, p, subject);
         let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
         w.commit().unwrap();
         model.statements.push((id, qname(name)));
@@ -758,7 +790,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
         &w,
         scope(),
         SessionId::DEFAULT,
-        &statement_for(p, subject),
+        &statement_for(&w, p, subject),
         NOW,
     )
     .unwrap();

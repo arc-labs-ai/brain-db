@@ -26,8 +26,10 @@
 //!   nor a hard forget can leave a memory's metadata or its plaintext behind.
 //! - A declaration the space itself made is erased with it, while the
 //!   namespace-wide base declarations stay.
-//! - The erase is one transaction. It either erases the space completely or
-//!   changes nothing, and re-running it erases nothing more.
+//! - Metadata erasure is one transaction. Space credentials are erased in
+//!   their own file before metadata rows are released. Namespace credentials
+//!   and sibling-space credentials remain. Re-running an erase removes
+//!   nothing more.
 //! - The space's resident charge is released with it. The namespace's budget
 //!   stops counting the erased space's bytes and stops holding its slot in the
 //!   same transaction that removes its rows, so a purge cannot leave a
@@ -47,6 +49,7 @@ use redb::{ReadableTable, WriteTransaction};
 use crate::aids::hype::hype_vectors_delete_memory;
 use crate::aids::question::statement_question_delete;
 use crate::aids::AidsCache;
+use crate::llm_credential::{LlmCredentialDb, LlmCredentialError};
 use crate::namespace::namespace_name_wtxn;
 use crate::tables::audit::{
     ENTITY_RESOLUTION_AUDIT_TABLE, EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE,
@@ -92,6 +95,7 @@ use crate::tables::residency::{
     budget_get_in_write, budget_write, residency_get_in_write, residency_remove, ResidencyError,
 };
 use crate::tables::schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE};
+use crate::tables::scope::DeclScope;
 use crate::tables::session::{
     session_range_bounds, session_scope_range_bounds, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
 };
@@ -110,6 +114,10 @@ use crate::tables::text::TEXTS_TABLE;
 pub struct SpacePurgeReport {
     /// Whether the space had a registry row. `false` means nothing was erased.
     pub existed: bool,
+    /// Whether this purge reached the namespace's credential store. `false`
+    /// means the space's provider overrides are still readable and a caller
+    /// holding that store must erase them.
+    pub credentials_purged: bool,
     /// Memories erased.
     pub memories: u64,
     /// Entities erased.
@@ -125,10 +133,12 @@ pub struct SpacePurgeReport {
     pub aids: u64,
 }
 
-/// Why a space erase could not complete. The caller abandons the transaction,
-/// which leaves the space whole.
+/// Why a space erase could not complete. The caller abandons the metadata
+/// transaction; credential erasure already committed in its own file remains.
 #[derive(thiserror::Error, Debug)]
 pub enum SpacePurgeError {
+    #[error("provider credentials: {0}")]
+    Credentials(#[from] LlmCredentialError),
     /// The resident charge could not be released, so the purge is refused
     /// rather than committed with the namespace still paying for a space that
     /// is gone.
@@ -162,6 +172,13 @@ pub enum SpacePurgeError {
 /// Erases every row the `(namespace, space)` scope owns, in the caller's write
 /// transaction, and reports what went.
 ///
+/// `credentials` must be the credential store belonging to `scope.namespace()`,
+/// and `namespace_id` must name that namespace. Space overrides are erased
+/// from that store; namespace-wide credentials and other spaces' overrides
+/// remain. Credential erasure commits before metadata rows are released. A
+/// later metadata failure can leave the space registered without its own
+/// credentials; a retry completes the metadata erase.
+///
 /// **The space key is destroyed first**, before a single row is released.
 /// A purge that only unlinked would leave every backup and every
 /// snapshot of those rows decryptable — strictly weaker on backups than
@@ -185,16 +202,19 @@ pub enum SpacePurgeError {
 /// delete record safe.
 ///
 /// # Errors
-/// Returns the redb or sub-operation failure that stopped the erase. A reported
-/// error means the space is whole, not partly erased.
+/// Returns the redb or sub-operation failure that stopped the erase. The caller
+/// must abandon the metadata transaction on error; committed credential
+/// erasure is not rolled back with it.
 pub fn space_purge(
     wtxn: &WriteTransaction,
     aids: Option<&AidsCache>,
     space_keys: &dyn crate::registry::keys::SpaceKeys,
+    credentials: Option<&mut LlmCredentialDb>,
     namespace_id: u32,
-    space_id: [u8; 16],
+    scope: DeclScope<'_>,
     now_unix_ms: u64,
 ) -> Result<SpacePurgeReport, SpacePurgeError> {
+    let space_id = scope.space_id();
     {
         let spaces = wtxn.open_table(SPACES_TABLE)?;
         if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
@@ -210,8 +230,20 @@ pub fn space_purge(
         space_keys.destroy_space_key(&namespace, &space, now_unix_ms)?;
     }
 
+    // A caller that cannot reach the namespace's credential store erases no
+    // provider override here. The report says so, so a space whose
+    // credentials outlive its rows is a reported state and not a silent one.
+    let credentials_purged = match credentials {
+        Some(store) => {
+            purge_credentials(store, scope)?;
+            true
+        }
+        None => false,
+    };
+
     let mut report = SpacePurgeReport {
         existed: true,
+        credentials_purged,
         ..SpacePurgeReport::default()
     };
 
@@ -244,6 +276,34 @@ pub fn space_purge(
     report.sessions = purge_registry(wtxn, namespace_id, space_id)?;
 
     Ok(report)
+}
+
+/// Erase every purpose registered at exactly this space in its credential
+/// file. Namespace-wide credentials and other spaces' overrides remain.
+fn purge_credentials(
+    credentials: &mut LlmCredentialDb,
+    scope: DeclScope<'_>,
+) -> Result<(), SpacePurgeError> {
+    let wtxn = credentials.write_txn()?;
+    let mut purposes = Vec::new();
+    {
+        let table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+        for entry in table.range(
+            (scope.namespace(), scope.space_id(), 0u8)
+                ..=(scope.namespace(), scope.space_id(), u8::MAX),
+        )? {
+            let (key, _) = entry?;
+            purposes.push(key.value().2);
+        }
+    }
+    {
+        let mut table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
+        for purpose in purposes {
+            table.remove(&(scope.namespace(), scope.space_id(), purpose))?;
+        }
+    }
+    wtxn.commit().map_err(LlmCredentialError::from)?;
+    Ok(())
 }
 
 /// Drop every retrieval aid the purged space owned, in the aid cache's own
@@ -559,7 +619,6 @@ fn purge_memories(
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;
         wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?
             .remove(id)?;
-        purge_forget_undo(wtxn, *id)?;
         purge_extraction_audit(wtxn, *id)?;
         purge_node_edges(wtxn, NodeRef::Memory(MemoryId::from_be_bytes(*id)))?;
         erased += 1;
@@ -593,10 +652,6 @@ fn purge_statements(
         };
         if row.space_id_bytes != space_id {
             continue;
-        }
-        if let Some(overflow) = row.evidence_overflow_id_bytes {
-            wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?
-                .remove(&overflow)?;
         }
         wtxn.open_table(STATEMENTS_TABLE)?.remove(id)?;
         erased += 1;
@@ -684,21 +739,6 @@ fn purge_node_edges(wtxn: &WriteTransaction, node: NodeRef) -> Result<(), SpaceP
     Ok(())
 }
 
-fn purge_forget_undo(wtxn: &WriteTransaction, memory_id: [u8; 16]) -> Result<(), SpacePurgeError> {
-    let mut keys = Vec::new();
-    {
-        let table = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
-        for entry in table.range((memory_id, [0u8; 16])..=(memory_id, [0xFFu8; 16]))? {
-            keys.push(entry?.0.value());
-        }
-    }
-    let mut table = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
-    for key in keys {
-        table.remove(&key)?;
-    }
-    Ok(())
-}
-
 /// Remove the memory's extraction-audit rows together with all three audit
 /// indexes, so no index row addresses a removed audit.
 fn purge_extraction_audit(
@@ -762,6 +802,11 @@ fn purge_scoped_indexes(
 ) -> Result<(), SpacePurgeError> {
     let ns = namespace_id;
     let sp = space_id;
+    let scope = crate::tables::scope::RowScope::from_bytes(ns, sp);
+    let (lo, hi) = crate::tables::forget_undo::forget_undo_scope_bounds(scope);
+    purge_range!(wtxn, FORGET_UNDO_LOG_TABLE, lo, hi);
+    let (lo, hi) = crate::tables::statement::evidence_overflow_scope_bounds(scope);
+    purge_range!(wtxn, EVIDENCE_OVERFLOW_TABLE, lo, hi);
 
     // The contest index. Ranged by scope rather than walked per entity: a
     // contest row names a subject id and a predicate id, so a row the
@@ -1146,20 +1191,6 @@ fn purge_declarations(
     }
     wtxn.open_table(SCHEMA_ACTIVE_VERSIONS_TABLE)?
         .remove(&(name, space_id))?;
-    let mut purposes: Vec<u8> = Vec::new();
-    {
-        let table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-        for entry in table.range((name, space_id, 0u8)..=(name, space_id, u8::MAX))? {
-            let (key, _) = entry?;
-            purposes.push(key.value().2);
-        }
-    }
-    {
-        let mut table = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
-        for purpose in purposes {
-            table.remove(&(name, space_id, purpose))?;
-        }
-    }
     Ok(())
 }
 
@@ -1280,6 +1311,93 @@ mod tests {
     use redb::ReadableTableMetadata;
 
     const T0: u64 = 1_700_000_000_000_000_000;
+
+    #[test]
+    fn scoped_satellites_are_purged_without_their_primary_rows() {
+        use crate::tables::forget_undo::{forget_undo_key, outcome, record_kind, ForgetUndoRecord};
+        use crate::tables::statement::{evidence_overflow_key, EvidenceOverflow};
+        use brain_core::EvidenceOverflowId;
+
+        let (_dir, db) = open_db();
+        let doomed = RowScope::from_bytes(7, [8; 16]);
+        let sibling = RowScope::from_bytes(7, [9; 16]);
+        let stranger = RowScope::from_bytes(8, [8; 16]);
+        let boundary = RowScope::from_bytes(u32::MAX, [0xff; 16]);
+        let scopes = [doomed, sibling, stranger, boundary];
+        let memory = [0xff; 16];
+        let dependent = [0xff; 16];
+        let undo = ForgetUndoRecord {
+            record_kind: record_kind::STATEMENT,
+            dropped_memory_id_bytes: memory,
+            dropped_writer_key_id: 42,
+            dropped_confidence_milli: 750,
+            dropped_timestamp_unix_nanos: T0,
+            dropped_extractor_id: 3,
+            prior_confidence: 0.75,
+            prior_is_current: 1,
+            prior_tombstone_reason: 0,
+            prior_overflow_id_bytes: Some(dependent),
+            outcome: outcome::EVIDENCE_DROPPED,
+            grace_expiry_unix_nanos: T0,
+        };
+        let entries = vec![EvidenceEntry::from_parts(
+            MemoryId::from_be_bytes(memory),
+            brain_core::WriterIdentity::from_key_id(42),
+            0.75,
+            T0,
+            ExtractorId::from(3),
+        )];
+        let overflow =
+            EvidenceOverflow::from_entries(EvidenceOverflowId::from(dependent), &entries, T0);
+        let wtxn = db.write_txn().unwrap();
+        for scope in scopes {
+            wtxn.open_table(FORGET_UNDO_LOG_TABLE)
+                .unwrap()
+                .insert(&forget_undo_key(scope, memory, dependent), &undo)
+                .unwrap();
+            wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)
+                .unwrap()
+                .insert(&evidence_overflow_key(scope, dependent), &overflow)
+                .unwrap();
+        }
+        purge_scoped_indexes(&wtxn, doomed.namespace_id, doomed.space_id_bytes).unwrap();
+        purge_scoped_indexes(&wtxn, boundary.namespace_id, boundary.space_id_bytes).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let undo_rows = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
+        let overflow_rows = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+        assert_eq!(undo_rows.len().unwrap(), 2);
+        assert_eq!(overflow_rows.len().unwrap(), 2);
+        for scope in [doomed, boundary] {
+            assert!(undo_rows
+                .get(&forget_undo_key(scope, memory, dependent))
+                .unwrap()
+                .is_none());
+            assert!(overflow_rows
+                .get(&evidence_overflow_key(scope, dependent))
+                .unwrap()
+                .is_none());
+        }
+        for scope in [sibling, stranger] {
+            assert_eq!(
+                undo_rows
+                    .get(&forget_undo_key(scope, memory, dependent))
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                undo
+            );
+            assert_eq!(
+                overflow_rows
+                    .get(&evidence_overflow_key(scope, dependent))
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                overflow
+            );
+        }
+    }
 
     /// Everything one seeded space owns, so a test can name the rows it
     /// expects to be gone.
@@ -1953,13 +2071,17 @@ mod tests {
     }
 
     fn purge(db: &MetadataDb, namespace_id: u32, space: [u8; 16]) -> SpacePurgeReport {
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut credentials = LlmCredentialDb::open(directory.path().join("llm_credentials.redb"))
+            .expect("credential store");
         let wtxn = db.write_txn().expect("write txn");
         let report = space_purge(
             &wtxn,
             db.aids(),
             db.space_keys(),
+            Some(&mut credentials),
             namespace_id,
-            space,
+            DeclScope::space("purge-fixture", space),
             T0 / 1_000_000,
         )
         .expect("purge");
@@ -2248,6 +2370,7 @@ mod tests {
                 slot_id: id.slot(),
                 old_version: id.version(),
                 new_version: id.version() + 1,
+                at_unix_nanos: T0 + 2,
             }),
         )
         .unwrap();

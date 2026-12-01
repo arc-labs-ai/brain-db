@@ -448,7 +448,9 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
             brain_core::EvidenceRef::Inline(entries) => {
                 entries.iter().map(|e| e.memory_id.to_be_bytes()).collect()
             }
-            brain_core::EvidenceRef::Overflow(_) => overflow_memory_ids(wtxn, &stmt.evidence)?,
+            brain_core::EvidenceRef::Overflow(_) => {
+                overflow_memory_ids(wtxn, row.scope(), &stmt.evidence)?
+            }
         };
         {
             let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
@@ -457,7 +459,7 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
             }
         }
 
-        reclaim_evidence_overflow(wtxn, &stmt.evidence)?;
+        reclaim_evidence_overflow(wtxn, row.scope(), &stmt.evidence)?;
     }
 
     // 5. by_event_time — only for Events.
@@ -494,14 +496,19 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
 /// Returns an empty vec for inline refs or a missing overflow row.
 fn overflow_memory_ids(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     reference: &brain_core::EvidenceRef,
 ) -> Result<Vec<[u8; 16]>, StatementOpError> {
-    use crate::tables::statement::{EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE};
+    use crate::tables::statement::{
+        evidence_overflow_key, EvidenceOverflow, EVIDENCE_OVERFLOW_TABLE,
+    };
     let brain_core::EvidenceRef::Overflow(id) = reference else {
         return Ok(Vec::new());
     };
     let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-    let row: Option<EvidenceOverflow> = t.get(&id.to_bytes())?.map(|g| g.value());
+    let row: Option<EvidenceOverflow> = t
+        .get(&evidence_overflow_key(scope, id.to_bytes()))?
+        .map(|g| g.value());
     Ok(row.map(|o| o.memory_ids).unwrap_or_default())
 }
 
@@ -669,6 +676,7 @@ mod reclaim_tests {
     use crate::schema::predicate::{predicate_intern, predicate_set_retention};
     use crate::statement::crud::{statement_create, statement_get};
     use crate::statement::tombstone::{statement_retract, statement_tombstone};
+    use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_core::{
         Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
         PredicateId, Slot, Statement, StatementObject, SubjectRef, TombstoneReason,
@@ -681,6 +689,38 @@ mod reclaim_tests {
     use crate::tables::scope::RowScope;
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    /// Evidence memories reside in the statement's namespace and space.
+    fn seed_evidence_memory(wtxn: &WriteTransaction, id: MemoryId) -> MemoryId {
+        let scope = test_scope();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            brain_core::SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            T0,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
@@ -1011,7 +1051,11 @@ mod reclaim_tests {
         let subj = make_entity(&mut db, "subj-tables");
         let obj = make_entity(&mut db, "obj-tables");
         let p = intern_fact(&mut db, "p_tables", false);
-        let mem = MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0);
+        let wtxn = db.write_txn().unwrap();
+        let mem = seed_evidence_memory(
+            &wtxn,
+            MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
+        );
         let mut s = fresh_fact(subj, p, obj);
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
         sv.push(EvidenceEntry::from_parts(
@@ -1023,7 +1067,6 @@ mod reclaim_tests {
         ));
         s.evidence = EvidenceRef::Inline(Box::new(sv));
 
-        let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
@@ -1208,6 +1251,7 @@ mod supersession_sweep_tests {
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::{statement_create, statement_get};
+    use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::scope::RowScope;
     use crate::tables::statement::STATEMENTS_BY_SESSION_TABLE;
     use brain_core::{
@@ -1222,6 +1266,38 @@ mod supersession_sweep_tests {
 
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    /// Evidence memories reside in the statement's namespace and space.
+    fn seed_evidence_memory(wtxn: &WriteTransaction, id: MemoryId) -> MemoryId {
+        let scope = test_scope();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            brain_core::SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            16,
+            T0,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
     }
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
@@ -1316,7 +1392,11 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-sweep");
         let o2 = make_entity(&mut db, "o2-sweep");
         let p = intern_stateful_fact(&mut db, "p_sweep");
-        let mem = MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0);
+        let wtxn = db.write_txn().unwrap();
+        let mem = seed_evidence_memory(
+            &wtxn,
+            MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
+        );
         // One writer channel declaring world time on both claims is rung 3's
         // channel-identity trigger, so f2 supersedes f1: f1 gets
         // superseded_by set and valid_to = f2's valid_from (T0).
@@ -1325,7 +1405,6 @@ mod supersession_sweep_tests {
         let mut f2 = fact_with_evidence(subj, p, o2, mem);
         f2.valid_from_unix_nanos = Some(T0);
 
-        let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), SESSION, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
@@ -1453,10 +1532,13 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-noop");
         let o2 = make_entity(&mut db, "o2-noop");
         let p = intern_stateful_fact(&mut db, "p_noop");
-        let mem = MemoryId::pack(9, brain_core::SessionId::DEFAULT.into(), 0);
+        let wtxn = db.write_txn().unwrap();
+        let mem = seed_evidence_memory(
+            &wtxn,
+            MemoryId::pack(9, brain_core::SessionId::DEFAULT.into(), 0),
+        );
         let f1 = fact_with_evidence(subj, p, o1, mem);
         let f2 = fact_with_evidence(subj, p, o2, mem);
-        let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();
@@ -1481,14 +1563,17 @@ mod supersession_sweep_tests {
         let o1 = make_entity(&mut db, "o1-dry");
         let o2 = make_entity(&mut db, "o2-dry");
         let p = intern_stateful_fact(&mut db, "p_dry");
-        let mem = MemoryId::pack(11, brain_core::SessionId::DEFAULT.into(), 0);
+        let wtxn = db.write_txn().unwrap();
+        let mem = seed_evidence_memory(
+            &wtxn,
+            MemoryId::pack(11, brain_core::SessionId::DEFAULT.into(), 0),
+        );
         // World time on one channel, so f2 supersedes f1 and leaves a victim
         // for the sweep to count.
         let mut f1 = fact_with_evidence(subj, p, o1, mem);
         f1.valid_from_unix_nanos = Some(T0 - 1);
         let mut f2 = fact_with_evidence(subj, p, o2, mem);
         f2.valid_from_unix_nanos = Some(T0);
-        let wtxn = db.write_txn().unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.write_txn().unwrap();

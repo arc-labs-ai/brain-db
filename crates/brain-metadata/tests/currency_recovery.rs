@@ -52,6 +52,14 @@ use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{PhaseBodyRecord, WalPayload};
 use redb::{ReadableDatabase, ReadableTable};
 
+mod resident_memory {
+    use brain_metadata as metadata;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/resident_memory.rs"
+    ));
+}
+
 const T0: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = 86_400_000_000_000;
 /// When the operator performed the operation.
@@ -74,6 +82,16 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
         .with_entity_keys(std::sync::Arc::new(
             brain_metadata::tables::entity_mention::fixture_entity_keys(),
         ));
+    // Every claim in this suite cites one resident evidence memory; the fixture
+    // seeds it with the store so a claim builder needs no write access.
+    let wtxn = md.db().begin_write().unwrap();
+    resident_memory::write_memory(
+        &wtxn,
+        scope(),
+        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
     (dir, md)
 }
 
@@ -100,7 +118,7 @@ fn intern(db: &redb::Database, name: &str) -> PredicateId {
     pid
 }
 
-/// One claim, built but not stored.
+/// One unstored claim whose evidence memory is resident in its writing scope.
 fn claim(
     id: StatementId,
     subject: EntityId,
@@ -110,8 +128,9 @@ fn claim(
     tier: TrustTier,
     valid_from: Option<u64>,
 ) -> Statement {
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
     let evidence = EvidenceEntry {
-        memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory_id: memory,
         writer: brain_core::WriterIdentity::from_key_id(1),
         confidence_milli: 0,
         timestamp_unix_nanos: 0,

@@ -260,6 +260,19 @@ pub fn run() -> ExitCode {
         );
     }
 
+    // The per-space graphs divide one budget per shard. A machine that would
+    // not say what it has runs on the fallback, and the retriever raises any
+    // budget too small to hold a single graph-bearing space.
+    let space_graph_budget = machine::space_graph_share_for(available)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(brain_ops::index::semantic_retriever::SPACE_HNSW_BUDGET_FALLBACK_BYTES);
+    if brain_ops::index::semantic_retriever::install_space_graph_budget(space_graph_budget) {
+        tracing::info!(
+            space_graph_budget_bytes = space_graph_budget,
+            "per-space graph budget installed"
+        );
+    }
+
     // A batch inside the CPU embedder holds one of a shard's blocking lanes
     // for the whole forward pass, so how many batches a shard may have inside
     // the model at once is the width of that pool. brain-embed cannot see the

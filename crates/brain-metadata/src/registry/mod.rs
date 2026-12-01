@@ -2,8 +2,9 @@
 //!
 //! Session rows are derived view state: every row is reconstructable
 //! from the memory/graph data it summarizes, and recovery replays the write
-//! records cleanly. No worker reconciles the denormalized counts, so they
-//! drift: `memory_count` is only ever incremented. These helpers are the
+//! records cleanly. A space's `memory_count` counts the memory rows it holds,
+//! including tombstoned rows, which remain stored and scanned. Writes of new
+//! rows increment it and reclamation decrements it. These helpers are the
 //! single write/read surface both the apply layer (live + recovery) and the
 //! wire handlers call.
 //!
@@ -32,10 +33,13 @@
 
 pub mod keys;
 
+use brain_core::NamespaceId;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
-use crate::space::purge::{space_purge, SpacePurgeError};
-use crate::tables::scope::RowScope;
+use crate::llm_credential::LlmCredentialDb;
+use crate::namespace::{namespace_name_wtxn, NamespaceOpError};
+use crate::space::purge::{space_purge, SpacePurgeError, SpacePurgeReport};
+use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::session::{
     session_key, session_scope_key, session_scope_range_bounds, SessionMetadata, SESSIONS_TABLE,
     SESSION_BY_SCOPE_TABLE,
@@ -263,6 +267,27 @@ fn bump_space_counts(
     Ok(())
 }
 
+/// Decrement the owning space's memory count after a memory row is removed.
+/// An absent space stays absent, and a count already at zero stays at zero.
+pub(crate) fn decrement_space_memory_count(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<(), RegistryError> {
+    let key = space_key(namespace_id, space_id);
+    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
+    let existing = {
+        let g = spaces.get(&key)?;
+        g.map(|v| v.value())
+    };
+    let Some(mut m) = existing else {
+        return Ok(());
+    };
+    m.memory_count = m.memory_count.saturating_sub(1);
+    spaces.insert(&key, &m)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Space CRUD.
 // ---------------------------------------------------------------------------
@@ -335,11 +360,16 @@ pub fn space_list(
     Ok(out)
 }
 
-/// Physically erase every row owned by `(namespace, space)` in one transaction.
+/// Physically erase every row owned by `(namespace, space)`.
 ///
 /// An absent space row is an idempotent no-op and returns `Ok(false)`. A
 /// present row is removed together with its memories, graph, declarations,
 /// indexes, vectors, audit rows, sessions, and registry data.
+///
+/// `credentials` belongs to the named namespace. Its space overrides commit
+/// their erasure before the metadata transaction releases the space's rows.
+/// A present space whose namespace name cannot be resolved is refused before
+/// its key or credentials are touched.
 ///
 /// [`space_purge`] destroys the space key **before** it releases
 /// anything, and refuses the whole purge if it cannot: see its docs for
@@ -348,11 +378,40 @@ pub fn space_delete_registry(
     wtxn: &WriteTransaction,
     aids: Option<&crate::AidsCache>,
     space_keys: &dyn SpaceKeys,
+    credentials: Option<&mut LlmCredentialDb>,
     namespace_id: u32,
     space_id: [u8; 16],
     now_unix_ms: u64,
-) -> Result<bool, SpacePurgeError> {
-    Ok(space_purge(wtxn, aids, space_keys, namespace_id, space_id, now_unix_ms)?.existed)
+) -> Result<SpacePurgeReport, SpacePurgeError> {
+    {
+        let spaces = wtxn.open_table(SPACES_TABLE)?;
+        if spaces.get(&space_key(namespace_id, space_id))?.is_none() {
+            return Ok(SpacePurgeReport::default());
+        }
+    }
+    // The namespace NAME is required by one thing only: erasing the space's
+    // provider overrides, which are keyed by name in their own file. A caller
+    // that supplies no credential store needs no name, and a tenant store
+    // does not hold its own namespace's name — so resolving it
+    // unconditionally refuses a delete that has nothing to look a name up
+    // for.
+    let id = NamespaceId::from(namespace_id);
+    let namespace = match credentials {
+        Some(_) => {
+            Some(namespace_name_wtxn(wtxn, id)?.ok_or(NamespaceOpError::UnknownNamespace { id })?)
+        }
+        None => None,
+    };
+    let scope = DeclScope::space(namespace.as_deref().unwrap_or(""), space_id);
+    space_purge(
+        wtxn,
+        aids,
+        space_keys,
+        credentials,
+        namespace_id,
+        scope,
+        now_unix_ms,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +565,29 @@ mod tests {
         (dir, db)
     }
 
+    fn credentials(
+        directory: &tempfile::TempDir,
+        db: &MetadataDb,
+        namespace_id: u32,
+    ) -> LlmCredentialDb {
+        let namespace = crate::tables::namespace::NamespaceDefinition::new(
+            NamespaceId::from(namespace_id),
+            format!("ns{namespace_id}"),
+            1,
+        );
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(crate::tables::namespace::NAMESPACES_TABLE)
+            .unwrap()
+            .insert(&namespace_id, &namespace)
+            .unwrap();
+        wtxn.open_table(crate::tables::namespace::NAMESPACE_BY_NAME_TABLE)
+            .unwrap()
+            .insert(namespace.name.as_str(), &namespace_id)
+            .unwrap();
+        wtxn.commit().unwrap();
+        LlmCredentialDb::open(directory.path().join("llm_credentials.redb")).unwrap()
+    }
+
     /// The keystore names this `(namespace_id, space_id)` pair.
     fn names(namespace_id: u32, space_id: [u8; 16]) -> (String, String) {
         keystore_names(RowScope::from_bytes(namespace_id, space_id))
@@ -538,8 +620,57 @@ mod tests {
     }
 
     #[test]
-    fn create_is_idempotent_then_delete() {
+    fn reclaimed_memory_decrements_only_its_space_count_and_saturates() {
         let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 100, true).unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 200, true).unwrap();
+        touch_on_write(&w, &keys, 4, space, "u:1", 0, 300, true).unwrap();
+        touch_on_write(&w, &keys, 3, [0x22; 16], "u:2", 0, 300, true).unwrap();
+        decrement_space_memory_count(&w, 3, space).unwrap();
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        let s = space_get(&r, 3, space).unwrap().unwrap();
+        assert_eq!(s.memory_count, 1);
+        assert_eq!(s.session_count, 1);
+        assert_eq!(s.created_at_unix_nanos, 100);
+        assert_eq!(s.last_active_unix_nanos, 200);
+        assert_eq!(space_get(&r, 4, space).unwrap().unwrap().memory_count, 1);
+        assert_eq!(
+            space_get(&r, 3, [0x22; 16]).unwrap().unwrap().memory_count,
+            1
+        );
+        drop(r);
+
+        let w = db.write_txn().unwrap();
+        for _ in 0..3 {
+            decrement_space_memory_count(&w, 3, space).unwrap();
+        }
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert_eq!(space_get(&r, 3, space).unwrap().unwrap().memory_count, 0);
+    }
+
+    #[test]
+    fn reclaimed_memory_does_not_provision_an_absent_space() {
+        let (_d, db) = db();
+        let space = [0x11; 16];
+        let w = db.write_txn().unwrap();
+        decrement_space_memory_count(&w, 3, space).unwrap();
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert!(space_get(&r, 3, space).unwrap().is_none());
+    }
+
+    #[test]
+    fn create_is_idempotent_then_delete() {
+        let (directory, db) = db();
+        let mut credentials = credentials(&directory, &db, 1);
         let keys = InMemorySpaceKeys::new();
         let space = [0x22; 16];
         let w = db.write_txn().unwrap();
@@ -551,7 +682,19 @@ mod tests {
         w.commit().unwrap();
 
         let w = db.write_txn().unwrap();
-        assert!(space_delete_registry(&w, None, &keys, 1, space, 1_700_000_000_000).unwrap());
+        assert!(
+            space_delete_registry(
+                &w,
+                None,
+                &keys,
+                Some(&mut credentials),
+                1,
+                space,
+                1_700_000_000_000,
+            )
+            .unwrap()
+            .existed
+        );
         w.commit().unwrap();
         let r = db.read_txn().unwrap();
         assert!(space_get(&r, 1, space).unwrap().is_none());
@@ -775,7 +918,8 @@ mod tests {
             }
         }
 
-        let (_d, db) = db();
+        let (directory, db) = db();
+        let mut credentials = credentials(&directory, &db, 9);
         let space = [0xAA; 16];
         let probe = ProbeOrder {
             inner: InMemorySpaceKeys::new(),
@@ -792,7 +936,19 @@ mod tests {
         assert!(probe.holds_space_key(&ns, &space_name));
 
         let w = db.write_txn().unwrap();
-        assert!(space_delete_registry(&w, None, &probe, 9, space, 1_700_000_000_000).unwrap());
+        assert!(
+            space_delete_registry(
+                &w,
+                None,
+                &probe,
+                Some(&mut credentials),
+                9,
+                space,
+                1_700_000_000_000,
+            )
+            .unwrap()
+            .existed
+        );
         w.commit().unwrap();
 
         assert!(
@@ -816,7 +972,8 @@ mod tests {
         // A purge the engine cannot prove is a purge it must not
         // perform: the rows stand, so a retry can still make the
         // guarantee rather than unlinking rows whose backups decrypt.
-        let (_d, db) = db();
+        let (directory, db) = db();
+        let mut credentials = credentials(&directory, &db, 10);
         let keys = InMemorySpaceKeys::new();
         let space = [0xBB; 16];
         let w = db.write_txn().unwrap();
@@ -824,7 +981,15 @@ mod tests {
         w.commit().unwrap();
 
         let w = db.write_txn().unwrap();
-        let out = space_delete_registry(&w, None, &RefuseSpaceKeys, 10, space, 1);
+        let out = space_delete_registry(
+            &w,
+            None,
+            &RefuseSpaceKeys,
+            Some(&mut credentials),
+            10,
+            space,
+            1,
+        );
         assert!(
             matches!(
                 out,
@@ -845,11 +1010,16 @@ mod tests {
     fn purging_a_space_that_was_never_provisioned_destroys_no_key() {
         // An absent space row is an idempotent no-op, and a no-op must
         // not append a destruction record for a key that never existed.
-        let (_d, db) = db();
+        let (directory, db) = db();
+        let mut credentials = credentials(&directory, &db, 11);
         let keys = InMemorySpaceKeys::new();
         let space = [0xCC; 16];
         let w = db.write_txn().unwrap();
-        assert!(!space_delete_registry(&w, None, &keys, 11, space, 1).unwrap());
+        assert!(
+            !space_delete_registry(&w, None, &keys, Some(&mut credentials), 11, space, 1)
+                .unwrap()
+                .existed
+        );
         w.commit().unwrap();
 
         let (ns, space_name) = names(11, space);

@@ -25,6 +25,7 @@ pub mod list;
 pub mod resolve;
 pub mod supersede;
 pub mod tombstone;
+pub mod vector_frames;
 
 // Flat re-exports so `brain_metadata::statement::*` covers the original
 // statement_ops API surface without consumers having to walk the
@@ -62,7 +63,7 @@ pub use supersede::{
 };
 pub use tombstone::{statement_retract, statement_tombstone, tombstone_currency};
 
-use brain_core::{EntityId, EntityTypeId, StatementId, StatementKind};
+use brain_core::{EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -90,6 +91,10 @@ pub enum StatementOpError {
 
     #[error("subject {0:?} not registered")]
     UnknownSubject(EntityId),
+
+    /// Missing and non-resident memory references share one refusal.
+    #[error("evidence memory {0:?} not found")]
+    UnknownEvidenceMemory(MemoryId),
 
     #[error("object entity {0:?} not registered")]
     UnknownObjectEntity(EntityId),

@@ -29,6 +29,7 @@ use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::schema::store::{schema_active, schema_get, schema_upload};
 use brain_metadata::statement::{statement_create, statement_get};
 use brain_metadata::tables::materialize_all_tables;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use brain_metadata::tables::schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE};
 use brain_metadata::DeclScope;
@@ -37,6 +38,38 @@ use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 const T0: u64 = 1_700_000_000_000_000_000;
+
+/// A resident source memory and its membership in the statement's scope.
+fn seed_memory(wtxn: &redb::WriteTransaction, scope: RowScope) -> MemoryId {
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
+    memory
+}
 
 /// A raw `redb::Database` with every table materialized but **no**
 /// `MetadataDb::open` seeding — so schema/predicate id allocation stays
@@ -296,6 +329,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
         .unwrap();
         let pid =
             predicate_intern_or_get(&wtxn, DeclScope::base("acme"), "prefers", 0, T0).unwrap();
+        let memory = seed_memory(&wtxn, scope);
         let statement = Statement::new_root(
             StatementId::new(),
             StatementKind::Preference,
@@ -307,7 +341,7 @@ fn committed_v1_then_aborted_v2_leaves_active_at_v1() {
             brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                memory,
                 brain_core::WriterIdentity::from_key_id(1),
                 1.0,
                 0,
@@ -506,10 +540,11 @@ fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
     let wtxn = db.begin_write().unwrap();
     let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
     let pid = predicate_intern_or_get(&wtxn, DeclScope::base("acme"), name, 0, T0).unwrap();
+    let memory = seed_memory(&wtxn, scope);
     let statement = Statement::new_root(
         StatementId::new(),
         StatementKind::Preference,
-        SubjectRef::Memory(MemoryId::pack(1, SessionId::DEFAULT.into(), 0)),
+        SubjectRef::Memory(memory),
         pid,
         StatementObject::Value(StatementValue::Text("hello".into())),
         brain_core::Polarity::Affirmed,
@@ -517,7 +552,7 @@ fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
         brain_core::WriterChannel::first_party(1),
         0.9,
         EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            memory,
             brain_core::WriterIdentity::from_key_id(1),
             1.0,
             0,

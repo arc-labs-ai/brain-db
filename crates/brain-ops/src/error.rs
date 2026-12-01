@@ -372,6 +372,8 @@ impl OpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::MemoryId;
+    use brain_metadata::statement::StatementOpError;
     use brain_planner::ExecError;
 
     /// An apply-side refusal of the caller's input must keep its
@@ -401,6 +403,25 @@ mod tests {
         assert_eq!(invalid.error_code(), ErrorCode::InvalidRequest);
         assert_eq!(conflict.error_code(), ErrorCode::Conflict);
         assert_eq!(internal.error_code(), ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn unknown_evidence_memory_surfaces_only_the_supplied_memory_id() {
+        let id = MemoryId::from_raw(41);
+        let error = OpError::from(StatementOpError::UnknownEvidenceMemory(id));
+        assert_eq!(error.error_code(), ErrorCode::NotFound);
+        assert_eq!(
+            error.to_string(),
+            format!("evidence memory not found: {id:?}")
+        );
+        assert!(!error.to_string().contains("statement not found"));
+        match error {
+            OpError::NotFound { what, detail } => {
+                assert_eq!(what, "evidence memory");
+                assert_eq!(detail, format!("{id:?}"));
+            }
+            other => panic!("expected memory not found, got {other:?}"),
+        }
     }
 }
 
@@ -462,6 +483,10 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             },
             E::UnknownSubject(id) => OpError::NotFound {
                 what: "subject entity",
+                detail: format!("{id:?}"),
+            },
+            E::UnknownEvidenceMemory(id) => OpError::NotFound {
+                what: "evidence memory",
                 detail: format!("{id:?}"),
             },
             E::UnknownObjectEntity(id) => OpError::NotFound {

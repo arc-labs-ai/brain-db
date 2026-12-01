@@ -69,7 +69,7 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// Worker id for the shared `worker_checkpoints` table.
+/// Stable identifier for the forget cascade worker.
 pub const WORKER_ID: &str = "forget_cascade";
 
 /// Per-cascade-job wall-time cap. Heavily-referenced memories
@@ -378,7 +378,21 @@ impl ForgetCascadeWorker {
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Internal(format!("revert write_txn: {e}")))?;
-        let summary = cascade_revert_forget(&wtxn, job.memory_id, now_ns, PER_JOB_BATCH_CAP)
+        let scope = {
+            use redb::ReadableTable;
+            let table = wtxn
+                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Internal(format!("revert memory table: {e}")))?;
+            let row = table
+                .get(&job.memory_id.to_be_bytes())
+                .map_err(|e| WorkerError::Internal(format!("revert memory read: {e}")))?
+                .ok_or_else(|| {
+                    WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
+                })?;
+            let row = row.value();
+            brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
+        };
+        let summary = cascade_revert_forget(&wtxn, scope, job.memory_id, now_ns, PER_JOB_BATCH_CAP)
             .map_err(|e| WorkerError::Internal(format!("revert: {e}")))?;
         // The archived mentions come back with the statements and
         // relations. A restore that left them archived would hand back a
@@ -390,9 +404,8 @@ impl ForgetCascadeWorker {
         // un-archives are the ones the revert puts back into
         // `RELATION_BY_EVIDENCE`. The mention set is the memory's own
         // mention index, which the forward pass left intact.
-        let entity_report =
-            entity_forget_revert(&wtxn, memory_scope(&wtxn, job.memory_id), job.memory_id)
-                .map_err(|e| WorkerError::Internal(format!("revert mentions: {e}")))?;
+        let entity_report = entity_forget_revert(&wtxn, scope, job.memory_id)
+            .map_err(|e| WorkerError::Internal(format!("revert mentions: {e}")))?;
         wtxn.commit()
             .map_err(|e| WorkerError::Internal(format!("revert commit: {e}")))?;
 
@@ -453,13 +466,11 @@ mod tests {
         Entity, EntityType, EvidenceEntry, EvidenceRef, PredicateId, Statement, StatementId,
         StatementKind, StatementObject, StatementValue, SubjectRef,
     };
-    use brain_core::{
-        EntityId, ExtractorId as CoreExtractorId, MemoryId, MemoryKind, SessionId, SpaceId,
-    };
+    use brain_core::{EntityId, ExtractorId as CoreExtractorId, MemoryId, MemoryKind, SessionId};
     use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::{statement_create, statements_citing_memory};
-    use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata};
     use brain_metadata::tables::statement::STATEMENTS_TABLE;
     use brain_metadata::MetadataDb;
     use brain_ops::ForgetCascadeMode;
@@ -475,10 +486,11 @@ mod tests {
     }
 
     fn seed_memory(db: &mut MetadataDb, memory_id: MemoryId) {
+        let scope = __ts();
         let row = MemoryMetadata::new_active(
             memory_id,
-            brain_core::NamespaceId::SYSTEM,
-            SpaceId::default(),
+            scope.namespace(),
+            scope.space(),
             SessionId::DEFAULT,
             /* arena_slot */ memory_id.slot(),
             memory_id.version(),
@@ -497,6 +509,13 @@ mod tests {
                 .unwrap();
             t.insert(&memory_id.to_be_bytes(), row).unwrap();
         }
+        memory_scope_index_put(
+            &wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory_id.to_be_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -667,7 +686,8 @@ mod tests {
     ) -> brain_metadata::cascade::RevertSummary {
         let wtxn = db.write_txn().unwrap();
         let summary =
-            cascade_revert_forget(&wtxn, memory_id, now_unix_nanos, PER_JOB_BATCH_CAP).unwrap();
+            cascade_revert_forget(&wtxn, __ts(), memory_id, now_unix_nanos, PER_JOB_BATCH_CAP)
+                .unwrap();
         // After the statement and relation revert, as in `revert_job`.
         entity_forget_revert(&wtxn, __ts(), memory_id).unwrap();
         wtxn.commit().unwrap();

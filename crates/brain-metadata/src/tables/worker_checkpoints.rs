@@ -1,17 +1,19 @@
-//! Per-(worker, item) checkpoint table for state-carrying workers.
+//! Per-(worker, subject) checkpoints with worker-specific store ownership.
 //!
 //! ## Layout
 //!
-//! Key: `(worker_id: &str, item_key: &[u8])`.
+//! Key: `(worker_id: &str, encoded_subject: &[u8])`.
 //!
-//! - `worker_id` is a stable string constant per worker:
-//!   `"backfill"`, `"forget_cascade"`, `"schema_migration"`.
-//! - `item_key` is the worker-specific item identifier (e.g.
-//!   `memory_id.to_be_bytes() ‖ extractor_id.to_le_bytes()` for
-//!   backfill).
+//! Subjects carry a discriminant followed by their exact payload. Scope and
+//! memory/extractor payloads both occupy 20 bytes; the discriminant separates
+//! their meanings. Accessors accept typed subjects and scans refuse malformed
+//! encodings.
 //!
-//! The composite key lets a single redb table host all three
-//! state-carrying workers' checkpoints without name collisions.
+//! Backfill owns shard-level progress in the shared store, committed with its
+//! extraction queue writes. Entity collection owns scope deadlines in the
+//! namespace store holding the orphaned rows. Checkpoints follow their worker's
+//! store ownership; this table must not be moved wholesale into one space.
+//! Forget cascade and schema migration do not persist checkpoints here.
 //!
 //! Value: [`WorkerCheckpointRow`] — status enum + retry / timing
 //! fields + last error.
@@ -30,6 +32,128 @@
 use redb::{ReadableTable, TableDefinition};
 
 use crate::impl_redb_rkyv_value;
+
+/// What one worker's checkpoint is about.
+///
+/// The encoded discriminant belongs to the subject, so a scope cannot be read
+/// as a memory/extractor pair. The composite key's worker id separates workers
+/// that checkpoint the same subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CheckpointSubject {
+    /// Progress through one `(namespace, space)`.
+    Scope {
+        namespace_id: u32,
+        space_id_bytes: [u8; 16],
+    },
+    /// Progress through one memory for one extractor.
+    MemoryExtractor { memory: [u8; 16], extractor_id: u32 },
+    /// Progress with no subject: one cursor for the whole worker.
+    Whole,
+}
+
+const SCOPE: u8 = 1;
+const MEMORY_EXTRACTOR: u8 = 2;
+const WHOLE: u8 = 3;
+
+/// A checkpoint subject must name a known shape with exactly its payload.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CheckpointSubjectError {
+    #[error("checkpoint subject is empty; needed a discriminant byte")]
+    Empty,
+    #[error("unknown checkpoint subject discriminant {found}")]
+    UnknownDiscriminant { found: u8 },
+    #[error("checkpoint subject discriminant {discriminant} has {found} bytes; needed {needed}")]
+    InvalidLength {
+        discriminant: u8,
+        found: usize,
+        needed: usize,
+    },
+}
+
+impl CheckpointSubject {
+    /// Encode the discriminant followed by the subject's payload.
+    ///
+    /// Scope: `1 ‖ namespace (4 BE) ‖ space (16)`.
+    /// Memory/extractor: `2 ‖ memory (16) ‖ extractor (4 LE)`.
+    /// Whole: `3`, with no payload.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Scope {
+                namespace_id,
+                space_id_bytes,
+            } => {
+                let mut bytes = Vec::with_capacity(21);
+                bytes.push(SCOPE);
+                bytes.extend_from_slice(&namespace_id.to_be_bytes());
+                bytes.extend_from_slice(space_id_bytes);
+                bytes
+            }
+            Self::MemoryExtractor {
+                memory,
+                extractor_id,
+            } => {
+                let mut bytes = Vec::with_capacity(21);
+                bytes.push(MEMORY_EXTRACTOR);
+                bytes.extend_from_slice(memory);
+                bytes.extend_from_slice(&extractor_id.to_le_bytes());
+                bytes
+            }
+            Self::Whole => vec![WHOLE],
+        }
+    }
+
+    /// Parse one complete subject, refusing missing, unknown or mismatched bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CheckpointSubjectError> {
+        let (&discriminant, payload) = bytes.split_first().ok_or(CheckpointSubjectError::Empty)?;
+        match discriminant {
+            SCOPE | MEMORY_EXTRACTOR => {
+                let payload: &[u8; 20] =
+                    payload
+                        .try_into()
+                        .map_err(|_| CheckpointSubjectError::InvalidLength {
+                            discriminant,
+                            found: bytes.len(),
+                            needed: 21,
+                        })?;
+                if discriminant == SCOPE {
+                    let mut namespace = [0; 4];
+                    namespace.copy_from_slice(&payload[..4]);
+                    let mut space = [0; 16];
+                    space.copy_from_slice(&payload[4..]);
+                    Ok(Self::Scope {
+                        namespace_id: u32::from_be_bytes(namespace),
+                        space_id_bytes: space,
+                    })
+                } else {
+                    let mut memory = [0; 16];
+                    memory.copy_from_slice(&payload[..16]);
+                    let mut extractor = [0; 4];
+                    extractor.copy_from_slice(&payload[16..]);
+                    Ok(Self::MemoryExtractor {
+                        memory,
+                        extractor_id: u32::from_le_bytes(extractor),
+                    })
+                }
+            }
+            WHOLE if payload.is_empty() => Ok(Self::Whole),
+            WHOLE => Err(CheckpointSubjectError::InvalidLength {
+                discriminant,
+                found: bytes.len(),
+                needed: 1,
+            }),
+            found => Err(CheckpointSubjectError::UnknownDiscriminant { found }),
+        }
+    }
+}
+
+/// A checkpoint scan refuses storage failures and malformed subjects.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckpointScanError {
+    #[error("checkpoint storage: {0}")]
+    Storage(#[from] redb::Error),
+    #[error("checkpoint subject: {0}")]
+    Subject(#[from] CheckpointSubjectError),
+}
 
 /// Composite-key table.
 pub const WORKER_CHECKPOINTS_TABLE: TableDefinition<
@@ -99,26 +223,31 @@ impl_redb_rkyv_value!(WorkerCheckpointRow, "brain_metadata::WorkerCheckpointRow"
 // Pure ops over a transaction.
 // ---------------------------------------------------------------------------
 
-/// Read the checkpoint for `(worker_id, item_key)`. Returns `None` if
+/// Read the checkpoint for `(worker_id, subject)`. Returns `None` if
 /// no row exists.
 pub fn get(
     rtxn: &redb::ReadTransaction,
     worker_id: &'static str,
-    item_key: &[u8],
+    subject: &CheckpointSubject,
 ) -> Result<Option<WorkerCheckpointRow>, redb::Error> {
+    let encoded = subject.encode();
     let table = rtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
-    Ok(table.get(&(worker_id, item_key))?.map(|g| g.value()))
+    Ok(table
+        .get(&(worker_id, encoded.as_slice()))?
+        .map(|g| g.value()))
 }
 
-/// Transition `(worker_id, item_key)` to `Started`. Idempotent: a
+/// Transition `(worker_id, subject)` to `Started`. Idempotent: a
 /// `Started` row stays `Started` with the new timestamp; a `Failed`
 /// row keeps its `attempts` counter and transitions back.
 pub fn mark_started(
     wtxn: &redb::WriteTransaction,
     worker_id: &'static str,
-    item_key: &[u8],
+    subject: &CheckpointSubject,
     now_unix_nanos: u64,
 ) -> Result<(), redb::Error> {
+    let encoded = subject.encode();
+    let item_key = encoded.as_slice();
     let mut table = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let existing = table.get(&(worker_id, item_key))?.map(|g| g.value());
     let row = match existing {
@@ -143,9 +272,11 @@ pub fn mark_started(
 pub fn mark_completed(
     wtxn: &redb::WriteTransaction,
     worker_id: &'static str,
-    item_key: &[u8],
+    subject: &CheckpointSubject,
     now_unix_nanos: u64,
 ) -> Result<(), redb::Error> {
+    let encoded = subject.encode();
+    let item_key = encoded.as_slice();
     let mut table = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let existing = table.get(&(worker_id, item_key))?.map(|g| g.value());
     let row = match existing {
@@ -172,10 +303,12 @@ pub fn mark_completed(
 pub fn mark_failed(
     wtxn: &redb::WriteTransaction,
     worker_id: &'static str,
-    item_key: &[u8],
+    subject: &CheckpointSubject,
     error: impl Into<String>,
     now_unix_nanos: u64,
 ) -> Result<(), redb::Error> {
+    let encoded = subject.encode();
+    let item_key = encoded.as_slice();
     let mut table = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let existing = table.get(&(worker_id, item_key))?.map(|g| g.value());
     let row = match existing {
@@ -206,23 +339,26 @@ pub fn list_non_terminal(
     rtxn: &redb::ReadTransaction,
     worker_id: &'static str,
     limit: usize,
-) -> Result<Vec<(Vec<u8>, WorkerCheckpointRow)>, redb::Error> {
-    let table = rtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
-    // redb's range over `(&str, &[u8])` keys: scan all rows for the
-    // worker_id prefix by iterating the full table and filtering.
-    // Optimisation (range-by-prefix) deferred.
+) -> Result<Vec<(CheckpointSubject, WorkerCheckpointRow)>, CheckpointScanError> {
     let mut out = Vec::new();
-    for entry in table.iter()? {
-        let (k, v) = entry?;
+    if limit == 0 {
+        return Ok(out);
+    }
+    let table = rtxn
+        .open_table(WORKER_CHECKPOINTS_TABLE)
+        .map_err(redb::Error::from)?;
+    for entry in table.iter().map_err(redb::Error::from)? {
+        let (k, v) = entry.map_err(redb::Error::from)?;
         let (w, item_key) = k.value();
         if w != worker_id {
             continue;
         }
+        let subject = CheckpointSubject::decode(item_key)?;
         let row = v.value();
         if row.is_completed() {
             continue;
         }
-        out.push((item_key.to_vec(), row));
+        out.push((subject, row));
         if out.len() == limit {
             break;
         }
@@ -234,11 +370,118 @@ pub fn list_non_terminal(
 // Tests.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use redb::ReadableDatabase;
     use tempfile::TempDir;
+
+    fn memory_subject(extractor_id: u32) -> CheckpointSubject {
+        CheckpointSubject::MemoryExtractor {
+            memory: [0xAB; 16],
+            extractor_id,
+        }
+    }
+
+    #[test]
+    fn all_subjects_round_trip_with_declared_byte_order() {
+        let scope = CheckpointSubject::Scope {
+            namespace_id: 0x01020304,
+            space_id_bytes: [0xAB; 16],
+        };
+        let memory = memory_subject(0x01020304);
+        for subject in [scope, memory, CheckpointSubject::Whole] {
+            assert_eq!(CheckpointSubject::decode(&subject.encode()), Ok(subject));
+        }
+        assert_eq!(&scope.encode()[..5], &[SCOPE, 1, 2, 3, 4]);
+        assert_eq!(&memory.encode()[17..], &[4, 3, 2, 1]);
+        assert_eq!(CheckpointSubject::Whole.encode(), vec![WHOLE]);
+    }
+
+    #[test]
+    fn equal_twenty_byte_payloads_remain_different_subjects() {
+        let namespace_id = 0x01020304_u32;
+        let space_id_bytes = [0xAB; 16];
+        let mut scope_payload = Vec::new();
+        scope_payload.extend_from_slice(&namespace_id.to_be_bytes());
+        scope_payload.extend_from_slice(&space_id_bytes);
+
+        let mut memory = [0; 16];
+        memory.copy_from_slice(&scope_payload[..16]);
+        let extractor_id = u32::from_le_bytes([0xAB; 4]);
+        let mut memory_payload = Vec::new();
+        memory_payload.extend_from_slice(&memory);
+        memory_payload.extend_from_slice(&extractor_id.to_le_bytes());
+
+        assert_eq!(scope_payload.len(), 20);
+        assert_eq!(memory_payload.len(), 20);
+        assert_eq!(scope_payload, memory_payload);
+
+        let scope = CheckpointSubject::Scope {
+            namespace_id,
+            space_id_bytes,
+        };
+        let pair = CheckpointSubject::MemoryExtractor {
+            memory,
+            extractor_id,
+        };
+        assert_ne!(scope.encode(), pair.encode());
+        assert_eq!(&scope.encode()[1..], scope_payload.as_slice());
+        assert_eq!(&pair.encode()[1..], memory_payload.as_slice());
+        assert_eq!(CheckpointSubject::decode(&scope.encode()), Ok(scope));
+        assert_ne!(CheckpointSubject::decode(&scope.encode()), Ok(pair));
+        assert_eq!(CheckpointSubject::decode(&pair.encode()), Ok(pair));
+        assert_ne!(CheckpointSubject::decode(&pair.encode()), Ok(scope));
+        assert_eq!(
+            CheckpointSubject::decode(&scope_payload),
+            Err(CheckpointSubjectError::InvalidLength {
+                discriminant: SCOPE,
+                found: 20,
+                needed: 21,
+            }),
+        );
+    }
+
+    #[test]
+    fn unknown_discriminants_are_refused_at_valid_lengths() {
+        for mut bytes in [vec![0xFF], vec![0xFF; 21]] {
+            assert_eq!(
+                CheckpointSubject::decode(&bytes),
+                Err(CheckpointSubjectError::UnknownDiscriminant { found: 0xFF }),
+            );
+            bytes[0] = 0;
+            assert_eq!(
+                CheckpointSubject::decode(&bytes),
+                Err(CheckpointSubjectError::UnknownDiscriminant { found: 0 }),
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_wrong_length_subjects_are_refused() {
+        assert_eq!(
+            CheckpointSubject::decode(&[]),
+            Err(CheckpointSubjectError::Empty)
+        );
+        for discriminant in [SCOPE, MEMORY_EXTRACTOR, WHOLE] {
+            let needed = if discriminant == WHOLE { 1 } else { 21 };
+            for found in [1, 2, 20, 21, 22] {
+                if found == needed {
+                    continue;
+                }
+                let mut bytes = vec![0; found];
+                bytes[0] = discriminant;
+                assert_eq!(
+                    CheckpointSubject::decode(&bytes),
+                    Err(CheckpointSubjectError::InvalidLength {
+                        discriminant,
+                        found,
+                        needed
+                    }),
+                );
+            }
+        }
+    }
 
     fn fresh_db() -> (TempDir, redb::Database) {
         let dir = TempDir::new().expect("tempdir");
@@ -253,7 +496,7 @@ mod tests {
     fn get_returns_none_when_absent() {
         let (_dir, db) = fresh_db();
         let rtxn = db.begin_read().unwrap();
-        let got = get(&rtxn, "backfill", b"absent").unwrap();
+        let got = get(&rtxn, "backfill", &CheckpointSubject::Whole).unwrap();
         assert_eq!(got, None);
     }
 
@@ -262,11 +505,13 @@ mod tests {
         let (_dir, db) = fresh_db();
         {
             let wtxn = db.begin_write().unwrap();
-            mark_started(&wtxn, "backfill", b"key1", 1_000).unwrap();
+            mark_started(&wtxn, "backfill", &memory_subject(1), 1_000).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
-        let row = get(&rtxn, "backfill", b"key1").unwrap().expect("row");
+        let row = get(&rtxn, "backfill", &memory_subject(1))
+            .unwrap()
+            .expect("row");
         assert_eq!(row.status, status::STARTED);
         assert_eq!(row.attempts, 0);
         assert_eq!(row.started_at_unix_nanos, 1_000);
@@ -277,16 +522,18 @@ mod tests {
         let (_dir, db) = fresh_db();
         {
             let wtxn = db.begin_write().unwrap();
-            mark_failed(&wtxn, "backfill", b"key", "boom", 1_000).unwrap();
+            mark_failed(&wtxn, "backfill", &memory_subject(1), "boom", 1_000).unwrap();
             wtxn.commit().unwrap();
         }
         {
             let wtxn = db.begin_write().unwrap();
-            mark_completed(&wtxn, "backfill", b"key", 2_000).unwrap();
+            mark_completed(&wtxn, "backfill", &memory_subject(1), 2_000).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
-        let row = get(&rtxn, "backfill", b"key").unwrap().expect("row");
+        let row = get(&rtxn, "backfill", &memory_subject(1))
+            .unwrap()
+            .expect("row");
         assert_eq!(row.status, status::COMPLETED);
         assert_eq!(row.last_error, None);
         assert_eq!(row.completed_at_unix_nanos, 2_000);
@@ -297,11 +544,13 @@ mod tests {
         let (_dir, db) = fresh_db();
         for now in [1_000, 2_000, 3_000] {
             let wtxn = db.begin_write().unwrap();
-            mark_failed(&wtxn, "backfill", b"key", "boom", now).unwrap();
+            mark_failed(&wtxn, "backfill", &memory_subject(1), "boom", now).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
-        let row = get(&rtxn, "backfill", b"key").unwrap().expect("row");
+        let row = get(&rtxn, "backfill", &memory_subject(1))
+            .unwrap()
+            .expect("row");
         assert_eq!(row.attempts, 3);
         assert_eq!(row.status, status::FAILED);
     }
@@ -311,19 +560,88 @@ mod tests {
         let (_dir, db) = fresh_db();
         {
             let wtxn = db.begin_write().unwrap();
-            mark_completed(&wtxn, "backfill", b"done", 1_000).unwrap();
-            mark_started(&wtxn, "backfill", b"todo", 2_000).unwrap();
-            mark_failed(&wtxn, "backfill", b"oops", "x", 3_000).unwrap();
-            // Another worker id — must not appear in the list.
-            mark_started(&wtxn, "schema_migration", b"todo2", 4_000).unwrap();
+            mark_completed(&wtxn, "backfill", &memory_subject(1), 1_000).unwrap();
+            mark_started(&wtxn, "backfill", &memory_subject(2), 2_000).unwrap();
+            mark_failed(&wtxn, "backfill", &memory_subject(3), "x", 3_000).unwrap();
+            mark_started(&wtxn, "entity_collect", &memory_subject(2), 4_000).unwrap();
             wtxn.commit().unwrap();
         }
         let rtxn = db.begin_read().unwrap();
         let items = list_non_terminal(&rtxn, "backfill", 10).unwrap();
-        let keys: Vec<&[u8]> = items.iter().map(|(k, _)| k.as_slice()).collect();
-        assert!(keys.contains(&&b"todo"[..]));
-        assert!(keys.contains(&&b"oops"[..]));
-        assert!(!keys.contains(&&b"done"[..]));
+        let subjects: Vec<_> = items.iter().map(|(subject, _)| *subject).collect();
+        assert!(subjects.contains(&memory_subject(2)));
+        assert!(subjects.contains(&memory_subject(3)));
+        assert!(!subjects.contains(&memory_subject(1)));
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn workers_with_the_same_subject_have_independent_rows() {
+        let (_dir, db) = fresh_db();
+        let subject = CheckpointSubject::Whole;
+        let wtxn = db.begin_write().unwrap();
+        mark_completed(&wtxn, "backfill", &subject, 100).unwrap();
+        mark_failed(&wtxn, "entity_collect", &subject, "deadline missed", 200).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let backfill = get(&rtxn, "backfill", &subject).unwrap().unwrap();
+        let collection = get(&rtxn, "entity_collect", &subject).unwrap().unwrap();
+        assert_eq!(backfill.status, status::COMPLETED);
+        assert_eq!(backfill.completed_at_unix_nanos, 100);
+        assert_eq!(backfill.attempts, 0);
+        assert_eq!(collection.status, status::FAILED);
+        assert_eq!(collection.attempts, 1);
+        assert_eq!(collection.last_error.as_deref(), Some("deadline missed"));
+    }
+
+    #[test]
+    fn subjects_with_the_same_payload_have_independent_rows() {
+        let (_dir, db) = fresh_db();
+        let scope = CheckpointSubject::Scope {
+            namespace_id: 0,
+            space_id_bytes: [0; 16],
+        };
+        let memory = CheckpointSubject::MemoryExtractor {
+            memory: [0; 16],
+            extractor_id: 0,
+        };
+        assert_eq!(&scope.encode()[1..], &memory.encode()[1..]);
+        let wtxn = db.begin_write().unwrap();
+        mark_completed(&wtxn, "worker", &scope, 100).unwrap();
+        mark_failed(&wtxn, "worker", &memory, "enqueue failed", 200).unwrap();
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            get(&rtxn, "worker", &scope).unwrap().unwrap().status,
+            status::COMPLETED
+        );
+        let pair = get(&rtxn, "worker", &memory).unwrap().unwrap();
+        assert_eq!(pair.status, status::FAILED);
+        assert_eq!(pair.last_error.as_deref(), Some("enqueue failed"));
+    }
+
+    #[test]
+    fn scan_refuses_malformed_subjects_and_zero_limit_returns_no_rows() {
+        let (_dir, db) = fresh_db();
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut table = wtxn.open_table(WORKER_CHECKPOINTS_TABLE).unwrap();
+            table
+                .insert(&("worker", &b""[..]), &WorkerCheckpointRow::pending())
+                .unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        assert!(matches!(
+            list_non_terminal(&rtxn, "worker", 1),
+            Err(CheckpointScanError::Subject(CheckpointSubjectError::Empty)),
+        ));
+        assert_eq!(list_non_terminal(&rtxn, "worker", 0).unwrap(), Vec::new());
+        assert_eq!(
+            list_non_terminal(&rtxn, "other_worker", 1).unwrap(),
+            Vec::new()
+        );
     }
 }

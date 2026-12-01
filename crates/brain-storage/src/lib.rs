@@ -49,6 +49,8 @@ compile_error!(
 );
 
 pub mod arena;
+pub mod frames;
+pub mod journal;
 pub mod layout;
 pub mod namespace_catalog;
 pub mod recovery;
@@ -70,7 +72,22 @@ pub use reflink::reflink_or_copy;
 pub const SLOT_SIZE_BYTES: usize = arena::slot::SLOT_SIZE;
 
 /// Default WAL segment size (256 MiB).
+///
+/// The rollover threshold: a segment at or past this is full and the next
+/// append opens a new one. It is not what a new segment reserves on disk —
+/// see [`WAL_SEGMENT_PREALLOCATE_BYTES`].
 pub const WAL_SEGMENT_SIZE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Blocks a new WAL segment reserves on disk up front (4 MiB).
+///
+/// A shard holding a few megabytes of records occupies a few megabytes,
+/// whatever the rollover threshold is: reserving the whole threshold charges
+/// every store for records it has not written, and charges a shard holding
+/// none of a tenant's data the same as the shard holding all of it. Later
+/// appends past this reservation extend the file's extents as they go, which
+/// is the same path a filesystem that cannot pre-allocate at all already
+/// takes.
+pub const WAL_SEGMENT_PREALLOCATE_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

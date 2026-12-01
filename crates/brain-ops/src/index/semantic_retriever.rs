@@ -90,10 +90,43 @@ pub const SPACE_GRAPH_WARM_BUDGET: usize = 16;
 const SPACE_GRAPH_CATCHUP_MAX: usize = 4;
 
 /// Resident bytes the per-space graphs may hold across every space on a
-/// shard. A node costs one full-precision vector plus its edge lists; the
-/// budget is divided by that to get the node ceiling, so it holds whatever
+/// shard, when the machine would not say what it has.
+///
+/// A node costs one full-precision vector plus its edge lists; the budget is
+/// divided by that to get the node ceiling, so it holds whatever
 /// `VECTOR_DIM` is in force.
-const SPACE_HNSW_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+pub const SPACE_HNSW_BUDGET_FALLBACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// The budget this process installed, or `None` while nothing has.
+static SPACE_HNSW_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Install the resident budget the per-space graphs divide between them.
+///
+/// Takes effect for graphs admitted after the call; a graph already resident
+/// keeps its nodes until eviction reaches it. The first call wins and every
+/// later one is refused, so every shard in the process reads one budget.
+/// Returns whether this call is the one that installed it.
+///
+/// A budget below one space's worth of nodes is raised to that, because a
+/// budget no space can clear refuses every graph and hands every tenant to
+/// the shared walk.
+pub fn install_space_graph_budget(bytes: usize) -> bool {
+    SPACE_HNSW_BUDGET
+        .set(bytes.max(SPACE_HNSW_MIN_BUDGET_BYTES))
+        .is_ok()
+}
+
+/// Bytes the per-space graphs may hold across every space on this shard.
+fn space_hnsw_budget_bytes() -> usize {
+    *SPACE_HNSW_BUDGET
+        .get()
+        .unwrap_or(&SPACE_HNSW_BUDGET_FALLBACK_BYTES)
+}
+
+/// The smallest budget a shard runs the per-space graphs with: one space at
+/// the row count above which a space needs a graph at all.
+const SPACE_HNSW_MIN_BUDGET_BYTES: usize =
+    (SPACE_BRUTEFORCE_MAX as usize + 1) * SPACE_HNSW_BYTES_PER_NODE;
 
 /// Bytes one graph node occupies: the full-precision vector it stores plus
 /// its edge lists, at the shipped `m` of 16. The edge allowance is rounded up,
@@ -101,14 +134,20 @@ const SPACE_HNSW_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// after.
 const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
 
-/// Spaces that may hold a graph at once. The node budget bounds the memory;
-/// this bounds how many tenants divide it.
-const SPACE_HNSW_MAX_SPACES: usize = 4;
+/// Spaces that may hold a graph at once.
+///
+/// Derived from the budget rather than fixed: a space reaches this cache only
+/// with more rows than `SPACE_BRUTEFORCE_MAX` — at or below that a query
+/// scans the space exactly and needs no graph — so the budget divides into
+/// however many spaces of that size it holds, and never fewer than one.
+fn space_hnsw_max_spaces() -> usize {
+    (space_hnsw_max_nodes() / (SPACE_BRUTEFORCE_MAX as usize + 1)).max(1)
+}
 
 /// Nodes the per-space graphs may hold across every space on a shard. A space
 /// whose row count alone exceeds this keeps the shared path.
-const fn space_hnsw_max_nodes() -> usize {
-    SPACE_HNSW_BUDGET_BYTES / SPACE_HNSW_BYTES_PER_NODE
+fn space_hnsw_max_nodes() -> usize {
+    space_hnsw_budget_bytes() / SPACE_HNSW_BYTES_PER_NODE
 }
 
 /// One space's own HNSW graph, holding only that space's vectors.
@@ -165,7 +204,7 @@ impl SpaceGraphCache {
             if rows > space_hnsw_max_nodes() {
                 return None;
             }
-            while self.graphs.len() >= SPACE_HNSW_MAX_SPACES
+            while self.graphs.len() >= space_hnsw_max_spaces()
                 || self.resident_nodes().saturating_add(rows) > space_hnsw_max_nodes()
             {
                 let (&oldest, _) = self.graphs.iter().min_by_key(|(_, g)| g.last_used)?;
@@ -191,7 +230,7 @@ impl SpaceGraphCache {
     /// queried first — so the warm pass serves the tenant somebody is
     /// querying before one that has gone quiet. A space holds a graph only
     /// because a query asked for it, and eviction cancels its warming, so
-    /// this is bounded by [`SPACE_HNSW_MAX_SPACES`].
+    /// this is bounded by [`space_hnsw_max_spaces`].
     fn warm_order(&self) -> Vec<(u32, [u8; 16])> {
         let mut keys: Vec<(u32, [u8; 16])> = self
             .graphs
@@ -876,6 +915,14 @@ impl BrainSemanticRetriever {
         .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
 
         let query_norm = l2_norm(vector);
+        // Stage costs for one scan, reported at DEBUG. The lane resolves a
+        // row's liveness and its vector per candidate, so which of the two
+        // dominates decides whether this lane is bound by its index lookups
+        // or by its cosine arithmetic.
+        let scan_started = std::time::Instant::now();
+        let mut flag_nanos: u64 = 0;
+        let mut vector_nanos: u64 = 0;
+        let mut score_nanos: u64 = 0;
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
         // Track whether any live candidate resolved a vector. If the space
         // had candidates but none resolved, the artifact store is behind the
@@ -908,7 +955,12 @@ impl BrainSemanticRetriever {
             // (see `SINGLE_SPACE_INCLUDE_TOMBSTONED`), so a soft-forgotten
             // row is excluded whatever the request asked for. A missing row
             // means the memory is gone (hard forget) — skip it.
-            match memories_t.get(&id.raw().to_be_bytes()) {
+            let flag_started = std::time::Instant::now();
+            let liveness = memories_t.get(&id.raw().to_be_bytes());
+            flag_nanos = flag_nanos.saturating_add(
+                u64::try_from(flag_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            match liveness {
                 Ok(Some(g)) => {
                     if !g.value().is_active() {
                         continue;
@@ -928,10 +980,15 @@ impl BrainSemanticRetriever {
             // the shared graph does not fire. Falling through would hand the
             // query to a lane that cannot read the row either, and would hide
             // the refusal behind an empty answer.
-            let v = match vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
+            let vector_started = std::time::Instant::now();
+            let stored = vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
                 b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
                     .transpose()
-            }) {
+            });
+            vector_nanos = vector_nanos.saturating_add(
+                u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            let v = match stored {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(e) => {
@@ -947,11 +1004,16 @@ impl BrainSemanticRetriever {
                 }
             };
             resolved += 1;
+            let score_started = std::time::Instant::now();
             let cos = cosine_prenorm(vector, query_norm, &v);
+            score_nanos = score_nanos.saturating_add(
+                u64::try_from(score_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
             if cos >= config.similarity_threshold {
                 hits.push((id, cos));
             }
         }
+        let scan_micros = scan_started.elapsed().as_micros();
 
         // Fall through to the shared HNSW when live candidates existed but
         // none had a resolvable vector — the shared graph holds the live
@@ -975,7 +1037,22 @@ impl BrainSemanticRetriever {
         hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
 
+        let hype_started = std::time::Instant::now();
         self.apply_hype_union(&mut direct, vector, config, filters, &memories_t);
+        let hype_micros = hype_started.elapsed().as_micros();
+
+        tracing::debug!(
+            target: "brain_ops::semantic_retriever",
+            namespace_id,
+            candidates,
+            resolved,
+            scan_micros,
+            liveness_micros = flag_nanos / 1_000,
+            vector_micros = vector_nanos / 1_000,
+            score_micros = score_nanos / 1_000,
+            hype_micros,
+            "single-space scan stage costs",
+        );
         drop(rtxn);
 
         Ok(Some(direct))
@@ -997,6 +1074,15 @@ impl BrainSemanticRetriever {
         let Some(hype) = self.hype_index.as_ref() else {
             return;
         };
+        let measure = tracing::enabled!(
+            target: "brain_ops::semantic_retriever",
+            tracing::Level::DEBUG
+        );
+        // The probe includes the index read lock, one question-graph walk,
+        // question-to-memory reduction, sorting, and the memory top-k cut.
+        // The index returns distinct memories; raw question counts stay
+        // inside the index and are not represented by this count.
+        let probe_started = measure.then(std::time::Instant::now);
         // Thread the planner-escalated ef into the companion probe too —
         // otherwise it silently falls back to the index default (64) and
         // cannot widen its beam on large/low-selectivity shards the way the
@@ -1005,16 +1091,26 @@ impl BrainSemanticRetriever {
             .read()
             .search_with_ef(vector, config.top_k, Some(config.ef_search))
             .unwrap_or_default();
+        let probe_nanos = probe_started
+            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let probe_memories = raw.len();
         let namespace_id = filters.namespace_id;
+        let filter_started = measure.then(std::time::Instant::now);
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
         let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
         let created_range = filters.created_at_ms.clone();
         let session_filter = filters.session_ids.clone();
+        let filter_setup_nanos = filter_started
+            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        // Each returned memory is checked against its row's liveness and
+        // the caller's metadata scope after clearing the score threshold.
+        let mut resolve_nanos: u64 = 0;
         let filtered: Vec<(MemoryId, f32)> = raw
             .into_iter()
             .filter(|(id, score)| {
-                *score >= config.similarity_threshold
+                let resolve_started = measure.then(std::time::Instant::now);
+                let passes = *score >= config.similarity_threshold
                     && memories
                         .get(&id.raw().to_be_bytes())
                         .ok()
@@ -1030,10 +1126,38 @@ impl BrainSemanticRetriever {
                                 filters.include_tombstoned,
                             )
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(false);
+                if let Some(started) = resolve_started {
+                    resolve_nanos = resolve_nanos.saturating_add(
+                        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                passes
             })
             .collect();
-        merge_memory_hits(direct, filtered, config.top_k);
+        // Merge time includes best-per-memory reduction, direct score
+        // lifting, ordering bridge-only memories, and the final top-k cut.
+        let merge_started = measure.then(std::time::Instant::now);
+        let contribution = merge_memory_hits(direct, filtered, config.top_k);
+        if let (Some(probe_nanos), Some(filter_setup_nanos), Some(started)) =
+            (probe_nanos, filter_setup_nanos, merge_started)
+        {
+            let merge_nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            tracing::debug!(
+                target: "brain_ops::semantic_retriever",
+                namespace_id,
+                probe_memories = u64::try_from(probe_memories).unwrap_or(u64::MAX),
+                distinct_memories = u64::try_from(contribution.distinct_memories)
+                    .unwrap_or(u64::MAX),
+                new_memories = u64::try_from(contribution.new_memories).unwrap_or(u64::MAX),
+                added_memories = u64::try_from(contribution.added_memories).unwrap_or(u64::MAX),
+                probe_micros = probe_nanos / 1_000,
+                filter_setup_micros = filter_setup_nanos / 1_000,
+                resolve_micros = resolve_nanos / 1_000,
+                merge_micros = merge_nanos / 1_000,
+                "hype union stage costs",
+            );
+        }
     }
 
     fn search_statement(
@@ -1406,36 +1530,32 @@ fn merge_and_rerank(
 
 /// Merge the hits several per-space lanes produced into one ranked list.
 ///
-/// A memory belongs to exactly one space, so the lists are disjoint; an id
-/// seen twice keeps its best score. Order is by descending cosine, which is
-/// the only order that compares across lanes — each lane ranked within its
-/// own space and nothing there says how one space's hit sits against
-/// another's — and two hits with the same score keep the order their spaces
-/// were named in. Ranks are renumbered so the list a lane hands back reads as
-/// one probe's result, which is what rank fusion consumes.
+/// Each lane reserves `top_k / lanes.len()` answer slots for its best-scoring
+/// distinct hits. A lane with fewer such hits contributes all of them.
+/// Unfilled reservations and the division remainder go to the best scores
+/// across all lanes. When the budget covers every lane, neither the caller's
+/// own space nor the knowledge space can shut the other's distinct hits out.
+/// With more lanes than slots, the reservation is zero and score decides the
+/// entire answer.
 ///
-/// The lane's order is not the answer's precedence: a space-scoped read ranks
-/// the caller's own space ahead of the knowledge space after fusion, where
-/// every lane's contribution is in hand. It is the order the cut spends its
-/// `top_k` in, though: lanes come narrowest first, so an earlier lane's hits
-/// are kept ahead of a later lane's however the cosines compare, and a
-/// knowledge space with `top_k` stronger matches cannot push the caller's own
-/// answer out before that precedence is applied.
+/// An id seen twice keeps its best score and belongs to its first-seen lane
+/// for reservations. The answer is ordered by descending score, with equal
+/// scores keeping first-seen lane and hit order. Ranks are renumbered from 1
+/// for rank fusion. Nothing depends on hash iteration order.
 ///
-/// A single lane is handed back untouched: its order carries the direct /
-/// question-bridge structure [`merge_memory_hits`] built, and re-sorting it
-/// would discard that for no gain.
+/// A single lane keeps its order, ranks, and payloads, truncated to `top_k`.
+/// Its order carries the direct / question-bridge structure
+/// [`merge_memory_hits`] built.
 fn merge_space_lanes(mut lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<RankedItem> {
     if lanes.len() <= 1 {
         let mut only = lanes.pop().unwrap_or_default();
         only.truncate(top_k);
         return only;
     }
-    // First-seen order is the lane order, which is the order the request
-    // named its spaces in; the sort below is stable, so two hits scoring the
-    // same keep it. Nothing here depends on hash iteration order.
+    let lane_floor = top_k / lanes.len();
+    // Equal scores retain first-seen lane and hit order.
     let mut seen: HashMap<RankedItemId, usize> = HashMap::new();
-    // Each hit with the first lane that produced it.
+    // Each distinct hit belongs to the first lane that produced it.
     let mut merged: Vec<(usize, RankedItem)> = Vec::new();
     for (lane, item) in lanes
         .iter()
@@ -1462,21 +1582,56 @@ fn merge_space_lanes(mut lanes: Vec<Vec<RankedItem>>, top_k: usize) -> Vec<Ranke
             }
         }
     }
-    // The cut keeps earlier lanes first and, inside a lane, the better score.
-    merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.score.total_cmp(&a.1.score)));
-    merged.truncate(top_k);
-    let mut merged: Vec<RankedItem> = merged.into_iter().map(|(_, item)| item).collect();
-    merged.sort_by(|a, b| b.score.total_cmp(&a.score));
+    merged.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+    let mut lane_counts = vec![0; lanes.len()];
+    let mut reserved = vec![false; merged.len()];
+    let mut remaining = top_k;
+    // Each lane reserves its best scores before the shared budget is spent.
+    for (at, (lane, _)) in merged.iter().enumerate() {
+        if lane_counts[*lane] < lane_floor {
+            reserved[at] = true;
+            lane_counts[*lane] += 1;
+            remaining -= 1;
+        }
+    }
+    let mut merged: Vec<RankedItem> = merged
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, (_, item))| {
+            if reserved[at] {
+                return Some(item);
+            }
+            if remaining == 0 {
+                return None;
+            }
+            remaining -= 1;
+            Some(item)
+        })
+        .collect();
     for (i, item) in merged.iter_mut().enumerate() {
         item.rank = u32::try_from(i + 1).unwrap_or(u32::MAX);
     }
     merged
 }
 
-fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HypeUnionContribution {
+    /// Distinct memories surviving the HyPE score and metadata gates.
+    distinct_memories: usize,
+    /// Surviving HyPE memories absent from the direct head before its cut.
+    new_memories: usize,
+    /// HyPE-only memories retained by the final top-k cut.
+    added_memories: usize,
+}
+
+fn merge_memory_hits(
+    direct: &mut Vec<RankedItem>,
+    hype: Vec<(MemoryId, f32)>,
+    top_k: usize,
+) -> HypeUnionContribution {
     if hype.is_empty() {
         direct.truncate(top_k);
-        return;
+        return HypeUnionContribution::default();
     }
     // Best HyPE score per memory.
     let mut hype_by_id: HashMap<MemoryId, f32> = HashMap::new();
@@ -1490,6 +1645,7 @@ fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, t
             })
             .or_insert(score);
     }
+    let distinct_memories = hype_by_id.len();
     // Collision: lift a direct hit's score to max(direct, hype) without
     // moving it, and note which ids are already in the direct head.
     let mut direct_ids: HashSet<MemoryId> = HashSet::new();
@@ -1509,6 +1665,8 @@ fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, t
         .into_iter()
         .filter(|(id, _)| !direct_ids.contains(id))
         .collect();
+    let new_memories = hype_only.len();
+    let added_memories = new_memories.min(top_k.saturating_sub(direct.len()));
     hype_only.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -1526,6 +1684,11 @@ fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, t
     // Dense 1-based ranks in the new direct-first order.
     for (i, item) in direct.iter_mut().enumerate() {
         item.rank = (i as u32) + 1;
+    }
+    HypeUnionContribution {
+        distinct_memories,
+        new_memories,
+        added_memories,
     }
 }
 
@@ -1704,3 +1867,124 @@ fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hype_union_stage_cost_tests {
+    use super::{merge_memory_hits, HypeUnionContribution, MemoryId, RankedItem, RankedItemId};
+
+    #[must_use]
+    fn direct_memory(id: MemoryId, score: f32) -> RankedItem {
+        RankedItem {
+            id: RankedItemId::Memory(id),
+            rank: 1,
+            score,
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn counts_distinct_novel_and_retained_memories_after_reduction() {
+        let shared = MemoryId::from_raw(1);
+        let stronger = MemoryId::from_raw(2);
+        let weaker = MemoryId::from_raw(3);
+        let mut direct = vec![direct_memory(shared, 0.5)];
+        let contribution = merge_memory_hits(
+            &mut direct,
+            vec![
+                (shared, 0.75),
+                (stronger, 0.6),
+                (stronger, 0.9),
+                (weaker, 0.8),
+            ],
+            2,
+        );
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 3,
+                new_memories: 2,
+                added_memories: 1,
+            },
+        );
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.75);
+        assert_eq!(direct[0].rank, 1);
+        assert_eq!(direct[1].id, RankedItemId::Memory(stronger));
+        assert_eq!(direct[1].score, 0.9);
+        assert_eq!(direct[1].rank, 2);
+        assert!(direct
+            .iter()
+            .all(|hit| hit.id != RankedItemId::Memory(weaker)));
+    }
+
+    #[test]
+    fn full_direct_head_refuses_novel_memories_but_lifts_shared_scores() {
+        let shared = MemoryId::from_raw(1);
+        let novel = MemoryId::from_raw(2);
+        let mut direct = vec![direct_memory(shared, 0.5)];
+        let contribution = merge_memory_hits(&mut direct, vec![(shared, 0.75), (novel, 0.9)], 1);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 2,
+                new_memories: 1,
+                added_memories: 0,
+            },
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.75);
+    }
+
+    #[test]
+    fn shared_memories_have_no_novel_contribution_and_are_never_demoted() {
+        let shared = MemoryId::from_raw(1);
+        let mut direct = vec![direct_memory(shared, 0.9)];
+        let contribution = merge_memory_hits(&mut direct, vec![(shared, 0.5)], 2);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 1,
+                new_memories: 0,
+                added_memories: 0,
+            },
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.9);
+    }
+
+    #[test]
+    fn zero_budget_refuses_every_memory_without_underflow() {
+        let mut direct = vec![direct_memory(MemoryId::from_raw(1), 0.5)];
+        let contribution = merge_memory_hits(&mut direct, vec![(MemoryId::from_raw(2), 0.9)], 0);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 1,
+                new_memories: 1,
+                added_memories: 0,
+            },
+        );
+        assert!(direct.is_empty());
+    }
+
+    #[test]
+    fn empty_hype_reports_no_contribution_and_preserves_the_direct_cut() {
+        let mut direct = vec![direct_memory(MemoryId::from_raw(1), 0.5)];
+        let contribution = merge_memory_hits(&mut direct, Vec::new(), 0);
+
+        assert_eq!(contribution, HypeUnionContribution::default());
+        assert!(direct.is_empty());
+        assert_eq!(
+            merge_memory_hits(&mut direct, Vec::new(), 2),
+            HypeUnionContribution::default(),
+        );
+        assert!(direct.is_empty());
+    }
+}

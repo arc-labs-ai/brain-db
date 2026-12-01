@@ -27,6 +27,7 @@ use brain_metadata::schema::apply::flag_statements_outside_schema;
 use brain_metadata::schema::predicate::{predicate_intern_or_get, predicates_active_for_schema};
 use brain_metadata::schema::store::schema_upload;
 use brain_metadata::statement::{statement_create, statement_get};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
 use brain_metadata::DeclScope;
 use brain_metadata::MetadataDb;
@@ -90,8 +91,36 @@ fn write_statement(
     let wtxn = db.begin_write().unwrap();
     let pid = predicate_intern_or_get(&wtxn, DeclScope::base(predicate_ns), predicate_name, 0, T0)
         .unwrap();
+    let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let row = MemoryMetadata::new_active(
+        memory,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        memory.slot(),
+        memory.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        0,
+        T0,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&memory.to_be_bytes(), &row).unwrap();
+    }
+    memory_scope_index_put(
+        &wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    )
+    .unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        memory,
         brain_core::WriterIdentity::from_key_id(1),
         1.0,
         0,

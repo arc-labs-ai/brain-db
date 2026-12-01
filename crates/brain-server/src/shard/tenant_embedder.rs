@@ -360,9 +360,29 @@ impl Dispatcher for ShardBoundEmbedder {
         self.inner.embed_query(text)
     }
 
+    /// Embeds a batch of queries through the tenant's hosted embedder.
+    ///
+    /// Forwarded rather than defaulted: the default lays the query prefix in
+    /// front of each text and sends the batch down the passage path, which
+    /// embeds queries as passages for any provider that marks its query side
+    /// by a request field instead of by a prefix.
+    fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+        self.inner.embed_query_batch(texts)
+    }
+
     /// Returns the tenant embedder's query prefix.
     fn query_prefix(&self) -> &str {
         self.inner.query_prefix()
+    }
+
+    /// States whether the tenant embedder's two sides are one vector.
+    ///
+    /// The tenant's provider answers this, never this wrapper: a wrapper
+    /// claiming asymmetry for a symmetric provider keeps two cache rows for
+    /// one vector, and claiming symmetry for an asymmetric one serves a
+    /// passage vector to a query.
+    fn query_is_symmetric(&self) -> bool {
+        self.inner.query_is_symmetric()
     }
 
     /// Returns the tenant embedder's concurrency limit.

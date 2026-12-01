@@ -1,5 +1,5 @@
 //! Reactor-safe embedding helpers shared by async operation and worker paths,
-//! and the per-shard window that collects waiting writes into one pass.
+//! and the per-dispatcher windows that collect waiting writes on each shard.
 //!
 //! The window is assembled here rather than behind the dispatcher: the model
 //! surface honours a batch its caller already holds and never waits for one to
@@ -31,7 +31,8 @@
 //! the calling thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
@@ -160,6 +161,33 @@ pub async fn embed_batch_reactor_safe(
         .await
 }
 
+/// Embed a batch of queries as one pass without blocking the calling shard's
+/// reactor.
+///
+/// The query counterpart of [`embed_batch_reactor_safe`], on the same terms: a
+/// provider that runs its model on the calling thread is moved to a blocking
+/// lane, and one that reaches its model over the network is awaited on the
+/// reactor. An empty batch is answered without reaching the provider.
+pub async fn embed_query_batch_reactor_safe(
+    embedder: &Arc<dyn Dispatcher>,
+    texts: Vec<String>,
+) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !embedder.occupies_calling_thread() {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        return embedder.embed_query_batch(&refs).await;
+    }
+    let embedder = Arc::clone(embedder);
+    glommio::executor()
+        .spawn_blocking(move || {
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            INTRA_OP_POOL.with(|pool| pool.install(|| block_on(embedder.embed_query_batch(&refs))))
+        })
+        .await
+}
+
 /// Upper bound on the texts one request-path batch carries.
 ///
 /// What decides a window's width is the shard's request admission, which
@@ -173,17 +201,37 @@ pub async fn embed_batch_reactor_safe(
 /// latency left to give back.
 const MAX_BATCH_TEXTS: usize = 32;
 
+/// The resolved dispatcher's allocation identifies its egress and billing window.
+///
+/// Clones of one Arc share a window. Two independently allocated Arcs wrapping
+/// one logical dispatcher form two windows, which can cost an extra round trip
+/// but never sends a text through another dispatcher. The retained Arc prevents
+/// allocation reuse while requests or collector slots still carry this identity.
+/// A model fingerprint identifies vector space, not an endpoint or credential.
+#[derive(Clone)]
+struct DispatcherIdentity(Arc<dyn Dispatcher>);
+
+impl PartialEq for DispatcherIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DispatcherIdentity {}
+
+impl Hash for DispatcherIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as *const ()).hash(state);
+    }
+}
+
 /// A request waiting on its vector.
 struct PendingEmbed {
     text: String,
     /// The task that queued this text, parked until its own row comes back.
     respond: oneshot::Sender<Result<[f32; VECTOR_DIM], EmbedError>>,
-    /// Fingerprint of the embedder this request arrived with. A shard owns one
-    /// embedder, so every entry in one queue agrees; the collector asserts that
-    /// rather than trusting it, because answering a request with a vector from
-    /// a different model is invisible at the call site and silently poisons the
-    /// index.
-    model: [u8; 16],
+    /// Only a collector holding this resolved dispatcher may send this text.
+    dispatcher: DispatcherIdentity,
 }
 
 thread_local! {
@@ -197,23 +245,26 @@ thread_local! {
     /// thread it parked on, so it still reaches its own shard's queue.
     ///
     /// Borrowed only for the push and for the drain, never across an await.
-    /// Several collectors on one shard therefore take turns at it: each takes
-    /// what is waiting when its own pass returns, and a queue already emptied
-    /// by another collector ends that collector's loop.
+    /// Each collector takes only its dispatcher's waiting texts, preserving
+    /// arrival order for both those texts and the requests it leaves behind.
+    /// A collector stops when its own dispatcher has nothing waiting.
     static EMBED_QUEUE: RefCell<VecDeque<PendingEmbed>> = const { RefCell::new(VecDeque::new()) };
 
-    /// How many of this shard's batches are currently in flight.
+    /// Collector slots held on this shard, counted per resolved dispatcher.
     ///
     /// A request that finds room under the embedder's own
     /// `max_concurrent_passes` collects a
-    /// batch: it drains the queue, runs the pass, and answers everyone
+    /// batch: it drains its own requests, runs the pass, and answers everyone
     /// it drained, itself included. A request that finds no room has already
-    /// queued its text and only waits, because a running collector will drain
-    /// it when the pass it is inside returns. That is what makes the window
+    /// queued its text and only waits, because a collector for that same
+    /// dispatcher will drain it when its pass returns. Another tenant's slots
+    /// cannot keep this dispatcher from starting its own collector.
+    /// That is what makes the window
     /// adaptive without a timer — a batch is exactly what arrived during the
     /// previous pass, so a lone request under no load collects a batch
     /// of one and waits on nothing.
-    static EMBED_BATCHES_IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+    static EMBED_BATCHES_IN_FLIGHT: RefCell<HashMap<DispatcherIdentity, usize>> =
+        RefCell::new(HashMap::new());
 
     /// Batches run and texts carried on this shard, so a load test can report
     /// the window widths its traffic actually produced.
@@ -234,64 +285,83 @@ pub fn embed_window_stats() -> (u64, u64) {
 /// always finishes its loop; the guard is here so that a caller which is
 /// dropped mid-pass returns its slot instead of wedging every later write on a
 /// count nobody will lower. Requests still queued behind a dropped collector
-/// are picked up by the next request to arrive.
+/// are picked up by the next request for the same dispatcher.
 ///
 /// One collector holds exactly one slot and returns exactly that one, so a
-/// shard running several collectors at once settles back to a count of zero
-/// whichever order they leave in.
-struct CollectorSlot;
+/// dispatcher running several collectors at once settles back to no entry
+/// whichever order they leave in. Idle dispatchers retain no slot-map entry.
+struct CollectorSlot(DispatcherIdentity);
 
-impl Drop for CollectorSlot {
-    fn drop(&mut self) {
-        EMBED_BATCHES_IN_FLIGHT.with(|count| count.set(count.get().saturating_sub(1)));
+impl CollectorSlot {
+    fn acquire(dispatcher: &DispatcherIdentity, bound: usize) -> Option<Self> {
+        EMBED_BATCHES_IN_FLIGHT.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            let running = counts.entry(dispatcher.clone()).or_insert(0);
+            if *running >= bound {
+                return None;
+            }
+            *running = running.saturating_add(1);
+            Some(Self(dispatcher.clone()))
+        })
     }
 }
 
-/// Embed a passage through the shard's batch window.
+impl Drop for CollectorSlot {
+    fn drop(&mut self) {
+        EMBED_BATCHES_IN_FLIGHT.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            if let Some(running) = counts.get_mut(&self.0) {
+                *running = running.saturating_sub(1);
+                if *running == 0 {
+                    counts.remove(&self.0);
+                }
+            }
+        });
+    }
+}
+
+/// Embed a passage through its resolved dispatcher's window on this shard.
 ///
 /// The caller queues its text and then either collects the next batch or waits
-/// for a batch already running to collect it. Every text a shard has waiting
-/// when a slot frees up goes through together, so a shard under load pays one
+/// for a batch on the same dispatcher to collect it. Texts waiting for that
+/// dispatcher when a slot frees up go through together, so it pays one
 /// pass per window instead of one pass per text. An endpoint takes an array of
 /// inputs and answers it in one response, so what a window saves is round
 /// trips, not the tokens they carry. No caller ever waits for a window to
 /// form.
 ///
-/// How many batches a shard may have inside the model at once is the
+/// How many batches one dispatcher may have inside the model at once is the
 /// embedder's own answer, because what binds it is a property of the provider:
 /// a model that runs on the calling thread is bound by the blocking lanes it
 /// occupies, and one reached over the network occupies none. A shard at a
-/// network provider's bound therefore has that many collectors on its reactor
-/// at once, each holding its own slot and draining whatever is queued when its
-/// own pass returns.
+/// network provider's bound therefore has that many collectors for that
+/// dispatcher on its reactor at once. Each holds its own slot and drains only
+/// requests carrying that dispatcher's identity when its own pass returns.
 /// Awaited on a Glommio executor.
 pub async fn embed_batched_reactor_safe(
     embedder: &Arc<dyn Dispatcher>,
     text: &str,
 ) -> Result<[f32; VECTOR_DIM], EmbedError> {
+    let bound = embedder.max_concurrent_passes();
+    if bound == 0 {
+        return Err(EmbedError::BatchFailed(
+            "embedding dispatcher permits no concurrent passes".to_owned(),
+        ));
+    }
+    let dispatcher = DispatcherIdentity(Arc::clone(embedder));
     let (respond, answer) = oneshot::channel();
     EMBED_QUEUE.with(|queue| {
         queue.borrow_mut().push_back(PendingEmbed {
             text: text.to_owned(),
             respond,
-            model: embedder.fingerprint(),
+            dispatcher: dispatcher.clone(),
         });
     });
-    let bound = embedder.max_concurrent_passes();
     // Reading the count and raising it with no await in between is what keeps
     // the bound exact: a shard runs one task at a time, so no other request can
     // observe room inside that gap.
-    let collects = EMBED_BATCHES_IN_FLIGHT.with(|count| {
-        let running = count.get();
-        let room = running < bound;
-        if room {
-            count.set(running + 1);
-        }
-        room
-    });
-    if collects {
-        let _slot = CollectorSlot;
-        run_batches(embedder).await;
+    if let Some(_slot) = CollectorSlot::acquire(&dispatcher, bound) {
+        run_batches(&dispatcher).await;
     }
     answer.await.unwrap_or_else(|_| {
         Err(EmbedError::BatchFailed(
@@ -300,29 +370,39 @@ pub async fn embed_batched_reactor_safe(
     })
 }
 
-/// Run this shard's batches until nothing is waiting.
+/// Run batches until this dispatcher has nothing waiting on this shard.
 ///
 /// The loop is what lets a window fill. Each pass answers the texts it drained,
 /// and the requests that arrived while it was inside the model are already
-/// queued when it comes back round, so they form the next batch.
-async fn run_batches(embedder: &Arc<dyn Dispatcher>) {
-    let model = embedder.fingerprint();
+/// queued when it comes back round, so they form the next batch. Filtering by
+/// the retained dispatcher identity guarantees every drained text reaches the
+/// endpoint and credential resolved for its request, even when tenants share
+/// a model fingerprint. Other dispatchers' requests stay in arrival order.
+async fn run_batches(dispatcher: &DispatcherIdentity) {
     loop {
         let batch: Vec<PendingEmbed> = EMBED_QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
-            let width = queue.len().min(MAX_BATCH_TEXTS);
-            queue.drain(..width).collect()
+            let mut batch = Vec::new();
+            for _ in 0..queue.len() {
+                if let Some(pending) = queue.pop_front() {
+                    if batch.len() < MAX_BATCH_TEXTS && pending.dispatcher == *dispatcher {
+                        batch.push(pending);
+                    } else {
+                        queue.push_back(pending);
+                    }
+                }
+            }
+            batch
         });
         if batch.is_empty() {
             return;
         }
-        debug_assert!(
-            batch.iter().all(|pending| pending.model == model),
-            "every request on a shard embeds through that shard's one model",
-        );
         EMBED_WINDOW_STATS.with(|stats| {
             let (batches, texts) = stats.get();
-            stats.set((batches + 1, texts + batch.len() as u64));
+            stats.set((
+                batches.saturating_add(1),
+                texts.saturating_add(batch.len() as u64),
+            ));
         });
         let mut texts = Vec::with_capacity(batch.len());
         let mut responders = Vec::with_capacity(batch.len());
@@ -330,7 +410,7 @@ async fn run_batches(embedder: &Arc<dyn Dispatcher>) {
             texts.push(pending.text);
             responders.push(pending.respond);
         }
-        match embed_batch_reactor_safe(embedder, texts).await {
+        match embed_batch_reactor_safe(&dispatcher.0, texts).await {
             Ok(vectors) if vectors.len() == responders.len() => {
                 for (respond, vector) in responders.into_iter().zip(vectors) {
                     // A requester that has gone away has nothing left to
@@ -636,6 +716,250 @@ mod tests {
         );
     }
 
+    /// Holds the first pass until released so requests can fill its window.
+    /// Every dispatcher reports the same vector-space fingerprint while its
+    /// endpoint marker and received texts identify where requests were sent.
+    struct PausedBatcher {
+        batches: Mutex<Vec<Vec<String>>>,
+        first_pass: Mutex<Option<oneshot::Receiver<()>>>,
+        passes: usize,
+        endpoint_marker: f32,
+    }
+
+    impl PausedBatcher {
+        fn new(passes: usize, endpoint_marker: f32) -> (Arc<Self>, oneshot::Sender<()>) {
+            let (release, first_pass) = oneshot::channel();
+            (
+                Arc::new(Self {
+                    batches: Mutex::new(Vec::new()),
+                    first_pass: Mutex::new(Some(first_pass)),
+                    passes,
+                    endpoint_marker,
+                }),
+                release,
+            )
+        }
+
+        #[must_use]
+        fn batches(&self) -> Vec<Vec<String>> {
+            self.batches.lock().expect("received texts").clone()
+        }
+
+        fn vector(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
+            let mut vector = [0.0; VECTOR_DIM];
+            vector[0] = serial_of(text)?;
+            vector[1] = self.endpoint_marker;
+            Ok(vector)
+        }
+    }
+
+    impl Dispatcher for PausedBatcher {
+        fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { self.vector(text) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.batches
+                    .lock()
+                    .expect("received texts")
+                    .push(texts.iter().map(|text| (*text).to_owned()).collect());
+                let first_pass = self.first_pass.lock().expect("first pass gate").take();
+                if let Some(released) = first_pass {
+                    released.await.map_err(|_| {
+                        EmbedError::BatchFailed("first pass was cancelled".to_owned())
+                    })?;
+                }
+                texts.iter().map(|text| self.vector(text)).collect()
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn max_concurrent_passes(&self) -> usize {
+            self.passes
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    /// Completion must need no new arrival or executor wakeup after release.
+    async fn ready_vector<F>(request: &mut F) -> [f32; VECTOR_DIM]
+    where
+        F: std::future::Future<Output = Result<[f32; VECTOR_DIM], EmbedError>> + Unpin,
+    {
+        futures_lite::future::poll_once(request)
+            .await
+            .expect("the request completed without another arrival")
+            .expect("the request received its vector")
+    }
+
+    #[test]
+    fn collectors_send_only_their_dispatchers_texts_and_answer_the_remainder() {
+        let (alpha, release_alpha) = PausedBatcher::new(1, 100.0);
+        let (bravo, release_bravo) = PausedBatcher::new(1, 200.0);
+        let alpha_embedder: Arc<dyn Dispatcher> = alpha.clone();
+        let bravo_embedder: Arc<dyn Dispatcher> = bravo.clone();
+        assert_eq!(alpha_embedder.fingerprint(), bravo_embedder.fingerprint());
+
+        block_on(async {
+            let mut alpha_first = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 1"));
+            let mut bravo_first = Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 11"));
+            assert!(futures_lite::future::poll_once(&mut alpha_first)
+                .await
+                .is_none());
+            assert!(futures_lite::future::poll_once(&mut bravo_first)
+                .await
+                .is_none());
+            assert_eq!(alpha.batches(), vec![vec!["alpha 1"]]);
+            assert_eq!(bravo.batches(), vec![vec!["bravo 11"]]);
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| {
+                let counts = counts.borrow();
+                assert_eq!(counts.len(), 2);
+                assert_eq!(
+                    counts.get(&DispatcherIdentity(alpha_embedder.clone())),
+                    Some(&1),
+                );
+                assert_eq!(
+                    counts.get(&DispatcherIdentity(bravo_embedder.clone())),
+                    Some(&1),
+                );
+            });
+
+            let mut alpha_second = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 2"));
+            let mut bravo_second =
+                Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 12"));
+            let mut alpha_third = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 3"));
+            let mut bravo_third = Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 13"));
+            assert!(futures_lite::future::poll_once(&mut alpha_second)
+                .await
+                .is_none());
+            assert!(futures_lite::future::poll_once(&mut bravo_second)
+                .await
+                .is_none());
+            assert!(futures_lite::future::poll_once(&mut alpha_third)
+                .await
+                .is_none());
+            assert!(futures_lite::future::poll_once(&mut bravo_third)
+                .await
+                .is_none());
+            EMBED_QUEUE.with(|queue| {
+                let queue = queue.borrow();
+                let texts: Vec<&str> = queue.iter().map(|pending| pending.text.as_str()).collect();
+                assert_eq!(texts, vec!["alpha 2", "bravo 12", "alpha 3", "bravo 13"]);
+            });
+
+            release_alpha.send(()).expect("alpha has a waiting pass");
+            let first = ready_vector(&mut alpha_first).await;
+            assert_eq!((first[0], first[1]), (1.0, 100.0));
+            let second = ready_vector(&mut alpha_second).await;
+            assert_eq!((second[0], second[1]), (2.0, 100.0));
+            let third = ready_vector(&mut alpha_third).await;
+            assert_eq!((third[0], third[1]), (3.0, 100.0));
+            assert_eq!(
+                alpha.batches(),
+                vec![vec!["alpha 1"], vec!["alpha 2", "alpha 3"]],
+            );
+            assert_eq!(bravo.batches(), vec![vec!["bravo 11"]]);
+            EMBED_QUEUE.with(|queue| {
+                let queue = queue.borrow();
+                let texts: Vec<&str> = queue.iter().map(|pending| pending.text.as_str()).collect();
+                assert_eq!(texts, vec!["bravo 12", "bravo 13"]);
+            });
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| {
+                let counts = counts.borrow();
+                assert_eq!(counts.len(), 1);
+                assert_eq!(
+                    counts.get(&DispatcherIdentity(bravo_embedder.clone())),
+                    Some(&1),
+                );
+            });
+            assert!(futures_lite::future::poll_once(&mut bravo_second)
+                .await
+                .is_none());
+            assert!(futures_lite::future::poll_once(&mut bravo_third)
+                .await
+                .is_none());
+
+            release_bravo.send(()).expect("bravo has a waiting pass");
+            let first = ready_vector(&mut bravo_first).await;
+            assert_eq!((first[0], first[1]), (11.0, 200.0));
+            let second = ready_vector(&mut bravo_second).await;
+            assert_eq!((second[0], second[1]), (12.0, 200.0));
+            let third = ready_vector(&mut bravo_third).await;
+            assert_eq!((third[0], third[1]), (13.0, 200.0));
+            assert_eq!(
+                bravo.batches(),
+                vec![vec!["bravo 11"], vec!["bravo 12", "bravo 13"]],
+            );
+            assert_eq!(
+                alpha.batches(),
+                vec![vec!["alpha 1"], vec!["alpha 2", "alpha 3"]],
+            );
+            EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+        });
+    }
+
+    #[test]
+    fn one_dispatchers_waiting_texts_share_one_pass() {
+        const REQUESTS: usize = 8;
+        let (batcher, release) = PausedBatcher::new(1, 100.0);
+        let embedder: Arc<dyn Dispatcher> = batcher.clone();
+        let texts: Vec<String> = (0..REQUESTS)
+            .map(|serial| format!("passage {serial}"))
+            .collect();
+
+        block_on(async {
+            let mut first = Box::pin(embed_batched_reactor_safe(&embedder, "passage 99"));
+            assert!(futures_lite::future::poll_once(&mut first).await.is_none());
+            let mut requests: Vec<_> = texts
+                .iter()
+                .map(|text| Box::pin(embed_batched_reactor_safe(&embedder, text)))
+                .collect();
+            for request in &mut requests {
+                assert!(futures_lite::future::poll_once(request).await.is_none());
+            }
+
+            release.send(()).expect("the first pass is waiting");
+            assert_eq!(ready_vector(&mut first).await[0], 99.0);
+            for (serial, request) in requests.iter_mut().enumerate() {
+                let vector = ready_vector(request).await;
+                assert_eq!((vector[0], vector[1]), (serial as f32, 100.0));
+            }
+            assert_eq!(
+                batcher.batches(),
+                vec![vec!["passage 99".to_owned()], texts.clone()],
+            );
+            EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+        });
+    }
+
+    #[test]
+    fn a_dispatcher_with_no_passes_refuses_before_queueing() {
+        let (batcher, _release) = PausedBatcher::new(0, 100.0);
+        let embedder: Arc<dyn Dispatcher> = batcher.clone();
+        let refusal = block_on(embed_batched_reactor_safe(&embedder, "passage 1"));
+        match refusal {
+            Err(EmbedError::BatchFailed(detail)) => {
+                assert_eq!(detail, "embedding dispatcher permits no concurrent passes");
+            }
+            other => panic!("expected a zero-pass refusal, found {other:?}"),
+        }
+        assert_eq!(batcher.batches(), Vec::<Vec<String>>::new());
+        EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+        EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+    }
+
     /// Passes inside a provider at once, the most it ever held, and the
     /// threads they ran on.
     #[derive(Default)]
@@ -902,7 +1226,12 @@ mod tests {
                 // the thread whose count it is.
                 WindowRun {
                     answers,
-                    in_flight: EMBED_BATCHES_IN_FLIGHT.with(Cell::get),
+                    in_flight: EMBED_BATCHES_IN_FLIGHT.with(|counts| {
+                        counts
+                            .borrow()
+                            .values()
+                            .fold(0_usize, |total, count| total.saturating_add(*count))
+                    }),
                     reactor: std::thread::current().id(),
                 }
             })

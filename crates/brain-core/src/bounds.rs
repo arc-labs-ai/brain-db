@@ -326,6 +326,10 @@ pub struct Probe {
     /// Bytes the lexical index writer heaps may occupy, summed over every
     /// writer in the process, on the same terms.
     pub text_writer_heap_share_bytes: Option<u64>,
+    /// Bytes the per-space HNSW graphs on one shard may occupy, before any
+    /// floor. The share rule belongs to the server's machine sensor; this is
+    /// its result.
+    pub space_graph_share_bytes: Option<u64>,
     /// Shards this deployment runs. Every per-shard bound divides the
     /// process's cores and memory by it.
     pub shards: usize,
@@ -356,6 +360,7 @@ impl Probe {
             metadata_cache_share_bytes: None,
             llm_cache_share_bytes: None,
             text_writer_heap_share_bytes: None,
+            space_graph_share_bytes: None,
             shards: 1,
             blocking_pool_width: 1,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -878,6 +883,7 @@ mod tests {
             metadata_cache_share_bytes: Some(memory_bytes / 100 * 15),
             llm_cache_share_bytes: Some(memory_bytes / 100 * 5),
             text_writer_heap_share_bytes: Some(memory_bytes / 10),
+            space_graph_share_bytes: Some(memory_bytes / 100 * 5),
             shards,
             blocking_pool_width: 2,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -944,6 +950,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1195,6 +1202,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 9,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1294,6 +1302,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1321,6 +1330,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1433,6 +1443,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1714,6 +1725,7 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,

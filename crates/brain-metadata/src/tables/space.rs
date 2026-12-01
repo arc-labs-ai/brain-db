@@ -85,9 +85,9 @@ pub struct SpaceMetadata {
     pub space_string: String,
     pub created_at_unix_nanos: u64,
     pub last_active_unix_nanos: u64,
-    /// Denormalized count of memories written under this space;
-    /// display-only. Incremented on write and never decremented, so a
-    /// forgotten memory still counts. No worker reconciles it.
+    /// Count of memory rows held by this space, including tombstoned rows,
+    /// which remain stored and scanned. Incremented on insertion and
+    /// decremented on reclamation.
     pub memory_count: u64,
     /// Denormalized session count; display-only. Incremented on session
     /// create and decremented on session delete. No worker reconciles

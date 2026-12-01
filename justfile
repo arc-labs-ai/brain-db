@@ -131,6 +131,10 @@ docker-verify:
     @devcontainer exec --workspace-folder . cargo test --workspace --doc
     @devcontainer exec --workspace-folder . cargo clippy --workspace --all-targets -- -D warnings
 
+# Verify new modules in the dev container. Pass an optional stage name.
+verify-new STAGE='all':
+    @just docker bash ./.claude/scripts/verify-new-modules.sh '{{STAGE}}'
+
 # Linux tests, scoped. Example: just docker-test -p brain-storage -p brain-server
 docker-test *ARGS:
     @devcontainer up --workspace-folder . >/dev/null

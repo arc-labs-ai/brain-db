@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apply;
+pub mod cache;
 pub mod clock;
 pub mod context;
 pub mod dispatch;

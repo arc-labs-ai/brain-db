@@ -11,6 +11,7 @@ pub mod error;
 pub mod path;
 pub mod reason;
 pub mod result;
+pub mod space_stores;
 pub mod stance;
 pub mod writer;
 

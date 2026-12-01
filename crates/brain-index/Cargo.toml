@@ -40,3 +40,7 @@ criterion.workspace = true
 [[bench]]
 name = "lexical_retrieve"
 harness = false
+
+[[bench]]
+name = "graph_walk"
+harness = false

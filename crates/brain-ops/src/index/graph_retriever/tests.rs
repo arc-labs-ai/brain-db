@@ -1921,10 +1921,8 @@ fn put_entity_scoped(
     id
 }
 
-/// Create a relation stamped under an explicit scope. The endpoints may live
-/// in other spaces/namespaces (the entity table is flat and `relation_create`
-/// only asserts endpoint existence, not endpoint scope) — which is exactly the
-/// cross-tenant edge shape the walk's per-node re-check must contain.
+/// Create a relation under an explicit scope. Both endpoints must reside in
+/// that same namespace and space.
 fn create_relation_scoped(
     metadata: &Arc<MetadataDb>,
     scope: brain_metadata::RowScope,
@@ -2057,59 +2055,58 @@ fn namespace_wide_admits_own_spaces_never_foreign_namespace() {
 
 #[test]
 fn namespace_wide_walk_emits_sibling_space_never_foreign_namespace() {
-    // A walk anchored in the caller's own space reaches, over the unified
-    // (non-scope-keyed) edge table, both a sibling-space node of the same
-    // namespace and a foreign-namespace node. Namespace-wide must emit the
-    // former and never the latter.
+    // Namespace-wide results unite each space's own subgraph. A sibling
+    // space's anchor is admitted, while a foreign namespace's anchor is not.
     let (_dir, stores, _system) = fresh_with_metadata();
 
     let ns_a = brain_core::NamespaceId::from(100);
     let ns_b = brain_core::NamespaceId::from(200);
-    // The caller's own store holds both its rows and the foreign-namespace
-    // node its edges point at — the shape the per-node scope re-check exists
-    // for.
+    // All three subgraphs share the caller's store, so admitting an anchor
+    // depends on row scope even when the foreign rows are physically present.
     let metadata = store_for(&stores, ns_a);
     let type_id = current_person_type(&metadata);
     let space1 = brain_core::SpaceId::new();
     let space2 = brain_core::SpaceId::new();
     let space3 = brain_core::SpaceId::new();
-
-    let a1 = put_entity_scoped(
-        &metadata,
-        brain_metadata::RowScope::new(ns_a, space1),
-        "A1",
-        type_id,
-    );
-    let a2 = put_entity_scoped(
-        &metadata,
-        brain_metadata::RowScope::new(ns_a, space2),
-        "A2",
-        type_id,
-    );
-    let b3 = put_entity_scoped(
-        &metadata,
-        brain_metadata::RowScope::new(ns_b, space3),
-        "B3",
-        type_id,
-    );
-
-    // Edges from a1 to both a2 (sibling space, same ns) and b3 (foreign ns).
-    // The edge table is not scope-keyed, so both edges physically exist and
-    // the walk will traverse to both endpoints; the per-node scope re-check
-    // (`node_in_scope`) is the only thing keeping b3 out.
-    let rt = intern_relation_type(&metadata, "brain", "knows");
-    // Both edges are stamped under the caller's namespace scope, so the walk's
-    // sidecar currency check admits them; the endpoints, however, live in a
-    // sibling space (a2) and a foreign namespace (b3).
     let caller = brain_metadata::RowScope::new(ns_a, space1);
-    let _e_a1_a2 = create_relation_scoped(&metadata, caller, rt, a1, a2);
-    let _e_a1_b3 = create_relation_scoped(&metadata, caller, rt, a1, b3);
+    let sibling = brain_metadata::RowScope::new(ns_a, space2);
+    let foreign = brain_metadata::RowScope::new(ns_b, space3);
+
+    let a1 = put_entity_scoped(&metadata, caller, "A1", type_id);
+    let a1_neighbour = put_entity_scoped(&metadata, caller, "A1-neighbour", type_id);
+    let a2_anchor = put_entity_scoped(&metadata, sibling, "A2-anchor", type_id);
+    let a2 = put_entity_scoped(&metadata, sibling, "A2", type_id);
+    let b3_anchor = put_entity_scoped(&metadata, foreign, "B3-anchor", type_id);
+    let b3 = put_entity_scoped(&metadata, foreign, "B3", type_id);
+
+    // Every relation and both of its endpoints share one exact scope.
+    let rt = intern_relation_type(&metadata, "brain", "knows");
+    let _e_a1 = create_relation_scoped(&metadata, caller, rt, a1, a1_neighbour);
+    let _e_a2 = create_relation_scoped(&metadata, sibling, rt, a2_anchor, a2);
+    let _e_b3 = create_relation_scoped(&metadata, foreign, rt, b3_anchor, b3);
 
     let retriever = make_retriever(stores);
+    let config = anchor_config(caller, true);
 
-    let result = retriever
-        .retrieve(&star_anchor(a1), &anchor_config(caller, true))
+    let mut result = retriever
+        .retrieve(&star_anchor(a1), &config)
         .expect("namespace-wide walk from own-space anchor");
+    assert!(result
+        .iter()
+        .any(|item| matches!(item.id, RankedItemId::Entity(id) if id == a1_neighbour)));
+    assert!(matches!(
+        retriever.retrieve(&star_anchor(a2_anchor), &anchor_config(caller, false)),
+        Err(GraphError::AnchorNotFound(id)) if id == a2_anchor
+    ));
+    result.extend(
+        retriever
+            .retrieve(&star_anchor(a2_anchor), &config)
+            .expect("namespace-wide walk from sibling-space anchor"),
+    );
+    assert!(matches!(
+        retriever.retrieve(&star_anchor(b3_anchor), &config),
+        Err(GraphError::AnchorNotFound(id)) if id == b3_anchor
+    ));
 
     let mut sees_a2 = false;
     let mut sees_b3 = false;
@@ -2956,9 +2953,12 @@ mod session_scope {
         let scope_a = brain_metadata::RowScope::new(ns_a, SpaceId::new());
         let scope_b = brain_metadata::RowScope::new(ns_b, SpaceId::new());
         let a1 = put_entity_scoped(&metadata, scope_a, "A1", type_id);
+        let a2 = put_entity_scoped(&metadata, scope_a, "A2", type_id);
         let b3 = put_entity_scoped(&metadata, scope_b, "B3", type_id);
+        let b4 = put_entity_scoped(&metadata, scope_b, "B4", type_id);
         let rt = intern_relation_type(&metadata, "brain", "knows");
-        let r_ab = relation_with_session(&metadata, scope_a, SessionId(5), rt, a1, b3);
+        let r_a1_a2 = relation_with_session(&metadata, scope_a, SessionId(5), rt, a1, a2);
+        let _r_b3_b4 = relation_with_session(&metadata, scope_b, SessionId(5), rt, b3, b4);
         let retriever = make_retriever(stores);
         let config = GraphRetrieverConfig {
             session_ids: vec![5],
@@ -2967,10 +2967,10 @@ mod session_scope {
         let hits = retriever
             .retrieve(&star_anchor(a1), &config)
             .expect("retrieve");
-        // The caller's own in-session relation is emitted, so the walk did
-        // cross the edge — and the foreign-namespace entity it points at is
-        // still refused.
-        assert_eq!(relation_ids(&hits), HashSet::from([r_ab]));
+        // Both tenants have an in-session subgraph. Only the caller's own
+        // relation and neighbour are emitted; the foreign anchor is refused.
+        assert_eq!(relation_ids(&hits), HashSet::from([r_a1_a2]));
+        assert_eq!(entity_ids(&hits), HashSet::from([a2]));
         assert!(!entity_ids(&hits).contains(&b3));
         assert!(matches!(
             retriever.retrieve(&star_anchor(b3), &config),

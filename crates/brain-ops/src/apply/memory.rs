@@ -1118,10 +1118,11 @@ mod tests {
             wtxn.commit().unwrap();
         }
         let wtxn = db.write_txn().unwrap();
-        let report = brain_metadata::space_purge(
+        let report = brain_metadata::space_delete_registry(
             &wtxn,
             db.aids(),
             &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
+            None,
             brain_core::NamespaceId::SYSTEM.raw(),
             space_id_bytes(space),
             0,

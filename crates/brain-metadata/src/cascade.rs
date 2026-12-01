@@ -34,27 +34,27 @@
 
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
-    TombstoneReason, INLINE_EVIDENCE_CAP,
+    INLINE_EVIDENCE_CAP,
 };
 use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::relation::ops::{relation_tombstone, RelationOpError};
-use crate::statement::tombstone::statement_tombstone;
+use crate::statement::evidence::rescore_after_evidence_removal;
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
 use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
-    outcome as undo_outcome, record_kind as undo_record_kind, ForgetUndoRecord,
-    FORGET_UNDO_LOG_TABLE,
+    forget_undo_key, forget_undo_memory_bounds, outcome as undo_outcome,
+    record_kind as undo_record_kind, ForgetUndoRecord, FORGET_UNDO_LOG_TABLE,
 };
 use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow, EvidenceOverflow,
-    StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
-    STATEMENT_EMBED_QUEUE_TABLE,
+    evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
+    EvidenceOverflow, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    STATEMENTS_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
 };
 
 /// Confidence threshold below which a statement that loses its only
@@ -161,7 +161,7 @@ pub fn cascade_forget_to_statements(
             // empty when the row owns evidence-overflow form, so a
             // pure inline check would silently miss those statements.
             let (overflow_hit, overflow_entries) = if let Some(oid) = overflow_id {
-                load_overflow_entries(wtxn, oid)?
+                load_overflow_entries(wtxn, row.scope(), oid)?
                     .map(|entries| {
                         let hit = entries.iter().any(|e| e.memory_id_bytes == memory_bytes);
                         (hit, Some(entries))
@@ -207,33 +207,10 @@ pub fn cascade_forget_to_statements(
         }
     }
 
-    // Mutate phase. Each affected statement either becomes evidence-
-    // shrunk + confidence-recomputed, or tombstoned.
-    //
-    // Re-derivation uses the noisy-OR formula across the surviving
-    // evidence with per-kind decay — same math the resolver and the
-    // confidence-sweep worker use, so a forgotten-memory cascade and
-    // a routine sweep produce identical confidences for identical
-    // inputs. Falling back to a flat mean would silently diverge from
-    // the rest of the system on every cascade.
-    //
-    // The mutation-side table handles are hoisted out of the loop so
-    // we don't pay the open-table cost N times per cascade. We drop
-    // them before any `statement_tombstone` call because that helper
-    // opens the same table itself and redb prefers one handle in
-    // flight.
-    let confidence_cfg = ConfidenceConfig::default_v1();
-    // Tombstone deferral + overflow reclamation deferral — both side-
-    // effects open `STATEMENTS_TABLE` / `EVIDENCE_OVERFLOW_TABLE`, so
-    // we collect them and apply after the mutation handles drop.
-    let mut to_tombstone: Vec<brain_core::StatementId> = Vec::new();
-    let mut overflow_reclaim: Vec<EvidenceOverflowId> = Vec::new();
-    // Predicate-bucket re-keys for rows whose confidence changed. Applied
-    // after the STATEMENTS handle drops (and before the tombstone pass,
-    // so a subsequently-tombstoned row's index entry sits under its new
-    // bucket where `statement_tombstone` will find and remove it).
-    // Tuple: (scope, predicate_id, kind, old_confidence, new_confidence, id).
-    let mut rekey_moves: Vec<(RowScope, u32, u8, f32, f32, [u8; 16])> = Vec::new();
+    // Statement and overflow write handles drop before deferred index re-keys
+    // and tombstones reopen their tables in this transaction.
+    let mut evidence_effects = Vec::new();
+    let mut overflow_reclaim: Vec<(RowScope, EvidenceOverflowId)> = Vec::new();
     {
         let mut table = wtxn.open_table(STATEMENTS_TABLE)?;
         let mut overflow_table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
@@ -268,35 +245,28 @@ pub fn cascade_forget_to_statements(
                 memory_bytes,
                 row.statement_id_bytes,
             ))?;
-            let kind = StatementKind::from_u8(row.kind);
+            let entries: Vec<EvidenceEntry> =
+                remaining.iter().map(EvidenceEntryRow::to_entry).collect();
+            let effects = rescore_after_evidence_removal(
+                &mut row,
+                &entries,
+                now_unix_nanos,
+                confidence_threshold,
+            );
+            let will_tombstone = effects.will_tombstone();
+            evidence_effects.push(effects);
             // A previously-overflowed statement that drops back to ≤
             // INLINE_EVIDENCE_CAP entries collapses onto the inline
             // buffer; the now-orphaned overflow row gets reclaimed.
-            // Statements that stay overflowed get the row rewritten
-            // in place — same id, smaller payload. Statements that
-            // grow past the cap (not possible here, but the code is
-            // symmetric) would allocate a new overflow.
+            // Statements that stay overflowed retain their overflow id.
             if remaining.is_empty() {
-                let old_conf = row.confidence;
                 row.evidence_inline.clear();
                 row.evidence_overflow_id_bytes = None;
-                row.confidence = 0.0;
-                rekey_moves.push((
-                    row.scope(),
-                    row.predicate_id,
-                    row.kind,
-                    old_conf,
-                    0.0,
-                    row.statement_id_bytes,
-                ));
                 table.insert(&row.statement_id_bytes, &row)?;
                 if let Some(oid) = prior_overflow_id {
-                    overflow_reclaim.push(oid);
+                    overflow_reclaim.push((scope, oid));
                 }
-                let will_tombstone = 0.0 < confidence_threshold;
-                if will_tombstone {
-                    to_tombstone.push(row.statement_id());
-                } else {
+                if !will_tombstone {
                     summary.kept_stale += 1;
                 }
                 write_statement_undo(
@@ -318,44 +288,17 @@ pub fn cascade_forget_to_statements(
                 continue;
             }
 
-            let entries: Vec<EvidenceEntry> =
-                remaining.iter().map(EvidenceEntryRow::to_entry).collect();
-            let old_conf = row.confidence;
-            // Surviving evidence that cites memory ids without per-entry
-            // confidence has no aggregate to derive, so the statement keeps
-            // the confidence its writer set.
-            let new_conf = if entries.iter().any(|e| e.confidence_milli > 0) {
-                aggregate_confidence(&entries, now_unix_nanos, kind, &confidence_cfg)
-            } else {
-                old_conf
-            };
-            row.confidence = new_conf;
-            rekey_moves.push((
-                row.scope(),
-                row.predicate_id,
-                row.kind,
-                old_conf,
-                new_conf,
-                row.statement_id_bytes,
-            ));
-
             if remaining.len() <= INLINE_EVIDENCE_CAP {
                 row.evidence_inline = remaining;
                 row.evidence_overflow_id_bytes = None;
                 if let Some(oid) = prior_overflow_id {
-                    overflow_reclaim.push(oid);
+                    overflow_reclaim.push((scope, oid));
                 }
             } else {
-                // Rewrite the overflow row in place when one already
-                // exists, or allocate a fresh id when the row used to
-                // be inline (can't happen during a single-entry FORGET
-                // since the list only shrinks, but the branch keeps
-                // the helper symmetric for future callers).
-                let oid = prior_overflow_id.unwrap_or_else(EvidenceOverflowId::new);
-                let entries_clone: Vec<EvidenceEntry> = entries.clone();
-                let overflow_row =
-                    EvidenceOverflow::from_entries(oid, &entries_clone, now_unix_nanos);
-                overflow_table.insert(&oid.to_bytes(), &overflow_row)?;
+                let oid = prior_overflow_id.ok_or(StatementOpError::DecodeFailed)?;
+                let overflow_row = EvidenceOverflow::from_entries(oid, &entries, now_unix_nanos);
+                overflow_table
+                    .insert(&evidence_overflow_key(scope, oid.to_bytes()), &overflow_row)?;
                 row.evidence_inline.clear();
                 row.evidence_overflow_id_bytes = Some(oid.to_bytes());
             }
@@ -377,32 +320,20 @@ pub fn cascade_forget_to_statements(
         }
     } // table handles dropped before tombstone / overflow-reclaim re-open.
 
-    // Move predicate-bucket entries for rows whose confidence changed.
-    // Runs before the tombstone pass so a row about to be tombstoned has
-    // its index entry under the new (zeroed) bucket, where
-    // `statement_tombstone` will then remove it.
-    for (scope, pred, kind, old_conf, new_conf, id) in rekey_moves {
-        rekey_predicate_index(wtxn, scope, pred, kind, old_conf, new_conf, &id)?;
-    }
-
     // Reclaim orphaned overflow rows. Safe to do regardless of
     // tombstone outcome — once the statement no longer references the
     // id, the row is dead weight.
     {
         let mut overflow_table = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-        for oid in overflow_reclaim {
-            overflow_table.remove(&oid.to_bytes())?;
+        for (scope, oid) in overflow_reclaim {
+            overflow_table.remove(&evidence_overflow_key(scope, oid.to_bytes()))?;
         }
     }
 
-    for id in to_tombstone {
-        statement_tombstone(
-            wtxn,
-            id,
-            TombstoneReason::SourceMemoryForgotten,
-            now_unix_nanos,
-        )?;
-        summary.tombstoned_statement_ids.push(id);
+    for effects in evidence_effects {
+        if let Some(id) = effects.finish(wtxn)? {
+            summary.tombstoned_statement_ids.push(id);
+        }
     }
 
     Ok(summary)
@@ -413,10 +344,13 @@ pub fn cascade_forget_to_statements(
 /// same `retain`-style filter they use for inline entries.
 fn load_overflow_entries(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     overflow_id: EvidenceOverflowId,
 ) -> Result<Option<Vec<EvidenceEntryRow>>, StatementOpError> {
     let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-    let row: Option<EvidenceOverflow> = t.get(&overflow_id.to_bytes())?.map(|g| g.value());
+    let row: Option<EvidenceOverflow> = t
+        .get(&evidence_overflow_key(scope, overflow_id.to_bytes()))?
+        .map(|g| g.value());
     let Some(over) = row else {
         return Ok(None);
     };
@@ -493,7 +427,10 @@ fn write_statement_undo(
         grace_expiry_unix_nanos: ctx.grace_expiry_unix_nanos,
     };
     let mut t = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
-    t.insert(&(memory_bytes, row.statement_id_bytes), &rec)?;
+    t.insert(
+        &forget_undo_key(row.scope(), memory_bytes, row.statement_id_bytes),
+        &rec,
+    )?;
     Ok(())
 }
 
@@ -726,7 +663,7 @@ pub fn cascade_forget_to_edges(
                 outcome: *outcome,
                 grace_expiry_unix_nanos: ctx.grace_expiry_unix_nanos,
             };
-            undo_t.insert(&(mem_bytes, *rel_bytes), &rec)?;
+            undo_t.insert(&forget_undo_key(scope, mem_bytes, *rel_bytes), &rec)?;
         }
     }
 
@@ -790,7 +727,7 @@ pub enum CascadeRevertError {
     Statement(#[from] StatementOpError),
 }
 
-/// Reverse a soft FORGET cascade for `memory_id` by replaying its undo
+/// Reverse a soft FORGET cascade for `memory_id` in the caller-held scope by replaying its undo
 /// log ([`FORGET_UNDO_LOG_TABLE`]).
 ///
 /// For each journaled dependent row, in this one wtxn:
@@ -816,25 +753,25 @@ pub enum CascadeRevertError {
 /// each consumed row is deleted in-txn, a re-run resumes cleanly.
 pub fn cascade_revert_forget(
     wtxn: &WriteTransaction,
+    scope: RowScope,
     memory_id: MemoryId,
     now_unix_nanos: u64,
     batch_cap: usize,
 ) -> Result<RevertSummary, CascadeRevertError> {
     let mut summary = RevertSummary::default();
+    if batch_cap == 0 {
+        return Ok(summary);
+    }
     let memory_bytes = memory_id.to_be_bytes();
 
     // Snapshot phase: collect this memory's undo rows, bounded by cap.
     let mut records: Vec<([u8; 16], ForgetUndoRecord)> = Vec::new();
     {
         let t = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
-        let lo = (memory_bytes, [0u8; 16]);
-        let hi = (memory_bytes, [0xFFu8; 16]);
+        let (lo, hi) = forget_undo_memory_bounds(scope, memory_bytes);
         for entry in t.range(lo..=hi)? {
             let (k, v) = entry?;
-            let (k_mem, k_dep) = k.value();
-            if k_mem != memory_bytes {
-                continue;
-            }
+            let (_, _, _, k_dep) = k.value();
             records.push((k_dep, v.value()));
             if records.len() >= batch_cap {
                 break;
@@ -858,7 +795,7 @@ pub fn cascade_revert_forget(
         // Delete the consumed undo row in the same wtxn — makes a re-run
         // over the same memory a structural no-op.
         let mut t = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
-        t.remove(&(memory_bytes, dep_bytes))?;
+        t.remove(&forget_undo_key(scope, memory_bytes, dep_bytes))?;
     }
 
     Ok(summary)
@@ -891,7 +828,7 @@ fn revert_statement(
     //    dropped entry (idempotent: skip the add if already present).
     let current_overflow = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
     let mut entries: Vec<EvidenceEntryRow> = if let Some(oid) = current_overflow {
-        load_overflow_entries(wtxn, oid)?.unwrap_or_default()
+        load_overflow_entries(wtxn, row.scope(), oid)?.unwrap_or_default()
     } else {
         row.evidence_inline.clone()
     };
@@ -951,7 +888,7 @@ fn revert_statement(
         row.evidence_overflow_id_bytes = None;
         if let Some(oid) = current_overflow {
             let mut ot = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            ot.remove(&oid.to_bytes())?;
+            ot.remove(&evidence_overflow_key(scope, oid.to_bytes()))?;
         }
     } else {
         let oid = current_overflow
@@ -959,7 +896,7 @@ fn revert_statement(
             .unwrap_or_else(EvidenceOverflowId::new);
         let overflow_row = EvidenceOverflow::from_entries(oid, &core_entries, now_unix_nanos);
         let mut ot = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-        ot.insert(&oid.to_bytes(), &overflow_row)?;
+        ot.insert(&evidence_overflow_key(scope, oid.to_bytes()), &overflow_row)?;
         row.evidence_inline.clear();
         row.evidence_overflow_id_bytes = Some(oid.to_bytes());
     }
@@ -1475,7 +1412,7 @@ mod edge_cascade_tests {
 
         // Revert.
         let wtxn = db.write_txn().unwrap();
-        let rsummary = cascade_revert_forget(&wtxn, mem, NOW + 2, 256).unwrap();
+        let rsummary = cascade_revert_forget(&wtxn, test_scope(), mem, NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(rsummary.relations_reverted, 1);
         assert_eq!(rsummary.relations_untombstoned, 1);
@@ -1508,13 +1445,14 @@ mod statement_cascade_overflow_tests {
     use crate::schema::predicate::predicate_intern;
     use crate::statement::evidence::{pack_evidence_ids, read_evidence_ids};
     use crate::statement::statement_create;
+    use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::statement::{
         StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
     };
     use crate::MetadataDb;
     use brain_core::{
         Entity, EntityType, EvidenceRef, ExtractorId, PredicateId, SessionId, Statement,
-        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+        StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
     };
 
     const NOW: u64 = 1_700_000_000_000_000_000;
@@ -1574,8 +1512,38 @@ mod statement_cascade_overflow_tests {
 
     fn pack_ids_for_test(db: &mut MetadataDb, ids: Vec<MemoryId>) -> EvidenceRef {
         let wtxn = db.write_txn().unwrap();
+        let scope = test_scope();
+        for memory in &ids {
+            let row = MemoryMetadata::new_active(
+                *memory,
+                scope.namespace(),
+                scope.space(),
+                SessionId::DEFAULT,
+                memory.slot(),
+                memory.version(),
+                None,
+                brain_core::TrustTier::Observed,
+                brain_core::MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                NOW,
+            );
+            {
+                let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                memories.insert(&memory.to_be_bytes(), &row).unwrap();
+            }
+            memory_scope_index_put(
+                &wtxn,
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory.to_be_bytes(),
+            )
+            .unwrap();
+        }
         let r = pack_evidence_ids(
             &wtxn,
+            test_scope(),
             ids,
             brain_core::WriterIdentity::from_key_id(1),
             0.9,
@@ -1675,7 +1643,7 @@ mod statement_cascade_overflow_tests {
         let oid = EvidenceOverflowId::from(row.evidence_overflow_id_bytes.unwrap());
         let reference = EvidenceRef::Overflow(oid);
         let rtxn = db.read_txn().unwrap();
-        let back = read_evidence_ids(&rtxn, &reference).unwrap();
+        let back = read_evidence_ids(&rtxn, test_scope(), &reference).unwrap();
         assert_eq!(back.len(), 11);
         assert!(!back.contains(&memory_ids[3]));
     }
@@ -1952,7 +1920,7 @@ mod statement_cascade_overflow_tests {
         // Cross-check the overflow row holds 49 ids.
         let oid = EvidenceOverflowId::from(after_row.evidence_overflow_id_bytes.unwrap());
         let rtxn = db.read_txn().unwrap();
-        let back = read_evidence_ids(&rtxn, &EvidenceRef::Overflow(oid)).unwrap();
+        let back = read_evidence_ids(&rtxn, test_scope(), &EvidenceRef::Overflow(oid)).unwrap();
         assert_eq!(back.len(), 49);
     }
 
@@ -1983,7 +1951,8 @@ mod statement_cascade_overflow_tests {
         assert_eq!(statement_row(&db, stmt).evidence_inline.len(), 1);
 
         let wtxn = db.write_txn().unwrap();
-        let rsummary = cascade_revert_forget(&wtxn, memory_ids[0], NOW + 2, 256).unwrap();
+        let rsummary =
+            cascade_revert_forget(&wtxn, test_scope(), memory_ids[0], NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(rsummary.statements_reverted, 1);
         assert_eq!(rsummary.statements_untombstoned, 0);
@@ -2025,7 +1994,7 @@ mod statement_cascade_overflow_tests {
         }
 
         let wtxn = db.write_txn().unwrap();
-        let rsummary = cascade_revert_forget(&wtxn, m, NOW + 2, 256).unwrap();
+        let rsummary = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 2, 256).unwrap();
         wtxn.commit().unwrap();
         // Evidence restored, but the tombstone is respected.
         assert_eq!(rsummary.statements_reverted, 1);
@@ -2067,21 +2036,21 @@ mod statement_cascade_overflow_tests {
 
         // Revert only two per batch.
         let wtxn = db.write_txn().unwrap();
-        let first = cascade_revert_forget(&wtxn, m, NOW + 2, 2).unwrap();
+        let first = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 2, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(first.scanned, 2);
         assert_eq!(first.statements_untombstoned, 2);
 
         // Replay drains the remaining one.
         let wtxn = db.write_txn().unwrap();
-        let second = cascade_revert_forget(&wtxn, m, NOW + 3, 2).unwrap();
+        let second = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 3, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(second.scanned, 1);
         assert_eq!(second.statements_untombstoned, 1);
 
         // A third run is a structural no-op.
         let wtxn = db.write_txn().unwrap();
-        let third = cascade_revert_forget(&wtxn, m, NOW + 4, 2).unwrap();
+        let third = cascade_revert_forget(&wtxn, test_scope(), m, NOW + 4, 2).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(third.scanned, 0);
 
@@ -2098,4 +2067,331 @@ mod statement_cascade_overflow_tests {
     // subject's data key. A fixture needs a key source and a
     // contributing subject even when all it wants is for an entity to
     // exist.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::predicate::predicate_intern;
+    use crate::statement::{pack_evidence_ids, read_evidence_ids, statement_create};
+    use crate::tables::memory::{flags, memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+    use crate::tables::statement::{confidence_bucket, STATEMENTS_BY_PREDICATE_TABLE};
+    use crate::{DeclScope, MetadataDb};
+    use brain_core::{
+        ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, Statement,
+        StatementId, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        WriterIdentity,
+    };
+    use brain_storage::wal::payload::ReclaimPayload;
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+
+    fn create_event(
+        wtxn: &WriteTransaction,
+        scope: RowScope,
+        predicate: PredicateId,
+        memories: &[MemoryId],
+        label: &str,
+    ) -> StatementId {
+        let evidence = pack_evidence_ids(
+            wtxn,
+            scope,
+            memories.to_vec(),
+            WriterIdentity::from_key_id(1),
+            0.1,
+            NOW,
+            ExtractorId::from(0),
+        )
+        .unwrap();
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Event,
+            SubjectRef::Memory(memories[0]),
+            predicate,
+            StatementObject::Value(StatementValue::Text(label.into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            evidence,
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        assert_eq!(
+            statement_create(wtxn, scope, SessionId::DEFAULT, &statement, NOW).unwrap(),
+            statement.id,
+        );
+        statement.id
+    }
+
+    #[must_use]
+    fn statement_row(db: &MetadataDb, id: StatementId) -> StatementMetadata {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENTS_TABLE).unwrap();
+        table.get(&id.to_bytes()).unwrap().unwrap().value()
+    }
+
+    #[must_use]
+    fn indexed_dependents(db: &MetadataDb, scope: RowScope, memory: MemoryId) -> Vec<StatementId> {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+        let lo = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory.to_be_bytes(),
+            [0; 16],
+        );
+        let hi = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory.to_be_bytes(),
+            [0xFF; 16],
+        );
+        table
+            .range(lo..=hi)
+            .unwrap()
+            .map(|entry| StatementId::from(entry.unwrap().0.value().3))
+            .collect()
+    }
+
+    #[test]
+    fn reclaim_and_forget_leave_inline_and_overflow_statements_order_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let space_a = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
+        let space_b = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xB2; 16]);
+        let memories: Vec<_> = (1..=9)
+            .map(|slot| MemoryId::pack(NamespaceId::SYSTEM.raw(), slot, 1))
+            .collect();
+        let forgotten = memories[0];
+        let other_memory = MemoryId::pack(NamespaceId::SYSTEM.raw(), 10, 1);
+        let wtxn = db.write_txn().unwrap();
+        for (scope, memory) in memories
+            .iter()
+            .copied()
+            .map(|memory| (space_a, memory))
+            .chain(std::iter::once((space_b, other_memory)))
+        {
+            let row = MemoryMetadata::new_active(
+                memory,
+                scope.namespace(),
+                scope.space(),
+                SessionId::DEFAULT,
+                memory.slot(),
+                memory.version(),
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                NOW,
+            );
+            {
+                let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                table.insert(&memory.to_be_bytes(), &row).unwrap();
+            }
+            memory_scope_index_put(
+                &wtxn,
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory.to_be_bytes(),
+            )
+            .unwrap();
+        }
+        let predicate = predicate_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            "observed_forget_reclaim",
+            Some(StatementKind::Event),
+            2,
+            1,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        let inline = create_event(&wtxn, space_a, predicate, &[forgotten], "inline");
+        let overflow = create_event(&wtxn, space_a, predicate, &memories, "overflow");
+        let other_statements = [
+            create_event(&wtxn, space_b, predicate, &[other_memory], "other first"),
+            create_event(&wtxn, space_b, predicate, &[other_memory], "other second"),
+        ];
+        {
+            let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = table
+                .get(&forgotten.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            row.set_flag(flags::ACTIVE, false);
+            row.forgot_at_unix_nanos = Some(NOW);
+            row.tombstoned_at_unix_nanos = Some(NOW);
+            table.insert(&forgotten.to_be_bytes(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let indexed = indexed_dependents(&db, space_a, forgotten);
+        assert_eq!(indexed.len(), 2);
+        assert!(indexed.contains(&inline));
+        assert!(indexed.contains(&overflow));
+        let inline_before = statement_row(&db, inline);
+        let overflow_before = statement_row(&db, overflow);
+        assert_eq!(
+            inline_before.evidence_inline[0].memory_id_bytes,
+            forgotten.to_be_bytes(),
+        );
+        let overflow_id =
+            EvidenceOverflowId::from(overflow_before.evidence_overflow_id_bytes.unwrap());
+        assert!(overflow_before.evidence_inline.is_empty());
+        let other_before = other_statements.map(|id| statement_row(&db, id));
+        let other_before_bytes = other_before
+            .each_ref()
+            .map(<StatementMetadata as redb::Value>::as_bytes);
+
+        // An uncommitted cascade leaves the pending dependents available for reclamation.
+        let (before_reclaim, cascade_rows) = {
+            let wtxn = db.write_txn().unwrap();
+            let summary =
+                cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW, None).unwrap();
+            let table = wtxn.open_table(STATEMENTS_TABLE).unwrap();
+            let rows =
+                [inline, overflow].map(|id| table.get(&id.to_bytes()).unwrap().unwrap().value());
+            (summary, rows)
+        };
+        assert_eq!(before_reclaim.scanned, 4);
+        assert_eq!(before_reclaim.tombstoned_statement_ids, vec![inline]);
+        assert_eq!(before_reclaim.evidence_dropped, 1);
+
+        db.apply_reclaim(
+            1,
+            &ReclaimPayload {
+                memory_id: forgotten,
+                slot_id: forgotten.slot(),
+                old_version: forgotten.version(),
+                new_version: forgotten.version().checked_add(1).unwrap(),
+                at_unix_nanos: NOW,
+            },
+        )
+        .unwrap();
+
+        assert!(indexed_dependents(&db, space_a, forgotten).is_empty());
+        let inline_after = statement_row(&db, inline);
+        assert!(inline_after.is_tombstoned());
+        assert_eq!(inline_after.is_current, 0);
+        assert_eq!(
+            inline_after.tombstone_reason,
+            brain_core::TombstoneReason::SourceMemoryForgotten.as_u8(),
+        );
+        assert_eq!(inline_after.tombstoned_at_unix_nanos, Some(NOW));
+        assert_eq!(inline_after.evidence_overflow_id_bytes, None);
+        assert_eq!(inline_after.confidence, 0.0);
+        assert!(inline_after.evidence_inline.is_empty());
+        let overflow_after = statement_row(&db, overflow);
+        assert!(!overflow_after.is_tombstoned());
+        assert_eq!(overflow_after.evidence_overflow_id_bytes, None);
+        assert_eq!(
+            overflow_after
+                .evidence_inline
+                .iter()
+                .map(|entry| entry.memory_id_bytes)
+                .collect::<Vec<_>>(),
+            memories[1..]
+                .iter()
+                .map(|memory| memory.to_be_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let surviving: Vec<_> = overflow_after
+            .evidence_inline
+            .iter()
+            .map(EvidenceEntryRow::to_entry)
+            .collect();
+        assert_eq!(
+            overflow_after.confidence,
+            aggregate_confidence(
+                &surviving,
+                NOW,
+                StatementKind::Event,
+                &ConfidenceConfig::default_v1(),
+            ),
+        );
+        assert!(overflow_after.confidence < overflow_before.confidence);
+        assert_ne!(
+            confidence_bucket(overflow_after.confidence),
+            confidence_bucket(overflow_before.confidence),
+        );
+        assert_eq!([inline_after.clone(), overflow_after.clone()], cascade_rows);
+        {
+            let rtxn = db.read_txn().unwrap();
+            assert!(rtxn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(&forgotten.to_be_bytes())
+                .unwrap()
+                .is_none());
+            assert!(rtxn
+                .open_table(EVIDENCE_OVERFLOW_TABLE)
+                .unwrap()
+                .get(&evidence_overflow_key(space_a, overflow_id.to_bytes()))
+                .unwrap()
+                .is_none());
+            let predicate_index = rtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE).unwrap();
+            let indexed: Vec<_> = predicate_index
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value())
+                .filter(|key| key.0 == space_a.namespace_id && key.1 == space_a.space_id_bytes)
+                .collect();
+            assert_eq!(
+                indexed,
+                vec![(
+                    space_a.namespace_id,
+                    space_a.space_id_bytes,
+                    overflow_after.predicate_id,
+                    overflow_after.kind,
+                    confidence_bucket(overflow_after.confidence),
+                    overflow.to_bytes(),
+                )],
+            );
+            for row in [inline_after.clone(), overflow_after.clone()]
+                .into_iter()
+                .chain(other_before.iter().cloned())
+            {
+                let claim = crate::tables::statement::statement_from_metadata(&row).unwrap();
+                assert!(!read_evidence_ids(&rtxn, row.scope(), &claim.evidence)
+                    .unwrap()
+                    .contains(&forgotten));
+            }
+        }
+        assert_eq!(
+            other_statements
+                .map(|id| statement_row(&db, id))
+                .each_ref()
+                .map(<StatementMetadata as redb::Value>::as_bytes),
+            other_before_bytes,
+        );
+
+        let wtxn = db.write_txn().unwrap();
+        let after_reclaim =
+            cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW + 1, None).unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(after_reclaim.evidence_dropped, 0);
+        assert!(after_reclaim.tombstoned_statement_ids.is_empty());
+        assert_eq!(after_reclaim.kept_stale, 0);
+        assert_eq!(statement_row(&db, inline), inline_after);
+        assert_eq!(statement_row(&db, overflow), overflow_after);
+        assert!(indexed_dependents(&db, space_a, forgotten).is_empty());
+        assert_eq!(
+            other_statements.map(|id| statement_row(&db, id)),
+            other_before
+        );
+        assert_eq!(
+            other_statements
+                .map(|id| statement_row(&db, id))
+                .each_ref()
+                .map(<StatementMetadata as redb::Value>::as_bytes),
+            other_before_bytes,
+        );
+    }
 }

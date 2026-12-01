@@ -105,6 +105,38 @@ pub trait Dispatcher: Send + Sync {
         Box::pin(async move { self.embed(&prefixed).await })
     }
 
+    /// Embed a caller-provided batch of *queries* in one pass.
+    ///
+    /// Every text is a query and reaches the model carrying this provider's
+    /// [`Self::query_prefix`], applied here and never by the caller. Returns
+    /// one vector per input text in input order; a provider that cannot
+    /// return the full set fails the whole batch rather than returning a
+    /// short one, so a batch is one fate and a caller that needs a refused
+    /// row to cost only itself embeds that row on its own.
+    ///
+    /// A query vector and a passage vector for the same surface text are
+    /// different vectors whenever the provider treats the two sides
+    /// asymmetrically.
+    fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+        let prefix = self.query_prefix();
+        if prefix.is_empty() {
+            return self.embed_batch(texts);
+        }
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|text| {
+                let mut owned = String::with_capacity(prefix.len() + text.len());
+                owned.push_str(prefix);
+                owned.push_str(text);
+                owned
+            })
+            .collect();
+        Box::pin(async move {
+            let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+            self.embed_batch(&refs).await
+        })
+    }
+
     /// How many of one shard's batches this provider may have inside its
     /// model at once.
     ///
@@ -276,6 +308,184 @@ mod tests {
         let r = Recorder::new("");
         block_on(r.embed_query("priya works at stripe")).unwrap();
         assert_eq!(r.seen(), vec!["priya works at stripe".to_string()]);
+    }
+
+    /// Records every batch that reached the model, and returns a vector
+    /// carrying the input's position so a reordered answer is detectable.
+    struct BatchRecorder {
+        prefix: &'static str,
+        batches: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl BatchRecorder {
+        fn new(prefix: &'static str) -> Self {
+            Self {
+                prefix,
+                batches: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn batches(&self) -> Vec<Vec<String>> {
+            self.batches.lock().unwrap().clone()
+        }
+        /// The one batch that reached the model. Panics when the provider saw
+        /// no batch or more than one.
+        fn only_batch(&self) -> Vec<String> {
+            let batches = self.batches();
+            assert_eq!(batches.len(), 1, "exactly one batch must reach the model");
+            batches.into_iter().next().unwrap()
+        }
+    }
+
+    /// Marks a vector with the position of the text it answers.
+    fn positioned(index: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0_f32; VECTOR_DIM];
+        v[0] = index as f32 + 1.0;
+        v
+    }
+
+    impl Dispatcher for BatchRecorder {
+        fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.batches.lock().unwrap().push(vec![text.to_string()]);
+                Ok(positioned(0))
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(texts.iter().map(|t| (*t).to_string()).collect());
+                Ok((0..texts.len()).map(positioned).collect())
+            })
+        }
+        fn query_prefix(&self) -> &str {
+            self.prefix
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0x5A; 16]
+        }
+    }
+
+    /// Every text in a query batch reaches the model carrying the provider's
+    /// own prefix, exactly once. A batch whose rows reach the model bare
+    /// embeds queries into the passage space, and a row carrying the prefix
+    /// twice embeds the prefix as content.
+    #[test]
+    fn a_query_batch_carries_the_prefix_on_every_text() {
+        let r = BatchRecorder::new(BGE_QUERY_PREFIX);
+        let texts = ["priya works at stripe", "who owns billing", "ship date"];
+        let out = block_on(r.embed_query_batch(&texts)).unwrap();
+
+        assert_eq!(out.len(), texts.len(), "one vector per input text");
+        let seen = r.only_batch();
+        assert_eq!(seen.len(), texts.len());
+        for (text, got) in texts.iter().zip(seen.iter()) {
+            assert_eq!(
+                got,
+                &format!("{BGE_QUERY_PREFIX}{text}"),
+                "every row must carry this provider's prefix once",
+            );
+            assert_eq!(
+                got.matches(BGE_QUERY_PREFIX).count(),
+                1,
+                "the prefix must not be applied twice",
+            );
+        }
+    }
+
+    /// A provider that needs no prefix is handed every row exactly as the
+    /// caller wrote it: nothing in the trait prepends a marker the provider
+    /// did not ask for, and a symmetrically trained model handed one embeds
+    /// it as content.
+    #[test]
+    fn a_query_batch_for_a_provider_with_no_prefix_is_unchanged() {
+        let r = BatchRecorder::new("");
+        let texts = ["priya works at stripe", "who owns billing"];
+        let out = block_on(r.embed_query_batch(&texts)).unwrap();
+
+        assert_eq!(out.len(), texts.len());
+        assert_eq!(
+            r.only_batch(),
+            vec![
+                "priya works at stripe".to_string(),
+                "who owns billing".to_string(),
+            ],
+            "no prefix may be added for a provider that reports none",
+        );
+    }
+
+    /// The answer is in input order. A caller matches a returned vector to
+    /// its cue by position and nothing else, so a batch that answers out of
+    /// order silently attributes every vector to the wrong cue.
+    #[test]
+    fn a_query_batch_answers_in_input_order() {
+        for prefix in [BGE_QUERY_PREFIX, ""] {
+            let r = BatchRecorder::new(prefix);
+            let texts = ["first", "second", "third", "fourth"];
+            let out = block_on(r.embed_query_batch(&texts)).unwrap();
+
+            assert_eq!(out.len(), 4);
+            let order: Vec<f32> = out.iter().map(|v| v[0]).collect();
+            assert_eq!(
+                order,
+                vec![1.0, 2.0, 3.0, 4.0],
+                "input order must equal output order",
+            );
+            // The model saw the rows in that same order.
+            assert_eq!(
+                r.only_batch(),
+                texts
+                    .iter()
+                    .map(|t| format!("{prefix}{t}"))
+                    .collect::<Vec<_>>(),
+                "the provider must receive the rows in input order",
+            );
+        }
+    }
+
+    /// An empty query batch reaches the provider as an empty batch and
+    /// answers with no vectors. One vector per input text, and there are no
+    /// input texts.
+    #[test]
+    fn an_empty_query_batch_answers_empty() {
+        for prefix in [BGE_QUERY_PREFIX, ""] {
+            let r = BatchRecorder::new(prefix);
+            let out = block_on(r.embed_query_batch(&[])).unwrap();
+            assert!(out.is_empty(), "no inputs, no vectors");
+            assert_eq!(
+                r.only_batch(),
+                Vec::<String>::new(),
+                "the empty batch reaches the provider empty",
+            );
+        }
+    }
+
+    /// A one-row query batch and a single query embed are the same request.
+    /// The batch path is an optimisation, not a second way to mark a query:
+    /// a caller that splits a batch must get the vectors it would have got
+    /// from the batch.
+    #[test]
+    fn a_one_row_query_batch_matches_the_single_query_embed() {
+        for prefix in [BGE_QUERY_PREFIX, ""] {
+            let batched = BatchRecorder::new(prefix);
+            let single = BatchRecorder::new(prefix);
+
+            let from_batch = block_on(batched.embed_query_batch(&["priya works at stripe"]))
+                .unwrap()
+                .remove(0);
+            let from_single = block_on(single.embed_query("priya works at stripe")).unwrap();
+
+            assert_eq!(
+                from_batch, from_single,
+                "one text must embed to the same query vector either way",
+            );
+            assert_eq!(
+                batched.only_batch(),
+                single.only_batch(),
+                "both paths must hand the model the same text",
+            );
+        }
     }
 
     /// A provider that says nothing is taken to occupy the thread that polls

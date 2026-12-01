@@ -17,6 +17,7 @@ pub mod api_keys;
 pub mod attribution;
 pub mod audit;
 pub mod cascade;
+pub mod compaction;
 pub mod db;
 pub mod entity;
 pub mod erasure_receipt;

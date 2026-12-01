@@ -531,6 +531,7 @@ mod tests {
     use brain_metadata::schema::predicate::predicate_intern_or_get;
     use brain_metadata::schema::store::schema_upload;
     use brain_metadata::statement::statement_create;
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
 
     use brain_ops::RealWriterHandle;
@@ -645,6 +646,39 @@ mod tests {
         id
     }
 
+    /// The evidence row and its space membership commit with the statement.
+    fn seed_evidence_memory(wtxn: &redb::WriteTransaction, text_len: u32) -> MemoryId {
+        let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+        let scope = __ts();
+        let row = MemoryMetadata::new_active(
+            id,
+            scope.namespace(),
+            scope.space(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0x55; 16],
+            0.5,
+            text_len,
+            NOW,
+        );
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            memories.insert(&id.to_be_bytes(), row).unwrap();
+        }
+        memory_scope_index_put(
+            wtxn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            id.to_be_bytes(),
+        )
+        .unwrap();
+        id
+    }
+
     fn write_statement(
         metadata: &SharedMetadataDb,
         subject: EntityId,
@@ -656,7 +690,7 @@ mod tests {
             predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW)
                 .unwrap();
         let evidence_entry = EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            seed_evidence_memory(&wtxn, 16),
             brain_core::WriterIdentity::from_key_id(1),
             1.0,
             0,
@@ -1061,6 +1095,13 @@ mod tests {
                 )
                 .unwrap();
             }
+            memory_scope_index_put(
+                &wtxn,
+                brain_core::NamespaceId::SYSTEM.raw(),
+                SpaceId::default().into(),
+                id.to_be_bytes(),
+            )
+            .unwrap();
             brain_metadata::tables::memory_payload::put_text_self_scoped(
                 &wtxn,
                 Some(&keys),
@@ -1091,28 +1132,9 @@ mod tests {
 
     /// Put the memory row + text that `memory_text_for_reextraction`
     /// requires, for the id `write_statement` stamps into evidence.
-    fn put_memory_with_text(metadata: &SharedMetadataDb, id: MemoryId, text: &str) {
-        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    fn put_memory_with_text(metadata: &SharedMetadataDb, text: &str) {
         let wtxn = metadata.write_txn().unwrap();
-        {
-            let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            let row = MemoryMetadata::new_active(
-                id,
-                brain_core::NamespaceId::SYSTEM,
-                SpaceId::default(),
-                SessionId::DEFAULT,
-                0,
-                0,
-                None,
-                brain_core::TrustTier::Observed,
-                brain_core::MemoryKind::Episodic,
-                [0x55; 16],
-                0.5,
-                text.len() as u32,
-                NOW,
-            );
-            t.insert(&id.to_be_bytes(), &row).unwrap();
-        }
+        let id = seed_evidence_memory(&wtxn, u32::try_from(text.len()).unwrap());
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
             Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
@@ -1171,11 +1193,7 @@ mod tests {
     fn stage_one_stale_memory(fx: &Fixture) -> u32 {
         let subject = put_subject(&fx.metadata, SpaceId::default());
         write_statement(&fx.metadata, subject, "acme", "ghost");
-        put_memory_with_text(
-            &fx.metadata,
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-            "Priya prefers Playwright.",
-        );
+        put_memory_with_text(&fx.metadata, "Priya prefers Playwright.");
         upload_schema(&fx.metadata, &schema_with_predicates("acme", &["prefers"]))
     }
 

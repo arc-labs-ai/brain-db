@@ -25,6 +25,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::{statement_flags, STATEMENTS_TABLE};
 use brain_ops::{
     Phase, RealWriterHandle, SchemaFlagSweepJob, SchemaMigrationMetrics, Write, WriteId,
@@ -127,6 +128,39 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
     id
 }
 
+/// Evidence is stored in the namespace and space that own the statement.
+fn seed_evidence_memory(wtxn: &redb::WriteTransaction) -> MemoryId {
+    let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let scope = __ts();
+    let row = MemoryMetadata::new_active(
+        id,
+        scope.namespace(),
+        scope.space(),
+        SessionId::DEFAULT,
+        id.slot(),
+        id.version(),
+        None,
+        brain_core::TrustTier::Observed,
+        brain_core::MemoryKind::Episodic,
+        [0; 16],
+        0.5,
+        16,
+        NOW,
+    );
+    {
+        let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        memories.insert(&id.to_be_bytes(), row).unwrap();
+    }
+    memory_scope_index_put(
+        wtxn,
+        scope.namespace_id,
+        scope.space_id_bytes,
+        id.to_be_bytes(),
+    )
+    .unwrap();
+    id
+}
+
 fn write_statement(
     metadata: &SharedMetadataDb,
     subject: EntityId,
@@ -137,7 +171,7 @@ fn write_statement(
     let pid =
         predicate_intern_or_get(&wtxn, DeclScope::base(namespace), predicate_name, 0, NOW).unwrap();
     let evidence_entry = EvidenceEntry::from_parts(
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+        seed_evidence_memory(&wtxn),
         brain_core::WriterIdentity::from_key_id(1),
         1.0,
         0,
