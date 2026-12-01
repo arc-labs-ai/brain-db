@@ -86,6 +86,7 @@ pub async fn handle_schema_drop(
             req.namespace
         )));
     }
+    let target_name = normalize_target_name(&req.namespace, &req.target_name)?;
     let namespace = req.namespace.clone();
     // Resolved before any state-dependent step, as in `schema_upload`.
     let space = schema_scope::declaration_space(ctx, req.scope)?;
@@ -108,7 +109,7 @@ pub async fn handle_schema_drop(
         let Some(active_row) = schema_active_row(&rtxn, DeclScope::space(&namespace, space))
             .map_err(|e| OpError::Internal(format!("schema_active_row: {e}")))?
         else {
-            return Ok(not_declared_response(&req, 0));
+            return Ok(not_declared_response(&req, 0, target_name));
         };
         let schema: Schema = serde_json::from_slice(&active_row.source)
             .map_err(|e| OpError::Internal(format!("decode stored schema document: {e}")))?;
@@ -118,7 +119,6 @@ pub async fn handle_schema_drop(
     // 3b. Find the declared item in the document (the authority for "what is
     //     declared"). Absent → no-op success (idempotent re-drop).
     let target_kind = req.target_kind;
-    let target_name = req.target_name.as_str();
     let item_idx = schema
         .items
         .iter()
@@ -130,7 +130,7 @@ pub async fn handle_schema_drop(
             _ => false,
         });
     let Some(item_idx) = item_idx else {
-        return Ok(not_declared_response(&req, current_version));
+        return Ok(not_declared_response(&req, current_version, target_name));
     };
 
     // 3c. In-use safety gate. Count every row that names the target, including
@@ -234,7 +234,7 @@ pub async fn handle_schema_drop(
                 namespace,
                 schema_version: current_version,
                 target_kind,
-                target_name: req.target_name.clone(),
+                target_name: target_name.to_owned(),
                 dropped: false,
                 live_rows: referencing_rows as u32,
                 validation_errors: schema_wire::validation_errors(errs.iter()),
@@ -247,7 +247,7 @@ pub async fn handle_schema_drop(
     let real_writer = crate::handlers::writer_handle::real_writer_handle(ctx)?;
     let write_id =
         WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_schema_drop_request(&req);
+    let request_hash = hash_schema_drop_request(&req, target_name);
     let phase = Phase::UpsertSchema {
         namespace: namespace.clone(),
         version: current_version.saturating_add(1),
@@ -261,7 +261,7 @@ pub async fn handle_schema_drop(
         declared_entity_types: Vec::new(),
         created_at_unix_nanos: now,
         replace_all: false,
-        drops: vec![(target_kind, req.target_name.clone())],
+        drops: vec![(target_kind, target_name.to_owned())],
     };
     let write = Write::single(write_id, ctx.executor.caller_space, phase)
         .with_namespace(ctx.executor.caller_namespace)
@@ -291,7 +291,7 @@ pub async fn handle_schema_drop(
         namespace,
         schema_version,
         target_kind,
-        target_name: req.target_name.clone(),
+        target_name: target_name.to_owned(),
         dropped: dropped_n > 0,
         live_rows: referencing_rows as u32,
         validation_errors: Vec::new(),
@@ -301,15 +301,35 @@ pub async fn handle_schema_drop(
 /// A `SCHEMA_DROP` that matched no declared type: a success no-op. The
 /// version is left where it was and `dropped` is false, so a client can
 /// tell "nothing to do" from "narrowed to a new version".
-fn not_declared_response(req: &SchemaDropRequest, current_version: u32) -> SchemaDropResponse {
+fn not_declared_response(
+    req: &SchemaDropRequest,
+    current_version: u32,
+    target_name: &str,
+) -> SchemaDropResponse {
     SchemaDropResponse {
         namespace: req.namespace.clone(),
         schema_version: current_version,
         target_kind: req.target_kind,
-        target_name: req.target_name.clone(),
+        target_name: target_name.to_owned(),
         dropped: false,
         live_rows: 0,
         validation_errors: Vec::new(),
+    }
+}
+
+/// Resolve a local or own-namespace-qualified name to its bare name.
+/// Foreign namespace prefixes and multiple separators are refused.
+fn normalize_target_name<'a>(namespace: &str, target_name: &'a str) -> Result<&'a str, OpError> {
+    match target_name.split_once(':') {
+        None => Ok(target_name),
+        Some((_, name)) if name.contains(':') => Err(OpError::InvalidRequest(
+            "schema_drop: target_name must contain at most one ':'".into(),
+        )),
+        Some((prefix, _)) if prefix != namespace => Err(OpError::InvalidRequest(format!(
+            "schema_drop: target_name names foreign namespace {prefix:?}; \
+             expected namespace {namespace:?}"
+        ))),
+        Some((_, name)) => Ok(name),
     }
 }
 
@@ -324,14 +344,15 @@ fn target_kind_label(kind: u8) -> &'static str {
 /// BLAKE3 over the canonical SCHEMA_DROP request fields. Excludes
 /// `request_id` (the idempotency-table key). `force` folds in so a replay
 /// that flips the confirmation flag is treated as a distinct intent.
-fn hash_schema_drop_request(req: &SchemaDropRequest) -> [u8; 32] {
+/// `target_name` is the normalized bare name.
+fn hash_schema_drop_request(req: &SchemaDropRequest, target_name: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"schema_drop:");
     h.update(req.namespace.as_bytes());
     h.update(b"\0");
     h.update(&[req.target_kind]);
     h.update(b"\0");
-    h.update(req.target_name.as_bytes());
+    h.update(target_name.as_bytes());
     h.update(b"\0");
     h.update(&[u8::from(req.force)]);
     *h.finalize().as_bytes()
@@ -680,6 +701,81 @@ mod tests {
         assert!(
             prefers_id.is_none(),
             "dropped predicate no longer resolves — a write against it is rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_by_qualified_name_drops_the_declared_predicate() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let resp = handle_schema_drop(
+            drop_req(schema_drop_target::PREDICATE, "acme:prefers", false, [9u8; 16]),
+            &ctx,
+        )
+        .await
+        .expect("drop qualified predicate");
+
+        assert!(resp.dropped);
+        assert_eq!(resp.schema_version, 2);
+        assert_eq!(resp.target_name, "prefers");
+        assert!(!predicate_declared(&metadata, "prefers"));
+        assert!(predicate_declared(&metadata, "dislikes"));
+    }
+
+    #[tokio::test]
+    async fn dropping_with_a_foreign_namespace_prefix_is_refused() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let err = handle_schema_drop(
+            drop_req(schema_drop_target::PREDICATE, "brain:prefers", false, [10u8; 16]),
+            &ctx,
+        )
+        .await
+        .expect_err("foreign namespace prefix must be refused");
+
+        assert!(
+            matches!(&err, OpError::InvalidRequest(message) if message.contains("brain")),
+            "got {err:?}"
+        );
+        assert!(predicate_declared(&metadata, "prefers"));
+        assert_eq!(active(&metadata), Some(1));
+    }
+
+    #[tokio::test]
+    async fn dropping_with_multiple_namespace_separators_is_refused() {
+        let (_dir, ctx, metadata) = build_ctx();
+        seed(&metadata, DOC);
+
+        let err = handle_schema_drop(
+            drop_req(
+                schema_drop_target::PREDICATE,
+                "acme:prefers:extra",
+                false,
+                [11u8; 16],
+            ),
+            &ctx,
+        )
+        .await
+        .expect_err("multiple namespace separators must be refused");
+
+        assert!(matches!(err, OpError::InvalidRequest(_)), "got {err:?}");
+        assert!(predicate_declared(&metadata, "prefers"));
+        assert_eq!(active(&metadata), Some(1));
+    }
+
+    #[test]
+    fn both_spellings_of_one_name_hash_to_one_request() {
+        let bare = drop_req(schema_drop_target::PREDICATE, "prefers", false, [9u8; 16]);
+        let qualified = drop_req(schema_drop_target::PREDICATE, "acme:prefers", false, [9u8; 16]);
+        let bare_name = normalize_target_name(&bare.namespace, &bare.target_name).unwrap();
+        let qualified_name =
+            normalize_target_name(&qualified.namespace, &qualified.target_name).unwrap();
+
+        assert_eq!(
+            hash_schema_drop_request(&bare, bare_name),
+            hash_schema_drop_request(&qualified, qualified_name),
         );
     }
 

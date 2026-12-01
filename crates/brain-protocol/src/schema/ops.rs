@@ -230,8 +230,8 @@ pub struct SchemaDropRequest {
     pub namespace: String,
     /// One of [`schema_drop_target`]. Any other value → `InvalidRequest`.
     pub target_kind: u8,
-    /// Local name of the predicate / relation_type to drop (the qname is
-    /// `{namespace}:{target_name}`).
+    /// Namespace-local name of the predicate / relation_type to drop, or
+    /// `<own-namespace>:<name>`. A foreign namespace prefix is refused.
     pub target_name: String,
     /// Confirmation flag required only when the target still has live
     /// rows. `false` with live rows present → `Conflict`, no mutation.
