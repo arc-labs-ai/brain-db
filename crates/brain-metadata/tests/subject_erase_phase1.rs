@@ -23,9 +23,9 @@
 use std::sync::Arc;
 
 use brain_core::{
-    Cardinality, EntityId, EntityType, EntityTypeId, ExtractorId, MemoryId, Relation, RelationId,
-    RelationTypeId, SessionId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef,
+    Cardinality, EntityId, EntityType, EntityTypeId, ExtractorId, MemoryId, MemoryKind,
+    NamespaceId, Relation, RelationId, RelationTypeId, SessionId, SpaceId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
 };
 use brain_crypto::{
     generate_kek, KeyRing, Keystore, KeystoreError, LogSigner, LogVerifier, MemoryReplica,
@@ -42,6 +42,9 @@ use brain_metadata::tables::fingerprint::{
 use brain_metadata::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, record_kind, ForgetUndoRecord,
     FORGET_UNDO_LOG_TABLE,
+};
+use brain_metadata::tables::memory::{
+    memory_scope_index_put, MemoryMetadata, MemorySubject, MEMORIES_TABLE,
 };
 use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use brain_metadata::{
@@ -273,8 +276,8 @@ fn after_phase_1_a_subjects_mention_does_not_open_because_its_key_is_gone() {
 /// destruction. A cache in its own file can be dropped, and this is the drop.
 ///
 /// The bound is stated as well as the drop: the aid key carries no subject, so
-/// the pass covers the memories whose every mention was this subject's — the
-/// same set the citation and dedup sweeps use, and the same limit.
+/// the pass covers memories filed under the subject and memories whose every
+/// mention was this subject's.
 #[test]
 fn phase_1_drops_an_erased_subjects_retrieval_aids() {
     let d = Deployment::new();
@@ -332,6 +335,103 @@ fn phase_1_drops_an_erased_subjects_retrieval_aids() {
         "another subject's memory keeps its aids: the drop is scoped, and a \
          whole-file clear would have taken this one too",
     );
+}
+
+#[test]
+fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once() {
+    let d = Deployment::new();
+    let keys = d.keyed(SPACE, &[alice(), bob()]);
+    let (_dir, db) = store(&keys);
+    // Alice's memory 1 and Bob's memory 3 have no mentions. Alice's memory 2
+    // is reached through both its subject column and its mention.
+    {
+        let wtxn = db.write_txn().unwrap();
+        for (memory, subject) in [(1u128, alice()), (2, alice()), (3, bob())] {
+            let id = MemoryId::from_raw(memory);
+            let row = MemoryMetadata::new_active(
+                id,
+                NamespaceId::SYSTEM,
+                SpaceId::from(scope().space_id_bytes),
+                SessionId::DEFAULT,
+                id.slot(),
+                id.version(),
+                Some(MemorySubject::new(subject).unwrap()),
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                16,
+                NOW,
+            );
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                t.insert(&id.to_be_bytes(), &row).unwrap();
+            }
+            memory_scope_index_put(
+                &wtxn,
+                scope().namespace_id,
+                scope().space_id_bytes,
+                id.to_be_bytes(),
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    name_it(&db, &keys, alice(), 2, NOW, "Priya Patel");
+
+    let aids = db.aids().expect("the fixture opens an aid cache");
+    {
+        let wtxn = aids.write_txn().unwrap();
+        for memory in [1u128, 2, 3] {
+            let id = MemoryId::from_raw(memory);
+            brain_metadata::hype_vector_put(&wtxn, id, 0, &[0.5; brain_core::VECTOR_DIM])
+                .unwrap();
+            brain_metadata::hype_generation_put(
+                &wtxn,
+                id,
+                brain_metadata::HypeGeneration::current([memory as u8; 32]),
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+    assert_eq!(aids.len().unwrap(), 6);
+
+    let report = subject_erase_phase1(&db, keys.as_ref(), &d.signer, scope(), alice(), AT_MS)
+        .expect("phase 1");
+
+    assert_eq!(report.live_store.memories_unnamed, 2);
+    assert_eq!(
+        report.live_store.aids_dropped, 4,
+        "a vector and a gate per erased memory, counted once for either reach",
+    );
+    assert_eq!(aids.len().unwrap(), 2, "only Bob's two aid rows survive");
+    {
+        let rtxn = aids.read_txn().unwrap();
+        for memory in [1u128, 2] {
+            let id = MemoryId::from_raw(memory);
+            assert!(!brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
+            assert_eq!(brain_metadata::hype_generation_get(&rtxn, id).unwrap(), None);
+        }
+        let id = MemoryId::from_raw(3);
+        assert!(brain_metadata::hype_has_vectors(&rtxn, id).unwrap());
+        assert_eq!(
+            brain_metadata::hype_generation_get(&rtxn, id).unwrap(),
+            Some(brain_metadata::HypeGeneration::current([3; 32])),
+            "another subject keeps its generation gate as well as its vector",
+        );
+    }
+    let rtxn = db.read_txn().unwrap();
+    let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    for memory in [1u128, 2, 3] {
+        let row = t
+            .get(&MemoryId::from_raw(memory).to_be_bytes())
+            .unwrap()
+            .expect("erasure keeps the memory row")
+            .value();
+        assert!(row.is_active(), "erasure leaves the memory active");
+        assert_eq!(row.subject(), if memory == 3 { Some(bob()) } else { None });
+    }
 }
 
 // ---------------------------------------------------------------------------
