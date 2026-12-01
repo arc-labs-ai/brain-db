@@ -12,13 +12,19 @@ use crate::frames::writer::FrameKey;
 use crate::frames::{Tip, FRAME_MAX_ROWS};
 
 const RECORD_HEADER_BYTES: usize = 8;
-const ROW_HEADER_BYTES: usize = 53;
+/// Byte offset of the flag saying whether a row names a subject.
+const SUBJECT_NAMED_OFFSET: usize = 16;
 
-/// Byte offset of a row header's id, after its space and optional subject.
-const ROW_ID_OFFSET: usize = 16 + 1 + 16;
+/// Byte offset of a row header's subject, read only when it is named.
+const SUBJECT_OFFSET: usize = SUBJECT_NAMED_OFFSET + 1;
 
-/// Byte offset of a row header's sealed length, after its id.
+/// Byte offset of a row header's id.
+const ROW_ID_OFFSET: usize = SUBJECT_OFFSET + 16;
+
+/// Byte offset of a row header's sealed length.
 const SEALED_LENGTH_OFFSET: usize = ROW_ID_OFFSET + 16;
+
+const ROW_HEADER_BYTES: usize = SEALED_LENGTH_OFFSET + 4;
 
 /// One atomic write, including rows destined for different spaces.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,12 +145,16 @@ impl WriteRecord {
             let mut space = [0; 16];
             let mut subject = [0; 16];
             let mut row_id = [0; 16];
-            space.copy_from_slice(&header[..16]);
-            let subject_named = header[16] != 0;
-            subject.copy_from_slice(&header[17..33]);
-            row_id.copy_from_slice(&header[33..49]);
-            let sealed_length =
-                u32::from_le_bytes([header[49], header[50], header[51], header[52]]) as usize;
+            space.copy_from_slice(&header[..SUBJECT_NAMED_OFFSET]);
+            let subject_named = header[SUBJECT_NAMED_OFFSET] != 0;
+            subject.copy_from_slice(&header[SUBJECT_OFFSET..ROW_ID_OFFSET]);
+            row_id.copy_from_slice(&header[ROW_ID_OFFSET..SEALED_LENGTH_OFFSET]);
+            let sealed_length = u32::from_le_bytes([
+                header[SEALED_LENGTH_OFFSET],
+                header[SEALED_LENGTH_OFFSET + 1],
+                header[SEALED_LENGTH_OFFSET + 2],
+                header[SEALED_LENGTH_OFFSET + 3],
+            ]) as usize;
             let (sealed_row, rest) = sealed_and_remaining.split_at_checked(sealed_length).ok_or(
                 ApplyError::RowTruncated {
                     row,
