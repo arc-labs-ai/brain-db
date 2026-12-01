@@ -388,8 +388,25 @@ impl MetadataDb {
         p: &EncodePayload,
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
-        {
+        'encode: {
             let memory_id = p.memory_id;
+            let already_applied = {
+                let t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+                let existing = t.get(&memory_id.to_be_bytes()).map_err(transient)?;
+                existing.is_some()
+            };
+            // An existing row proves ENCODE committed. Preserve all later state,
+            // including tombstones and hard-forget payload erasure.
+            if already_applied {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    skipped_id = ?memory_id,
+                    "replayed ENCODE already committed; skipping",
+                );
+                break 'encode;
+            }
+
             let slot_id = memory_id.slot();
             let slot_version = memory_id.version();
 
@@ -755,9 +772,8 @@ impl MetadataDb {
                     )));
                 }
             }
-
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
