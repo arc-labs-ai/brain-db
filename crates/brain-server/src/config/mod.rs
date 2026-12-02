@@ -3,8 +3,8 @@
 //! # Precedence
 //!
 //! From lowest to highest: compiled defaults < TOML file < `BRAIN__`
-//! process environment overrides < CLI.
-//! The TOML path is selected in this order: `--config`, non-empty
+//! process environment overrides. Blank override values are ignored.
+//! The TOML path is selected in this order: `--config`, nonblank
 //! `BRAIN_CONFIG`, then `config/dev.toml` relative to the working directory.
 //! Env overrides follow the `BRAIN__SECTION__FIELD=value` pattern
 //! (double underscore separates nesting). The binary never reads a `.env` file.
@@ -153,9 +153,7 @@ pub struct Config {
     pub retrieval: RetrievalConfig,
     #[serde(default)]
     pub monitoring: MonitoringConfig,
-    /// Operator admin-plane config. The admin HTTP listener (key mint /
-    /// revoke / stats) is gated on `token`; without it the listener refuses
-    /// to start (fail-closed).
+    /// Operator admin-plane config. Boot preflight requires a nonblank token.
     #[serde(default)]
     pub admin: AdminConfig,
     /// Section may be omitted; consolidation stays disabled until a
@@ -602,8 +600,7 @@ pub enum EmbedderKeySource<'a> {
 impl OpenaiEmbedderConfig {
     /// Which of the two sources this entry names.
     ///
-    /// `None` when it names neither or both, which validation refuses before
-    /// a deployment reaches here.
+    /// Returns `None` when the entry does not name exactly one source.
     #[must_use]
     pub fn key_source(&self) -> Option<EmbedderKeySource<'_>> {
         match (self.key_env.as_deref(), self.key_file.as_deref()) {
@@ -1735,7 +1732,7 @@ pub struct MonitoringConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoggingConfig {
     pub level: String,
     pub output: String,
@@ -1790,19 +1787,16 @@ fn default_service_name() -> String {
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
-    /// Operator admin secret. Every admin HTTP request must present it as
-    /// `Authorization: Bearer <token>`. When unset the admin listener
-    /// refuses to start (fail-closed) — there is no unauthenticated mint
-    /// channel.
+    /// Required operator secret. Every admin HTTP request must present it as
+    /// `Authorization: Bearer <token>`. Startup preflight rejects a missing
+    /// or blank token.
     #[serde(default)]
     pub token: Option<String>,
 }
 
 impl AdminConfig {
     /// Whether a usable admin secret is configured. A token that is unset
-    /// or whitespace-only is treated as absent: the admin listener mints
-    /// data-plane API keys, so a blank secret is no secret at all. The
-    /// boot gate in `main.rs` fails closed on `!has_token()`.
+    /// or whitespace-only is treated as absent by startup preflight.
     pub fn has_token(&self) -> bool {
         self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
     }
@@ -1923,11 +1917,11 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("config TOML parse error at {path}: {source}")]
+    #[error("config TOML parse error at {path}, line {line}: {message}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        line: usize,
+        message: String,
     },
 
     #[error("config validation error at {path}: {source}")]
@@ -1936,6 +1930,12 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+
+    #[error("{0} does not name a config field")]
+    UnknownEnvKey(String),
+
+    #[error("{} required settings are missing", .0.len())]
+    MissingRequired(Vec<String>),
 
     #[error("bad byte suffix: '{0}' (expected one of: KiB, MiB, GiB, TiB, KB, MB, GB, B, or bare digits)")]
     BadByteSuffix(String),
@@ -2018,73 +2018,89 @@ pub fn parse_human_bytes(s: &str) -> Result<u64, ConfigError> {
 // Env overrides
 // ----------------------------------------------------------------------------
 
-/// Apply env-style overrides to a parsed TOML value.
-///
-/// Each `(key, value)` whose key starts with `BRAIN__` is interpreted as a
-/// double-underscore-separated path into the TOML tree. Each path component
-/// is lowercased to match TOML field names. The leaf string is heuristically
-/// re-typed (bool / integer / float / string) so the subsequent `serde`
-/// deserialize sees a value of the expected primitive type.
-fn apply_env_overrides(value: &mut toml::Value, env: &HashMap<String, String>) {
-    // Type oracle: a fully-typed reference tree of the target `Config`, used
-    // to decide whether an env leaf is a genuine numeric/bool field (coerce)
-    // or a string field — secrets, model ids, paths — that must stay a string
-    // even when its value looks numeric or boolean (e.g. a pure-digit API
-    // key, or an admin token of "48291057").
-    let reference = coercion_reference();
-    for (key, val) in env {
-        let Some(suffix) = key.strip_prefix("BRAIN__") else {
-            continue;
-        };
-        let path: Vec<String> = suffix.split("__").map(|s| s.to_ascii_lowercase()).collect();
-        if path.is_empty() || path.iter().any(String::is_empty) {
-            continue;
-        }
-        set_path(value, &path, val, &reference);
-    }
+/// Names of environment overrides encountered while loading a config.
+#[derive(Debug, Default)]
+pub struct EnvOverrides {
+    pub override_keys: Vec<String>,
+    pub ignored_empty_keys: Vec<String>,
 }
 
-/// A fully-typed reference `toml::Value` for the target [`Config`]. Every
-/// string-typed leaf (including `Option<String>` / `Option<PathBuf>` fields
-/// that default to `None`, and `SocketAddr` / byte-size fields serialized as
-/// strings) is populated so [`reference_leaf_is_string`] can distinguish a
-/// string target from a numeric/bool one. Absent leaves (genuinely numeric
-/// `Option<u64>` worker cadences, or fields added in the future) fall through
-/// to the numeric heuristic, which is the correct default for them.
+/// Apply overrides to scalar fields, preserving TOML values for blank inputs.
+fn apply_env_overrides(
+    value: &mut toml::Value,
+    env: &HashMap<String, String>,
+) -> Result<EnvOverrides, ConfigError> {
+    let reference = coercion_reference();
+    let mut keys: Vec<_> = env.keys().filter(|key| key.starts_with("BRAIN__")).collect();
+    keys.sort_unstable();
+
+    let mut overrides = EnvOverrides::default();
+    for key in keys {
+        let path: Vec<_> = key["BRAIN__".len()..]
+            .split("__")
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if !reference_leaf(&reference, &path).is_some_and(|leaf| !leaf.is_table()) {
+            return Err(ConfigError::UnknownEnvKey(key.clone()));
+        }
+
+        let val = &env[key];
+        if val.trim().is_empty() {
+            overrides.ignored_empty_keys.push(key.clone());
+        } else {
+            set_path(value, &path, val, &reference);
+            overrides.override_keys.push(key.clone());
+        }
+    }
+    Ok(overrides)
+}
+
+/// Reference tree containing every scalar override target and its TOML type.
 fn coercion_reference() -> toml::Value {
     let mut cfg = Config::for_tests();
-    // Populate the `None`-by-default string-typed options so their `String`
-    // type is visible in the serialized oracle.
     cfg.llm.model = Some(String::new());
     cfg.llm.credentials.kek = Some(String::new());
     cfg.extractors.classifier.model_path = Some(String::new());
-    cfg.server.tls.cert = Some(PathBuf::from("x"));
-    cfg.server.tls.key = Some(PathBuf::from("x"));
-    // The keystore's three knobs are two paths and a hex seed. Without the
-    // oracle a seed of pure digits would coerce to an integer and stop being
-    // a key.
-    cfg.keystore.dir = Some(PathBuf::from("x"));
-    cfg.keystore.replica_dir = Some(PathBuf::from("x"));
+    cfg.server.tls.cert = Some(PathBuf::new());
+    cfg.server.tls.key = Some(PathBuf::new());
+    cfg.keystore.dir = Some(PathBuf::new());
+    cfg.keystore.replica_dir = Some(PathBuf::new());
     cfg.keystore.signing_seed = Some(String::new());
-    // admin.token is already `Some(..)` in `for_tests`.
-    toml::Value::try_from(cfg).expect("invariant: Config serializes to TOML")
+    let EmbedderConfig::Openai(embedder) = &mut cfg.embedder;
+    embedder.key_file = Some(PathBuf::new());
+    let w = &mut cfg.workers;
+    w.decay_interval_sec = Some(1);
+    w.consolidation_interval_sec = Some(1);
+    w.hnsw_maintenance_interval_sec = Some(1);
+    w.space_graph_warm_interval_sec = Some(1);
+    w.idempotency_cleanup_interval_sec = Some(1);
+    w.slot_reclamation_interval_sec = Some(1);
+    w.wal_retention_interval_sec = Some(1);
+    w.edge_scrub_interval_sec = Some(1);
+    w.counter_reconciliation_interval_sec = Some(1);
+    w.statistics_update_interval_sec = Some(1);
+    w.embedder_cache_eviction_interval_sec = Some(1);
+    w.snapshot_interval_sec = Some(1);
+    w.extractor.batch_size = Some(1);
+    let mut reference = toml::Value::try_from(cfg).expect("invariant: Config serializes to TOML");
+    let shard = reference["shard"].as_table_mut().expect("shard table");
+    for field in [
+        "arena_capacity_bytes",
+        "wal_segment_size_bytes",
+        "wal_batch_bytes",
+    ] {
+        shard.insert(field.to_owned(), toml::Value::String(String::new()));
+    }
+    reference
 }
 
-/// Whether the reference tree marks the leaf at `path` as a `String`.
-/// A missing leaf returns `false` so the caller applies the numeric
-/// heuristic (correct for numeric `Option` cadences and unknown fields).
+fn reference_leaf<'a>(reference: &'a toml::Value, path: &[String]) -> Option<&'a toml::Value> {
+    path.iter()
+        .try_fold(reference, |cursor, segment| cursor.as_table()?.get(segment))
+}
+
 fn reference_leaf_is_string(reference: &toml::Value, path: &[String]) -> bool {
-    let mut cursor = reference;
-    for segment in path {
-        let toml::Value::Table(table) = cursor else {
-            return false;
-        };
-        match table.get(segment) {
-            Some(next) => cursor = next,
-            None => return false,
-        }
-    }
-    matches!(cursor, toml::Value::String(_))
+    matches!(reference_leaf(reference, path), Some(toml::Value::String(_)))
 }
 
 /// Coerce a raw env-var string to the most specific TOML scalar that fits.
@@ -2145,7 +2161,7 @@ fn set_path(value: &mut toml::Value, path: &[String], leaf: &str, reference: &to
 
 impl Config {
     /// Read config from disk and apply env overrides from the live process env.
-    pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<(Config, EnvOverrides), ConfigError> {
         let env: HashMap<String, String> = std::env::vars().collect();
         Self::load_with_env(path, &env)
     }
@@ -2155,23 +2171,88 @@ impl Config {
     pub fn load_with_env(
         path: impl AsRef<Path>,
         env: &HashMap<String, String>,
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<(Config, EnvOverrides), ConfigError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        let mut value: toml::Value = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source,
+        let mut value: toml::Value = toml::from_str(&raw).map_err(|error| {
+            let offset = error.span().map_or(0, |span| span.start);
+            let line = raw.bytes().take(offset).filter(|&b| b == b'\n').count() + 1;
+            ConfigError::Parse {
+                path: path.to_owned(),
+                line,
+                message: error.message().to_owned(),
+            }
         })?;
-        apply_env_overrides(&mut value, env);
+        let overrides = apply_env_overrides(&mut value, env)?;
+        for (name, field) in [
+            (
+                "admin.token",
+                value.get("admin").and_then(|table| table.get("token")),
+            ),
+            (
+                "llm.credentials.kek",
+                value.get("llm")
+                    .and_then(|table| table.get("credentials"))
+                    .and_then(|table| table.get("kek")),
+            ),
+            (
+                "keystore.signing_seed",
+                value.get("keystore").and_then(|table| table.get("signing_seed")),
+            ),
+        ] {
+            if field.is_some_and(|value| !value.is_str()) {
+                return Err(ConfigError::Invariant(format!("{name} must be a string")));
+            }
+        }
         let cfg: Config = value.try_into().map_err(|source| ConfigError::Validate {
             path: path.to_owned(),
             source,
         })?;
         cfg.validate_post()?;
-        Ok(cfg)
+        Ok((cfg, overrides))
+    }
+
+    /// Check all credentials required to start serving requests.
+    pub fn check_required(&self, env: &impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        let mut missing = Vec::new();
+        if !self.admin.has_token() {
+            missing.push(
+                "\n  [admin] token\n      the operator secret every admin request presents\n      \
+                 set BRAIN__ADMIN__TOKEN, or token under [admin] in the config file"
+                    .to_owned(),
+            );
+        }
+
+        let EmbedderConfig::Openai(embedder) = &self.embedder;
+        if embedder.resolve_key_with(env).is_err() {
+            let (setting, hint) = match embedder.key_source() {
+                Some(EmbedderKeySource::Env(var)) => {
+                    (format!("key_env = {var:?}"), format!("set {var}"))
+                }
+                Some(EmbedderKeySource::File(path)) => (
+                    format!("key_file = {path:?}"),
+                    "make the named file readable and give it a nonblank key".to_owned(),
+                ),
+                None => (
+                    "key_env or key_file".to_owned(),
+                    "set key_env to the name of a variable holding the key, or key_file to a \
+                     readable file holding the key"
+                        .to_owned(),
+                ),
+            };
+            missing.push(format!(
+                "\n  [embedder] {setting}\n      the embedding endpoint's API key\n      {hint}"
+            ));
+        }
+
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::MissingRequired(missing))
+        }
     }
 
     /// Minimal valid `Config` used by integration tests that need to
@@ -2282,7 +2363,7 @@ impl Config {
                     openai.dimensions
                 )));
             }
-            if openai.key_source().is_none() {
+            if openai.key_env.is_some() && openai.key_file.is_some() {
                 return Err(ConfigError::Invariant(
                     "`[embedder]` must name exactly one of `key_env` or `key_file`; \
                      a provider key is never a value in this file"
@@ -2931,8 +3012,11 @@ mod tests {
         let mut api = entry("https://api.openai.com/v1");
         api.key_env = None;
         let mut cfg = hosted(api);
-        let err = cfg.validate_post().expect_err("neither source named");
-        assert!(err.to_string().contains("key_env"), "{err}");
+        let err = cfg.check_required(&|_| None).expect_err("neither source named");
+        assert!(
+            matches!(&err, ConfigError::MissingRequired(entries) if entries.iter().any(|entry| entry.contains("key_env"))),
+            "{err:?}"
+        );
 
         let EmbedderConfig::Openai(api) = &mut cfg.embedder;
         api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());

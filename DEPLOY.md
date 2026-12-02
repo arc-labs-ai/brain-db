@@ -297,9 +297,9 @@ makes every earlier receipt unverifiable.
 
 ## Configuration precedence
 
-From lowest to highest priority, Brain loads compiled serde defaults, the
+From lowest to highest priority, Brain loads compiled defaults, the
 selected TOML file, then `BRAIN__SECTION__FIELD` process environment
-overrides. The TOML path is selected in this order:
+overrides. The source that supplies the path is chosen in the following order.
 
 1. `--config PATH`
 2. `BRAIN_CONFIG`
@@ -309,12 +309,15 @@ The image supplies its TOML at `/etc/brain/config.toml`. To use your own
 TOML at that location, mount it with
 `-v /host/brain.toml:/etc/brain/config.toml:ro`.
 
-The standalone launchers pass the full `brain-db/.env` into the process
-environment. The binary reads the process environment only. At boot it logs
-the selected TOML path and the names of the applied `BRAIN__` overrides.
+Launchers pass `.env` values through the process environment, for example
+via Compose `env_file`, Docker `--env-file`, or `just`. The binary never
+reads `.env` directly. Empty or whitespace-only `BRAIN__` values are
+treated as unset. The boot log reports the selected TOML path and its source,
+plus the names of applied overrides and ignored empty overrides.
 
 Double underscores separate nesting. Each component is lowercased to match
-the TOML key. Unknown keys in either TOML or the overrides fail startup.
+the TOML key. Unknown TOML keys fail startup. An unknown `BRAIN__` key fails
+startup with an error naming the environment variable.
 
 | Env var | Effect |
 |---|---|
@@ -327,9 +330,18 @@ the TOML key. Unknown keys in either TOML or the overrides fail startup.
 | `BRAIN__MONITORING__TRACING__ENABLED` and `BRAIN__MONITORING__TRACING__ENDPOINT` | OTLP tracing. |
 | `BRAIN__MONITORING__LOGGING__LEVEL` | Overrides `[monitoring.logging] level` using EnvFilter directives such as `info,brain_server=debug`. Bootstrap logging uses `info`. Brain ignores `RUST_LOG`. |
 
-The embedding endpoint reads its credential from the environment variable
-named by `[embedder] key_env`, typically `BRAIN_EMBED_OPENAI_KEY`, or from
-the file named by `[embedder] key_file`.
+### Required settings at startup
+
+- Supply a nonblank `[admin] token` in the selected TOML or set
+  `BRAIN__ADMIN__TOKEN` in the process environment.
+- Supply the embedding endpoint's API key through the nonblank environment
+  variable named by `[embedder] key_env` (typically `BRAIN_EMBED_OPENAI_KEY`),
+  or through a readable, nonempty file named by `[embedder] key_file`.
+
+Boot preflight checks both settings before startup side effects. If either
+is missing, the server exits with one error that lists every missing setting
+and how to supply it. The error includes the selected config path and its
+source and omits secret values.
 
 ### Sizing
 

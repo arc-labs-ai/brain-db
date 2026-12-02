@@ -194,10 +194,8 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
 #   -e BRAIN__LLM__MODEL=gpt-4o-mini
 
 [admin]
-# Operator admin secret gating the /v1/* admin HTTP plane (key mint /
-# revoke / stats). Deliberately not set here: the image ships no secret, and
-# the admin listener refuses to start without one. Supply it as
-# BRAIN__ADMIN__TOKEN (docker-compose.yml requires it).
+# Required operator secret for every /v1/* admin HTTP request.
+# Supply a nonblank token via BRAIN__ADMIN__TOKEN.
 
 [monitoring.logging]
 level = "info"

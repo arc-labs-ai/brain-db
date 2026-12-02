@@ -43,17 +43,25 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError};
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CONFIG_PATH: &str = "config/dev.toml";
 
-/// Select the TOML path from the CLI, a non-empty `BRAIN_CONFIG`, or the default.
+/// Select the TOML path and identify the source that chose it.
 #[must_use]
-pub fn resolve_config_path(cli: Option<PathBuf>, env: Option<String>) -> PathBuf {
-    cli.or_else(|| env.filter(|path| !path.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
+pub fn resolve_config_path(
+    cli: Option<PathBuf>,
+    env: Option<String>,
+) -> (PathBuf, &'static str) {
+    if let Some(path) = cli {
+        (path, "--config")
+    } else if let Some(path) = env.filter(|path| !path.trim().is_empty()) {
+        (PathBuf::from(path), "BRAIN_CONFIG")
+    } else {
+        (PathBuf::from(DEFAULT_CONFIG_PATH), "default")
+    }
 }
 
 /// Start the server: parse arguments, load configuration, settle the storage
@@ -84,28 +92,50 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let (config_path, config_source) =
+        resolve_config_path(args.config, env::var("BRAIN_CONFIG").ok());
+    let config_file = || {
+        let source = if config_source == "default" {
+            "default; override with --config or BRAIN_CONFIG"
+        } else {
+            config_source
+        };
+        format!("config file: {} ({source})", config_path.display())
+    };
+    let (cfg, overrides) = match Config::load(&config_path) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            if matches!(e, ConfigError::Read { .. }) {
+                eprintln!("{}", config_file());
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = cfg.check_required(&|name| env::var(name).ok()) {
+        eprintln!("config error: {e}");
+        eprintln!("{}", config_file());
+        if let ConfigError::MissingRequired(entries) = e {
+            eprintln!("{}", entries.join("\n"));
+        }
+        eprintln!("\nprecedence: compiled defaults < config file < BRAIN__ environment variables");
+        eprintln!(
+            "brain-server does not read .env; the launcher passes it \
+             (docker compose env_file, docker --env-file, just)."
+        );
+        return ExitCode::FAILURE;
+    }
+
     #[cfg(target_os = "linux")]
     let log_handle = logging::init_pre_config();
     #[cfg(not(target_os = "linux"))]
     init_tracing_pre_config_portable();
 
-    let config_path = resolve_config_path(args.config, env::var("BRAIN_CONFIG").ok());
-    let cfg = match Config::load(&config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("config error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut override_keys: Vec<_> = env::vars()
-        .map(|(key, _)| key)
-        .filter(|key| key.starts_with("BRAIN__"))
-        .collect();
-    override_keys.sort_unstable();
     tracing::info!(
         config_path = %config_path.display(),
-        override_keys = ?override_keys,
+        config_source,
+        override_keys = ?overrides.override_keys,
+        ignored_empty_keys = ?overrides.ignored_empty_keys,
         "configuration loaded"
     );
 
@@ -906,20 +936,6 @@ mod linux_main {
                     return ExitCode::FAILURE;
                 }
             };
-
-            // Fail-closed: the admin listener is the bootstrap channel for
-            // minting data-plane keys, so it must be gated by an operator
-            // secret. Without one configured, refuse to start it rather than
-            // expose an unauthenticated mint endpoint.
-            if !cfg.admin.has_token() {
-                tracing::error!(
-                    hint = "set [admin] token or BRAIN__ADMIN__TOKEN",
-                    "admin secret not configured: the admin HTTP listener mints \
-                     data-plane API keys and must not run unauthenticated. Set \
-                     [admin] token (or BRAIN__ADMIN__TOKEN) and restart.",
-                );
-                return ExitCode::FAILURE;
-            }
 
             let admin = crate::admin::AdminServer::admin(
                 cfg.server.admin_addr,

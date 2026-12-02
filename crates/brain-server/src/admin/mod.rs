@@ -19,8 +19,7 @@
 //!   bootstrap channel for minting data-plane API keys, so every `/v1/*`
 //!   request is gated on the operator admin secret (`[admin] token` /
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
-//!   The server refuses to start the admin listener when no token is
-//!   configured (fail-closed).
+//!   Boot preflight refuses to start the server without a nonblank token.
 //!
 //! Unknown paths → `404 Not Found`. Routes
 //! that exist on the "other" listener also 404 — `/v1/workers` on

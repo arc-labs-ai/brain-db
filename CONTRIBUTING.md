@@ -107,8 +107,11 @@ Follow the plan. Deviations go back through plan → approval.
 For local server launches, copy `.env.example` to `.env` in the
 `brain-db` checkout and set `BRAIN__ADMIN__TOKEN` and
 `BRAIN_EMBED_OPENAI_KEY`. Use `just compose-up` to build and start Brain
-with the repository's Compose file. Set any live evaluation keys in the
-same `.env`.
+with the repository's Compose file and pass those values into the server's
+environment. If you launch the binary directly, export both variables in
+its environment. The server never reads `.env` directly. Set any live
+evaluation keys in the same `.env`. See [configuration precedence and
+startup requirements](DEPLOY.md#configuration-precedence).
 
 ```bash
 just verify          # fmt + build + clippy -D warnings + test + check-skills
