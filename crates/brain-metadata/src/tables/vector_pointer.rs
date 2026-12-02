@@ -252,6 +252,49 @@ fn pointer_from_table(
         .transpose()
 }
 
+/// One space's pointers and owning rows from the same snapshot, including tombstones.
+///
+/// Only the space's membership range is visited. A pointer without its owning
+/// scoped row refuses the scan; a subject identity is never inferred from a key.
+pub fn memory_vector_pointer_scan_space(
+    rtxn: &ReadTransaction,
+    scope: super::scope::RowScope,
+) -> Result<Vec<(super::memory::MemoryMetadata, VectorPointer)>, VectorPointerOpError> {
+    use super::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+
+    let membership = rtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let pointers = rtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
+    let start = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
+    let end = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
+    let mut result = Vec::new();
+    for entry in membership.range(start..=end)? {
+        let (key, _) = entry?;
+        let (_, _, id) = key.value();
+        let memory_id = MemoryId::from_be_bytes(id);
+        let Some(pointer) = pointer_from_table(&pointers, memory_id)? else {
+            continue;
+        };
+        let row = memories
+            .get(id)?
+            .ok_or(redb::StorageError::Corrupted(
+                "scoped vector pointer has no memory row".into(),
+            ))?
+            .value();
+        if row.namespace_id != scope.namespace_id
+            || row.space_id_bytes != scope.space_id_bytes
+            || row.memory_id_bytes != id
+        {
+            return Err(redb::StorageError::Corrupted(
+                "scoped vector pointer has a foreign memory row".into(),
+            )
+            .into());
+        }
+        result.push((row, pointer));
+    }
+    Ok(result)
+}
+
 /// All requested rows served by opening one frame in a space's segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameFetch {

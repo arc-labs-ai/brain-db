@@ -24,6 +24,7 @@ pub mod erasure_receipt;
 pub mod extraction;
 pub mod extractor;
 pub mod frame_crypto;
+pub mod frames;
 pub mod legal_hold;
 pub mod llm_cache;
 pub mod llm_credential;
@@ -111,6 +112,7 @@ pub use extractor::ops::{
     extractor_get, extractor_intern, extractor_list, extractor_lookup_by_qname, ExtractorOpError,
 };
 pub use frame_crypto::{FrameCrypto, FrameCryptoError, FRAME_PAYLOAD_PURPOSE};
+pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimReport};
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
     drop_subject as llm_cache_drop_subject, scoped_get as llm_cache_get,
@@ -214,9 +216,9 @@ pub use tables::scope::{knowledge_space, DeclScope, RowScope, ScopeMode, TypeSco
 pub use tables::space::SpaceActivity;
 pub use tables::vector_pointer::{
     group_by_frame, memory_vector_pointer_get, memory_vector_pointer_get_batch,
-    memory_vector_pointer_put, memory_vector_pointer_remove, FrameFetch, SealedUnder,
-    VectorPointer, VectorPointerError, VectorPointerOpError, MEMORY_VECTOR_POINTERS_TABLE,
-    VECTOR_POINTER_BYTES,
+    memory_vector_pointer_put, memory_vector_pointer_remove, memory_vector_pointer_scan_space,
+    FrameFetch, SealedUnder, VectorPointer, VectorPointerError, VectorPointerOpError,
+    MEMORY_VECTOR_POINTERS_TABLE, VECTOR_POINTER_BYTES,
 };
 
 #[cfg(all(test, not(miri)))]
