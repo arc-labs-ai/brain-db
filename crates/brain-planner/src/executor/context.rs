@@ -425,6 +425,31 @@ impl NamespaceStores {
     /// that will not open is logged and skipped, which reads no one else's
     /// rows.
     pub fn sweep_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
+        self.sweep_namespace_stores(|namespace| match self.get(namespace) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                tracing::warn!(
+                    namespace = namespace.raw(),
+                    %error,
+                    "namespace store unopenable; sweep skips it this pass",
+                );
+                None
+            }
+        })
+    }
+
+    /// Safe to call off the shard thread because it opens no stores.
+    /// A namespace becomes visible once its first `get` publishes its handle.
+    pub fn sweep_open_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
+        self.sweep_namespace_stores(|namespace| {
+            self.per_namespace.read().ok()?.get(&namespace).cloned()
+        })
+    }
+
+    fn sweep_namespace_stores(
+        &self,
+        mut lookup: impl FnMut(brain_core::NamespaceId) -> Option<SharedMetadataDb>,
+    ) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
         let ns_root = brain_storage::ShardPaths::at(&self.shard_root).ns_root();
         // The catalog is what maps a directory back to the namespace that owns
         // it: a directory is named by an address, and the interned id is not
@@ -447,15 +472,8 @@ impl NamespaceStores {
                 continue;
             };
             let namespace = brain_core::NamespaceId::from(entry.id);
-            match self.get(namespace) {
-                Ok(store) => targets.push((namespace, store)),
-                Err(error) => {
-                    tracing::warn!(
-                        namespace = entry.id,
-                        %error,
-                        "namespace store unopenable; sweep skips it this pass",
-                    );
-                }
+            if let Some(store) = lookup(namespace) {
+                targets.push((namespace, store));
             }
         }
         targets
@@ -982,6 +1000,47 @@ mod namespace_stores_tests {
                 !Arc::ptr_eq(target, &shared),
                 "a sweep must visit tenant stores, not the shard store"
             );
+        }
+    }
+
+    #[test]
+    fn an_open_namespace_sweep_never_races_first_access() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let names: Vec<_> = (0..32).map(|index| format!("tenant-{index}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let (_dir, stores, _shared, ids) = shard(&names);
+
+        for namespace in ids {
+            assert!(
+                stores
+                    .sweep_open_namespaces()
+                    .iter()
+                    .all(|(id, _)| *id != namespace),
+                "a cataloged directory alone does not publish a store"
+            );
+
+            let opened = thread::scope(|scope| {
+                let first_access = scope.spawn(|| stores.get(namespace));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    stores.sweep_open_namespaces();
+                    if first_access.is_finished() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "first access did not finish");
+                }
+                first_access.join().expect("first access panicked")
+            })
+            .expect("first access can open the store during a sweep");
+
+            let published = stores
+                .sweep_open_namespaces()
+                .into_iter()
+                .find(|(id, _)| *id == namespace)
+                .expect("first access publishes the store");
+            assert!(Arc::ptr_eq(&opened, &published.1));
         }
     }
 

@@ -198,24 +198,37 @@ impl FrameReclaimWorker {
         }
         let start = Instant::now();
         let stores = &ctx.ops.executor.stores;
-        let mut spaces = Vec::new();
-        for (namespace, store) in stores.sweep_namespaces() {
-            let snapshot = store.read_txn().map_err(internal)?;
-            let table = snapshot.open_table(SPACES_TABLE).map_err(internal)?;
-            let (lo, hi) = space_range_bounds(namespace.raw());
-            for entry in table.range(lo..=hi).map_err(internal)? {
-                let (key, _) = entry.map_err(internal)?;
-                let bytes = key.value();
-                spaces.push((
-                    namespace,
-                    SpaceId::from(<[u8; 16]>::try_from(&bytes[4..]).unwrap()),
-                ));
-            }
-        }
-        self.sweeps
-            .borrow_mut()
-            .retain(|key, _| spaces.contains(key));
-        spaces.sort_by_key(|(namespace, space)| (namespace.raw(), *space.0.as_bytes()));
+        let discovery_stores = stores.clone();
+        let mut spaces = self
+            .writer
+            .run_frame_reclaim_discovery(move || {
+                let mut spaces = Vec::new();
+                for (namespace, store) in discovery_stores.sweep_open_namespaces() {
+                    let snapshot = store.read_txn().map_err(internal)?;
+                    let table = snapshot.open_table(SPACES_TABLE).map_err(internal)?;
+                    let (lo, hi) = space_range_bounds(namespace.raw());
+                    for entry in table.range(lo..=hi).map_err(internal)? {
+                        let (key, _) = entry.map_err(internal)?;
+                        let bytes = key.value();
+                        spaces.push((
+                            namespace,
+                            SpaceId::from(<[u8; 16]>::try_from(&bytes[4..]).unwrap()),
+                        ));
+                    }
+                }
+                spaces.sort_by_key(|(namespace, space)| (namespace.raw(), *space.0.as_bytes()));
+                Ok::<_, WorkerError>(spaces)
+            })
+            .await
+            .map_err(internal)??;
+        self.sweeps.borrow_mut().retain(|(namespace, space), _| {
+            spaces
+                .binary_search_by_key(
+                    &(namespace.raw(), *space.0.as_bytes()),
+                    |(namespace, space)| (namespace.raw(), *space.0.as_bytes()),
+                )
+                .is_ok()
+        });
         if let Some((namespace, space)) = self.cursor.get() {
             let cursor = (namespace.raw(), *space.0.as_bytes());
             let split = spaces.partition_point(|(namespace, space)| {

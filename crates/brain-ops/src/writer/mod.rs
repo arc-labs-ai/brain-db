@@ -1944,6 +1944,16 @@ mod cursor_tests {
 }
 
 impl RealWriterHandle {
+    /// Runs one frame reclaim discovery job on the writer's blocking executor.
+    pub async fn run_frame_reclaim_discovery<T, F>(&self, job: F) -> Result<T, WriterError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let span = tracing::Span::current();
+        self.frame_io.run(move || Ok(span.in_scope(job))).await
+    }
+
     /// Waits for all writes in this space to resolve and closes its appender.
     /// The caller retains the returned guard through reclamation and retirement.
     pub async fn frame_reclaim_pass(

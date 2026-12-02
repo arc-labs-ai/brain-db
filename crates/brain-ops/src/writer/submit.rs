@@ -66,9 +66,10 @@ pub(super) enum FrameIo {
 }
 
 impl FrameIo {
-    async fn run<F>(self, job: F) -> Result<Vec<(MemoryId, VectorPointer)>, WriterError>
+    pub async fn run<T, F>(self, job: F) -> Result<T, WriterError>
     where
-        F: FnOnce() -> Result<Vec<(MemoryId, VectorPointer)>, WriterError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, WriterError> + Send + 'static,
     {
         match self {
             Self::Glommio => glommio::executor().spawn_blocking(job).await,
