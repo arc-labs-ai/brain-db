@@ -1128,9 +1128,12 @@ async fn retrieve_memories(
     // opt-in knob for full per-stage observability, so the caller that asked
     // for a `RecallTrace` at all is the same caller who wants the per-item
     // detail inside it. The fast (untraced) default pays nothing extra.
-    let mut result = retrieval_execute(&plan, &planner_req, true, req.trace, &exec_ctx)
-        .await
-        .map_err(map_execution_error)?;
+    let (result, space_reads) = crate::index::read_trace::capture(
+        req.trace,
+        retrieval_execute(&plan, &planner_req, true, req.trace, &exec_ctx),
+    )
+    .await;
+    let mut result = result.map_err(map_execution_error)?;
 
     // Cue-condition the entity-graph lane. A candidate reached ONLY by the
     // structural graph walk (not also by the semantic/lexical lanes) is kept
@@ -1256,6 +1259,10 @@ async fn retrieve_memories(
     } else {
         None
     };
+
+    if let Some(trace) = trace.as_mut() {
+        trace.space_reads = space_reads;
+    }
 
     // Always-on read-path metric sample. Extracted from the same
     // `result.metadata` the executor already produced (per-lane
@@ -1526,6 +1533,7 @@ fn build_recall_trace(
 
     Ok(RecallTrace {
         retrievers,
+        space_reads: Vec::new(),
         filter_chain,
         rerank,
         total_latency_ms: meta.total_latency_ms,

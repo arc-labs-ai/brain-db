@@ -687,6 +687,7 @@ mod tests {
                 }),
                 total_latency_ms: 4.75,
                 fusion: None,
+                space_reads: Vec::new(),
                 assembly: RecallTraceAssembly {
                     graph_only_demoted: vec![sample_memory_id()],
                     statement_sourced: vec![RecallTraceStatementSource {

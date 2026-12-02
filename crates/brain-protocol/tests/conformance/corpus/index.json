@@ -195,7 +195,7 @@
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1138
+    "payload_len": 1151
   },
   {
     "name": "resp_forget",

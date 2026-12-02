@@ -55,6 +55,11 @@ use parking_lot::RwLock;
 use super::frame_reader::FrameReader;
 use super::space_scan::{Liveness, ScanError, ScanReport};
 
+#[cfg(test)]
+thread_local! {
+    static TRACE_TIP_READS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Live ids admitted from the same metadata snapshot as the frame pointers.
 struct ExactScanLiveness(HashSet<u128>);
 
@@ -531,15 +536,33 @@ impl BrainSemanticRetriever {
             for space in &filters.space_ids {
                 let one = narrow_to_space(filters, *space);
                 let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(*space);
+                let trace_started = super::read_trace::enabled().then(std::time::Instant::now);
+                let mut graph_read = None;
                 let hits = match self.space_row_count(filters.namespace_id, space_bytes)? {
                     None => None,
                     Some(rows) if rows <= SPACE_BRUTEFORCE_MAX => {
                         self.brute_force_memory(vector, config, &one)?
                     }
-                    Some(rows) => self.per_space_memory(vector, config, &one, rows)?,
+                    Some(rows) => {
+                        graph_read =
+                            trace_started.map(|_| self.trace_tip(filters.namespace_id, *space));
+                        self.per_space_memory(vector, config, &one, rows)?
+                    }
                 };
                 match hits {
-                    Some(hits) => lanes.push(hits),
+                    Some(hits) => {
+                        if let (Some(tip), Some(started)) = (graph_read, trace_started) {
+                            self.record_graph_read(
+                                *space,
+                                tip,
+                                "resident_hnsw",
+                                "covered",
+                                hits.len() as u64,
+                                started,
+                            );
+                        }
+                        lanes.push(hits);
+                    }
                     None => shared_spaces.push(*space),
                 }
             }
@@ -551,8 +574,16 @@ impl BrainSemanticRetriever {
         // The shared walk covers the spaces no per-space lane served. An empty
         // set here means the request named no space at all (a namespace-wide
         // read), which the walk reads as "any space in the namespace".
+        let shared_started = super::read_trace::enabled().then(std::time::Instant::now);
         let shared_filters = narrow_to_spaces(filters, shared_spaces);
         let filters = &shared_filters;
+        let shared_tips = shared_started.map(|_| {
+            filters
+                .space_ids
+                .iter()
+                .map(|space| self.trace_tip(filters.namespace_id, *space))
+                .collect::<Vec<_>>()
+        });
 
         let namespace_id = filters.namespace_id;
         let store = self.store(namespace_id)?;
@@ -603,10 +634,67 @@ impl BrainSemanticRetriever {
         // direct hit is never dropped; a memory found only via HyPE joins
         // the lane. Done while the read txn + table are still open so the
         self.apply_hype_union(&mut direct, vector, config, filters, &table);
+        if let (Some(started), Some(tips)) = (shared_started, shared_tips) {
+            for (space, tip) in filters.space_ids.iter().zip(tips) {
+                let space_bytes: [u8; 16] = (*space).into();
+                let hits = direct
+                    .iter()
+                    .filter(|hit| match hit.id {
+                        RankedItemId::Memory(id) => table
+                            .get(&id.to_be_bytes())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| row.value().space_id_bytes == space_bytes),
+                        _ => false,
+                    })
+                    .count() as u64;
+                self.record_graph_read(*space, tip, "shared_hnsw", "unknown", hits, started);
+            }
+        }
         drop(rtxn);
 
         lanes.push(direct);
         Ok(merge_space_lanes(lanes, config.top_k))
+    }
+
+    fn trace_tip(
+        &self,
+        namespace_id: u32,
+        space: brain_core::SpaceId,
+    ) -> Option<brain_storage::frames::Tip> {
+        #[cfg(test)]
+        TRACE_TIP_READS.with(|reads| reads.set(reads.get() + 1));
+        self.stores
+            .namespace_paths(namespace_id.into())
+            .ok()
+            .and_then(|paths| brain_storage::frames::segment::read_tip(&paths.space(space)).ok())
+    }
+
+    /// Graph walks report their strategy and hits without claiming frame-scan counters.
+    fn record_graph_read(
+        &self,
+        space: brain_core::SpaceId,
+        tip: Option<brain_storage::frames::Tip>,
+        strategy: &'static str,
+        coverage: &'static str,
+        hits: u64,
+        started: std::time::Instant,
+    ) {
+        super::read_trace::record_space(super::read_trace::SpaceRead {
+            space: space.into(),
+            tip: tip.unwrap_or_else(brain_storage::frames::Tip::empty),
+            coverage: if tip.is_some() {
+                coverage
+            } else {
+                "tip_unavailable"
+            },
+            strategy,
+            frames_opened: 0,
+            rows_scored: 0,
+            rows_dropped_dead: 0,
+            hits,
+            micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        });
     }
 
     /// The space's scan cost from the SPACES registry: live rows plus
@@ -970,6 +1058,8 @@ impl BrainSemanticRetriever {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
 
+        let trace_tip = super::read_trace::enabled()
+            .then(|| self.trace_tip(namespace_id, filters.space_ids[0]));
         let store = self.store(namespace_id)?;
         let rtxn = store
             .read_txn()
@@ -1226,6 +1316,25 @@ impl BrainSemanticRetriever {
         });
         hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
+        if let Some(tip) = trace_tip {
+            let coverage =
+                tip.map(|tip| super::scan_plan::coverage(tip, brain_storage::frames::Tip::empty()));
+            super::read_trace::record_space(super::read_trace::SpaceRead {
+                space: space_bytes,
+                tip: tip.unwrap_or_else(brain_storage::frames::Tip::empty),
+                coverage: coverage
+                    .as_ref()
+                    .map_or("tip_unavailable", super::read_trace::coverage_name),
+                strategy: super::read_trace::strategy_name(super::scan_plan::Strategy::ExactScan {
+                    frames: tip.map_or(0, |tip| tip.frames),
+                }),
+                frames_opened: frame_report.frames_opened,
+                rows_scored: frame_report.rows_scored,
+                rows_dropped_dead: frame_report.rows_dropped_dead,
+                hits: direct.len() as u64,
+                micros: u64::try_from(scan_micros).unwrap_or(u64::MAX),
+            });
+        }
 
         let hype_started = std::time::Instant::now();
         self.apply_hype_union(&mut direct, vector, config, filters, &memories_t);

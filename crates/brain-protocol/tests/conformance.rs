@@ -1744,6 +1744,7 @@ fn corpus() -> Vec<Case> {
             }),
             total_latency_ms: 4.75,
             fusion: None,
+            space_reads: Vec::new(),
             assembly: RecallTraceAssembly {
                 graph_only_demoted: vec![mid()],
                 statement_sourced: vec![RecallTraceStatementSource {

@@ -1450,6 +1450,9 @@ impl RecallResponseFrame {
 pub struct RecallTrace {
     /// One entry per retriever lane the plan invoked, in plan order.
     pub retrievers: Vec<RecallTraceRetriever>,
+    /// Semantic read work, one entry per space in first-read order.
+    #[serde(default)]
+    pub space_reads: Vec<RecallTraceSpaceRead>,
     /// Survivor counts after each filter-chain step.
     pub filter_chain: RecallTraceFilterChain,
     /// The post-fusion reorder report. Always `Some` on a traced recall,
@@ -1475,6 +1478,63 @@ pub struct RecallTrace {
     /// What the cue cost to turn into vectors before any lane ran. Always
     /// present on a traced recall.
     pub embed: RecallTraceEmbed,
+}
+
+/// What one space's semantic read did during RECALL.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceSpaceRead {
+    pub space: [u8; 16],
+    /// Published frame counts when the space read began; absent if unavailable.
+    pub tip: Option<RecallTraceSpaceTip>,
+    pub coverage: RecallTraceCoverage,
+    pub strategy: RecallTraceReadStrategy,
+    /// Frame-scan counters are absent for graph walks without a scan report.
+    pub frames_opened: Option<u64>,
+    pub rows_scored: Option<u64>,
+    pub rows_dropped_dead: Option<u64>,
+    /// Hits across this space's reads, including repeated retrieval passes.
+    pub hits: u64,
+    /// Shared graph walks charge their elapsed time to every participating
+    /// space; these latencies must not be summed across those spaces.
+    pub latency_micros: u64,
+}
+
+/// Published counts in the space's active vector segment.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceSpaceTip {
+    pub frames: u64,
+    pub rows: u64,
+}
+
+/// Resident coverage proved for a space read.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceCoverage {
+    Empty = 0,
+    Covered = 1,
+    Behind = 2,
+    Diverged = 3,
+    /// No coverage proof was available, or the peer reports an unfamiliar value.
+    #[serde(other)]
+    Unknown = 255,
+}
+
+/// The search used to read a space.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceReadStrategy {
+    Rescore = 0,
+    CodesThenRescore = 1,
+    ResidentHnsw = 2,
+    SharedHnsw = 3,
+    /// Repeated reads of this space used different strategies.
+    Mixed = 4,
+    #[serde(other)]
+    Unknown = 255,
 }
 
 /// The cue's embed stage in a traced RECALL.
@@ -2509,6 +2569,39 @@ mod memory_list_tests {
 #[cfg(test)]
 mod serde_smoke {
     use super::*;
+
+    #[test]
+    fn recall_space_read_round_trips_through_the_wire_codec() {
+        use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let read = RecallTraceSpaceRead {
+            space: [7; 16],
+            tip: Some(RecallTraceSpaceTip {
+                frames: 2,
+                rows: 300,
+            }),
+            coverage: RecallTraceCoverage::Behind,
+            strategy: RecallTraceReadStrategy::Rescore,
+            frames_opened: Some(2),
+            rows_scored: Some(298),
+            rows_dropped_dead: Some(2),
+            hits: 3,
+            latency_micros: 80,
+        };
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceSpaceRead>(&to_cbor_bytes(&read)).unwrap(),
+            read
+        );
+        assert_eq!(to_cbor_bytes(&RecallTraceCoverage::Behind), vec![2]);
+        assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).unwrap(),
+            RecallTraceCoverage::Unknown
+        );
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).unwrap(),
+            RecallTraceReadStrategy::Unknown
+        );
+    }
 
     /// An older server can omit the edge view entirely, and a newer client
     /// must still receive the memory and artifact rather than lose the whole

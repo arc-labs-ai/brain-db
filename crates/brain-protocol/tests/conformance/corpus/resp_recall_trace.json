@@ -27,6 +27,7 @@
         "candidates": []
       }
     ],
+    "space_reads": [],
     "filter_chain": {
       "before": 12,
       "after_type": 12,
