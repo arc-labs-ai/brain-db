@@ -35,7 +35,13 @@ host-independent modules compile: `config`, `bootstrap`, `machine`, and
   subscribe streams, and the connection gate.
 - `shard/` — Glommio shard executor, adapters, LLM setup, and tantivy recovery.
 - `admin/` — admin HTTP router and handlers (on `brain-http`).
-- `bootstrap/` — process startup: logging, tracing, TLS, graceful shutdown.
+- `bootstrap/` — process startup: logging, tracing, TLS, signals, graceful
+  shutdown.
+  - `signals` — SIGINT and SIGTERM are handled from the moment the runtime
+    exists. A signal logs `shutdown requested` with the signal and the boot
+    phase. A signal during boot stops it at the next phase boundary and drains
+    the shards already spawned. It exits 0 once the drain completes, and
+    non-zero when a shard misses its drain budget.
 - `config/` — TOML config schema and loading.
 - `metrics/` — counters, gauges, histograms, and exposition.
 - `llm/` — summarizer factory plus the two feature-gated adapters the
