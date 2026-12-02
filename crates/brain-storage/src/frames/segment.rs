@@ -59,12 +59,15 @@ pub enum SegmentError {
         found: u64,
         recorded: u64,
     },
+    #[error("segment {} was opened for reading only", path.display())]
+    ReadOnly { path: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppendState {
     Ready,
     RecoveryRequired,
+    ReadOnly,
 }
 
 /// One append-only `.vec` file in one space.
@@ -151,6 +154,55 @@ impl VectorSegment {
         })
     }
 
+    /// Open an existing segment without creating, writing, or syncing any bytes.
+    ///
+    /// Missing files are I/O errors. Empty files, incomplete headers or tails,
+    /// and headers naming another space, sequence, or vector layout are refused.
+    /// The returned handle refuses appends.
+    pub fn open_read_only(
+        paths: &SpacePaths,
+        space: SpaceId,
+        sequence: u64,
+    ) -> Result<Self, SegmentError> {
+        let path = paths.vector_segment(sequence);
+        let mut file = File::open(&path)?;
+        let bytes_written = file.metadata()?.len();
+        if bytes_written < SEGMENT_HEADER_BYTES as u64 {
+            return Err(SegmentError::TornHeader {
+                found: bytes_written,
+                needed: SEGMENT_HEADER_BYTES,
+            });
+        }
+        let mut raw = [0; SEGMENT_HEADER_BYTES];
+        file.read_exact(&mut raw)?;
+        let header = SegmentHeader::from_bytes(&raw)?;
+        header.accept(*space.0.as_bytes())?;
+        if header.sequence != sequence {
+            return Err(SegmentError::ForeignSequence {
+                expected: sequence,
+                found: header.sequence,
+            });
+        }
+        let length = addressable_length(bytes_written)?;
+        let mut offset = SEGMENT_HEADER_BYTES;
+        let mut frames = 0u64;
+        while offset < length {
+            let frame = read_header(&mut file, offset, length)?;
+            frames = frames
+                .checked_add(1)
+                .ok_or(SegmentError::FrameCountOverflow { frames })?;
+            offset = frame.next;
+        }
+        Ok(Self {
+            file,
+            path,
+            header,
+            bytes_written,
+            frames,
+            append_state: AppendState::ReadOnly,
+        })
+    }
+
     /// Append one sealed frame in arrival order and return its byte offset.
     ///
     /// `fsync` completes before success is returned: the returned offset names
@@ -170,6 +222,11 @@ impl VectorSegment {
         sealed: &[u8],
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<u64, SegmentError> {
+        if self.append_state == AppendState::ReadOnly {
+            return Err(SegmentError::ReadOnly {
+                path: self.path.clone(),
+            });
+        }
         if self.append_state == AppendState::RecoveryRequired {
             return Err(SegmentError::RecoveryRequired {
                 path: self.path.clone(),
@@ -477,6 +534,89 @@ mod tests {
             .unwrap();
         file.write_all(&header.to_bytes()).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn read_only_open_refuses_absent_segments_without_creating_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SPACE, 7),
+            Err(SegmentError::Io(error)) if error.kind() == io::ErrorKind::NotFound,
+        ));
+        assert!(!paths.root().exists());
+
+        fs::create_dir_all(paths.vectors()).unwrap();
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SPACE, 7),
+            Err(SegmentError::Io(error)) if error.kind() == io::ErrorKind::NotFound,
+        ));
+        assert!(!paths.vector_segment(7).exists());
+    }
+
+    #[test]
+    fn read_only_open_reads_frames_and_refuses_appends_without_changing_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut writer = VectorSegment::open(&paths, SPACE, 7).unwrap();
+        let offset = writer
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"sealed")
+            .unwrap();
+        drop(writer);
+        let bytes = fs::read(paths.vector_segment(7)).unwrap();
+        let mut reader = VectorSegment::open_read_only(&paths, SPACE, 7).unwrap();
+        assert_eq!(reader.frame_count(), 1);
+        assert_eq!(reader.bytes(), bytes.len() as u64);
+        assert_eq!(reader.header().sequence, 7);
+        assert_eq!(reader.frame_index_at(offset).unwrap(), 0);
+        assert_eq!(
+            reader.read_at(offset).unwrap(),
+            ([1; FRAME_NONCE_BYTES], b"sealed".to_vec()),
+        );
+        assert!(matches!(
+            reader.append_sealed(&[2; FRAME_NONCE_BYTES], b"unwanted"),
+            Err(SegmentError::ReadOnly { .. }),
+        ));
+        assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn read_only_open_refuses_empty_files_foreign_headers_and_incomplete_tails() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        fs::create_dir_all(paths.vectors()).unwrap();
+        fs::write(paths.vector_segment(7), b"").unwrap();
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SPACE, 7),
+            Err(SegmentError::TornHeader { found: 0, .. }),
+        ));
+        assert!(fs::read(paths.vector_segment(7)).unwrap().is_empty());
+
+        let mut writer = VectorSegment::open(&paths, SPACE, 7).unwrap();
+        writer
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"sealed")
+            .unwrap();
+        drop(writer);
+        fs::copy(paths.vector_segment(7), paths.vector_segment(8)).unwrap();
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SPACE, 8),
+            Err(SegmentError::ForeignSequence {
+                expected: 8,
+                found: 7,
+            }),
+        ));
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SpaceId::from([9; 16]), 7),
+            Err(SegmentError::Format(_)),
+        ));
+        let mut bytes = fs::read(paths.vector_segment(7)).unwrap();
+        bytes.pop();
+        fs::write(paths.vector_segment(7), &bytes).unwrap();
+        assert!(matches!(
+            VectorSegment::open_read_only(&paths, SPACE, 7),
+            Err(SegmentError::Frame(FrameError::FramingTruncated { .. })),
+        ));
+        assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), bytes);
     }
 
     #[test]

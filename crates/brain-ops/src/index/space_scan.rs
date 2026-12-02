@@ -1,22 +1,21 @@
-//! Exact space scoring and shortlist rescoring from subject-sealed frames.
+//! Score caller-selected rows from frames opened under explicit sealing identities.
 //!
-//! Frame sources own key access and supply a stable space snapshot for one
-//! scan. Returned row identities come from the authenticated frame body.
+//! Pointers determine coverage. Returned row identities come from the authenticated
+//! frame body; storage errors fail the scan and typed key refusals reduce coverage.
+
+use std::collections::BTreeMap;
 
 use brain_core::VECTOR_DIM;
-use brain_metadata::tables::vector_pointer::{group_by_frame, VectorPointer};
+use brain_metadata::frame_crypto::FrameCryptoError;
+use brain_metadata::tables::vector_pointer::{group_by_frame, SealedUnder, VectorPointer};
+use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{row_ids, FrameError, BODY_PREFIX_BYTES, ROW_ID_BYTES, VECTOR_BYTES};
 
 use super::semantic_retriever::cosine_prenorm;
 
-/// A failed frame read, invalid body, or absent shortlisted row address.
+/// A failed frame read, invalid body, or inconsistent row placement or key.
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
-    #[error("cannot enumerate the space's frames: {source}")]
-    EnumerateFrames {
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
     #[error("cannot open frame in segment {segment} at offset {frame_offset}: {source}")]
     OpenFrame {
         segment: u64,
@@ -41,24 +40,29 @@ pub enum ScanError {
         row_index: u16,
         rows: usize,
     },
+    #[error("memory {memory_id} has a {sealed_under:?} pointer but frame key {key:?}")]
+    PointerKeyMismatch {
+        memory_id: u128,
+        sealed_under: SealedUnder,
+        key: FrameKey,
+    },
+    #[error(
+        "frame in segment {segment} at offset {frame_offset} names conflicting \
+         keys {expected:?} and {found:?}"
+    )]
+    ConflictingFrameKeys {
+        segment: u64,
+        frame_offset: u64,
+        expected: FrameKey,
+        found: FrameKey,
+    },
 }
 
-/// Opens a space's sealed frames. The implementor holds the keys; this lane
-/// never sees them. Enumeration and opens must describe the same snapshot.
-pub trait FrameSource {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// The authenticated plaintext body at `(segment, frame_offset)`.
-    fn open_frame(&self, segment: u64, frame_offset: u64) -> Result<Vec<u8>, Self::Error>;
-
-    /// Whether an open failed because the frame's key refuses access.
-    /// Unclassified errors remain scan failures, including I/O and corruption.
-    fn is_key_refusal(&self, _error: &Self::Error) -> bool {
-        false
-    }
-
-    /// Every frame in the space, once each, in append order.
-    fn frames(&self) -> Result<Vec<(u64, u64)>, Self::Error>;
+/// Authentication either yields a body or a typed refusal; read errors stay errors.
+#[derive(Debug)]
+pub enum FrameRead {
+    Opened(Vec<u8>),
+    Refused(FrameCryptoError),
 }
 
 /// Rows removed by FORGET or erasure can remain in frames until compaction.
@@ -78,73 +82,67 @@ pub struct ScanReport {
     pub rows_dropped_dead: u64,
 }
 
-/// Score a space exactly with the live lane's cosine, by reading its frames.
+/// Rescore caller-selected rows with the live lane's cosine, opening each frame once.
 ///
-/// Returns live hits at or above `threshold`, highest first, truncated to
-/// `top_k`. Equal scores break on ascending row id, including signed zero.
-/// NaN scores never qualify. Zero magnitudes and norm products at or below
-/// `f32::EPSILON` score zero, as in the live lane. All frames are scored even
-/// when `top_k` is zero.
-pub fn exact_scan<S: FrameSource, L: Liveness>(
-    source: &S,
+/// Each tuple supplies a memory id, its stored placement, and its sealing identity.
+/// Key variants must match pointers, and all requests for one frame must name the
+/// same key. These checks finish before any frame is opened. The opener receives
+/// that key and must authenticate the body before returning it.
+///
+/// Only requested rows are scored. Returned ids come from the sealed body.
+/// Repeated pointers retain every occurrence. Live hits at or above `threshold`
+/// rank highest first, truncated to `top_k`; equal scores, including signed zero,
+/// break on ascending row id. NaN scores never qualify. Zero magnitudes and norm
+/// products at or below `f32::EPSILON` score zero, as in the live lane. Every
+/// requested occurrence in an openable frame is scored even when `top_k` is zero.
+pub fn rescore<F, L: Liveness>(
+    mut open_frame: F,
     liveness: &L,
+    pointers: &[(u128, VectorPointer, FrameKey)],
     query: &[f32; VECTOR_DIM],
     threshold: f32,
     top_k: usize,
-) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError> {
-    let mut report = ScanReport::default();
-    let mut hits = Vec::new();
-    let query_norm = l2_norm(query);
-    let frames = source
-        .frames()
-        .map_err(|source| ScanError::EnumerateFrames {
-            source: Box::new(source),
-        })?;
-    for (segment, frame_offset) in frames {
-        let Some(body) = open_frame(source, segment, frame_offset, &mut report)? else {
-            continue;
-        };
-        let frame = ScoringFrame::parse(&body).map_err(|source| ScanError::FrameBody {
-            segment,
-            frame_offset,
-            source,
-        })?;
-        for row_index in 0..frame.row_ids.len() {
-            let (row_id, score) = frame
-                .score(row_index, query, query_norm)
-                .expect("validated frame contains every enumerated row");
-            report.rows_scored = report.rows_scored.saturating_add(1);
-            if !liveness.is_live(row_id) {
-                report.rows_dropped_dead = report.rows_dropped_dead.saturating_add(1);
-            } else if score >= threshold {
-                hits.push((row_id, score));
+) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError>
+where
+    F: FnMut(u64, u64, FrameKey) -> Result<FrameRead, ScanError>,
+{
+    let mut keys = BTreeMap::new();
+    let mut placements = Vec::with_capacity(pointers.len());
+    for &(memory_id, pointer, key) in pointers {
+        if (pointer.sealed_under == SealedUnder::Subject) != key.subject.is_some() {
+            return Err(ScanError::PointerKeyMismatch {
+                memory_id,
+                sealed_under: pointer.sealed_under,
+                key,
+            });
+        }
+        let address = (pointer.segment, pointer.frame_offset);
+        if let Some(expected) = keys.insert(address, key) {
+            if expected != key {
+                return Err(ScanError::ConflictingFrameKeys {
+                    segment: pointer.segment,
+                    frame_offset: pointer.frame_offset,
+                    expected,
+                    found: key,
+                });
             }
         }
+        placements.push((memory_id, pointer));
     }
-    Ok((rank(hits, top_k), report))
-}
-
-/// Rescore a shortlist with the live lane's cosine, opening each needed frame once.
-///
-/// Only requested rows are scored. Memory ids group pointers; returned row
-/// ids come from the sealed body. Repeated pointers retain every requested
-/// occurrence. Live hits at or above `threshold` use the same ordering as
-/// [`exact_scan`]. NaN scores never qualify. All requested occurrences are
-/// scored even when `top_k` is zero.
-pub fn rescore<S: FrameSource, L: Liveness>(
-    source: &S,
-    liveness: &L,
-    pointers: &[(u128, VectorPointer)],
-    query: &[f32; VECTOR_DIM],
-    threshold: f32,
-    top_k: usize,
-) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError> {
     let mut report = ScanReport::default();
     let mut hits = Vec::new();
     let query_norm = l2_norm(query);
-    for fetch in group_by_frame(pointers) {
-        let Some(body) = open_frame(source, fetch.segment, fetch.frame_offset, &mut report)? else {
-            continue;
+    for fetch in group_by_frame(&placements) {
+        let key = keys[&(fetch.segment, fetch.frame_offset)];
+        let body = match open_frame(fetch.segment, fetch.frame_offset, key)? {
+            FrameRead::Opened(body) => {
+                report.frames_opened = report.frames_opened.saturating_add(1);
+                body
+            }
+            FrameRead::Refused(_) => {
+                report.frames_refused = report.frames_refused.saturating_add(1);
+                continue;
+            }
         };
         let frame = ScoringFrame::parse(&body).map_err(|source| ScanError::FrameBody {
             segment: fetch.segment,
@@ -169,29 +167,6 @@ pub fn rescore<S: FrameSource, L: Liveness>(
         }
     }
     Ok((rank(hits, top_k), report))
-}
-
-fn open_frame<S: FrameSource>(
-    source: &S,
-    segment: u64,
-    frame_offset: u64,
-    report: &mut ScanReport,
-) -> Result<Option<Vec<u8>>, ScanError> {
-    match source.open_frame(segment, frame_offset) {
-        Ok(body) => {
-            report.frames_opened = report.frames_opened.saturating_add(1);
-            Ok(Some(body))
-        }
-        Err(error) if source.is_key_refusal(&error) => {
-            report.frames_refused = report.frames_refused.saturating_add(1);
-            Ok(None)
-        }
-        Err(source) => Err(ScanError::OpenFrame {
-            segment,
-            frame_offset,
-            source: Box::new(source),
-        }),
-    }
 }
 
 /// Validated row identities and bytes; only a scored vector is decoded onto the stack.
@@ -253,52 +228,18 @@ fn rank(mut hits: Vec<(u128, f32)>, top_k: usize) -> Vec<(u128, f32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use brain_metadata::tables::vector_pointer::SealedUnder;
-    use brain_storage::frames::{body_bytes, encode_body};
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
-    #[derive(Default)]
-    struct MemoryFrames {
-        bodies: BTreeMap<(u64, u64), Vec<u8>>,
-        append_order: Vec<(u64, u64)>,
-        opened: RefCell<Vec<(u64, u64)>>,
-        refused: BTreeSet<(u64, u64)>,
-    }
+    use brain_core::{SpaceId, SubjectId};
+    use brain_storage::frames::{body_bytes, encode_body};
 
-    impl MemoryFrames {
-        fn append(&mut self, segment: u64, offset: u64, rows: &[(u128, [f32; VECTOR_DIM])]) {
-            self.append_order.push((segment, offset));
-            assert!(self
-                .bodies
-                .insert((segment, offset), encode_body(rows).unwrap())
-                .is_none());
-        }
-    }
+    use super::*;
 
-    impl FrameSource for MemoryFrames {
-        type Error = std::io::Error;
-
-        fn open_frame(&self, segment: u64, frame_offset: u64) -> Result<Vec<u8>, Self::Error> {
-            self.opened.borrow_mut().push((segment, frame_offset));
-            if self.refused.contains(&(segment, frame_offset)) {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            self.bodies
-                .get(&(segment, frame_offset))
-                .cloned()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-        }
-
-        fn is_key_refusal(&self, error: &Self::Error) -> bool {
-            error.kind() == std::io::ErrorKind::PermissionDenied
-        }
-
-        fn frames(&self) -> Result<Vec<(u64, u64)>, Self::Error> {
-            Ok(self.append_order.clone())
-        }
-    }
+    const KEY: FrameKey = FrameKey {
+        space: SpaceId(uuid::Uuid::from_bytes([1; 16])),
+        subject: Some(SubjectId::from_bytes([2; 16])),
+    };
 
     #[derive(Default)]
     struct LiveRows {
@@ -320,58 +261,21 @@ mod tests {
         vector
     }
 
-    fn pointer(segment: u64, frame_offset: u64, row_index: u16) -> VectorPointer {
-        VectorPointer::new(segment, frame_offset, row_index, SealedUnder::Subject).unwrap()
-    }
-
-    fn three_frames() -> MemoryFrames {
-        let mut source = MemoryFrames::default();
-        source.append(
-            0,
-            0,
-            &[
-                (1, vector(1.0, 2.0)),
-                (2, vector(2.0, 3.0)),
-                (3, vector(3.0, 4.0)),
-                (4, vector(4.0, 5.0)),
-            ],
-        );
-        source.append(
-            0,
-            20_000,
-            &[
-                (5, vector(5.0, 6.0)),
-                (6, vector(6.0, 7.0)),
-                (7, vector(7.0, 8.0)),
-                (8, vector(8.0, 9.0)),
-            ],
-        );
-        source.append(
-            1,
-            0,
-            &[
-                (9, vector(9.0, 10.0)),
-                (10, vector(10.0, 11.0)),
-                (11, vector(11.0, 12.0)),
-                (12, vector(12.0, 13.0)),
-            ],
-        );
-        source
-    }
-
-    fn expected_hits(query: &[f32; VECTOR_DIM], ids: &[u128]) -> Vec<(u128, f32)> {
-        ids.iter()
-            .map(|&id| {
-                let stored = vector(id as f32, id as f32 + 1.0);
-                (id, cosine_prenorm(query, l2_norm(query), &stored))
-            })
-            .collect()
+    fn request(
+        memory_id: u128,
+        segment: u64,
+        offset: u64,
+        row: u16,
+    ) -> (u128, VectorPointer, FrameKey) {
+        (
+            memory_id,
+            VectorPointer::new(segment, offset, row, SealedUnder::Subject).unwrap(),
+            KEY,
+        )
     }
 
     #[test]
-    fn both_lanes_match_live_cosine_for_non_unit_and_degenerate_vectors() {
-        let mut source = MemoryFrames::default();
-        let query = vector(3.0, 4.0);
+    fn scoring_matches_live_cosine_for_non_unit_dense_and_degenerate_vectors() {
         let rows = [
             (1, vector(30.0, 0.0)),
             (2, vector(0.3, 0.4)),
@@ -380,375 +284,197 @@ mod tests {
             (5, [1.0; VECTOR_DIM]),
             (6, vector(1e-10, 0.0)),
         ];
-        source.append(0, 0, &rows);
+        let body = encode_body(&rows).unwrap();
         let pointers: Vec<_> = (0..rows.len())
-            .map(|row| (u128::MAX, pointer(0, 0, row as u16)))
+            .map(|row| request(u128::MAX, 7, 123, row as u16))
             .collect();
-        // Absolute 1e-6 allows f32 norm-reduction rounding against a f64 norm.
-        // It is far below the 0.4 cosine gap that reverses the raw-dot ranking.
-        const TOLERANCE: f32 = 1e-6;
+        let query = vector(3.0, 4.0);
         let dense_query = std::array::from_fn(|lane| (lane as f32 % 19.0 - 9.0) * 0.07);
         for cue in [query, dense_query, [0.0; VECTOR_DIM]] {
+            let (hits, report) = rescore(
+                |segment, offset, key| {
+                    assert_eq!((segment, offset, key), (7, 123, KEY));
+                    Ok(FrameRead::Opened(body.clone()))
+                },
+                &LiveRows::default(),
+                &pointers,
+                &cue,
+                f32::NEG_INFINITY,
+                rows.len(),
+            )
+            .unwrap();
+            assert_eq!(hits.len(), rows.len());
+            assert_eq!(report.rows_scored, rows.len() as u64);
             let norm = cue
                 .iter()
                 .map(|&lane| f64::from(lane).powi(2))
                 .sum::<f64>()
-                .sqrt() as f32;
-            for result in [
-                exact_scan(&source, &LiveRows::default(), &cue, f32::NEG_INFINITY, 6),
-                rescore(
-                    &source,
-                    &LiveRows::default(),
-                    &pointers,
-                    &cue,
-                    f32::NEG_INFINITY,
-                    6,
-                ),
-            ] {
-                let (hits, report) = result.unwrap();
-                assert_eq!(hits.len(), rows.len());
-                assert_eq!(report.rows_scored, rows.len() as u64);
-                for &(id, score) in &hits {
-                    let stored = &rows.iter().find(|(row_id, _)| *row_id == id).unwrap().1;
-                    let live = cosine_prenorm(&cue, norm, stored);
-                    assert!(
-                        (score - live).abs() <= TOLERANCE,
-                        "row {id}: {score} vs {live}",
-                    );
-                }
-                if cue == query {
-                    assert_eq!(
-                        hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-                        vec![2, 1, 5, 4, 6, 3],
-                    );
-                    assert!((hits[0].1 - 1.0).abs() <= TOLERANCE);
-                    assert!((hits[1].1 - 0.6).abs() <= TOLERANCE);
-                }
+                .sqrt();
+            for &(id, score) in &hits {
+                let stored = &rows.iter().find(|(row_id, _)| *row_id == id).unwrap().1;
+                assert!((score - cosine_prenorm(&cue, norm as f32, stored)).abs() <= 1e-6);
+            }
+            if cue == query {
+                assert_eq!(
+                    hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    vec![2, 1, 5, 4, 6, 3],
+                );
             }
         }
     }
 
     #[test]
-    fn exact_scores_twelve_rows_and_reports_complete_coverage() {
-        let source = three_frames();
-        let liveness = LiveRows::default();
-        let query = vector(2.0, 3.0);
-        let (hits, report) = exact_scan(&source, &liveness, &query, f32::NEG_INFINITY, 12).unwrap();
-        assert_eq!(
-            hits,
-            expected_hits(&query, &[2, 3, 4, 5, 6, 1, 7, 8, 9, 10, 11, 12]),
-        );
+    fn requested_rows_and_duplicates_share_one_open_and_liveness_uses_sealed_ids() {
+        let body = encode_body(&[
+            (90, vector(4.0, 0.0)),
+            (8, vector(7.0, 0.0)),
+            (2, vector(1.0, 0.0)),
+            (1, vector(-1.0, 0.0)),
+        ])
+        .unwrap();
+        let pointers = [
+            request(700, 7, 123, 2),
+            request(701, 7, 123, 0),
+            request(702, 7, 123, 1),
+            request(703, 7, 123, 2),
+        ];
+        let liveness = LiveRows {
+            dead: BTreeSet::from([90]),
+            ..LiveRows::default()
+        };
+        let mut opens = 0;
+        let (hits, report) = rescore(
+            |_, _, _| {
+                opens += 1;
+                Ok(FrameRead::Opened(body.clone()))
+            },
+            &liveness,
+            &pointers,
+            &vector(1.0, 0.0),
+            1.0,
+            2,
+        )
+        .unwrap();
+        assert_eq!(opens, 1);
+        assert_eq!(hits, vec![(2, 1.0), (2, 1.0)]);
+        assert_eq!(*liveness.checked.borrow(), vec![90, 8, 2, 2]);
         assert_eq!(
             report,
             ScanReport {
-                frames_opened: 3,
+                frames_opened: 1,
                 frames_refused: 0,
-                rows_scored: 12,
-                rows_dropped_dead: 0,
+                rows_scored: 4,
+                rows_dropped_dead: 1,
             },
         );
-        assert_eq!(*source.opened.borrow(), source.append_order);
-        assert_eq!(*liveness.checked.borrow(), (1..=12).collect::<Vec<u128>>());
     }
 
     #[test]
-    fn scores_use_every_vector_lane() {
-        let mut source = MemoryFrames::default();
-        let mut stored = [1.0; VECTOR_DIM];
-        stored[VECTOR_DIM.saturating_sub(1)] = 3.0;
-        source.append(0, 0, &[(77, stored)]);
-        let query = [2.0; VECTOR_DIM];
-        let (hits, _) = exact_scan(&source, &LiveRows::default(), &query, 0.0, 1).unwrap();
-        let expected = 2052.0 / (l2_norm(&query) * l2_norm(&stored));
-        assert!((hits[0].1 - expected).abs() <= 1e-6);
-        assert_eq!(hits[0].0, 77);
-        let (rescored, report) = rescore(
-            &source,
-            &LiveRows::default(),
-            &[(u128::MAX, pointer(0, 0, 0))],
-            &query,
-            0.0,
-            1,
-        )
-        .unwrap();
-        assert_eq!(rescored, hits);
-        assert_eq!(report.rows_scored, 1);
-    }
-
-    #[test]
-    fn ties_break_on_ascending_row_id_across_frames() {
-        let mut source = MemoryFrames::default();
-        source.append(0, 0, &[(90, vector(4.0, 0.0)), (8, vector(7.0, 0.0))]);
-        source.append(1, 0, &[(2, vector(4.0, 0.0)), (1, vector(1.0, 0.0))]);
-        let (hits, _) =
-            exact_scan(&source, &LiveRows::default(), &vector(1.0, 0.0), 0.0, 4).unwrap();
-        assert_eq!(hits, vec![(1, 1.0), (2, 1.0), (8, 1.0), (90, 1.0)]);
-    }
-
-    #[test]
-    fn both_scan_lanes_rank_and_filter_full_width_row_ids() {
-        let first = 1u128;
-        let second = first | (1u128 << 64);
-        let mut source = MemoryFrames::default();
-        source.append(
-            0,
-            0,
-            &[
-                (second, vector(3.0, 4.0)),
-                (first, vector(3.0, 4.0)),
-                (u128::MAX, vector(9.0, 0.0)),
-            ],
-        );
+    fn frames_are_opened_in_pointer_order_and_refusals_do_not_stop_scoring() {
         let pointers = [
-            (second, pointer(0, 0, 0)),
-            (first, pointer(0, 0, 1)),
-            (u128::MAX, pointer(0, 0, 2)),
+            request(1, 2, 500, 0),
+            request(2, 0, 300, 0),
+            request(3, 0, 100, 0),
+            request(4, 0, 300, 1),
         ];
-        let query = vector(1.0, 0.0);
-        for dead in [None, Some(second)] {
-            let liveness = LiveRows {
-                dead: dead.into_iter().collect(),
-                ..LiveRows::default()
-            };
-            let expected = if dead.is_some() {
-                vec![(u128::MAX, 1.0), (first, 0.6)]
-            } else {
-                vec![(u128::MAX, 1.0), (first, 0.6), (second, 0.6)]
-            };
-            let (hits, report) = exact_scan(&source, &liveness, &query, 0.0, 3).unwrap();
-            assert_eq!(hits, expected);
-            assert_eq!((report.frames_opened, report.rows_scored), (1, 3));
-            assert_eq!(report.rows_dropped_dead, u64::from(dead.is_some()));
-            assert_eq!(*liveness.checked.borrow(), vec![second, first, u128::MAX]);
-
-            liveness.checked.borrow_mut().clear();
-            let (hits, report) = rescore(&source, &liveness, &pointers, &query, 0.0, 3).unwrap();
-            assert_eq!(hits, expected);
-            assert_eq!((report.frames_opened, report.rows_scored), (1, 3));
-            assert_eq!(report.rows_dropped_dead, u64::from(dead.is_some()));
-            assert_eq!(*liveness.checked.borrow(), vec![second, first, u128::MAX]);
-        }
-    }
-
-    #[test]
-    fn threshold_is_inclusive_and_truncation_keeps_the_highest_rows() {
-        let source = three_frames();
-        let query = vector(2.0, 3.0);
-        let threshold = expected_hits(&query, &[4])[0].1;
-        let (filtered, report) =
-            exact_scan(&source, &LiveRows::default(), &query, threshold, 12).unwrap();
-        assert_eq!(filtered, expected_hits(&query, &[2, 3, 4]));
-        assert_eq!(report.rows_scored, 12);
-        let pointers: Vec<_> = source
-            .append_order
-            .iter()
-            .flat_map(|&(segment, offset)| {
-                (0_u16..4).map(move |row_index| {
-                    (u128::from(row_index), pointer(segment, offset, row_index))
-                })
-            })
-            .collect();
-        let (rescored, report) = rescore(
-            &source,
-            &LiveRows::default(),
-            &pointers,
-            &query,
-            threshold,
-            12,
-        )
-        .unwrap();
-        assert_eq!(rescored, filtered);
-        assert_eq!(report.rows_scored, 12);
-        let (limited, _) = exact_scan(&source, &LiveRows::default(), &query, 0.0, 2).unwrap();
-        assert_eq!(limited, expected_hits(&query, &[2, 3]));
-    }
-
-    #[test]
-    fn dead_rows_are_counted_before_top_k_without_leaving_a_gap() {
-        let source = three_frames();
-        let liveness = LiveRows {
-            dead: BTreeSet::from([1, 12]),
-            ..LiveRows::default()
-        };
-        let (hits, report) = exact_scan(&source, &liveness, &vector(2.0, 3.0), 0.99, 2).unwrap();
-        assert_eq!(hits, expected_hits(&vector(2.0, 3.0), &[2, 3]));
-        assert_eq!(hits.len(), 2);
-        assert_eq!(report.rows_scored, 12);
-        assert_eq!(report.rows_dropped_dead, 2);
-        assert_eq!(*liveness.checked.borrow(), (1..=12).collect::<Vec<u128>>());
-    }
-
-    #[test]
-    fn four_shortlisted_rows_open_one_frame_instead_of_twelve() {
-        let mut source = MemoryFrames::default();
-        for segment in 0_u64..12 {
-            source.append(
-                segment,
-                0,
-                &[
-                    (
-                        u128::from(segment).saturating_mul(10).saturating_add(1),
-                        vector(1.0, 15.0_f32.sqrt()),
-                    ),
-                    (
-                        u128::from(segment).saturating_mul(10).saturating_add(2),
-                        vector(4.0, 0.0),
-                    ),
-                    (
-                        u128::from(segment).saturating_mul(10).saturating_add(3),
-                        vector(3.0, 7.0_f32.sqrt()),
-                    ),
-                    (
-                        u128::from(segment).saturating_mul(10).saturating_add(4),
-                        vector(2.0, 12.0_f32.sqrt()),
-                    ),
-                    (
-                        u128::from(segment).saturating_mul(10).saturating_add(5),
-                        vector(99.0, 0.0),
-                    ),
-                ],
-            );
-        }
-        let pointers = [
-            (u128::MAX, pointer(7, 0, 3)),
-            (10, pointer(7, 0, 0)),
-            (20, pointer(7, 0, 2)),
-            (30, pointer(7, 0, 1)),
-        ];
-        let query = vector(2.0, 0.0);
-        for (threshold, expected) in [
-            (
-                f32::NEG_INFINITY,
-                vec![(72, 1.0), (73, 0.75), (74, 0.5), (71, 0.25)],
-            ),
-            (0.5, vec![(72, 1.0), (73, 0.75), (74, 0.5)]),
-        ] {
-            source.opened.borrow_mut().clear();
-            let liveness = LiveRows::default();
-            let (hits, shortlist_report) =
-                rescore(&source, &liveness, &pointers, &query, threshold, 4).unwrap();
-            assert_eq!(hits, expected);
-            assert_eq!(shortlist_report.frames_opened, 1);
-            assert_eq!(shortlist_report.rows_scored, 4);
-            assert_eq!(shortlist_report.rows_dropped_dead, 0);
-            assert_eq!(*source.opened.borrow(), vec![(7, 0)]);
-            assert_eq!(*liveness.checked.borrow(), vec![71, 72, 73, 74]);
-
-            source.opened.borrow_mut().clear();
-            let (exact_hits, exact_report) =
-                exact_scan(&source, &LiveRows::default(), &query, threshold, usize::MAX).unwrap();
-            assert_eq!(exact_report.frames_opened, 12);
-            assert_eq!(exact_report.rows_scored, 60);
-            assert_eq!(*source.opened.borrow(), source.append_order);
-            assert_eq!(
-                exact_report.frames_opened,
-                shortlist_report.frames_opened.saturating_mul(12),
-            );
-            let from_same_frame: Vec<_> = exact_hits
-                .into_iter()
-                .filter(|(row_id, _)| (71..=74).contains(row_id))
-                .collect();
-            assert_eq!(hits, from_same_frame);
-        }
-    }
-
-    #[test]
-    fn rescore_checks_only_requested_rows_and_refills_after_erasure() {
-        let source = three_frames();
-        let liveness = LiveRows {
-            dead: BTreeSet::from([12]),
-            ..LiveRows::default()
-        };
-        let pointers = [
-            (1, pointer(1, 0, 3)),
-            (2, pointer(0, 0, 0)),
-            (3, pointer(1, 0, 1)),
-            (4, pointer(1, 0, 2)),
-        ];
+        let mut opened = Vec::new();
         let (hits, report) = rescore(
-            &source,
-            &liveness,
+            |segment, offset, _| {
+                opened.push((segment, offset));
+                if offset == 300 {
+                    Ok(FrameRead::Refused(FrameCryptoError::NoSubjectKey))
+                } else {
+                    Ok(FrameRead::Opened(
+                        encode_body(&[(u128::from(offset), vector(1.0, 0.0))]).unwrap(),
+                    ))
+                }
+            },
+            &LiveRows::default(),
             &pointers,
-            &vector(2.0, 3.0),
-            f32::NEG_INFINITY,
-            2,
+            &vector(1.0, 0.0),
+            0.0,
+            10,
         )
         .unwrap();
-        assert_eq!(hits, expected_hits(&vector(2.0, 3.0), &[1, 10]));
-        assert_eq!(hits.len(), 2);
+        assert_eq!(opened, vec![(0, 100), (0, 300), (2, 500)]);
+        assert_eq!(hits, vec![(100, 1.0), (500, 1.0)]);
         assert_eq!(report.frames_opened, 2);
-        assert_eq!(report.rows_scored, 4);
-        assert_eq!(report.rows_dropped_dead, 1);
-        assert_eq!(*source.opened.borrow(), vec![(0, 0), (1, 0)]);
-        assert_eq!(*liveness.checked.borrow(), vec![1, 10, 11, 12]);
-    }
-
-    #[test]
-    fn repeated_shortlist_occurrences_share_one_open() {
-        let source = three_frames();
-        let liveness = LiveRows::default();
-        let pointers = [(1, pointer(0, 0, 1)), (2, pointer(0, 0, 1))];
-        let (hits, report) = rescore(
-            &source,
-            &liveness,
-            &pointers,
-            &vector(2.0, 3.0),
-            f32::NEG_INFINITY,
-            2,
-        )
-        .unwrap();
-        assert_eq!(hits, expected_hits(&vector(2.0, 3.0), &[2, 2]));
-        assert_eq!(report.frames_opened, 1);
+        assert_eq!(report.frames_refused, 1);
         assert_eq!(report.rows_scored, 2);
-        assert_eq!(*liveness.checked.borrow(), vec![2, 2]);
     }
 
     #[test]
-    fn empty_space_and_empty_shortlist_open_nothing() {
-        let source = MemoryFrames::default();
-        let liveness = LiveRows::default();
+    fn empty_requests_open_nothing_and_all_refused_is_reported() {
         let query = vector(1.0, 0.0);
-        let expected = (Vec::new(), ScanReport::default());
         assert_eq!(
-            exact_scan(&source, &liveness, &query, 0.0, 10).unwrap(),
-            expected,
+            rescore(
+                |_, _, _| panic!("no frame requested"),
+                &LiveRows::default(),
+                &[],
+                &query,
+                0.0,
+                10,
+            )
+            .unwrap(),
+            (Vec::new(), ScanReport::default()),
         );
-        assert_eq!(
-            rescore(&source, &liveness, &[], &query, 0.0, 10).unwrap(),
-            expected,
-        );
-        assert!(source.opened.borrow().is_empty());
-        assert!(liveness.checked.borrow().is_empty());
-        let populated = three_frames();
-        assert_eq!(
-            rescore(&populated, &liveness, &[], &query, 0.0, 10).unwrap(),
-            expected,
-        );
-        assert!(populated.opened.borrow().is_empty());
-    }
-
-    #[test]
-    fn zero_top_k_still_accounts_for_scored_rows() {
-        let source = three_frames();
-        let query = vector(1.0, 0.0);
-        let (hits, report) = exact_scan(&source, &LiveRows::default(), &query, 0.0, 0).unwrap();
-        assert_eq!(hits, Vec::<(u128, f32)>::new());
-        assert_eq!((report.frames_opened, report.rows_scored), (3, 12));
         let (hits, report) = rescore(
-            &source,
+            |_, _, _| Ok(FrameRead::Refused(FrameCryptoError::NoSubjectKey)),
             &LiveRows::default(),
-            &[(1, pointer(0, 0, 0))],
+            &[request(1, 0, 100, 0), request(2, 0, 200, 0)],
             &query,
             0.0,
             0,
         )
         .unwrap();
-        assert_eq!(hits, Vec::<(u128, f32)>::new());
-        assert_eq!((report.frames_opened, report.rows_scored), (1, 1));
+        assert!(hits.is_empty());
+        assert_eq!(report.frames_refused, 2);
+        assert_eq!(report.frames_opened, 0);
+        assert_eq!(report.rows_scored, 0);
     }
 
     #[test]
-    fn malformed_bodies_name_the_frame_in_both_lanes() {
+    fn zero_top_k_still_scores_and_filters_nan_and_full_width_ids() {
+        let high_id = 1 | (1u128 << 64);
+        let body = encode_body(&[
+            (high_id, vector(1.0, 0.0)),
+            (1, vector(1.0, 0.0)),
+            (2, vector(f32::NAN, 0.0)),
+        ])
+        .unwrap();
+        let pointers = [
+            request(1, 0, 100, 0),
+            request(2, 0, 100, 1),
+            request(3, 0, 100, 2),
+        ];
+        for top_k in [0, 3] {
+            let liveness = LiveRows::default();
+            let (hits, report) = rescore(
+                |_, _, _| Ok(FrameRead::Opened(body.clone())),
+                &liveness,
+                &pointers,
+                &vector(1.0, 0.0),
+                f32::NEG_INFINITY,
+                top_k,
+            )
+            .unwrap();
+            let expected = if top_k == 0 {
+                vec![]
+            } else {
+                vec![(1, 1.0), (high_id, 1.0)]
+            };
+            assert_eq!(hits, expected);
+            assert_eq!(report.rows_scored, 3);
+            assert_eq!(*liveness.checked.borrow(), vec![high_id, 1, 2]);
+        }
+        assert_eq!(
+            rank(vec![(9, 0.0), (2, -0.0)], 2),
+            vec![(2, -0.0), (9, 0.0)],
+        );
+    }
+
+    #[test]
+    fn malformed_bodies_and_absent_rows_name_the_requested_frame() {
         for (body, expected) in [
             (vec![0], FrameError::NoHeader(1)),
             (
@@ -760,45 +486,35 @@ mod tests {
                 },
             ),
         ] {
-            let mut source = MemoryFrames::default();
-            source.append_order.push((9, 123));
-            source.bodies.insert((9, 123), body);
-            let query = vector(1.0, 0.0);
-            for result in [
-                exact_scan(&source, &LiveRows::default(), &query, 0.0, 10),
-                rescore(
-                    &source,
-                    &LiveRows::default(),
-                    &[(1, pointer(9, 123, 0))],
-                    &query,
-                    0.0,
-                    10,
-                ),
-            ] {
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains("segment 9 at offset 123"));
-                match error {
-                    ScanError::FrameBody {
-                        segment,
-                        frame_offset,
-                        source,
-                    } => {
-                        assert_eq!((segment, frame_offset), (9, 123));
-                        assert_eq!(source, expected);
-                    }
-                    other => panic!("expected a malformed frame, found {other:?}"),
+            let error = rescore(
+                |_, _, _| Ok(FrameRead::Opened(body.clone())),
+                &LiveRows::default(),
+                &[request(1, 9, 123, 0)],
+                &vector(1.0, 0.0),
+                0.0,
+                10,
+            )
+            .unwrap_err();
+            match error {
+                ScanError::FrameBody {
+                    segment,
+                    frame_offset,
+                    source,
+                } => {
+                    assert_eq!((segment, frame_offset), (9, 123));
+                    assert_eq!(source, expected);
                 }
+                other => panic!("expected invalid body, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn an_absent_shortlisted_row_is_refused_with_frame_and_row_counts() {
-        let source = three_frames();
         let error = rescore(
-            &source,
+            |_, _, _| {
+                Ok(FrameRead::Opened(
+                    encode_body(&[(1, vector(1.0, 0.0))]).unwrap(),
+                ))
+            },
             &LiveRows::default(),
-            &[(1, pointer(1, 0, 4))],
+            &[request(1, 9, 123, 1)],
             &vector(1.0, 0.0),
             0.0,
             1,
@@ -807,170 +523,44 @@ mod tests {
         assert!(matches!(
             error,
             ScanError::RowOutOfBounds {
-                segment: 1,
-                frame_offset: 0,
-                row_index: 4,
-                rows: 4,
-            }
+                segment: 9,
+                frame_offset: 123,
+                row_index: 1,
+                rows: 1,
+            },
         ));
     }
 
     #[test]
-    fn opening_a_missing_frame_names_its_address() {
-        let mut source = MemoryFrames::default();
-        source.append_order.push((99, 456));
-        let query = vector(1.0, 0.0);
-        for result in [
-            exact_scan(&source, &LiveRows::default(), &query, 0.0, 1),
-            rescore(
-                &source,
+    fn inconsistent_keys_are_rejected_before_opening_any_frame() {
+        let first = request(1, 0, 100, 0);
+        let mut second = request(2, 0, 100, 1);
+        second.2.subject = Some(SubjectId::from_bytes([3; 16]));
+        let error = rescore(
+            |_, _, _| panic!("conflicting frame keys cannot be opened"),
+            &LiveRows::default(),
+            &[first, second],
+            &vector(1.0, 0.0),
+            0.0,
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ScanError::ConflictingFrameKeys { .. }));
+        for (sealed_under, subject) in [
+            (SealedUnder::Subject, None),
+            (SealedUnder::Space, KEY.subject),
+        ] {
+            let pointer = VectorPointer::new(0, 100, 0, sealed_under).unwrap();
+            let error = rescore(
+                |_, _, _| panic!("pointer key variants must match"),
                 &LiveRows::default(),
-                &[(1, pointer(99, 456, 0))],
-                &query,
+                &[(1, pointer, FrameKey { subject, ..KEY })],
+                &vector(1.0, 0.0),
                 0.0,
                 1,
-            ),
-        ] {
-            match result.unwrap_err() {
-                ScanError::OpenFrame {
-                    segment,
-                    frame_offset,
-                    source,
-                } => {
-                    assert_eq!((segment, frame_offset), (99, 456));
-                    assert_eq!(
-                        source.downcast_ref::<std::io::Error>().unwrap().kind(),
-                        std::io::ErrorKind::NotFound,
-                    );
-                }
-                other => panic!("expected an unavailable frame, found {other:?}"),
-            }
+            )
+            .unwrap_err();
+            assert!(matches!(error, ScanError::PointerKeyMismatch { .. }));
         }
-    }
-
-    #[test]
-    fn refused_subject_frames_leave_other_subjects_searchable_in_both_lanes() {
-        let mut source = three_frames();
-        source.refused.insert((0, 20_000));
-        let query = vector(1.0, 0.0);
-        let pointers: Vec<_> = source
-            .append_order
-            .iter()
-            .flat_map(|&(segment, offset)| {
-                (0_u16..4).map(move |row| (u128::from(row), pointer(segment, offset, row)))
-            })
-            .collect();
-        for shortlist in [false, true] {
-            source.opened.borrow_mut().clear();
-            let liveness = LiveRows::default();
-            let (hits, report) = if shortlist {
-                rescore(&source, &liveness, &pointers, &query, 0.0, 12)
-            } else {
-                exact_scan(&source, &liveness, &query, 0.0, 12)
-            }
-            .unwrap();
-            assert_eq!(hits.len(), 8);
-            assert_eq!(
-                report,
-                ScanReport {
-                    frames_opened: 2,
-                    frames_refused: 1,
-                    rows_scored: 8,
-                    rows_dropped_dead: 0,
-                },
-            );
-            assert!(hits.iter().all(|(id, _)| !(5..=8).contains(id)));
-            assert_eq!(*liveness.checked.borrow(), vec![1, 2, 3, 4, 9, 10, 11, 12]);
-            assert_eq!(source.opened.borrow().len(), 3);
-        }
-    }
-
-    #[test]
-    fn all_frames_refused_is_distinct_from_an_empty_space() {
-        let mut source = three_frames();
-        source.refused.extend(source.append_order.iter().copied());
-        let query = vector(1.0, 0.0);
-        let pointers: Vec<_> = source
-            .append_order
-            .iter()
-            .map(|&(segment, offset)| (1, pointer(segment, offset, 0)))
-            .collect();
-        for result in [
-            exact_scan(&source, &LiveRows::default(), &query, 0.0, 0),
-            rescore(&source, &LiveRows::default(), &pointers, &query, 0.0, 0),
-        ] {
-            let (hits, report) = result.unwrap();
-            assert!(hits.is_empty());
-            assert_eq!(report.frames_refused, 3);
-            assert_eq!(report.frames_opened, 0);
-            assert_eq!(report.rows_scored, 0);
-        }
-    }
-
-    #[test]
-    fn enumeration_failure_preserves_the_source_error() {
-        struct UnavailableFrames;
-
-        impl FrameSource for UnavailableFrames {
-            type Error = std::io::Error;
-
-            fn open_frame(&self, _: u64, _: u64) -> Result<Vec<u8>, Self::Error> {
-                panic!("an unavailable frame list cannot open frames")
-            }
-
-            fn frames(&self) -> Result<Vec<(u64, u64)>, Self::Error> {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            }
-        }
-
-        let liveness = LiveRows::default();
-        let error =
-            exact_scan(&UnavailableFrames, &liveness, &vector(1.0, 0.0), 0.0, 1).unwrap_err();
-        match error {
-            ScanError::EnumerateFrames { source } => assert_eq!(
-                source.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::PermissionDenied,
-            ),
-            other => panic!("expected unavailable frame enumeration, found {other:?}"),
-        }
-        assert!(liveness.checked.borrow().is_empty());
-    }
-
-    #[test]
-    fn nan_scores_never_qualify_and_signed_zero_scores_tie_by_row_id() {
-        let mut source = MemoryFrames::default();
-        source.append(
-            0,
-            0,
-            &[
-                (9, vector(0.0, 0.0)),
-                (2, vector(-0.0, 0.0)),
-                (1, vector(f32::NAN, 0.0)),
-            ],
-        );
-        let query = vector(1.0, 0.0);
-        let (hits, report) =
-            exact_scan(&source, &LiveRows::default(), &query, f32::NEG_INFINITY, 3).unwrap();
-        assert_eq!(hits, vec![(2, 0.0), (9, 0.0)]);
-        assert_eq!(report.rows_scored, 3);
-        let (rescored, report) = rescore(
-            &source,
-            &LiveRows::default(),
-            &[
-                (1, pointer(0, 0, 0)),
-                (2, pointer(0, 0, 1)),
-                (3, pointer(0, 0, 2)),
-            ],
-            &query,
-            f32::NEG_INFINITY,
-            3,
-        )
-        .unwrap();
-        assert_eq!(rescored, hits);
-        assert_eq!(report.rows_scored, 3);
-        assert_eq!(
-            rank(vec![(9, 0.0), (2, -0.0)], 2),
-            vec![(2, -0.0), (9, 0.0)],
-        );
     }
 }

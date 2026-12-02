@@ -3274,6 +3274,36 @@ struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
 }
 
+/// A namespace's replay store and the resolver for its spaces' frame paths.
+///
+/// ENCODE replay writes a synced one-row frame and commits its pointer with the
+/// memory row. All frame I/O is synchronous on the recovery caller, before the
+/// shard executor starts. Other records retain the metadata store's apply path.
+struct NamespaceRecoverySink {
+    store: SharedMetadataDb,
+    paths: brain_storage::NamespacePaths,
+}
+
+impl MetadataSink for NamespaceRecoverySink {
+    fn durable_lsn(&self) -> u64 {
+        MetadataSink::durable_lsn(self.store.as_ref())
+    }
+
+    fn apply(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        payload: &brain_storage::wal::payload::WalPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        match payload {
+            brain_storage::wal::payload::WalPayload::Encode(p) => self
+                .store
+                .apply_encode_with_frames(lsn, timestamp_ns, p, &self.paths.space(p.space_id)),
+            _ => self.store.apply(lsn, timestamp_ns, payload),
+        }
+    }
+}
+
 impl ShardRecoverySinks {
     fn new(stores: brain_planner::executor::context::NamespaceStores) -> Self {
         Self { stores }
@@ -3317,13 +3347,20 @@ impl RecoverySinks for ShardRecoverySinks {
         if !self.registered(namespace)? {
             return Err(SinkRouteError::UnknownNamespace(namespace.raw()));
         }
-        self.stores
-            .get(namespace)
-            .map(|store| store as Arc<dyn MetadataSink>)
-            .map_err(|error| SinkRouteError::StoreUnavailable {
+        let store =
+            self.stores
+                .get(namespace)
+                .map_err(|error| SinkRouteError::StoreUnavailable {
+                    namespace: namespace.raw(),
+                    reason: error.to_string(),
+                })?;
+        let paths = self.stores.namespace_paths(namespace).map_err(|error| {
+            SinkRouteError::StoreUnavailable {
                 namespace: namespace.raw(),
                 reason: error.to_string(),
-            })
+            }
+        })?;
+        Ok(Arc::new(NamespaceRecoverySink { store, paths }))
     }
 
     fn shard_sink(&self) -> Arc<dyn MetadataSink> {
@@ -7885,6 +7922,14 @@ mod tests {
 
     impl ReplayFixture {
         fn new() -> Self {
+            Self::with_key_sources(Arc::new(
+                brain_planner::executor::context::FixtureKeySources,
+            ))
+        }
+
+        fn with_key_sources(
+            keys: Arc<dyn brain_planner::executor::context::NamespaceKeySources>,
+        ) -> Self {
             let dir = TempDir::new().expect("tempdir");
             brain_storage::ensure_dirs(dir.path()).expect("shard dirs");
             let paths = brain_storage::ShardPaths::at(dir.path());
@@ -7894,9 +7939,7 @@ mod tests {
                 shard,
                 dir.path().to_path_buf(),
             )
-            .with_key_sources(Arc::new(
-                brain_planner::executor::context::FixtureKeySources,
-            ));
+            .with_key_sources(keys);
             Self {
                 _dir: dir,
                 paths,
@@ -8003,6 +8046,197 @@ mod tests {
             .get(&memory_id.to_be_bytes())
             .expect("memory lookup")
             .is_some()
+    }
+
+    fn replay_vector_encode(
+        namespace: brain_core::NamespaceId,
+        subject: Option<brain_metadata::tables::entity_mention::SubjectId>,
+        keys: &dyn brain_metadata::tables::entity_mention::SubjectDataKeys,
+    ) -> brain_storage::wal::payload::EncodePayload {
+        use brain_metadata::tables::memory::MemorySubject;
+        use brain_storage::wal::payload::WalPayload;
+
+        let WalPayload::Encode(mut p) = replay_encode_record(namespace, 0).typed_payload().unwrap()
+        else {
+            unreachable!("the fixture produces an ENCODE");
+        };
+        p.space_id = brain_core::SpaceId::from([3; 16]);
+        p.subject = subject.map(|subject| subject.to_bytes());
+        let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+            Some(keys),
+            brain_metadata::RowScope::new(namespace, p.space_id),
+            p.memory_id,
+            subject.map(|subject| MemorySubject::new(subject).unwrap()),
+            "hello",
+            &[0.25; VECTOR_DIM],
+        )
+        .unwrap();
+        p.sealed_text = sealed.sealed_text;
+        p.text_len = sealed.text_len;
+        p.sealed_vector = sealed.sealed_vector;
+        p.vector_dims = sealed.vector_dims;
+        p
+    }
+
+    #[test]
+    fn replay_encode_commits_a_matching_frame_pointer_and_does_not_append_twice() {
+        use brain_metadata::frame_crypto::FrameCrypto;
+        use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+        use brain_storage::frames::pipeline::open_frame;
+        use brain_storage::frames::segment::{read_tip, VectorSegment};
+        use brain_storage::frames::writer::FrameKey;
+        use brain_storage::wal::payload::WalPayload;
+        use brain_storage::wal::record::Lsn;
+
+        for subject in [None, Some(FIXTURE_SUBJECT)] {
+            let fixture = ReplayFixture::new();
+            let namespace = fixture.intern("acme");
+            let store = fixture.stores.get(namespace).unwrap();
+            let p = replay_vector_encode(namespace, subject, store.subject_keys().unwrap());
+            let payload = WalPayload::Encode(p.clone());
+            fixture.write_wal(vec![WalRecord::from_typed(Lsn(0), 0, 1, 0, &payload)]);
+
+            assert_eq!(fixture.replay().unwrap(), 1);
+            let paths = fixture
+                .stores
+                .namespace_paths(namespace)
+                .unwrap()
+                .space(p.space_id);
+            let rtxn = store.read_txn().unwrap();
+            let pointer = brain_metadata::memory_vector_pointer_get(&rtxn, p.memory_id)
+                .unwrap()
+                .expect("replayed vector pointer");
+            assert_eq!(
+                pointer.sealed_under,
+                if subject.is_some() {
+                    brain_metadata::SealedUnder::Subject
+                } else {
+                    brain_metadata::SealedUnder::Space
+                },
+            );
+            let segment = VectorSegment::open(&paths, p.space_id, pointer.segment).unwrap();
+            let crypto = FrameCrypto::new(
+                brain_metadata::RowScope::new(namespace, p.space_id),
+                store.subject_keys().unwrap(),
+            );
+            let body = open_frame(
+                &segment,
+                &crypto,
+                FrameKey {
+                    space: p.space_id,
+                    subject,
+                },
+                pointer.frame_offset,
+                "memory_embedding",
+            )
+            .unwrap();
+            let rows = brain_storage::frames::decode_body(&body).unwrap();
+            let by_id = brain_ops::memory_artifact::get_artifact_vector(
+                &rtxn,
+                store.subject_keys(),
+                p.memory_id.to_be_bytes(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(by_id, [0.25; VECTOR_DIM]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[usize::from(pointer.row_index())],
+                (p.memory_id.raw(), by_id),
+            );
+            drop(rtxn);
+
+            let tip = brain_storage::frames::Tip { frames: 1, rows: 1 };
+            assert_eq!(read_tip(&paths).unwrap(), tip);
+            fixture.replay().unwrap();
+            // An existing memory row suppresses frame publication at the sink.
+            ShardRecoverySinks::new(fixture.stores.clone())
+                .namespace_sink(namespace)
+                .unwrap()
+                .apply(1, 1, &payload)
+                .unwrap();
+            assert_eq!(read_tip(&paths).unwrap(), tip);
+            assert_eq!(
+                brain_metadata::memory_vector_pointer_get(&store.read_txn().unwrap(), p.memory_id)
+                    .unwrap(),
+                Some(pointer),
+            );
+        }
+    }
+
+    #[test]
+    fn replay_skips_a_destroyed_keys_frame_and_keeps_the_row_and_sealed_vector() {
+        use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+        use brain_metadata::tables::memory_vector::MEMORY_VECTORS_TABLE;
+        use brain_planner::executor::context::{
+            NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+        };
+        use brain_storage::wal::payload::WalPayload;
+        use brain_storage::wal::record::Lsn;
+
+        struct DestroyedKeySources {
+            entity: Arc<brain_metadata::tables::entity_mention::InMemoryEntityKeys>,
+        }
+
+        impl NamespaceKeySources for DestroyedKeySources {
+            fn key_sources(
+                &self,
+                _namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                Ok(NamespaceKeys {
+                    entity: self.entity.clone(),
+                    space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+                })
+            }
+        }
+
+        for subject in [Some(FIXTURE_SUBJECT), None] {
+            let mut keys = fixture_entity_keys();
+            let p = replay_vector_encode(brain_core::NamespaceId::from(1), subject, &keys);
+            if subject.is_some() {
+                assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+            } else {
+                keys.destroy_space();
+            }
+            let fixture = ReplayFixture::with_key_sources(Arc::new(DestroyedKeySources {
+                entity: Arc::new(keys),
+            }));
+            assert_eq!(fixture.intern("acme"), p.namespace_id);
+            fixture.write_wal(vec![WalRecord::from_typed(
+                Lsn(0),
+                0,
+                1,
+                0,
+                &WalPayload::Encode(p.clone()),
+            )]);
+
+            assert_eq!(fixture.replay().unwrap(), 1);
+            let store = fixture.stores.get(p.namespace_id).unwrap();
+            assert!(holds_memory(&store, p.memory_id));
+            let rtxn = store.read_txn().unwrap();
+            let stored = rtxn
+                .open_table(MEMORY_VECTORS_TABLE)
+                .unwrap()
+                .get(&p.memory_id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            assert_eq!(
+                stored,
+                brain_metadata::recovery::memory::decode_sealed_payload(&p.sealed_vector).unwrap(),
+            );
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, p.memory_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let paths = fixture
+                .stores
+                .namespace_paths(p.namespace_id)
+                .unwrap()
+                .space(p.space_id);
+            assert!(!paths.vectors().exists());
+        }
     }
 
     /// A replayed record lands in the store a tenant read consults.
