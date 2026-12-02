@@ -1383,9 +1383,14 @@ mod tests {
         assert_eq!(reopened.segment.frame_count(), 3);
         let frames = reopened.segment.read_all().unwrap();
         assert_eq!(frames.len(), 3);
-        assert_eq!(frames[2].0, published_end);
+        assert_eq!(frames[2].offset, published_end);
         let mut rows = Vec::new();
-        for (_, nonce, body) in frames {
+        for super::super::segment::SegmentFrame {
+            nonce,
+            sealed: body,
+            ..
+        } in frames
+        {
             assert_eq!(nonce, NONCE);
             rows.extend(decode_body(&body).unwrap());
         }
@@ -1492,7 +1497,12 @@ mod tests {
         let mut rows = Vec::new();
         for sequence in [0, 9_999_999_999, 10_000_000_000] {
             let segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
-            for (_, nonce, body) in segment.read_all().unwrap() {
+            for super::super::segment::SegmentFrame {
+                nonce,
+                sealed: body,
+                ..
+            } in segment.read_all().unwrap()
+            {
                 assert_eq!(nonce, NONCE);
                 rows.extend(decode_body(&body).unwrap());
             }

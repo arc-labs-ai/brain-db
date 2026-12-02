@@ -17,14 +17,22 @@ use crate::layout::SpacePaths;
 
 const FRAME_HEADER_BYTES: usize = FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES);
 
-/// One appended frame as `(byte offset, nonce, sealed bytes including the tag)`.
-pub type SegmentFrame = (u64, [u8; FRAME_NONCE_BYTES], Vec<u8>);
+/// One appended frame and its position within the segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentFrame {
+    pub frame_index: u64,
+    pub offset: u64,
+    pub nonce: [u8; FRAME_NONCE_BYTES],
+    pub sealed: Vec<u8>,
+}
 
 /// A refused segment operation or tip publication.
 #[derive(Debug, thiserror::Error)]
 pub enum SegmentError {
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("segment {} already exists", path.display())]
+    AlreadyExists { path: PathBuf },
     #[error(transparent)]
     Frame(#[from] FrameError),
     #[error(transparent)]
@@ -88,6 +96,70 @@ pub struct VectorSegment {
 }
 
 impl VectorSegment {
+    /// Create a new, empty segment, refusing an existing sequence without changes.
+    ///
+    /// The header and directory entry are synced before success is returned.
+    /// A failed creation may leave a file that subsequent attempts must refuse.
+    pub fn create_exclusive(
+        paths: &SpacePaths,
+        space: SpaceId,
+        sequence: u64,
+    ) -> Result<Self, SegmentError> {
+        ensure_durable_directory(&paths.vectors())?;
+        let path = paths.vector_segment(sequence);
+        let mut file = match OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .read(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(SegmentError::AlreadyExists { path });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let created_at =
+            u64::try_from(nanos).map_err(|_| SegmentError::CreationTimeOverflow { nanos })?;
+        let header = SegmentHeader::new(*space.0.as_bytes(), sequence, created_at);
+        file.write_all(&header.to_bytes())?;
+        file.sync_all()?;
+        File::open(paths.vectors())?.sync_all()?;
+        Ok(Self {
+            file,
+            path,
+            header,
+            bytes_written: SEGMENT_HEADER_BYTES as u64,
+            frames: 0,
+            append_state: AppendState::Ready,
+        })
+    }
+
+    /// Remove a segment and sync its directory, without changing the space's tip.
+    ///
+    /// The caller retires a segment only after committing its replacement pointers
+    /// and serializes retirement with users of this pathname. An absent segment
+    /// returns false; its directory is still synced when present to make retries
+    /// durable after an earlier unlink whose directory sync failed.
+    pub fn retire(
+        paths: &SpacePaths,
+        _space: SpaceId,
+        sequence: u64,
+    ) -> Result<bool, SegmentError> {
+        let removed = match fs::remove_file(paths.vector_segment(sequence)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        match File::open(paths.vectors()) {
+            Ok(directory) => directory.sync_all()?,
+            Err(error) if !removed && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(removed)
+    }
+
     /// Open or create `sequence` under this space's vector directory.
     ///
     /// New and zero-length files receive a synced header before any frame.
@@ -328,7 +400,7 @@ impl VectorSegment {
         })
     }
 
-    /// Read every frame in append order as `(offset, nonce, sealed)`.
+    /// Read every frame in append order with its zero-based index and byte offset.
     ///
     /// A crash-truncated trailing header or payload returns
     /// [`FrameError::FramingTruncated`]. No partial tail is silently dropped;
@@ -337,12 +409,23 @@ impl VectorSegment {
         let mut file = File::open(&self.path)?;
         let length = addressable_length(file.metadata()?.len())?;
         let mut offset = SEGMENT_HEADER_BYTES;
+        let mut frame_index = 0u64;
         let mut frames = Vec::new();
         while offset < length {
             let header = read_header(&mut file, offset, length)?;
             let mut sealed = vec![0; header.sealed_length];
             file.read_exact(&mut sealed)?;
-            frames.push((offset as u64, header.nonce, sealed));
+            frames.push(SegmentFrame {
+                frame_index,
+                offset: offset as u64,
+                nonce: header.nonce,
+                sealed,
+            });
+            frame_index = frame_index
+                .checked_add(1)
+                .ok_or(SegmentError::FrameCountOverflow {
+                    frames: frame_index,
+                })?;
             offset = header.next;
         }
         Ok(frames)
@@ -534,6 +617,101 @@ mod tests {
             .unwrap();
         file.write_all(&header.to_bytes()).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn exclusive_creation_initializes_an_appendable_segment_and_refuses_clashes() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::create_exclusive(&paths, SPACE, 7).unwrap();
+        assert_eq!(segment.bytes(), SEGMENT_HEADER_BYTES as u64);
+        assert_eq!(segment.frame_count(), 0);
+        assert!(segment.read_all().unwrap().is_empty());
+        assert_eq!(segment.header().space, *SPACE.0.as_bytes());
+        assert_eq!(segment.header().sequence, 7);
+        assert_eq!(
+            fs::read(paths.vector_segment(7)).unwrap(),
+            segment.header().to_bytes(),
+        );
+        let offset = segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"original")
+            .unwrap();
+        assert_eq!(offset, SEGMENT_HEADER_BYTES as u64);
+        drop(segment);
+        let original = fs::read(paths.vector_segment(7)).unwrap();
+        assert!(matches!(
+            VectorSegment::create_exclusive(&paths, SPACE, 7),
+            Err(SegmentError::AlreadyExists { path }) if path == paths.vector_segment(7),
+        ));
+        assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), original);
+        let reopened = VectorSegment::open(&paths, SPACE, 7).unwrap();
+        assert_eq!(reopened.frame_count(), 1);
+        assert_eq!(
+            reopened.read_at(offset).unwrap(),
+            ([1; FRAME_NONCE_BYTES], b"original".to_vec()),
+        );
+
+        // Even an empty abandoned file must never be adopted or initialized.
+        fs::write(paths.vector_segment(8), b"").unwrap();
+        assert!(matches!(
+            VectorSegment::create_exclusive(&paths, SPACE, 8),
+            Err(SegmentError::AlreadyExists { .. }),
+        ));
+        assert!(fs::read(paths.vector_segment(8)).unwrap().is_empty());
+        assert!(!paths.tip().exists());
+    }
+
+    #[test]
+    fn retiring_a_segment_is_idempotent_and_preserves_the_tip_and_other_segments() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        assert!(!VectorSegment::retire(&paths, SPACE, 7).unwrap());
+        assert!(!paths.root().exists());
+        let mut segment = VectorSegment::create_exclusive(&paths, SPACE, 7).unwrap();
+        segment
+            .append_sealed(&[1; FRAME_NONCE_BYTES], b"retired")
+            .unwrap();
+        drop(segment);
+        drop(VectorSegment::create_exclusive(&paths, SPACE, 8).unwrap());
+        let retained = fs::read(paths.vector_segment(8)).unwrap();
+        write_tip(&paths, Tip { frames: 1, rows: 1 }).unwrap();
+        let tip = fs::read(paths.tip()).unwrap();
+
+        assert!(VectorSegment::retire(&paths, SPACE, 7).unwrap());
+        assert!(!paths.vector_segment(7).exists());
+        assert!(!VectorSegment::retire(&paths, SPACE, 7).unwrap());
+        assert_eq!(fs::read(paths.vector_segment(8)).unwrap(), retained);
+        assert_eq!(fs::read(paths.tip()).unwrap(), tip);
+    }
+
+    #[test]
+    fn read_all_preserves_frame_indexes_and_offsets_in_append_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::create_exclusive(&paths, SPACE, 7).unwrap();
+        let bodies: [&[u8]; 3] = [b"later", b"backdated", b""];
+        let mut offsets = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            offsets.push(
+                segment
+                    .append_sealed(&[index as u8; FRAME_NONCE_BYTES], body)
+                    .unwrap(),
+            );
+        }
+        drop(segment);
+        let segment = VectorSegment::open_read_only(&paths, SPACE, 7).unwrap();
+        let frames = segment.read_all().unwrap();
+        assert_eq!(frames.len(), 3);
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.frame_index, index as u64);
+            assert_eq!(frame.offset, offsets[index]);
+            assert_eq!(frame.nonce, [index as u8; FRAME_NONCE_BYTES]);
+            assert_eq!(frame.sealed.as_slice(), bodies[index]);
+            assert_eq!(
+                segment.frame_index_at(frame.offset).unwrap(),
+                frame.frame_index,
+            );
+        }
     }
 
     #[test]
@@ -860,8 +1038,18 @@ mod tests {
         assert_eq!(
             reopened.read_all().unwrap(),
             vec![
-                (first, [1; FRAME_NONCE_BYTES], b"later".to_vec()),
-                (second, [2; FRAME_NONCE_BYTES], b"backdated".to_vec()),
+                SegmentFrame {
+                    frame_index: 0,
+                    offset: first,
+                    nonce: [1; FRAME_NONCE_BYTES],
+                    sealed: b"later".to_vec(),
+                },
+                SegmentFrame {
+                    frame_index: 1,
+                    offset: second,
+                    nonce: [2; FRAME_NONCE_BYTES],
+                    sealed: b"backdated".to_vec(),
+                },
             ]
         );
         let third = reopened

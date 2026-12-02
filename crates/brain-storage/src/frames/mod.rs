@@ -39,6 +39,8 @@ pub mod segment;
 pub mod snapshot_set;
 pub mod writer;
 
+pub use segment::{SegmentError, SegmentFrame, VectorSegment};
+
 /// Bytes one vector occupies inside a frame body.
 pub const VECTOR_BYTES: usize = VECTOR_DIM.saturating_mul(core::mem::size_of::<f32>());
 

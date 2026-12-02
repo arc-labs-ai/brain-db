@@ -110,10 +110,19 @@ mod tests {
         frames
             .into_iter()
             .enumerate()
-            .map(|(index, (_, found_nonce, body))| {
-                assert_eq!(found_nonce, nonce(u64::try_from(index).unwrap()));
-                body
-            })
+            .map(
+                |(
+                    index,
+                    brain_storage::frames::segment::SegmentFrame {
+                        nonce: found_nonce,
+                        sealed: body,
+                        ..
+                    },
+                )| {
+                    assert_eq!(found_nonce, nonce(u64::try_from(index).unwrap()));
+                    body
+                },
+            )
             .collect()
     }
 
@@ -173,7 +182,12 @@ mod tests {
 
         let segment = VectorSegment::open(&paths, KEY.space, 0).unwrap();
         let mut expected_placements = Vec::new();
-        for (offset, _, body) in segment.read_all().unwrap() {
+        for brain_storage::frames::segment::SegmentFrame {
+            offset,
+            sealed: body,
+            ..
+        } in segment.read_all().unwrap()
+        {
             for (index, (row_id, _)) in decode_body(&body).unwrap().into_iter().enumerate() {
                 expected_placements.push(Placement {
                     key: KEY,
@@ -312,7 +326,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .take(usize::try_from(published_tip.frames).unwrap())
-            .map(|(_, _, body)| body)
+            .map(|brain_storage::frames::segment::SegmentFrame { sealed: body, .. }| body)
             .collect();
         assert_rows(&published_bodies, &(0..300).collect::<Vec<_>>());
         drop(segment);
@@ -341,7 +355,11 @@ mod tests {
         let segment = VectorSegment::open(&paths, KEY.space, 0).unwrap();
         let frames = segment.read_all().unwrap();
         assert_eq!(frames.len(), 3);
-        let (last_offset, _, last_body) = &frames[2];
+        let brain_storage::frames::segment::SegmentFrame {
+            offset: last_offset,
+            sealed: last_body,
+            ..
+        } = &frames[2];
         let available = last_body.len().checked_div(2).unwrap();
         let truncated_length = last_offset
             .checked_add(u64::try_from(FRAME_NONCE_BYTES).unwrap())
