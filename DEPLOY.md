@@ -203,13 +203,13 @@ name and refuses to load without them. See
 ```bash
 cp .env.example .env
 # Set BRAIN__ADMIN__TOKEN and BRAIN_EMBED_OPENAI_KEY in .env.
-docker compose up -d --build brain
+GIT_COMMIT="$(git describe --always --dirty --abbrev=8 --exclude='*')" docker compose up -d --build brain
 docker compose ps
 docker compose logs -f brain
 ```
 
-Set the build argument with `GIT_COMMIT="$(git rev-parse --short HEAD)" docker compose build brain`
-to include the source revision in the startup logs and `brain_build_info`.
+The `GIT_COMMIT` build argument records the source revision in the startup logs
+and `brain_build_info`. Git appends `-dirty` when tracked files differ from the commit.
 The Docker build context excludes Git metadata, so builds without the argument report `unknown`.
 
 Run these commands from the `brain-db` checkout. Compose 2.24 or later
