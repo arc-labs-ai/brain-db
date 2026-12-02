@@ -105,7 +105,11 @@ struct Group {
 /// The caller exclusively owns this space's frame lifecycle for the entire call:
 /// appenders must be closed, and key destruction and other segment/tip writers
 /// must be serialized with it. Readers may finish using pointers superseded by
-/// this pass, but must drain before the next pass begins.
+/// this pass. A reader that outlives the pass which retires its segment is
+/// corrected rather than wrong: both read paths take one fresh row and pointer
+/// read when a segment is absent, and only a fresh pointer still naming an
+/// absent segment is reported as corruption. Draining readers between passes
+/// spares them that reread; it is not what keeps the answer correct.
 /// Paths and keys must belong to `scope`. A redb write transaction excludes
 /// metadata writers from snapshot acquisition through pointer publication.
 /// Tombstones with pointers survive. Every referenced frame in the selected batch
@@ -117,7 +121,7 @@ struct Group {
 /// Space erasure completes only after successive passes have covered the space
 /// and retired outstanding source segments. A caller requiring a certified-clean
 /// space must continue until `space_complete` is true with nothing outstanding.
-/// Drain readers between passes. Keep appenders, metadata writers, key destruction,
+/// Keep appenders, metadata writers, key destruction,
 /// and other lifecycle writers excluded throughout a bounded sweep; discard its
 /// cursor and start again if any of them changes the space between passes.
 ///
