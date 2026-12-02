@@ -22,6 +22,7 @@
 //!   namespace field. A retriever bound to the shard store reads a file no
 //!   tenant write ever touched, which returns nothing and reports nothing.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -42,15 +43,59 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::statement::STATEMENTS_TABLE;
+use brain_metadata::tables::vector_pointer::{
+    SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
+};
+use brain_metadata::FrameCrypto;
 use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
+use brain_storage::frames::writer::FrameKey;
 use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
+use super::frame_reader::FrameReader;
+use super::space_scan::{Liveness, ScanReport};
+
+/// Live ids admitted from the same metadata snapshot as the frame pointers.
+struct ExactScanLiveness(HashSet<u128>);
+
+impl Liveness for ExactScanLiveness {
+    fn is_live(&self, row_id: u128) -> bool {
+        self.0.contains(&row_id)
+    }
+}
+
+thread_local! {
+    static FRAME_SCORE_NANOS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Attribute the shared cosine arithmetic separately from frame retrieval.
+/// The scope restores its caller's timing state even when a frame read fails.
+struct FrameScoreTimer {
+    previous: Option<u64>,
+}
+
+impl FrameScoreTimer {
+    fn start() -> Self {
+        Self {
+            previous: FRAME_SCORE_NANOS.with(|nanos| nanos.replace(Some(0))),
+        }
+    }
+
+    fn nanos(&self) -> u64 {
+        FRAME_SCORE_NANOS.with(|nanos| nanos.get().unwrap_or(0))
+    }
+}
+
+impl Drop for FrameScoreTimer {
+    fn drop(&mut self) {
+        FRAME_SCORE_NANOS.with(|nanos| nanos.set(self.previous));
+    }
+}
+
 /// Cap on a space's scan cost (live rows plus unreclaimed tombstones) for
 /// the exact brute-force lane. At or below this, a single-space memory query
-/// does an exact cosine scan of only
-/// that space's own stored vectors — the by-id `MEMORY_VECTORS_TABLE` rows,
-/// not the arena (recall = 1.0, where the filtered shared-HNSW walk
+/// does an exact cosine scan of that space's own stored vectors
+/// (recall = 1.0, where the filtered shared-HNSW walk
 /// misses a sparse tenant at high selectivity). Above it the space is served
 /// by its own HNSW graph, which keeps the walk inside one tenant's vectors
 /// at a fraction of the scan's cost. This threshold is a fixed constant
@@ -420,12 +465,9 @@ impl BrainSemanticRetriever {
         // knowledge space) therefore keeps the exact lane for whichever of the
         // two can serve it rather than dropping both to the shared walk.
         //
-        // The arena is only the routing signal: its mmap is populated solely
-        // by WAL recovery on restart, so a memory encoded in the current run
-        // is absent from it. The live by-id vectors live in the redb artifact
-        // store (written on the ENCODE ack path), which `brute_force_memory`
-        // reads directly — resolving from the arena would drop every same-run
-        // memory and return a degraded set.
+        // The arena is the routing signal. The exact lane reads durable frames
+        // selected by metadata pointers, with sealed by-id values supplying
+        // pre-frame and staged rows until step 6 removes that fall-through.
         let mut lanes: Vec<Vec<RankedItem>> = Vec::new();
         let mut shared_spaces: Vec<brain_core::SpaceId> = filters.space_ids.clone();
         if arena.is_some() && !filters.space_ids.is_empty() {
@@ -868,19 +910,19 @@ impl BrainSemanticRetriever {
     ///
     /// Precondition: `filters.space_ids.len() == 1` and the caller has
     /// established the space's row count is at or below
-    /// `SPACE_BRUTEFORCE_MAX`. It does not read the registry. It range-scans that space's
-    /// `MEMORIES_BY_SPACE_TIMELINE_TABLE` keyspace, resolves each candidate's
-    /// vector from the redb artifact store (the live by-id store — the arena
-    /// mmap holds only WAL-recovered vectors and is empty for same-run
-    /// encodes), drops tombstoned rows
-    /// (see [`SINGLE_SPACE_INCLUDE_TOMBSTONED`]), scores
-    /// exact cosine, keeps hits clearing the threshold, and then applies the
+    /// `SPACE_BRUTEFORCE_MAX`. It range-scans that space's timeline and reads
+    /// each candidate's row once for liveness and sealing identity. Live rows
+    /// with pointers are scored together, authenticating each frame once.
+    /// Rows without pointers fall through to their sealed by-id vectors;
+    /// step 6 removes this fall-through for pre-frame and staged rows.
+    /// Tombstoned rows are excluded (see [`SINGLE_SPACE_INCLUDE_TOMBSTONED`]).
+    /// It scores exact cosine, keeps hits clearing the threshold, and applies the
     /// **same HyPE union** the shared path applies — the entire reason this
     /// lane lives in the retriever, so single-space paraphrase recall is
     /// never dropped.
     ///
     /// Returns `Ok(None)` (fall through to the shared HNSW path) when the
-    /// space is missing, too large, or when it had live candidates but none
+    /// space had live candidates but none
     /// resolved to a vector — the latter guards against a degraded empty
     /// result when the artifact store is momentarily behind the timeline
     /// index; the shared HNSW (which carries the live vectors in its pending
@@ -915,29 +957,25 @@ impl BrainSemanticRetriever {
             .range::<&[u8]>((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
 
-        // The tombstone gate needs the row's ACTIVE flag; the timeline key
-        // carries only scope, not liveness. Open the memories table once and
-        // look each candidate up (cheap point gets, bounded by the small
-        // space's candidate count).
+        // The row supplies both liveness and the subject sealing identity.
+        // Pointers and rows are read in this one metadata snapshot.
         let memories_t = rtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
 
-        // One reader for the whole scan. This lane resolves a vector PER
-        // CANDIDATE, up to `SPACE_BRUTEFORCE_MAX` of them, so a reader opened
-        // inside the loop would pay three redb table opens on every one.
-        let vectors = brain_metadata::VectorReader::open(
-            &rtxn,
-            store.subject_keys(),
-            brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
-        )
-        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
+        let pointers_t = rtxn
+            .open_table(MEMORY_VECTOR_POINTERS_TABLE)
+            .map_err(|e| SemanticError::Internal(format!("open vector pointers: {e}")))?;
+        let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_bytes);
+        // Open the sealed-value reader only if a candidate has no frame pointer.
+        let mut vectors = None;
+        let mut pointers = Vec::new();
+        let mut live = ExactScanLiveness(HashSet::new());
 
         let query_norm = l2_norm(vector);
-        // Stage costs for one scan, reported at DEBUG. The lane resolves a
-        // row's liveness and its vector per candidate, so which of the two
-        // dominates decides whether this lane is bound by its index lookups
-        // or by its cosine arithmetic.
+        // Vector costs include pointer lookup, frame grouping, read, open,
+        // decode and frame hit selection. Cosine arithmetic is timed inside
+        // the shared scorer and excluded from those vector costs.
         let scan_started = std::time::Instant::now();
         let mut flag_nanos: u64 = 0;
         let mut vector_nanos: u64 = 0;
@@ -950,6 +988,7 @@ impl BrainSemanticRetriever {
         // absent from the arena, so every candidate was skipped).
         let mut candidates: usize = 0;
         let mut resolved: usize = 0;
+        let mut rows_refused: usize = 0;
         for entry in range {
             let (k, _v) =
                 entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
@@ -975,35 +1014,77 @@ impl BrainSemanticRetriever {
             // row is excluded whatever the request asked for. A missing row
             // means the memory is gone (hard forget) — skip it.
             let flag_started = std::time::Instant::now();
-            let liveness = memories_t.get(&id.raw().to_be_bytes());
+            let row = memories_t
+                .get(&id.to_be_bytes())
+                .map(|guard| guard.map(|guard| guard.value()));
             flag_nanos = flag_nanos.saturating_add(
                 u64::try_from(flag_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
-            match liveness {
-                Ok(Some(g)) => {
-                    if !g.value().is_active() {
-                        continue;
-                    }
-                }
-                Ok(None) => continue,
+            let row = match row {
+                Ok(Some(row)) if row.is_active() => row,
+                Ok(_) => continue,
                 Err(e) => return Err(SemanticError::Internal(format!("memory row read: {e}"))),
-            }
+            };
             candidates += 1;
 
-            // Live by-id vector store (redb artifact), NOT the arena mmap:
-            // the arena is empty for anything encoded this run.
-            //
-            // A vector that will not open is an erased subject's embedding:
-            // that candidate drops out of the lane, which is the guarantee
-            // working, and it is counted as RESOLVED so the fall-through to
-            // the shared graph does not fire. Falling through would hand the
-            // query to a lane that cannot read the row either, and would hide
-            // the refusal behind an empty answer.
             let vector_started = std::time::Instant::now();
-            let stored = vectors.get(id).map_err(|e| e.to_string()).and_then(|b| {
-                b.map(|b| crate::memory_artifact::decode_vector(&b).map_err(|e| e.to_string()))
-                    .transpose()
-            });
+            let pointer = pointers_t
+                .get(&id.to_be_bytes())
+                .map_err(|e| SemanticError::Internal(format!("vector pointer read: {e}")))?
+                .map(|guard| VectorPointer::from_bytes(guard.value()))
+                .transpose()
+                .map_err(|e| SemanticError::Internal(format!("vector pointer for {id:?}: {e}")))?;
+            if row.namespace_id != namespace_id || row.space_id_bytes != space_bytes {
+                // A timeline entry cannot admit another space's payload.
+                rows_refused += 1;
+                resolved += 1;
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                continue;
+            }
+            if let Some(pointer) = pointer {
+                if (pointer.sealed_under == SealedUnder::Subject) != row.subject().is_some() {
+                    // Erasure can remove the subject before reclaiming its
+                    // pointer. Never substitute the space key for that subject.
+                    rows_refused += 1;
+                    resolved += 1;
+                    vector_nanos = vector_nanos.saturating_add(
+                        u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    continue;
+                }
+                let key = FrameKey {
+                    space: scope.space(),
+                    subject: row.subject(),
+                };
+                live.0.insert(id.raw());
+                pointers.push((id.raw(), pointer, key));
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                continue;
+            }
+
+            if vectors.is_none() {
+                vectors = Some(
+                    brain_metadata::VectorReader::open(&rtxn, store.subject_keys(), scope)
+                        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?,
+                );
+            }
+            let stored = vectors
+                .as_ref()
+                .expect("sealed-value reader is open")
+                .get_of_row(&row)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    bytes
+                        .map(|bytes| {
+                            let decoded = crate::memory_artifact::decode_vector(&bytes);
+                            decoded.map_err(|e| e.to_string())
+                        })
+                        .transpose()
+                });
             vector_nanos = vector_nanos.saturating_add(
                 u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
@@ -1018,6 +1099,7 @@ impl BrainSemanticRetriever {
                         error = %e,
                         "single-space scan: stored vector did not open; candidate dropped",
                     );
+                    rows_refused += 1;
                     resolved += 1;
                     continue;
                 }
@@ -1030,6 +1112,67 @@ impl BrainSemanticRetriever {
             );
             if cos >= config.similarity_threshold {
                 hits.push((id, cos));
+            }
+        }
+        let mut frame_report = ScanReport::default();
+        if !pointers.is_empty() {
+            let vector_started = std::time::Instant::now();
+            if let Some(keys) = store.subject_keys() {
+                let paths = self
+                    .stores
+                    .namespace_paths(namespace_id.into())
+                    .map_err(|e| SemanticError::Internal(format!("frame namespace paths: {e}")))?
+                    .space(scope.space());
+                let reader =
+                    FrameReader::new(&paths, FrameCrypto::new(scope, keys), "memory_embedding");
+                let timer = FrameScoreTimer::start();
+                let (frame_hits, report) = reader
+                    .rescore(
+                        &live,
+                        &pointers,
+                        vector,
+                        config.similarity_threshold,
+                        config.top_k,
+                    )
+                    .map_err(|e| {
+                        SemanticError::Internal(format!("single-space frame scan: {e}"))
+                    })?;
+                let frame_score_nanos = timer.nanos();
+                drop(timer);
+                score_nanos = score_nanos.saturating_add(frame_score_nanos);
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos())
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(frame_score_nanos),
+                );
+                hits.extend(
+                    frame_hits
+                        .into_iter()
+                        .map(|(id, score)| (MemoryId::from_raw(id), score)),
+                );
+                frame_report = report;
+            } else {
+                // No key source refuses every requested frame, just as an
+                // absent payload key refuses a sealed value. No graph fallback.
+                frame_report.frames_refused = pointers
+                    .iter()
+                    .map(|(_, pointer, _)| (pointer.segment, pointer.frame_offset))
+                    .collect::<HashSet<_>>()
+                    .len() as u64;
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
+            // A key refusal is covered: erasure must not send the query to
+            // a shared graph that still holds the refused vectors.
+            resolved += pointers.len();
+            if frame_report.frames_refused > 0 {
+                tracing::warn!(
+                    target: "brain_ops::semantic_retriever",
+                    namespace_id,
+                    frames_refused = frame_report.frames_refused,
+                    "single-space scan: frames did not open; their candidates dropped",
+                );
             }
         }
         let scan_micros = scan_started.elapsed().as_micros();
@@ -1065,6 +1208,9 @@ impl BrainSemanticRetriever {
             namespace_id,
             candidates,
             resolved,
+            rows_refused,
+            frames_opened = frame_report.frames_opened,
+            frames_refused = frame_report.frames_refused,
             scan_micros,
             liveness_micros = flag_nanos / 1_000,
             vector_micros = vector_nanos / 1_000,
@@ -1857,6 +2003,8 @@ fn l2_norm(v: &[f32; VECTOR_DIM]) -> f32 {
 /// either vector has zero magnitude (degenerate — never a real match).
 pub(crate) fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> f32 {
     use wide::f32x8;
+    let score_started =
+        FRAME_SCORE_NANOS.with(|nanos| nanos.get().map(|_| std::time::Instant::now()));
     let mut dot = f32x8::ZERO;
     let mut bsq = f32x8::ZERO;
     for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
@@ -1867,10 +2015,18 @@ pub(crate) fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTO
     }
     let b_norm = bsq.reduce_add().sqrt();
     let denom = a_norm * b_norm;
-    if denom <= f32::EPSILON {
-        return 0.0;
+    let score = if denom <= f32::EPSILON {
+        0.0
+    } else {
+        dot.reduce_add() / denom
+    };
+    if let Some(started) = score_started {
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        FRAME_SCORE_NANOS.with(|nanos| {
+            nanos.set(nanos.get().map(|total| total.saturating_add(elapsed)));
+        });
     }
-    dot.reduce_add() / denom
+    score
 }
 
 fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {

@@ -457,6 +457,60 @@ fn plant_vector(wtxn: &redb::WriteTransaction, id: MemoryId, vector: &[f32; VECT
     .expect("plant vector");
 }
 
+/// Publish durable frame placements for rows already present in this space.
+fn frame_memory_rows(
+    stores: &NamespaceStores,
+    metadata: &MetadataDb,
+    space: SpaceId,
+    rows: &[(MemoryId, [f32; VECTOR_DIM])],
+) {
+    use brain_metadata::{FrameCrypto, RowScope, SealedUnder, VectorPointer};
+    use brain_storage::frames::pipeline::FrameAppender;
+    use brain_storage::frames::writer::FrameKey;
+
+    let paths = stores.namespace_paths(ns().into()).unwrap().space(space);
+    let crypto = FrameCrypto::new(
+        RowScope::from_bytes(ns(), space.into()),
+        metadata.subject_keys().unwrap(),
+    );
+    let mut appender = FrameAppender::open(paths, space, "memory_embedding").unwrap();
+    let rtxn = metadata.read_txn().unwrap();
+    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+    let mut placements = Vec::new();
+    for &(id, vector) in rows {
+        let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        let key = FrameKey {
+            space,
+            subject: row.subject(),
+        };
+        placements.extend(appender.push(&crypto, key, id.raw(), vector).unwrap());
+    }
+    placements.extend(appender.flush(&crypto).unwrap());
+    assert_eq!(placements.len(), rows.len());
+    let wtxn = metadata.write_txn().unwrap();
+    for placement in placements {
+        let sealed_under = if placement.key.subject.is_some() {
+            SealedUnder::Subject
+        } else {
+            SealedUnder::Space
+        };
+        let pointer = VectorPointer::new(
+            placement.segment,
+            placement.frame_offset,
+            placement.row_index,
+            sealed_under,
+        )
+        .unwrap();
+        brain_metadata::memory_vector_pointer_put(
+            &wtxn,
+            MemoryId::from_raw(placement.row_id),
+            pointer,
+        )
+        .unwrap();
+    }
+    wtxn.commit().unwrap();
+}
+
 /// Register a space in the SPACES table with an explicit `memory_count` —
 /// the routing input that chooses between the exact scan, the space's own
 /// graph, and the shared graph.
@@ -1001,33 +1055,200 @@ fn similarity_threshold_drops_low_scores() {
 // Single-space exact-scan lane.
 // ---------------------------------------------------------------------------
 
-/// Attribute one exact scan at the 20,000-row cap, using the emitted stage costs.
-/// Setup commits 1,000 rows per transaction; existing planting helpers still
-/// commit once per row. The vector query calls no embedder and needs no provider
-/// key, network or running stack. The thread-local subscriber captures DEBUG
-/// events without a logging environment variable or a global subscriber.
-///
-/// The stages will not sum to `scan_micros`: six unconditional clock reads per
-/// candidate (three `Instant::now()`/`elapsed()` pairs) put roughly 120,000 clock
-/// reads inside this scan. Loop work and timer overhead remain outside the
-/// reported stage totals. `scan_micros` also excludes sorting, projection and
-/// HyPE, which runs afterward; its share is printed against the scan for scale.
-///
-/// `hype_micros` is not measurable here: the fixture leaves `hype_index: None`,
-/// so the near-zero value is only the no-op path. Production shards wire a HyPE
-/// index; the production HyPE share is out of scope for this harness.
-///
-/// The page cache will be warm: setup just wrote every row. This measures the
-/// warm lane, not production cold-cache behaviour. One scan is a sample, not p50.
-/// Run in release mode; debug vector-scan timings are not informative:
-///
-/// ```text
-/// devcontainer exec --workspace-folder . cargo test --release \
-///   -p brain-ops --lib exact_scan_latency_attribution_at_cap -- --ignored --nocapture
-/// ```
 #[test]
-#[ignore = "manual warm-cache latency measurement; never run in CI"]
-fn exact_scan_latency_attribution_at_cap() {
+fn framed_exact_scan_matches_sealed_scores_and_order() {
+    use brain_metadata::tables::memory_payload::remove_vector;
+
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let count = brain_storage::frames::FRAME_MAX_ROWS + 9;
+    let wtxn = metadata.write_txn().unwrap();
+    let mut rows = Vec::new();
+    for slot in 0..count {
+        let vector = match slot {
+            0 => [0.0; VECTOR_DIM],
+            1 => [f32::NAN; VECTOR_DIM],
+            2 => [f32::INFINITY; VECTOR_DIM],
+            3 => [1e-20; VECTOR_DIM],
+            4 | 5 => one_hot(0).map(|lane| lane * 7.0),
+            _ => std::array::from_fn(|lane| ((lane + slot * 3) % 23) as f32 * 0.3 - 2.0),
+        };
+        let id = plant_in_txn(
+            &wtxn,
+            slot as u64,
+            1,
+            space,
+            0,
+            slot as u64,
+            Some(vector),
+            slot == count - 1,
+        );
+        rows.push((id, vector));
+    }
+    wtxn.commit().unwrap();
+    register_space(&metadata, space, count as u64);
+    let retriever = build_retriever(stores.clone());
+    let queries = [
+        one_hot(0).map(|lane| lane * 3.0),
+        std::array::from_fn(|lane| (lane % 19) as f32 * 0.07 - 0.6),
+        [0.0; VECTOR_DIM],
+    ];
+    let mut config = filters_for(space, vec![]);
+    config.similarity_threshold = -1.0;
+    config.top_k = count;
+    let expected: Vec<_> = queries
+        .iter()
+        .map(|query| retrieve_space(&retriever, &config, *query))
+        .collect();
+    assert_eq!(expected[0].len(), count - 3, "dead and NaN scores drop");
+
+    frame_memory_rows(&stores, &metadata, space, &rows);
+    // A framed hit must survive with no sealed value to read.
+    let wtxn = metadata.write_txn().unwrap();
+    for &(id, _) in &rows {
+        remove_vector(&wtxn, id).unwrap();
+    }
+    wtxn.commit().unwrap();
+    for (query, expected) in queries.into_iter().zip(expected) {
+        for (threshold, top_k) in [(-1.0, count), (0.0, 7), (0.5, 3), (-1.0, 0)] {
+            config.similarity_threshold = threshold;
+            config.top_k = top_k;
+            let expected: Vec<_> = expected
+                .iter()
+                .filter(|hit| hit.score >= threshold)
+                .take(top_k)
+                .map(|hit| (hit.id, hit.rank, hit.score.to_bits()))
+                .collect();
+            let actual: Vec<_> = retrieve_space(&retriever, &config, query)
+                .into_iter()
+                .map(|hit| (hit.id, hit.rank, hit.score.to_bits()))
+                .collect();
+            assert_eq!(actual, expected, "framed scores and ordering must be exact");
+        }
+    }
+}
+
+#[test]
+fn a_row_without_a_pointer_scores_alongside_framed_rows() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let framed = plant_space_memory(&metadata, 2, space, 2, graded(16), false);
+    let sealed = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    let tie = plant_space_memory(&metadata, 3, space, 3, one_hot(0), false);
+    frame_memory_rows(
+        &stores,
+        &metadata,
+        space,
+        &[(framed, graded(16)), (tie, one_hot(0))],
+    );
+    register_space(&metadata, space, 3);
+    assert_eq!(
+        brain_metadata::memory_vector_pointer_get(&metadata.read_txn().unwrap(), sealed).unwrap(),
+        None,
+    );
+    let retriever = build_retriever(stores);
+    let mut config = filters_for(space, vec![]);
+    config.top_k = 2;
+    let result = retrieve_space(&retriever, &config, one_hot(0));
+    assert_eq!(ids(&result), vec![sealed, tie]);
+    assert!(result.iter().all(|hit| hit.score == 1.0));
+}
+
+#[test]
+fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
+    use brain_core::SubjectId;
+    use brain_metadata::tables::entity_mention::MintingFixtureKeys;
+    use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
+    use redb::ReadableTable;
+
+    struct Keys(Arc<MintingFixtureKeys>);
+
+    impl NamespaceKeySources for Keys {
+        fn key_sources(
+            &self,
+            _: &brain_storage::NamespacePaths,
+        ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            Ok(NamespaceKeys {
+                entity: self.0.clone(),
+                space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let shard = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let keys = Arc::new(MintingFixtureKeys::new());
+    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf())
+        .with_key_sources(Arc::new(Keys(keys.clone())));
+    let metadata = store_for(&stores, ns());
+    let space = SpaceId::new();
+    let erased = SubjectId::from_bytes([41; 16]);
+    let retained = SubjectId::from_bytes([42; 16]);
+    let mut rows = Vec::new();
+    let wtxn = metadata.write_txn().unwrap();
+    for (slot, subject, session) in [
+        (1, Some(erased), 7),
+        (2, Some(erased), 7),
+        (3, Some(retained), 8),
+        (4, None, 8),
+    ] {
+        let id = plant_in_txn(&wtxn, slot, 1, space, session, slot, None, false);
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row.subject_bytes = subject.map(SubjectId::to_bytes);
+        table.insert(id.to_be_bytes(), row).unwrap();
+        rows.push((id, one_hot(0)));
+    }
+    wtxn.commit().unwrap();
+    frame_memory_rows(&stores, &metadata, space, &rows);
+    register_space(&metadata, space, 4);
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    assert_eq!(retrieve_space(&retriever, &config, one_hot(0)).len(), 4);
+    assert!(keys.destroy_subject(erased));
+    let (result, events) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
+    assert_eq!(ids(&result), vec![rows[2].0, rows[3].0]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["frames_refused"], "1");
+    assert_eq!(events[0]["frames_opened"], "2");
+    assert_eq!(events[0]["resolved"], "4");
+
+    // Even a scan consisting entirely of refused rows answers in this lane.
+    let config = filters_for(space, vec![7]);
+    let (result, events) = collect_exact_scan(|| {
+        retriever
+            .brute_force_memory(&one_hot(0), &config, &config.filters.0)
+            .unwrap()
+    });
+    assert!(result.unwrap().is_empty());
+    assert_eq!(events[0]["frames_refused"], "1");
+    assert_eq!(events[0]["resolved"], "2");
+
+    // Phase 1 may clear subjects while their old pointers remain visible.
+    let wtxn = metadata.write_txn().unwrap();
+    {
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        for &(id, _) in &rows[..2] {
+            let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+            row.subject_bytes = None;
+            table.insert(id.to_be_bytes(), row).unwrap();
+        }
+    }
+    wtxn.commit().unwrap();
+    let (result, events) = collect_exact_scan(|| {
+        retriever
+            .brute_force_memory(&one_hot(0), &config, &config.filters.0)
+            .unwrap()
+    });
+    assert!(result.unwrap().is_empty());
+    assert_eq!(events[0]["rows_refused"], "2");
+    assert_eq!(events[0]["resolved"], "2");
+}
+
+/// Capture the exact lane's stage events without changing the global subscriber.
+fn collect_exact_scan<T>(
+    scan: impl FnOnce() -> T,
+) -> (T, Vec<std::collections::BTreeMap<String, String>>) {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use tracing::field::{Field, Visit};
@@ -1077,30 +1298,65 @@ fn exact_scan_latency_attribution_at_cap() {
         fn exit(&self, _: &Id) {}
     }
 
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let result = tracing::subscriber::with_default(Collector(events.clone()), scan);
+    let events = events.lock().expect("collector lock");
+    (
+        result,
+        events.iter().map(|fields| fields.0.clone()).collect(),
+    )
+}
+
+/// Attribute one exact scan at the 20,000-row cap, using the emitted stage costs.
+/// Setup commits 1,000 rows per transaction; existing planting helpers still
+/// commit once per row. The vector query calls no embedder and needs no provider
+/// key, network or running stack. The thread-local subscriber captures DEBUG
+/// events without a logging environment variable or a global subscriber.
+///
+/// The scan reads frames. `vector_micros` includes pointer lookup, frame grouping,
+/// read, authentication, decoding and frame hit selection; `score_micros` measures
+/// cosine arithmetic separately. Loop work and timer overhead keep stage totals
+/// below `scan_micros`. The scan excludes the final merged sort, projection and
+/// HyPE, which runs afterward; its share is printed against the scan for scale.
+///
+/// `hype_micros` is not measurable here: the fixture leaves `hype_index: None`,
+/// so the near-zero value is only the no-op path. Production shards wire a HyPE
+/// index; the production HyPE share is out of scope for this harness.
+///
+/// The page cache will be warm: setup just wrote every row. This measures the
+/// warm lane, not production cold-cache behaviour. One scan is a sample, not p50.
+/// Run in release mode; debug vector-scan timings are not informative:
+///
+/// ```text
+/// devcontainer exec --workspace-folder . cargo test --release \
+///   -p brain-ops --lib exact_scan_latency_attribution_at_cap -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "manual warm-cache latency measurement; never run in CI"]
+fn exact_scan_latency_attribution_at_cap() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let rows = super::SPACE_BRUTEFORCE_MAX;
+    let mut framed = Vec::new();
     for first in (0..rows).step_by(1_000) {
         let wtxn = metadata.write_txn().expect("batch txn");
         for slot in first..(first + 1_000).min(rows) {
-            plant_in_txn(&wtxn, slot, 1, space, 0, slot, Some(one_hot(0)), false);
+            let id = plant_in_txn(&wtxn, slot, 1, space, 0, slot, Some(one_hot(0)), false);
+            framed.push((id, one_hot(0)));
         }
         wtxn.commit().expect("batch commit");
     }
+    frame_memory_rows(&stores, &metadata, space, &framed);
+    drop(framed);
     register_space(&metadata, space, rows);
 
     let retriever = build_retriever(stores);
     let config = filters_for(space, vec![]);
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let result = tracing::subscriber::with_default(Collector(events.clone()), || {
-        retrieve_space(&retriever, &config, one_hot(0))
-    });
+    let (result, events) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
 
-    let events = events.lock().expect("collector lock");
     assert_eq!(events.len(), 1, "one exact scan must emit its stage costs");
     let field = |name: &str| -> u128 {
         events[0]
-            .0
             .get(name)
             .unwrap_or_else(|| panic!("scan event missing {name}"))
             .parse()
@@ -1108,6 +1364,12 @@ fn exact_scan_latency_attribution_at_cap() {
     };
     assert_eq!(field("candidates"), u128::from(rows), "scan every live row");
     assert_eq!(field("resolved"), u128::from(rows), "resolve every vector");
+    assert_eq!(
+        field("frames_opened"),
+        u128::from(rows.div_ceil(brain_storage::frames::FRAME_MAX_ROWS as u64)),
+        "authenticate each frame once",
+    );
+    assert_eq!(field("frames_refused"), 0);
     assert_eq!(
         result.len(),
         config.top_k,
