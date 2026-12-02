@@ -217,6 +217,7 @@ pub fn handle_graph_fetch(
         req.include_statements,
         req.include_memories,
         req.include_memory_edges,
+        req.include_tombstoned,
     );
     let mut consumed = 0u32;
     let mut last_key: Option<StmtKey> = None;
@@ -260,7 +261,7 @@ pub fn handle_graph_fetch(
         let SubjectRef::Entity(subject_id) = stmt.subject else {
             continue;
         };
-        builder.emit_entity(&rtxn, keys, subject_id)?;
+        let subject_on_page = builder.emit_entity(&rtxn, keys, subject_id)?;
 
         let predicate = predicate_get(&rtxn, stmt.predicate)
             .ok()
@@ -270,13 +271,15 @@ pub fn handle_graph_fetch(
 
         match &stmt.object {
             StatementObject::Entity(object_id) => {
-                builder.emit_entity(&rtxn, keys, *object_id)?;
-                builder.emit_edge(
-                    subject_id.to_bytes(),
-                    object_id.to_bytes(),
-                    EDGE_FACT,
-                    predicate,
-                );
+                let object_on_page = builder.emit_entity(&rtxn, keys, *object_id)?;
+                if subject_on_page && object_on_page {
+                    builder.emit_edge(
+                        subject_id.to_bytes(),
+                        object_id.to_bytes(),
+                        EDGE_FACT,
+                        predicate,
+                    );
+                }
             }
             StatementObject::Value(value) => {
                 if builder.include_statements {
@@ -342,7 +345,7 @@ pub fn handle_graph_fetch(
             // `emit_entity` re-reads the primary row and drops anything whose
             // owning scope is not the caller's, so a stale index row cannot
             // put a foreign entity on the page.
-            builder.emit_entity(&rtxn, keys, EntityId::from_bytes(eid_bytes))?;
+            let _ = builder.emit_entity(&rtxn, keys, EntityId::from_bytes(eid_bytes))?;
         }
     }
 
@@ -405,6 +408,7 @@ struct GraphBuilder<'k> {
     include_statements: bool,
     include_memories: bool,
     include_memory_edges: bool,
+    include_tombstoned: bool,
     nodes: Vec<GraphNode>,
     edges: Vec<GraphEdge>,
     seen_nodes: HashSet<[u8; 16]>,
@@ -432,6 +436,7 @@ impl<'k> GraphBuilder<'k> {
         include_statements: bool,
         include_memories: bool,
         include_memory_edges: bool,
+        include_tombstoned: bool,
     ) -> Self {
         Self {
             subject_keys,
@@ -439,6 +444,7 @@ impl<'k> GraphBuilder<'k> {
             include_statements,
             include_memories,
             include_memory_edges,
+            include_tombstoned,
             nodes: Vec::new(),
             edges: Vec::new(),
             seen_nodes: HashSet::new(),
@@ -475,12 +481,15 @@ impl<'k> GraphBuilder<'k> {
     /// or relation far-endpoint written by another tenant. Load the
     /// primary row and skip the id entirely — no seed, no node — unless its
     /// owning `(namespace, space)` is the caller's.
+    /// Emit `eid`'s node, returning whether it is on this page. A missing row,
+    /// another tenant's row, and a tombstoned entity the request did not ask
+    /// for are all absent from the page, and no edge may name one.
     fn emit_entity(
         &mut self,
         rtxn: &redb::ReadTransaction,
         keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
         eid: EntityId,
-    ) -> Result<(), OpError> {
+    ) -> Result<bool, OpError> {
         let entities = rtxn
             .open_table(ENTITIES_TABLE)
             .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
@@ -489,18 +498,22 @@ impl<'k> GraphBuilder<'k> {
             .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
             .map(|g| g.value())
         else {
-            return Ok(());
+            return Ok(false);
         };
         if meta.namespace_id != self.scope.namespace_id
             || meta.space_id_bytes != self.scope.space_id_bytes
         {
-            return Ok(());
+            return Ok(false);
+        }
+        // Tombstoned entities are excluded unless requested.
+        if meta.is_tombstoned() && !self.include_tombstoned {
+            return Ok(false);
         }
         if self.seen_entity_seeds.insert(eid.to_bytes()) {
             self.entities_this_page.push(eid);
         }
         if self.seen_nodes.contains(&eid.to_bytes()) {
-            return Ok(());
+            return Ok(true);
         }
         let type_qname = self.qnames.resolve(rtxn, meta.entity_type_id);
         // The row carries no name: the label is what the entity's earliest
@@ -515,16 +528,12 @@ impl<'k> GraphBuilder<'k> {
             label,
             type_qname,
         });
-        Ok(())
+        Ok(true)
     }
 
-    /// Whether `mem_id` belongs to the caller's tenant. The mention /
-    /// memory-edge tables are shared keyspaces, so a foreign tenant can
-    /// attach a `Mentions` or memory↔memory edge onto one of the caller's
-    /// ids; the primary memory row carries the owning scope and is the
-    /// authority. A missing row is treated as out-of-scope (nothing to
-    /// emit).
-    fn memory_in_scope(
+    /// Include only primary memory rows in the caller's scope.
+    /// Tombstoned memories are excluded unless requested.
+    fn memory_is_included(
         &self,
         rtxn: &redb::ReadTransaction,
         mem_id: MemoryId,
@@ -540,7 +549,8 @@ impl<'k> GraphBuilder<'k> {
             return Ok(false);
         };
         Ok(meta.namespace_id == self.scope.namespace_id
-            && meta.space_id_bytes == self.scope.space_id_bytes)
+            && meta.space_id_bytes == self.scope.space_id_bytes
+            && (!meta.is_tombstoned() || self.include_tombstoned))
     }
 
     /// Walk the typed relations incident to `eid` (both directions), emitting
@@ -591,6 +601,10 @@ impl<'k> GraphBuilder<'k> {
                 {
                     continue;
                 }
+                // Tombstoned relations are excluded unless requested.
+                if meta.is_tombstoned() && !self.include_tombstoned {
+                    continue;
+                }
                 let Some(rt) = relation_type_get(rtxn, rt_id)
                     .map_err(|e| OpError::Internal(format!("relation_type_get: {e}")))?
                 else {
@@ -601,9 +615,13 @@ impl<'k> GraphBuilder<'k> {
                 } else {
                     (other_id, eid)
                 };
-                walked += 1;
                 // The far endpoint may be an entity we haven't emitted yet.
-                self.emit_entity(rtxn, keys, other_id)?;
+                // An endpoint absent from the page carries no edge and
+                // consumes no budget.
+                if !self.emit_entity(rtxn, keys, other_id)? {
+                    continue;
+                }
+                walked += 1;
                 self.emit_edge(
                     from_id.to_bytes(),
                     to_id.to_bytes(),
@@ -632,8 +650,9 @@ impl<'k> GraphBuilder<'k> {
         // for a reason nothing records.
         let texts = TextReader::open(rtxn, self.subject_keys, self.scope)
             .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
-        for (idx, (_kind, from, _disamb, _data)) in rows.into_iter().enumerate() {
-            if idx >= MAX_EDGES_PER_ENTITY {
+        let mut walked = 0usize;
+        for (_kind, from, _disamb, _data) in rows {
+            if walked >= MAX_EDGES_PER_ENTITY {
                 break;
             }
             let NodeRef::Memory(mem_id) = from else {
@@ -642,9 +661,10 @@ impl<'k> GraphBuilder<'k> {
             // Tenant wall: a foreign tenant can mention one of the caller's
             // entities. Skip the memory (node, seed, and edge) unless it
             // belongs to the caller's scope.
-            if !self.memory_in_scope(rtxn, mem_id)? {
+            if !self.memory_is_included(rtxn, mem_id)? {
                 continue;
             }
+            walked += 1;
             let mem_bytes = mem_id.to_be_bytes();
             self.emit_memory_node(&texts, mem_id)?;
             // Only mentioned memories seed the memory-edge walk.
@@ -721,7 +741,7 @@ impl<'k> GraphBuilder<'k> {
                 // Tenant wall: the far endpoint may be a memory another
                 // tenant linked to this one. Skip it (node and edge) unless
                 // it belongs to the caller's scope.
-                if !self.memory_in_scope(rtxn, other_id)? {
+                if !self.memory_is_included(rtxn, other_id)? {
                     continue;
                 }
                 let (from, to) = memory_edge_endpoints(edge_kind, mem_id, other_id, outgoing);
@@ -931,6 +951,16 @@ fn decode_cursor(cursor: &[u8], flags: u8, scope: RowScope) -> Result<Phase, OpE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::{
+        Cardinality, Entity, EntityType, ExtractorId, Relation, RelationId, SessionId,
+    };
+    use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+    use brain_metadata::relation::ops::{relation_create, relation_tombstone};
+    use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::relation::RelationAttribution;
+    use brain_metadata::tables::scope::DeclScope;
+    use brain_metadata::MetadataDb;
     use brain_protocol::GraphFetchRequest;
 
     fn key() -> StmtKey {
@@ -941,6 +971,200 @@ mod tests {
     /// from `key()` is in-tenant for this caller.
     fn caller_scope() -> RowScope {
         RowScope::from_bytes(7, [1u8; 16])
+    }
+
+    fn fetch_request() -> GraphFetchRequest {
+        GraphFetchRequest {
+            limit: MAX_LIMIT,
+            cursor: Vec::new(),
+            include_statements: false,
+            include_memories: false,
+            include_memory_edges: false,
+            include_tombstoned: false,
+            act_as: None,
+        }
+    }
+
+    fn builder_for_request(req: &GraphFetchRequest) -> GraphBuilder<'static> {
+        GraphBuilder::new(
+            None,
+            caller_scope(),
+            req.include_statements,
+            req.include_memories,
+            req.include_memory_edges,
+            req.include_tombstoned,
+        )
+    }
+
+    struct RelationFixture {
+        db: MetadataDb,
+        anchor: EntityId,
+        live_targets: Vec<EntityId>,
+        tombstoned_targets: Vec<EntityId>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn relation_fixture(tombstoned: usize, live: usize, outgoing: bool) -> RelationFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let anchor = EntityId::from_bytes([0xff; 16]);
+        let keys = fixture_entity_keys();
+        let wtxn = db.write_txn().unwrap();
+        let rt = relation_type_intern(
+            &wtxn,
+            DeclScope::base("test"),
+            "connected",
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        let targets: Vec<_> = (1..=tombstoned + live)
+            .map(|i| EntityId::from_bytes((i as u128).to_be_bytes()))
+            .collect();
+        for eid in std::iter::once(anchor).chain(targets.iter().copied()) {
+            let name = format!("entity-{eid:?}");
+            let entity = Entity::new_active(
+                eid,
+                EntityType::PERSON_ID,
+                name.clone(),
+                normalize_name(&name),
+                0,
+            );
+            entity_put_named(
+                &wtxn,
+                &keys,
+                caller_scope(),
+                &entity,
+                Some(FIXTURE_SUBJECT),
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                0,
+            )
+            .unwrap();
+        }
+        for (i, target) in targets.iter().copied().enumerate() {
+            let (from, to) = if outgoing {
+                (anchor, target)
+            } else {
+                (target, anchor)
+            };
+            let relation = Relation::new_root(
+                RelationId::new(),
+                rt,
+                from,
+                to,
+                0.9,
+                vec![],
+                ExtractorId::from(0),
+                0,
+                false,
+            );
+            let id = relation_create(
+                &wtxn,
+                caller_scope(),
+                &RelationAttribution::Unattributed,
+                SessionId::DEFAULT,
+                &relation,
+                0,
+            )
+            .unwrap();
+            if i < tombstoned {
+                relation_tombstone(&wtxn, id, 1).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+        RelationFixture {
+            db,
+            anchor,
+            live_targets: targets[tombstoned..].to_vec(),
+            tombstoned_targets: targets[..tombstoned].to_vec(),
+            _dir: dir,
+        }
+    }
+
+    fn relation_edges(fix: &RelationFixture, req: &GraphFetchRequest) -> Vec<GraphEdge> {
+        let rtxn = fix.db.read_txn().unwrap();
+        let mut builder = builder_for_request(req);
+        builder
+            .emit_entity(&rtxn, &fixture_entity_keys(), fix.anchor)
+            .unwrap();
+        builder
+            .emit_relations(&rtxn, &fixture_entity_keys(), fix.anchor)
+            .unwrap();
+        builder.edges
+    }
+
+    #[test]
+    fn tombstoned_relations_are_excluded_unless_requested() {
+        for outgoing in [true, false] {
+            let fix = relation_fixture(1, 0, outgoing);
+            let req = fetch_request();
+            assert!(relation_edges(&fix, &req).is_empty());
+            let edges = relation_edges(
+                &fix,
+                &GraphFetchRequest {
+                    include_tombstoned: true,
+                    ..req
+                },
+            );
+            assert_eq!(edges.len(), 1);
+            let (from, to) = if outgoing {
+                (fix.anchor, fix.tombstoned_targets[0])
+            } else {
+                (fix.tombstoned_targets[0], fix.anchor)
+            };
+            assert_eq!(
+                (edges[0].from_id, edges[0].to_id, edges[0].kind),
+                (from.to_bytes(), to.to_bytes(), EDGE_RELATION)
+            );
+        }
+    }
+
+    #[test]
+    fn live_relations_are_included_with_either_tombstone_setting() {
+        for outgoing in [true, false] {
+            let fix = relation_fixture(0, 1, outgoing);
+            for include_tombstoned in [false, true] {
+                let edges = relation_edges(
+                    &fix,
+                    &GraphFetchRequest {
+                        include_tombstoned,
+                        ..fetch_request()
+                    },
+                );
+                assert_eq!(edges.len(), 1);
+                let (from, to) = if outgoing {
+                    (fix.anchor, fix.live_targets[0])
+                } else {
+                    (fix.live_targets[0], fix.anchor)
+                };
+                assert_eq!(
+                    (edges[0].from_id, edges[0].to_id, edges[0].kind),
+                    (from.to_bytes(), to.to_bytes(), EDGE_RELATION)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_tombstoned_relations_do_not_consume_the_edge_budget() {
+        for outgoing in [true, false] {
+            let fix = relation_fixture(8, MAX_EDGES_PER_ENTITY, outgoing);
+            let edges = relation_edges(&fix, &fetch_request());
+            let expected: HashSet<_> = fix.live_targets.iter().map(|id| id.to_bytes()).collect();
+            let actual: HashSet<_> = edges
+                .iter()
+                .map(|e| if outgoing { e.to_id } else { e.from_id })
+                .collect();
+            assert_eq!(edges.len(), MAX_EDGES_PER_ENTITY);
+            assert_eq!(actual, expected);
+            assert!(edges.iter().all(|e| e.kind == EDGE_RELATION));
+        }
     }
 
     #[test]
