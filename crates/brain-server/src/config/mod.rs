@@ -2031,7 +2031,10 @@ fn apply_env_overrides(
     env: &HashMap<String, String>,
 ) -> Result<EnvOverrides, ConfigError> {
     let reference = coercion_reference();
-    let mut keys: Vec<_> = env.keys().filter(|key| key.starts_with("BRAIN__")).collect();
+    let mut keys: Vec<_> = env
+        .keys()
+        .filter(|key| key.starts_with("BRAIN__"))
+        .collect();
     keys.sort_unstable();
 
     let mut overrides = EnvOverrides::default();
@@ -2100,7 +2103,10 @@ fn reference_leaf<'a>(reference: &'a toml::Value, path: &[String]) -> Option<&'a
 }
 
 fn reference_leaf_is_string(reference: &toml::Value, path: &[String]) -> bool {
-    matches!(reference_leaf(reference, path), Some(toml::Value::String(_)))
+    matches!(
+        reference_leaf(reference, path),
+        Some(toml::Value::String(_))
+    )
 }
 
 /// Coerce a raw env-var string to the most specific TOML scalar that fits.
@@ -2194,13 +2200,16 @@ impl Config {
             ),
             (
                 "llm.credentials.kek",
-                value.get("llm")
+                value
+                    .get("llm")
                     .and_then(|table| table.get("credentials"))
                     .and_then(|table| table.get("kek")),
             ),
             (
                 "keystore.signing_seed",
-                value.get("keystore").and_then(|table| table.get("signing_seed")),
+                value
+                    .get("keystore")
+                    .and_then(|table| table.get("signing_seed")),
             ),
         ] {
             if field.is_some_and(|value| !value.is_str()) {
@@ -3012,7 +3021,9 @@ mod tests {
         let mut api = entry("https://api.openai.com/v1");
         api.key_env = None;
         let mut cfg = hosted(api);
-        let err = cfg.check_required(&|_| None).expect_err("neither source named");
+        let err = cfg
+            .check_required(&|_| None)
+            .expect_err("neither source named");
         assert!(
             matches!(&err, ConfigError::MissingRequired(entries) if entries.iter().any(|entry| entry.contains("key_env"))),
             "{err:?}"

@@ -129,7 +129,8 @@ fn only_dev_toml_lets_a_tenant_endpoint_reach_the_loopback() {
     let (docker, _) =
         Config::load_with_env(docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
     assert!(!docker.egress.allow_loopback);
-    let (dev, _) = Config::load_with_env(dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
+    let (dev, _) =
+        Config::load_with_env(dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
     assert!(dev.egress.allow_loopback);
 }
 
@@ -148,7 +149,8 @@ fn only_the_docker_image_distrusts_loopback_for_provider_keys() {
     let (docker, _) =
         Config::load_with_env(docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
     assert!(!docker.server.loopback_confidential);
-    let (dev, _) = Config::load_with_env(dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
+    let (dev, _) =
+        Config::load_with_env(dev_toml_path(), &HashMap::new()).expect("dev.toml must load");
     assert!(dev.server.loopback_confidential);
 }
 
@@ -339,7 +341,10 @@ fn config_path_prefers_cli_then_env_then_default() {
         resolve_config_path(None, Some(env.clone())),
         (PathBuf::from(env), "BRAIN_CONFIG")
     );
-    assert_eq!(resolve_config_path(None, None), (default.clone(), "default"));
+    assert_eq!(
+        resolve_config_path(None, None),
+        (default.clone(), "default")
+    );
     assert_eq!(
         resolve_config_path(None, Some("  ".into())),
         (default, "default")
@@ -369,7 +374,8 @@ fn preflight_names_the_missing_embedder_key() {
     let mut cfg = Config::for_tests();
     cfg.admin.token = Some("fixture-admin-secret".into());
     for key in [None, Some(String::new()), Some(" \t".into())] {
-        let ConfigError::MissingRequired(entries) = cfg.check_required(&|_| key.clone()).unwrap_err()
+        let ConfigError::MissingRequired(entries) =
+            cfg.check_required(&|_| key.clone()).unwrap_err()
         else {
             panic!("expected missing required settings");
         };
@@ -508,8 +514,8 @@ fn shipped_environment_keys_are_accepted() {
             "fixture-value"
         };
         let env = HashMap::from([(key.clone(), value.to_owned())]);
-        let (_, overrides) = Config::load_with_env(&path, &env)
-            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        let (_, overrides) =
+            Config::load_with_env(&path, &env).unwrap_or_else(|error| panic!("{key}: {error}"));
         assert_eq!(overrides.override_keys, [key]);
         assert!(overrides.ignored_empty_keys.is_empty());
     }
@@ -601,7 +607,8 @@ fn env_bool_looking_secret_stays_string() {
     let path = write_tmp(&dir, MINIMAL_CONFIG);
     let mut env = HashMap::new();
     env.insert("BRAIN__ADMIN__TOKEN".into(), "true".into());
-    let (cfg, _) = Config::load_with_env(&path, &env).expect("bool-looking secret must load as string");
+    let (cfg, _) =
+        Config::load_with_env(&path, &env).expect("bool-looking secret must load as string");
     assert_eq!(cfg.admin.token.as_deref(), Some("true"));
 }
 
@@ -869,6 +876,7 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
         ),
     );
     let path = write_tmp(&dir, &cfg_toml);
-    let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).expect("an undescribed model loads");
+    let (cfg, _) =
+        Config::load_with_env(&path, &HashMap::new()).expect("an undescribed model loads");
     assert_eq!(cfg.embedder.model(), "qwen3-embedding-8b");
 }
