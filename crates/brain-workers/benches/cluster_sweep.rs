@@ -11,12 +11,9 @@
 //! union-find over `cosine` — at the shipped `VECTOR_DIM` of 1024.
 //!
 //! WHAT THIS CANNOT DO. It cannot measure consolidation yield on a real
-//! corpus. That needs real 1024-dim vectors from the production embedder
-//! (OpenAI `text-embedding-3-small` truncated to 1024), and this tree has no
-//! local embedder at all — `crates/brain-embed/src/model/` is deleted at the
-//! working tree. The only real corpus on this machine is 384-dim
-//! (bge-small-en-v1.5) and its vectors sit in a redb the current tree cannot
-//! open. So the structures below are PLANTED, with the planted parameters
+//! corpus. That needs real 1024-dim vectors from the configured embedding
+//! endpoint (OpenAI `text-embedding-3-small` at 1024 dimensions).
+//! The structures below are PLANTED, with the planted parameters
 //! stated, and what they measure is the algorithm's response to the two knobs.
 
 use brain_core::MemoryId;

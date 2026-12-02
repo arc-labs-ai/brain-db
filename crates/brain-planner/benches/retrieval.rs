@@ -14,7 +14,7 @@
 //!
 //! Mocked retrievers return a fixed list of `RankedItem` so the
 //! bench measures planner + executor + RRF fusion + filter chain +
-//! result projection. Production-scale (real BGE embedder + 100K
+//! result projection. Production-scale (the embedding endpoint + 100K
 //! HNSW + tantivy + redb-backed graph) is validated in end-to-end
 //! acceptance.
 //!

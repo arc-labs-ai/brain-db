@@ -78,11 +78,11 @@ use crate::worker::Worker;
 /// the rows it did not reach stay in the queue.
 #[derive(Clone, Copy, Debug)]
 pub struct StatementEmbedKnobs {
-    /// How many statements to forward through the embedder in one
-    /// `embed_batch` call. A wider batch amortises BGE-small's matmul
+    /// How many statements to send to the embedding endpoint in one
+    /// `embed_batch` call. A wider batch amortises request overhead
     /// across more rows; it is also the granularity at which the cycle
     /// checks its `max_runtime`, so it bounds how far past the budget a
-    /// tick can run to one forward pass.
+    /// tick can run to one embedding request.
     pub batch_size: usize,
     /// Hard cap on rows the worker pulls off the queue per cycle.
     /// Bounds the peek's read txn and the per-tick allocation; it is not
@@ -852,11 +852,10 @@ mod tests {
         }
     }
 
-    /// Dispatcher whose forward pass costs a fixed wall clock per batch,
+    /// Dispatcher whose embedding request costs a fixed wall clock per batch,
     /// whatever the batch's width. Lets a test drive the cycle's
-    /// `max_runtime` ceiling without a real model: a BGE-small pass is
-    /// uninterruptible CPU work, which is the property the ceiling has to be
-    /// enforced around.
+    /// `max_runtime` ceiling without an embedding endpoint: the cycle
+    /// enforces its budget between embedding requests.
     struct SlowDispatcher {
         per_batch: std::time::Duration,
         batches: AtomicUsize,

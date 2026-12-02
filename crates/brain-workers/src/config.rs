@@ -93,7 +93,7 @@ pub enum WorkerKind {
     CausalEdge,
     /// Drains the per-shard `STATEMENT_EMBED_QUEUE` redb table,
     /// embeds each pending statement's `subject + predicate + object`
-    /// text via the shared BGE dispatcher, and inserts the resulting
+    /// text via the shared embedder dispatcher, and inserts the resulting
     /// 1024-d vector into the per-shard `StatementHnswIndex`. Without
     /// this worker the statement HNSW stays empty forever and the
     /// retrieval query path's statement-corpus semantic retriever returns
@@ -257,8 +257,8 @@ impl WorkerConfig {
             // and inserts into HNSW. 1s tick is more than enough to
             // keep up with extractor throughput (statements/sec is
             // bounded by LLM cost); batch_size=256 caps the per-cycle
-            // queue scan; max_runtime=5s caps a pathological embed
-            // batch that exceeds the BGE-small forward-pass budget.
+            // queue scan; max_runtime=5s stops the cycle between
+            // embedding requests once its runtime budget is exhausted.
             WorkerKind::StatementEmbed => (true, Duration::from_secs(1), 256, 5_000),
             // Confidence sweep is a heavy-ish scan (each row touches
             // STATEMENTS_TABLE) but the per-row cost is small. 1 h tick

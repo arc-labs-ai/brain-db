@@ -103,8 +103,8 @@ pub const DEFAULT_TOP_K: usize = 5;
 /// Cosine similarity floor for auto-derived `SimilarTo` edges.
 ///
 /// 0.85 is the classical "near-duplicate" floor — paraphrases of the
-/// same sentence, or an space restating itself. Below it, BGE-small
-/// embeddings still score 0.75–0.80 for pairs that are merely
+/// same sentence, or a space restating itself. Below it, embedding
+/// models can assign high similarity to pairs that are merely
 /// topically near but semantically distinct ("Priya works at Stripe"
 /// vs. "Priya now works at OpenAI" — same entity, contradictory
 /// fact); admitting those manufactures false `SimilarTo` edges and

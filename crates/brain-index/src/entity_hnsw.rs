@@ -559,7 +559,7 @@ mod tests {
 
     /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM` for deterministic, well-spaced
-    /// fixtures. (BGE outputs are L2-normalised; one-hot is the
+    /// fixtures. (The embedder's outputs are L2-normalised; one-hot is the
     /// simplest reasonable approximation for unit-tests.)
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = zeros();

@@ -44,8 +44,8 @@ use std::sync::Mutex as StdMutex;
 // ---------------------------------------------------------------------------
 // Surfaces + their staged embeddings.
 //
-// Cosines mirror the ones measured on the real BGE embedder for the case
-// that motivated these tests: "billing team" vs "billing platform team"
+// Staged embeddings exercise entity resolution thresholds:
+// "billing team" vs "billing platform team"
 // sits at 0.937 (auto-alias, threshold 0.78) while "Diego's team" sits at
 // ~0.60 (below the 0.70 partial-match floor, correctly distinct).
 // "ops crew" is placed inside the ambiguous band on purpose — that is the

@@ -2439,7 +2439,7 @@ fn erasure_in_a_small_space_has_no_cached_graph_to_drop() {
 // ---------------------------------------------------------------------------
 // vector_for — resolve the stored embedding by id instead of re-embedding on
 // the read hot path. The entity-graph walk calls this per candidate; a
-// re-embed here burns the BGE model needlessly.
+// re-embed here calls the embedding endpoint needlessly.
 // ---------------------------------------------------------------------------
 
 /// A vector the fixed test embedder never returns (it returns `one_hot(0)`),

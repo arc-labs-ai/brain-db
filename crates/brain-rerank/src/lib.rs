@@ -40,9 +40,9 @@ const MODEL_DIR_NAME: &str = "bge-reranker-base";
 /// Environment override; when set, used verbatim.
 const ENV_VAR: &str = "BRAIN_RERANK_MODEL_DIR";
 
-/// Resolve the cross-encoder model directory using the same
-/// strategy `brain-embed` uses for BGE-small and `brain-extractors`
-/// uses for GLiNER: explicit env var → `$XDG_DATA_HOME` →
+/// Resolve the cross-encoder model directory using the discovery
+/// strategy `brain-extractors` uses for GLiNER:
+/// explicit env var → `$XDG_DATA_HOME` →
 /// `$HOME/.local/share/brain/models/`.
 ///
 /// Returns `None` only when neither env var nor `$HOME` is set
