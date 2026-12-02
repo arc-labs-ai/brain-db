@@ -1,7 +1,7 @@
 //! Score caller-selected rows from frames opened under explicit sealing identities.
 //!
 //! Pointers determine coverage. Returned row identities come from the authenticated
-//! frame body; storage errors fail the scan and typed key refusals reduce coverage.
+//! frame body; unreachable frames and key refusals are skipped.
 
 use std::collections::BTreeMap;
 
@@ -22,23 +22,6 @@ pub enum ScanError {
         frame_offset: u64,
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    #[error("invalid frame in segment {segment} at offset {frame_offset}: {source}")]
-    FrameBody {
-        segment: u64,
-        frame_offset: u64,
-        #[source]
-        source: FrameError,
-    },
-    #[error(
-        "frame in segment {segment} at offset {frame_offset} has {rows} rows; \
-         row index {row_index} is absent"
-    )]
-    RowOutOfBounds {
-        segment: u64,
-        frame_offset: u64,
-        row_index: u16,
-        rows: usize,
     },
     #[error("memory {memory_id} has a {sealed_under:?} pointer but frame key {key:?}")]
     PointerKeyMismatch {
@@ -76,8 +59,15 @@ pub trait Liveness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanReport {
     pub frames_opened: u64,
-    /// Frames skipped because their keys refused access; coverage is incomplete.
+    /// Frames skipped because their bytes or keys were unreachable or unreadable.
     pub frames_refused: u64,
+    /// Rows a pointer named that its frame does not hold.
+    ///
+    /// The row is skipped: its memory is absent from the answer and no error
+    /// is raised, because one stale pointer must not fail a whole space's
+    /// scan. A non-zero count means redb and the frame file disagree, which is
+    /// not a condition normal operation produces.
+    pub rows_absent: u64,
     pub rows_scored: u64,
     pub rows_dropped_dead: u64,
 }
@@ -134,7 +124,15 @@ where
     let query_norm = l2_norm(query);
     for fetch in group_by_frame(&placements) {
         let key = keys[&(fetch.segment, fetch.frame_offset)];
-        let body = match open_frame(fetch.segment, fetch.frame_offset, key)? {
+        let opened = match open_frame(fetch.segment, fetch.frame_offset, key) {
+            Ok(opened) => opened,
+            Err(error) => {
+                tracing::warn!(%error, "vector frame is unreachable; skipping its rows");
+                report.frames_refused = report.frames_refused.saturating_add(1);
+                continue;
+            }
+        };
+        let body = match opened {
             FrameRead::Opened(body) => {
                 report.frames_opened = report.frames_opened.saturating_add(1);
                 body
@@ -144,20 +142,21 @@ where
                 continue;
             }
         };
-        let frame = ScoringFrame::parse(&body).map_err(|source| ScanError::FrameBody {
-            segment: fetch.segment,
-            frame_offset: fetch.frame_offset,
-            source,
-        })?;
+        let frame = match ScoringFrame::parse(&body) {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::warn!(%error, "vector frame body is unreadable; skipping its rows");
+                report.frames_refused = report.frames_refused.saturating_add(1);
+                continue;
+            }
+        };
         for (_, row_index) in fetch.rows {
-            let (row_id, score) = frame
-                .score(usize::from(row_index), query, query_norm)
-                .ok_or(ScanError::RowOutOfBounds {
-                    segment: fetch.segment,
-                    frame_offset: fetch.frame_offset,
-                    row_index,
-                    rows: frame.row_ids.len(),
-                })?;
+            let Some((row_id, score)) = frame.score(usize::from(row_index), query, query_norm)
+            else {
+                tracing::warn!(row_index, "vector pointer names no frame row; skipping");
+                report.rows_absent = report.rows_absent.saturating_add(1);
+                continue;
+            };
             report.rows_scored = report.rows_scored.saturating_add(1);
             if !liveness.is_live(row_id) {
                 report.rows_dropped_dead = report.rows_dropped_dead.saturating_add(1);
@@ -232,7 +231,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use brain_core::{SpaceId, SubjectId};
-    use brain_storage::frames::{body_bytes, encode_body};
+    use brain_storage::frames::encode_body;
 
     use super::*;
 
@@ -363,6 +362,7 @@ mod tests {
             ScanReport {
                 frames_opened: 1,
                 frames_refused: 0,
+                rows_absent: 0,
                 rows_scored: 4,
                 rows_dropped_dead: 1,
             },
@@ -474,61 +474,24 @@ mod tests {
     }
 
     #[test]
-    fn malformed_bodies_and_absent_rows_name_the_requested_frame() {
-        for (body, expected) in [
-            (vec![0], FrameError::NoHeader(1)),
-            (
-                vec![1, 0],
-                FrameError::Truncated {
-                    found: 2,
-                    rows: 1,
-                    needed: body_bytes(1),
-                },
-            ),
+    fn malformed_bodies_and_absent_rows_are_skipped() {
+        for body in [
+            vec![0],
+            vec![1, 0],
+            encode_body(&[(1, vector(1.0, 0.0))]).unwrap(),
         ] {
-            let error = rescore(
+            let (hits, report) = rescore(
                 |_, _, _| Ok(FrameRead::Opened(body.clone())),
                 &LiveRows::default(),
-                &[request(1, 9, 123, 0)],
+                &[request(1, 9, 123, 1)],
                 &vector(1.0, 0.0),
                 0.0,
                 10,
             )
-            .unwrap_err();
-            match error {
-                ScanError::FrameBody {
-                    segment,
-                    frame_offset,
-                    source,
-                } => {
-                    assert_eq!((segment, frame_offset), (9, 123));
-                    assert_eq!(source, expected);
-                }
-                other => panic!("expected invalid body, got {other:?}"),
-            }
+            .unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(report.rows_scored, 0);
         }
-        let error = rescore(
-            |_, _, _| {
-                Ok(FrameRead::Opened(
-                    encode_body(&[(1, vector(1.0, 0.0))]).unwrap(),
-                ))
-            },
-            &LiveRows::default(),
-            &[request(1, 9, 123, 1)],
-            &vector(1.0, 0.0),
-            0.0,
-            1,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            ScanError::RowOutOfBounds {
-                segment: 9,
-                frame_offset: 123,
-                row_index: 1,
-                rows: 1,
-            },
-        ));
     }
 
     #[test]

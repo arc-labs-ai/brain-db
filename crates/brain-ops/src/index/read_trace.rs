@@ -247,6 +247,7 @@ mod tests {
         let report = ScanReport {
             frames_opened: frames,
             frames_refused: 0,
+            rows_absent: 0,
             rows_scored: rows,
             rows_dropped_dead: 2,
         };

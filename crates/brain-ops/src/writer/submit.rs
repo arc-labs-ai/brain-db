@@ -461,7 +461,7 @@ impl RealWriterHandle {
     /// Memory pointers commit with their memory rows and always name sealed,
     /// synced frames. A crash before commit can leave frames with no pointers;
     /// the tip counts these orphans and a later rebuild must tolerate them.
-    /// The sealed by-id vector remains authoritative for reads during dual write.
+    /// The durable pointer selects the vector from its sealed frame.
     ///
     /// # Errors
     /// - [`WriterError::NotFound`] for missing rows.
@@ -1139,12 +1139,8 @@ fn refuse_cross_model_write(write: &Write, active: [u8; 16]) -> Result<(), Write
 ///
 /// Other phases (Link, UpdateKind, etc.) have no HNSW effect.
 ///
-/// Note: no phase here writes a vector to the arena. The embedding's
-/// durable home is the by-id `MEMORY_VECTORS_TABLE` row; arena bytes
-/// are populated only by WAL recovery on shard restart, and HNSW serves
-/// vectors out of its own in-memory storage. The one live arena write
-/// is a hard FORGET zeroing its slot, which happens at the
-/// shard/storage boundary and not here.
+/// Vectors are durable in sealed frames before metadata commits their pointers.
+/// HNSW holds a derived in-memory copy; the arena carries slot metadata.
 fn execute_hnsw_side_effects(writer: &RealWriterHandle, write: &Write) -> Result<(), WriterError> {
     for phase in write.phases.iter() {
         match phase {
@@ -1687,12 +1683,7 @@ mod tests {
         let rows = brain_storage::frames::decode_body(&body).unwrap();
         assert_eq!(rows[usize::from(pointer.row_index())], (id.raw(), vector));
         assert_eq!(
-            crate::memory_artifact::get_artifact_vector(
-                &rtxn,
-                store.subject_keys(),
-                id.to_be_bytes()
-            )
-            .unwrap(),
+            brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, id,).unwrap(),
             Some(vector),
         );
         pointer

@@ -1033,15 +1033,10 @@ fn encode_fresh_then_replay_returns_was_deduplicated_false() {
 // Vector round trip: ENCODE → MEMORY_INSPECT.
 // ---------------------------------------------------------------------------
 
-/// The embedding a write produces has exactly one durable home — the by-id
-/// `memory_vectors` row — and both of its readers must get the identical
-/// floats back out of it: `get_artifact_vector` (the resolver recall uses per
-/// candidate) and `MEMORY_INSPECT` (which folds the `embed` stage's output
-/// back into the per-stage view). The durable artifact bundle carries no copy
-/// of it, so an inspect answer that still shows the vector proves the
-/// hydration, not a leftover.
+/// ENCODE persists a frame and pointer, and inspect hydrates the same vector.
+/// The artifact bundle carries no embedding copy.
 #[test]
-fn encoded_vector_round_trips_to_inspect_and_to_the_by_id_resolver() {
+fn encoded_vector_round_trips_through_frames_and_inspect() {
     use brain_protocol::envelope::request::MemoryInspectRequest;
 
     run_in_glommio(|| async {
@@ -1068,10 +1063,10 @@ fn encoded_vector_round_trips_to_inspect_and_to_the_by_id_resolver() {
         {
             let store = fix.ctx.executor.tenant_store().unwrap();
             let rtxn = store.read_txn().unwrap();
-            let got = brain_ops::memory_artifact::get_artifact_vector(
+            let got = brain_metadata::memory_frames::read_memory_frame(
+                &store,
                 &rtxn,
-                store.subject_keys(),
-                brain_core::MemoryId::from(enc.memory_id).to_be_bytes(),
+                brain_core::MemoryId::from(enc.memory_id),
             )
             .expect("the vector opens")
             .expect("vector resolves by id");

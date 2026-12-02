@@ -164,9 +164,9 @@ pub fn apply_upsert_memory(
     )?;
 
     // Sync outputs of the write, in the SAME wtxn so they commit atomically
-    // with the memory row at no extra transaction cost: the embedding into
-    // the by-id vector table, and the record + analyzed terms into the
-    // durable artifact bundle (MEMORY_INSPECT). The async workers
+    // with the memory row: the record and analyzed terms enter the durable
+    // artifact bundle (MEMORY_INSPECT). The writer publishes the vector
+    // pointer after its frame is durable. The async workers
     // (extractor → graph, HyPE → questions) merge the rest in later.
     {
         let kind_byte = match kind {
@@ -194,7 +194,6 @@ pub fn apply_upsert_memory(
             Some(subject_keys),
             &keying,
             id.to_be_bytes(),
-            vector.to_vec(),
             record,
             keyword_fields,
         )
@@ -387,7 +386,7 @@ pub fn apply_tombstone_memory(
 
         // The derived graph and the stored embedding are recoverable
         // information about the memory, so a hard forget purges the artifact
-        // bundle and the by-id vector row in the same wtxn as the text.
+        // bundle and vector pointer in the same transaction as the text.
         crate::memory_artifact::delete_memory_artifact(wtxn, id.to_be_bytes())
             .map_err(|e| ApplyError::storage("artifact remove (hard forget)", &e))?;
     }
@@ -930,70 +929,6 @@ mod tests {
         }
     }
 
-    /// The embedding a write carries must come back out of the apply path
-    /// bit-for-bit, read the way recall reads it (`get_artifact_vector`), and
-    /// the artifact bundle must not hold a second copy of it.
-    #[test]
-    fn upsert_memory_vector_round_trips_through_the_vector_table() {
-        use brain_protocol::envelope::response::EncodeStageArtifact;
-
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-
-        // A vector with a distinct value in every lane, so a transposed,
-        // truncated or zeroed decode cannot pass.
-        let mut vector = [0.0_f32; VECTOR_DIM];
-        for (i, slot) in vector.iter_mut().enumerate() {
-            *slot = ((i % 11) as f32).mul_add(0.125, -0.5);
-        }
-
-        let mut phase = fixture_phase(id);
-        if let Phase::UpsertMemory { vector: v, .. } = &mut phase {
-            **v = vector;
-        }
-
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &phase,
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let rtxn = db.read_txn().unwrap();
-        let got =
-            crate::memory_artifact::get_artifact_vector(&rtxn, db.subject_keys(), id.to_be_bytes())
-                .expect("the vector opens")
-                .expect("vector resolves by id");
-        assert_eq!(got, vector, "every float survives the write path");
-
-        let bundle: EncodeStageArtifact = brain_metadata::ArtifactReader::open(
-            &rtxn,
-            db.subject_keys(),
-            brain_metadata::RowScope::from_bytes(
-                brain_core::NamespaceId::SYSTEM.raw(),
-                space_id_bytes(space),
-            ),
-        )
-        .unwrap()
-        .get(id)
-        .unwrap()
-        .map(|b| serde_json::from_slice(&b).unwrap())
-        .expect("bundle present");
-        assert!(
-            bundle.vector.is_empty(),
-            "the embedding has one home, and it is not the bundle"
-        );
-        assert!(bundle.record.is_some(), "the record is still bundled");
-    }
-
     #[test]
     fn upsert_memory_writes_row_and_timeline() {
         let (_dir, db) = open_db();
@@ -1450,23 +1385,32 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
+        {
+            let wtxn = db.write_txn().unwrap();
+            for id in [soft_id, hard_id] {
+                brain_metadata::memory_frames::append_memory_frame(
+                    &db,
+                    &wtxn,
+                    id,
+                    nonzero.as_ref(),
+                )
+                .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
         // Both artifact vectors present pre-forget.
         {
             let rtxn = db.read_txn().unwrap();
-            assert!(crate::memory_artifact::get_artifact_vector(
-                &rtxn,
-                db.subject_keys(),
-                soft_id.to_be_bytes()
-            )
-            .expect("the vector opens")
-            .is_some());
-            assert!(crate::memory_artifact::get_artifact_vector(
-                &rtxn,
-                db.subject_keys(),
-                hard_id.to_be_bytes()
-            )
-            .expect("the vector opens")
-            .is_some());
+            assert!(
+                brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, soft_id,)
+                    .expect("the vector opens")
+                    .is_some()
+            );
+            assert!(
+                brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, hard_id,)
+                    .expect("the vector opens")
+                    .is_some()
+            );
         }
 
         let tombstone = |id, mode| Phase::Tombstone {
@@ -1493,23 +1437,15 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         assert!(
-            crate::memory_artifact::get_artifact_vector(
-                &rtxn,
-                db.subject_keys(),
-                soft_id.to_be_bytes()
-            )
-            .expect("the vector opens")
-            .is_some(),
+            brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, soft_id,)
+                .expect("the vector opens")
+                .is_some(),
             "soft forget must retain the artifact embedding until grace"
         );
         assert!(
-            crate::memory_artifact::get_artifact_vector(
-                &rtxn,
-                db.subject_keys(),
-                hard_id.to_be_bytes()
-            )
-            .expect("the vector read does not fault")
-            .is_none(),
+            brain_metadata::memory_frames::read_memory_frame(&db, &rtxn, hard_id,)
+                .expect("the vector read does not fault")
+                .is_none(),
             "hard forget must purge the artifact embedding at rest"
         );
     }

@@ -28,13 +28,8 @@
 //!
 //! Consolidation always clusters recent Episodic memories in the same
 //! context by vector cosine similarity. Each candidate's write-time
-//! vector is resolved by id from the live redb artifact store via
-//! [`brain_ops::memory_artifact::get_artifact_vector`] — the
-//! authoritative in-run vector source, not the memory-mapped arena,
-//! which is populated only by WAL recovery and so holds nothing for a
-//! memory encoded in the current run. A candidate whose stored vector
-//! can't be read (stale, tombstoned, hard-forgotten, or never produced)
-//! is dropped fail-soft, never mis-clustered. The surviving
+//! vector is resolved through its metadata pointer and opened from its space's
+//! sealed frame. A candidate whose vector cannot be reached is skipped. Surviving
 //! candidates are grouped by [`cluster_by_similarity`] within the same
 //! subject, using mutual nearest neighbours above the cosine threshold.
 //! Groups below `min_cluster_size` are dropped; each returned cluster is
@@ -416,17 +411,12 @@ async fn do_consolidation_cycle(
         }
 
         // Group this bucket by subject and mutual cosine neighbours.
-        // Resolve each candidate's write-time vector by
-        // id from the LIVE redb artifact store (`get_artifact_vector`) —
-        // NOT the memory-mapped arena, which is populated only by WAL
-        // recovery and is therefore empty for every memory encoded in the
-        // current run. A candidate whose stored vector can't be read
-        // (forgotten / never produced) is dropped fail-soft, never
-        // mis-clustered.
+        // Resolve each candidate's pointer and open its frame. A candidate
+        // without a reachable vector is left out of clustering.
         let clusters: Vec<Vec<MemoryId>> = {
             let mut resolved: Vec<ClusterCandidate> = Vec::with_capacity(candidates.len());
             for cand in &candidates {
-                let Some(vector) = artifact_vector(ctx, cand.memory_id)? else {
+                let Some(vector) = frame_vector(ctx, cand.memory_id)? else {
                     continue; // fail-soft: no stored vector for this id
                 };
                 resolved.push(ClusterCandidate {
@@ -650,7 +640,7 @@ fn collect_candidates_by_context(
     Ok(by_context)
 }
 
-fn artifact_vector(
+fn frame_vector(
     ctx: &WorkerContext,
     id: MemoryId,
 ) -> Result<Option<[f32; VECTOR_DIM]>, WorkerError> {
@@ -663,11 +653,7 @@ fn artifact_vector(
         // guarantee working. Logged rather than swallowed, and kept distinct
         // from "this store does not hold the row", which is the `Ok(None)`
         // the loop continues on.
-        match brain_ops::memory_artifact::get_artifact_vector(
-            &rtxn,
-            store.subject_keys(),
-            id.to_be_bytes(),
-        ) {
+        match brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, id) {
             Ok(Some(vector)) => return Ok(Some(vector)),
             Ok(None) => {}
             Err(e) => {

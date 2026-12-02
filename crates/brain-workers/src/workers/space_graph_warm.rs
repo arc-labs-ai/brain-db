@@ -161,7 +161,7 @@ mod tests {
         }
     }
 
-    /// Empty arena: the single-space lanes read the live by-id vector store,
+    /// Empty arena: the single-space lanes read pointer-selected vector frames,
     /// never the arena. Its handle is only the shard-read-path marker.
     struct EmptyArena;
 
@@ -221,19 +221,8 @@ mod tests {
                 .unwrap()
                 .insert(&key[..], &())
                 .unwrap();
-            let mut bytes = Vec::with_capacity(VECTOR_DIM * 4);
-            for f in &vector {
-                bytes.extend_from_slice(&f.to_le_bytes());
-            }
-            // Sealed against the row written just above: the little-endian
-            // run is the plaintext, not the stored value.
-            brain_metadata::tables::memory_payload::put_vector_self_scoped(
-                &wtxn,
-                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                id,
-                &bytes,
-            )
-            .unwrap();
+            brain_metadata::memory_frames::append_memory_frame(metadata, &wtxn, id, &vector)
+                .unwrap();
         }
         wtxn.commit().unwrap();
     }

@@ -13,10 +13,10 @@
 //! MetadataDb` block in its own file).
 //!
 //! - [`memory`] — Encode / Forget / RestoreMemory /
-//!   UpdateKind / UpdateSession / MigrateEmbedding
+//!   UpdateKind / UpdateSession
 //! - [`edge`] — Link / Unlink
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
-//! - [`reclaim`] — Reclaim / Consolidate
+//! - [`reclaim`] — Reclaim
 //! - [`checkpoint`] — CheckpointBegin (inlined here as in-memory) / CheckpointEnd
 //! - [`currency`] — the stored half of §6c's retroactive invalidation and
 //!   `re-tier`, shared by the live apply path and the replay arms
@@ -74,10 +74,13 @@ impl MetadataSink for MetadataDb {
             WalPayload::Link(p) => self.apply_link(lsn, timestamp_ns, p),
             WalPayload::Unlink(p) => self.apply_unlink(lsn, timestamp_ns, p),
             WalPayload::Reclaim(p) => self.apply_reclaim(lsn, p),
-            WalPayload::Consolidate(p) => self.apply_consolidate(lsn, timestamp_ns, p),
+            WalPayload::Consolidate(_) | WalPayload::MigrateEmbedding(_) => {
+                Err(MetadataSinkError::Corruption(
+                    "unsupported memory WAL kind; rebuild the local store".into(),
+                ))
+            }
             WalPayload::UpdateKind(p) => self.apply_update_kind(lsn, timestamp_ns, p),
             WalPayload::UpdateSession(p) => self.apply_update_session(lsn, timestamp_ns, p),
-            WalPayload::MigrateEmbedding(p) => self.apply_migrate_embedding(lsn, p),
             WalPayload::CheckpointBegin(p) => {
                 self.note_checkpoint_begin(p.checkpoint_id, p.started_at_unix_nanos);
                 self.bump_next_lsn(lsn)
@@ -464,16 +467,14 @@ mod tests {
         MEMORIES_TABLE,
     };
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-    use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
     use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
     use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
     use crate::tables::text::TEXTS_TABLE;
     use brain_core::{EdgeKind, EdgeOrigin, MemoryId, MemoryKind, RequestId, SessionId, SpaceId};
     use brain_storage::wal::payload::{
         CheckpointBeginPayload, CheckpointEndPayload, EdgePayload, EncodePayload, ForgetMode,
-        ForgetPayload, ForgetReason, LinkPayload, MigrateEmbeddingPayload, ReclaimPayload,
-        RestorePayload, TxnBeginPayload, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload,
-        WalPayload,
+        ForgetPayload, ForgetReason, LinkPayload, ReclaimPayload, RestorePayload, TxnBeginPayload,
+        UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
     };
     use std::path::PathBuf;
 
@@ -498,10 +499,18 @@ mod tests {
     }
 
     fn sample_encode(slot: u64, byte: u8) -> EncodePayload {
+        sample_encode_in_scope(
+            slot,
+            byte,
+            crate::RowScope::from_bytes(u32::from(byte), aid(byte).into()),
+        )
+    }
+
+    fn sample_encode_in_scope(slot: u64, byte: u8, scope: crate::RowScope) -> EncodePayload {
         let keys = crate::tables::entity_mention::fixture_entity_keys();
         let sealed = crate::recovery::memory::seal_encode_payloads(
             Some(&keys as &dyn crate::tables::entity_mention::SubjectDataKeys),
-            crate::RowScope::from_bytes(u32::from(byte), aid(byte).into()),
+            scope,
             mid(slot, 1),
             None,
             &format!("text for memory {byte}"),
@@ -511,8 +520,8 @@ mod tests {
         EncodePayload {
             memory_id: mid(slot, 1),
             request_id: rid(byte),
-            space_id: aid(byte),
-            namespace_id: brain_core::NamespaceId::from(u32::from(byte)),
+            space_id: scope.space(),
+            namespace_id: brain_core::NamespaceId::from(scope.namespace_id),
             session_id: SessionId(42),
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
@@ -1022,9 +1031,7 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
-        let mut enc = sample_encode(1, 1);
-        enc.space_id = SpaceId::from(SPACE_BASE);
-        enc.namespace_id = brain_core::NamespaceId::from(1);
+        let enc = sample_encode_in_scope(1, 1, crate::RowScope::from_bytes(1, SPACE_BASE));
         let id = enc.memory_id;
         db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
 
@@ -1385,16 +1392,15 @@ mod tests {
         assert_ne!(m.flags & flags::HARD_FORGOTTEN, 0);
     }
 
-    /// Seed a MEMORY_ARTIFACTS + MEMORY_VECTORS row for `id`. Recovery's
-    /// `apply_encode` doesn't rebuild these derived tables, so we stand them
-    /// up directly to exercise the hard-forget purge path.
+    /// Seed an artifact bundle and frame to exercise hard-forget cleanup.
     fn seed_artifact(db: &MetadataDb, id: MemoryId) {
         use crate::tables::memory_payload as payload;
         let wtxn = db.write_txn().unwrap();
         let keying = payload::keying_of_row_in_write(&wtxn, id).unwrap();
         let keys = db.subject_keys();
         payload::put_artifacts_keyed(&wtxn, keys, &keying, id, b"{}").unwrap();
-        payload::put_vector_keyed(&wtxn, keys, &keying, id, &[1u8, 2, 3, 4]).unwrap();
+        crate::memory_frames::append_memory_frame(db, &wtxn, id, &[0.25; brain_core::VECTOR_DIM])
+            .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1457,12 +1463,11 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_some());
-        assert!(rtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .is_some());
+        assert!(
+            crate::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(key))
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Hard FORGET replay: same deactivation as soft PLUS HARD_FORGOTTEN set
@@ -1518,12 +1523,11 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
-        assert!(rtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .is_none());
+        assert!(
+            crate::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(key))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1760,9 +1764,7 @@ mod tests {
 
     fn vector_present(db: &MetadataDb, id: MemoryId) -> bool {
         let rtxn = db.read_txn().unwrap();
-        rtxn.open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
+        crate::memory_vector_pointer_get(&rtxn, id)
             .unwrap()
             .is_some()
     }
@@ -2024,12 +2026,11 @@ mod tests {
             .get(&key)
             .unwrap()
             .is_none());
-        assert!(rtxn
-            .open_table(MEMORY_VECTORS_TABLE)
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .is_none());
+        assert!(
+            crate::memory_vector_pointer_get(&rtxn, MemoryId::from_be_bytes(key))
+                .unwrap()
+                .is_none()
+        );
     }
 
     // ---------- Link / Unlink ----------
@@ -2183,62 +2184,6 @@ mod tests {
         );
     }
 
-    // ---------- Consolidate ----------
-
-    #[test]
-    fn consolidate_inserts_new_memory() {
-        use brain_storage::wal::payload::ConsolidatePayload;
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        let new_id = mid(100, 1);
-        // A CONSOLIDATE seals at the PRODUCER under the space-level payload
-        // key; the summary names no subject, and that absence is the statement.
-        let keys_c = crate::tables::entity_mention::fixture_entity_keys();
-        let sealed_c = crate::recovery::memory::seal_consolidate_payloads(
-            Some(&keys_c as &dyn crate::tables::entity_mention::SubjectDataKeys),
-            crate::RowScope::from_bytes(1, aid(1).into()),
-            new_id,
-            "consolidated summary",
-            &vec![0.0; brain_core::VECTOR_DIM],
-        )
-        .expect("the fixture key source holds the space-level payload key");
-        db.apply(
-            1,
-            TS,
-            &WalPayload::Consolidate(ConsolidatePayload {
-                new_memory_id: new_id,
-                namespace_id: brain_core::NamespaceId::from(1),
-                space_id: aid(1),
-                source_memory_ids: vec![mid(1, 1), mid(2, 1)],
-                sealed_text: sealed_c.sealed_text.clone(),
-                text_len: sealed_c.text_len,
-                sealed_vector: sealed_c.sealed_vector.clone(),
-                vector_dims: sealed_c.vector_dims,
-                embedding_model_fp: [0xCC; 16],
-                tier: brain_core::TrustTier::Observed as u8,
-            }),
-        )
-        .unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let m = rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&new_id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(m.kind, memory_kind_to_u8(MemoryKind::Consolidated));
-        assert_eq!(m.consolidated_at_unix_nanos, Some(TS));
-    }
-
     // ---------- UpdateKind / UpdateSession ----------
 
     #[test]
@@ -2376,61 +2321,6 @@ mod tests {
             timeline_keys(&db).is_empty(),
             "a forgotten memory holds no timeline entry"
         );
-    }
-
-    // ---------- MigrateEmbedding ----------
-
-    #[test]
-    fn migrate_embedding_changes_memory_fingerprint() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        let enc = sample_encode(1, 1);
-        let id = enc.memory_id;
-        let new_fp = [0x99; 16];
-        // The record's scope and subject must match the row `sample_encode`
-        // landed, or the tenant wall skips the migration rather than applying it.
-        let keys_m = crate::tables::entity_mention::fixture_entity_keys();
-        let sealed_m = crate::recovery::memory::seal_migrate_vector(
-            Some(&keys_m as &dyn crate::tables::entity_mention::SubjectDataKeys),
-            crate::RowScope::from_bytes(1, aid(1).into()),
-            id,
-            None,
-            &vec![0.0; brain_core::VECTOR_DIM],
-        )
-        .expect("the fixture key source holds the space-level payload key");
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-                memory_id: id,
-                namespace_id: brain_core::NamespaceId::from(1),
-                space_id: aid(1),
-                subject: None,
-                old_fingerprint: [1; 16],
-                new_fingerprint: new_fp,
-                sealed_vector: sealed_m.sealed_vector.clone(),
-                vector_dims: sealed_m.vector_dims,
-            }),
-        )
-        .unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let m = rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(m.embedding_model_fp, new_fp);
     }
 
     // ---------- Checkpoint pairing ----------

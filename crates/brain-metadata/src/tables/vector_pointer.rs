@@ -2,6 +2,10 @@
 //! frame offset, row index, and sealing key variant. The sealed vector bytes
 //! live in the space's append-only segments; nothing in redb holds a vector.
 //!
+//! Pre-frame stores have rows with no pointers, so those vectors are unreachable.
+//! No backward compatibility is provided; local stores must be rebuilt. Destroying
+//! the sealing key makes a vector unreadable; its frame bytes remain until compaction.
+//!
 //! Pointers encode to 19 bytes with big-endian integer fields and a trailing
 //! sealing tag. Their byte order preserves `(segment, frame_offset)` order.
 //! Frame fetches group every

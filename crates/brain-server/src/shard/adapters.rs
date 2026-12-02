@@ -39,7 +39,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_ops::memory_artifact::decode_vector;
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
 use brain_storage::arena::ArenaFile;
@@ -119,7 +118,7 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 
 /// Yields a `(MemoryId, vector)` for every live (active, non-hard-forgotten)
 /// memory by joining `MEMORIES_TABLE` (membership + tombstone state) with
-/// redb `memory_vectors`, the embedding's only durable home.
+/// pointer-selected sealed frames, the embedding's durable home.
 ///
 /// This is the rebuild substrate for **runtime** full rebuilds (the HNSW
 /// maintenance worker and the admin `rebuild-ann` route). Unlike
@@ -185,21 +184,6 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                 let table = rtxn
                     .open_table(MEMORIES_TABLE)
                     .map_err(|e| RebuildSourceError::Failed(format!("open memories: {e}")))?;
-                // One reader for the whole scan, not one per row: this walks
-                // every live memory in the store.
-                //
-                // The captured scope is a placeholder and MUST stay unused:
-                // a rebuild spans every space in the store, so there is no one
-                // caller scope to assert, and every read below goes through
-                // `get_of_row`, which takes the keying from the row's own
-                // scope. A `get(id)` on this reader would check against
-                // namespace 0 and refuse everything.
-                let vectors = brain_metadata::VectorReader::open(
-                    &rtxn,
-                    metadata.subject_keys(),
-                    brain_metadata::RowScope::from_bytes(0, [0u8; 16]),
-                )
-                .map_err(|e| RebuildSourceError::Failed(format!("open vector reader: {e}")))?;
                 for entry in table
                     .iter()
                     .map_err(|e| RebuildSourceError::Failed(format!("memories iter: {e}")))?
@@ -219,23 +203,14 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
                     if !row.is_active() || row.is_hard_forgotten() {
                         continue;
                     }
-                    // The vector lives in redb `memory_vectors`, written on the
-                    // ack path. A missing row means the memory has no stored
-                    // vector — skip rather than insert a zero vector that would
-                    // pollute nearest-neighbour scores.
-                    // Three states. `Ok(None)` is a memory with no stored
-                    // vector; an `Err` is a vector that is THERE and will not
-                    // open — an erased subject's embedding. Both skip the
-                    // row, because a rebuild must not abort over one erasure,
-                    // but only the second is logged: conflating them would
-                    // make a sealed class read as an absent one.
-                    let vec = match vectors
-                        .get_of_row(&row)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| {
-                            b.map(|b| decode_vector(&b).map_err(|e| e.to_string()))
-                                .transpose()
-                        }) {
+                    // Missing pointers and unreadable frames skip this row. An
+                    // erasure must not prevent rebuilding the other memories.
+                    let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
+                        metadata,
+                        &rtxn,
+                        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+                    );
+                    let vec = match vectors.get_of_row(&row) {
                         Ok(Some(v)) => v,
                         Ok(None) => continue,
                         Err(e) => {
@@ -284,7 +259,7 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
 /// What this type is still FOR: the semantic retriever reads
 /// `arena.is_some()` to decide that the shard read path is active, which is
 /// what admits the single-space brute-force lane. Every vector that lane
-/// scores comes from the sealed by-id row, which is the embedding's only
+/// scores comes from the pointer-selected sealed frame, the embedding's
 /// durable home.
 ///
 /// It takes the shared arena handle and drops it, so the shard's wiring is
@@ -450,7 +425,7 @@ impl WalRetentionSource for WalDirRetentionSource {
 /// commit is in the copied redb file. Recovery replays the bundled WAL from
 /// `durable_lsn` forward. `arena.bin` is a derived at-rest image, never the
 /// sole home of anything recovery needs. A live memory's embedding is
-/// committed to redb `memory_vectors` on the ENCODE ack path, arena slot
+/// committed to sealed frames on the ENCODE ack path, arena slot
 /// contents are materialised only by WAL replay, and every HNSW rebuild — at
 /// boot and at runtime — enumerates redb. A torn or stale arena image therefore
 /// costs nothing a rebuild from redb does not restore. The msync guarantees
@@ -1081,7 +1056,6 @@ mod tests {
     fn redb_rebuild_source_enumerates_live_same_run_memories() {
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
         use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
-        use brain_ops::memory_artifact::put_memory_vector;
         use brain_planner::executor::context::NamespaceStores;
 
         let tmp = TempDir::new().unwrap();
@@ -1147,13 +1121,11 @@ mod tests {
             }
             for (slot, first) in [(1u64, 0.25_f32), (2, 0.5), (3, 0.75)] {
                 let id = MemoryId::pack(0, slot, 1);
-                put_memory_vector(
+                brain_metadata::memory_frames::append_memory_frame(
+                    &metadata,
                     &wtxn,
-                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                        .expect("keying"),
-                    id.to_be_bytes(),
-                    &live_vec(first),
+                    id,
+                    live_vec(first).as_slice().try_into().unwrap(),
                 )
                 .expect("seed vector");
             }
@@ -1181,13 +1153,11 @@ mod tests {
             }
             for (slot, first) in [(9u64, 0.9_f32), (3, 0.75)] {
                 let id = MemoryId::pack(0, slot, 1);
-                put_memory_vector(
+                brain_metadata::memory_frames::append_memory_frame(
+                    &shard_store,
                     &wtxn,
-                    Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                    &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, id)
-                        .expect("keying"),
-                    id.to_be_bytes(),
-                    &live_vec(first),
+                    id,
+                    live_vec(first).as_slice().try_into().unwrap(),
                 )
                 .expect("seed vector");
             }
@@ -1677,7 +1647,6 @@ mod tests {
     fn snapshot_bundle_reconstructs_vectors_from_redb_not_arena() {
         use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-        use brain_ops::memory_artifact::put_memory_vector;
         use brain_planner::executor::context::NamespaceStores;
 
         let tmp = TempDir::new().unwrap();
@@ -1728,13 +1697,11 @@ mod tests {
             }
             let mut v = vec![0.0_f32; VECTOR_DIM];
             v[0] = 0.75;
-            put_memory_vector(
+            brain_metadata::memory_frames::append_memory_frame(
+                &metadata,
                 &wtxn,
-                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                &brain_metadata::tables::memory_payload::keying_of_row_in_write(&wtxn, memory_id)
-                    .expect("keying"),
-                memory_id.to_be_bytes(),
-                &v,
+                memory_id,
+                v.as_slice().try_into().unwrap(),
             )
             .expect("seed vector");
             wtxn.commit().expect("commit");

@@ -122,13 +122,11 @@
 //! and a **memory row** keeps its place in the space while its subject
 //! column goes to `None` and its dedup back-reference with it.
 //!
-//! **A memory row's payload stays, and that is the guarantee rather than
-//! a leftover.** The text, the write-artifact bundle and the by-id
-//! embedding are ciphertext under a key this phase destroyed, so they
-//! read as a refusal. Deleting the rows instead would turn that refusal
-//! into an absent payload, and an absent payload reads as `Ok(None)` —
-//! a read returning *less* where §9a requires it to refuse. The
-//! ciphertext is kept precisely so the refusal survives.
+//! **Key destruction makes the memory's sealed content unreadable.** Text and
+//! write-artifact ciphertext remain and refuse reads after the subject column is
+//! cleared. Embeddings live in sealed frames: their bytes remain until compaction,
+//! and the subject pointer cannot be opened under the space key. Replaying an
+//! erased memory creates no vector when its subject key is destroyed.
 //!
 //! **What the overwrite does not reach on a memory row.** Its timestamps
 //! and its space stay: the timeline and membership indexes are keyed on
@@ -166,12 +164,12 @@
 //! **Crypto-shredding reaches five payload classes, not the whole row
 //! store.** A destroyed subject key reaches entity names on their
 //! mentions, a relation row's properties, and a subject-named memory's
-//! text, write-artifact bundle and by-id embedding
-//! ([`crate::tables::memory_payload`]). It reaches nothing belonging to
+//! text and write-artifact bundle ([`crate::tables::memory_payload`]), and its
+//! sealed frame embedding ([`crate::memory_frames`]). It reaches nothing belonging to
 //! a memory that names no subject: those three classes are sealed under
 //! the **space-level payload key**, which is cover and not erasure, and
-//! whose remedy is a space purge. The arena, the WAL's plaintext text
-//! and vector, the aid vectors, the trigram index, the entity vectors,
+//! whose remedy is a space purge. The arena's slot metadata, the aid vectors,
+//! the trigram index, the entity vectors,
 //! lexical terms, edge adjacency, the LLM cache, the pinned context,
 //! the plaintext scope columns and a statement row's object values are
 //! outside every key in the tree, and the receipt

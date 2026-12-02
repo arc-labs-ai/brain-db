@@ -4,55 +4,19 @@
 //! - [`EncodePayload`] — insert memory + text + idempotency + fingerprint + edges
 //! - [`ForgetPayload`] — tombstone (clear ACTIVE + stamp tombstoned_at),
 //!   drop timeline + dedup fingerprint; hard mode also sets HARD_FORGOTTEN
-//!   and purges text + artifact + vector rows and the vector pointer
+//!   and purges text + artifacts and removes the vector pointer
 //! - [`UpdateKindPayload`] — change a memory's kind
 //! - [`UpdateSessionPayload`] — change a memory's session_id and refile its
 //!   timeline entry under the new session
-//! - [`MigrateEmbeddingPayload`] — swap the embedding fingerprint and copy the
-//!   record's sealed new vector into the embedding's durable home, within the
-//!   record's own `(namespace, space)` scope
 //!
 //! Every helper opens its own write txn, applies, calls
 //! `MetadataDb::bump_next_lsn_in_txn`, then commits.
 //!
-//! ## Sealed row payloads are copied; frame payloads are opened and re-sealed
-//!
-//! An ENCODE record carries its text and its embedding already sealed: the
-//! encode path seals them before the append, under the key the memory's
-//! subject column names and bound to `space : memory : subject` plus the
-//! class's purpose tag. That binding is exactly the one the row store uses,
-//! so replay inserts the ciphertext verbatim and needs **no key** for either
-//! class.
-//!
-//! The same holds for the two sibling kinds, and the producer halves of all
-//! three live in this module so the seal and the copy cannot drift apart:
-//! [`seal_encode_payloads`] under the row's subject key or the space-level
-//! payload key, [`seal_consolidate_payloads`] always under the space-level
-//! payload key because a summary names no subject, and
-//! [`seal_migrate_vector`] under the key the target row named at the moment of
-//! the migration.
-//!
-//! **A record sealed under a subject whose key has since been destroyed is
-//! still copied.** The variant check is against the subject the record names,
-//! not against the row's column, so phase 1 having unnamed that row does not
-//! turn the copy into corruption and does not abort the boot. The refusal
-//! lands at the first read instead, as a destroyed-key answer rather than an
-//! absence.
-//!
-//! Two consequences, and both are the point. Replay cannot read an erased
-//! subject's text, so it cannot put it back in the clear. And the row it
-//! rebuilds answers a later read with "the key that opens this is gone"
-//! rather than with "there is no text here" — the destroyed-key answer is
-//! the citation §9a asks a later unwrap to give, and an absence is not one.
-//!
-//! Frame-aware ENCODE replay opens the row's sealed embedding and re-seals it
-//! into a frame. Each record produces a one-row frame, even when the live
-//! transaction grouped several rows into a frame; compaction may repack them.
-//! A destroyed subject or space key skips the frame and pointer with a warning.
-//! This skip is valid only during dual write, while the by-id sealed embedding
-//! is still copied into the row store. The write-artifact bundle also needs a
-//! key because replay produces it. Missing keys skip that bundle too, without
-//! making a shard unbootable.
+//! ENCODE copies sealed text and opens its WAL embedding to append a sealed frame.
+//! Each vector produces one frame and a pointer committed with its memory row.
+//! Destroyed subject or space keys skip the vector and pointer; the replayed row
+//! then has no vector. The artifact bundle also requires a live key and is skipped
+//! when that key is gone. Existing sealed frame bytes remain until compaction.
 //!
 //! ## The tenant wall on a replayed mutation
 //!
@@ -65,17 +29,14 @@
 //! the boot completes.
 
 use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
-use brain_storage::frames::pipeline::{FrameAppender, PipelineError};
-use brain_storage::frames::writer::FrameKey;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
-    EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload, RestorePayload,
-    UpdateKindPayload, UpdateSessionPayload,
+    EncodePayload, ForgetMode, ForgetPayload, RestorePayload, UpdateKindPayload,
+    UpdateSessionPayload,
 };
 use redb::ReadableTable;
 
 use crate::db::MetadataDb;
-use crate::frame_crypto::{FrameCrypto, FrameCryptoError};
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::fingerprint::{
@@ -90,13 +51,10 @@ use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use crate::tables::memory_payload::{
     MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError,
 };
-use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
-use crate::tables::vector_pointer::{
-    memory_vector_pointer_put, memory_vector_pointer_remove, SealedUnder, VectorPointer,
-};
+use crate::tables::vector_pointer::memory_vector_pointer_remove;
 
 use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
@@ -106,20 +64,11 @@ use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
 /// The sealed text and embedding one WAL record carries.
 ///
-/// One shape for all three kinds that carry a memory's content — ENCODE,
-/// CONSOLIDATE and MIGRATE_EMBEDDING — because the seal, the binding and the
-/// pair of lengths beside the blobs are the same for each. Which key they are
-/// under differs, and that is decided by the subject the producer passes, not
-/// by this type.
-///
-/// Built by the WRITE path before the record is appended, so the log never
-/// holds a plaintext text or a plaintext embedding, and replay has ciphertext
-/// to copy rather than plaintext to re-seal.
+/// Built before ENCODE appends the record, so the log holds no plaintext text
+/// or embedding. Replay copies the text seal and opens the vector to seal a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedMemoryPayloads {
-    /// The sealed text, as [`encode_sealed_payload`] renders it. Empty only
-    /// for a kind that carries no text — MIGRATE_EMBEDDING moves a vector and
-    /// nothing else.
+    /// The sealed text, as [`encode_sealed_payload`] renders it.
     pub sealed_text: Vec<u8>,
     /// Byte length of the plaintext behind `sealed_text`.
     pub text_len: u32,
@@ -130,7 +79,7 @@ pub struct SealedMemoryPayloads {
     pub vector_dims: u16,
 }
 
-/// A memory's embedding in the plaintext shape the row store seals: a flat
+/// A memory's embedding in the plaintext shape the WAL seals: a flat
 /// little-endian `f32` run.
 ///
 /// One function, so the producer and replay cannot disagree about the
@@ -144,29 +93,67 @@ pub fn vector_to_plaintext(vector: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// A sealed payload as the WAL carries it.
+/// A WAL payload and the scope its producer sealed it under.
+///
+/// The scope remains readable when authentication refuses a relocated payload.
+/// It must agree with the replayed record before any payload is reconstructed.
+/// The ciphertext also authenticates this scope through its associated data.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct ScopedWalPayload {
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    payload: MemoryPayload,
+}
+
+/// A sealed payload and its sealing scope as the WAL carries them.
 ///
 /// The WAL layer treats these bytes as opaque and links no cryptographic
 /// implementation; this is the one place that renders them, so the producer
 /// and replay share an encoding by construction rather than by convention.
 #[must_use]
-pub fn encode_sealed_payload(payload: &MemoryPayload) -> Vec<u8> {
-    rkyv::to_bytes::<rkyv::rancor::Error>(payload)
-        .expect("MemoryPayload is rkyv-serializable")
+pub fn encode_sealed_payload(scope: RowScope, payload: &MemoryPayload) -> Vec<u8> {
+    let stored = ScopedWalPayload {
+        namespace_id: scope.namespace_id,
+        space_id_bytes: scope.space_id_bytes,
+        payload: payload.clone(),
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
+        .expect("ScopedWalPayload is rkyv-serializable")
         .into_vec()
 }
 
 /// The sealed payload a WAL record carries.
 ///
 /// # Errors
-/// [`MemoryPayloadError::Unreadable`] when the bytes are not a `MemoryPayload`
+/// [`MemoryPayloadError::Unreadable`] when the bytes are not a scoped WAL payload
 /// — which, inside a CRC-checked WAL record, is corruption and not a wrong
 /// key.
 pub fn decode_sealed_payload(bytes: &[u8]) -> Result<MemoryPayload, MemoryPayloadError> {
+    Ok(decode_scoped_wal_payload(bytes)?.payload)
+}
+
+fn decode_scoped_wal_payload(bytes: &[u8]) -> Result<ScopedWalPayload, MemoryPayloadError> {
     let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     buf.extend_from_slice(bytes);
-    rkyv::from_bytes::<MemoryPayload, rkyv::rancor::Error>(&buf)
+    rkyv::from_bytes::<ScopedWalPayload, rkyv::rancor::Error>(&buf)
         .map_err(|_| MemoryPayloadError::Unreadable)
+}
+
+/// Refuse another scope's payload before copying or opening it for reconstruction.
+fn decode_payload_in_scope(
+    bytes: &[u8],
+    scope: RowScope,
+) -> Result<MemoryPayload, MetadataSinkError> {
+    let stored = decode_scoped_wal_payload(bytes)
+        .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL payload: {e}")))?;
+    if stored.namespace_id != scope.namespace_id || stored.space_id_bytes != scope.space_id_bytes {
+        return Err(MetadataSinkError::ScopeMismatch(format!(
+            "payload sealed for namespace {} space {:02x?}; \
+             replay names namespace {} space {:02x?}",
+            stored.namespace_id, stored.space_id_bytes, scope.namespace_id, scope.space_id_bytes,
+        )));
+    }
+    Ok(stored.payload)
 }
 
 /// The keying a memory's payloads seal under, before the memory row exists.
@@ -227,21 +214,27 @@ pub fn seal_encode_payloads(
     vector: &[f32],
 ) -> Result<SealedMemoryPayloads, MemoryPayloadError> {
     let keying = keying_before_the_row(scope, memory_id, subject)?;
-    let sealed_text = encode_sealed_payload(&crate::tables::memory_payload::seal(
-        keys,
-        &keying,
-        MemoryPayloadClass::Text,
-        text.as_bytes(),
-    )?);
+    let sealed_text = encode_sealed_payload(
+        scope,
+        &crate::tables::memory_payload::seal(
+            keys,
+            &keying,
+            MemoryPayloadClass::Text,
+            text.as_bytes(),
+        )?,
+    );
     let (sealed_vector, vector_dims) = if vector.is_empty() {
         (Vec::new(), 0u16)
     } else {
-        let sealed = encode_sealed_payload(&crate::tables::memory_payload::seal(
-            keys,
-            &keying,
-            MemoryPayloadClass::Vector,
-            &vector_to_plaintext(vector),
-        )?);
+        let sealed = encode_sealed_payload(
+            scope,
+            &crate::tables::memory_payload::seal(
+                keys,
+                &keying,
+                MemoryPayloadClass::Vector,
+                &vector_to_plaintext(vector),
+            )?,
+        );
         (
             sealed,
             u16::try_from(vector.len()).map_err(|_| MemoryPayloadError::Unreadable)?,
@@ -255,96 +248,10 @@ pub fn seal_encode_payloads(
     })
 }
 
-/// Seal one CONSOLIDATE's summary text and embedding for the WAL record that
-/// is about to carry them.
-///
-/// **There is no subject parameter, and its absence is the design.** §8a
-/// clusters within one `(space, subject)`, but a summary names no single
-/// contributing end user and §3c refuses every candidate attribution for one —
-/// the delegating credential, the knowledge-base subject, an all-zero id —
-/// because each would put content beyond the reach of every erasure. So both
-/// classes seal under the **space-level payload key**, and the binding's third
-/// component renders as the space literal rather than as any subject's id.
-///
-/// That buys **cover and not erasure**: a space purge destroys the key, and no
-/// subject erasure can name it. The class stays in **I4**'s not-reached column
-/// with its cover changed from plaintext to a purge, which is a different
-/// outcome from being reached.
-///
-/// # Errors
-/// [`MemoryPayloadError::NoSpaceKey`] when the space-level payload key is
-/// absent, purged, or no key source is attached. A record that cannot be
-/// sealed is not appended: §9a refuses a guarantee it cannot honour, and the
-/// write side of that rule is the same.
-pub fn seal_consolidate_payloads(
-    keys: Option<&dyn SubjectDataKeys>,
-    scope: RowScope,
-    memory_id: brain_core::MemoryId,
-    text: &str,
-    vector: &[f32],
-) -> Result<SealedMemoryPayloads, MemoryPayloadError> {
-    let keying = keying_before_the_row(scope, memory_id, None)?;
-    let sealed_text = encode_sealed_payload(&crate::tables::memory_payload::seal(
-        keys,
-        &keying,
-        MemoryPayloadClass::Text,
-        text.as_bytes(),
-    )?);
-    let sealed_vector = encode_sealed_payload(&crate::tables::memory_payload::seal(
-        keys,
-        &keying,
-        MemoryPayloadClass::Vector,
-        &vector_to_plaintext(vector),
-    )?);
-    Ok(SealedMemoryPayloads {
-        sealed_text,
-        text_len: u32::try_from(text.len()).unwrap_or(u32::MAX),
-        sealed_vector,
-        vector_dims: u16::try_from(vector.len()).map_err(|_| MemoryPayloadError::Unreadable)?,
-    })
-}
-
-/// Seal one MIGRATE_EMBEDDING's new vector for the WAL record that is about to
-/// carry it.
-///
-/// `subject` is the subject the target row names at the moment of the
-/// migration, and it is pinned into the record beside the ciphertext. §8b's
-/// shadow vector set is written under the *new* model's keys for the *same*
-/// subject, so that subject's data key still reaches it and an erasure still
-/// does — which is only true if the key is the row's own, and not whichever
-/// identity happens to be connected when a replay runs.
-///
-/// Returns the sealed blob and the element count behind it. No text: a
-/// re-embedding moves a vector and changes nothing else about the memory.
-///
-/// # Errors
-/// [`MemoryPayloadError::NoSubjectKey`] when the named subject's key is absent
-/// or destroyed; [`MemoryPayloadError::NoSpaceKey`] when the row names no
-/// subject and the space-level payload key is absent or purged. A migration
-/// that cannot seal is refused rather than written in the clear.
-pub fn seal_migrate_vector(
-    keys: Option<&dyn SubjectDataKeys>,
-    scope: RowScope,
-    memory_id: brain_core::MemoryId,
-    subject: Option<crate::tables::memory::MemorySubject>,
-    vector: &[f32],
-) -> Result<SealedMemoryPayloads, MemoryPayloadError> {
-    let keying = keying_before_the_row(scope, memory_id, subject)?;
-    let sealed_vector = encode_sealed_payload(&crate::tables::memory_payload::seal(
-        keys,
-        &keying,
-        MemoryPayloadClass::Vector,
-        &vector_to_plaintext(vector),
-    )?);
-    Ok(SealedMemoryPayloads {
-        sealed_text: Vec::new(),
-        text_len: 0,
-        sealed_vector,
-        vector_dims: u16::try_from(vector.len()).map_err(|_| MemoryPayloadError::Unreadable)?,
-    })
-}
-
 /// Insert a sealed payload a WAL record carried, verbatim, into `table`.
+///
+/// Refuses a payload sealed for a namespace or space other than the record's,
+/// including when its key is destroyed and replay cannot open it.
 ///
 /// **The variant is checked against the subject the RECORD names, not against
 /// the subject column of the row in the store.** For an ENCODE the two are the
@@ -368,11 +275,11 @@ pub(super) fn copy_sealed_into(
     wtxn: &redb::WriteTransaction,
     table: redb::TableDefinition<'static, [u8; 16], MemoryPayload>,
     memory_id: brain_core::MemoryId,
+    scope: RowScope,
     record_names_a_subject: bool,
     bytes: &[u8],
 ) -> Result<(), MetadataSinkError> {
-    let payload = decode_sealed_payload(bytes)
-        .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL payload: {e}")))?;
+    let payload = decode_payload_in_scope(bytes, scope)?;
     let variant_matches = match &payload {
         MemoryPayload::Subject(_) => record_names_a_subject,
         MemoryPayload::Space(_) => !record_names_a_subject,
@@ -397,7 +304,11 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &EncodePayload,
     ) -> Result<(), MetadataSinkError> {
-        self.apply_encode_inner(lsn, timestamp_ns, p, None)
+        let paths = brain_storage::layout::SpacePaths::at(
+            self.path().parent().expect("metadata has a directory"),
+            p.space_id,
+        );
+        self.apply_encode_with_frames(lsn, timestamp_ns, p, &paths)
     }
 
     /// Replay an ENCODE into its row store and its space's vector frames.
@@ -409,8 +320,8 @@ impl MetadataDb {
     /// A crash after tip publication but before commit may leave an orphan frame.
     ///
     /// Missing subject or space keys skip the frame and pointer with a warning.
-    /// This is valid only during dual write: the by-id sealed vector is still
-    /// written, so an erased memory retains its unreadable ciphertext.
+    /// The replayed row then has no vector. Key destruction is erasure's guarantee;
+    /// existing sealed frame bytes remain until compaction.
     ///
     /// All frame I/O runs inline. Call during synchronous recovery with exclusive
     /// access to the space's frames; no executor or reactor is required.
@@ -437,7 +348,7 @@ impl MetadataDb {
         p: &EncodePayload,
         paths: &brain_storage::layout::SpacePaths,
     ) -> Result<(), MetadataSinkError> {
-        self.apply_encode_inner(lsn, timestamp_ns, p, Some(paths))
+        self.apply_encode_inner(lsn, timestamp_ns, p, paths)
     }
 
     fn apply_encode_inner(
@@ -445,7 +356,7 @@ impl MetadataDb {
         lsn: u64,
         timestamp_ns: u64,
         p: &EncodePayload,
-        frame_paths: Option<&brain_storage::layout::SpacePaths>,
+        frame_paths: &brain_storage::layout::SpacePaths,
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         'encode: {
@@ -595,11 +506,12 @@ impl MetadataDb {
                 &wtxn,
                 TEXTS_TABLE,
                 memory_id,
+                RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
                 record_names_a_subject,
                 &p.sealed_text,
             )?;
             // Frames and write-artifact bundles seal under the record's own scope
-            // and subject. The by-id payloads retain their original seals.
+            // and subject. Text retains the original WAL seal.
             let payload_keying = crate::tables::memory_payload::MemoryKeying::of_row(
                 RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
                 &mem,
@@ -696,15 +608,8 @@ impl MetadataDb {
             )
             .map_err(transient)?;
 
-            // The vector table is the embedding's durable home and the source
-            // the post-restart search index is rebuilt from. An empty sealed
-            // vector means the optional-include write excluded the embedding,
-            // which is the only reason it is ever empty.
-            //
-            // Copied, like the text, and for the sharper reason: §14's physics
-            // says a stored embedding reconstructs an approximation of its
-            // source text, so a replay that wrote one in the clear would undo
-            // exactly what an erasure did.
+            // Open the WAL vector only to append its sealed frame. A destroyed
+            // key leaves this row without a vector or pointer.
             if !p.sealed_vector.is_empty() {
                 if p.vector_dims as usize != brain_core::VECTOR_DIM {
                     return Err(MetadataSinkError::Corruption(format!(
@@ -714,20 +619,7 @@ impl MetadataDb {
                         brain_core::VECTOR_DIM
                     )));
                 }
-                copy_sealed_into(
-                    &wtxn,
-                    MEMORY_VECTORS_TABLE,
-                    memory_id,
-                    record_names_a_subject,
-                    &p.sealed_vector,
-                )?;
-                if let Some(paths) = frame_paths {
-                    if let Some(pointer) =
-                        self.append_encode_frame(lsn, p, &payload_keying, paths)?
-                    {
-                        memory_vector_pointer_put(&wtxn, memory_id, pointer).map_err(transient)?;
-                    }
-                }
+                self.append_encode_frame(&wtxn, lsn, p, &payload_keying, frame_paths)?;
             }
 
             // Recovery cannot run the tantivy analyzer owned by brain-index, so
@@ -846,13 +738,16 @@ impl MetadataDb {
 
     fn append_encode_frame(
         &self,
+        wtxn: &redb::WriteTransaction,
         lsn: u64,
         p: &EncodePayload,
         keying: &MemoryKeying,
         paths: &brain_storage::layout::SpacePaths,
-    ) -> Result<Option<VectorPointer>, MetadataSinkError> {
-        let stored = decode_sealed_payload(&p.sealed_vector)
-            .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL vector: {e}")))?;
+    ) -> Result<(), MetadataSinkError> {
+        let stored = decode_payload_in_scope(
+            &p.sealed_vector,
+            RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
+        )?;
         let plaintext = match crate::tables::memory_payload::open(
             self.subject_keys(),
             keying,
@@ -866,10 +761,9 @@ impl MetadataDb {
                     lsn,
                     memory_id = ?p.memory_id,
                     refusal = %e,
-                    "replayed ENCODE copied its by-id sealed vector but skipped its frame \
-                     and pointer; the payload key is gone",
+                    "replayed ENCODE has no vector or pointer; the payload key is gone",
                 );
-                return Ok(None);
+                return Ok(());
             }
             Err(e) => return Err(MetadataSinkError::Corruption(e.to_string())),
         };
@@ -885,57 +779,30 @@ impl MetadataDb {
         for (value, bytes) in vector.iter_mut().zip(lanes) {
             *value = f32::from_le_bytes(*bytes);
         }
-        let key = FrameKey {
-            space: p.space_id,
-            subject: keying.subject(),
-        };
-        let keys = self
-            .subject_keys()
-            .expect("a successfully opened WAL vector has a payload key source");
-        let crypto = FrameCrypto::new(RowScope::new(p.namespace_id, p.space_id), keys);
-        let mut appender = FrameAppender::open(paths.clone(), p.space_id, "memory_embedding")
-            .map_err(transient)?;
-        let appended = (|| {
-            let mut placements = appender.push(&crypto, key, p.memory_id.raw(), vector)?;
-            placements.extend(appender.flush(&crypto)?);
-            Ok::<_, PipelineError>(placements)
-        })();
-        let placements = match appended {
-            Ok(placements) => placements,
-            Err(PipelineError::Seal { source, .. })
-                if matches!(
-                    source.downcast_ref::<FrameCryptoError>(),
-                    Some(FrameCryptoError::NoSubjectKey | FrameCryptoError::NoSpaceKey),
-                ) =>
-            {
+        let expected_paths = brain_storage::layout::SpacePaths::at(
+            self.path().parent().expect("metadata has a directory"),
+            p.space_id,
+        );
+        if paths.root() != expected_paths.root() {
+            return Err(MetadataSinkError::Corruption(
+                "frame paths belong to another store".into(),
+            ));
+        }
+        match crate::memory_frames::append_memory_frame(self, wtxn, p.memory_id, &vector) {
+            Ok(()) => {}
+            Err(e @ (MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey)) => {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
                     lsn,
                     memory_id = ?p.memory_id,
-                    refusal = %source,
-                    "replayed ENCODE copied its by-id sealed vector but skipped its frame \
-                     and pointer; the payload key was destroyed before sealing",
+                    refusal = %e,
+                    "replayed vector key was destroyed before sealing; no vector is published",
                 );
-                return Ok(None);
+                return Ok(());
             }
             Err(e) => return Err(transient(e)),
-        };
-        let placement = placements.first().ok_or_else(|| {
-            MetadataSinkError::Corruption("replayed ENCODE has no frame placement".into())
-        })?;
-        let sealed_under = if key.subject.is_some() {
-            SealedUnder::Subject
-        } else {
-            SealedUnder::Space
-        };
-        VectorPointer::new(
-            placement.segment,
-            placement.frame_offset,
-            placement.row_index,
-            sealed_under,
-        )
-        .map(Some)
-        .map_err(|e| MetadataSinkError::Corruption(e.to_string()))
+        }
+        Ok(())
     }
 
     /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
@@ -1077,9 +944,9 @@ impl MetadataDb {
                     let _ = t.remove(&fp_key).map_err(transient)?;
                 }
 
-                // Hard FORGET removes text, artifact and vector rows and the
-                // vector pointer. Soft FORGET keeps them until slot reclamation
-                // runs after grace.
+                // Hard FORGET removes text, artifacts, and the vector pointer.
+                // Sealed frame bytes remain until compaction. Soft FORGET retains
+                // the pointer until slot reclamation after grace.
                 if is_hard {
                     {
                         let mut t = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
@@ -1087,10 +954,6 @@ impl MetadataDb {
                     }
                     {
                         let mut t = wtxn.open_table(MEMORY_ARTIFACTS_TABLE).map_err(transient)?;
-                        let _ = t.remove(&key).map_err(transient)?;
-                    }
-                    {
-                        let mut t = wtxn.open_table(MEMORY_VECTORS_TABLE).map_err(transient)?;
                         let _ = t.remove(&key).map_err(transient)?;
                     }
                     memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
@@ -1340,86 +1203,6 @@ impl MetadataDb {
                 t.insert(new_key.as_slice(), ()).map_err(transient)?;
             }
             let _ = timestamp_ns;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
-    /// Replay one re-embedding: stamp the new model fingerprint on the row and
-    /// copy the record's sealed vector into the embedding's durable home.
-    ///
-    /// **The vector is copied, not skipped.** Skipping it would leave the row
-    /// claiming the new model while the stored embedding was still the old
-    /// model's — and for an erased subject it would downgrade the read from a
-    /// destroyed-key answer to an absent-row answer, throwing away the citation
-    /// that makes erasure provable.
-    ///
-    /// **The tenant wall is the record's own scope.** A migration names a
-    /// memory by a global id, so replay touches only a row the record's
-    /// `(namespace, space)` owns. A record naming another tenant's row leaves
-    /// it exactly as its owner left it, and one naming no row writes nothing:
-    /// both are refusals the write path had already made, so one warning and
-    /// the boot completes.
-    pub(super) fn apply_migrate_embedding(
-        &self,
-        lsn: u64,
-        p: &MigrateEmbeddingPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let record_scope = RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id));
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let key = p.memory_id.to_be_bytes();
-            let applies = {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                let owner = existing
-                    .as_ref()
-                    .map(|mem| RowScope::from_bytes(mem.namespace_id, mem.space_id_bytes));
-                if names_another_tenants_row(owner, record_scope) {
-                    tracing::warn!(
-                        target: "brain_metadata::recovery",
-                        memory_id = ?p.memory_id,
-                        record_namespace = p.namespace_id.raw(),
-                        "a MIGRATE_EMBEDDING record names a memory another tenant owns; the row \
-                         and its embedding stay exactly as its owner left them",
-                    );
-                    false
-                } else if let Some(mut mem) = existing {
-                    mem.embedding_model_fp = p.new_fingerprint;
-                    t.insert(&key, &mem).map_err(transient)?;
-                    true
-                } else {
-                    tracing::warn!(
-                        target: "brain_metadata::recovery",
-                        memory_id = ?p.memory_id,
-                        "a MIGRATE_EMBEDDING record names no memory in this store; nothing is \
-                         re-embedded",
-                    );
-                    false
-                }
-            };
-            if applies {
-                // The dimension is checked against this build's, because the
-                // row store's vector class is a fixed-width little-endian run
-                // and a record declaring another width would be stamped on a
-                // row whose readers all assume this one.
-                if p.vector_dims as usize != brain_core::VECTOR_DIM {
-                    return Err(MetadataSinkError::Corruption(format!(
-                        "WAL MigrateEmbedding record declares a {}-dimension embedding; this \
-                         build stores {}",
-                        p.vector_dims,
-                        brain_core::VECTOR_DIM
-                    )));
-                }
-                copy_sealed_into(
-                    &wtxn,
-                    MEMORY_VECTORS_TABLE,
-                    p.memory_id,
-                    p.subject.is_some(),
-                    &p.sealed_vector,
-                )?;
-            }
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
         wtxn.commit().map_err(transient)?;

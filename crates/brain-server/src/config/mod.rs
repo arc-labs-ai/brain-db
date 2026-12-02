@@ -559,7 +559,7 @@ pub struct OpenaiEmbedderConfig {
 
     /// Lanes this endpoint is asked to answer in.
     ///
-    /// Must be [`brain_embed::VECTOR_DIM`]. The arena slot, `memory_vectors`,
+    /// Must be [`brain_embed::VECTOR_DIM`]. Vector frames,
     /// the HNSW graph and the `ENCODE_VECTOR_DIRECT` wire contract are all
     /// built for that width, so another value is refused at load rather than
     /// failing every write. A width the named model does not answer in is
@@ -2271,9 +2271,8 @@ impl Config {
             let stored = brain_embed::VECTOR_DIM as u32;
             if openai.dimensions != stored {
                 return Err(ConfigError::Invariant(format!(
-                    "`[embedder] dimensions` must be {stored}: the arena slot, the \
-                     memory_vectors, the HNSW graph and the ENCODE_VECTOR_DIRECT contract are \
-                     all built for that width; got {}",
+                    "`[embedder] dimensions` must be {stored}: vector frames, the HNSW graph \
+                     and the ENCODE_VECTOR_DIRECT contract are built for that width; got {}",
                     openai.dimensions
                 )));
             }

@@ -459,15 +459,14 @@ impl BrainSemanticRetriever {
         //
         // Each named space is decided on its own: a space whose lane declines
         // — missing registry row, too large to hold a resident graph, or no
-        // live vector resolved — is handed to the shared HNSW walk below,
+        // registry entry — is handed to the shared HNSW walk below,
         // which then runs over exactly the spaces that need it. A fused read
         // (the caller's own space together with the namespace's reserved
         // knowledge space) therefore keeps the exact lane for whichever of the
         // two can serve it rather than dropping both to the shared walk.
         //
         // The arena is the routing signal. The exact lane reads durable frames
-        // selected by metadata pointers, with sealed by-id values supplying
-        // pre-frame and staged rows until step 6 removes that fall-through.
+        // selected by metadata pointers.
         let mut lanes: Vec<Vec<RankedItem>> = Vec::new();
         let mut shared_spaces: Vec<brain_core::SpaceId> = filters.space_ids.clone();
         if arena.is_some() && !filters.space_ids.is_empty() {
@@ -656,12 +655,11 @@ impl BrainSemanticRetriever {
         // One reader for the coverage proof: only payload-open refusals count
         // as covered without a node. Missing rows, storage failures and vectors
         // that have not landed leave the graph uncovered and retryable.
-        let vectors = brain_metadata::VectorReader::open(
+        let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
+            &store,
             &rtxn,
-            store.subject_keys(),
             brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
-        )
-        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?;
+        );
         let mut outstanding = Vec::with_capacity(SPACE_GRAPH_CATCHUP_MAX);
         let mut needs_build = false;
         for entry in range {
@@ -676,19 +674,7 @@ impl BrainSemanticRetriever {
                 continue;
             }
             let v = match vectors.get(id) {
-                Ok(Some(bytes)) => match crate::memory_artifact::decode_vector(&bytes) {
-                    Ok(v) => Some(v),
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "brain_ops::semantic_retriever",
-                            namespace_id,
-                            memory_id = id.raw(),
-                            %error,
-                            "per-space graph coverage: invalid stored vector",
-                        );
-                        None
-                    }
-                },
+                Ok(Some(vector)) => Some(vector),
                 Err(error) if vector_will_not_open(&error) => continue,
                 Ok(None) | Err(_) => None,
             };
@@ -807,13 +793,11 @@ impl BrainSemanticRetriever {
                 continue;
             };
             // One reader per space, not one per row folded.
-            let Ok(vectors) = brain_metadata::VectorReader::open(
+            let vectors = brain_metadata::memory_frames::MemoryFrameReader::new(
+                &store,
                 &rtxn,
-                store.subject_keys(),
                 brain_metadata::RowScope::from_bytes(namespace_id, space_bytes),
-            ) else {
-                continue;
-            };
+            );
             let Some(graph) = cache.graphs.get_mut(&(namespace_id, space_bytes)) else {
                 continue;
             };
@@ -846,8 +830,8 @@ impl BrainSemanticRetriever {
                     graph.warm_cursor = Some(key);
                     continue;
                 }
-                let bytes = match vectors.get(id) {
-                    Ok(Some(bytes)) => bytes,
+                let v = match vectors.get(id) {
+                    Ok(Some(vector)) => vector,
                     Err(error) if vector_will_not_open(&error) => {
                         // Open refusals cannot be folded. Storage failures
                         // and absent rows keep the cursor retryable below.
@@ -876,10 +860,6 @@ impl BrainSemanticRetriever {
                         exhausted = false;
                         break;
                     }
-                };
-                let Ok(v) = crate::memory_artifact::decode_vector(&bytes) else {
-                    exhausted = false;
-                    break;
                 };
                 if graph.index.insert(id, &v).is_err() {
                     exhausted = false;
@@ -913,20 +893,15 @@ impl BrainSemanticRetriever {
     /// `SPACE_BRUTEFORCE_MAX`. It range-scans that space's timeline and reads
     /// each candidate's row once for liveness and sealing identity. Live rows
     /// with pointers are scored together, authenticating each frame once.
-    /// Rows without pointers fall through to their sealed by-id vectors;
-    /// step 6 removes this fall-through for pre-frame and staged rows.
+    /// Rows without pointers have no reachable vector and are skipped. Stores
+    /// written before frames must be rebuilt; no backward compatibility is offered.
     /// Tombstoned rows are excluded (see [`SINGLE_SPACE_INCLUDE_TOMBSTONED`]).
     /// It scores exact cosine, keeps hits clearing the threshold, and applies the
     /// **same HyPE union** the shared path applies — the entire reason this
     /// lane lives in the retriever, so single-space paraphrase recall is
     /// never dropped.
     ///
-    /// Returns `Ok(None)` (fall through to the shared HNSW path) when the
-    /// space had live candidates but none
-    /// resolved to a vector — the latter guards against a degraded empty
-    /// result when the artifact store is momentarily behind the timeline
-    /// index; the shared HNSW (which carries the live vectors in its pending
-    /// buffer) then serves the query.
+    /// Unreachable vectors are skipped, even when no candidates remain.
     fn brute_force_memory(
         &self,
         vector: &[f32; VECTOR_DIM],
@@ -967,12 +942,9 @@ impl BrainSemanticRetriever {
             .open_table(MEMORY_VECTOR_POINTERS_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open vector pointers: {e}")))?;
         let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_bytes);
-        // Open the sealed-value reader only if a candidate has no frame pointer.
-        let mut vectors = None;
         let mut pointers = Vec::new();
         let mut live = ExactScanLiveness(HashSet::new());
 
-        let query_norm = l2_norm(vector);
         // Vector costs include pointer lookup, frame grouping, read, open,
         // decode and frame hit selection. Cosine arithmetic is timed inside
         // the shared scorer and excluded from those vector costs.
@@ -981,11 +953,7 @@ impl BrainSemanticRetriever {
         let mut vector_nanos: u64 = 0;
         let mut score_nanos: u64 = 0;
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
-        // Track whether any live candidate resolved a vector. If the space
-        // had candidates but none resolved, the artifact store is behind the
-        // timeline — fall through to the shared HNSW rather than return an
-        // empty set (the bug this lane previously hit: same-run encodes are
-        // absent from the arena, so every candidate was skipped).
+        // Report metadata candidates and frame placements independently.
         let mut candidates: usize = 0;
         let mut resolved: usize = 0;
         let mut rows_refused: usize = 0;
@@ -1028,12 +996,20 @@ impl BrainSemanticRetriever {
             candidates += 1;
 
             let vector_started = std::time::Instant::now();
-            let pointer = pointers_t
-                .get(&id.to_be_bytes())
-                .map_err(|e| SemanticError::Internal(format!("vector pointer read: {e}")))?
-                .map(|guard| VectorPointer::from_bytes(guard.value()))
-                .transpose()
-                .map_err(|e| SemanticError::Internal(format!("vector pointer for {id:?}: {e}")))?;
+            let pointer = match pointers_t.get(&id.to_be_bytes()) {
+                Ok(Some(pointer)) => match VectorPointer::from_bytes(pointer.value()) {
+                    Ok(pointer) => Some(pointer),
+                    Err(error) => {
+                        tracing::warn!(?id, %error, "invalid vector pointer; skipping row");
+                        continue;
+                    }
+                },
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(?id, %error, "unreachable vector pointer; skipping row");
+                    continue;
+                }
+            };
             if row.namespace_id != namespace_id || row.space_id_bytes != space_bytes {
                 // A timeline entry cannot admit another space's payload.
                 rows_refused += 1;
@@ -1066,54 +1042,11 @@ impl BrainSemanticRetriever {
                 continue;
             }
 
-            if vectors.is_none() {
-                vectors = Some(
-                    brain_metadata::VectorReader::open(&rtxn, store.subject_keys(), scope)
-                        .map_err(|e| SemanticError::Internal(format!("open vector reader: {e}")))?,
-                );
-            }
-            let stored = vectors
-                .as_ref()
-                .expect("sealed-value reader is open")
-                .get_of_row(&row)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| {
-                    bytes
-                        .map(|bytes| {
-                            let decoded = crate::memory_artifact::decode_vector(&bytes);
-                            decoded.map_err(|e| e.to_string())
-                        })
-                        .transpose()
-                });
             vector_nanos = vector_nanos.saturating_add(
                 u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
-            let v = match stored {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "brain_ops::semantic_retriever",
-                        namespace_id,
-                        memory_id = id.raw(),
-                        error = %e,
-                        "single-space scan: stored vector did not open; candidate dropped",
-                    );
-                    rows_refused += 1;
-                    resolved += 1;
-                    continue;
-                }
-            };
-            resolved += 1;
-            let score_started = std::time::Instant::now();
-            let cos = cosine_prenorm(vector, query_norm, &v);
-            score_nanos = score_nanos.saturating_add(
-                u64::try_from(score_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-            if cos >= config.similarity_threshold {
-                hits.push((id, cos));
-            }
         }
+
         let mut frame_report = ScanReport::default();
         if !pointers.is_empty() {
             let vector_started = std::time::Instant::now();
@@ -1176,19 +1109,6 @@ impl BrainSemanticRetriever {
             }
         }
         let scan_micros = scan_started.elapsed().as_micros();
-
-        // Fall through to the shared HNSW when live candidates existed but
-        // none had a resolvable vector — the shared graph holds the live
-        // vectors in its pending buffer and will serve them.
-        if candidates > 0 && resolved == 0 {
-            tracing::debug!(
-                target: "brain_ops::semantic_retriever",
-                namespace_id,
-                candidates,
-                "brute-force fallthrough: no candidate vector resolved from artifact store",
-            );
-            return Ok(None);
-        }
 
         // Exact top-k: sort descending, break ties deterministically on id.
         hits.sort_by(|a, b| {
@@ -1477,84 +1397,12 @@ impl SemanticRetriever for BrainSemanticRetriever {
         &self,
         id: brain_core::MemoryId,
     ) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
-        // The exact embedding was persisted by-id at ENCODE, so resolve it from
-        // the artifact store first — a single point lookup, no model forward
-        // pass — exactly as the brute-force lane does. This is called for each
-        // entity-graph walk candidate (a small, capped set) to cue-condition it
-        // by cosine to the query; re-embedding every one on the read hot path
-        // burns the BGE model needlessly.
-        //
-        // A `MemoryId` carries its namespace in its top 32 bits (**I1**), so
-        // the row is read from the store that owns it without the caller
-        // having to pass a scope.
-        let Ok(store) = self.stores.get(id.namespace()) else {
-            return Ok(None);
-        };
-        let Ok(rtxn) = store.read_txn() else {
-            return Ok(None);
-        };
-        match crate::memory_artifact::get_artifact_vector(
-            &rtxn,
-            store.subject_keys(),
-            id.to_be_bytes(),
-        ) {
-            Ok(Some(v)) => return Ok(Some(v)),
-            // No stored vector: fall through to the text, which is the
-            // passage the index was built from.
-            Ok(None) => {}
-            // A stored vector that will not open. The text will not open
-            // either — both are under the same key — so the fallback below
-            // would only repeat the refusal. REFUSED to the caller, coarsely:
-            // the cause is logged for an operator and the value carries no
-            // reason, because a wrong key, a destroyed key and a tampered row
-            // are one answer to anyone who is not the operator.
-            Err(e) => {
-                tracing::warn!(
-                    target: "brain_ops::semantic_retriever",
-                    ?id,
-                    error = %e,
-                    "stored vector did not open; refused to the caller rather than reported \
-                     absent",
-                );
-                return Err(SemanticError::PayloadUnreadable);
-            }
-        }
-        // Fallback — a fresh-this-run miss (the artifact row for a memory
-        // encoded this process hasn't been point-persisted yet): reconstruct
-        // from the stored text, the same passage the index was built from. A
-        // missing memory row or a missing text row is an ABSENCE: nothing is
-        // there to open.
-        // The text is sealed under the memory's own subject's data key, and
-        // the memory row supplies both the subject and the scope the payload
-        // is bound to.
-        let Ok(memories) = rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) else {
-            return Ok(None);
-        };
-        let Ok(Some(found)) = memories.get(&id.to_be_bytes()) else {
-            return Ok(None);
-        };
-        let row = found.value();
-        let Ok(texts) = brain_metadata::TextReader::open(
-            &rtxn,
-            store.subject_keys(),
-            brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-        ) else {
-            return Ok(None);
-        };
-        let text = match texts.get_string_of_row(&row) {
-            Ok(Some(t)) => t,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                tracing::warn!(
-                    target: "brain_ops::semantic_retriever",
-                    ?id,
-                    error = %e,
-                    "memory text did not open; refused to the caller rather than reported absent",
-                );
-                return Err(SemanticError::PayloadUnreadable);
-            }
-        };
-        Ok(block_on(self.embedder.embed(&text)).ok())
+        let store = self.store(id.namespace().raw())?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
+        brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, id)
+            .map_err(|_| SemanticError::PayloadUnreadable)
     }
 
     fn hype_scores_for_query(&self, query: &[f32; VECTOR_DIM], k: usize) -> Vec<(MemoryId, f32)> {
@@ -1982,20 +1830,6 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
         out.pop();
     }
     None
-}
-
-/// L2 norm of a 1024-d vector, SIMD-accelerated over 8-wide lanes.
-fn l2_norm(v: &[f32; VECTOR_DIM]) -> f32 {
-    use wide::f32x8;
-    let mut acc = f32x8::ZERO;
-    // 1024 == 128 * 8, so the whole vector is covered by full lanes.
-    for chunk in v.as_chunks::<8>().0.iter() {
-        let x = f32x8::from([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        acc += x * x;
-    }
-    acc.reduce_add().sqrt()
 }
 
 /// Cosine similarity between the query (with precomputed norm `a_norm`)

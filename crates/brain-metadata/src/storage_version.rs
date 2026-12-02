@@ -114,13 +114,13 @@ pub mod space_stamp;
 /// does not exist for a store that has never sealed one. Refused at open; a
 /// fresh data directory.
 ///
-/// v10: the by-id embedding is a **sealed payload** too, and a memory that
+/// v10 introduced sealed embeddings. At that version, a memory that
 /// names no subject is sealed under the space-level payload key rather than
-/// stored in the clear. `memory_vectors` carries `MemoryPayload` in place of
+/// stored in the clear. `memory_vectors` carried `MemoryPayload` in place of
 /// a flat little-endian `f32` run — §14's physics is that a stored embedding
 /// reconstructs an approximation of its source text, so a plaintext vector
 /// beside sealed text was the same exposure through a side door, and this
-/// table is the embedding's only durable home. In the same break
+/// table was the embedding's durable home before frames replaced it. In the same break
 /// `MemoryPayload::Unattributed` is gone: both variants are ciphertext now,
 /// one under a subject data key and one under the space-level payload key
 /// (§3c). A v9 store has plaintext vectors in a column typed as a seal and
@@ -309,16 +309,10 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
     // payload is ever decrypted under a binding the store was not sealed
     // with.
     //
-    // FOUR sealed tables, not one: `entity_mentions`, `texts`,
-    // `memory_artifacts` and `memory_vectors`. A gate that asked only about
-    // mentions would stamp a store whose only sealed payloads are memory
-    // texts as current-format, and one that stopped at the first three would
-    // do the same to a store whose only seals are embeddings — a stale
-    // binding would then surface as a coarse per-row failure instead of the
-    // single refusal at open §13a specifies. Adding a sealed table is a
-    // change to `holds_sealed_memory_payloads` before it is anywhere else.
-    // A store whose every memory was hard-forgotten has empty text, artifact and
-    // vector tables while its dedup MAC keys survive. Folding this into the
+    // The sealed row tables are entity mentions, texts, and memory artifacts.
+    // Embeddings live in frames and do not participate in this row-payload gate.
+    // A store whose every memory was hard-forgotten has empty text and artifact
+    // tables while its dedup MAC keys survive. Folding this into the
     // clause above would stamp such a store current and then fail per row, so
     // each sealed table answers for itself.
     let holds_sealed = crate::tables::entity_mention::holds_sealed_mentions(db)?
@@ -562,33 +556,6 @@ mod tests {
         wtxn.commit().unwrap();
     }
 
-    /// One sealed payload in the `memory_vectors` table, and nothing else
-    /// sealed anywhere.
-    ///
-    /// The ciphertext's binding is arbitrary: this fixture is about the GATE,
-    /// which reads the stored variant and never attempts an open. A real
-    /// ciphertext under a real key would prove nothing extra and would need a
-    /// keystore.
-    fn insert_one_sealed_vector(db: &Database) {
-        use crate::tables::memory_payload::MemoryPayload;
-        use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
-        let ring =
-            brain_crypto::KeyRing::new(1, brain_crypto::generate_kek().unwrap().as_ref()).unwrap();
-        let sealed = ring
-            .seal(
-                &[0u8; 64],
-                brain_crypto::Binding::row("acme", "row-1", "brain:memory-vector:v1"),
-            )
-            .unwrap();
-        let wtxn = db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(MEMORY_VECTORS_TABLE).unwrap();
-            t.insert(&[1u8; 16], MemoryPayload::Subject(sealed))
-                .unwrap();
-        }
-        wtxn.commit().unwrap();
-    }
-
     fn write_sealed_stamp(db: &Database, version: Option<u32>) {
         let wtxn = db.begin_write().unwrap();
         {
@@ -802,82 +769,5 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let v = open_or_init_schema(&db).unwrap();
         assert_eq!(v, CURRENT_SCHEMA_VERSION);
-    }
-
-    /// **The trap of the slice that sealed the vector row.**
-    ///
-    /// §13a's distinguishability is the format stamp AT OPEN, and that gate
-    /// has to OR in EVERY sealing table. There are four now, and
-    /// `memory_vectors` is the one added last — so a store whose ONLY seals
-    /// are embeddings must be refused exactly as one whose only seals are
-    /// mentions is. A gate that stopped at the first three would have stamped
-    /// this store current and then failed per row, which is precisely the
-    /// per-row coarse failure the stamp exists to replace.
-    ///
-    /// Asserted against a store with NO sealed mention, NO sealed text and NO
-    /// sealed bundle, so the refusal can only have come from the vector
-    /// table.
-    #[test]
-    fn the_format_stamp_gate_refuses_a_store_whose_only_seals_are_vectors() {
-        use crate::tables::entity_mention::ENTITY_MENTIONS_TABLE;
-        use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
-        use crate::tables::text::TEXTS_TABLE;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        {
-            let db = Database::create(&path).unwrap();
-            open_or_init_schema(&db).unwrap();
-            insert_one_sealed_vector(&db);
-            write_sealed_stamp(&db, None);
-
-            // Nothing else in the store is sealed, so nothing else could be
-            // the cause of the refusal below.
-            use redb::ReadableTableMetadata;
-            let rtxn = db.begin_read().unwrap();
-            for empty in [TEXTS_TABLE, MEMORY_ARTIFACTS_TABLE] {
-                // `memory_artifacts` is created by its first write, so an
-                // absent table is the emptiest it gets.
-                let rows = match rtxn.open_table(empty) {
-                    Ok(t) => t.len().unwrap(),
-                    Err(redb::TableError::TableDoesNotExist(_)) => 0,
-                    Err(e) => panic!("open: {e}"),
-                };
-                assert_eq!(rows, 0, "the fixture must seal nothing but the vector");
-            }
-            assert_eq!(
-                rtxn.open_table(ENTITY_MENTIONS_TABLE)
-                    .unwrap()
-                    .len()
-                    .unwrap(),
-                0,
-                "the fixture must seal nothing but the vector"
-            );
-        }
-
-        let db = Database::open(&path).unwrap();
-        assert!(
-            matches!(
-                open_or_init_schema(&db),
-                Err(SchemaError::SealedFormatUnstamped)
-            ),
-            "a store holding only sealed vectors must be refused at open, not stamped current"
-        );
-    }
-
-    /// And the same store with a CURRENT stamp opens, so the test above is
-    /// about the gate reaching the table and not about the table being
-    /// unreadable.
-    #[test]
-    fn a_store_whose_only_seals_are_vectors_opens_at_the_current_stamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.redb");
-        {
-            let db = Database::create(&path).unwrap();
-            open_or_init_schema(&db).unwrap();
-            insert_one_sealed_vector(&db);
-        }
-        let db = Database::open(&path).unwrap();
-        assert_eq!(open_or_init_schema(&db).unwrap(), CURRENT_SCHEMA_VERSION);
     }
 }

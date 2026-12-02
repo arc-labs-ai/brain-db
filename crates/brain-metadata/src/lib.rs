@@ -28,6 +28,7 @@ pub mod legal_hold;
 pub mod llm_cache;
 pub mod llm_credential;
 pub mod llm_spend;
+pub mod memory_frames;
 pub mod namespace;
 pub mod page_cache;
 pub mod recovery;
@@ -139,8 +140,7 @@ pub use tables::entity_mention::{
     NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
 };
 pub use tables::memory_payload::{
-    ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError,
-    TextReader, VectorReader,
+    ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,
 };
 pub use tables::relation::{
     relation_properties, relation_with_properties, seal_relation_properties, RelationAad,

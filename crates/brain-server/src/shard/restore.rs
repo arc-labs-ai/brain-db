@@ -137,7 +137,7 @@ pub fn verify_snapshot(
 ///    segment into their `ShardPaths` locations.
 ///
 /// HNSW is rebuilt on the next spawn from the restored redb
-/// `memory_vectors` table. Memories with no stored vector are skipped.
+/// sealed vector frames. Memories with no reachable vector are skipped.
 ///
 /// # Errors
 ///

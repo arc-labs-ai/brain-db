@@ -143,20 +143,16 @@ pub async fn handle_memory_inspect(
             .map_err(|e| OpError::Internal(format!("artifact read: {e}")))?
             .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
             .unwrap_or_default();
-        // The embedding is stored once, in the by-id vector table, not inside
-        // the bundle — see `brain_ops::memory_artifact`. The inspect view is
-        // the per-stage picture of the write, so the `embed` stage's output is
-        // read from its own home and folded back in here. One point lookup on
-        // a read path, where the bundle is being parsed anyway.
-        // A vector that exists and does not open is an error, exactly as the
-        // text above is: this verb's empty-artifact success distinguishes a
-        // bundle not yet written from a memory that is gone, and an
-        // unreadable embedding is neither.
-        artifact.vector =
-            crate::memory_artifact::get_artifact_vector(&rtxn, subject_keys, memory_key)
-                .map_err(|e| OpError::Internal(format!("vector read: {e}")))?
-                .map(|v| v.to_vec())
-                .unwrap_or_default();
+        // The embedding is hydrated from its pointer-selected frame. A missing
+        // pointer has no vector; a frame that cannot open refuses inspection.
+        artifact.vector = brain_metadata::memory_frames::read_memory_frame(
+            &store,
+            &rtxn,
+            brain_core::MemoryId::from_be_bytes(memory_key),
+        )
+        .map_err(|e| OpError::Internal(format!("vector read: {e}")))?
+        .map(|v| v.to_vec())
+        .unwrap_or_default();
         artifact
     };
 
