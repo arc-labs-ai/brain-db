@@ -57,12 +57,15 @@ COPY crates/ ./crates/
 ARG GIT_COMMIT
 
 # BuildKit cache mounts keep ~/.cargo and target/ across image rebuilds.
+# Each Cargo build recompiles workspace crates from the copied context and
+# can reuse compiled third-party dependencies.
 # Final binaries must be copied OUT of the cached target/ before the mount
 # is unmounted, otherwise they vanish.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    GIT_COMMIT="$GIT_COMMIT" cargo build --release \
+    cargo clean --workspace --release \
+ && GIT_COMMIT="$GIT_COMMIT" cargo build --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \
