@@ -98,8 +98,10 @@ checklist:
   the admin HTTP surface, and treat every minted key as a capability
   grant — scope and rotate them deliberately.
 - **The admin bootstrap secret is required at startup.** Set
-  `[admin] token` (or `BRAIN__ADMIN__TOKEN`) before starting the
-  server — the admin listener mints and revokes data-plane API keys,
+  `BRAIN__ADMIN__TOKEN` in `.env` for the Docker launchers. When
+  launching the binary directly, set it in the process environment or
+  set `[admin] token` in the selected TOML file. The admin listener
+  mints and revokes data-plane API keys,
   so it must never run unauthenticated. If the secret is unset, the
   server refuses to start (a hard error and nonzero exit) rather than
   come up open. Every `/v1/*` admin call must present that secret as

@@ -1,22 +1,21 @@
-# Brain — single-node deployment.
-#
-# This is the same artifact our own launch pins: `image:` points at a
-# released GHCR tag, never a local source build. Self-hosters run:
-#
-#   cp .env.example .env      # then set the admin token
-#   docker compose up -d
-#
-# Pin a real version in production — `latest` is a moving target. Better
-# still, pin the digest from the GitHub Release (immutable):
-#   image: ghcr.io/arc-labs-ai/brain-db@sha256:...
-#
-# The in-image config lives at /etc/brain/config.toml; override single
-# fields with BRAIN__SECTION__FIELD env vars (see .env.example), or bind-
-# mount your own file over it. See DEPLOY.md for the full guide.
+# Brain single-node deployment.
+# Copy .env.example to .env and set both required keys.
+# Run docker compose up -d --build to build from source, or set BRAIN_IMAGE
+# to a released GHCR tag or digest and run docker compose up -d --no-build.
+# The image config is /etc/brain/config.toml. See DEPLOY.md for configuration.
+
+name: brain-db
 
 services:
   brain:
-    image: ghcr.io/arc-labs-ai/brain-db:${BRAIN_VERSION:-latest}
+    container_name: brain
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${BRAIN_IMAGE:-brain:latest}
+    env_file:
+      - path: .env
+        required: false
     # io_uring (Glommio, thread-per-core) needs two things from the runtime:
     # the io_uring syscalls, which the default Docker seccomp profile blocks,
     # and locked memory, because each shard's reactor pins its submission and
@@ -35,15 +34,7 @@ services:
       # `docker compose exec`).
       - "${BRAIN_HTTP_PORT:-9091}:9091"
     environment:
-      # Fallback model id, used when a namespace's registered credential does
-      # not name one. There is no provider key here: each namespace registers
-      # its own through LLM_CREDENTIAL_PUT and the model-backed stages bill to
-      # it, so brain-db boots with no credential at all.
-      BRAIN__LLM__MODEL: ${BRAIN__LLM__MODEL:-gpt-4o-mini}
-      # Optional. The key that seals stored credentials at rest. Left unset,
-      # Brain generates one into its data directory on first boot; set it to
-      # keep the sealing key somewhere Brain's disk is not.
-      BRAIN__LLM__CREDENTIALS__KEK: ${BRAIN__LLM__CREDENTIALS__KEK:-}
+      RUST_BACKTRACE: "1"
       # Operator admin secret gating the /v1/* admin plane (key mint,
       # stats). The admin listener refuses to start without it — override
       # the image placeholder here.
@@ -74,9 +65,12 @@ services:
       # network call to the endpoint `[embedder]` names and carries no weights
       # at all.
     restart: unless-stopped
-    # The image ships its own HEALTHCHECK (curl /healthz on 9091); compose
-    # surfaces it in `docker compose ps`. Stopping is graceful: tini
-    # forwards SIGTERM so brain-server flushes and shuts down cleanly.
+    healthcheck:
+      retries: 3
+      timeout: 3s
+      interval: 10s
+      start_period: 30s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/healthz"]
     stop_grace_period: 30s
 
 volumes:

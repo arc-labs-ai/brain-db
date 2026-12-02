@@ -80,10 +80,15 @@ JSON contract and is open source.
 
 ## Running it
 
+From the `brain-db` checkout, use Docker Compose 2.24 or later:
+
 ```bash
 cp .env.example .env     # then fill in the two required values below
-docker compose up -d
+docker compose up -d --build brain
 ```
+
+Compose passes the full `.env` to Brain. For a published image and the
+configuration load order, see [Deploying Brain](DEPLOY.md).
 
 ```bash
 curl -fsS http://127.0.0.1:9091/healthz   # liveness

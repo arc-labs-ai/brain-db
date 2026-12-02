@@ -7,10 +7,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-// Re-export the binary's internal modules under a regular crate path.
-// brain-server is a [[bin]] target without a library, so we pull the
-// config module in as source via a small inline crate stub.
-use brain_server::config;
+use brain_server::{config, resolve_config_path};
 
 use config::{Config, ConfigError, EmbedderConfig, LoggingConfig};
 
@@ -307,6 +304,33 @@ fn hnsw_ef_construction_below_m_errors() {
 // ---------------------------------------------------------------------------
 // 9-11. Env overrides
 // ---------------------------------------------------------------------------
+
+#[test]
+fn env_override_takes_precedence_over_selected_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let env = HashMap::from([
+        ("BRAIN_CONFIG".into(), path.to_str().unwrap().into()),
+        ("BRAIN__STORAGE__SHARD_COUNT".into(), "8".into()),
+    ]);
+    let path = resolve_config_path(None, env.get("BRAIN_CONFIG").cloned());
+    let cfg = Config::load_with_env(&path, &env).unwrap();
+
+    assert_eq!(cfg.storage.shard_count, Some(8));
+    assert_eq!(cfg.server.listen_addr.to_string(), "127.0.0.1:9090");
+}
+
+#[test]
+fn config_path_prefers_cli_then_env_then_default() {
+    let cli = PathBuf::from("cli.toml");
+    let env = "environment.toml".to_owned();
+    let default = PathBuf::from("config/dev.toml");
+
+    assert_eq!(resolve_config_path(Some(cli.clone()), Some(env.clone())), cli);
+    assert_eq!(resolve_config_path(None, Some(env.clone())), PathBuf::from(env));
+    assert_eq!(resolve_config_path(None, None), default);
+    assert_eq!(resolve_config_path(None, Some(String::new())), default);
+}
 
 #[test]
 fn env_override_replaces_string_field() {

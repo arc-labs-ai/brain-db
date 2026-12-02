@@ -49,6 +49,13 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CONFIG_PATH: &str = "config/dev.toml";
 
+/// Select the TOML path from the CLI, a non-empty `BRAIN_CONFIG`, or the default.
+#[must_use]
+pub fn resolve_config_path(cli: Option<PathBuf>, env: Option<String>) -> PathBuf {
+    cli.or_else(|| env.filter(|path| !path.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
+}
+
 /// Start the server: parse arguments, load configuration, settle the storage
 /// layout, and run until shutdown.
 ///
@@ -82,13 +89,25 @@ pub fn run() -> ExitCode {
     #[cfg(not(target_os = "linux"))]
     init_tracing_pre_config_portable();
 
-    let cfg = match Config::load(&args.config) {
+    let config_path = resolve_config_path(args.config, env::var("BRAIN_CONFIG").ok());
+    let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("config error: {e}");
             return ExitCode::FAILURE;
         }
     };
+
+    let mut override_keys: Vec<_> = env::vars()
+        .map(|(key, _)| key)
+        .filter(|key| key.starts_with("BRAIN__"))
+        .collect();
+    override_keys.sort_unstable();
+    tracing::info!(
+        config_path = %config_path.display(),
+        override_keys = ?override_keys,
+        "configuration loaded"
+    );
 
     // Install the process-wide retrieval tuning from the parsed `[retrieval]`
     // section before any shard or read path runs. This replaces the former
@@ -338,7 +357,7 @@ pub fn run() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-        linux_main::run(cfg, embedder, log_handle, args.config)
+        linux_main::run(cfg, embedder, log_handle, config_path)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1882,13 +1901,13 @@ mod linux_main {
 // ----------------------------------------------------------------------------
 
 struct Args {
-    config: PathBuf,
+    config: Option<PathBuf>,
     show_version: bool,
     show_help: bool,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
-    let mut config = PathBuf::from(DEFAULT_CONFIG_PATH);
+    let mut config = None;
     let mut show_version = false;
     let mut show_help = false;
     let mut iter = iter.into_iter();
@@ -1898,13 +1917,13 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
                 let v = iter
                     .next()
                     .ok_or_else(|| "--config requires a path argument".to_owned())?;
-                config = PathBuf::from(v);
+                config = Some(PathBuf::from(v));
             }
             "--version" | "-V" => show_version = true,
             "--help" | "-h" => show_help = true,
             other => {
                 if let Some(rest) = other.strip_prefix("--config=") {
-                    config = PathBuf::from(rest);
+                    config = Some(PathBuf::from(rest));
                 } else {
                     return Err(format!("unrecognized argument: {other}"));
                 }
@@ -1929,7 +1948,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
 #[cfg(not(target_os = "linux"))]
 fn init_tracing_pre_config_portable() {
     use tracing_subscriber::{fmt, EnvFilter};
-    let filter = EnvFilter::try_from_env("BRAIN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::new("info");
     let _ = fmt().with_env_filter(filter).with_target(true).try_init();
 }
 
@@ -1942,12 +1961,12 @@ USAGE:
     brain-server [OPTIONS]
 
 OPTIONS:
-    --config <PATH>     Path to configuration file (default: {DEFAULT_CONFIG_PATH})
+    --config <PATH>     Path to configuration file (overrides BRAIN_CONFIG)
     --version, -V       Print version
     --help, -h          Print this help
 
 ENVIRONMENT:
-    BRAIN_LOG           Overrides the configured [monitoring.logging] level
+    BRAIN_CONFIG        Path to configuration file (default: {DEFAULT_CONFIG_PATH})
     BRAIN__SECTION__FIELD=value
                         Override any TOML field. Double underscore separates
                         nesting. Examples:

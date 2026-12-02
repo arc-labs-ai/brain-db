@@ -1,7 +1,13 @@
 //! Typed configuration for `brain-server`.
 //!
-//! Round-trips `config/dev.toml`. Env overrides follow the
-//! `BRAIN__SECTION__FIELD=value` pattern (double underscore separates nesting).
+//! # Precedence
+//!
+//! From lowest to highest: compiled defaults < TOML file < `BRAIN__`
+//! process environment overrides < CLI.
+//! The TOML path is selected in this order: `--config`, non-empty
+//! `BRAIN_CONFIG`, then `config/dev.toml` relative to the working directory.
+//! Env overrides follow the `BRAIN__SECTION__FIELD=value` pattern
+//! (double underscore separates nesting). The binary never reads a `.env` file.
 //!
 //! Exactly one key takes effect on a running server:
 //! `monitoring.logging.level`, through `POST /v1/config` or

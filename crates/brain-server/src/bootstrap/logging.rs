@@ -29,11 +29,9 @@
 //!
 //! ## Environment
 //!
-//! There is exactly one log-level knob with one env override: the
-//! config `[monitoring.logging] level` is the source of truth, and
-//! `BRAIN_LOG` overrides it at runtime. `RUST_LOG` is never read — a
-//! second env var silently winning over the configured level is the
-//! surprise this refuses.
+//! `[monitoring.logging] level` accepts `EnvFilter` directives such as
+//! `info,brain_server=debug`. Set `BRAIN__MONITORING__LOGGING__LEVEL` to
+//! override the TOML value. `RUST_LOG` is ignored.
 
 #![cfg(target_os = "linux")]
 
@@ -89,17 +87,9 @@ impl LogFormat {
     }
 }
 
-/// Build an [`EnvFilter`] with `default_level` (the configured
-/// `[monitoring.logging] level`) as the source of truth and `BRAIN_LOG`
-/// as the single runtime override. `RUST_LOG` is intentionally ignored
-/// so there is exactly one way to set the level.
-fn build_filter(default_level: &str) -> EnvFilter {
-    if let Ok(s) = std::env::var("BRAIN_LOG") {
-        if let Ok(f) = EnvFilter::try_new(s) {
-            return f;
-        }
-    }
-    EnvFilter::new(default_level)
+/// Build an [`EnvFilter`] from the supplied level.
+fn build_filter(level: &str) -> EnvFilter {
+    EnvFilter::new(level)
 }
 
 /// Assemble the reconfigurable *output* layer: a formatter (compact or JSON)
@@ -133,7 +123,7 @@ pub struct LoggingHandle {
 }
 
 /// Install the single global subscriber with reload handles. Defaults to a
-/// `compact` formatter at `info` (honoring `BRAIN_LOG`) so startup errors
+/// `compact` formatter at `info` so startup errors
 /// before config load are captured. Idempotent: only the first call wins;
 /// the returned handle reconfigures whichever subscriber is live.
 #[must_use = "reconfigure the returned handle after loading config, or logging stays at the compact/info default"]
@@ -176,9 +166,8 @@ impl LoggingHandle {
     /// logging knob safe to change on a live server: the `EnvFilter` layer
     /// is independent of the output layer, so swapping it never disturbs an
     /// already-attached trace exporter. `level` is a standard
-    /// `EnvFilter`/`RUST_LOG`-style directive (e.g. `debug`,
-    /// `brain=trace,info`). Honors the `BRAIN_LOG` override exactly as at
-    /// boot. Returns whether the reload applied.
+    /// `EnvFilter` directive (e.g. `debug`, `info,brain_server=trace`).
+    /// Returns whether the reload applied.
     pub fn set_level(&self, level: &str) -> bool {
         let applied = self.filter.reload(build_filter(level)).is_ok();
         info!(level = %level, applied, "log level reloaded live");
