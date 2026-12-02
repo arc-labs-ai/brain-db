@@ -546,6 +546,54 @@
     "payload_len": 10
   },
   {
+    "name": "req_admin_list_merge_proposals",
+    "opcode": "0x0170",
+    "kind": "request",
+    "payload_len": 9
+  },
+  {
+    "name": "resp_admin_list_merge_proposals",
+    "opcode": "0x01F0",
+    "kind": "response",
+    "payload_len": 534
+  },
+  {
+    "name": "req_admin_approve_merge",
+    "opcode": "0x0171",
+    "kind": "request",
+    "payload_len": 58
+  },
+  {
+    "name": "resp_admin_approve_merge",
+    "opcode": "0x01F1",
+    "kind": "response",
+    "payload_len": 56
+  },
+  {
+    "name": "req_admin_reject_merge",
+    "opcode": "0x0172",
+    "kind": "request",
+    "payload_len": 58
+  },
+  {
+    "name": "resp_admin_reject_merge",
+    "opcode": "0x01F2",
+    "kind": "response",
+    "payload_len": 30
+  },
+  {
+    "name": "req_admin_list_pending_contradictions",
+    "opcode": "0x0178",
+    "kind": "request",
+    "payload_len": 8
+  },
+  {
+    "name": "resp_admin_list_pending_contradictions",
+    "opcode": "0x01F8",
+    "kind": "response",
+    "payload_len": 369
+  },
+  {
     "name": "resp_get_capabilities",
     "opcode": "0x00B2",
     "kind": "response",

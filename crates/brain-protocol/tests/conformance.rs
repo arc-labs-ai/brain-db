@@ -41,6 +41,12 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::error::{ErrorDetails, ErrorResponse};
 use brain_protocol::envelope::response::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::error::{ErrorCategory, ErrorCode};
+use brain_protocol::ops::admin::{
+    AdminApproveMergeRequest, AdminApproveMergeResponse, AdminListMergeProposalsRequest,
+    AdminListMergeProposalsResponse, AdminListPendingContradictionsRequest,
+    AdminListPendingContradictionsResponse, AdminRejectMergeRequest, AdminRejectMergeResponse,
+    ContradictionAuditView, MergeProposalView,
+};
 use brain_protocol::ops::capabilities::{
     Capabilities, GetCapabilitiesRequest, GetCapabilitiesResponse,
 };
@@ -2372,6 +2378,128 @@ fn corpus() -> Vec<Case> {
         &embed_credential_delete_resp,
     ));
 
+    // ---- Admin reconciliation requests / responses ----
+    // Distinct ids pin every UUID position, especially source vs candidate.
+    const PROPOSAL_A: [u8; 16] = [0xa1; 16];
+    const PROPOSAL_B: [u8; 16] = [0xa2; 16];
+    const MERGE_AUDIT: [u8; 16] = [0xa3; 16];
+
+    let admin_list_merge_proposals_req = AdminListMergeProposalsRequest { limit: 37 };
+    cases.push(req_case(
+        "req_admin_list_merge_proposals",
+        RequestBody::AdminListMergeProposals(admin_list_merge_proposals_req),
+        &admin_list_merge_proposals_req,
+    ));
+    // Synthetic wire values: non-zero status / resolution stamps deliberately
+    // exercise every field, although the server's pending-only listing returns
+    // zero for those fields. Scores are distinct, exactly representable f32s.
+    let admin_list_merge_proposals_resp = AdminListMergeProposalsResponse {
+        proposals: vec![
+            MergeProposalView {
+                proposal_id: PROPOSAL_A,
+                source_entity: [0xb1; 16],
+                candidate_entity: [0xb2; 16],
+                confidence: 0.75,
+                tier_that_proposed: 2,
+                status: 1,
+                proposed_at_unix_nanos: EVENT_AT + 101,
+                last_recheck_confidence: 0.875,
+                last_recheck_unix_nanos: EVENT_AT + 202,
+                resolved_at_unix_nanos: EVENT_AT + 303,
+            },
+            MergeProposalView {
+                proposal_id: PROPOSAL_B,
+                source_entity: [0xb3; 16],
+                candidate_entity: [0xb4; 16],
+                confidence: 0.625,
+                tier_that_proposed: 3,
+                status: 2,
+                proposed_at_unix_nanos: EVENT_AT + 404,
+                last_recheck_confidence: 0.5,
+                last_recheck_unix_nanos: EVENT_AT + 505,
+                resolved_at_unix_nanos: EVENT_AT + 606,
+            },
+        ],
+    };
+    cases.push(resp_case(
+        "resp_admin_list_merge_proposals",
+        ResponseBody::AdminListMergeProposals(admin_list_merge_proposals_resp.clone()),
+        &admin_list_merge_proposals_resp,
+    ));
+
+    let admin_approve_merge_req = AdminApproveMergeRequest {
+        proposal_id: PROPOSAL_A,
+        request_id: RID,
+    };
+    cases.push(req_case(
+        "req_admin_approve_merge",
+        RequestBody::AdminApproveMerge(admin_approve_merge_req),
+        &admin_approve_merge_req,
+    ));
+    let admin_approve_merge_resp = AdminApproveMergeResponse {
+        proposal_id: PROPOSAL_A,
+        audit_id: MERGE_AUDIT,
+    };
+    cases.push(resp_case(
+        "resp_admin_approve_merge",
+        ResponseBody::AdminApproveMerge(admin_approve_merge_resp),
+        &admin_approve_merge_resp,
+    ));
+
+    let admin_reject_merge_req = AdminRejectMergeRequest {
+        proposal_id: PROPOSAL_B,
+        request_id: [0xa4; 16],
+    };
+    cases.push(req_case(
+        "req_admin_reject_merge",
+        RequestBody::AdminRejectMerge(admin_reject_merge_req),
+        &admin_reject_merge_req,
+    ));
+    let admin_reject_merge_resp = AdminRejectMergeResponse {
+        proposal_id: PROPOSAL_B,
+    };
+    cases.push(resp_case(
+        "resp_admin_reject_merge",
+        ResponseBody::AdminRejectMerge(admin_reject_merge_resp),
+        &admin_reject_merge_resp,
+    ));
+
+    let admin_list_pending_contradictions_req = AdminListPendingContradictionsRequest { limit: 19 };
+    cases.push(req_case(
+        "req_admin_list_pending_contradictions",
+        RequestBody::AdminListPendingContradictions(admin_list_pending_contradictions_req),
+        &admin_list_pending_contradictions_req,
+    ));
+    // As above, non-zero outcomes are synthetic codec coverage; live pending
+    // rows have outcome 0. Each nested UUID list also has two distinct entries.
+    let admin_list_pending_contradictions_resp = AdminListPendingContradictionsResponse {
+        contradictions: vec![
+            ContradictionAuditView {
+                audit_id: [0xc1; 16],
+                subject_id: [0xc2; 16],
+                predicate_id: 513,
+                contradicting_statement_ids: vec![[0xc3; 16], [0xc4; 16]],
+                detected_at_unix_nanos: EVENT_AT + 707,
+                outcome: 1,
+            },
+            ContradictionAuditView {
+                audit_id: [0xd1; 16],
+                subject_id: [0xd2; 16],
+                predicate_id: 1027,
+                contradicting_statement_ids: vec![[0xd3; 16], [0xd4; 16]],
+                detected_at_unix_nanos: EVENT_AT + 808,
+                outcome: 2,
+            },
+        ],
+    };
+    cases.push(resp_case(
+        "resp_admin_list_pending_contradictions",
+        ResponseBody::AdminListPendingContradictions(
+            admin_list_pending_contradictions_resp.clone(),
+        ),
+        &admin_list_pending_contradictions_resp,
+    ));
+
     // ---- Capabilities + subscription event ----
     cases.push(resp_case(
         "resp_get_capabilities",
@@ -4290,6 +4418,26 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         (
             "credential.embed_delete_resp",
             Opcode::EmbedCredentialDeleteResp,
+        ),
+        (
+            "admin.list_merge_proposals",
+            Opcode::AdminListMergeProposalsReq,
+        ),
+        (
+            "admin.list_merge_proposals_resp",
+            Opcode::AdminListMergeProposalsResp,
+        ),
+        ("admin.approve_merge", Opcode::AdminApproveMergeReq),
+        ("admin.approve_merge_resp", Opcode::AdminApproveMergeResp),
+        ("admin.reject_merge", Opcode::AdminRejectMergeReq),
+        ("admin.reject_merge_resp", Opcode::AdminRejectMergeResp),
+        (
+            "admin.list_pending_contradictions",
+            Opcode::AdminListPendingContradictionsReq,
+        ),
+        (
+            "admin.list_pending_contradictions_resp",
+            Opcode::AdminListPendingContradictionsResp,
         ),
         ("subscribe.event", Opcode::SubscribeEvent),
         ("keepalive.pong", Opcode::Pong),
