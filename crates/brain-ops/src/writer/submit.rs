@@ -15,25 +15,33 @@
 //!    different `request_hash` is a `Conflict`.
 //! 2. WAL append: a single-phase write gets one typed payload, a
 //!    multi-phase write gets TxnBegin + N payloads + TxnCommit.
-//! 3. HNSW side effects (insert / mark_tombstoned), before redb is
+//! 3. Push every memory upsert into its space's frame appender, then flush once.
+//!    Frames and their tip are synced before any pointer enters redb.
+//! 4. HNSW side effects (insert / mark_tombstoned), before redb is
 //!    touched, so a failure aborts the write and recovery replays it.
-//! 4. Open ONE `WriteTransaction`.
-//! 5. For each phase: call [`crate::apply::dispatch`] against the wtxn.
-//! 6. Stamp the idempotency row in that same wtxn, then commit.
-//! 7. Publish one event per phase that has a wire-side counterpart.
-//! 8. Fan out to the lexical indexer and the derivation workers.
-//! 9. Return the [`WriteAck`].
+//! 5. Open ONE `WriteTransaction`.
+//! 6. For each phase: call [`crate::apply::dispatch`] against the wtxn and
+//!    put each upserted memory's frame pointer in that same transaction.
+//! 7. Stamp the idempotency row in that same wtxn, then commit.
+//! 8. Publish one event per phase that has a wire-side counterpart.
+//! 9. Fan out to the lexical indexer and the derivation workers.
+//! 10. Return the [`WriteAck`].
 //!
 //! The phase apply functions never read clocks, mint ids or publish
 //! events, so the writer is the only place those side-effects live.
 
 use crate::clock::now_unix_nanos;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{MemoryId, MemoryKind, NodeRef, SessionId};
+use brain_core::{MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_metadata::frame_crypto::FrameCrypto;
+use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
 use brain_planner::WriterError;
 use brain_protocol::EventType;
+use brain_storage::frames::pipeline::FrameAppender;
+use brain_storage::frames::writer::FrameKey;
 use brain_storage::wal::payload::WalPayload;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
@@ -47,6 +55,100 @@ use brain_metadata::tables::idempotency::{response_kind, IdempotencyEntry, IDEMP
 use super::wal_map::{phase_to_wal_payload, WalMapError};
 use super::{RealWriterHandle, RedbCommittedWatermark};
 use crate::writer::wal_sink::WalSinkError;
+
+const MEMORY_FRAME_CLASS: &str = "memory_embedding";
+
+/// Both execution modes keep frame I/O off the task polling `submit`.
+#[derive(Clone, Copy)]
+pub(super) enum FrameIo {
+    Glommio,
+    Thread,
+}
+
+impl FrameIo {
+    async fn run<F>(self, job: F) -> Result<Vec<(MemoryId, VectorPointer)>, WriterError>
+    where
+        F: FnOnce() -> Result<Vec<(MemoryId, VectorPointer)>, WriterError> + Send + 'static,
+    {
+        match self {
+            Self::Glommio => glommio::executor().spawn_blocking(job).await,
+            Self::Thread => {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("brain-frame-write".into())
+                    .spawn(move || {
+                        let _ = sender.send(job());
+                    })
+                    .map_err(|e| WriterError::Internal(format!("frame worker spawn: {e}")))?;
+                receiver
+                    .await
+                    .map_err(|e| WriterError::Internal(format!("frame worker stopped: {e}")))?
+            }
+        }
+    }
+}
+
+struct MemoryFrameRow {
+    id: MemoryId,
+    key: FrameKey,
+    vector: Box<[f32; VECTOR_DIM]>,
+}
+
+/// Seal and sync every upsert in one write, retaining phase order in the result.
+/// Repeated ids and different subjects retain their individual placements.
+fn append_memory_frame_rows(
+    appender: &mut FrameAppender,
+    crypto: &FrameCrypto<'_>,
+    rows: &[MemoryFrameRow],
+) -> Result<Vec<(MemoryId, VectorPointer)>, WriterError> {
+    let mut placements = Vec::with_capacity(rows.len());
+    for row in rows {
+        placements.extend(
+            appender
+                .push(crypto, row.key, row.id.raw(), *row.vector)
+                .map_err(|e| WriterError::Internal(format!("memory frame push: {e}")))?,
+        );
+    }
+    placements.extend(
+        appender
+            .flush(crypto)
+            .map_err(|e| WriterError::Internal(format!("memory frame flush: {e}")))?,
+    );
+
+    let mut by_row: HashMap<(MemoryId, Option<SubjectId>), VecDeque<VectorPointer>> =
+        HashMap::new();
+    for placement in placements {
+        let sealed_under = if placement.key.subject.is_some() {
+            SealedUnder::Subject
+        } else {
+            SealedUnder::Space
+        };
+        let pointer = VectorPointer::new(
+            placement.segment,
+            placement.frame_offset,
+            placement.row_index,
+            sealed_under,
+        )
+        .map_err(|e| WriterError::Internal(format!("memory frame pointer: {e}")))?;
+        by_row
+            .entry((MemoryId::from_raw(placement.row_id), placement.key.subject))
+            .or_default()
+            .push_back(pointer);
+    }
+    rows.iter()
+        .map(|row| {
+            let pointer = by_row
+                .get_mut(&(row.id, row.key.subject))
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| {
+                    WriterError::Internal(
+                        format!("memory frame has no placement for {:?}", row.id,),
+                    )
+                })?;
+            Ok((row.id, pointer))
+        })
+        .collect()
+}
 
 /// Closes the reservation the WAL drain opened for this write's LSNs, so a
 /// write that fails after its records are durable in the WAL cannot hold the
@@ -276,8 +378,90 @@ fn idempotency_entry_for(
 }
 
 impl RealWriterHandle {
+    /// Stage all memory vectors in this write through one space appender and
+    /// flush once, on a blocking worker. A returned pointer names a frame already
+    /// sealed and synced, with its tip durably advanced. Ack latency includes a
+    /// segment fsync plus the tip's temp-file fsync, rename and directory fsync
+    /// for each frame published by this stage.
+    ///
+    /// A crash after frame fsync and tip publication but before metadata commit
+    /// can leave an orphan frame with no pointer. The tip counts that orphan;
+    /// later rebuilds must tolerate it. A failed stage returns no pointers and
+    /// drops its appender, including staged rows, before another write can use it.
+    async fn stage_memory_frames(
+        &self,
+        write: &Write,
+        store: &brain_planner::SharedMetadataDb,
+    ) -> Result<Vec<(MemoryId, VectorPointer)>, WriterError> {
+        let rows: Vec<_> = write
+            .phases
+            .iter()
+            .filter_map(|phase| match phase {
+                Phase::UpsertMemory {
+                    id,
+                    subject,
+                    vector,
+                    ..
+                } => Some(MemoryFrameRow {
+                    id: *id,
+                    key: FrameKey {
+                        space: write.space_id,
+                        subject: subject.map(|subject| subject.subject()),
+                    },
+                    vector: vector.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope = brain_metadata::RowScope::new(write.namespace, write.space_id);
+        let stores = self.stores.clone();
+        let store = Arc::clone(store);
+        let appenders = Arc::clone(&self.frame_appenders);
+        let address = (write.namespace, write.space_id);
+        self.frame_io
+            .run(move || {
+                let mut appenders = appenders.lock();
+                let result = (|| {
+                    let appender = match appenders.entry(address) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let paths = stores
+                                .namespace_paths(address.0)
+                                .map_err(|e| {
+                                    WriterError::Internal(format!("frame namespace paths: {e}"))
+                                })?
+                                .space(address.1);
+                            entry.insert(
+                                FrameAppender::open(paths, address.1, MEMORY_FRAME_CLASS).map_err(
+                                    |e| WriterError::Internal(format!("memory frame open: {e}")),
+                                )?,
+                            )
+                        }
+                    };
+                    let keys = store.subject_keys().ok_or_else(|| {
+                        WriterError::Internal("memory frame requires payload keys".into())
+                    })?;
+                    let crypto = FrameCrypto::new(scope, keys);
+                    append_memory_frame_rows(appender, &crypto, &rows)
+                })();
+                if result.is_err() {
+                    appenders.remove(&address);
+                }
+                result
+            })
+            .await
+    }
+
     /// Submit a [`Write`]. Universal entry point for the unified write
     /// path. Applies all phases atomically against one redb wtxn.
+    ///
+    /// Memory pointers commit with their memory rows and always name sealed,
+    /// synced frames. A crash before commit can leave frames with no pointers;
+    /// the tip counts these orphans and a later rebuild must tolerate them.
+    /// The sealed by-id vector remains authoritative for reads during dual write.
     ///
     /// # Errors
     /// - [`WriterError::NotFound`] for missing rows.
@@ -395,7 +579,19 @@ impl RealWriterHandle {
             range: wal_lsns.map(|(first, last)| (first.raw(), last.raw())),
         };
 
-        // 3. HNSW side effects. Run before the redb wtxn opens
+        // Frames for the whole Write are sealed and synced off the reactor before
+        // redb opens. Ack waits for each segment fsync and the tip's temp-file
+        // fsync, rename and directory fsync. Published frames can become orphans
+        // if HNSW or metadata fails; their rows remain counted by the tip.
+        let mut memory_frames = match self.stage_memory_frames(&write, &store).await {
+            Ok(pointers) => pointers.into_iter(),
+            Err(e) => {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(e);
+            }
+        };
+
+        // 4. HNSW side effects. Run before the redb wtxn opens
         // so the wtxn lifetime stays minimal and a HNSW failure
         // abandons the encode before any metadata commits.
         let hnsw_res = {
@@ -407,7 +603,7 @@ impl RealWriterHandle {
             return Err(e);
         }
 
-        // 4-6. Open wtxn, apply each phase, stamp the durable
+        // 5-7. Open wtxn, apply each phase and its frame pointer, stamp the durable
         // idempotency row inside the same wtxn, commit. The
         // idempotency stamp shares the wtxn so a crash between "phases
         // applied" and "idempotency stamped" is impossible — either
@@ -453,6 +649,20 @@ impl RealWriterHandle {
                             start.elapsed(),
                         );
                         return Err(map_apply_err(apply_err));
+                    }
+                }
+                if let Phase::UpsertMemory { .. } = phase {
+                    let (id, pointer) = memory_frames
+                        .next()
+                        .expect("every upsert has a synced frame placement in phase order");
+                    if let Err(e) = memory_vector_pointer_put(&wtxn, id, pointer) {
+                        record_phase_outcomes(
+                            &metrics,
+                            &write,
+                            SubmitOutcome::Err,
+                            start.elapsed(),
+                        );
+                        return Err(WriterError::Internal(format!("memory vector pointer: {e}")));
                     }
                 }
             }
@@ -1406,6 +1616,7 @@ mod tests {
     use brain_metadata::tables::edge::zero_disambiguator;
     use brain_metadata::MetadataDb;
     use brain_planner::SharedMetadataDb;
+    use brain_storage::layout::SpacePaths;
     use parking_lot::RwLock;
 
     use std::sync::Arc;
@@ -1426,6 +1637,383 @@ mod tests {
         let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
         let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         (dir, writer, shared)
+    }
+
+    fn frame_paths(writer: &RealWriterHandle, space: SpaceId) -> SpacePaths {
+        writer
+            .stores
+            .namespace_paths(brain_core::NamespaceId::SYSTEM)
+            .unwrap()
+            .space(space)
+    }
+
+    fn assert_frame_vector(
+        writer: &RealWriterHandle,
+        space: SpaceId,
+        id: MemoryId,
+        subject: Option<SubjectId>,
+        vector: [f32; VECTOR_DIM],
+    ) -> VectorPointer {
+        use brain_storage::frames::pipeline::open_frame;
+        use brain_storage::frames::segment::VectorSegment;
+
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let pointer = brain_metadata::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .expect("committed pointer");
+        assert_eq!(
+            pointer.sealed_under,
+            if subject.is_some() {
+                SealedUnder::Subject
+            } else {
+                SealedUnder::Space
+            },
+        );
+        let paths = frame_paths(writer, space);
+        let segment = VectorSegment::open(&paths, space, pointer.segment).unwrap();
+        let crypto = FrameCrypto::new(
+            brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, space),
+            store.subject_keys().unwrap(),
+        );
+        let body = open_frame(
+            &segment,
+            &crypto,
+            FrameKey { space, subject },
+            pointer.frame_offset,
+            MEMORY_FRAME_CLASS,
+        )
+        .unwrap();
+        let rows = brain_storage::frames::decode_body(&body).unwrap();
+        assert_eq!(rows[usize::from(pointer.row_index())], (id.raw(), vector));
+        assert_eq!(
+            crate::memory_artifact::get_artifact_vector(
+                &rtxn,
+                store.subject_keys(),
+                id.to_be_bytes()
+            )
+            .unwrap(),
+            Some(vector),
+        );
+        pointer
+    }
+
+    #[test]
+    fn single_encode_publishes_one_frame_and_its_pointer_off_the_reactor() {
+        crate::test_support::run_in_glommio(|| async {
+            let (_dir, mut writer) = build_writer();
+            writer.frame_io = FrameIo::Glommio;
+            let space = SpaceId::new();
+            let id = MemoryId::pack(0, 1, 0);
+            let write = Write::single(WriteId::new(), space, upsert_phase(1));
+            let ack = writer.submit(write.clone()).await.unwrap();
+            let pointer = assert_frame_vector(&writer, space, id, None, [0.25; VECTOR_DIM]);
+            assert_eq!(pointer.row_index(), 0);
+            let tip =
+                brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap();
+            assert_eq!(tip, brain_storage::frames::Tip { frames: 1, rows: 1 });
+            assert!(Arc::ptr_eq(&ack, &writer.submit(write).await.unwrap()));
+            assert_eq!(
+                brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
+                tip,
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn one_transaction_batches_subject_and_space_rows_into_fewer_frames() {
+        use brain_metadata::tables::memory::MemorySubject;
+
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let subject = SubjectId::from_bytes([7; 16]);
+        let phases = (1..=6)
+            .map(|n| {
+                let mut phase = upsert_phase(n);
+                if let Phase::UpsertMemory { subject: owner, .. } = &mut phase {
+                    if n % 2 == 0 {
+                        *owner = Some(MemorySubject::new(subject).unwrap());
+                    }
+                }
+                phase
+            })
+            .collect();
+        writer
+            .submit(Write::from_phases(WriteId::new(), space, phases))
+            .await
+            .unwrap();
+        let tip = brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap();
+        assert_eq!(tip, brain_storage::frames::Tip { frames: 2, rows: 6 });
+        for n in 1..=6 {
+            assert_frame_vector(
+                &writer,
+                space,
+                MemoryId::pack(0, n, 0),
+                (n % 2 == 0).then_some(subject),
+                [0.25; VECTOR_DIM],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_upserts_of_one_id_place_every_phase_and_the_last_one_wins() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let mut middle = upsert_phase(1);
+        if let Phase::UpsertMemory { vector, .. } = &mut middle {
+            **vector = [0.5; VECTOR_DIM];
+        }
+        let mut last = upsert_phase(1);
+        if let Phase::UpsertMemory { vector, .. } = &mut last {
+            **vector = [0.75; VECTOR_DIM];
+        }
+        writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(1), middle, last],
+            ))
+            .await
+            .unwrap();
+        // Each phase is placed, so the frame holds three rows for one id, and
+        // the pointer names the last of them.
+        let pointer = assert_frame_vector(
+            &writer,
+            space,
+            MemoryId::pack(0, 1, 0),
+            None,
+            [0.75; VECTOR_DIM],
+        );
+        assert_eq!(pointer.row_index(), 2);
+        assert_eq!(
+            brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
+            brain_storage::frames::Tip { frames: 1, rows: 3 },
+        );
+    }
+
+    #[tokio::test]
+    async fn one_write_may_not_drop_a_rows_subject() {
+        use brain_metadata::tables::memory::MemorySubject;
+
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let mut named = upsert_phase(1);
+        if let Phase::UpsertMemory { subject, .. } = &mut named {
+            *subject = Some(MemorySubject::new(SubjectId::from_bytes([7; 16])).unwrap());
+        }
+        // A row's text is sealed under the subject it names, so re-upserting
+        // the same id WITHOUT that subject is refused rather than leaving a
+        // payload no key opens.
+        let err = writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![named, upsert_phase(1)],
+            ))
+            .await
+            .expect_err("dropping a row's subject must be refused");
+        assert!(
+            format!("{err}").contains("subject"),
+            "the refusal must name the subject: {err}",
+        );
+    }
+
+    #[tokio::test]
+    async fn full_frame_push_placements_and_final_flush_placements_both_commit() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let count = brain_storage::frames::FRAME_MAX_ROWS as u64 + 3;
+        writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                (1..=count).map(upsert_phase).collect(),
+            ))
+            .await
+            .unwrap();
+        let tip = brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap();
+        assert_eq!(tip.frames, 2);
+        assert_eq!(tip.rows, count);
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let rtxn = store.read_txn().unwrap();
+        for n in 1..=count {
+            assert!(
+                brain_metadata::memory_vector_pointer_get(&rtxn, MemoryId::pack(0, n, 0))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        for n in [1, count - 3, count] {
+            assert_frame_vector(
+                &writer,
+                space,
+                MemoryId::pack(0, n, 0),
+                None,
+                [0.25; VECTOR_DIM],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn successive_writes_reuse_the_appender_and_replace_the_pointer() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let id = MemoryId::pack(0, 1, 0);
+        writer
+            .submit(Write::single(WriteId::new(), space, upsert_phase(1)))
+            .await
+            .unwrap();
+        let first = assert_frame_vector(&writer, space, id, None, [0.25; VECTOR_DIM]);
+        let mut replacement = upsert_phase(1);
+        if let Phase::UpsertMemory { vector, .. } = &mut replacement {
+            **vector = [0.75; VECTOR_DIM];
+        }
+        writer
+            .submit(Write::single(WriteId::new(), space, replacement))
+            .await
+            .unwrap();
+        let second = assert_frame_vector(&writer, space, id, None, [0.75; VECTOR_DIM]);
+        assert_eq!(first.segment, second.segment);
+        assert!(second.frame_offset > first.frame_offset);
+        let appenders = writer.frame_appenders.lock();
+        assert_eq!(appenders.len(), 1);
+        let appender = &appenders[&(brain_core::NamespaceId::SYSTEM, space)];
+        assert_eq!(
+            appender.tip(),
+            brain_storage::frames::Tip { frames: 2, rows: 2 }
+        );
+        assert_eq!(appender.staged(), 0);
+    }
+
+    #[tokio::test]
+    async fn frame_io_failure_leaves_no_pointer_or_memory_after_the_wal_append() {
+        let (_dir, writer) = build_writer();
+        let sink = Arc::new(crate::writer::wal_sink::RecordingWalSink::new());
+        let writer = writer.with_wal_sink(sink.clone());
+        let space = SpaceId::new();
+        let paths = frame_paths(&writer, space);
+        std::fs::create_dir_all(paths.root()).unwrap();
+        std::fs::write(paths.vectors(), b"refuse a directory at this file").unwrap();
+        let err = writer
+            .submit(Write::single(WriteId::new(), space, upsert_phase(1)))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("memory frame open"));
+        assert!(!sink.is_empty());
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let id = MemoryId::pack(0, 1, 0);
+        assert!(brain_metadata::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .is_none());
+        assert!(!memory_row_present(&store, id));
+        assert!(writer.frame_appenders.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_seal_returns_no_pointers_and_cannot_leak_staged_rows_into_the_next_write() {
+        use brain_metadata::tables::memory::MemorySubject;
+        use brain_planner::executor::context::{
+            NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+        };
+
+        struct SpaceOnlyKeys;
+
+        impl NamespaceKeySources for SpaceOnlyKeys {
+            fn key_sources(
+                &self,
+                _namespace: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                Ok(NamespaceKeys {
+                    entity: Arc::new(brain_metadata::InMemoryEntityKeys::new([8; 32])),
+                    space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+                })
+            }
+        }
+
+        let (_dir, mut writer) = build_writer();
+        writer.stores = writer
+            .stores
+            .clone()
+            .with_key_sources(Arc::new(SpaceOnlyKeys));
+        let space = SpaceId::new();
+        let mut unavailable = upsert_phase(2);
+        if let Phase::UpsertMemory { subject, .. } = &mut unavailable {
+            *subject = Some(MemorySubject::new(SubjectId::from_bytes([9; 16])).unwrap());
+        }
+        let err = writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(1), unavailable],
+            ))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("memory frame flush"));
+        assert!(writer.frame_appenders.lock().is_empty());
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        {
+            let rtxn = store.read_txn().unwrap();
+            for n in [1, 2] {
+                let id = MemoryId::pack(0, n, 0);
+                assert!(brain_metadata::memory_vector_pointer_get(&rtxn, id)
+                    .unwrap()
+                    .is_none());
+                assert!(!memory_row_present(&store, id));
+            }
+        }
+        assert_eq!(
+            brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
+            brain_storage::frames::Tip { frames: 1, rows: 1 },
+        );
+        writer
+            .submit(Write::single(WriteId::new(), space, upsert_phase(3)))
+            .await
+            .unwrap();
+        assert_frame_vector(
+            &writer,
+            space,
+            MemoryId::pack(0, 3, 0),
+            None,
+            [0.25; VECTOR_DIM],
+        );
+        assert_eq!(
+            brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
+            brain_storage::frames::Tip { frames: 2, rows: 2 },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_apply_rolls_back_the_pointer_and_leaves_a_counted_orphan() {
+        let (_dir, writer) = build_writer();
+        let space = SpaceId::new();
+        let missing = Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id: MemoryId::pack(0, 999, 0),
+                mode: crate::write::phase::TombstoneMode::Hard,
+            },
+            reason: 0,
+            at_unix_nanos: 1_700_000_000_000,
+        };
+        writer
+            .submit(Write::from_phases(
+                WriteId::new(),
+                space,
+                vec![upsert_phase(1), missing],
+            ))
+            .await
+            .unwrap_err();
+        let store = writer.store_for(brain_core::NamespaceId::SYSTEM).unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let id = MemoryId::pack(0, 1, 0);
+        assert!(brain_metadata::memory_vector_pointer_get(&rtxn, id)
+            .unwrap()
+            .is_none());
+        assert!(!memory_row_present(&store, id));
+        assert_eq!(
+            brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
+            brain_storage::frames::Tip { frames: 1, rows: 1 },
+        );
     }
 
     /// Writer wired to a live question-bridge pool, with the pool handle

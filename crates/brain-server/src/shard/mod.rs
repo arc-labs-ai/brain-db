@@ -4410,6 +4410,7 @@ pub fn spawn_shard(
             let stores = stores_for_closure;
 
             let mut real_writer = RealWriterHandle::new(stores.clone(), hnsw_writer)
+                .with_glommio_frame_io()
                 .with_event_bus(event_bus.clone())
                 .with_wal_sink(wal_sink)
                 .with_writer_metrics(writer_metrics_for_closure.clone())
