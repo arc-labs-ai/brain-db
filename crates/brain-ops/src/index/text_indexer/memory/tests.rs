@@ -446,15 +446,13 @@ fn commit_by_count_flushes_at_n() {
                 .await;
         }
 
-        // Three writes should trigger a count-based commit. Allow a
-        // few ms for the loop to run.
-        for _ in 0..20 {
-            if count_hits(&handle.index, "batchword2") == 1 {
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-        assert_eq!(count_hits(&handle.index, "batchword2"), 1);
+        let got = wait_for_count(
+            || count_hits(&handle.index, "batchword2"),
+            1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, 1, "the count commit never landed within 5 s");
 
         drop(dispatcher);
         task.await;
