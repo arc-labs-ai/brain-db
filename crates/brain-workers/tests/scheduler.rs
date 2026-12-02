@@ -464,6 +464,29 @@ fn scheduler_rejects_duplicate_worker_names() {
     });
 }
 
+#[test]
+fn roster_lists_registered_worker_names_sorted() {
+    glommio_run(|| async {
+        let (ops, _td) = make_ops_context();
+        let mut sched = WorkerScheduler::new();
+        assert!(sched.roster().is_empty());
+        let body: CycleBody = Arc::new(|_| Box::pin(async { Ok(0) }));
+        for (name, kind) in [
+            ("snapshot", WorkerKind::Snapshot),
+            ("decay", WorkerKind::Decay),
+        ] {
+            sched
+                .register(
+                    Rc::new(TestWorker::new(name, kind, fast_config(), body.clone())),
+                    ops.clone(),
+                )
+                .unwrap();
+        }
+        assert_eq!(sched.roster(), vec!["decay", "snapshot"]);
+        sched.shutdown().await.unwrap();
+    });
+}
+
 // ===========================================================================
 // Panic isolation (1 test).
 // ===========================================================================

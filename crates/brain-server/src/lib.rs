@@ -51,10 +51,7 @@ const DEFAULT_CONFIG_PATH: &str = "config/dev.toml";
 
 /// Select the TOML path and identify the source that chose it.
 #[must_use]
-pub fn resolve_config_path(
-    cli: Option<PathBuf>,
-    env: Option<String>,
-) -> (PathBuf, &'static str) {
+pub fn resolve_config_path(cli: Option<PathBuf>, env: Option<String>) -> (PathBuf, &'static str) {
     if let Some(path) = cli {
         (path, "--config")
     } else if let Some(path) = env.filter(|path| !path.trim().is_empty()) {
@@ -131,6 +128,12 @@ pub fn run() -> ExitCode {
     #[cfg(not(target_os = "linux"))]
     init_tracing_pre_config_portable();
 
+    // Apply the configured formatter + level immediately, so the startup
+    // logs below already honor `[monitoring.logging]`. OTel is attached
+    // later, from inside the Tokio runtime (its exporter needs one).
+    #[cfg(target_os = "linux")]
+    log_handle.reconfigure(&cfg.monitoring.logging);
+
     tracing::info!(
         config_path = %config_path.display(),
         config_source,
@@ -159,12 +162,6 @@ pub fn run() -> ExitCode {
             .policy()
             .expect("invariant: the egress ranges were validated at load"),
     );
-
-    // Apply the configured formatter + level immediately, so the startup
-    // logs below already honor `[monitoring.logging]`. OTel is attached
-    // later, from inside the Tokio runtime (its exporter needs one).
-    #[cfg(target_os = "linux")]
-    log_handle.reconfigure(&cfg.monitoring.logging);
 
     // Settle the shard count before anything reads it. An unpinned count is
     // sized to this machine on a fresh data directory and taken from the

@@ -18,7 +18,7 @@ use brain_metadata::{InMemorySpaceKeys, MetadataDb};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use super::recover_tantivy_on_open;
+use super::{reason_text, recover_tantivy_on_open};
 
 /// Open a fresh shard dir plus one namespace's metadata store with fixture
 /// key sources, and the lexical path resolver over the same root.
@@ -69,12 +69,23 @@ fn recover_makes_a_fresh_namespace_ready() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 2);
+    assert!(summary.rebuilt.is_empty());
 
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after recovery");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
     assert!(matches!(after.statements_status, IndexStatus::Ready));
     drop(after);
+
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("reopen");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 2);
+    assert_eq!(summary.initialised, 0);
+    assert!(summary.rebuilt.is_empty());
+
     for scope in [
         brain_index::LexicalScope::MemoryText,
         brain_index::LexicalScope::StatementText,
@@ -120,7 +131,20 @@ fn recover_with_corrupt_memory_index_rebuilds() {
     drop(startup);
 
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.report.scope, brain_index::LexicalScope::MemoryText);
+    let brain_index::TantivyRebuildReason::OpenFailed(error) = &rebuilt.reason else {
+        panic!("expected OpenFailed, got {:?}", rebuilt.reason);
+    };
+    assert_eq!(
+        reason_text(&rebuilt.reason).as_ref(),
+        format!("index could not be opened: {error}")
+    );
 
     // Re-open again — both scopes Ready.
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
@@ -168,7 +192,19 @@ fn recover_with_indexed_form_mismatch_rebuilds() {
     );
     drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.report.scope, brain_index::LexicalScope::MemoryText);
+    assert!(matches!(
+        rebuilt.reason,
+        brain_index::TantivyRebuildReason::IndexedFormMismatch { .. }
+    ));
+    assert_eq!(reason_text(&rebuilt.reason), "indexed form changed");
+
     let after = brain_index::NamespaceLexical::open(&dirs, NS).expect("after open");
     assert!(matches!(after.memory_status, IndexStatus::Ready));
 }
@@ -242,25 +278,25 @@ fn recover_rebuilds_statements_with_join() {
         id
     };
 
-    // Open the namespace indexes so they exist; then corrupt the statements
-    // metadata.
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("first open");
-    drop(startup);
-    let stmt_meta =
-        brain_index::LexicalDirs::dir(&dirs, NS, brain_index::LexicalScope::StatementText)
-            .expect("a lexical directory")
-            .join("meta.json");
-    fs::write(&stmt_meta, b"not-json").expect("corrupt");
-
-    let startup = brain_index::NamespaceLexical::open(&dirs, NS).expect("re-open");
-    assert!(matches!(
-        startup.statements_status,
-        IndexStatus::NeedsRebuild { .. }
-    ));
-
-    drop(startup);
     let indexes = registry(dir.path());
-    recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    let summary = recover_tantivy_on_open(&indexes, &dirs, &[(NS, &metadata)]).expect("recovery");
+    assert_eq!(summary.namespaces, 1);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.initialised, 1);
+    let [rebuilt] = summary.rebuilt.as_slice() else {
+        panic!("expected one rebuilt index");
+    };
+    assert_eq!(rebuilt.namespace, NS);
+    assert_eq!(
+        rebuilt.report.scope,
+        brain_index::LexicalScope::StatementText
+    );
+    assert_eq!(rebuilt.report.rows_processed, 1);
+    assert!(matches!(
+        rebuilt.reason,
+        brain_index::TantivyRebuildReason::FreshDirectory
+    ));
+    assert_eq!(reason_text(&rebuilt.reason), "index directory was missing");
 
     // Verify the rebuilt statements index has the row via the
     // public LexicalRetriever surface.

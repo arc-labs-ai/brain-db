@@ -3722,12 +3722,13 @@ pub fn spawn_shard(
             .pairs()
             .map(|(namespace, store)| (namespace, store.as_ref()))
             .collect();
-        crate::shard::tantivy_recovery::recover_tantivy_on_open(
+        let summary = crate::shard::tantivy_recovery::recover_tantivy_on_open(
             &lexical_indexes,
             &lexical_dirs,
             &namespaces,
         )
         .map_err(|source| ShardError::TantivyRecoveryFailed { source })?;
+        summary.log(shard_id);
     }
     // One retriever over the same registry the indexer workers write
     // through, so the read path and the rebuild path share one view of every
@@ -5505,6 +5506,7 @@ pub fn spawn_shard(
             info!(
                 shard_id,
                 workers = scheduler.len(),
+                worker_names = ?scheduler.roster(),
                 "per-shard scheduler online"
             );
 

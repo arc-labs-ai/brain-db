@@ -184,7 +184,7 @@ impl WorkerScheduler {
                 task,
             },
         );
-        info!(worker = name, ?kind, "worker registered");
+        debug!(worker = name, ?kind, "worker registered");
         Ok(())
     }
 
@@ -277,6 +277,14 @@ impl WorkerScheduler {
     #[must_use]
     pub fn names(&self) -> Vec<&'static str> {
         self.handles.keys().copied().collect()
+    }
+
+    /// Names of all registered workers in ascending order.
+    #[must_use]
+    pub fn roster(&self) -> Vec<&'static str> {
+        let mut names = self.names();
+        names.sort_unstable();
+        names
     }
 
     #[must_use]

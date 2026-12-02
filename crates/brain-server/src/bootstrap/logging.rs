@@ -87,9 +87,13 @@ impl LogFormat {
     }
 }
 
-/// Build an [`EnvFilter`] from the supplied level.
+/// Default levels for third-party crates, applied beneath the operator's
+/// `[monitoring.logging] level`. An operator directive naming the same crate wins.
+const THIRD_PARTY_DIRECTIVES: &[&str] = &["hnsw_rs=warn"];
+
 fn build_filter(level: &str) -> EnvFilter {
-    EnvFilter::new(level)
+    let defaults = THIRD_PARTY_DIRECTIVES.join(",");
+    EnvFilter::new(format!("{defaults},{level}"))
 }
 
 /// Assemble the reconfigurable *output* layer: a formatter (compact or JSON)
@@ -236,6 +240,21 @@ mod tests {
         assert_eq!(fmt, LogFormat::Compact);
         assert!(warn.is_some(), "unknown format must surface a warning");
         assert!(warn.unwrap().contains("yaml"));
+    }
+
+    #[test]
+    fn third_party_noise_is_filtered_unless_explicitly_enabled() {
+        for (level, hnsw_info_enabled) in [("info", false), ("info,hnsw_rs=info", true)] {
+            let subscriber = Registry::default().with(build_filter(level));
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(tracing::enabled!(target: "brain_server", tracing::Level::INFO));
+                assert!(tracing::enabled!(target: "hnsw_rs::hnsw", tracing::Level::WARN));
+                assert_eq!(
+                    tracing::enabled!(target: "hnsw_rs::hnsw", tracing::Level::INFO),
+                    hnsw_info_enabled,
+                );
+            });
+        }
     }
 
     #[test]
