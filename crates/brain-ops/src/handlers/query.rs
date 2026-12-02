@@ -25,6 +25,7 @@ use brain_metadata::schema::store::schema_active;
 use brain_metadata::DeclScope;
 use brain_planner::retrieval::executor::{execute, ExecutionError, RetrievalExecutorContext};
 use brain_planner::retrieval::explain::{render_plan, render_trace};
+use brain_planner::retrieval::filters::FilterError;
 use brain_planner::retrieval::planner::{plan, PlanError};
 use brain_planner::retrieval::router::{
     FusionConfig, PerRetrieverWeights, QueryRequest as PlannerQueryRequest, Retriever,
@@ -388,6 +389,11 @@ fn map_plan_error(e: PlanError) -> OpError {
 
 fn map_executor_error(e: ExecutionError) -> OpError {
     match e {
+        // A filter that refuses the request is the caller's to fix, not a
+        // fault: it must not reach them as an internal error.
+        ExecutionError::Filter(FilterError::InvalidRequest { field, message }) => {
+            OpError::InvalidRequest(format!("{field}: {message}"))
+        }
         ExecutionError::Filter(inner) => OpError::Internal(format!("filter chain: {inner}")),
         ExecutionError::Recency(inner) => OpError::Internal(format!("recency ranking: {inner}")),
     }

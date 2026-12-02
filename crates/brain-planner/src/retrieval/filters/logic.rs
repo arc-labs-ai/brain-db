@@ -25,8 +25,12 @@
 //!    statements the substrate believed at `t`:
 //!    `extracted_at <= t AND
 //!     (record_invalidated_at IS NULL OR record_invalidated_at > t)`.
-//!    Memory / Entity / Relation pass through (no record-axis
-//!    timestamps stored on those rows yet).
+//!    Memories must have been created by `t`, and entities have a stored
+//!    mention recorded by `t`. Missing rows or entities with no recorded
+//!    mention are excluded. Their current tombstone filters still apply.
+//!    An as-of request with relation candidates is refused before filtering:
+//!    neither relation extraction time nor edge creation time is a reliable
+//!    record timestamp, since both can carry client-supplied validity time.
 //!
 //! Limit applied after all six.
 
@@ -34,6 +38,7 @@ use brain_core::PredicateId;
 use brain_core::{Statement, StatementKind};
 use brain_index::RankedItemId;
 use brain_metadata::statement::statement_get;
+use brain_metadata::tables::entity_mention::{mentions_of_entity_bounds, ENTITY_MENTIONS_TABLE};
 use brain_metadata::tables::memory::{flags as memory_flags, MEMORIES_TABLE};
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::MetadataDb;
@@ -65,8 +70,13 @@ pub struct FilterChain {
     /// statements the substrate believed at record-time `t`:
     /// `extracted_at <= t AND
     ///  (record_invalidated_at IS NULL OR record_invalidated_at > t)`.
-    /// `None` is the current-state default (every statement passes this
-    /// step). Tombstoned-as-of-`t` statements pass the as-of step even
+    /// Memories use server `created_at`, and entities use their earliest
+    /// stored mention's `recorded_at`, both <= t.
+    /// Event times and validity windows never establish record-time existence.
+    /// These two kinds retain their current tombstone rules. Relation
+    /// candidates make the request invalid: no reliable record time is stored.
+    /// `None` is the current-state default (every item passes this step).
+    /// Tombstoned-as-of-`t` statements pass the as-of step even
     /// when `include_tombstoned = false` — the tombstone filter runs
     /// against current state, while the as-of filter runs against
     /// historical state, and the historical answer must win when the
@@ -114,6 +124,11 @@ pub struct FilterChainStats {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FilterError {
+    #[error("invalid request: {field}: {message}")]
+    InvalidRequest {
+        field: &'static str,
+        message: &'static str,
+    },
     #[error("metadata: {0}")]
     Metadata(String),
 }
@@ -134,6 +149,15 @@ pub fn apply_filter_chain(
     limit: u32,
     trace_detail: bool,
 ) -> Result<(Vec<FusedItem>, FilterChainStats), FilterError> {
+    // Refuse unsupported historical relation reads even if another filter
+    // would remove the relation before the as-of step or the final limit.
+    if chain.as_of_record_time_unix_nanos.is_some()
+        && items
+            .iter()
+            .any(|item| matches!(item.id, RankedItemId::Relation(_)))
+    {
+        return Err(unsupported_relation_record_time());
+    }
     let mut stats = FilterChainStats {
         before: items.len() as u32,
         ..Default::default()
@@ -447,12 +471,10 @@ fn filter_as_of(
                 };
                 as_of_matches(&stmt, record_time)
             }
-            // Memories / entities / relations do not yet track a
-            // record-time invalidation timestamp; bi-temporal is a
-            // statement-layer property today. Pass them through so the
-            // filter is additive — operators who set as-of want it to
-            // narrow statements without dropping the surrounding graph.
-            RankedItemId::Memory(_) | RankedItemId::Entity(_) | RankedItemId::Relation(_) => true,
+            RankedItemId::Memory(id) => open_memory_row(rtxn, id)?
+                .is_some_and(|row| row.created_at_unix_nanos <= record_time),
+            RankedItemId::Entity(id) => entity_recorded_by(rtxn, id, record_time)?,
+            RankedItemId::Relation(_) => return Err(unsupported_relation_record_time()),
         };
         if keep {
             out.push(item);
@@ -461,6 +483,14 @@ fn filter_as_of(
         }
     }
     Ok((out, dropped))
+}
+
+fn unsupported_relation_record_time() -> FilterError {
+    FilterError::InvalidRequest {
+        field: "as_of_record_time_unix_nanos",
+        message: "record-time relation retrieval is unsupported: \
+                  relations have no reliable record timestamp",
+    }
 }
 
 /// Whether a statement that is tombstoned or superseded in current state
@@ -499,6 +529,29 @@ pub fn as_of_matches(stmt: &Statement, record_time_unix_nanos: u64) -> bool {
 // ---------------------------------------------------------------------------
 // Redb readers.
 // ---------------------------------------------------------------------------
+
+/// Entity identity has no timestamp. Its stored mentions carry the record
+/// axis; an entity with no mention recorded by the anchor has no evidence of
+/// record-time existence and is excluded. Event times on source memories do
+/// not establish when the entity was learned.
+fn entity_recorded_by(
+    rtxn: &ReadTransaction,
+    id: brain_core::EntityId,
+    record_time: u64,
+) -> Result<bool, FilterError> {
+    let table = rtxn
+        .open_table(ENTITY_MENTIONS_TABLE)
+        .map_err(|e| FilterError::Metadata(format!("open ENTITY_MENTIONS_TABLE: {e}")))?;
+    let (start, end) = mentions_of_entity_bounds(id);
+    let mut mentions = table
+        .range(start..=end)
+        .map_err(|e| FilterError::Metadata(format!("entity mentions range: {e}")))?;
+    let Some(first) = mentions.next() else {
+        return Ok(false);
+    };
+    let (_, row) = first.map_err(|e| FilterError::Metadata(format!("entity mention get: {e}")))?;
+    Ok(row.value().recorded_at_unix_nanos <= record_time)
+}
 
 fn memory_created_at_ms(
     rtxn: &ReadTransaction,
@@ -649,3 +702,234 @@ fn statement_temporal_match(stmt: &brain_core::Statement, range: &TimeRange) -> 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(miri)))]
+mod record_time_tests {
+    use super::*;
+    use brain_core::{
+        EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, Relation, RelationId,
+        RelationTypeId, SessionId, SpaceId, TrustTier,
+    };
+    use brain_metadata::entity::ops::{entity_put, MentionWrite};
+    use brain_metadata::entity::types::entity_type_intern;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_metadata::tables::relation::{metadata_from_relation, RelationAttribution};
+    use brain_metadata::{RowScope, TypeScope};
+
+    const ANCHOR: u64 = 1_500;
+
+    fn fused(id: RankedItemId) -> FusedItem {
+        FusedItem {
+            id,
+            fused_score: 0.5,
+            contributing: Vec::new(),
+            rerank_score: None,
+        }
+    }
+
+    /// Record each kind with event times on the opposite side of the anchor.
+    /// Only record time can produce the expected membership.
+    fn record_items(db: &MetadataDb, at: u64, slot: u64) -> [RankedItemId; 2] {
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
+        let memory = MemoryId::from_raw(u128::from(slot));
+        let entity = EntityId::new();
+        let event_at = if at <= ANCHOR { ANCHOR + 100 } else { 0 };
+        let mut row = MemoryMetadata::new_active(
+            memory,
+            NamespaceId::SYSTEM,
+            SpaceId::from([0xA1; 16]),
+            SessionId::DEFAULT,
+            memory.slot(),
+            memory.version(),
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            0,
+            at,
+        );
+        row.occurred_at_unix_nanos = Some(event_at);
+        let wtxn = db.write_txn().expect("write txn");
+        let type_id = entity_type_intern(
+            &wtxn,
+            TypeScope::base(NamespaceId::SYSTEM.raw()),
+            "brain:Person",
+            Vec::new(),
+            0,
+        )
+        .expect("entity type");
+        entity_put(
+            &wtxn,
+            db.entity_keys().expect("entity keys"),
+            scope,
+            entity,
+            type_id,
+            &MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                memory,
+                at,
+                format!("Entity {slot}"),
+            ),
+        )
+        .expect("entity with recorded mention");
+        wtxn.open_table(MEMORIES_TABLE)
+            .expect("memories")
+            .insert(&memory.raw().to_be_bytes(), &row)
+            .expect("insert memory");
+        wtxn.commit().expect("commit");
+        [RankedItemId::Memory(memory), RankedItemId::Entity(entity)]
+    }
+
+    #[test]
+    fn as_of_excludes_memories_and_entities_recorded_later_and_preserves_default_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .expect("metadata")
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()));
+        let times = [0, ANCHOR - 1, ANCHOR, ANCHOR + 1, u64::MAX];
+        let ids: Vec<_> = times
+            .into_iter()
+            .enumerate()
+            .flat_map(|(slot, at)| record_items(&db, at, slot as u64 + 1))
+            .collect();
+        let items: Vec<_> = ids.iter().copied().map(fused).collect();
+        let (current, _) = apply_filter_chain(items.clone(), &FilterChain::default(), &db, 0, true)
+            .expect("current read");
+        assert_eq!(current.iter().map(|item| item.id).collect::<Vec<_>>(), ids);
+
+        for trace_detail in [false, true] {
+            let chain = FilterChain {
+                as_of_record_time_unix_nanos: Some(ANCHOR),
+                ..Default::default()
+            };
+            let (past, stats) = apply_filter_chain(items.clone(), &chain, &db, 0, trace_detail)
+                .expect("record-time read");
+            assert_eq!(
+                past.iter().map(|item| item.id).collect::<Vec<_>>(),
+                ids[..6],
+            );
+            assert_eq!(stats.after_as_of, 6);
+            assert_eq!(stats.after_limit, 6);
+            let expected_drops = if trace_detail { &ids[6..] } else { &[] };
+            assert_eq!(stats.dropped_by_as_of, expected_drops);
+        }
+
+        let chain = FilterChain {
+            as_of_record_time_unix_nanos: Some(0),
+            ..Default::default()
+        };
+        let (at_epoch, _) = apply_filter_chain(items, &chain, &db, 0, false).expect("epoch read");
+        assert_eq!(
+            at_epoch.iter().map(|item| item.id).collect::<Vec<_>>(),
+            ids[..2],
+        );
+    }
+
+    #[test]
+    fn as_of_excludes_missing_rows_and_entities_without_recorded_mentions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .expect("metadata")
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()));
+        let ids = record_items(&db, ANCHOR, 1);
+        let RankedItemId::Entity(entity) = ids[1] else {
+            unreachable!();
+        };
+        let wtxn = db.write_txn().expect("write txn");
+        {
+            let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE).expect("mentions");
+            let key = (
+                entity.to_bytes(),
+                ANCHOR,
+                FIXTURE_SUBJECT.to_bytes(),
+                MemoryId::from_raw(1).to_be_bytes(),
+            );
+            mentions.remove(&key).expect("remove mention");
+        }
+        wtxn.commit().expect("commit");
+        let ids = vec![
+            ids[1],
+            RankedItemId::Memory(MemoryId::from_raw(99)),
+            RankedItemId::Entity(EntityId::new()),
+        ];
+        let chain = FilterChain {
+            include_tombstoned: true,
+            include_superseded: true,
+            as_of_record_time_unix_nanos: Some(ANCHOR),
+            ..Default::default()
+        };
+        let items: Vec<_> = ids.iter().copied().map(fused).collect();
+        let (past, stats) = apply_filter_chain(items.clone(), &chain, &db, 0, true)
+            .expect("record-time read without rows");
+        assert!(past.is_empty());
+        assert_eq!(stats.dropped_by_as_of, ids);
+
+        let chain = FilterChain {
+            as_of_record_time_unix_nanos: None,
+            ..chain
+        };
+        let (current, _) = apply_filter_chain(items, &chain, &db, 0, false)
+            .expect("current read preserves unfiltered kinds");
+        assert_eq!(current.len(), ids.len());
+    }
+
+    #[test]
+    fn as_of_refuses_relations_before_other_filters_or_limits_can_hide_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .expect("metadata")
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()));
+        let ids = record_items(&db, ANCHOR, 1);
+        let entity = EntityId::new();
+        let mut edge = Relation::new_root(
+            RelationId::new(),
+            RelationTypeId::from(1),
+            entity,
+            entity,
+            0.9,
+            Vec::new(),
+            ExtractorId::from(0),
+            0,
+            false,
+        );
+        // Direct relation writes can copy client validity into extraction time.
+        // A timestamp before the anchor is not proof of record-time existence.
+        edge.valid_from_unix_nanos = Some(0);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
+        let row = metadata_from_relation(&edge, scope, &RelationAttribution::Unattributed)
+            .expect("relation metadata");
+        let wtxn = db.write_txn().expect("write txn");
+        wtxn.open_table(RELATION_METADATA_TABLE)
+            .expect("relations")
+            .insert(&edge.id.to_bytes(), &row)
+            .expect("insert relation");
+        wtxn.commit().expect("commit");
+
+        let items = vec![fused(ids[0]), fused(RankedItemId::Relation(edge.id))];
+        let (current, _) =
+            apply_filter_chain(items.clone(), &FilterChain::default(), &db, 0, false)
+                .expect("current relation retrieval");
+        assert_eq!(current.len(), 2);
+
+        for at in [0, ANCHOR, u64::MAX] {
+            let chain = FilterChain {
+                as_of_record_time_unix_nanos: Some(at),
+                // This would remove the relation before the as-of step.
+                confidence_min: Some(1.0),
+                ..Default::default()
+            };
+            let err = apply_filter_chain(items.clone(), &chain, &db, 1, false)
+                .expect_err("an unsupported kind must invalidate the whole request");
+            assert!(matches!(
+                err,
+                FilterError::InvalidRequest { field, message }
+                    if field == "as_of_record_time_unix_nanos"
+                        && message.contains("relation")
+                        && message.contains("unsupported")
+            ));
+        }
+    }
+}
