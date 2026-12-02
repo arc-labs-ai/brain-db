@@ -225,21 +225,36 @@ fn a_tip_round_trips_and_an_append_advances_both_counters() {
     assert!(empty.is_empty());
     assert_eq!(Tip::from_bytes(empty.to_bytes()), empty);
 
-    let one = empty.appended(256);
+    let active = Tip {
+        sequence: 7,
+        ..empty
+    };
+    let one = active.appended(256);
+    assert_eq!(one.sequence, 7);
     assert_eq!(one.frames, 1);
     assert_eq!(one.rows, 256);
     assert!(!one.is_empty());
 
     let two = one.appended(4);
+    assert_eq!(two.sequence, 7);
     assert_eq!(two.frames, 2);
     assert_eq!(two.rows, 260);
     assert_eq!(Tip::from_bytes(two.to_bytes()), two);
 }
 
 #[test]
-fn a_tip_orders_by_what_the_space_holds() {
+fn a_tip_orders_by_active_sequence_then_counters() {
     let earlier = Tip::empty().appended(10);
     let later = earlier.appended(10);
     assert!(later > earlier, "a tip must advance monotonically");
     assert_ne!(later, earlier, "a reader compares tips for equality");
+    let next_segment = Tip {
+        sequence: 1,
+        frames: 0,
+        rows: 0,
+    };
+    assert!(
+        next_segment > later,
+        "sequence orders tips across closed segments"
+    );
 }

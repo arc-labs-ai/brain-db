@@ -118,10 +118,12 @@ mod tests {
         for covered in [
             Tip::empty(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 17,
             },
             Tip {
+                sequence: 0,
                 frames: u64::MAX,
                 rows: u64::MAX,
             },
@@ -133,6 +135,7 @@ mod tests {
     #[test]
     fn equal_nonempty_tips_are_covered() {
         let tip = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
@@ -142,6 +145,7 @@ mod tests {
     #[test]
     fn behind_reports_exact_frame_and_row_differences() {
         let space = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
@@ -149,6 +153,7 @@ mod tests {
             coverage(
                 space,
                 Tip {
+                    sequence: 0,
                     frames: 3,
                     rows: 400
                 }
@@ -170,6 +175,7 @@ mod tests {
     #[test]
     fn rows_cannot_advance_without_an_appended_frame() {
         let space = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
@@ -177,6 +183,7 @@ mod tests {
             coverage(
                 space,
                 Tip {
+                    sequence: 0,
                     frames: 7,
                     rows: 899
                 }
@@ -188,6 +195,7 @@ mod tests {
     #[test]
     fn frames_cannot_advance_without_appended_rows() {
         let space = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
@@ -195,6 +203,7 @@ mod tests {
             coverage(
                 space,
                 Tip {
+                    sequence: 0,
                     frames: 6,
                     rows: 900
                 }
@@ -206,12 +215,20 @@ mod tests {
     #[test]
     fn frames_ahead_refuse_resident_coverage() {
         let space = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
         for frames in [8, u64::MAX] {
             assert_eq!(
-                coverage(space, Tip { frames, rows: 400 }),
+                coverage(
+                    space,
+                    Tip {
+                        sequence: 0,
+                        frames,
+                        rows: 400
+                    }
+                ),
                 Coverage::Diverged,
             );
         }
@@ -220,11 +237,22 @@ mod tests {
     #[test]
     fn rows_ahead_refuse_resident_coverage_even_with_fewer_frames() {
         let space = Tip {
+            sequence: 0,
             frames: 7,
             rows: 900,
         };
         for rows in [901, u64::MAX] {
-            assert_eq!(coverage(space, Tip { frames: 3, rows }), Coverage::Diverged,);
+            assert_eq!(
+                coverage(
+                    space,
+                    Tip {
+                        sequence: 0,
+                        frames: 3,
+                        rows
+                    }
+                ),
+                Coverage::Diverged,
+            );
         }
     }
 
@@ -233,6 +261,7 @@ mod tests {
         assert_eq!(
             strategy(
                 Tip {
+                    sequence: 0,
                     frames: 4,
                     rows: 1_000
                 },
@@ -244,6 +273,7 @@ mod tests {
         assert_eq!(
             strategy(
                 Tip {
+                    sequence: 0,
                     frames: 5,
                     rows: 1_001
                 },
@@ -265,6 +295,7 @@ mod tests {
     #[test]
     fn shortlist_always_has_room_to_reorder_candidates() {
         let space = Tip {
+            sequence: 0,
             frames: 10,
             rows: 2_000,
         };
@@ -289,6 +320,7 @@ mod tests {
     #[test]
     fn rescore_cost_counts_only_shortlisted_rows_and_frames() {
         let space = Tip {
+            sequence: 0,
             frames: 100,
             rows: 20_000,
         };
@@ -331,6 +363,7 @@ mod tests {
                 Strategy::CodesThenRescore { shortlist: 40 },
                 &[],
                 Tip {
+                    sequence: 0,
                     frames: 100,
                     rows: 20_000
                 },

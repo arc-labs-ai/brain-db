@@ -161,6 +161,7 @@ mod tests {
         assert_eq!(
             pipeline.tip(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 600
             }
@@ -218,7 +219,14 @@ mod tests {
         );
         assert_ne!(placements[0].row_id, placements[1].row_id);
         let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
-        assert_eq!(reopened.tip(), Tip { frames: 1, rows: 2 });
+        assert_eq!(
+            reopened.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 2
+            }
+        );
         assert_rows(&read_bodies(&paths), &[first, second]);
     }
 
@@ -234,6 +242,7 @@ mod tests {
         assert_eq!(
             earlier_tip,
             Tip {
+                sequence: 0,
                 frames: 2,
                 rows: 300
             }
@@ -258,6 +267,7 @@ mod tests {
         assert_eq!(
             reopened.tip(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 400
             }
@@ -284,6 +294,7 @@ mod tests {
             assert_eq!(
                 pipeline.tip(),
                 Tip {
+                    sequence: 0,
                     frames: 2,
                     rows: 300
                 }
@@ -338,6 +349,7 @@ mod tests {
         assert_eq!(
             read_tip(&paths).unwrap(),
             Tip {
+                sequence: 0,
                 frames: 2,
                 rows: 300
             }
@@ -404,10 +416,119 @@ mod tests {
         assert_eq!(
             read_tip(&paths).unwrap(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 600
             }
         );
+    }
+
+    #[test]
+    fn recovery_truncates_only_the_active_tail_and_preserves_closed_frames_byte_identically() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let placements = {
+            let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            write_rows(&mut appender, 0..600)
+        };
+        let closed_bytes = std::fs::read(paths.vector_segment(0)).unwrap();
+        let last = *placements.last().unwrap();
+        let closed = VectorSegment::open(&paths, KEY.space, 0).unwrap();
+        let closed_frames = closed.frame_count();
+        assert_eq!(closed_frames, 3);
+        let expected_frame = closed.read_at(last.frame_offset).unwrap();
+        drop(closed);
+
+        let mut active = VectorSegment::create_exclusive(&paths, KEY.space, 7).unwrap();
+        let body = brain_storage::frames::encode_body(&[(700, vector(700))]).unwrap();
+        active.append_sealed(&nonce(0), &body).unwrap();
+        let active_bytes = std::fs::read(paths.vector_segment(7)).unwrap();
+        for index in [1, 2] {
+            active
+                .append_sealed(&nonce(index), b"unpublished seal")
+                .unwrap();
+        }
+        drop(active);
+        let tip = Tip {
+            sequence: 7,
+            frames: 1,
+            rows: 1,
+        };
+        assert!(closed_frames > tip.frames);
+        write_tip(&paths, tip).unwrap();
+        let tip_bytes = std::fs::read(paths.tip()).unwrap();
+
+        for _ in 0..2 {
+            let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            assert_eq!(reopened.tip(), tip);
+            assert_eq!(
+                std::fs::read(paths.vector_segment(7)).unwrap(),
+                active_bytes
+            );
+            assert_eq!(
+                std::fs::read(paths.vector_segment(0)).unwrap(),
+                closed_bytes
+            );
+            assert_eq!(std::fs::read(paths.tip()).unwrap(), tip_bytes);
+            let closed = VectorSegment::open(&paths, KEY.space, 0).unwrap();
+            assert_eq!(closed.frame_count(), 3);
+            let frame = closed.read_at(last.frame_offset).unwrap();
+            assert_eq!(frame, expected_frame);
+            let rows = decode_body(&frame.1).unwrap();
+            assert_eq!(
+                rows[usize::from(last.row_index)],
+                (last.row_id, vector(last.row_id))
+            );
+            assert_rows(&read_bodies(&paths), &(0..600).collect::<Vec<_>>());
+            let active = VectorSegment::open(&paths, KEY.space, 7).unwrap();
+            assert_eq!(active.frame_count(), 1);
+            assert_eq!(active.read_all().unwrap()[0].sealed, body);
+        }
+    }
+
+    #[test]
+    fn retiring_a_preceding_segment_preserves_the_tip_and_the_active_segment_reopens() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        {
+            let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            write_rows(&mut appender, 0..300);
+        }
+        let mut active = VectorSegment::create_exclusive(&paths, KEY.space, 7).unwrap();
+        let body = brain_storage::frames::encode_body(&[(700, vector(700))]).unwrap();
+        active.append_sealed(&nonce(0), &body).unwrap();
+        drop(active);
+        let tip = Tip {
+            sequence: 7,
+            frames: 1,
+            rows: 1,
+        };
+        write_tip(&paths, tip).unwrap();
+        let tip_bytes = std::fs::read(paths.tip()).unwrap();
+        let active_bytes = std::fs::read(paths.vector_segment(7)).unwrap();
+        assert_eq!(
+            FrameAppender::open(paths.clone(), KEY.space, CLASS)
+                .unwrap()
+                .tip(),
+            tip
+        );
+
+        assert!(VectorSegment::retire(&paths, KEY.space, 0).unwrap());
+        assert!(!paths.vector_segment(0).exists());
+        assert_eq!(std::fs::read(paths.tip()).unwrap(), tip_bytes);
+        for _ in 0..2 {
+            let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            assert_eq!(reopened.tip(), tip);
+            assert_eq!(read_tip(&paths).unwrap(), tip);
+            assert_eq!(std::fs::read(paths.tip()).unwrap(), tip_bytes);
+            assert_eq!(
+                std::fs::read(paths.vector_segment(7)).unwrap(),
+                active_bytes
+            );
+            let active = VectorSegment::open(&paths, KEY.space, 7).unwrap();
+            assert_eq!(active.frame_count(), 1);
+            assert_eq!(active.read_all().unwrap()[0].sealed, body);
+        }
     }
 
     #[test]
@@ -470,6 +591,7 @@ mod tests {
         assert_eq!(
             tip,
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: 250
             }

@@ -138,8 +138,9 @@ impl VectorSegment {
 
     /// Remove a segment and sync its directory, without changing the space's tip.
     ///
-    /// The caller retires a segment only after committing its replacement pointers
-    /// and serializes retirement with users of this pathname. An absent segment
+    /// The caller retires only segments that no committed pointer names, after
+    /// committing any replacement pointers, and serializes retirement with users
+    /// of this pathname. An absent segment
     /// returns false; its directory is still synced when present to make retries
     /// durable after an earlier unlink whose directory sync failed.
     pub fn retire(
@@ -674,7 +675,15 @@ mod tests {
         drop(segment);
         drop(VectorSegment::create_exclusive(&paths, SPACE, 8).unwrap());
         let retained = fs::read(paths.vector_segment(8)).unwrap();
-        write_tip(&paths, Tip { frames: 1, rows: 1 }).unwrap();
+        write_tip(
+            &paths,
+            Tip {
+                sequence: 8,
+                frames: 0,
+                rows: 0,
+            },
+        )
+        .unwrap();
         let tip = fs::read(paths.tip()).unwrap();
 
         assert!(VectorSegment::retire(&paths, SPACE, 7).unwrap());
@@ -1205,14 +1214,34 @@ mod tests {
     }
 
     #[test]
+    fn a_tip_with_a_nonzero_sequence_round_trips_through_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let tip = Tip {
+            sequence: 0x0102_0304_0506_0708,
+            frames: 11,
+            rows: 257,
+        };
+        write_tip(&paths, tip).unwrap();
+        assert_eq!(read_tip(&paths).unwrap(), tip);
+        let bytes = fs::read(paths.tip()).unwrap();
+        assert_eq!(bytes.len(), 24);
+        assert_eq!(&bytes[..8], &tip.sequence.to_le_bytes());
+        assert_eq!(&bytes[8..16], &tip.frames.to_le_bytes());
+        assert_eq!(&bytes[16..], &tip.rows.to_le_bytes());
+    }
+
+    #[test]
     fn tip_publication_syncs_before_rename_and_syncs_directory_afterward() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let old = Tip {
+            sequence: 0,
             frames: 2,
             rows: 19,
         };
         let new = Tip {
+            sequence: 0,
             frames: 3,
             rows: 25,
         };
@@ -1251,11 +1280,16 @@ mod tests {
     fn failed_staging_sync_preserves_the_previous_whole_tip() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
-        let old = Tip { frames: 1, rows: 7 };
+        let old = Tip {
+            sequence: 0,
+            frames: 1,
+            rows: 7,
+        };
         write_tip(&paths, old).unwrap();
         let result = write_tip_with_sync(
             &paths,
             Tip {
+                sequence: 0,
                 frames: 2,
                 rows: 12,
             },
@@ -1274,10 +1308,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let old = Tip {
+            sequence: 0x5555_5555_5555_5555,
             frames: 0x1111_1111_1111_1111,
             rows: 0x2222_2222_2222_2222,
         };
         let new = Tip {
+            sequence: 0x6666_6666_6666_6666,
             frames: 0x3333_3333_3333_3333,
             rows: 0x4444_4444_4444_4444,
         };
@@ -1306,7 +1342,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         fs::create_dir_all(paths.root()).unwrap();
-        for found in [0, 1, 15, 17, 32] {
+        for found in [0, 1, 15, 16, 17, 23, 25, 32] {
             fs::write(paths.tip(), vec![0; found]).unwrap();
             assert!(matches!(read_tip(&paths),
                 Err(SegmentError::InvalidTipLength { found: actual, needed: TIP_BYTES })

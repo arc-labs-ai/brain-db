@@ -80,8 +80,8 @@ pub const NS_DIR: &str = "ns";
 /// `spaces/` — the parent of every space's directory inside one namespace.
 pub const SPACES_DIR: &str = "spaces";
 
-/// `tip` — a space's monotonic watermark: the frames its segments hold and
-/// the rows in them.
+/// `tip` — the active segment's sequence, published frame count and row count.
+/// Segments below that sequence are closed and published in full.
 ///
 /// A reader that matches a tip it recorded earlier knows no row has been
 /// added since. Written only after the frame it counts is sealed and synced,

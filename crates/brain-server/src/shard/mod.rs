@@ -8055,7 +8055,11 @@ mod tests {
             );
             drop(rtxn);
 
-            let tip = brain_storage::frames::Tip { frames: 1, rows: 1 };
+            let tip = brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1,
+            };
             assert_eq!(read_tip(&paths).unwrap(), tip);
             fixture.replay().unwrap();
             // An existing memory row suppresses frame publication at the sink.

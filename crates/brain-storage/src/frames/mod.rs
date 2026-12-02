@@ -317,36 +317,40 @@ pub fn read_frame(segment: &[u8], offset: usize) -> Result<SealedFrame<'_>, Fram
     })
 }
 
-/// A space's monotonic watermark: what its segments hold.
+/// The published watermark of a space's active segment.
 ///
-/// Advanced only by a writer that has sealed and synced a frame, so a reader
-/// that matches a tip it recorded earlier knows no row has been added since —
-/// and a reader that does not match knows exactly how far behind it is.
+/// Segments below `sequence` are closed and published in full. The active
+/// segment's counters advance only after each frame is sealed and synced.
+/// Segments append in arrival order, including backdated and restored rows.
 ///
-/// Segments are append-only in **arrival** order, not in timeline order, so a
-/// backdated write and a restored row both advance the tip like any other
-/// append. A reader comparing tips therefore sees them, which a reader
-/// comparing timeline positions would not.
+/// Retiring a closed segment leaves this tip unchanged. An unreferenced active
+/// replacement published before a pointer commit remains until a later
+/// reclamation pass produces a replacement at a higher sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PartialOrd, Ord)]
 pub struct Tip {
-    /// Frames sealed into this space's segments.
+    /// The segment the next append extends.
+    pub sequence: u64,
+    /// Published frames in that segment.
     pub frames: u64,
     /// Rows those frames hold.
     pub rows: u64,
 }
 
 /// Bytes a tip occupies on disk.
-pub const TIP_BYTES: usize = 16;
+pub const TIP_BYTES: usize = 24;
 
 impl Tip {
     /// The tip of a space that holds nothing.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { frames: 0, rows: 0 }
+        Self {
+            sequence: 0,
+            frames: 0,
+            rows: 0,
+        }
     }
 
-    /// Whether this space holds no rows, which a reader answers without
-    /// opening a segment.
+    /// Whether the active segment holds no published rows.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.rows == 0
@@ -356,28 +360,33 @@ impl Tip {
     #[must_use]
     pub fn to_bytes(self) -> [u8; TIP_BYTES] {
         let mut out = [0u8; TIP_BYTES];
-        out[..8].copy_from_slice(&self.frames.to_le_bytes());
-        out[8..].copy_from_slice(&self.rows.to_le_bytes());
+        out[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        out[8..16].copy_from_slice(&self.frames.to_le_bytes());
+        out[16..].copy_from_slice(&self.rows.to_le_bytes());
         out
     }
 
     /// Read a tip written by [`Self::to_bytes`].
     #[must_use]
     pub fn from_bytes(raw: [u8; TIP_BYTES]) -> Self {
+        let mut sequence = [0u8; 8];
         let mut frames = [0u8; 8];
         let mut rows = [0u8; 8];
-        frames.copy_from_slice(&raw[..8]);
-        rows.copy_from_slice(&raw[8..]);
+        sequence.copy_from_slice(&raw[..8]);
+        frames.copy_from_slice(&raw[8..16]);
+        rows.copy_from_slice(&raw[16..]);
         Self {
+            sequence: u64::from_le_bytes(sequence),
             frames: u64::from_le_bytes(frames),
             rows: u64::from_le_bytes(rows),
         }
     }
 
-    /// Record one sealed frame of `rows` rows.
+    /// Record one sealed frame of `rows` rows in the active segment.
     #[must_use]
     pub const fn appended(self, rows: u64) -> Self {
         Self {
+            sequence: self.sequence,
             frames: self.frames.saturating_add(1),
             rows: self.rows.saturating_add(rows),
         }

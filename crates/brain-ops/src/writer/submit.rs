@@ -1702,7 +1702,14 @@ mod tests {
             assert_eq!(pointer.row_index(), 0);
             let tip =
                 brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap();
-            assert_eq!(tip, brain_storage::frames::Tip { frames: 1, rows: 1 });
+            assert_eq!(
+                tip,
+                brain_storage::frames::Tip {
+                    sequence: 0,
+                    frames: 1,
+                    rows: 1
+                }
+            );
             assert!(Arc::ptr_eq(&ack, &writer.submit(write).await.unwrap()));
             assert_eq!(
                 brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
@@ -1734,7 +1741,14 @@ mod tests {
             .await
             .unwrap();
         let tip = brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap();
-        assert_eq!(tip, brain_storage::frames::Tip { frames: 2, rows: 6 });
+        assert_eq!(
+            tip,
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 6
+            }
+        );
         for n in 1..=6 {
             assert_frame_vector(
                 &writer,
@@ -1778,7 +1792,11 @@ mod tests {
         assert_eq!(pointer.row_index(), 2);
         assert_eq!(
             brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
-            brain_storage::frames::Tip { frames: 1, rows: 3 },
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 3
+            },
         );
     }
 
@@ -1871,7 +1889,11 @@ mod tests {
         let appender = &appenders[&(brain_core::NamespaceId::SYSTEM, space)];
         assert_eq!(
             appender.tip(),
-            brain_storage::frames::Tip { frames: 2, rows: 2 }
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 2
+            }
         );
         assert_eq!(appender.staged(), 0);
     }
@@ -1955,7 +1977,11 @@ mod tests {
         }
         assert_eq!(
             brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
-            brain_storage::frames::Tip { frames: 1, rows: 1 },
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1
+            },
         );
         writer
             .submit(Write::single(WriteId::new(), space, upsert_phase(3)))
@@ -1970,7 +1996,11 @@ mod tests {
         );
         assert_eq!(
             brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
-            brain_storage::frames::Tip { frames: 2, rows: 2 },
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 2
+            },
         );
     }
 
@@ -2003,7 +2033,11 @@ mod tests {
         assert!(!memory_row_present(&store, id));
         assert_eq!(
             brain_storage::frames::segment::read_tip(&frame_paths(&writer, space)).unwrap(),
-            brain_storage::frames::Tip { frames: 1, rows: 1 },
+            brain_storage::frames::Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1
+            },
         );
     }
 

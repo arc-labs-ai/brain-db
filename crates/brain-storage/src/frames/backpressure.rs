@@ -132,6 +132,7 @@ mod tests {
         for tip in [
             Tip::empty(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 25,
             },
@@ -151,7 +152,14 @@ mod tests {
     #[test]
     fn one_row_accounts_for_the_frame_row_id_and_vector_widths() {
         assert_eq!(
-            tail(Tip { frames: 1, rows: 1 }, Tip::empty()),
+            tail(
+                Tip {
+                    sequence: 0,
+                    frames: 1,
+                    rows: 1
+                },
+                Tip::empty()
+            ),
             Tail {
                 rows: 1,
                 bytes: u64::try_from(ROW_ID_BYTES.saturating_add(VECTOR_BYTES)).unwrap(),
@@ -164,10 +172,12 @@ mod tests {
         assert_eq!(
             tail(
                 Tip {
+                    sequence: 0,
                     frames: 4,
                     rows: 35
                 },
                 Tip {
+                    sequence: 0,
                     frames: 3,
                     rows: 25
                 },
@@ -186,10 +196,12 @@ mod tests {
         assert_eq!(
             tail(
                 Tip {
+                    sequence: 0,
                     frames: 3,
                     rows: 25
                 },
                 Tip {
+                    sequence: 0,
                     frames: 4,
                     rows: 20
                 },
@@ -208,10 +220,12 @@ mod tests {
         assert_eq!(
             tail(
                 Tip {
+                    sequence: 0,
                     frames: 3,
                     rows: 25
                 },
                 Tip {
+                    sequence: 0,
                     frames: 2,
                     rows: 30
                 },
@@ -298,13 +312,30 @@ mod tests {
             max_bytes: bytes_per_row.saturating_mul(2),
         };
         assert_eq!(
-            admit(tail(Tip { frames: 1, rows: 1 }, Tip::empty()), bound),
+            admit(
+                tail(
+                    Tip {
+                        sequence: 0,
+                        frames: 1,
+                        rows: 1
+                    },
+                    Tip::empty()
+                ),
+                bound
+            ),
             Admission::Admit {
                 rows_left: 9,
                 bytes_left: bytes_per_row,
             },
         );
-        let held = tail(Tip { frames: 1, rows: 2 }, Tip::empty());
+        let held = tail(
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 2,
+            },
+            Tip::empty(),
+        );
         assert_eq!(
             held,
             Tail {
@@ -353,6 +384,7 @@ mod tests {
         let rows = u64::MAX.saturating_sub(1);
         let held = tail(
             Tip {
+                sequence: 0,
                 frames: u64::MAX,
                 rows,
             },

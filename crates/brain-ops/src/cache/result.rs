@@ -345,7 +345,11 @@ mod tests {
     const A: [u8; 16] = [1; 16];
     const B: [u8; 16] = [2; 16];
     const C: [u8; 16] = [3; 16];
-    const TIP: Tip = Tip { frames: 2, rows: 8 };
+    const TIP: Tip = Tip {
+        sequence: 0,
+        frames: 2,
+        rows: 8,
+    };
 
     fn key(cue: u8, spaces: Vec<[u8; 16]>) -> ResultKey {
         ResultKey::new(CueDigest([cue; 32]), 7, spaces, 10, FilterDigest([4; 32]))
@@ -454,7 +458,18 @@ mod tests {
         let mut a = SpaceState::new(TIP, TombstoneBitmap::new());
         let mut b = SpaceState::new(TIP, TombstoneBitmap::new());
         for space in [A, B] {
-            for changed in [Tip { frames: 3, rows: 8 }, Tip { frames: 2, rows: 9 }] {
+            for changed in [
+                Tip {
+                    sequence: 0,
+                    frames: 3,
+                    rows: 8,
+                },
+                Tip {
+                    sequence: 0,
+                    frames: 2,
+                    rows: 9,
+                },
+            ] {
                 let mut cache = ResultCache::with_capacity(2);
                 let key = key(1, vec![A, B]);
                 cache.put(key.clone(), vec![(A, &a), (B, &b)], vec![11]);
@@ -688,7 +703,11 @@ mod tests {
         let mut cache = ResultCache::with_capacity(1);
         let key = key(1, vec![A]);
         cache.put(key.clone(), vec![(A, &a)], vec![11]);
-        a.set_tip(Tip { frames: 1, rows: 4 });
+        a.set_tip(Tip {
+            sequence: 0,
+            frames: 1,
+            rows: 4,
+        });
         assert_eq!(cache.get(&key, &[(A, &a)]), None);
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.stats().stale, 1);

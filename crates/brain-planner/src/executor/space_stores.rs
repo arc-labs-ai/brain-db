@@ -407,6 +407,7 @@ mod tests {
         assert_eq!(
             refreshed,
             Tip {
+                sequence: 0,
                 frames: 2,
                 rows: 15
             }

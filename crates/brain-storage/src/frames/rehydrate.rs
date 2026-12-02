@@ -390,6 +390,7 @@ mod tests {
         let paths = SpacePaths::at(namespace.path(), SpaceId(Uuid::nil()));
         paths.ensure_dirs().unwrap();
         let tip = Tip {
+            sequence: 0,
             frames: 1,
             rows: 500,
         }

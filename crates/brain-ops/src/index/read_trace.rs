@@ -253,7 +253,11 @@ mod tests {
         };
         SpaceRead {
             space: [space; 16],
-            tip: Tip { frames, rows },
+            tip: Tip {
+                sequence: 0,
+                frames,
+                rows,
+            },
             coverage: coverage_name(&Coverage::Behind {
                 tail_frames: frames,
                 tail_rows: rows,

@@ -138,11 +138,12 @@ pub enum PipelineError {
     InvalidSegmentName { path: PathBuf },
     #[error("vector segment {} is not a regular file", path.display())]
     InvalidSegmentFile { path: PathBuf },
-    #[error("{frames} preceding frames plus {segment_frames} segment frames exceed the counter")]
-    FrameCountOverflow { frames: u64, segment_frames: u64 },
-    /// The published tip names frames missing from the durable segments.
+    /// The published active segment is absent from the durable directory.
+    #[error("tip names missing active segment {sequence}; highest segment present is {highest:?}")]
+    MissingActiveSegment { sequence: u64, highest: Option<u64> },
+    /// The published tip names frames missing from the active segment.
     #[error(
-        "tip publishes {tip_frames} frames but segments contain only {segment_frames}; \
+        "tip publishes {tip_frames} frames but the active segment contains only {segment_frames}; \
          published frames are missing"
     )]
     TipFrameCountMismatch {
@@ -174,7 +175,8 @@ struct SegmentSequence(u64);
 /// until that publication succeeds. Placements from earlier frames in a failed
 /// flush remain available through the next successful push or flush.
 ///
-/// Appends use the newest segment. No segment rotation policy is imposed.
+/// Appends extend the segment named by the tip. Segments below it are closed
+/// and published in full. No segment rotation policy is imposed.
 ///
 /// ```
 /// use brain_core::VECTOR_DIM;
@@ -206,13 +208,12 @@ pub struct FrameAppender {
 }
 
 impl FrameAppender {
-    /// Open a space's appender for `class`, resuming its tip and newest segment.
+    /// Open a space's appender for `class`, resuming its published active segment.
     ///
-    /// Complete frames beyond the persisted tip are truncated and the affected
-    /// files synced before accepting appends. No committed pointer can name an
-    /// unpublished frame, so discarding that tail preserves every published row.
-    /// The tip's frame and row counts remain unchanged. A tip publishing more
-    /// frames than the segments contain is refused as missing durable frames.
+    /// Segments above the tip's sequence are unpublished and retired. Only the
+    /// active segment's unpublished tail is truncated and synced; preceding
+    /// segments are closed and preserved in full. A missing active segment or
+    /// missing published frame is refused. A new space starts at sequence zero.
     pub fn open(
         paths: SpacePaths,
         space: SpaceId,
@@ -220,22 +221,20 @@ impl FrameAppender {
     ) -> Result<Self, PipelineError> {
         let tip = read_tip(&paths)?;
         let sequences = segment_sequences(&paths)?;
-        let sequence = match sequences.last() {
-            Some(&sequence) => sequence,
-            None => SegmentSequence(0),
-        };
-        let mut frames = 0u64;
-        let mut preceding_segments = Vec::new();
-        for &preceding in &sequences {
-            if preceding == sequence {
-                continue;
-            }
-            let segment = VectorSegment::open(&paths, space, preceding.0)?;
-            frames = count_frames(frames, segment.frame_count())?;
-            preceding_segments.push((preceding, segment.frame_count()));
+        let sequence = SegmentSequence(tip.sequence);
+        let highest = sequences.last().map(|sequence| sequence.0);
+        let new_space = sequences.is_empty() && tip == Tip::empty();
+        if !new_space && !sequences.contains(&sequence) {
+            return Err(PipelineError::MissingActiveSegment {
+                sequence: tip.sequence,
+                highest,
+            });
+        }
+        for unpublished in sequences.iter().filter(|candidate| **candidate > sequence) {
+            VectorSegment::retire(&paths, space, unpublished.0)?;
         }
         let mut segment = VectorSegment::open(&paths, space, sequence.0)?;
-        let segment_frames = count_frames(frames, segment.frame_count())?;
+        let segment_frames = segment.frame_count();
         if segment_frames < tip.frames {
             return Err(PipelineError::TipFrameCountMismatch {
                 tip_frames: tip.frames,
@@ -243,21 +242,7 @@ impl FrameAppender {
             });
         }
         if segment_frames > tip.frames {
-            let mut published_frames = tip.frames;
-            for (preceding, frame_count) in preceding_segments {
-                let retained_frames = published_frames.min(frame_count);
-                if retained_frames < frame_count {
-                    let preceding_segment = VectorSegment::open(&paths, space, preceding.0)?;
-                    truncate_unpublished_frames(
-                        &paths,
-                        preceding,
-                        &preceding_segment,
-                        retained_frames,
-                    )?;
-                }
-                published_frames = published_frames.saturating_sub(retained_frames);
-            }
-            truncate_unpublished_frames(&paths, sequence, &segment, published_frames)?;
+            truncate_unpublished_frames(&paths, sequence, &segment, tip.frames)?;
             segment = VectorSegment::open(&paths, space, sequence.0)?;
         }
         Ok(Self {
@@ -366,6 +351,7 @@ impl FrameAppender {
             rows,
         };
         let tip = Tip {
+            sequence: self.tip.sequence,
             frames: self.tip.frames.checked_add(1).ok_or_else(overflow)?,
             rows: self.tip.rows.checked_add(rows).ok_or_else(overflow)?,
         };
@@ -417,15 +403,6 @@ fn truncate_unpublished_frames(
     file.set_len(published_end)?;
     file.sync_all()?;
     Ok(())
-}
-
-fn count_frames(frames: u64, segment_frames: u64) -> Result<u64, PipelineError> {
-    frames
-        .checked_add(segment_frames)
-        .ok_or(PipelineError::FrameCountOverflow {
-            frames,
-            segment_frames,
-        })
 }
 
 fn segment_sequences(paths: &SpacePaths) -> Result<Vec<SegmentSequence>, PipelineError> {
@@ -618,6 +595,7 @@ mod tests {
         assert_eq!(
             appender.tip(),
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: 256
             }
@@ -639,6 +617,7 @@ mod tests {
         assert_eq!(
             appender.tip(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 260
             }
@@ -727,7 +706,14 @@ mod tests {
             appender.flush(&refusing),
             Err(PipelineError::Seal { .. })
         ));
-        assert_eq!(appender.tip(), Tip { frames: 1, rows: 1 });
+        assert_eq!(
+            appender.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), appender.tip());
         assert_eq!(appender.staged(), 1);
         assert_eq!(appender.segment.frame_count(), 1);
@@ -740,7 +726,14 @@ mod tests {
             placements.iter().map(|p| p.key).collect::<Vec<_>>(),
             vec![KEY, other]
         );
-        assert_eq!(appender.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(
+            appender.tip(),
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 2
+            }
+        );
         assert_eq!(appender.segment.frame_count(), 2);
         assert_eq!(sealer.frames.borrow().len(), 2);
         assert!(appender.flush(&sealer).unwrap().is_empty());
@@ -810,7 +803,14 @@ mod tests {
             placements.iter().map(|p| p.key).collect::<Vec<_>>(),
             vec![KEY, other]
         );
-        assert_eq!(appender.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(
+            appender.tip(),
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 2
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), appender.tip());
         assert_eq!(appender.segment.frame_count(), 2);
         assert_eq!(appender.staged(), 0);
@@ -888,7 +888,15 @@ mod tests {
             let mut segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
             segment.append_sealed(&nonce, &sealed).unwrap();
         }
-        write_tip(&paths, Tip { frames: 2, rows: 2 }).unwrap();
+        write_tip(
+            &paths,
+            Tip {
+                sequence: 7,
+                frames: 1,
+                rows: 1,
+            },
+        )
+        .unwrap();
         for index in [1, 2] {
             let mut appender = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
             appender.push(&sealer, KEY, 42, [4.2; VECTOR_DIM]).unwrap();
@@ -915,8 +923,9 @@ mod tests {
             assert_eq!(
                 appender.tip(),
                 Tip {
-                    frames: index + 2,
-                    rows: index + 2
+                    sequence: 7,
+                    frames: index + 1,
+                    rows: index + 1
                 }
             );
         }
@@ -1003,6 +1012,7 @@ mod tests {
         assert_eq!(
             pipeline.tip(),
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: 256
             }
@@ -1040,19 +1050,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
-        assert_eq!(pipeline.tip(), Tip { frames: 1, rows: 3 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 3
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), pipeline.tip());
         assert_eq!(pipeline.staged(), 0);
         let append_offset = pipeline.segment.bytes();
         assert_eq!(pipeline.flush(&RefusingSealer).unwrap(), Vec::new());
-        assert_eq!(pipeline.tip(), Tip { frames: 1, rows: 3 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 3
+            }
+        );
         assert_eq!(pipeline.segment.bytes(), append_offset);
         let segment_bytes = fs::read(paths.vector_segment(0)).unwrap();
         let tip_bytes = fs::read(paths.tip()).unwrap();
         drop(pipeline);
 
         let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
-        assert_eq!(reopened.tip(), Tip { frames: 1, rows: 3 });
+        assert_eq!(
+            reopened.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 3
+            }
+        );
         assert_eq!(reopened.staged(), 0);
         assert_eq!(reopened.segment.frame_count(), 1);
         assert_eq!(reopened.segment.bytes(), append_offset);
@@ -1064,7 +1095,14 @@ mod tests {
                 .unwrap(),
             Vec::new()
         );
-        assert_eq!(reopened.tip(), Tip { frames: 1, rows: 3 });
+        assert_eq!(
+            reopened.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 3
+            }
+        );
         let second = reopened.flush(&IdentitySealer).unwrap();
         assert_eq!(
             second,
@@ -1077,7 +1115,14 @@ mod tests {
             }]
         );
         assert!(append_offset > 0);
-        assert_eq!(reopened.tip(), Tip { frames: 2, rows: 4 });
+        assert_eq!(
+            reopened.tip(),
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 4
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), reopened.tip());
         assert_eq!(reopened.segment.frame_count(), 2);
         assert_placements(&paths, &first);
@@ -1102,6 +1147,7 @@ mod tests {
         assert_eq!(
             pipeline.tip(),
             Tip {
+                sequence: 0,
                 frames: 2,
                 rows: 512
             }
@@ -1111,6 +1157,7 @@ mod tests {
         assert_eq!(
             pipeline.tip(),
             Tip {
+                sequence: 0,
                 frames: 3,
                 rows: 519
             }
@@ -1171,7 +1218,14 @@ mod tests {
             decode_body(&body).unwrap(),
             vec![(9, [9.0; VECTOR_DIM]), (2, [-2.0; VECTOR_DIM])]
         );
-        assert_eq!(pipeline.tip(), Tip { frames: 2, rows: 3 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 3
+            }
+        );
         assert_eq!(pipeline.staged(), 0);
     }
 
@@ -1207,6 +1261,7 @@ mod tests {
         assert_eq!(
             pipeline.tip(),
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: 256
             }
@@ -1254,7 +1309,14 @@ mod tests {
             assert_placements(&paths, &placements);
             assert_eq!(read_tip(&paths).unwrap(), pipeline.tip());
         }
-        assert_eq!(pipeline.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 2
+            }
+        );
     }
 
     #[test]
@@ -1282,7 +1344,11 @@ mod tests {
         assert!(matches!(
             pipeline.push(&IdentitySealer, KEY, 99, [9.9; VECTOR_DIM]),
             Err(PipelineError::TipPublicationPending {
-                tip: Tip { frames: 1, rows: 1 }
+                tip: Tip {
+                    sequence: 0,
+                    frames: 1,
+                    rows: 1
+                }
             })
         ));
         fs::remove_dir(paths.tip()).unwrap();
@@ -1300,7 +1366,14 @@ mod tests {
         );
         assert_eq!(pipeline.segment.bytes(), bytes);
         assert_eq!(pipeline.segment.frame_count(), 1);
-        assert_eq!(pipeline.tip(), Tip { frames: 1, rows: 1 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), pipeline.tip());
         assert_eq!(pipeline.flush(&RefusingSealer).unwrap(), Vec::new());
         assert_placements(&paths, &placements);
@@ -1319,7 +1392,11 @@ mod tests {
             }
             pipeline.flush(&IdentitySealer).unwrap();
         }
-        let published_tip = Tip { frames: 2, rows: 3 };
+        let published_tip = Tip {
+            sequence: 0,
+            frames: 2,
+            rows: 3,
+        };
         assert_eq!(pipeline.tip(), published_tip);
         let published_end = pipeline.segment.bytes();
         let published_bytes = fs::read(paths.vector_segment(0)).unwrap();
@@ -1378,7 +1455,14 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(reopened.tip(), Tip { frames: 3, rows: 5 });
+        assert_eq!(
+            reopened.tip(),
+            Tip {
+                sequence: 0,
+                frames: 3,
+                rows: 5
+            }
+        );
         assert_eq!(read_tip(&paths).unwrap(), reopened.tip());
         assert_eq!(reopened.segment.frame_count(), 3);
         let frames = reopened.segment.read_all().unwrap();
@@ -1434,7 +1518,11 @@ mod tests {
         let body = encode_body(&[(7, [7.0; VECTOR_DIM])]).unwrap();
         segment.append_sealed(&NONCE, &body).unwrap();
         drop(segment);
-        let tip = Tip { frames: 2, rows: 3 };
+        let tip = Tip {
+            sequence: 0,
+            frames: 2,
+            rows: 3,
+        };
         write_tip(&paths, tip).unwrap();
         let segment_bytes = fs::read(paths.vector_segment(0)).unwrap();
         let tip_bytes = fs::read(paths.tip()).unwrap();
@@ -1452,32 +1540,39 @@ mod tests {
     }
 
     #[test]
-    fn recovery_discards_unpublished_frames_across_segment_boundaries() {
+    fn recovery_retires_unpublished_higher_segments_and_resumes_the_active_one() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let body = encode_body(&[(7, [7.0; VECTOR_DIM])]).unwrap();
-        let mut segment = VectorSegment::open(&paths, KEY.space, 0).unwrap();
+        let mut segment = VectorSegment::open(&paths, KEY.space, 7).unwrap();
         segment.append_sealed(&NONCE, &body).unwrap();
-        let published_bytes = fs::read(paths.vector_segment(0)).unwrap();
+        let published_end = segment.bytes();
+        let published_bytes = fs::read(paths.vector_segment(7)).unwrap();
         segment.append_sealed(&NONCE, b"unpublished seal").unwrap();
         drop(segment);
-        let mut expected_segments = vec![(0, published_bytes)];
         for sequence in [9_999_999_999, 10_000_000_000] {
             let mut segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
-            expected_segments.push((sequence, fs::read(paths.vector_segment(sequence)).unwrap()));
             segment.append_sealed(&NONCE, b"unpublished seal").unwrap();
         }
-        let tip = Tip { frames: 1, rows: 1 };
+        let tip = Tip {
+            sequence: 7,
+            frames: 1,
+            rows: 1,
+        };
         write_tip(&paths, tip).unwrap();
+        let tip_bytes = fs::read(paths.tip()).unwrap();
 
-        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
-        assert_eq!(reopened.tip(), tip);
-        assert_eq!(read_tip(&paths).unwrap(), tip);
-        assert_eq!(reopened.segment.frame_count(), 0);
-        assert_eq!(reopened.segment.bytes(), SEGMENT_HEADER_BYTES as u64);
-        for (sequence, expected) in expected_segments {
-            assert_eq!(fs::read(paths.vector_segment(sequence)).unwrap(), expected);
+        for _ in 0..2 {
+            let reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+            assert_eq!(reopened.tip(), tip);
+            assert_eq!(reopened.segment.frame_count(), 1);
+            assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), published_bytes);
+            assert_eq!(fs::read(paths.tip()).unwrap(), tip_bytes);
+            for sequence in [9_999_999_999, 10_000_000_000] {
+                assert!(!paths.vector_segment(sequence).exists());
+            }
         }
+        let mut reopened = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         reopened
             .push(&IdentitySealer, KEY, 3, [3.0; VECTOR_DIM])
             .unwrap();
@@ -1487,28 +1582,69 @@ mod tests {
             vec![Placement {
                 key: KEY,
                 row_id: 3,
-                segment: 10_000_000_000,
-                frame_offset: SEGMENT_HEADER_BYTES as u64,
+                segment: 7,
+                frame_offset: published_end,
                 row_index: 0,
             }]
         );
-        assert_eq!(reopened.tip(), Tip { frames: 2, rows: 2 });
+        assert_eq!(reopened.tip(), tip.appended(1));
         assert_eq!(read_tip(&paths).unwrap(), reopened.tip());
-        let mut rows = Vec::new();
-        for sequence in [0, 9_999_999_999, 10_000_000_000] {
-            let segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
-            for super::super::segment::SegmentFrame {
-                nonce,
-                sealed: body,
-                ..
-            } in segment.read_all().unwrap()
-            {
-                assert_eq!(nonce, NONCE);
-                rows.extend(decode_body(&body).unwrap());
-            }
-        }
-        assert_eq!(rows, vec![(7, [7.0; VECTOR_DIM]), (3, [3.0; VECTOR_DIM])]);
         assert_placements(&paths, &placements);
+    }
+
+    #[test]
+    fn a_tip_above_the_highest_segment_names_the_missing_sequence() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let mut segment = VectorSegment::open(&paths, KEY.space, 7).unwrap();
+        segment.append_sealed(&NONCE, b"published seal").unwrap();
+        drop(segment);
+        let tip = Tip {
+            sequence: 8,
+            frames: 1,
+            rows: 1,
+        };
+        write_tip(&paths, tip).unwrap();
+        let segment_bytes = fs::read(paths.vector_segment(7)).unwrap();
+        let tip_bytes = fs::read(paths.tip()).unwrap();
+
+        let error = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap_err();
+        assert!(error.to_string().contains("missing active segment 8"));
+        assert!(matches!(
+            error,
+            PipelineError::MissingActiveSegment {
+                sequence: 8,
+                highest: Some(7),
+            }
+        ));
+        assert!(!paths.vector_segment(8).exists());
+        assert_eq!(fs::read(paths.vector_segment(7)).unwrap(), segment_bytes);
+        assert_eq!(fs::read(paths.tip()).unwrap(), tip_bytes);
+    }
+
+    #[test]
+    fn a_missing_active_segment_below_the_highest_is_not_recreated() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        for sequence in [0, 9] {
+            VectorSegment::open(&paths, KEY.space, sequence).unwrap();
+        }
+        let tip = Tip {
+            sequence: 7,
+            frames: 1,
+            rows: 1,
+        };
+        write_tip(&paths, tip).unwrap();
+        assert!(matches!(
+            FrameAppender::open(paths.clone(), KEY.space, CLASS),
+            Err(PipelineError::MissingActiveSegment {
+                sequence: 7,
+                highest: Some(9)
+            })
+        ));
+        assert!(!paths.vector_segment(7).exists());
+        assert!(paths.vector_segment(9).exists());
+        assert_eq!(read_tip(&paths).unwrap(), tip);
     }
 
     #[test]
@@ -1543,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn newest_segment_is_selected_by_numeric_sequence() {
+    fn active_segment_with_a_large_numeric_sequence_is_extended() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         let body = encode_body(&[(7, [1.0; VECTOR_DIM])]).unwrap();
@@ -1551,7 +1687,15 @@ mod tests {
             let mut segment = VectorSegment::open(&paths, KEY.space, sequence).unwrap();
             segment.append_sealed(&NONCE, &body).unwrap();
         }
-        write_tip(&paths, Tip { frames: 2, rows: 2 }).unwrap();
+        write_tip(
+            &paths,
+            Tip {
+                sequence: 10_000_000_000,
+                frames: 1,
+                rows: 1,
+            },
+        )
+        .unwrap();
         let mut pipeline = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
         let offset = pipeline.segment.bytes();
         pipeline
@@ -1568,7 +1712,14 @@ mod tests {
                 row_index: 0
             }]
         );
-        assert_eq!(pipeline.tip(), Tip { frames: 3, rows: 3 });
+        assert_eq!(
+            pipeline.tip(),
+            Tip {
+                sequence: 10_000_000_000,
+                frames: 2,
+                rows: 2
+            }
+        );
         assert_eq!(
             VectorSegment::open(&paths, KEY.space, 9_999_999_999)
                 .unwrap()
@@ -1579,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_segment_names_and_tip_count_mismatches_are_refused() {
+    fn malformed_segment_names_and_absent_published_segments_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         let paths = space(directory.path());
         paths.ensure_dirs().unwrap();
@@ -1589,12 +1740,20 @@ mod tests {
         assert!(matches!(result,
             Err(PipelineError::InvalidSegmentName { path }) if path == malformed));
         fs::remove_file(malformed).unwrap();
-        write_tip(&paths, Tip { frames: 1, rows: 1 }).unwrap();
+        write_tip(
+            &paths,
+            Tip {
+                sequence: 0,
+                frames: 1,
+                rows: 1,
+            },
+        )
+        .unwrap();
         assert!(matches!(
             FrameAppender::open(paths, KEY.space, CLASS),
-            Err(PipelineError::TipFrameCountMismatch {
-                tip_frames: 1,
-                segment_frames: 0
+            Err(PipelineError::MissingActiveSegment {
+                sequence: 0,
+                highest: None,
             })
         ));
     }
@@ -1609,10 +1768,12 @@ mod tests {
             .unwrap();
         for tip in [
             Tip {
+                sequence: 0,
                 frames: u64::MAX,
                 rows: 1,
             },
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: u64::MAX,
             },
@@ -1626,12 +1787,5 @@ mod tests {
             assert_eq!(pipeline.segment.bytes(), SEGMENT_HEADER_BYTES as u64);
             assert_eq!(read_tip(&paths).unwrap(), Tip::empty());
         }
-        assert!(matches!(
-            count_frames(u64::MAX, 1),
-            Err(PipelineError::FrameCountOverflow {
-                frames: u64::MAX,
-                segment_frames: 1
-            })
-        ));
     }
 }

@@ -156,7 +156,11 @@ mod tests {
     const NAMESPACE: u32 = 7;
     const TOP_K: u32 = 10;
     const FILTERS: FilterDigest = FilterDigest([5; 32]);
-    const TIP: Tip = Tip { frames: 2, rows: 8 };
+    const TIP: Tip = Tip {
+        sequence: 0,
+        frames: 2,
+        rows: 8,
+    };
 
     fn vector() -> [f32; VECTOR_DIM] {
         std::array::from_fn(|lane| lane as f32 * 0.25 - 128.0)
@@ -255,7 +259,18 @@ mod tests {
     #[test]
     fn advancing_or_regressing_either_space_removes_the_answer() {
         for changed_space in [A, B] {
-            for changed in [Tip { frames: 3, rows: 9 }, Tip { frames: 1, rows: 4 }] {
+            for changed in [
+                Tip {
+                    sequence: 0,
+                    frames: 3,
+                    rows: 9,
+                },
+                Tip {
+                    sequence: 0,
+                    frames: 1,
+                    rows: 4,
+                },
+            ] {
                 let (mut tier, [mut a, mut b]) = populated();
                 if changed_space == A {
                     a.set_tip(changed);

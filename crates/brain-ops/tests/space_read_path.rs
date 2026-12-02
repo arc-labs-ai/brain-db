@@ -222,6 +222,7 @@ mod tests {
         assert_eq!(
             space.tip,
             Tip {
+                sequence: 0,
                 frames: 1,
                 rows: 40,
             },
@@ -298,6 +299,7 @@ mod tests {
         assert_eq!(
             space.tip,
             Tip {
+                sequence: 0,
                 frames: 12,
                 rows: 3_072,
             },
@@ -516,7 +518,14 @@ mod tests {
             Some(SubjectId::from_bytes([1; 16])),
         );
         state.set_tip(space.tip);
-        assert_eq!(space.tip, Tip { frames: 2, rows: 5 });
+        assert_eq!(
+            space.tip,
+            Tip {
+                sequence: 0,
+                frames: 2,
+                rows: 5
+            }
+        );
         assert_eq!(
             coverage(space.tip, old_tip),
             Coverage::Behind {
@@ -706,6 +715,7 @@ mod tests {
             coverage(
                 space.tip,
                 Tip {
+                    sequence: 0,
                     frames: 9,
                     rows: 99,
                 }
