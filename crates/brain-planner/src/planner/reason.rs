@@ -72,6 +72,12 @@ pub fn plan_reason_inner(
 }
 
 fn validate(req: &ReasonRequest, config: &PlannerConfig) -> Result<(), PlanError> {
+    if req.session_filter.as_ref().is_some_and(|ids| !ids.is_empty()) {
+        return Err(PlanError::InvalidParameters {
+            field: "session_filter",
+            reason: "REASON does not support session-scoped evidence".to_string(),
+        });
+    }
     if req.depth == 0 {
         return Err(PlanError::InvalidParameters {
             field: "depth",
@@ -186,7 +192,18 @@ mod tests {
 
     #[test]
     fn default_request_shape() {
-        let plan = plan_reason_inner(&base_request(), &PlannerContext::default()).unwrap();
+        assert_default_request_shape(base_request());
+    }
+
+    #[test]
+    fn empty_session_filter_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(Vec::new());
+        assert_default_request_shape(r);
+    }
+
+    fn assert_default_request_shape(req: ReasonRequest) {
+        let plan = plan_reason_inner(&req, &PlannerContext::default()).unwrap();
         assert!(plan.embedding.is_some());
         assert!(plan.base_recall.is_some());
         assert_eq!(plan.supports_traversal.max_depth, 3);
@@ -200,6 +217,24 @@ mod tests {
             default_contradicts_edge_kinds()
         );
         assert!(plan.estimated_cost_ms > 0.0);
+    }
+
+    #[test]
+    fn non_empty_session_filter_rejected() {
+        for by_memory_id in [false, true] {
+            let mut r = base_request();
+            r.session_filter = Some(vec![7]);
+            if by_memory_id {
+                r.observation = ObservationInput::ByMemoryId(MemoryId::from(7u128).raw());
+            }
+            match plan_reason_inner(&r, &PlannerContext::default()) {
+                Err(PlanError::InvalidParameters { field, reason }) => {
+                    assert_eq!(field, "session_filter");
+                    assert_eq!(reason, "REASON does not support session-scoped evidence");
+                }
+                other => panic!("expected InvalidParameters, got {other:?}"),
+            }
+        }
     }
 
     #[test]

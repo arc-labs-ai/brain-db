@@ -65,6 +65,12 @@ pub fn plan_path_inner(req: &PlanRequest, ctx: &PlannerContext) -> Result<PathPl
 }
 
 fn validate(req: &PlanRequest, config: &PlannerConfig) -> Result<(), PlanError> {
+    if req.session_filter.as_ref().is_some_and(|ids| !ids.is_empty()) {
+        return Err(PlanError::InvalidParameters {
+            field: "session_filter",
+            reason: "PLAN does not support session-scoped evidence".to_string(),
+        });
+    }
     if req.budget.max_steps == 0 {
         return Err(PlanError::InvalidParameters {
             field: "budget.max_steps",
@@ -175,7 +181,18 @@ mod tests {
 
     #[test]
     fn default_request_shape() {
-        let plan = plan_path_inner(&base_request(), &PlannerContext::default()).unwrap();
+        assert_default_request_shape(base_request());
+    }
+
+    #[test]
+    fn empty_session_filter_keeps_default_request_shape() {
+        let mut r = base_request();
+        r.session_filter = Some(Vec::new());
+        assert_default_request_shape(r);
+    }
+
+    fn assert_default_request_shape(req: PlanRequest) {
+        let plan = plan_path_inner(&req, &PlannerContext::default()).unwrap();
         assert!(plan.starting_recall.is_some(), "ByText start → recall");
         assert!(plan.goal_recall.is_some(), "ByText goal → recall");
         assert_eq!(plan.traversal.max_depth, 4);
@@ -186,6 +203,25 @@ mod tests {
             "default kinds = [Caused, FollowedBy]"
         );
         assert!(plan.estimated_cost_ms > 0.0);
+    }
+
+    #[test]
+    fn non_empty_session_filter_rejected() {
+        for by_memory_id in [false, true] {
+            let mut r = base_request();
+            r.session_filter = Some(vec![7]);
+            if by_memory_id {
+                r.start = PlanState::ByMemoryId(MemoryId::from(7u128).raw());
+                r.goal = PlanState::ByMemoryId(MemoryId::from(8u128).raw());
+            }
+            match plan_path_inner(&r, &PlannerContext::default()) {
+                Err(PlanError::InvalidParameters { field, reason }) => {
+                    assert_eq!(field, "session_filter");
+                    assert_eq!(reason, "PLAN does not support session-scoped evidence");
+                }
+                other => panic!("expected InvalidParameters, got {other:?}"),
+            }
+        }
     }
 
     #[test]
