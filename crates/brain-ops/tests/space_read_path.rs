@@ -2,11 +2,13 @@
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
 
-    use brain_core::{SpaceId, VECTOR_DIM};
+    use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
     use brain_index::tombstones::TombstoneBitmap;
+    use brain_metadata::frame_crypto::FrameCrypto;
+    use brain_metadata::tables::entity_mention::MintingFixtureKeys;
+    use brain_metadata::tables::scope::RowScope;
     use brain_metadata::tables::vector_pointer::{
         group_by_frame, FrameFetch, SealedUnder, VectorPointer, VectorPointerError,
         VECTOR_POINTER_BYTES,
@@ -14,76 +16,20 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
+    use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
-    use brain_ops::index::space_scan::{
-        exact_scan, rescore, FrameSource, Liveness, ScanError, ScanReport,
-    };
-    use brain_storage::frames::{
-        append_frame, body_bytes, encode_body, read_frame, row_ids, score_body, FrameError, Tip,
-        FRAME_MAX_ROWS, FRAME_NONCE_BYTES, ROW_ID_BYTES,
-    };
+    use brain_ops::index::space_scan::{Liveness, ScanError, ScanReport};
+    use brain_storage::frames::pipeline::{open_frame, FrameAppender};
+    use brain_storage::frames::segment::VectorSegment;
+    use brain_storage::frames::writer::FrameKey;
+    use brain_storage::frames::{score_body, Tip, FRAME_MAX_ROWS, ROW_ID_BYTES};
+    use brain_storage::layout::SpacePaths;
+
+    const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([7; 16]));
+    const CLASS: &str = "memory_embedding";
 
     type Row = (u128, [f32; VECTOR_DIM]);
-
-    #[derive(Debug, thiserror::Error)]
-    enum SourceError {
-        #[error("segment {segment} is absent from the space snapshot")]
-        MissingSegment { segment: u64 },
-        #[error("frame offset {frame_offset} exceeds the platform address range")]
-        OffsetOutsideAddressRange { frame_offset: u64 },
-        #[error(transparent)]
-        Frame(#[from] FrameError),
-    }
-
-    /// An identity-sealed snapshot; shared reads record opens on one test thread.
-    #[derive(Default)]
-    struct MemoryFrames {
-        segments: BTreeMap<u64, Vec<u8>>,
-        append_order: Vec<(u64, u64)>,
-        opened: RefCell<Vec<(u64, u64)>>,
-    }
-
-    impl MemoryFrames {
-        fn append(&mut self, segment: u64, rows: &[Row]) -> (u64, u64) {
-            let body = encode_body(rows).unwrap();
-            assert_eq!(body.len(), body_bytes(rows.len()));
-            let bytes = self.segments.entry(segment).or_default();
-            let frame_offset = u64::try_from(bytes.len()).unwrap();
-            append_frame(bytes, &[0; FRAME_NONCE_BYTES], &body).unwrap();
-            let address = (segment, frame_offset);
-            self.append_order.push(address);
-            address
-        }
-
-        #[must_use]
-        fn opened(&self) -> Vec<(u64, u64)> {
-            self.opened.borrow().clone()
-        }
-
-        fn clear_opened(&mut self) {
-            self.opened.get_mut().clear();
-        }
-    }
-
-    impl FrameSource for MemoryFrames {
-        type Error = SourceError;
-
-        fn open_frame(&self, segment: u64, frame_offset: u64) -> Result<Vec<u8>, Self::Error> {
-            self.opened.borrow_mut().push((segment, frame_offset));
-            let bytes = self
-                .segments
-                .get(&segment)
-                .ok_or(SourceError::MissingSegment { segment })?;
-            let offset = usize::try_from(frame_offset)
-                .map_err(|_| SourceError::OffsetOutsideAddressRange { frame_offset })?;
-            Ok(read_frame(bytes, offset)?.sealed.to_vec())
-        }
-
-        fn frames(&self) -> Result<Vec<(u64, u64)>, Self::Error> {
-            Ok(self.append_order.clone())
-        }
-    }
 
     #[derive(Default)]
     struct LiveRows {
@@ -128,8 +74,13 @@ mod tests {
             .sum()
     }
 
+    /// Placements and memory subjects belong to the same space snapshot.
     struct SpaceFixture {
-        source: MemoryFrames,
+        directory: tempfile::TempDir,
+        paths: SpacePaths,
+        keys: MintingFixtureKeys,
+        subjects: BTreeMap<u128, Option<SubjectId>>,
+        placements: Vec<Vec<(u128, VectorPointer)>>,
         rows: Vec<Vec<Row>>,
         query: [f32; VECTOR_DIM],
         tip: Tip,
@@ -138,13 +89,20 @@ mod tests {
     impl SpaceFixture {
         fn new(frames: usize, rows_per_frame: usize) -> Self {
             let mut vectors = Xorshift(0x6a09_e667_f3bc_c909);
-            let query = vectors.vector();
-            let mut source = MemoryFrames::default();
-            let mut rows = Vec::new();
-            let mut tip = Tip::empty();
+            let directory = tempfile::tempdir().unwrap();
+            let mut space = Self {
+                paths: SpacePaths::at(directory.path(), SPACE),
+                directory,
+                keys: MintingFixtureKeys::new(),
+                subjects: BTreeMap::new(),
+                placements: Vec::new(),
+                rows: Vec::new(),
+                query: vectors.vector(),
+                tip: Tip::empty(),
+            };
             let mut ordinal = 1_u128;
             for frame in 0..frames {
-                let frame_rows: Vec<_> = (0..rows_per_frame)
+                let frame_rows = (0..rows_per_frame)
                     .map(|_| {
                         // Distinct memories retain identical low 64 bits.
                         let row_id = (ordinal << 64) | 0xfedc_ba98_7654_3210;
@@ -152,34 +110,84 @@ mod tests {
                         (row_id, vectors.vector())
                     })
                     .collect();
-                source.append(u64::try_from(frame / 3).unwrap(), &frame_rows);
-                tip = tip.appended(u64::try_from(frame_rows.len()).unwrap());
-                rows.push(frame_rows);
+                let subject = if frame % 4 == 3 {
+                    None
+                } else {
+                    Some(SubjectId::from_bytes([(frame % 4 + 1) as u8; 16]))
+                };
+                space.append(frame_rows, subject);
             }
-            Self {
-                source,
-                rows,
-                query,
-                tip,
+            space
+        }
+
+        fn crypto(&self) -> FrameCrypto<'_> {
+            FrameCrypto::new(RowScope::from_bytes(17, *SPACE.0.as_bytes()), &self.keys)
+        }
+
+        fn reader(&self) -> FrameReader<'_> {
+            FrameReader::new(&self.paths, self.crypto(), CLASS)
+        }
+
+        fn append(&mut self, rows: Vec<Row>, subject: Option<SubjectId>) {
+            assert!(!rows.is_empty() && rows.len() <= FRAME_MAX_ROWS);
+            let sequence = u64::try_from(self.rows.len() / 3).unwrap();
+            // Frames span several segments so pointer selection crosses files.
+            drop(VectorSegment::open(&self.paths, SPACE, sequence).unwrap());
+            let mut appender = FrameAppender::open(self.paths.clone(), SPACE, CLASS).unwrap();
+            let key = FrameKey {
+                space: SPACE,
+                subject,
+            };
+            let mut placements = Vec::new();
+            for &(row_id, vector) in &rows {
+                placements.extend(appender.push(&self.crypto(), key, row_id, vector).unwrap());
             }
+            placements.extend(appender.flush(&self.crypto()).unwrap());
+            self.tip = appender.tip();
+            let sealed_under = if subject.is_some() {
+                SealedUnder::Subject
+            } else {
+                SealedUnder::Space
+            };
+            let pointers = placements
+                .into_iter()
+                .map(|placement| {
+                    (
+                        placement.row_id,
+                        VectorPointer::new(
+                            placement.segment,
+                            placement.frame_offset,
+                            placement.row_index,
+                            sealed_under,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            for &(row_id, _) in &rows {
+                assert_eq!(self.subjects.insert(row_id, subject), None);
+            }
+            self.placements.push(pointers);
+            self.rows.push(rows);
         }
 
         #[must_use]
-        fn pointer(
-            &self,
-            frame: usize,
-            row: usize,
-            sealed_under: SealedUnder,
-        ) -> (u128, VectorPointer) {
-            let (segment, frame_offset) = self.source.append_order[frame];
-            let pointer = VectorPointer::new(
-                segment,
-                frame_offset,
-                u16::try_from(row).unwrap(),
-                sealed_under,
-            )
-            .unwrap();
-            (self.rows[frame][row].0, pointer)
+        fn pointer(&self, frame: usize, row: usize) -> (u128, VectorPointer, FrameKey) {
+            let (row_id, pointer) = self.placements[frame][row];
+            let key = FrameKey {
+                space: SPACE,
+                subject: self.subjects[&row_id],
+            };
+            (row_id, pointer, key)
+        }
+
+        #[must_use]
+        fn all_pointers(&self) -> Vec<(u128, VectorPointer, FrameKey)> {
+            self.rows
+                .iter()
+                .enumerate()
+                .flat_map(|(frame, rows)| (0..rows.len()).map(move |row| self.pointer(frame, row)))
+                .collect()
         }
     }
 
@@ -215,7 +223,7 @@ mod tests {
             space.tip,
             Tip {
                 frames: 1,
-                rows: 40
+                rows: 40,
             },
         );
         assert_eq!(coverage(space.tip, space.tip), Coverage::Covered);
@@ -230,8 +238,16 @@ mod tests {
             },
         );
 
-        let (hits, report) =
-            exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 40).unwrap();
+        let (hits, report) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                40,
+            )
+            .unwrap();
         assert_eq!(
             report,
             ScanReport {
@@ -243,10 +259,11 @@ mod tests {
         );
         assert_eq!(report.frames_opened, allowance.frames_to_open);
         assert_eq!(report.rows_scored, allowance.rows_to_score);
-        assert_eq!(space.source.opened(), vec![(0, 0)]);
         assert_scores(&hits, &space.rows[0], &space.query);
 
-        let body = space.source.open_frame(0, 0).unwrap();
+        let (_, pointer, key) = space.pointer(0, 0);
+        let segment = VectorSegment::open_read_only(&space.paths, SPACE, pointer.segment).unwrap();
+        let body = open_frame(&segment, &space.crypto(), key, pointer.frame_offset, CLASS).unwrap();
         let mut body_scores = score_body(&body, &space.query).unwrap();
         body_scores.sort_by(|left, right| {
             right
@@ -260,28 +277,40 @@ mod tests {
             assert_eq!(row_id, stored_id);
             assert!((cosine - dot).abs() < 2e-6);
         }
-        let (top_ten, limited) =
-            exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
+        let (top_ten, limited) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                10,
+            )
+            .unwrap();
         assert_eq!(top_ten, hits[..10]);
         assert_eq!(limited, report);
     }
 
     #[test]
     fn a_large_space_rescores_only_the_shortlisted_frames() {
-        let mut space = SpaceFixture::new(12, FRAME_MAX_ROWS);
+        let space = SpaceFixture::new(12, FRAME_MAX_ROWS);
         assert_eq!(
             space.tip,
             Tip {
                 frames: 12,
-                rows: 3_072
+                rows: 3_072,
             },
         );
         let pointers: Vec<_> = [255, 0, 113, 7]
             .into_iter()
-            .map(|row| space.pointer(7, row, SealedUnder::Subject))
+            .map(|row| space.pointer(7, row))
             .collect();
-        let grouped = group_by_frame(&pointers);
-        let address = space.source.append_order[7];
+        let placements: Vec<_> = pointers
+            .iter()
+            .map(|&(id, pointer, _)| (id, pointer))
+            .collect();
+        let grouped = group_by_frame(&placements);
+        let address = (pointers[0].1.segment, pointers[0].1.frame_offset);
         assert_eq!(
             grouped,
             vec![FrameFetch {
@@ -303,15 +332,10 @@ mod tests {
             },
         );
 
-        let (shortlisted, short_report) = rescore(
-            &space.source,
-            &LiveRows::default(),
-            &pointers,
-            &space.query,
-            -1.0,
-            4,
-        )
-        .unwrap();
+        let (shortlisted, short_report) = space
+            .reader()
+            .rescore(&LiveRows::default(), &pointers, &space.query, -1.0, 4)
+            .unwrap();
         assert_eq!(
             short_report,
             ScanReport {
@@ -321,8 +345,7 @@ mod tests {
                 rows_dropped_dead: 0,
             },
         );
-        assert_eq!(space.source.opened(), vec![address]);
-        let wanted: BTreeSet<_> = pointers.iter().map(|&(row_id, _)| row_id).collect();
+        let wanted: BTreeSet<_> = pointers.iter().map(|&(row_id, _, _)| row_id).collect();
         let shortlisted_rows: Vec<_> = space.rows[7]
             .iter()
             .filter(|(row_id, _)| wanted.contains(row_id))
@@ -330,7 +353,6 @@ mod tests {
             .collect();
         assert_scores(&shortlisted, &shortlisted_rows, &space.query);
 
-        space.source.clear_opened();
         let exact_plan = strategy(space.tip, 20_000, 4);
         assert_eq!(exact_plan, Strategy::ExactScan { frames: 12 });
         assert_eq!(
@@ -340,14 +362,16 @@ mod tests {
                 rows_to_score: 3_072,
             },
         );
-        let (all, exact_report) = exact_scan(
-            &space.source,
-            &LiveRows::default(),
-            &space.query,
-            -1.0,
-            3_072,
-        )
-        .unwrap();
+        let (all, exact_report) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                3_072,
+            )
+            .unwrap();
         assert_eq!(
             exact_report,
             ScanReport {
@@ -357,7 +381,8 @@ mod tests {
                 rows_dropped_dead: 0,
             },
         );
-        assert_eq!(space.source.opened(), space.source.append_order);
+        assert!(short_report.frames_opened < exact_report.frames_opened);
+        assert!(short_report.rows_scored < exact_report.rows_scored);
         assert_eq!(all.len(), 3_072);
         let exact_shortlist: Vec<_> = all
             .into_iter()
@@ -372,54 +397,48 @@ mod tests {
         assert_eq!(ROW_ID_BYTES, 16);
         assert_eq!(VECTOR_POINTER_BYTES, 19);
         let originals = [
-            space.pointer(3, 255, SealedUnder::Space),
-            space.pointer(0, 1, SealedUnder::Subject),
-            space.pointer(1, 113, SealedUnder::Subject),
-            space.pointer(0, 0, SealedUnder::Subject),
-            space.pointer(3, 0, SealedUnder::Space),
+            space.pointer(3, 255),
+            space.pointer(0, 1),
+            space.pointer(1, 113),
+            space.pointer(0, 0),
+            space.pointer(3, 0),
         ];
         assert_ne!(originals[1].0, originals[3].0);
         assert_eq!(originals[1].0 as u64, originals[3].0 as u64);
         let parsed: Vec<_> = originals
             .iter()
-            .map(|&(row_id, pointer)| {
+            .map(|&(row_id, pointer, key)| {
                 let bytes = pointer.to_bytes();
                 assert_eq!(bytes.len(), VECTOR_POINTER_BYTES);
                 let decoded = VectorPointer::from_bytes(bytes).unwrap();
                 assert_eq!(decoded, pointer);
-                (row_id, decoded)
+                (row_id, decoded, key)
             })
             .collect();
-        let grouped = group_by_frame(&parsed);
+        let placements: Vec<_> = parsed
+            .iter()
+            .map(|&(id, pointer, _)| (id, pointer))
+            .collect();
+        let grouped = group_by_frame(&placements);
         assert_eq!(grouped.len(), 3);
-        let mut resolved = BTreeMap::new();
-        for fetch in &grouped {
-            let body = space
-                .source
-                .open_frame(fetch.segment, fetch.frame_offset)
-                .unwrap();
-            let ids = row_ids(&body).unwrap();
-            assert_eq!(ids.len(), FRAME_MAX_ROWS);
-            for &(expected_id, row_index) in &fetch.rows {
-                let found = ids[usize::from(row_index)];
-                assert_eq!(found, expected_id);
-                assert_eq!(resolved.insert(expected_id, found), None);
-            }
-        }
-        assert_eq!(
-            resolved,
-            originals
-                .iter()
-                .map(|&(row_id, _)| (row_id, row_id))
-                .collect(),
-        );
-        assert_eq!(
-            space.source.opened(),
-            grouped
-                .iter()
-                .map(|fetch| (fetch.segment, fetch.frame_offset))
-                .collect::<Vec<_>>(),
-        );
+        let (hits, report) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &parsed,
+                &space.query,
+                -1.0,
+                parsed.len(),
+            )
+            .unwrap();
+        let selected_rows: Vec<_> = [(3, 255), (0, 1), (1, 113), (0, 0), (3, 0)]
+            .into_iter()
+            .map(|(frame, row)| space.rows[frame][row])
+            .collect();
+        assert_scores(&hits, &selected_rows, &space.query);
+        assert_eq!(report.frames_opened, 3);
+        assert_eq!(report.frames_refused, 0);
+        assert_eq!(report.rows_scored, 5);
 
         let mut invalid_tag = originals[0].1.to_bytes();
         invalid_tag[18] = 2;
@@ -434,21 +453,24 @@ mod tests {
             VectorPointer::from_bytes(invalid_row),
             Err(VectorPointerError::RowIndexOutOfBounds {
                 index,
-                bound: FRAME_MAX_ROWS
+                bound: FRAME_MAX_ROWS,
             }),
         );
 
         let short_space = SpaceFixture::new(1, 2);
-        let absent = VectorPointer::new(0, 0, 2, SealedUnder::Subject).unwrap();
-        match rescore(
-            &short_space.source,
-            &LiveRows::default(),
-            &[(17, absent)],
-            &short_space.query,
-            -1.0,
-            1,
-        )
-        .unwrap_err()
+        let (_, first, key) = short_space.pointer(0, 0);
+        let absent =
+            VectorPointer::new(first.segment, first.frame_offset, 2, first.sealed_under).unwrap();
+        match short_space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &[(17, absent, key)],
+                &short_space.query,
+                -1.0,
+                1,
+            )
+            .unwrap_err()
         {
             ScanError::RowOutOfBounds {
                 segment,
@@ -456,7 +478,10 @@ mod tests {
                 row_index,
                 rows,
             } => {
-                assert_eq!((segment, frame_offset, row_index, rows), (0, 0, 2, 2));
+                assert_eq!(
+                    (segment, frame_offset, row_index, rows),
+                    (first.segment, first.frame_offset, 2, 2),
+                );
             }
             refusal => panic!("expected an absent frame row, found {refusal:?}"),
         }
@@ -465,8 +490,7 @@ mod tests {
     #[test]
     fn a_tip_that_advanced_invalidates_a_cached_answer() {
         let mut space = SpaceFixture::new(1, 4);
-        let space_id = SpaceId(uuid::Uuid::from_u128(7));
-        let space_bytes = *space_id.0.as_bytes();
+        let space_bytes = *SPACE.0.as_bytes();
         let key = ResultKey::new(
             CueDigest([1; 32]),
             9,
@@ -475,8 +499,16 @@ mod tests {
             FilterDigest([2; 32]),
         );
         let mut cache = ResultCache::with_capacity(2);
-        let (hits, _) =
-            exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
+        let (hits, _) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                10,
+            )
+            .unwrap();
         let ids: Vec<_> = hits.into_iter().map(|(row_id, _)| row_id).collect();
         let old_tip = space.tip;
         let mut state = SpaceState::new(old_tip, TombstoneBitmap::new());
@@ -484,8 +516,10 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(&key, &[(space_bytes, &state)]), Some(ids));
 
-        space.source.append(0, &[(u128::MAX, space.query)]);
-        space.tip = space.tip.appended(1);
+        space.append(
+            vec![(u128::MAX, space.query)],
+            Some(SubjectId::from_bytes([1; 16])),
+        );
         state.set_tip(space.tip);
         assert_eq!(space.tip, Tip { frames: 2, rows: 5 });
         assert_eq!(
@@ -512,8 +546,16 @@ mod tests {
         assert_eq!(cache.stats().stale, 1);
         state.set_tip(space.tip);
 
-        let (fresh, report) =
-            exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
+        let (fresh, report) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                10,
+            )
+            .unwrap();
         assert_eq!(report.frames_opened, 2);
         let fresh_ids: Vec<_> = fresh.into_iter().map(|(row_id, _)| row_id).collect();
         assert_eq!(fresh_ids.len(), 5);
@@ -541,7 +583,10 @@ mod tests {
                 .into_iter()
                 .collect(),
         };
-        let (hits, report) = exact_scan(&space.source, &liveness, &space.query, -1.0, 40).unwrap();
+        let (hits, report) = space
+            .reader()
+            .rescore(&liveness, &space.all_pointers(), &space.query, -1.0, 40)
+            .unwrap();
         assert_eq!(
             report,
             ScanReport {
@@ -563,9 +608,7 @@ mod tests {
         assert_eq!(covered, Coverage::Covered);
         assert_eq!(planned, Strategy::ExactScan { frames: 1 });
 
-        // `Shares` cannot be built by hand: an over-100% set is
-        // unrepresentable, so the expectation is the three figures and the
-        // accessors are what the assertion reads.
+        // Stage shares reflect the supplied timings and account for all elapsed time.
         for (embed_micros, scan_micros, expected) in [
             (900, 80, (9_000_u32, 800_u32, 200_u32)),
             (80, 900, (800_u32, 9_000_u32, 200_u32)),
@@ -582,7 +625,7 @@ mod tests {
                 micros: scan_micros,
             };
             assert_eq!(read.coverage, "covered");
-            assert_eq!(read.strategy, "exact_scan");
+            assert_eq!(read.strategy, "rescore");
             let mut trace = ReadTrace::cold(embed_micros);
             trace.record_space(read.clone());
             trace.fused = u64::try_from(hits.len()).unwrap();
@@ -610,7 +653,7 @@ mod tests {
             }
             let serialized = serde_json::to_value(&trace).unwrap();
             assert_eq!(serialized["spaces"][0]["coverage"], "covered");
-            assert_eq!(serialized["spaces"][0]["strategy"], "exact_scan");
+            assert_eq!(serialized["spaces"][0]["strategy"], "rescore");
             assert_eq!(serialized["spaces"][0]["rows_dropped_dead"], 2);
             assert_eq!(serialized["spaces"][0]["hits"], 38);
         }
@@ -619,6 +662,42 @@ mod tests {
             strategy_name(strategy(space.tip, 0, 10)),
             "codes_then_rescore",
         );
+    }
+
+    #[test]
+    fn a_refused_subject_frame_is_counted_while_other_rows_still_score() {
+        let space = SpaceFixture::new(4, 4);
+        let pointers = space.all_pointers();
+        let reader = space.reader();
+        let (_, before) = reader
+            .rescore(&LiveRows::default(), &pointers, &space.query, -1.0, 16)
+            .unwrap();
+        assert_eq!(before.frames_opened, 4);
+        assert_eq!(before.frames_refused, 0);
+        assert_eq!(before.rows_scored, 16);
+
+        let subject = space.subjects[&space.rows[1][0].0].unwrap();
+        assert!(space.keys.destroy_subject(subject));
+        let (hits, report) = reader
+            .rescore(&LiveRows::default(), &pointers, &space.query, -1.0, 16)
+            .unwrap();
+        assert_eq!(
+            report,
+            ScanReport {
+                frames_opened: 3,
+                frames_refused: 1,
+                rows_scored: 12,
+                rows_dropped_dead: 0,
+            },
+        );
+        let surviving_rows: Vec<_> = space
+            .rows
+            .iter()
+            .flatten()
+            .filter(|(row_id, _)| space.subjects[row_id] != Some(subject))
+            .copied()
+            .collect();
+        assert_scores(&hits, &surviving_rows, &space.query);
     }
 
     #[test]
@@ -631,7 +710,7 @@ mod tests {
                 space.tip,
                 Tip {
                     frames: 9,
-                    rows: 99
+                    rows: 99,
                 }
             ),
             Coverage::Empty,
@@ -645,8 +724,16 @@ mod tests {
                 rows_to_score: 0,
             },
         );
-        let (hits, report) =
-            exact_scan(&space.source, &LiveRows::default(), &space.query, -1.0, 10).unwrap();
+        let (hits, report) = space
+            .reader()
+            .rescore(
+                &LiveRows::default(),
+                &space.all_pointers(),
+                &space.query,
+                -1.0,
+                10,
+            )
+            .unwrap();
         assert_eq!(hits, Vec::<(u128, f32)>::new());
         assert_eq!(
             report,
@@ -657,8 +744,12 @@ mod tests {
                 rows_dropped_dead: 0,
             },
         );
-        assert_eq!(space.source.frames().unwrap(), Vec::<(u64, u64)>::new());
-        assert_eq!(space.source.opened(), Vec::<(u64, u64)>::new());
+        assert!(space.all_pointers().is_empty());
+        assert!(!space.paths.root().exists());
+        assert_eq!(
+            std::fs::read_dir(space.directory.path()).unwrap().count(),
+            0,
+        );
         assert_eq!(coverage_name(&Coverage::Empty), "empty");
     }
 }

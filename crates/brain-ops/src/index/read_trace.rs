@@ -153,7 +153,8 @@ impl ReadTrace {
         };
         let (frames, rows) = self.totals();
         format!(
-            "{stages} cache={} frames_opened={frames} rows_scored={rows} fused={} returned={} total={}us{shares_status}",
+            "{stages} cache={} frames_opened={frames} rows_scored={rows} \
+             fused={} returned={} total={}us{shares_status}",
             self.cache, self.fused, self.returned, self.total_micros,
         )
     }
@@ -196,7 +197,10 @@ impl Shares {
 pub enum SharesError {
     #[error("elapsed time is zero")]
     ZeroElapsedTime,
-    #[error("stage timers exceed elapsed time: embed={embed_micros}us scan={scan_micros}us total={total_micros}us")]
+    #[error(
+        "stage timers exceed elapsed time: embed={embed_micros}us \
+         scan={scan_micros}us total={total_micros}us"
+    )]
     OverlappingTimers {
         embed_micros: u64,
         scan_micros: u128,
@@ -216,10 +220,11 @@ pub fn coverage_name(coverage: &Coverage) -> &'static str {
 }
 
 /// Stable trace labels for every space search strategy.
+/// Exact plans rescore every row's pointer; code plans rescore a shortlist.
 #[must_use]
 pub fn strategy_name(strategy: Strategy) -> &'static str {
     match strategy {
-        Strategy::ExactScan { .. } => "exact_scan",
+        Strategy::ExactScan { .. } => "rescore",
         Strategy::CodesThenRescore { .. } => "codes_then_rescore",
     }
 }
@@ -310,10 +315,7 @@ mod tests {
 
     #[test]
     fn every_strategy_variant_has_its_own_stable_name() {
-        assert_eq!(
-            strategy_name(Strategy::ExactScan { frames: 4 }),
-            "exact_scan"
-        );
+        assert_eq!(strategy_name(Strategy::ExactScan { frames: 4 }), "rescore",);
         assert_eq!(
             strategy_name(Strategy::CodesThenRescore { shortlist: 20 }),
             "codes_then_rescore",
@@ -354,7 +356,7 @@ mod tests {
             Shares {
                 embed: 9_000,
                 scan: 800,
-                other: 200
+                other: 200,
             }
         );
         assert_eq!(shares.embed() + shares.scan() + shares.other(), 10_000);
@@ -370,7 +372,7 @@ mod tests {
             Ok(Shares {
                 embed: 3_333,
                 scan: 6_666,
-                other: 1
+                other: 1,
             })
         );
     }
@@ -447,7 +449,7 @@ mod tests {
             Ok(Shares {
                 embed: 9_999,
                 scan: 0,
-                other: 1
+                other: 1,
             })
         );
     }
@@ -476,7 +478,7 @@ mod tests {
             Ok(Shares {
                 embed: 0,
                 scan: 0,
-                other: 10_000
+                other: 10_000,
             })
         );
     }
@@ -490,13 +492,15 @@ mod tests {
         trace.returned = 3;
         assert_eq!(
             trace.summary(),
-            "embed=900us(90.00%) scan=80us(8.00%) other=20us(2.00%) cache=cold frames_opened=2 rows_scored=300 fused=7 returned=3 total=1000us",
+            "embed=900us(90.00%) scan=80us(8.00%) other=20us(2.00%) cache=cold \
+             frames_opened=2 rows_scored=300 fused=7 returned=3 total=1000us",
         );
         trace.embed_micros = 80;
         trace.spaces[0].micros = 900;
         assert_eq!(
             trace.summary(),
-            "scan=900us(90.00%) embed=80us(8.00%) other=20us(2.00%) cache=cold frames_opened=2 rows_scored=300 fused=7 returned=3 total=1000us",
+            "scan=900us(90.00%) embed=80us(8.00%) other=20us(2.00%) cache=cold \
+             frames_opened=2 rows_scored=300 fused=7 returned=3 total=1000us",
         );
     }
 
@@ -512,10 +516,14 @@ mod tests {
         trace.total_micros = 1;
         assert_eq!(
             trace.summary(),
-            "scan=2us embed=1us other=0us cache=cold frames_opened=1 rows_scored=1 fused=0 returned=0 total=1us shares_unavailable=\"stage timers exceed elapsed time: embed=1us scan=2us total=1us\"",
+            "scan=2us embed=1us other=0us cache=cold frames_opened=1 rows_scored=1 \
+             fused=0 returned=0 total=1us shares_unavailable=\"stage timers exceed \
+             elapsed time: embed=1us scan=2us total=1us\"",
         );
-        assert_eq!(ReadTrace::cold(0).summary(),
-            "embed=0us scan=0us other=0us cache=cold frames_opened=0 rows_scored=0 fused=0 returned=0 total=0us shares_unavailable=\"elapsed time is zero\"",
+        assert_eq!(
+            ReadTrace::cold(0).summary(),
+            "embed=0us scan=0us other=0us cache=cold frames_opened=0 rows_scored=0 \
+             fused=0 returned=0 total=0us shares_unavailable=\"elapsed time is zero\"",
         );
     }
 
@@ -535,7 +543,7 @@ mod tests {
                     "space": ([4_u8; 16]),
                     "tip": { "frames": 2, "rows": 300 },
                     "coverage": "behind",
-                    "strategy": "exact_scan",
+                    "strategy": "rescore",
                     "frames_opened": 2,
                     "rows_scored": 300,
                     "rows_dropped_dead": 2,

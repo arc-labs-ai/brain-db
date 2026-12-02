@@ -12,7 +12,7 @@
 use brain_metadata::DeclScope;
 use std::collections::HashMap;
 
-use brain_core::{EntityId, PredicateId, SessionId, StatementKind};
+use brain_core::{EntityId, PredicateId, StatementKind};
 use brain_core::{Statement, StatementObject, StatementValue};
 use brain_metadata::schema::predicate::{predicate_get, predicate_lookup_by_qname};
 use brain_metadata::statement::{statement_list, StatementListFilter};
@@ -34,12 +34,6 @@ const TOP_K_DEFAULT: u32 = 20;
 /// wire input. Each entry is a short word (e.g. `"tone"`); 32 is
 /// well past anything sensible.
 const CATEGORIES_MAX: usize = 32;
-
-/// Max entries in a `session_filter`. Each entry is hashed into the
-/// per-request membership set and tested against every candidate statement's
-/// evidence, so the list length is caller-controlled per-request work. Matches
-/// the bound RECALL applies to the same field.
-pub const MAX_SESSION_FILTER: usize = 1024;
 
 /// All five `brain:behavior_*` predicate names declared in
 /// `system_schema/schema.brain`. Held as a static array so the renderer
@@ -81,6 +75,16 @@ pub async fn handle_materialize_procedural(
     ctx: &OpsContext,
 ) -> Result<MaterializeProceduralResponse, OpError> {
     // ── Validation ────────────────────────────────────────────────
+    // Materialization serves the space's behaviors. Evidence sessions belong
+    // to memories; requests for session-scoped behaviors are refused.
+    if req.session_filter.is_some() {
+        return Err(OpError::InvalidRequest(
+            "session_filter is unsupported for MATERIALIZE_PROCEDURAL: \
+             evidence sessions belong to memories and are not resolved by this operation; \
+             omit session_filter to materialize the space's behaviors"
+                .into(),
+        ));
+    }
     if req.top_k > TOP_K_MAX {
         return Err(OpError::InvalidRequest(format!(
             "top_k must be in 0..={TOP_K_MAX} (0 means default)"
@@ -119,21 +123,6 @@ pub async fn handle_materialize_procedural(
         req.space_id
     };
     let subject_entity = EntityId::from(space_bytes);
-
-    if req
-        .session_filter
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_SESSION_FILTER)
-    {
-        return Err(OpError::InvalidRequest(format!(
-            "session_filter has {} entries; max is {MAX_SESSION_FILTER}",
-            req.session_filter.as_ref().map_or(0, Vec::len)
-        )));
-    }
-    let session_filter: Option<std::collections::HashSet<SessionId>> = match &req.session_filter {
-        Some(ids) if !ids.is_empty() => Some(ids.iter().map(|id| SessionId(*id)).collect()),
-        _ => None,
-    };
 
     // ── Resolve the procedural predicate set ─────────────────────
     // Walks the registry once per call (5 lookups). When a schema
@@ -220,11 +209,6 @@ pub async fn handle_materialize_procedural(
                 }
                 if row.superseded_by.is_some() {
                     continue;
-                }
-                if let Some(ref sessions) = session_filter {
-                    if !statement_touches_session(&row, sessions) {
-                        continue;
-                    }
                 }
                 hits.push(row);
             }
@@ -319,22 +303,6 @@ fn render_object(obj: &StatementObject) -> Option<String> {
     }
 }
 
-fn statement_touches_session(
-    s: &Statement,
-    sessions: &std::collections::HashSet<SessionId>,
-) -> bool {
-    // Procedural memory is inherently space-scoped; the per-memory
-    // SessionId lives in the `memories` redb row, not on the
-    // statement itself, so a precise filter would require an
-    // O(n_evidence) row-by-row lookup against the rtxn. For v1 we
-    // treat the session filter as advisory and accept every row —
-    // a space's `behavior_*` claim doesn't shift meaning across
-    // sessions the way a Fact would. A later pass can fold per-
-    // evidence session lookups in if a use case emerges.
-    let _ = (s, sessions);
-    true
-}
-
 fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> String {
     if rows.is_empty() {
         return render_empty_block();
@@ -355,7 +323,8 @@ fn render_system_block(rows: &[RenderedStatement], total_candidates: u32) -> Str
     out.push_str("# Learned behaviors (procedural memory)\n\n");
     out.push_str("The following are behaviors the space has learned over prior sessions.\n");
     out.push_str(
-        "They are sorted by confidence; ignore any that seem inconsistent with the current request.\n\n",
+        "They are sorted by confidence; ignore any that seem inconsistent with the current \
+         request.\n\n",
     );
 
     push_section(&mut out, "Tone & style", &tone);
@@ -432,8 +401,7 @@ fn uuid_short(b: &[u8; 16]) -> String {
 // Internal (500) and loses the NotFound/Conflict classification.
 
 // ---------------------------------------------------------------------------
-// Tests (rendering / validation only — handler integration tests live in
-// `tests/procedural.rs` since they need the full OpsContext fixture).
+// Rendering tests; handler tests below exercise materialization and refusal.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -542,5 +510,198 @@ mod tests {
         assert_eq!(format_confidence(0.857), "0.86");
         assert_eq!(format_confidence(1.5), "1.00");
         assert_eq!(format_confidence(-0.1), "0.00");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod handler_tests {
+    use super::*;
+    use brain_core::{
+        Entity, EntityType, EvidenceRef, ExtractorId, MemoryId, Polarity, SessionId, StatementId,
+        SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_embed::Dispatcher;
+    use brain_metadata::statement::statement_create;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use brain_metadata::RowScope;
+    use std::sync::Arc;
+
+    use crate::test_support::{keyed_ops_context_for_tests, run_in_glommio};
+
+    struct NoEmbedding;
+
+    impl Dispatcher for NoEmbedding {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("procedural materialization must not embed")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("procedural materialization must not embed")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    fn request() -> MaterializeProceduralRequest {
+        MaterializeProceduralRequest {
+            space_id: [0; 16],
+            session_filter: None,
+            top_k: 0,
+            min_confidence: 0.0,
+            categories: Vec::new(),
+            request_id: [1; 16],
+            act_as: None,
+        }
+    }
+
+    fn seed_behaviors(ctx: &OpsContext) -> Vec<[u8; 16]> {
+        let store = ctx.executor.tenant_store().unwrap();
+        let rtxn = store.read_txn().unwrap();
+        let wtxn = store.write_txn().unwrap();
+        let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+        let subject = EntityId::from(ctx.executor.caller_space.0.into_bytes());
+        let entity = Entity::new_active(
+            subject,
+            EntityType::PERSON_ID,
+            "caller space".into(),
+            "caller space".into(),
+            1,
+        );
+        brain_metadata::entity::ops::entity_put_named(
+            &wtxn,
+            &fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::from_raw(1),
+            1,
+        )
+        .unwrap();
+
+        let mut ids = Vec::new();
+        for (i, (name, text, confidence)) in [
+            ("behavior_tone", "be concise", 0.9),
+            ("behavior_prefers", "use bullets", 0.8),
+            ("behavior_avoids", "avoid jargon", 0.4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let predicate =
+                predicate_lookup_by_qname(&rtxn, DeclScope::base(BEHAVIOR_NAMESPACE), name)
+                    .unwrap()
+                    .unwrap();
+            let statement = Statement::new_root(
+                StatementId::new(),
+                StatementKind::Preference,
+                SubjectRef::Entity(subject),
+                predicate.id,
+                StatementObject::Value(StatementValue::Text(text.into())),
+                Polarity::Affirmed,
+                TrustTier::Observed,
+                WriterChannel::first_party(1),
+                confidence,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
+                1,
+                1,
+            );
+            let id =
+                statement_create(&wtxn, scope, SessionId(i as u64 + 1), &statement, 1).unwrap();
+            ids.push(id.to_bytes());
+        }
+        wtxn.commit().unwrap();
+        ids
+    }
+
+    #[test]
+    fn supplied_session_filters_are_refused_for_empty_and_populated_spaces() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = keyed_ops_context_for_tests(Arc::new(NoEmbedding), dir.path());
+
+            for populated in [false, true] {
+                if populated {
+                    seed_behaviors(&fixture.ctx);
+                }
+                for sessions in [vec![], vec![7], vec![7, 9], vec![7; 1025]] {
+                    let mut req = request();
+                    req.session_filter = Some(sessions);
+                    let err = handle_materialize_procedural(req, &fixture.ctx)
+                        .await
+                        .expect_err("a supplied session filter must be refused");
+                    match err {
+                        OpError::InvalidRequest(message) => {
+                            assert!(message.contains("session_filter is unsupported"));
+                            assert!(message.contains("evidence sessions belong to memories"));
+                            assert!(message.contains("omit session_filter"));
+                        }
+                        other => panic!("unexpected error: {other:?}"),
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn no_session_filter_preserves_empty_materialization() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = keyed_ops_context_for_tests(Arc::new(NoEmbedding), dir.path());
+            let response = handle_materialize_procedural(request(), &fixture.ctx)
+                .await
+                .unwrap();
+
+            assert_eq!(response.system_block, render_empty_block());
+            assert!(response.statement_ids.is_empty());
+            assert_eq!(response.total_candidates, 0);
+            assert!(!response.trimmed_by_budget);
+        });
+    }
+
+    #[test]
+    fn no_session_filter_preserves_behaviors_and_other_filters() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = keyed_ops_context_for_tests(Arc::new(NoEmbedding), dir.path());
+            let ids = seed_behaviors(&fixture.ctx);
+            let response = handle_materialize_procedural(request(), &fixture.ctx)
+                .await
+                .unwrap();
+
+            assert_eq!(response.statement_ids, ids);
+            assert_eq!(response.total_candidates, 3);
+            assert!(!response.trimmed_by_budget);
+            assert!(response.system_block.contains("be concise (0.90)"));
+            assert!(response.system_block.contains("use bullets (0.80)"));
+            assert!(response.system_block.contains("avoid jargon (0.40)"));
+
+            let mut req = request();
+            req.min_confidence = 0.5;
+            req.top_k = 1;
+            let capped = handle_materialize_procedural(req, &fixture.ctx)
+                .await
+                .unwrap();
+            assert_eq!(capped.statement_ids, vec![ids[0]]);
+            assert_eq!(capped.total_candidates, 2);
+            assert!(capped.trimmed_by_budget);
+            assert!(capped.system_block.contains("trimmed from 2"));
+
+            let mut req = request();
+            req.categories = vec!["prefers".into()];
+            let category = handle_materialize_procedural(req, &fixture.ctx)
+                .await
+                .unwrap();
+            assert_eq!(category.statement_ids, vec![ids[1]]);
+            assert_eq!(category.total_candidates, 1);
+            assert!(!category.trimmed_by_budget);
+        });
     }
 }

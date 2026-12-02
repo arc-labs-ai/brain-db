@@ -3,6 +3,7 @@
 //! `writer/`) because retriever / indexer concerns are orthogonal to
 //! both wire-opcode handling and the write engine.
 
+pub mod frame_reader;
 pub mod graph_retriever;
 pub mod hype_contribution;
 pub mod read_trace;
