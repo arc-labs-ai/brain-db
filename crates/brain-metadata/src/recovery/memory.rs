@@ -15,7 +15,7 @@
 //! Every helper opens its own write txn, applies, calls
 //! `MetadataDb::bump_next_lsn_in_txn`, then commits.
 //!
-//! ## The text and the embedding are COPIED, not re-sealed
+//! ## Sealed row payloads are copied; frame payloads are opened and re-sealed
 //!
 //! An ENCODE record carries its text and its embedding already sealed: the
 //! encode path seals them before the append, under the key the memory's
@@ -45,10 +45,14 @@
 //! rather than with "there is no text here" — the destroyed-key answer is
 //! the citation §9a asks a later unwrap to give, and an absence is not one.
 //!
-//! What replay still has to SEAL is the write-artifact bundle, because replay
-//! produces that bundle rather than copying it. A subject whose key is gone
-//! gets its row and no bundle, with one named warning, and the boot
-//! completes: one erased subject must not make a shard unbootable.
+//! Frame-aware ENCODE replay opens the row's sealed embedding and re-seals it
+//! into a frame. Each record produces a one-row frame, even when the live
+//! transaction grouped several rows into a frame; compaction may repack them.
+//! A destroyed subject or space key skips the frame and pointer with a warning.
+//! This skip is valid only during dual write, while the by-id sealed embedding
+//! is still copied into the row store. The write-artifact bundle also needs a
+//! key because replay produces it. Missing keys skip that bundle too, without
+//! making a shard unbootable.
 //!
 //! ## The tenant wall on a replayed mutation
 //!
@@ -61,6 +65,8 @@
 //! the boot completes.
 
 use brain_protocol::envelope::response::{EncodeStageArtifact, EncodeStageRecord};
+use brain_storage::frames::pipeline::{FrameAppender, PipelineError};
+use brain_storage::frames::writer::FrameKey;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{
     EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload, RestorePayload,
@@ -69,6 +75,7 @@ use brain_storage::wal::payload::{
 use redb::ReadableTable;
 
 use crate::db::MetadataDb;
+use crate::frame_crypto::{FrameCrypto, FrameCryptoError};
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::fingerprint::{
@@ -87,7 +94,9 @@ use crate::tables::memory_vector::MEMORY_VECTORS_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
-use crate::tables::vector_pointer::memory_vector_pointer_remove;
+use crate::tables::vector_pointer::{
+    memory_vector_pointer_put, memory_vector_pointer_remove, SealedUnder, VectorPointer,
+};
 
 use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
@@ -388,6 +397,56 @@ impl MetadataDb {
         timestamp_ns: u64,
         p: &EncodePayload,
     ) -> Result<(), MetadataSinkError> {
+        self.apply_encode_inner(lsn, timestamp_ns, p, None)
+    }
+
+    /// Replay an ENCODE into its row store and its space's vector frames.
+    ///
+    /// An existing memory row skips both the metadata writes and the frame append.
+    /// Each new vector record seals a one-row frame; live writes may group rows
+    /// per frame, and compaction may repack recovered frames. The frame and tip are
+    /// synced before its pointer commits in the same transaction as the memory row.
+    /// A crash after tip publication but before commit may leave an orphan frame.
+    ///
+    /// Missing subject or space keys skip the frame and pointer with a warning.
+    /// This is valid only during dual write: the by-id sealed vector is still
+    /// written, so an erased memory retains its unreadable ciphertext.
+    ///
+    /// All frame I/O runs inline. Call during synchronous recovery with exclusive
+    /// access to the space's frames; no executor or reactor is required.
+    ///
+    /// ```no_run
+    /// # fn replay(
+    /// #     db: &brain_metadata::MetadataDb,
+    /// #     paths: &brain_storage::NamespacePaths,
+    /// #     payload: &brain_storage::wal::payload::EncodePayload,
+    /// # ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+    /// let space_paths = paths.space(payload.space_id);
+    /// db.apply_encode_with_frames(1, payload.created_at_unix_nanos, payload, &space_paths)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Refuses malformed or unopenable payloads except for missing keys, and
+    /// propagates storage failures. `paths` must belong to the record's space.
+    pub fn apply_encode_with_frames(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+        paths: &brain_storage::layout::SpacePaths,
+    ) -> Result<(), MetadataSinkError> {
+        self.apply_encode_inner(lsn, timestamp_ns, p, Some(paths))
+    }
+
+    fn apply_encode_inner(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+        frame_paths: Option<&brain_storage::layout::SpacePaths>,
+    ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         'encode: {
             let memory_id = p.memory_id;
@@ -539,9 +598,8 @@ impl MetadataDb {
                 record_names_a_subject,
                 &p.sealed_text,
             )?;
-            // The keying the write-artifact bundle seals under. The bundle is
-            // the one class replay PRODUCES rather than copies, so it is the
-            // one class that still needs a key.
+            // Frames and write-artifact bundles seal under the record's own scope
+            // and subject. The by-id payloads retain their original seals.
             let payload_keying = crate::tables::memory_payload::MemoryKeying::of_row(
                 RowScope::from_bytes(p.namespace_id.raw(), p.space_id.into()),
                 &mem,
@@ -663,6 +721,13 @@ impl MetadataDb {
                     record_names_a_subject,
                     &p.sealed_vector,
                 )?;
+                if let Some(paths) = frame_paths {
+                    if let Some(pointer) =
+                        self.append_encode_frame(lsn, p, &payload_keying, paths)?
+                    {
+                        memory_vector_pointer_put(&wtxn, memory_id, pointer).map_err(transient)?;
+                    }
+                }
             }
 
             // Recovery cannot run the tantivy analyzer owned by brain-index, so
@@ -777,6 +842,100 @@ impl MetadataDb {
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
+    }
+
+    fn append_encode_frame(
+        &self,
+        lsn: u64,
+        p: &EncodePayload,
+        keying: &MemoryKeying,
+        paths: &brain_storage::layout::SpacePaths,
+    ) -> Result<Option<VectorPointer>, MetadataSinkError> {
+        let stored = decode_sealed_payload(&p.sealed_vector)
+            .map_err(|e| MetadataSinkError::Corruption(format!("sealed WAL vector: {e}")))?;
+        let plaintext = match crate::tables::memory_payload::open(
+            self.subject_keys(),
+            keying,
+            MemoryPayloadClass::Vector,
+            &stored,
+        ) {
+            Ok(plaintext) => plaintext,
+            Err(e @ (MemoryPayloadError::NoSubjectKey | MemoryPayloadError::NoSpaceKey)) => {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?p.memory_id,
+                    refusal = %e,
+                    "replayed ENCODE copied its by-id sealed vector but skipped its frame \
+                     and pointer; the payload key is gone",
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(MetadataSinkError::Corruption(e.to_string())),
+        };
+        if plaintext.len() != usize::from(p.vector_dims) * 4 {
+            return Err(MetadataSinkError::Corruption(format!(
+                "WAL Encode vector has {} bytes for {} dimensions",
+                plaintext.len(),
+                p.vector_dims,
+            )));
+        }
+        let mut vector = [0.0; brain_core::VECTOR_DIM];
+        let (lanes, _) = plaintext.as_chunks::<4>();
+        for (value, bytes) in vector.iter_mut().zip(lanes) {
+            *value = f32::from_le_bytes(*bytes);
+        }
+        let key = FrameKey {
+            space: p.space_id,
+            subject: keying.subject(),
+        };
+        let keys = self
+            .subject_keys()
+            .expect("a successfully opened WAL vector has a payload key source");
+        let crypto = FrameCrypto::new(RowScope::new(p.namespace_id, p.space_id), keys);
+        let mut appender = FrameAppender::open(paths.clone(), p.space_id, "memory_embedding")
+            .map_err(transient)?;
+        let appended = (|| {
+            let mut placements = appender.push(&crypto, key, p.memory_id.raw(), vector)?;
+            placements.extend(appender.flush(&crypto)?);
+            Ok::<_, PipelineError>(placements)
+        })();
+        let placements = match appended {
+            Ok(placements) => placements,
+            Err(PipelineError::Seal { source, .. })
+                if matches!(
+                    source.downcast_ref::<FrameCryptoError>(),
+                    Some(FrameCryptoError::NoSubjectKey | FrameCryptoError::NoSpaceKey),
+                ) =>
+            {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    memory_id = ?p.memory_id,
+                    refusal = %source,
+                    "replayed ENCODE copied its by-id sealed vector but skipped its frame \
+                     and pointer; the payload key was destroyed before sealing",
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(transient(e)),
+        };
+        let placement = placements.first().ok_or_else(|| {
+            MetadataSinkError::Corruption("replayed ENCODE has no frame placement".into())
+        })?;
+        let sealed_under = if key.subject.is_some() {
+            SealedUnder::Subject
+        } else {
+            SealedUnder::Space
+        };
+        VectorPointer::new(
+            placement.segment,
+            placement.frame_offset,
+            placement.row_index,
+            sealed_under,
+        )
+        .map(Some)
+        .map_err(|e| MetadataSinkError::Corruption(e.to_string()))
     }
 
     /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
