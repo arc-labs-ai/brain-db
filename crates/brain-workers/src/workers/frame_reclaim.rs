@@ -22,11 +22,82 @@ type PointerState = Vec<(
     brain_metadata::VectorPointer,
 )>;
 
-struct SpaceSweep {
+struct SweepSnapshot {
     tip: Tip,
+    active_len: u64,
     pointers: PointerState,
-    cursor: Option<ReclaimCursor>,
-    complete: bool,
+}
+
+impl SweepSnapshot {
+    fn read(
+        store: &brain_metadata::MetadataDb,
+        scope: brain_metadata::RowScope,
+        paths: &brain_storage::layout::SpacePaths,
+    ) -> Result<Self, WorkerError> {
+        let tip = read_tip(paths).map_err(internal)?;
+        let active_len = match std::fs::metadata(paths.vector_segment(tip.sequence)) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && tip == Tip::empty() => 0,
+            Err(error) => return Err(internal(error)),
+        };
+        Ok(Self {
+            tip,
+            active_len,
+            pointers: pointer_state(store, scope)?,
+        })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.tip == current.tip
+            && self.active_len == current.active_len
+            && self.pointers == current.pointers
+    }
+
+    fn extended_by_append(&self, current: &Self) -> bool {
+        if self.tip.sequence != current.tip.sequence
+            || self.tip.frames >= current.tip.frames
+            || self.tip.rows >= current.tip.rows
+            || self.active_len >= current.active_len
+        {
+            return false;
+        }
+
+        let mut previous = self.pointers.iter().peekable();
+        for entry in &current.pointers {
+            if previous.peek().is_some_and(|old| *old == entry) {
+                previous.next();
+                continue;
+            }
+            let pointer = &entry.2;
+            if pointer.segment != self.tip.sequence || pointer.frame_offset < self.active_len {
+                return false;
+            }
+        }
+        previous.next().is_none()
+    }
+}
+
+struct SpaceSweep {
+    snapshot: SweepSnapshot,
+    progress: SweepProgress,
+}
+
+enum SweepProgress {
+    InFlight {
+        cursor: ReclaimCursor,
+        appended: bool,
+    },
+    Complete,
+}
+
+impl SpaceSweep {
+    #[cfg(test)]
+    fn cursor(&self) -> Option<&ReclaimCursor> {
+        match &self.progress {
+            SweepProgress::InFlight { cursor, .. } => Some(cursor),
+            SweepProgress::Complete => None,
+        }
+    }
 }
 
 fn pointer_state(
@@ -114,10 +185,9 @@ impl FrameReclaimWorker {
         self
     }
 
-    /// A changed tip or pointer set starts a new sweep of the space. Repeating
-    /// covered frames preserves erasure; resuming past newly forgotten frames
-    /// can leave their bytes on disk permanently. A refusal certifies no clean
-    /// space and its continuation is never retained.
+    /// Appends preserve an in-flight sweep and require another sweep before
+    /// the space can be cached as clean. Other changes invalidate coverage.
+    /// A refusal discards the continuation and requires a fresh sweep.
     async fn reclaim_once(&self, ctx: &WorkerContext) -> Result<usize, WorkerError> {
         if !self.enabled
             || !self.config.enabled
@@ -172,36 +242,59 @@ impl FrameReclaimWorker {
             self.cursor.set(Some((namespace, space)));
             let scope = brain_metadata::RowScope::new(namespace, space);
             let previous = self.sweeps.borrow_mut().remove(&(namespace, space));
-            let tip = read_tip(&paths).map_err(internal)?;
-            let pointers = pointer_state(&store, scope)?;
-            let previous = previous.filter(|sweep| sweep.tip == tip && sweep.pointers == pointers);
-            if previous.as_ref().is_some_and(|sweep| sweep.complete) {
-                self.sweeps
-                    .borrow_mut()
-                    .insert((namespace, space), previous.unwrap());
-                drop(pass);
-                futures_lite::future::yield_now().await;
-                continue;
-            }
+            let current = SweepSnapshot::read(&store, scope, &paths)?;
+            let (cursor, appended) = match previous {
+                Some(SpaceSweep {
+                    snapshot,
+                    progress: SweepProgress::Complete,
+                }) if snapshot.matches(&current) => {
+                    self.sweeps.borrow_mut().insert(
+                        (namespace, space),
+                        SpaceSweep {
+                            snapshot: current,
+                            progress: SweepProgress::Complete,
+                        },
+                    );
+                    drop(pass);
+                    futures_lite::future::yield_now().await;
+                    continue;
+                }
+                Some(SpaceSweep {
+                    snapshot,
+                    progress: SweepProgress::InFlight { cursor, appended },
+                }) => {
+                    if snapshot.matches(&current) {
+                        (Some(cursor), appended)
+                    } else if snapshot.extended_by_append(&current) {
+                        (Some(cursor), true)
+                    } else {
+                        (None, false)
+                    }
+                }
+                _ => (None, false),
+            };
+            drop(current);
             let report = reclaim_memory_frames_bounded(
                 &store,
                 scope,
                 &paths,
                 keys,
                 self.knobs.frame_ceiling,
-                previous.and_then(|sweep| sweep.cursor),
+                cursor,
             )
             .map_err(internal)?;
             if !report.restart_required {
-                self.sweeps.borrow_mut().insert(
-                    (namespace, space),
-                    SpaceSweep {
-                        tip: read_tip(&paths).map_err(internal)?,
-                        pointers: pointer_state(&store, scope)?,
-                        cursor: report.next_batch.clone(),
-                        complete: report.space_complete,
-                    },
-                );
+                let progress = match report.next_batch.clone() {
+                    Some(cursor) => Some(SweepProgress::InFlight { cursor, appended }),
+                    None if report.space_complete && !appended => Some(SweepProgress::Complete),
+                    None => None,
+                };
+                if let Some(progress) = progress {
+                    let snapshot = SweepSnapshot::read(&store, scope, &paths)?;
+                    self.sweeps
+                        .borrow_mut()
+                        .insert((namespace, space), SpaceSweep { snapshot, progress });
+                }
             }
             drop(pass);
             if let Some(refused) = &report.refused_frame {
@@ -560,7 +653,12 @@ mod tests {
         key: (NamespaceId, SpaceId),
     ) {
         for _ in 0..32 {
-            if worker.sweeps.borrow().get(&key).is_some_and(|s| s.complete) {
+            if worker
+                .sweeps
+                .borrow()
+                .get(&key)
+                .is_some_and(|sweep| matches!(&sweep.progress, SweepProgress::Complete))
+            {
                 return;
             }
             worker.run_cycle(ctx).await.unwrap();
@@ -594,7 +692,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn append_between_cycles_restarts_and_removes_new_forgotten_frame() {
+    async fn append_before_every_pass_still_retires_hard_forgotten_bytes() {
+        use brain_storage::frames::segment::VectorSegment;
+
+        let (_dir, fx) = fixture();
+        let space = SpaceId::new();
+        let (writer, ctx, store, paths) = context(fx, space);
+        let namespace = ctx.ops.executor.caller_namespace;
+        for n in 1..=4 {
+            write_memory(&writer, namespace, space, n).await;
+        }
+        let forgotten = pointer(&store, 3);
+        let old_path = paths.vector_segment(forgotten.segment);
+        let segment = VectorSegment::open_read_only(&paths, space, forgotten.segment).unwrap();
+        let (_, seal) = segment.read_at(forgotten.frame_offset).unwrap();
+        drop(segment);
+        forget_memory(&writer, namespace, space, 3).await;
+        assert!(old_path.exists());
+
+        let worker = bounded_worker(writer.clone(), 1);
+        const FIRST_APPEND: u64 = 5;
+        let key = (namespace, space);
+        let mut last_written = FIRST_APPEND - 1;
+        for n in FIRST_APPEND..=16 {
+            write_memory(&writer, namespace, space, n).await;
+            last_written = n;
+            assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+            if !old_path.exists() {
+                break;
+            }
+            if n > FIRST_APPEND {
+                assert!(matches!(
+                    worker
+                        .sweeps
+                        .borrow()
+                        .get(&key)
+                        .map(|sweep| &sweep.progress),
+                    Some(SweepProgress::InFlight { appended: true, .. })
+                ));
+            }
+        }
+
+        let passes = last_written - FIRST_APPEND + 1;
+        assert!(
+            !old_path.exists(),
+            "original segment remains after {passes} passes"
+        );
+        // The original segment has five frames and may need one more pass to retire.
+        assert!(
+            passes <= 6,
+            "original segment retired after {passes} passes"
+        );
+        for entry in std::fs::read_dir(paths.vectors()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("vec") {
+                let bytes = std::fs::read(path).unwrap();
+                assert!(!bytes.windows(seal.len()).any(|window| window == seal));
+            }
+        }
+        for n in (1..=last_written).filter(|&n| n != 3) {
+            assert_vector(&store, namespace, space, &paths, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn append_then_forget_between_passes_preserves_cursor_and_requires_another_sweep() {
         use brain_storage::frames::segment::VectorSegment;
         let (_dir, fx) = fixture();
         let space = SpaceId::new();
@@ -621,12 +783,23 @@ mod tests {
             pointers
         );
         worker.run_cycle(&ctx).await.unwrap();
-        assert_eq!(
-            pointer(&store, 2),
-            second,
-            "restart covers the first source frame again"
-        );
-        finish_space(&worker, &ctx, (namespace, space)).await;
+        assert_ne!(pointer(&store, 2), second);
+        let key = (namespace, space);
+        for _ in 0..32 {
+            match worker
+                .sweeps
+                .borrow()
+                .get(&key)
+                .map(|sweep| &sweep.progress)
+            {
+                Some(SweepProgress::InFlight { appended: true, .. }) => {}
+                None => break,
+                _ => panic!("appended frames require a fresh sweep"),
+            }
+            worker.run_cycle(&ctx).await.unwrap();
+        }
+        assert!(!worker.sweeps.borrow().contains_key(&key));
+        finish_space(&worker, &ctx, key).await;
         for n in 1..=3 {
             assert_vector(&store, namespace, space, &paths, n);
         }
@@ -665,12 +838,12 @@ mod tests {
         let original = [pointer(&store, 2), pointer(&store, 5)];
         worker.run_cycle(&ctx).await.unwrap();
         let first_cursor = worker.sweeps.borrow()[&(namespace, spaces[0])]
-            .cursor
-            .clone();
+            .cursor()
+            .cloned();
         worker.run_cycle(&ctx).await.unwrap();
         assert_eq!(
-            worker.sweeps.borrow()[&(namespace, spaces[0])].cursor,
-            first_cursor
+            worker.sweeps.borrow()[&(namespace, spaces[0])].cursor(),
+            first_cursor.as_ref()
         );
         worker.run_cycle(&ctx).await.unwrap();
         assert_ne!(pointer(&store, 2), original[0]);
@@ -706,7 +879,9 @@ mod tests {
         }
         let worker = bounded_worker(writer, 1);
         worker.run_cycle(&ctx).await.unwrap();
-        assert!(worker.sweeps.borrow()[&(namespace, space)].cursor.is_some());
+        assert!(worker.sweeps.borrow()[&(namespace, space)]
+            .cursor()
+            .is_some());
         let second = pointer(&store, 2);
         let path = paths.vector_segment(second.segment);
         let original = std::fs::read(&path).unwrap();

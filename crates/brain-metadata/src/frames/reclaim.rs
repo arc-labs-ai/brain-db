@@ -36,11 +36,12 @@ pub struct FrameRefusal {
 }
 
 /// A successful batch certifies only its selected frames.
-/// Space erasure is certified only by `space_complete`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReclaimReport {
-    /// True only after all source frames were covered without refusal and no
-    /// retirement remains. False requires continuation or refusal repair.
+    /// True after the sweep's source frames were covered without refusal and
+    /// their retirement is complete. If appends occurred between passes, a new
+    /// sweep is required before the caller can certify the current space.
+    /// False requires continuation or refusal repair.
     pub space_complete: bool,
     /// Frames inspected in this batch, including unopened dead frames.
     pub frames_examined: u64,
@@ -118,12 +119,14 @@ struct Group {
 /// the batch. This entry point selects an unbounded batch; the bounded entry point
 /// accepts a frame ceiling and a caller-held traversal cursor.
 ///
-/// Space erasure completes only after successive passes have covered the space
-/// and retired outstanding source segments. A caller requiring a certified-clean
-/// space must continue until `space_complete` is true with nothing outstanding.
-/// Keep appenders, metadata writers, key destruction,
-/// and other lifecycle writers excluded throughout a bounded sweep; discard its
-/// cursor and start again if any of them changes the space between passes.
+/// Space erasure completes after successive passes cover the current space and
+/// retire outstanding source segments.
+/// The bounded caller may resume across appends that extend the active segment
+/// and preserve all existing pointers and sealing identities. Any added pointer
+/// must name newly appended bytes. If appends occurred during the sweep, finish
+/// its retirement and start another sweep before certifying the space as clean.
+/// Discard the cursor after other changes that can invalidate covered frames,
+/// including pointer removal or relocation and changes to sealing identities.
 ///
 /// After a successful batch without refusal, its pointers name only live rows;
 /// tombstoned rows retaining pointers count as live. Dropped rows are absent from
@@ -170,7 +173,8 @@ fn reclaim_with_hook(
 }
 
 /// A caller-held traversal position, containing no keys or validated bodies.
-/// Resume only within the same exclusively owned space and unchanged sweep.
+/// Resume in the same space under the lifecycle and coverage requirements of
+/// [`reclaim_memory_frames`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclaimCursor {
     segments: Vec<u64>,
@@ -188,8 +192,10 @@ pub struct ReclaimCursor {
 /// A refusal changes nothing; its next cursor skips that batch (or the remainder
 /// of a segment whose framing cannot be traversed). Certification requires
 /// repairing the refusal and restarting with `None`.
-/// `space_complete` includes source retirement; the final cleanup call may inspect
-/// zero frames. A zero ceiling performs no reads or mutations and certifies nothing.
+/// `space_complete` includes retirement for this sweep; the final cleanup call
+/// may inspect zero frames. If appends occurred between passes, the caller must
+/// sweep the current space again before certifying it as clean.
+/// A zero ceiling performs no reads or mutations and certifies nothing.
 /// The lifecycle ownership requirements of [`reclaim_memory_frames`] apply.
 pub fn reclaim_memory_frames_bounded(
     db: &MetadataDb,
