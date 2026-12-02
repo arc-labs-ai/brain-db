@@ -19,7 +19,7 @@ fn repository_commit() -> Option<String> {
         return None;
     }
     let head_ref = git(&["symbolic-ref", "-q", "HEAD"]);
-    for name in ["HEAD", "packed-refs"]
+    for name in ["HEAD", "packed-refs", "index"]
         .into_iter()
         .chain(head_ref.as_deref())
     {
@@ -29,16 +29,28 @@ fn repository_commit() -> Option<String> {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    git(&["rev-parse", "--short", "HEAD"])
+    let mut commit = git(&["rev-parse", "--short=8", "HEAD"])?;
+    let status = git(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+    ])?;
+    if !status.is_empty() {
+        commit.push_str("-dirty");
+    }
+    Some(commit)
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../crates");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-env-changed=GIT_COMMIT");
     let commit = std::env::var("GIT_COMMIT")
         .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
         .or_else(repository_commit);
     println!(
         "cargo:rustc-env=BRAIN_BUILD_COMMIT={}",
