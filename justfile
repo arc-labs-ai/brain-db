@@ -359,16 +359,15 @@ serve-local PORT="8080" TAG="latest":
     @docker rm -f brain-local >/dev/null 2>&1 || true
     docker run -d --name brain-local --security-opt seccomp=unconfined \
         -p {{PORT}}:8080 -p 9091:9091 \
-        -v "$HOME/.local/share/brain/models/bge-small-en-v1.5:/models/bge-small-en-v1.5:ro" \
         -v brain-local-data:/var/lib/brain/data \
         -v brain-local-destruction-log:/var/lib/brain/destruction-log \
-        -e BRAIN_EMBED_MODEL_DIR=/models/bge-small-en-v1.5 \
         -e BRAIN__SHARD__ARENA_CAPACITY_BYTES=256MiB \
         -e BRAIN__RERANK__ENABLED=false \
-        -e BRAIN__EXTRACTORS__CLASSIFIER__ENABLED=false \
-        -e BRAIN__EXTRACTORS__LLM__ENABLED=false \
+        -e BRAIN_EMBED_OPENAI_KEY="${BRAIN_EMBED_OPENAI_KEY:-}" \
         brain:{{TAG}}
     @echo "Brain DB starting on 127.0.0.1:{{PORT}} (health: http://127.0.0.1:9091/healthz)"
+    @echo "Embedding is an API call: BRAIN_EMBED_OPENAI_KEY must name a key the"
+    @echo "configured endpoint accepts, or the server exits before it listens."
     @echo "Connect a client:  export BRAIN_SERVER=127.0.0.1:{{PORT}}"
     @echo "Stop:  just serve-stop"
 
