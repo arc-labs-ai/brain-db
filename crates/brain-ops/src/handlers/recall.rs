@@ -51,6 +51,7 @@ use brain_planner::retrieval::executor::{
     execute as retrieval_execute, ExecutionError, QueryMetadata, QueryResult, RerankOutcome,
     RetrievalExecutorContext, RetrieverStatus,
 };
+use brain_planner::retrieval::filters::FilterError;
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::planner::{plan as retrieval_plan, PlanError};
 use brain_planner::retrieval::router::{
@@ -2670,6 +2671,11 @@ fn map_plan_error(e: PlanError) -> OpError {
 
 fn map_execution_error(e: ExecutionError) -> OpError {
     match e {
+        // A filter that refuses the request is the caller's to fix, not a
+        // fault: it must not reach them as an internal error.
+        ExecutionError::Filter(FilterError::InvalidRequest { field, message }) => {
+            OpError::InvalidRequest(format!("{field}: {message}"))
+        }
         ExecutionError::Filter(inner) => OpError::Internal(format!("retrieval filter: {inner}")),
         ExecutionError::Recency(inner) => OpError::Internal(format!("recency ranking: {inner}")),
     }

@@ -561,6 +561,10 @@ pub async fn handle_relation_list_from(
     req: RelationListFromRequest,
     ctx: &OpsContext,
 ) -> Result<RelationListFromResponseFrame, OpError> {
+    validate_relation_list_time_bounds(
+        req.time_range_start_unix_nanos,
+        req.time_range_end_unix_nanos,
+    )?;
     let (items, count, next_cursor) = run_list(
         ctx,
         EntityId::from(req.from_entity),
@@ -583,6 +587,10 @@ pub async fn handle_relation_list_to(
     req: RelationListToRequest,
     ctx: &OpsContext,
 ) -> Result<RelationListToResponseFrame, OpError> {
+    validate_relation_list_time_bounds(
+        req.time_range_start_unix_nanos,
+        req.time_range_end_unix_nanos,
+    )?;
     let (items, count, next_cursor) = run_list(
         ctx,
         EntityId::from(req.to_entity),
@@ -791,6 +799,7 @@ pub async fn handle_relation_traverse(
     req: RelationTraverseRequest,
     ctx: &OpsContext,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
+    validate_relation_traverse_time(&req)?;
     if req.max_depth == 0 || req.max_depth > MAX_DEPTH as u32 {
         return Err(OpError::InvalidRequest(format!(
             "max_depth must be in 1..={MAX_DEPTH}"
@@ -906,6 +915,30 @@ pub async fn handle_relation_traverse(
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
+
+/// Traversal expands the current graph. A record-time anchor requires
+/// historical edge selection before expansion, visited checks, and caps.
+fn validate_relation_traverse_time(req: &RelationTraverseRequest) -> Result<(), OpError> {
+    if req.time_at_unix_nanos != 0 {
+        return Err(OpError::InvalidRequest(
+            "time_at_unix_nanos: record-time relation traversal is unsupported".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Relation pages have no temporal selection. Refuse either bound before
+/// reading a page so its count and cursor never describe an unfiltered read.
+fn validate_relation_list_time_bounds(start: u64, end: u64) -> Result<(), OpError> {
+    if start != 0 || end != 0 {
+        return Err(OpError::InvalidRequest(
+            "time_range_start_unix_nanos / time_range_end_unix_nanos: \
+             time-bounded relation listing is unsupported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Hop cap for the `RELATION_GET` supersession walk.
 ///
@@ -1231,9 +1264,65 @@ fn map_relation_op_error(err: RelationOpError) -> OpError {
 
 #[cfg(test)]
 mod validate_relation_tests {
-    use super::{validate_relation_create_request, RELATION_PROPERTIES_MAX_BYTES};
+    use super::{
+        validate_relation_create_request, validate_relation_list_time_bounds,
+        validate_relation_traverse_time, RELATION_PROPERTIES_MAX_BYTES,
+    };
     use crate::error::OpError;
-    use brain_protocol::{EvidenceRefWire, RelationCreateRequest};
+    use brain_protocol::{EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest};
+
+    fn traverse_req(time_at_unix_nanos: u64) -> RelationTraverseRequest {
+        RelationTraverseRequest {
+            start_entity: [0u8; 16],
+            relation_types: Vec::new(),
+            direction: 0,
+            max_depth: 1,
+            max_nodes: 10,
+            time_at_unix_nanos,
+            include_superseded: false,
+            request_id: [0u8; 16],
+            act_as: None,
+        }
+    }
+
+    #[test]
+    fn traversal_record_time_is_refused() {
+        for at in [1, u64::MAX] {
+            let err = validate_relation_traverse_time(&traverse_req(at))
+                .expect_err("historical traversal must be refused");
+            assert!(matches!(
+                err,
+                OpError::InvalidRequest(message)
+                    if message.contains("time_at_unix_nanos")
+                        && message.contains("unsupported")
+            ));
+        }
+    }
+
+    #[test]
+    fn traversal_without_record_time_is_accepted() {
+        assert!(validate_relation_traverse_time(&traverse_req(0)).is_ok());
+    }
+
+    #[test]
+    fn either_relation_list_time_bound_is_refused() {
+        for (start, end) in [(1, 0), (0, 1), (1, 2), (2, 1), (u64::MAX, u64::MAX)] {
+            let err = validate_relation_list_time_bounds(start, end)
+                .expect_err("bounded relation listing must be refused");
+            assert!(matches!(
+                err,
+                OpError::InvalidRequest(message)
+                    if message.contains("time_range_start_unix_nanos")
+                        && message.contains("time_range_end_unix_nanos")
+                        && message.contains("unsupported")
+            ));
+        }
+    }
+
+    #[test]
+    fn relation_list_without_time_bounds_is_accepted() {
+        assert!(validate_relation_list_time_bounds(0, 0).is_ok());
+    }
 
     fn req(properties_blob: Vec<u8>) -> RelationCreateRequest {
         RelationCreateRequest {
